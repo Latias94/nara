@@ -1,15 +1,17 @@
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use crate::{camera::CameraLayers2d, material::AlphaMode2d, sprite::PainterOrder};
 use nara_core::{Color, Vec2};
-use nara_ecs::{Local, Query, Res, ResMut, SystemParam};
+use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
 #[cfg(test)]
 use nara_render_core::ExtractedView;
 use nara_render_core::image::{
     ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
 };
-use nara_render_core::{ExtractedViews, ViewMapping2d};
+use nara_render_core::{ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
+
+use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 
 use crate::sprite_render::{
     ExtractedSprite, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch,
@@ -23,6 +25,8 @@ pub(super) struct SpriteViews<'w, 's> {
     layers: Option<Res<'w, CameraLayers2d>>,
     authored_layers: Query<'w, 's, &'static RenderLayers>,
     visible: Local<'s, Vec<(usize, ViewMapping2d, RenderLayers)>>,
+    parallax: ParallaxScene<'w, 's>,
+    placements: Local<'s, HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>>,
 }
 
 pub(super) fn queue_sprites(
@@ -35,6 +39,8 @@ pub(super) fn queue_sprites(
     queued.clear();
     stats.invalid_texture_regions = 0;
     cameras.visible.clear();
+    cameras.placements.clear();
+    let has_parallax = !cameras.parallax.is_empty();
     cameras
         .visible
         .extend(
@@ -65,10 +71,34 @@ pub(super) fn queue_sprites(
                 continue;
             }
             let view = &cameras.views.as_slice()[view_index];
-            let instance = project_sprite(mapping, sprite);
+            let placement = if has_parallax {
+                *cameras
+                    .placements
+                    .entry((view.id, sprite.entity))
+                    .or_insert_with(|| cameras.parallax.placement(sprite.entity, mapping))
+            } else {
+                None
+            };
+            let instance = project_sprite(mapping, sprite, placement);
+            let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
+            let margin = if chunk.is_some() {
+                tile_projection_margin(mapping, sprite, translation)
+            } else {
+                Vec2::ZERO
+            };
+            // If the retained tile centers lost their offsets at the authored coordinates,
+            // use the CPU-projected stream to keep rasterization and picking in agreement.
+            let retain_tile = placement.is_none()
+                || (sprite.material_extension.is_none()
+                    && (margin
+                        * Vec2::new(
+                            view.viewport.physical_width as f32,
+                            view.viewport.physical_height as f32,
+                        ))
+                    .max_element()
+                        <= 0.125);
             if !clip_quad_may_intersect(&instance, Vec2::ZERO)
-                && (chunk.is_none()
-                    || !clip_quad_may_intersect(&instance, tile_projection_margin(mapping, sprite)))
+                && (chunk.is_none() || !retain_tile || !clip_quad_may_intersect(&instance, margin))
             {
                 continue;
             }
@@ -83,19 +113,37 @@ pub(super) fn queue_sprites(
                 layer: sprite.layer,
                 world_z: sprite.world_z,
                 sort_key: sprite.sort_key,
-                world_sort_y: sprite.world_sort_y,
+                world_sort_y: if sprite.tracks_world_sort_y
+                    && let Some(pose) = placement
+                {
+                    sprite.sort_y_from_entity.map_or_else(
+                        || {
+                            pose.place(Vec2::new(pose.authored.x, sprite.world_sort_y))
+                                .y
+                        },
+                        |offset| pose.presented.y + offset,
+                    )
+                } else {
+                    sprite.world_sort_y
+                },
                 material,
                 image: image.clone(),
                 material_extension: material_extension.clone(),
                 source_order: sprite.source_order,
                 instance,
-                tile_chunk: chunk.map(|(&change, geometry, first_instance)| SpriteTileChunk {
-                    view: view.id,
-                    entity: sprite.entity,
-                    change,
-                    geometry: Arc::clone(geometry),
-                    first_instance,
-                }),
+                // Custom fragments read the unshifted camera uniform. A shifted custom tile
+                // uses the clip-space stream so that uniform remains the camera's own mapping.
+                tile_chunk: chunk.filter(|_| retain_tile).map(
+                    |(&change, geometry, first_instance)| SpriteTileChunk {
+                        view: view.id,
+                        entity: sprite.entity,
+                        change,
+                        geometry: Arc::clone(geometry),
+                        first_instance,
+                        world_translation: translation,
+                    },
+                ),
+                pickable: sprite.pickable,
             });
         }
     }
@@ -112,19 +160,39 @@ pub fn sort_and_batch_sprites(
     let built_batches = build_sprite_batches(queued.as_slice());
     stats.batches = saturating_u32(built_batches.len());
     batches.replace(built_batches);
+    #[cfg(feature = "wgpu")]
+    {
+        batches.picks = queued
+            .as_slice()
+            .iter()
+            .filter(|item| item.pickable)
+            .map(crate::sprite_render::presentation::PickQuad2d::from_item)
+            .collect();
+    }
 }
 
-pub(super) fn project_sprite(mapping: ViewMapping2d, sprite: &ExtractedSprite) -> SpriteInstance {
+pub(super) fn project_sprite(
+    mapping: ViewMapping2d,
+    sprite: &ExtractedSprite,
+    placement: Option<ParallaxPlacement>,
+) -> SpriteInstance {
+    let center = placement.map_or(sprite.world_center, |pose| {
+        sprite.center_from_entity.map_or_else(
+            || pose.place(sprite.world_center),
+            |offset| pose.presented + offset,
+        )
+    });
     let mut instance = world_to_clip_instance_with_uv(
         mapping,
-        sprite.world_center,
+        center,
         sprite.world_x_axis,
         sprite.world_y_axis,
         sprite.color,
         sprite.texture_region,
     );
     instance.trail_end = sprite.trail_end.map(|mut end| {
-        end.center = mapping.world_to_clip(end.center);
+        end.center =
+            mapping.world_to_clip(placement.map_or(end.center, |pose| pose.place(end.center)));
         end.offset = mapping.world_vector_to_clip(end.offset);
         end
     });
@@ -168,10 +236,17 @@ fn world_to_clip_instance_with_uv(
     }
 }
 
-fn tile_projection_margin(mapping: ViewMapping2d, sprite: &ExtractedSprite) -> Vec2 {
+fn tile_projection_margin(
+    mapping: ViewMapping2d,
+    sprite: &ExtractedSprite,
+    translation: Vec2,
+) -> Vec2 {
     // The GPU can contract affine operations. Bound error before cancellation of large world
     // coordinates against the camera translation, in addition to the clip-space corner error.
-    let bounds = sprite.world_center.abs() + sprite.world_x_axis.abs() + sprite.world_y_axis.abs();
+    let bounds = sprite.world_center.abs()
+        + translation.abs()
+        + sprite.world_x_axis.abs()
+        + sprite.world_y_axis.abs();
     let matrix = mapping.world_to_clip_matrix();
     let magnitude = matrix.x_axis.truncate().abs() * bounds.x
         + matrix.y_axis.truncate().abs() * bounds.y

@@ -1,3 +1,5 @@
+#[cfg(feature = "wgpu")]
+use std::collections::HashMap;
 use std::{
     cell::{Ref, RefCell, RefMut},
     collections::BTreeMap,
@@ -14,7 +16,10 @@ use nara_ecs::{
 };
 use nara_render_core::{Extent2d, RenderImage2d, RenderTarget};
 #[cfg(feature = "wgpu")]
-use nara_render_core::{ExtractedView, PresentedRay3d, RenderViewId};
+use nara_render_core::{
+    ExtractedView, PresentedRay3d, RenderImagePacket, RenderImageTargets, RenderPresentationStamp,
+    RenderViewId,
+};
 use nara_window::WindowId;
 
 use crate::{
@@ -163,7 +168,11 @@ impl Ui {
                     #[cfg(feature = "wgpu")]
                     world_presented: BTreeMap::new(),
                     #[cfg(feature = "wgpu")]
+                    world_images: HashMap::new(),
+                    #[cfg(feature = "wgpu")]
                     world_focus: None,
+                    #[cfg(feature = "wgpu")]
+                    world_input_revision: 0,
                     work: UiFrameWork::default(),
                     asset: None,
                     reload_error: None,
@@ -218,8 +227,46 @@ impl Ui {
         self.surfaces.borrow().get(&id)?.presented
     }
 
+    /// Returns the current surface configuration. Entity panels use their authored world pose.
     pub fn surface_mode(&self, id: UiId) -> Option<UiSurfaceMode> {
         Some(self.surfaces.borrow().get(&id)?.mode)
+    }
+
+    /// Returns the rendered panel geometry for the exact target, view, and presentation.
+    /// A window target uses its resolved `WindowId`. An RTT target uses its rendered image handle.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn world_presentation(
+        &self,
+        id: UiId,
+        target: RenderTarget,
+        view: RenderViewId,
+        stamp: RenderPresentationStamp,
+    ) -> Option<WorldUiPresentation> {
+        self.surfaces
+            .borrow()
+            .get(&id)?
+            .world_presentation(target, view, stamp)
+            .copied()
+    }
+
+    /// Discards hit geometry when a host that owns its RTT targets retires an image.
+    #[cfg(feature = "wgpu")]
+    pub fn retire_world_image(&mut self, image: Handle<RenderImage2d>) {
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            surface.world_images.remove(&image);
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn retire_unregistered_world_images(&mut self, images: Option<&RenderImageTargets>) {
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            surface.world_images.retain(|&image, target| {
+                target.registered_image.is_none_or(|registration| {
+                    images.and_then(|images| images.get(image)) == Some(registration)
+                })
+            });
+        }
     }
 
     /// Returns the live mount of a synced world panel.
@@ -351,11 +398,13 @@ impl Ui {
                 surface.presented = None;
             }
             #[cfg(feature = "wgpu")]
-            if !settings.visible || !settings.interactive || settings.layers != surface.world.layers
+            if surface.world.visible && !settings.visible
+                || surface.world.interactive && !settings.interactive
+                || settings.layers != surface.world.layers
             {
                 surface.invalidate_world_input();
             }
-            // Input still uses the last presented matrix while ECS prepares the next frame.
+            // Keep the authored pose separate from the geometry published by a draw.
             surface.mode = mode;
             surface.world = settings;
         }
@@ -373,9 +422,13 @@ pub(crate) struct Surface {
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
     #[cfg(feature = "wgpu")]
-    pub(crate) world_presented: BTreeMap<WindowId, WorldUiPresentation>,
+    pub(crate) world_presented: BTreeMap<WindowId, WorldTargetPresentation>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) world_images: HashMap<Handle<RenderImage2d>, WorldTargetPresentation>,
     #[cfg(feature = "wgpu")]
     pub(crate) world_focus: Option<(WindowId, RenderViewId)>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) world_input_revision: u64,
     pub(crate) work: UiFrameWork,
     pub(crate) asset: Option<crate::mounted_asset::MountedAsset>,
     pub(crate) reload_error: Option<String>,
@@ -396,11 +449,23 @@ pub(crate) struct Surface {
 }
 
 #[cfg(feature = "wgpu")]
-pub(crate) struct WorldUiPresentation {
-    pub(crate) frame_index: u64,
+/// A world panel's quad and projection for a successfully presented view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldUiPresentation {
+    /// The projection and viewport used to render the panel.
+    pub view: ExtractedView,
+    /// The panel mode used by both painting and world-ray intersection.
+    pub mode: UiSurfaceMode,
+    /// GPU work attributed to this view's draw of the panel.
+    pub work: UiFrameWork,
     pub(crate) layout_revision: u64,
-    pub(crate) mode: UiSurfaceMode,
-    pub(crate) views: Vec<ExtractedView>,
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) struct WorldTargetPresentation {
+    pub(crate) stamp: RenderPresentationStamp,
+    pub(crate) views: Vec<WorldUiPresentation>,
+    registered_image: Option<RenderImagePacket>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -421,7 +486,9 @@ impl Surface {
     }
 
     pub(crate) fn invalidate_world_input(&mut self) {
+        self.world_input_revision = self.world_input_revision.wrapping_add(1);
         self.world_focus = None;
+        self.world_images.clear();
         if !self.world_presented.is_empty() {
             self.world_presented.clear();
             self.document.blur_world_input();
@@ -438,33 +505,115 @@ impl Surface {
         }
     }
 
-    pub(crate) fn world_focus_view(&self, window: WindowId) -> Option<&ExtractedView> {
-        let presented = self.world_presented.get(&window)?;
-        match self.world_focus {
-            Some((owner, view)) if owner == window => presented
-                .views
-                .iter()
-                .find(|candidate| candidate.id == view)
-                .or_else(|| presented.views.first()),
-            Some(_) => None,
-            None => presented.views.first(),
+    pub(crate) fn clear_world_target_views(&mut self, target: RenderTarget) {
+        let entry = match target {
+            RenderTarget::Window(window) => self.world_presented.get_mut(&window),
+            RenderTarget::Image(image) => self.world_images.get_mut(&image),
+            RenderTarget::PrimaryWindow => None,
+        };
+        if let Some(entry) = entry {
+            entry.views.clear();
         }
     }
 
-    pub(crate) fn presented_world_mode(&self, ray: PresentedRay3d) -> Option<UiSurfaceMode> {
-        self.world_mode_for(ray.window, ray.frame_index, ray.view)
+    pub(crate) fn publish_world_view(
+        &mut self,
+        target: RenderTarget,
+        stamp: RenderPresentationStamp,
+        view: WorldUiPresentation,
+        registered_image: Option<RenderImagePacket>,
+    ) {
+        let empty = || WorldTargetPresentation {
+            stamp,
+            views: Vec::new(),
+            registered_image,
+        };
+        let current = match target {
+            RenderTarget::Window(window) => {
+                self.world_presented.entry(window).or_insert_with(empty)
+            }
+            RenderTarget::Image(image) => self.world_images.entry(image).or_insert_with(empty),
+            RenderTarget::PrimaryWindow => return,
+        };
+        if current.stamp != stamp {
+            current.views.clear();
+        }
+        current.stamp = stamp;
+        current.registered_image = registered_image;
+        current.views.push(view);
     }
 
-    pub(crate) fn world_mode_for(
+    pub(crate) fn retire_empty_world_target(&mut self, target: RenderTarget) {
+        match target {
+            RenderTarget::Window(window) => {
+                if self
+                    .world_presented
+                    .get(&window)
+                    .is_some_and(|current| current.views.is_empty())
+                {
+                    self.retire_world_window(window);
+                }
+            }
+            RenderTarget::Image(image) => {
+                if self
+                    .world_images
+                    .get(&image)
+                    .is_some_and(|current| current.views.is_empty())
+                {
+                    self.world_images.remove(&image);
+                }
+            }
+            RenderTarget::PrimaryWindow => {}
+        }
+    }
+
+    pub(crate) fn routes_world_window(&self, window: WindowId) -> bool {
+        self.world_presented.contains_key(&window)
+            && self.world_focus.is_none_or(|(owner, _)| owner == window)
+    }
+
+    pub(crate) fn world_focus_presentation(
         &self,
         window: WindowId,
-        frame_index: u64,
-        view: RenderViewId,
-    ) -> Option<UiSurfaceMode> {
+        stamp: RenderPresentationStamp,
+    ) -> Option<&WorldUiPresentation> {
         let presented = self.world_presented.get(&window)?;
-        (presented.frame_index == frame_index
-            && presented.layout_revision == self.document.prepared_revision()
-            && presented.views.iter().any(|candidate| candidate.id == view))
-        .then_some(presented.mode)
+        if presented.stamp != stamp || !self.routes_world_window(window) {
+            return None;
+        }
+        let mut views = presented
+            .views
+            .iter()
+            .filter(|view| view.layout_revision == self.document.prepared_revision());
+        self.world_focus
+            .and_then(|(_, id)| views.clone().find(|view| view.view.id == id))
+            .or_else(|| views.next())
+    }
+
+    pub(crate) fn presented_world_mode(&self, ray: PresentedRay3d) -> Option<UiSurfaceMode> {
+        Some(
+            self.world_presentation(ray.target, ray.view, ray.presentation)?
+                .mode,
+        )
+    }
+
+    pub(crate) fn world_presentation(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+        stamp: RenderPresentationStamp,
+    ) -> Option<&WorldUiPresentation> {
+        let presented = match target {
+            RenderTarget::Window(window) => self.world_presented.get(&window),
+            RenderTarget::Image(image) => self.world_images.get(&image),
+            RenderTarget::PrimaryWindow => None,
+        }?;
+        if presented.stamp != stamp {
+            return None;
+        }
+        presented.views.iter().find(|candidate| {
+            candidate.view.id == view
+                && candidate.layout_revision == self.document.prepared_revision()
+        })
     }
 }

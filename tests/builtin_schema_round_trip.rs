@@ -30,13 +30,16 @@ use nara::{
         BitmaskPatch, ComponentFieldPath, ComponentSchema, ComponentSchemaCatalog, ComponentTypeId,
         ComponentValue, SchemaHash, SetPatch, component_registry,
     },
+    render_core::RenderViewId,
     render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
+    render3d::{LodSettings3d, ShadowLodPolicy},
     scene::{
         authoring::{SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas},
         cook::cook_scene,
     },
     ui::{Ui, UiSurfaceMode},
 };
+use nara_core::Mat4;
 use nara_editor_core::{
     AggregateState, EditorCommand, EditorDocument, EditorRegistry, EditorSession, InspectorModel,
     InspectorPatch,
@@ -165,6 +168,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         CameraShake2d,
         ParticleEmitter2d,
         LodGroup3d,
+        LodSettings3d,
         Outline3d,
         ProceduralSky,
         GtaoSettings,
@@ -196,7 +200,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         Velocity3d,
         Tags,
     );
-    assert_eq!(ids.len(), 46);
+    assert_eq!(ids.len(), 47);
 }
 
 fn project(root: &Path) -> std::path::PathBuf {
@@ -649,7 +653,21 @@ fn reject_authored_value(
 }
 
 #[test]
-fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw() {
+fn cooked_lod_loads_unbounded_band_without_replacing_the_authored_draw() {
+    let (mut app, root, original) = cooked_lod_fixture();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<LodGroup3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(Arc::ptr_eq(
+        &app.world().get::<Mesh3d>(root).unwrap().0,
+        &original
+    ));
+    assert!(app.world().get::<LodState>(root).is_none());
+}
+
+fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
     let mesh_id = MESH.parse().unwrap();
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(LEFT.parse().unwrap(), "LOD model");
@@ -661,7 +679,12 @@ fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw
         }],
         hysteresis: 0.5,
     };
+    let settings = LodSettings3d {
+        transition_width: 2.0,
+        shadow_lod: ShadowLodPolicy::FixedLevel { index: 0 },
+    };
     row.set(&group).unwrap();
+    row.set(&settings).unwrap();
     scene.entities.push(row);
     let registry = registry();
     let schemas = registry.catalog().components();
@@ -702,6 +725,7 @@ fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw
     let instance = spawn_scene(&mut app, source);
     let root = entity(&app, instance, LEFT);
     assert_eq!(app.world().get::<LodGroup3d>(root), Some(&group));
+    assert_eq!(app.world().get::<LodSettings3d>(root), Some(&settings));
     assert!(app.world().get::<LodState>(root).is_some());
     let original = Arc::new(mesh(1.0));
     let world = app.world_mut().unwrap();
@@ -713,7 +737,12 @@ fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();
-        if app.world().get::<Mesh3d>(root).unwrap().0.positions()[1].x == 2.0 {
+        assert!(Arc::ptr_eq(
+            &app.world().get::<Mesh3d>(root).unwrap().0,
+            &original
+        ));
+        if let Some(resident) = app.world().get::<LodState>(root).unwrap().resident_mesh(0) {
+            assert_eq!(resident.positions()[1].x, 2.0);
             break;
         }
         assert!(
@@ -722,16 +751,375 @@ fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw
         );
         std::thread::yield_now();
     }
-    app.world_mut()
+    (app, root, original)
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
+    use nara::{
+        ecs::bevy_ecs::system::SystemState,
+        render_core::{
+            Extent2d, ExtractedView, ExtractedViews, PostProcessMode, PresentedRay3d,
+            RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, ViewportRect,
+            build_image_render_frame_packet,
+        },
+        render_wgpu::RenderInput,
+        render3d::picking::RayPickQuery3d,
+    };
+
+    let (mut app, entity, authored) = cooked_lod_fixture();
+    let world = app.world_mut().unwrap();
+    world.entity_mut(entity).insert(Pickable3d::Triangles);
+    let camera = world.spawn_empty().id();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
         .unwrap()
-        .entity_mut(root)
-        .remove::<LodGroup3d>();
-    app.update_with_delta(Duration::ZERO).unwrap();
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 4.0,
+        near: 0.1,
+        far: 20_000.0,
+    };
+    let mapping = projection
+        .view_mapping(Mat4::from_translation(Vec3::Z * 10_000.0), viewport)
+        .unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::Image(image.image()),
+        viewport,
+        mapping,
+        0,
+        Some(Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let mut renderer = lod_gpu_renderer(world);
+    let (lease, report) = renderer
+        .render_to_image(world, &RenderInput::capture(world, packet.clone()))
+        .unwrap();
+    assert_eq!(report.world_instances(packet.target()), 1);
+    assert!(report.draw_calls(packet.target()) > 0);
+    assert_eq!(
+        lease.presentation_stamp(),
+        report.presentation_stamp(packet.target())
+    );
+
+    let presented = report.presented_packet(packet.target()).unwrap();
+    let beyond_authored_mesh = view
+        .world_to_viewport_3d(Vec3::new(1.25, 0.2, 0.0))
+        .unwrap()
+        .truncate();
+    let ray = PresentedRay3d::from_target_pixel(presented, view.id, beyond_authored_mesh).unwrap();
+    let mut state = SystemState::<RayPickQuery3d>::new(world);
+    let query = state.get(world).unwrap();
+    let options = RayPick3d {
+        max_distance: 20_000.0,
+        ..Default::default()
+    };
+    assert!(query.cast(ray.ray, options).is_none());
+    assert_eq!(
+        query
+            .cast_presented(ray, options, RenderLayers::DEFAULT)
+            .unwrap()
+            .entity,
+        entity
+    );
     assert!(Arc::ptr_eq(
-        &app.world().get::<Mesh3d>(root).unwrap().0,
-        &original
+        &world.get::<Mesh3d>(entity).unwrap().0,
+        &authored
     ));
-    assert!(app.world().get::<LodState>(root).is_none());
+    renderer.check_errors().unwrap();
+}
+
+fn lod_gpu_renderer(world: &mut World) -> nara::render_wgpu::Renderer {
+    use nara::render_wgpu::{GpuContext, Renderer, wgpu};
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let adapter = gpu.adapter().get_info();
+    if std::env::var("NARA_REQUIRE_HARDWARE_GPU").as_deref() == Ok("1") {
+        assert_ne!(adapter.device_type, wgpu::DeviceType::Cpu);
+    }
+    println!(
+        "Cooked and presented LOD on {} ({:?}, {:?})",
+        adapter.name, adapter.backend, adapter.device_type
+    );
+    let mut renderer = Renderer::new(gpu);
+    renderer.adopt_passes(world).unwrap();
+    renderer
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
+    use nara::{
+        asset::{
+            Assets, allocate_anonymous_handle,
+            model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
+        },
+        ecs::bevy_ecs::{message::Messages, system::SystemState},
+        input::{
+            ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId,
+            InputWindowId,
+        },
+        render_core::{
+            Extent2d, ExtractedView, ExtractedViews, PostProcessMode, PresentedRay3d,
+            RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+            ViewportRect, WorldInputMapping2d,
+            runtime_integration::{WorldPointerHits3d, publish_presented_world_frame},
+        },
+        render_wgpu::{RenderTargetView, WgpuImageOutput, wgpu},
+        render3d::{
+            LodGroup3dHandles, LodLevel3dHandles, geometry::cuboid, picking::RayPickQuery3d,
+        },
+        ui::{UiActionEvent, UiDocument, parse_blueprint},
+    };
+
+    let mut app = app();
+    let viewport_height = 4.0;
+    let extent = Extent2d::new(128, 64).unwrap();
+    let panel_extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), panel_extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let window = Window {
+        resolution: WindowResolution::new(extent.width, extent.height),
+        focused: true,
+        ..Default::default()
+    };
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    let document = UiDocument::new(
+        parse_blueprint(r#"template Panel { button width=64 height=64 on-click="panel"; }"#)
+            .unwrap(),
+        "Panel",
+    )
+    .unwrap();
+    let ui = world.non_send_mut::<Ui>().mount(
+        document,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    let (panel, mount) = WorldUiMount::from_ui_id(ui, Vec2::splat(2.0), panel_extent);
+    world.spawn((panel, mount, Transform3d::from_translation(Vec3::NEG_Z)));
+
+    let (mesh, material) = (
+        allocate_anonymous_handle().unwrap(),
+        allocate_anonymous_handle().unwrap(),
+    );
+    let cube = cuboid(Vec3::splat(1.0)).unwrap();
+    world
+        .get_resource_or_init::<Assets<MeshAsset>>()
+        .insert(mesh, (*cube).clone());
+    let override_material = |alpha_mode| {
+        StandardMaterial(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                base_color: Color::WHITE.with_alpha(0.5),
+                alpha_mode,
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
+    };
+    world
+        .get_resource_or_init::<Assets<StandardMaterial>>()
+        .insert(material, override_material(MaterialAlphaMode::Opaque));
+    let model = world
+        .spawn((
+            Mesh3d(Arc::clone(&cube)),
+            Pickable3d::Triangles,
+            Transform3d::IDENTITY,
+            LodGroup3dHandles(vec![LodLevel3dHandles {
+                max_distance: 5.0,
+                mesh,
+                material: Some(material),
+            }]),
+        ))
+        .id();
+    let mut views = ExtractedViews::default();
+    let projection = Projection3d::Orthographic {
+        viewport_height,
+        near: 0.1,
+        far: 30.0,
+    };
+    for (index, (distance, target, x)) in [
+        (3.0, RenderTarget::Window(window.id), 0),
+        (10.0, RenderTarget::Window(window.id), 64),
+        (3.0, RenderTarget::Image(image.image()), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let viewport = ViewportRect::new(x, 0, 64, 64).unwrap();
+        let camera = world.spawn(RayPick3d::default()).id();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            target,
+            viewport,
+            projection
+                .view_mapping(Mat4::from_translation(Vec3::Z * distance), viewport)
+                .unwrap(),
+            index as i32,
+            (x == 0).then_some(Color::BLACK),
+        ));
+    }
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, false);
+    builder.add_image(image);
+    let frame = builder.build().unwrap();
+    let window_packet = &frame.packets()[0];
+    let image_packet = &frame.packets()[1];
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut renderer = lod_gpu_renderer(app.world_mut().unwrap());
+    let device = renderer.context().device();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let attachment = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("presented LOD world panel"),
+            size: wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &attachment,
+        format,
+        extent,
+    };
+    let points = [Vec2::splat(32.0), Vec2::new(96.0, 32.0)];
+    let mut old_image: Option<(WgpuImageOutput, PresentedRay3d)> = None;
+    for phase in 0..3 {
+        let world = app.world_mut().unwrap();
+        match phase {
+            1 => {
+                world.entity_mut(model).remove::<Mesh3d>();
+            }
+            2 => {
+                world
+                    .resource_mut::<Assets<StandardMaterial>>()
+                    .insert(material, override_material(MaterialAlphaMode::Blend));
+            }
+            _ => {}
+        }
+        let output = renderer
+            .render_frame(world, &frame, &[(window.id, target)])
+            .unwrap();
+        let report = &output.report;
+        assert_eq!(report.view_count(window_packet.target()), 2);
+        assert!(report.draw_calls(window_packet.target()) > 0);
+        assert_eq!(report.world_instances(window_packet.target()), 1);
+        let presented = report.presented_packet(window_packet.target()).unwrap();
+        renderer
+            .passes_mut()
+            .on_presented(world, presented)
+            .unwrap();
+        publish_presented_world_frame(world, presented, Some(WorldInputMapping2d::identity()));
+
+        let rtt = report.presented_packet(image_packet.target()).unwrap();
+        let ray = PresentedRay3d::from_target_pixel(rtt, rtt.views()[0].id, points[0]).unwrap();
+        assert_eq!(
+            output.images[0].1.presentation_stamp(),
+            Some(ray.presentation)
+        );
+        let mut state = SystemState::<RayPickQuery3d>::new(world);
+        let query = state.get(world).unwrap();
+        let cast = |ray| query.cast_presented(ray, RayPick3d::default(), RenderLayers::DEFAULT);
+        assert_eq!(cast(ray).unwrap().entity, model);
+        assert_eq!(
+            query
+                .occluder_distance(ray, RenderLayers::DEFAULT)
+                .is_some(),
+            phase != 2
+        );
+        if let Some((older, old_ray)) = &old_image {
+            assert_eq!(older.presentation_stamp(), Some(old_ray.presentation));
+            assert!(old_ray.presentation.submission_id < ray.presentation.submission_id);
+            assert!(cast(*old_ray).is_none());
+            assert!(
+                world
+                    .non_send::<Ui>()
+                    .world_presentation(ui, ray.target, ray.view, old_ray.presentation)
+                    .is_none()
+            );
+        }
+        assert!(
+            world
+                .non_send::<Ui>()
+                .world_presentation(ui, ray.target, ray.view, ray.presentation)
+                .is_some()
+        );
+        old_image = Some((output.images[0].1.clone(), ray));
+        world
+            .resource_mut::<Messages<InputEdge>>()
+            .write_batch(points.into_iter().flat_map(|position| {
+                [
+                    ButtonTransitionPhase::Pressed,
+                    ButtonTransitionPhase::Released,
+                ]
+                .map(|phase| {
+                    InputEdge::new(
+                        InputWindowId::PRIMARY,
+                        InputSeatId::PRIMARY,
+                        InputEdgeKind::PointerButton {
+                            pointer: InputPointerId::PRIMARY,
+                            button: MouseButton::Left,
+                            phase,
+                            position: Some(position),
+                        },
+                    )
+                })
+            }));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        let hits = world.resource::<WorldPointerHits3d>();
+        assert_eq!(hits.get(0).unwrap().1.unwrap().entity, model);
+        assert_eq!(hits.occluder_distance(0).is_some(), phase != 2);
+        assert_eq!(hits.get(2).unwrap().1, None);
+        assert_eq!(hits.occluder_distance(2), None);
+        let actions = world
+            .resource_mut::<Messages<UiActionEvent>>()
+            .drain()
+            .filter_map(|event| event.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            if phase == 2 {
+                &["panel", "panel"][..]
+            } else {
+                &["panel"][..]
+            }
+        );
+        renderer.check_errors().unwrap();
+    }
 }
 
 fn long_vorbis_exceeding_static_clip_limit() -> Vec<u8> {

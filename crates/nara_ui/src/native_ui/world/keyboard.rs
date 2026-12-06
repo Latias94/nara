@@ -1,5 +1,6 @@
 use fret_core::{InputEvent, InputResponse, SeatId, input::KeyCode};
 use nara_input::InputSeatId;
+use nara_render_core::RenderPresentationStamp;
 use nara_window::WindowId;
 
 use crate::{UiId, surface::Surface};
@@ -9,7 +10,7 @@ use super::{ActiveUiSeats, Output, Surfaces};
 pub(super) struct KeyboardBatch<'a, 'w> {
     window: WindowId,
     seat: InputSeatId,
-    world_frame: Option<u64>,
+    world_stamp: Option<RenderPresentationStamp>,
     seats: &'a ActiveUiSeats<'w>,
     screens: &'a [UiId],
 }
@@ -18,14 +19,14 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
     pub(super) fn new(
         window: WindowId,
         seat: InputSeatId,
-        world_frame: Option<u64>,
+        world_stamp: Option<RenderPresentationStamp>,
         seats: &'a ActiveUiSeats<'w>,
         screens: &'a [UiId],
     ) -> Self {
         Self {
             window,
             seat,
-            world_frame,
+            world_stamp,
             seats,
             screens,
         }
@@ -60,13 +61,12 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             targets.push(modal_screen);
             return;
         }
-        if let Some(frame) = self.world_frame
+        if let Some(stamp) = self.world_stamp
             && let Some(id) = surfaces.iter().rev().find_map(|(&id, surface)| {
-                let view = surface.world_focus_view(self.window)?;
                 (eligible(id)
                     && (focused(id, surface) || assigned == Some(id))
                     && surface
-                        .world_mode_for(self.window, frame, view.id)
+                        .world_focus_presentation(self.window, stamp)
                         .is_some())
                 .then_some(id)
             })
@@ -102,7 +102,10 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
-            let world_view = surface.world_focus_view(self.window).map(|view| view.id);
+            let world_view = self
+                .world_stamp
+                .and_then(|stamp| surface.world_focus_presentation(self.window, stamp))
+                .map(|presented| presented.view.id);
             if world_view.is_some() {
                 restore_window_focus(output, id, surface);
             }

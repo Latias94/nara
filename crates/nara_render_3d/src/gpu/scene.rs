@@ -29,6 +29,7 @@ use super::{
     ibl::IblSource,
     instances::InstanceTable,
     lighting::{SceneLights, ViewLights},
+    lod::LodViews,
     reflections::{Environments, Probe, ReflectionExtractor},
     shadows::CASCADE_COUNT,
 };
@@ -142,7 +143,13 @@ impl Background {
 }
 
 impl Scene {
-    pub(super) fn capture(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+    pub(super) fn capture(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        outlines: bool,
+        submission_views: &LodViews,
+    ) {
         self.target.clear();
         self.environments.take();
         self.probes.clear();
@@ -210,7 +217,15 @@ impl Scene {
         if self.views.is_empty() {
             return;
         }
-        if self.instances.sync(world) {
+        let mut target_views = LodViews::default();
+        let views = if submission_views.is_empty() {
+            target_views.capture(world, &[frame], false);
+            self.instances.begin_extraction();
+            &target_views
+        } else {
+            submission_views
+        };
+        if self.instances.sync(world, views) {
             self.outlined = None;
         }
         if outlines {
@@ -223,9 +238,11 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
-            self.target.has_outlines = outlined
-                .keys()
-                .any(|&entity| self.instances.contains(entity));
+            self.target.has_outlines = self
+                .instances
+                .draws
+                .iter()
+                .any(|draw| outlined.contains_key(&draw.entity));
         }
         self.target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
@@ -601,7 +618,7 @@ mod tests {
             InheritedVisibility::VISIBLE,
         ));
         let mut scene = Scene::default();
-        scene.instances.sync(&world);
+        scene.instances.sync(&world, &LodViews::default());
 
         assert!(scene.instances.draws[0].double_sided);
         assert!(!scene.instances.draws[0].reflected);

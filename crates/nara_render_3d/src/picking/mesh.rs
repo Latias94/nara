@@ -1,18 +1,16 @@
-use std::cell::RefCell;
-
 use nara_asset::model::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology};
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
-use nara_ecs::{Component, Entity, Local, Query, SystemParam, With, bevy_ecs::query::Has};
+use nara_ecs::{Component, Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
+use nara_render_core::PresentedRay3d;
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use crate::{Mesh3d, StandardMaterial, lod::LodCulled3d};
+use crate::{LodGroup3d, Mesh3d, StandardMaterial, gpu::presentation::PresentedLodMeshes3d};
 
-/// Opts a visible [`Mesh3d`] into ray picking using its propagated world transform.
-///
-/// Picking reads the current [`GlobalTransform3d`] and requires visible [`InheritedVisibility`].
-/// Both modes use the asset's bind-pose positions, without skinning or morph deformation.
+/// Opts a visible mesh into ray picking. Presented rays use the view's recorded LOD geometry.
+/// Direct world rays use the authored mesh and its propagated world transform.
+/// Both modes use bind-pose positions without skinning or morph deformation.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pickable3d {
     /// Intersects the mesh's local AABB. Normals point outward, and rays starting inside
@@ -31,14 +29,15 @@ type MeshInstance = (
     &'static InheritedVisibility,
     Option<&'static StandardMaterial>,
     Option<&'static RenderLayers>,
-    Has<LodCulled3d>,
+    Has<LodGroup3d>,
 );
 
 #[derive(SystemParam)]
 pub(super) struct MeshPicker<'w, 's> {
     meshes: Query<'w, 's, MeshInstance>,
-    pickable: Query<'w, 's, (Entity, &'static Pickable3d), With<Mesh3d>>,
-    candidates: Local<'s, RefCell<Vec<Candidate>>>,
+    pickable: Query<'w, 's, (Entity, &'static Pickable3d)>,
+    entities: &'w Entities,
+    presented: Option<Res<'w, PresentedLodMeshes3d>>,
 }
 
 #[derive(Clone, Copy)]
@@ -47,76 +46,158 @@ enum Surface {
     Triangles { double_sided: bool },
 }
 
-struct Candidate {
-    entry: f32,
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
     entity: Entity,
+    mesh: &'a MeshAsset,
+    transform: Affine3A,
     surface: Surface,
 }
 
 impl MeshPicker<'_, '_> {
+    pub(super) fn is_current(&self, ray: PresentedRay3d) -> bool {
+        ray.presentation.submission_id.is_none()
+            || self
+                .presented
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.with_view(ray, |_| ()).is_some())
+    }
+
     /// Uses an inclusive limit and orders equal reported distances by entity.
     pub(super) fn cast(
         &self,
         ray: Ray3d,
         max_distance: f32,
         layers: Option<RenderLayers>,
+        presented: Option<PresentedRay3d>,
     ) -> Option<RayPickHit3d> {
-        let meshes = self.pickable.iter().filter_map(|(entity, precision)| {
-            let (_, mesh, global, visibility, _, mesh_layers, lod_culled) =
-                self.meshes.get(entity).ok()?;
-            if !visibility.get()
-                || lod_culled
-                || layers.is_some_and(|view_layers| {
-                    !mesh_layers
-                        .copied()
-                        .unwrap_or_default()
-                        .intersects(view_layers)
-                })
-            {
-                return None;
-            }
-            let surface = match precision {
-                Pickable3d::Bounds => Surface::Bounds,
-                Pickable3d::Triangles => Surface::Triangles { double_sided: true },
-            };
-            Some((entity, mesh, global, surface))
-        });
-        self.closest(ray, max_distance, meshes)
+        self.closest_view(ray, max_distance, layers, presented, false)
     }
 
-    /// Tests opaque bind-pose triangles with the material's face culling, including the default
-    /// material used by the renderer for a bare mesh. Gameplay bounds may enclose empty space.
-    /// Masked and blended materials are skipped because CPU raycasts cannot evaluate fragment
-    /// coverage. A visible solid collider can still occlude a panel through its own shape.
+    /// Tests opaque bind-pose triangles with the material's face culling. Masked and blended
+    /// materials are skipped. A solid collider can independently occlude through its shape.
     pub(super) fn occluder_distance(
         &self,
         ray: Ray3d,
         max_distance: f32,
         layers: RenderLayers,
+        presented: Option<PresentedRay3d>,
     ) -> Option<f32> {
-        let meshes = self.meshes.iter().filter_map(
-            |(entity, mesh, global, visibility, material, mesh_layers, lod_culled)| {
-                let material = material.map(|material| material.0.descriptor());
+        self.closest_view(ray, max_distance, Some(layers), presented, true)
+            .map(|hit| hit.distance)
+    }
+
+    fn closest_view(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        layers: Option<RenderLayers>,
+        presented_ray: Option<PresentedRay3d>,
+        depth: bool,
+    ) -> Option<RayPickHit3d> {
+        if let Some(ray_info) = presented_ray
+            && let Some(presented) = &self.presented
+            && let Some(hit) = presented.with_view(ray_info, |view| {
+                let authored = self
+                    .authored(layers, depth, true)
+                    .filter(|draw| !view.groups.contains(&draw.entity));
+                let lods = view.draws.iter().filter_map(|draw| {
+                    if !self.entities.contains(draw.entity)
+                        || !draw.covers_pixel(ray_info.raster_position)
+                    {
+                        return None;
+                    }
+                    Some(Candidate {
+                        entity: draw.entity,
+                        mesh: &draw.mesh,
+                        transform: draw.transform,
+                        surface: self.surface(
+                            draw.entity,
+                            depth,
+                            draw.alpha,
+                            draw.double_sided,
+                            true,
+                        )?,
+                    })
+                });
+                self.closest(ray, max_distance, authored.chain(lods))
+            })
+        {
+            return hit;
+        }
+        // A retired GPU stamp cannot query newer geometry for the same view.
+        if presented_ray.is_some_and(|ray| ray.presentation.submission_id.is_some())
+            && self.presented.is_some()
+        {
+            return None;
+        }
+        self.closest(
+            ray,
+            max_distance,
+            self.authored(layers, depth, presented_ray.is_some()),
+        )
+    }
+
+    fn authored(
+        &self,
+        layers: Option<RenderLayers>,
+        depth: bool,
+        skip_lod: bool,
+    ) -> impl Iterator<Item = Candidate<'_>> {
+        self.meshes.iter().filter_map(
+            move |(entity, mesh, global, visibility, material, mesh_layers, lod)| {
                 if !visibility.get()
-                    || lod_culled
-                    || !mesh_layers.copied().unwrap_or_default().intersects(layers)
-                    || material.is_some_and(|desc| desc.alpha_mode != MaterialAlphaMode::Opaque)
+                    || (lod && skip_lod)
+                    || layers.is_some_and(|layers| {
+                        !mesh_layers.copied().unwrap_or_default().intersects(layers)
+                    })
                 {
                     return None;
                 }
-                let double_sided = material.is_some_and(|desc| desc.double_sided);
-                Some((entity, mesh, global, Surface::Triangles { double_sided }))
+                let material = material.map(|material| material.0.descriptor());
+                let surface = self.surface(
+                    entity,
+                    depth,
+                    material.map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                    material.is_some_and(|material| material.double_sided),
+                    false,
+                )?;
+                Some(Candidate {
+                    entity,
+                    mesh: &mesh.0,
+                    transform: global.affine(),
+                    surface,
+                })
             },
-        );
-        self.closest(ray, max_distance, meshes)
-            .map(|hit| hit.distance)
+        )
+    }
+
+    fn surface(
+        &self,
+        entity: Entity,
+        depth: bool,
+        alpha: MaterialAlphaMode,
+        double_sided: bool,
+        presented: bool,
+    ) -> Option<Surface> {
+        if depth {
+            return (alpha == MaterialAlphaMode::Opaque)
+                .then_some(Surface::Triangles { double_sided });
+        }
+        let (_, precision) = self.pickable.get(entity).ok()?;
+        Some(match precision {
+            Pickable3d::Bounds => Surface::Bounds,
+            Pickable3d::Triangles => Surface::Triangles {
+                double_sided: !presented || double_sided,
+            },
+        })
     }
 
     fn closest<'a>(
         &self,
         ray: Ray3d,
         max_distance: f32,
-        meshes: impl Iterator<Item = (Entity, &'a Mesh3d, &'a GlobalTransform3d, Surface)>,
+        meshes: impl Iterator<Item = Candidate<'a>>,
     ) -> Option<RayPickHit3d> {
         if !max_distance.is_finite() || max_distance < 0.0 {
             return None;
@@ -124,54 +205,44 @@ impl MeshPicker<'_, '_> {
         let origin = ray.origin().as_dvec3().to_array();
         let direction = ray.direction().as_dvec3().to_array();
         let limit = f64::from(max_distance.next_up());
-        let mut candidates = self.candidates.borrow_mut();
-        candidates.clear();
-        candidates.extend(meshes.filter_map(|(entity, mesh, global, surface)| {
-            if matches!(surface, Surface::Triangles { .. })
-                && mesh.0.topology() != MeshTopology::TriangleList
-            {
-                return None;
-            }
-            let entry = match mesh.0.bounds().transformed(global.affine()) {
-                Some(bounds) => intersect_bounds(bounds, origin, direction, limit)?
-                    .enter
-                    .0
-                    .max(0.0) as f32,
-                // An enclosing world AABB may overflow even when part of the mesh is reachable.
-                None => 0.0,
-            };
-            Some(Candidate {
-                entry,
-                entity,
-                surface,
-            })
-        }));
-        candidates
-            .sort_unstable_by(|a, b| a.entry.total_cmp(&b.entry).then(a.entity.cmp(&b.entity)));
-
         let mut closest: Option<RayPickHit3d> = None;
-        for candidate in &*candidates {
-            let limit = closest.map_or(max_distance, |hit| hit.distance);
-            if candidate.entry > limit {
-                break;
-            }
-            let Ok((_, mesh, global, _, _, _, _)) = self.meshes.get(candidate.entity) else {
+        for candidate in meshes {
+            if matches!(candidate.surface, Surface::Triangles { .. })
+                && candidate.mesh.topology() != MeshTopology::TriangleList
+            {
                 continue;
-            };
+            }
+            let distance = closest.map_or(max_distance, |hit| hit.distance);
+            if candidate
+                .mesh
+                .bounds()
+                .transformed(candidate.transform)
+                .is_some_and(|bounds| {
+                    intersect_bounds(
+                        bounds,
+                        origin,
+                        direction,
+                        limit.min(f64::from(distance.next_up())),
+                    )
+                    .is_none()
+                })
+            {
+                continue;
+            }
             let Some(hit) = cast_mesh(
                 candidate.entity,
-                &mesh.0,
+                candidate.mesh,
                 candidate.surface,
-                global.affine(),
+                candidate.transform,
                 ray,
-                limit,
+                distance,
             ) else {
                 continue;
             };
-            if closest.as_ref().is_none_or(|best_hit| {
+            if closest.is_none_or(|best| {
                 hit.distance
-                    .total_cmp(&best_hit.distance)
-                    .then_with(|| hit.entity.cmp(&best_hit.entity))
+                    .total_cmp(&best.distance)
+                    .then(hit.entity.cmp(&best.entity))
                     .is_lt()
             }) {
                 closest = Some(hit);

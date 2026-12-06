@@ -31,7 +31,7 @@ fn propagate(world: &mut World) {
 
 fn refresh(table: &mut InstanceTable, world: &World) -> Vec<usize> {
     table.begin_extraction();
-    assert!(table.sync(world));
+    assert!(table.sync(world, &LodViews::default()));
     std::mem::take(&mut table.dirty).into_iter().collect()
 }
 
@@ -50,13 +50,13 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     propagate(&mut world);
     let mut table = InstanceTable::default();
     assert_eq!(refresh(&mut table, &world), [0, 1, 2]);
-    assert!(!table.sync(&world));
+    assert!(!table.sync(&world, &LodViews::default()));
     assert!(refresh(&mut table, &world).is_empty());
 
     world.despawn(first);
     assert_eq!(refresh(&mut table, &world), [0]);
-    assert_eq!(table.slots[&last], 0);
-    assert_eq!(table.slots[&middle], 1);
+    assert_eq!(table.authored_slot(last).unwrap(), 0);
+    assert_eq!(table.authored_slot(middle).unwrap(), 1);
     let mut query = world.query::<(Entity, &Mesh3d)>();
     let query_order: Vec<_> = query.iter(&world).map(|(entity, _)| entity).collect();
     assert_eq!(
@@ -70,13 +70,13 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
 
     world.entity_mut(last).insert(InheritedVisibility::HIDDEN);
     assert_eq!(refresh(&mut table, &world), [0]);
-    assert_eq!(table.slots[&middle], 0);
+    assert_eq!(table.authored_slot(middle).unwrap(), 0);
     world.entity_mut(last).insert(InheritedVisibility::VISIBLE);
     assert_eq!(refresh(&mut table, &world), [1]);
     world.get_mut::<Transform3d>(last).unwrap().scale = Vec3::ZERO;
     propagate(&mut world);
     assert!(refresh(&mut table, &world).is_empty());
-    assert!(!table.contains(last));
+    assert!(table.authored_slot(last).is_none());
 
     let world_id = table.world();
     let mut other = World::new();
@@ -115,7 +115,7 @@ fn bulk_material_replacement_reuses_slots_and_compacts_remaining_holes() {
     assert_eq!(table.materials.keys.len(), 65);
     assert!(table.materials.free.is_empty());
     assert!(table.materials.entries.iter().all(Option::is_some));
-    let moved = table.draws[table.slots[&survivor]].material;
+    let moved = table.draws[table.authored_slot(survivor).unwrap()].material;
     assert_eq!(moved, 64);
     assert_eq!(
         bytemuck::bytes_of(&table.materials.surfaces[moved]),
@@ -289,7 +289,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
         .id();
     let mut table = InstanceTable::default();
     refresh(&mut table, &world);
-    let slot = table.slots[&entity];
+    let slot = table.authored_slot(entity).unwrap();
     let initial_bounds = table.draws[slot].bounds.unwrap();
     assert!(refresh(&mut table, &world).is_empty());
 

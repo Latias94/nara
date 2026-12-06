@@ -50,7 +50,7 @@ fn cast(world: &mut World, ray: Ray3d, max_distance: f32) -> Option<RayPickHit3d
     SystemState::<MeshPicker>::new(world)
         .get(world)
         .unwrap()
-        .cast(ray, max_distance, None)
+        .cast(ray, max_distance, None, None)
 }
 
 fn forward(origin: Vec3) -> Ray3d {
@@ -100,13 +100,17 @@ fn closest_then_entity_order_is_independent_of_archetype_order() {
         picker
             .get(&world)
             .unwrap()
-            .cast(ray, 10.0, None)
+            .cast(ray, 10.0, None, None)
             .unwrap()
             .entity,
         expected
     );
     world.entity_mut(expected).insert(Visibility::Visible);
-    let hit = picker.get(&world).unwrap().cast(ray, 10.0, None).unwrap();
+    let hit = picker
+        .get(&world)
+        .unwrap()
+        .cast(ray, 10.0, None, None)
+        .unwrap();
     assert_eq!(hit.entity, expected);
     assert_eq!(hit.distance, 2.0);
 }
@@ -337,9 +341,9 @@ fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     let ray = Ray3d::new(Vec3::new(0.75, 0.75, 3.0), Vec3::NEG_Z).unwrap();
     let mut state = SystemState::<MeshPicker>::new(&mut world);
     let picker = state.get(&world).unwrap();
-    assert_eq!(picker.cast(ray, 4.0, None).unwrap().entity, bounds);
+    assert_eq!(picker.cast(ray, 4.0, None, None).unwrap().entity, bounds);
     assert_eq!(
-        picker.occluder_distance(ray, 4.0, RenderLayers::DEFAULT),
+        picker.occluder_distance(ray, 4.0, RenderLayers::DEFAULT, None),
         Some(3.0)
     );
 }
@@ -362,14 +366,14 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
     let mut state = SystemState::<MeshPicker>::new(&mut world);
     let ray = forward(Vec3::ZERO);
     let picker = state.get(&world).unwrap();
-    assert_eq!(picker.cast(ray, 1.0, None).unwrap().entity, entity);
+    assert_eq!(picker.cast(ray, 1.0, None, None).unwrap().entity, entity);
     assert_eq!(
-        picker.occluder_distance(ray, 1.0, RenderLayers::DEFAULT),
+        picker.occluder_distance(ray, 1.0, RenderLayers::DEFAULT, None),
         None
     );
     let front = Ray3d::new(Vec3::Z * 2.0, Vec3::NEG_Z).unwrap();
     assert_eq!(
-        picker.occluder_distance(front, 1.0, RenderLayers::DEFAULT),
+        picker.occluder_distance(front, 1.0, RenderLayers::DEFAULT, None),
         Some(1.0)
     );
 
@@ -384,7 +388,7 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
         state
             .get(&world)
             .unwrap()
-            .occluder_distance(ray, 1.0, RenderLayers::DEFAULT),
+            .occluder_distance(ray, 1.0, RenderLayers::DEFAULT, None),
         Some(1.0)
     );
 }

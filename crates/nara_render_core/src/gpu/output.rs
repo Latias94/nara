@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::Extent2d;
+use crate::{Extent2d, RenderPresentationStamp};
 
 use super::{GpuSubmission, RenderTargetView, WgpuRenderError, texture_cache::TextureLease};
 
@@ -9,7 +9,13 @@ use super::{GpuSubmission, RenderTargetView, WgpuRenderError, texture_cache::Tex
 /// The producer retains its lease through verified completion. Pass the output to
 /// [`super::GpuContext::submit`] when submitting a consumer on the same device.
 #[derive(Clone, Debug)]
-pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<GpuSubmission>>);
+pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<ImageProduction>>);
+
+#[derive(Debug)]
+struct ImageProduction {
+    ticket: GpuSubmission,
+    stamp: RenderPresentationStamp,
+}
 
 impl WgpuImageOutput {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -35,12 +41,20 @@ impl WgpuImageOutput {
     }
 
     pub fn producer(&self) -> Option<&GpuSubmission> {
-        self.1.get()
+        Some(&self.1.get()?.ticket)
     }
 
-    pub(super) fn mark_produced(&self, submission: &GpuSubmission) {
+    /// Identifies the exact rendering held by this lease for presented input queries.
+    pub fn presentation_stamp(&self) -> Option<RenderPresentationStamp> {
+        Some(self.1.get()?.stamp)
+    }
+
+    pub(super) fn mark_produced(&self, ticket: &GpuSubmission, stamp: RenderPresentationStamp) {
         self.1
-            .set(submission.clone())
+            .set(ImageProduction {
+                ticket: ticket.clone(),
+                stamp,
+            })
             .expect("image submitted twice");
     }
 

@@ -8,29 +8,29 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     AssetServer, Assets, Handle,
     image::ImageAsset,
-    model::{Material3dAsset, MeshTopology},
+    model::{Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_ecs::{
-    Entity, World,
+    Entity, Ref, World,
     bevy_ecs::{
         change_detection::{DetectChanges, Tick},
-        entity::EntityHashMap,
         world::{EntityRef, WorldId},
     },
 };
-use nara_render_core::RenderImage2d;
+use nara_render_core::{RenderImage2d, RenderViewId};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{
-    BaseColorRenderImage, Material3d, Mesh3d, MeshSkin3d, NotShadowCaster, NotShadowReceiver,
-    SkinnedMesh, StandardMaterial, lod::LodCulled3d, model_scene::ModelMorphWeights,
+    BaseColorRenderImage, LodGroup3d, Material3d, Mesh3d, MeshSkin3d, NotShadowCaster,
+    NotShadowReceiver, SkinnedMesh, StandardMaterial, model_scene::ModelMorphWeights,
     vfx::NotDecalReceiver,
 };
 
 use super::{
     CachedQuery,
+    lod::{DrawRequest, LodFrame, LodViews, Variant},
     material::{Alpha, MaterialImages, SurfaceData},
     mesh::MeshKey,
     morph::MorphFrame,
@@ -50,6 +50,12 @@ type MeshQuery = (
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
 );
+type LodQuery = (
+    EntityRef<'static>,
+    Ref<'static, LodGroup3d>,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -60,10 +66,16 @@ pub(super) struct DrawData {
     pub(super) skin_count: u32,
     surface_index: u32,
     flags: u32,
+    // The fourth lane stores the signed LOD dither threshold.
     morph: [u32; 4],
 }
 
 impl DrawData {
+    #[cfg(feature = "interaction")]
+    pub(super) fn lod_fade(self) -> f32 {
+        f32::from_bits(self.morph[3])
+    }
+
     fn from_transform(transform: &GlobalTransform3d) -> Option<Self> {
         let model = transform.matrix();
         let determinant = model.determinant();
@@ -80,8 +92,14 @@ impl DrawData {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct InstanceKey(Entity, Variant);
+
 pub(super) struct Draw {
     pub(super) entity: Entity,
+    variant: Variant,
+    pub(super) lod_group: bool,
+    pub(super) dithered: bool,
     pub(super) order: usize,
     pub(super) mesh: MeshKey,
     pub(super) material: usize,
@@ -92,8 +110,18 @@ pub(super) struct Draw {
     pub(super) layers: RenderLayers,
     pub(super) no_shadow_caster: bool,
     pub(super) no_decal_receiver: bool,
-    transform: Affine3A,
+    pub(super) transform: Affine3A,
     uncertain_winding: bool,
+}
+
+struct DrawSource<'a> {
+    entity: EntityRef<'a>,
+    mesh: &'a Arc<MeshAsset>,
+    transform: &'a GlobalTransform3d,
+    layers: RenderLayers,
+    request: DrawRequest,
+    lod_group: bool,
+    override_material: Option<&'a StandardMaterial>,
 }
 
 #[derive(Default)]
@@ -101,7 +129,9 @@ pub(super) struct InstanceTable {
     stamp: Option<(WorldId, Tick)>,
     synced: bool,
     meshes: CachedQuery<MeshQuery>,
-    slots: EntityHashMap<usize>,
+    lod_groups: CachedQuery<LodQuery>,
+    slots: HashMap<InstanceKey, usize>,
+    pub(super) lods: LodFrame,
     pub(super) draws: Vec<Draw>,
     pub(super) data: Vec<DrawData>,
     pub(super) order: Vec<usize>,
@@ -109,7 +139,7 @@ pub(super) struct InstanceTable {
     pub(super) materials: MaterialTable,
     pub(super) joints: Vec<Matrix>,
     pub(super) morph: MorphFrame,
-    material_edits: Vec<usize>,
+    material_edits: Vec<(usize, Option<StandardMaterial>)>,
     deformed_meshes: HashSet<MeshKey>,
     skin_palette: Vec<Mat4>,
     skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
@@ -125,11 +155,26 @@ impl InstanceTable {
         self.stamp.map(|(world, _)| world)
     }
 
-    pub(super) fn contains(&self, entity: Entity) -> bool {
-        self.slots.contains_key(&entity)
+    pub(super) fn take_history(&mut self) -> Self {
+        Self {
+            stamp: self.stamp,
+            lods: std::mem::take(&mut self.lods),
+            ..Self::default()
+        }
     }
 
-    pub(super) fn sync(&mut self, world: &World) -> bool {
+    pub(super) fn shows(&self, view: RenderViewId, draw: &Draw) -> bool {
+        !draw.lod_group || self.lods.shows(view, draw.entity, draw.variant)
+    }
+
+    #[cfg(test)]
+    fn authored_slot(&self, entity: Entity) -> Option<usize> {
+        self.slots
+            .get(&InstanceKey(entity, Variant::Authored))
+            .copied()
+    }
+
+    pub(super) fn sync(&mut self, world: &World, views: &LodViews) -> bool {
         let now = world.read_change_tick();
         let stamp = (world.id(), now);
         if self.synced && self.stamp == Some(stamp) {
@@ -141,10 +186,17 @@ impl InstanceTable {
         let since = self.stamp.replace(stamp).map(|(_, tick)| tick);
         // Extraction mutates the instance table while iterating the retained query.
         let mut meshes = std::mem::take(&mut self.meshes);
-        let result = self.extract(world, since, &mut meshes);
+        let mut lod_groups = std::mem::take(&mut self.lod_groups);
+        let result = self.extract(world, since, &mut meshes, &mut lod_groups, views);
         if result.is_err() || self.draws.is_empty() {
+            let lods = if result.is_ok() {
+                std::mem::take(&mut self.lods)
+            } else {
+                LodFrame::default()
+            };
             *self = Self {
                 stamp: Some(stamp),
+                lods,
                 capacity_error: result.err(),
                 ..Self::default()
             };
@@ -152,6 +204,7 @@ impl InstanceTable {
             self.capacity_error = None;
         }
         self.meshes = meshes;
+        self.lod_groups = lod_groups;
         self.synced = true;
         true
     }
@@ -161,8 +214,9 @@ impl InstanceTable {
         world: &World,
         since: Option<Tick>,
         meshes: &mut CachedQuery<MeshQuery>,
+        lod_groups: &mut CachedQuery<LodQuery>,
+        views: &LodViews,
     ) -> Result<(), &'static str> {
-        const CAPACITY: &str = "3D draw buffer";
         self.order.clear();
         self.material_edits.clear();
         self.joints.clear();
@@ -171,116 +225,53 @@ impl InstanceTable {
         self.materials.refresh_images(world, since);
 
         for (entity, mesh, transform, visibility) in meshes.iter(world) {
-            if !visibility.get() || entity.contains::<LodCulled3d>() {
+            if visibility.get() && !entity.contains::<LodGroup3d>() {
+                self.extract_draw(
+                    world,
+                    DrawSource {
+                        entity,
+                        mesh: &mesh.0,
+                        transform,
+                        layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                        request: DrawRequest::AUTHORED,
+                        lod_group: false,
+                        override_material: None,
+                    },
+                )?;
+            }
+        }
+        let mut lods = std::mem::take(&mut self.lods);
+        lods.begin();
+        for (entity, group, transform, visibility) in lod_groups.iter(world) {
+            if !visibility.get() {
                 continue;
             }
             let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
-            let no_shadow_caster = entity.contains::<NotShadowCaster>();
-            let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
-            let no_decal_receiver = entity.contains::<NotDecalReceiver>();
-            let slot = self.slots.get(&entity.id()).copied();
-            let previous = slot.map(|slot| &self.draws[slot]);
-            let transform_changed =
-                previous.is_none_or(|draw| draw.transform != transform.affine());
-            let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, &mesh.0));
-            let geometry_changed = transform_changed || mesh_changed;
-            let deformed =
-                mesh.0.attributes().skin.is_some() || !mesh.0.default_morph_weights().is_empty();
-            let material = MaterialInputs::get(entity);
-            let material_changed = previous
-                .is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
-            self.order.try_reserve(1).map_err(|_| CAPACITY)?;
-            let order = self.order.len();
-            if let Some(slot) = slot
-                && !geometry_changed
-                && !deformed
-                && !material_changed
-            {
-                let draw = &mut self.draws[slot];
-                draw.order = order;
-                draw.layers = layers;
-                draw.no_shadow_caster = no_shadow_caster;
-                draw.no_decal_receiver = no_decal_receiver;
-                let flags = &mut self.data[slot].flags;
-                if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
-                    *flags ^= NO_SHADOW_RECEIVER;
-                    self.dirty.insert(slot);
+            let authored = entity.get::<Mesh3d>();
+            lods.prepare_group(world, views, entity, group, transform, layers);
+            for &request in lods.requests() {
+                let selected = lods.draw(request.variant);
+                if let Some(mesh) = selected
+                    .map(|draw| &draw.mesh)
+                    .or_else(|| authored.map(|mesh| &mesh.0))
+                {
+                    self.extract_draw(
+                        world,
+                        DrawSource {
+                            entity,
+                            mesh,
+                            transform,
+                            layers,
+                            request,
+                            lod_group: true,
+                            override_material: selected.and_then(|draw| draw.material.as_ref()),
+                        },
+                    )?;
                 }
-                self.order.push(slot);
-                continue;
             }
-
-            let previous_data = slot.map(|slot| self.data[slot]);
-            let data = if transform_changed {
-                DrawData::from_transform(transform)
-            } else {
-                previous_data
-            };
-            let Some(mut data) = data else { continue };
-            data.surface_index = previous_data.map_or(0, |data| data.surface_index);
-            let mesh = MeshKey(Arc::clone(&mesh.0));
-            let (bounds, uncertain_winding) = if deformed {
-                self.deform(world, entity, &mesh, transform.affine(), &mut data)?
-            } else if geometry_changed {
-                data.skin_offset = 0;
-                data.skin_count = 0;
-                data.morph = [0; 4];
-                data.flags &= REFLECTED_TRANSFORM;
-                (mesh.0.bounds().transformed(transform.affine()), false)
-            } else {
-                let draw = &self.draws[slot.expect("retained geometry")];
-                (draw.bounds, draw.uncertain_winding)
-            };
-            let (material, double_sided) = if material_changed {
-                if let Some(slot) = slot {
-                    self.materials.release(self.draws[slot].material);
-                }
-                self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
-                self.material_edits.push(order);
-                (0, false)
-            } else {
-                let material = self.draws[slot.expect("retained material")].material;
-                (material, self.materials.get(material).double_sided)
-            };
-            let reflected =
-                (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-            data.flags = (data.flags & !NO_SHADOW_RECEIVER)
-                | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
-            let draw = Draw {
-                entity: entity.id(),
-                order,
-                mesh,
-                material,
-                bounds,
-                center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
-                reflected,
-                double_sided: double_sided || uncertain_winding,
-                layers,
-                no_shadow_caster,
-                no_decal_receiver,
-                transform: transform.affine(),
-                uncertain_winding,
-            };
-            let slot = if let Some(slot) = slot {
-                self.draws[slot] = draw;
-                if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
-                    self.data[slot] = data;
-                    self.dirty.insert(slot);
-                }
-                slot
-            } else {
-                self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
-                self.data.try_reserve(1).map_err(|_| CAPACITY)?;
-                self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
-                let slot = self.draws.len();
-                self.slots.insert(draw.entity, slot);
-                self.draws.push(draw);
-                self.data.push(data);
-                self.dirty.insert(slot);
-                slot
-            };
-            self.order.push(slot);
         }
+        lods.finish(views);
+        self.lods = lods;
 
         for slot in (0..self.draws.len()).rev() {
             if self.order.get(self.draws[slot].order) != Some(&slot) {
@@ -295,10 +286,140 @@ impl InstanceTable {
         Ok(())
     }
 
+    fn extract_draw(&mut self, world: &World, source: DrawSource<'_>) -> Result<(), &'static str> {
+        const CAPACITY: &str = "3D draw buffer";
+        let DrawSource {
+            entity,
+            mesh,
+            transform,
+            layers,
+            request,
+            lod_group,
+            override_material,
+        } = source;
+        let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
+        let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
+        let no_decal_receiver = entity.contains::<NotDecalReceiver>();
+        let key = InstanceKey(entity.id(), request.variant);
+        let slot = self.slots.get(&key).copied();
+        let previous = slot.map(|slot| &self.draws[slot]);
+        let transform_changed = previous.is_none_or(|draw| draw.transform != transform.affine());
+        let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, mesh));
+        let geometry_changed = transform_changed || mesh_changed;
+        let deformed = mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty();
+        let material = MaterialInputs::get(entity, override_material);
+        let material_changed =
+            previous.is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
+        self.order.try_reserve(1).map_err(|_| CAPACITY)?;
+        let order = self.order.len();
+        if let Some(slot) = slot
+            && !geometry_changed
+            && !deformed
+            && !material_changed
+        {
+            let draw = &mut self.draws[slot];
+            draw.order = order;
+            draw.lod_group = lod_group;
+            draw.dithered = request.fade != 0.0;
+            draw.layers = layers;
+            draw.no_shadow_caster = no_shadow_caster;
+            draw.no_decal_receiver = no_decal_receiver;
+            let flags = &mut self.data[slot].flags;
+            if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
+                *flags ^= NO_SHADOW_RECEIVER;
+                self.dirty.insert(slot);
+            }
+            let fade = request.fade.to_bits();
+            if self.data[slot].morph[3] != fade {
+                self.data[slot].morph[3] = fade;
+                self.dirty.insert(slot);
+            }
+            self.order.push(slot);
+            return Ok(());
+        }
+
+        let previous_data = slot.map(|slot| self.data[slot]);
+        let data = if transform_changed {
+            DrawData::from_transform(transform)
+        } else {
+            previous_data
+        };
+        let Some(mut data) = data else { return Ok(()) };
+        data.surface_index = previous_data.map_or(0, |data| data.surface_index);
+        let mesh = MeshKey(Arc::clone(mesh));
+        let (bounds, uncertain_winding) = if deformed {
+            self.deform(world, entity, &mesh, transform.affine(), &mut data)?
+        } else if geometry_changed {
+            data.skin_offset = 0;
+            data.skin_count = 0;
+            data.morph = [0; 4];
+            data.flags &= REFLECTED_TRANSFORM;
+            (mesh.0.bounds().transformed(transform.affine()), false)
+        } else {
+            let draw = &self.draws[slot.expect("retained geometry")];
+            (draw.bounds, draw.uncertain_winding)
+        };
+        let (material, double_sided) = if material_changed {
+            if let Some(slot) = slot {
+                self.materials.release(self.draws[slot].material);
+            }
+            self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.material_edits
+                .push((order, override_material.cloned()));
+            (0, false)
+        } else {
+            let material = self.draws[slot.expect("retained material")].material;
+            (material, self.materials.get(material).double_sided)
+        };
+        data.morph[3] = request.fade.to_bits();
+        let reflected =
+            (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
+        data.flags = (data.flags & !NO_SHADOW_RECEIVER)
+            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+        let draw = Draw {
+            entity: entity.id(),
+            variant: request.variant,
+            lod_group,
+            dithered: request.fade != 0.0,
+            order,
+            mesh,
+            material,
+            bounds,
+            center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
+            reflected,
+            double_sided: double_sided || uncertain_winding,
+            layers,
+            no_shadow_caster,
+            no_decal_receiver,
+            transform: transform.affine(),
+            uncertain_winding,
+        };
+        let slot = if let Some(slot) = slot {
+            self.draws[slot] = draw;
+            if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
+                self.data[slot] = data;
+                self.dirty.insert(slot);
+            }
+            slot
+        } else {
+            self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.data.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
+            let slot = self.draws.len();
+            self.slots.insert(key, slot);
+            self.draws.push(draw);
+            self.data.push(data);
+            self.dirty.insert(slot);
+            slot
+        };
+        self.order.push(slot);
+        Ok(())
+    }
+
     fn finish_materials(&mut self, world: &World) -> Result<(), &'static str> {
-        for &order in &self.material_edits {
-            let draw = &mut self.draws[self.order[order]];
-            let inputs = MaterialInputs::get(world.entity(draw.entity));
+        for (order, material) in &self.material_edits {
+            let draw = &mut self.draws[self.order[*order]];
+            let inputs = MaterialInputs::get(world.entity(draw.entity), material.as_ref());
             draw.material = self.materials.acquire(world, inputs)?;
             draw.double_sided =
                 self.materials.get(draw.material).double_sided || draw.uncertain_winding;
@@ -306,7 +427,7 @@ impl InstanceTable {
         let remapped = self.materials.compact();
         if remapped.is_empty() {
             for index in 0..self.material_edits.len() {
-                self.update_surface_index(self.order[self.material_edits[index]])?;
+                self.update_surface_index(self.order[self.material_edits[index].0])?;
             }
         } else {
             for slot in 0..self.draws.len() {
@@ -332,11 +453,13 @@ impl InstanceTable {
     fn remove(&mut self, slot: usize) {
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
-        self.slots.remove(&removed.entity);
+        self.slots
+            .remove(&InstanceKey(removed.entity, removed.variant));
         self.materials.release(removed.material);
         self.dirty.remove(&self.draws.len());
         if let Some(swapped) = self.draws.get(slot) {
-            self.slots.insert(swapped.entity, slot);
+            self.slots
+                .insert(InstanceKey(swapped.entity, swapped.variant), slot);
             self.order[swapped.order] = slot;
             if bytemuck::bytes_of(&removed_data) != bytemuck::bytes_of(&self.data[slot]) {
                 self.dirty.insert(slot);
@@ -440,9 +563,11 @@ struct MaterialInputs<'a> {
 }
 
 impl<'a> MaterialInputs<'a> {
-    fn get(entity: EntityRef<'a>) -> Self {
+    fn get(entity: EntityRef<'a>, override_material: Option<&'a StandardMaterial>) -> Self {
         Self {
-            base: entity.get::<StandardMaterial>().map(|material| &material.0),
+            base: override_material
+                .or_else(|| entity.get::<StandardMaterial>())
+                .map(|material| &material.0),
             image: entity.get::<BaseColorRenderImage>().map(|image| image.0),
             shader: entity.get::<Material3d>(),
         }
@@ -494,6 +619,17 @@ pub(super) struct MaterialTable {
     free: BTreeSet<usize>,
     default: Material3dAsset,
     image_ticks: [Option<Tick>; 2],
+}
+
+impl Material {
+    #[cfg(feature = "interaction")]
+    pub(super) fn alpha_mode(&self) -> nara_asset::model::MaterialAlphaMode {
+        self.source
+            .as_ref()
+            .map_or(nara_asset::model::MaterialAlphaMode::Opaque, |asset| {
+                asset.descriptor().alpha_mode
+            })
+    }
 }
 
 impl MaterialTable {

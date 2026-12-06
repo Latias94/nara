@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 use nara_asset::{AssetPlugin, AssetProductRef};
+use nara_core::{Mat4, Vec3};
 use nara_input::InputPlugin;
-use nara_render_core::{ExtractedView, RenderViewId, ViewMapping3d, ViewportRect};
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewMapping3d, ViewportRect,
+};
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d, Visibility};
 
 use super::*;
@@ -155,6 +158,7 @@ fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
     let ui = app.world().non_send::<Ui>();
     let tree = ui.document(id).unwrap().tree().id();
     assert!(ui.surfaces.borrow()[&id].world.visible);
+    #[cfg(feature = "wgpu")]
     assert!(ui.surfaces.borrow()[&id].world.interactive);
 
     app.world_mut()
@@ -167,6 +171,7 @@ fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
     let ui = app.world().non_send::<Ui>();
     assert_eq!(ui.world_ui_id(entity), Some(id));
     assert!(!ui.surfaces.borrow()[&id].world.visible);
+    #[cfg(feature = "wgpu")]
     assert!(!ui.surfaces.borrow()[&id].world.interactive);
 
     app.world_mut()
@@ -180,6 +185,7 @@ fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
     assert_eq!(ui.world_ui_id(entity), Some(id));
     assert_eq!(ui.document(id).unwrap().tree().id(), tree);
     assert!(ui.surfaces.borrow()[&id].world.visible);
+    #[cfg(feature = "wgpu")]
     assert!(ui.surfaces.borrow()[&id].world.interactive);
     assert!(
         matches!(ui.surface_mode(id), Some(UiSurfaceMode::WorldSpace3d { resolution, .. }) if resolution.width == 120)
@@ -273,23 +279,19 @@ fn discarded_code_first_panels_release_mounts_even_before_the_first_extract() {
 }
 
 #[test]
-fn billboards_follow_the_current_primary_camera_and_keep_position_and_scale() {
+fn billboard_mounts_keep_the_authored_world_pose_during_extraction() {
     let mut app = app();
-    let (sphere, mut spherical) = mount(&mut app);
-    let (cylinder, mut cylindrical) = mount(&mut app);
-    spherical.0.billboard = WorldUiBillboard::Spherical;
-    cylindrical.0.billboard = WorldUiBillboard::CylindricalY;
+    let (id, mut panel) = mount(&mut app);
+    panel.0.billboard = WorldUiBillboard::Spherical;
     let transform = Transform3d {
         translation: Vec3::X,
         scale: Vec3::new(2.0, 3.0, 1.0),
         ..Transform3d::IDENTITY
     };
     let world = app.world_mut().unwrap();
-    world.spawn((spherical, transform));
-    world.spawn((cylindrical, transform));
+    let entity = world.spawn((panel, transform)).id();
     let eye = Vec3::new(4.0, 4.0, 3.0);
     let camera = world.spawn(Transform3d::from_translation(eye)).id();
-    let other = world.spawn(Transform3d::from_translation(Vec3::NEG_X)).id();
     let projection =
         nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1);
     let view = ExtractedView::from_camera(
@@ -297,63 +299,27 @@ fn billboards_follow_the_current_primary_camera_and_keep_position_and_scale() {
         camera,
         RenderTarget::PrimaryWindow,
         ViewportRect::new(0, 0, 100, 100).unwrap(),
-        ViewMapping3d::new(projection).unwrap(),
+        ViewMapping3d::from_camera(Mat4::from_translation(eye), projection).unwrap(),
         1,
         None,
     );
     let mut views = ExtractedViews::default();
-    views.push(ExtractedView {
-        id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: other,
-        target: RenderTarget::Window(WindowId::new(2)),
-        order: 0,
-        ..view
-    });
     views.push(view);
     world.insert_resource(views);
-    let matrix = |app: &App, ui| {
-        let Some(UiSurfaceMode::WorldSpace3d { transform, .. }) =
-            app.world().non_send::<Ui>().surface_mode(ui)
-        else {
-            panic!("missing panel")
-        };
-        transform
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let Some(UiSurfaceMode::WorldSpace3d {
+        transform: mounted, ..
+    }) = world.non_send::<Ui>().surface_mode(id)
+    else {
+        panic!("missing panel")
     };
-
-    app.update_with_delta(Duration::ZERO).unwrap();
-    let spherical = matrix(&app, sphere);
-    let cylindrical = matrix(&app, cylinder);
-    assert!(
-        spherical
-            .z_axis
-            .truncate()
-            .abs_diff_eq(Vec3::new(3.0, 4.0, 3.0).normalize(), 1e-5)
+    assert_eq!(world.get::<Transform3d>(entity), Some(&transform));
+    assert_eq!(
+        world.get::<GlobalTransform3d>(entity).unwrap().matrix(),
+        transform.matrix()
     );
-    assert!(
-        cylindrical
-            .z_axis
-            .truncate()
-            .abs_diff_eq(Vec3::new(3.0, 0.0, 3.0).normalize(), 1e-5)
-    );
-    assert!(
-        cylindrical
-            .y_axis
-            .truncate()
-            .abs_diff_eq(Vec3::Y * 3.0, 1e-5)
-    );
-    for matrix in [spherical, cylindrical] {
-        assert_eq!(matrix.w_axis.truncate(), transform.translation);
-        assert!((matrix.x_axis.length() - 2.0).abs() < 1e-5);
-    }
-
-    app.world_mut()
-        .unwrap()
-        .get_mut::<Transform3d>(camera)
-        .unwrap()
-        .translation = Vec3::NEG_Z + Vec3::X;
-    app.update_with_delta(Duration::ZERO).unwrap();
-    assert_eq!(matrix(&app, sphere).z_axis.truncate(), Vec3::NEG_Z);
-    assert_eq!(matrix(&app, cylinder).z_axis.truncate(), Vec3::NEG_Z);
+    assert_eq!(mounted, transform.matrix());
 }
 
 #[test]

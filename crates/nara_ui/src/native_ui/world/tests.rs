@@ -14,15 +14,16 @@ use nara_input::{
     InputWindowId, KeyCode, KeyboardContext, MouseButton,
 };
 use nara_render_core::{
-    Color, Extent2d, ExtractedView, ExtractedViews, RenderTarget, ViewLoadOp, ViewMapping3d,
-    ViewportRect, WorldInputMapping2d, WorldRayHit3d, build_render_frame_packet_with_world_canvas,
+    Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    ViewLoadOp, ViewMapping3d, ViewportRect, WorldInputMapping2d, WorldRayHit3d,
+    build_render_frame_packet_with_world_canvas, frame::build_render_frame_packet_for_source,
     runtime_integration::publish_presented_world_frame,
 };
 use nara_window::WindowResolution;
 
 use crate::{
     UiActionEvent, UiDocument, UiFrameWork, UiInputSeat, UiPlugin, UiPresentation,
-    surface::WorldUiPresentation,
+    WorldUiPresentation,
 };
 
 use super::*;
@@ -31,6 +32,7 @@ struct Fixture {
     app: App,
     camera: nara_ecs::Entity,
     view: RenderViewId,
+    presentation: RenderPresentationStamp,
     window: Window,
     window_entity: nara_ecs::Entity,
 }
@@ -91,6 +93,7 @@ impl Fixture {
             app,
             camera,
             view,
+            presentation: frame.presentation_stamp(),
             window,
             window_entity,
         }
@@ -131,13 +134,14 @@ impl Fixture {
             work: UiFrameWork::default(),
         });
         if matches!(mode, UiSurfaceMode::WorldSpace3d { .. }) {
-            surface.world_presented.insert(
-                self.window.id,
+            surface.publish_world_view(
+                RenderTarget::Window(self.window.id),
+                self.presentation,
                 WorldUiPresentation {
-                    frame_index: 1,
                     layout_revision: revision,
                     mode,
-                    views: vec![ExtractedView {
+                    work: UiFrameWork::default(),
+                    view: ExtractedView {
                         id: view,
                         camera_entity: self.camera,
                         target: RenderTarget::PrimaryWindow,
@@ -145,8 +149,9 @@ impl Fixture {
                         mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
                         order: 0,
                         load: ViewLoadOp::Load,
-                    }],
+                    },
                 },
+                None,
             );
         }
         ui_id
@@ -243,7 +248,10 @@ impl Fixture {
             camera: self.camera,
             view: self.view,
             frame_index: 1,
+            presentation: self.presentation,
+            target: RenderTarget::Window(self.window.id),
             ray: Ray3d::new(Vec3::Z, Vec3::NEG_Z).unwrap(),
+            raster_position: CENTER,
             far_distance: Some(1.0),
         }
     }
@@ -428,6 +436,98 @@ fn panel_occlusion_is_independent_of_gameplay_hits() {
         queries.set_with_occluder(i, ray, Some(sensor), None);
     }
     assert_eq!(fixture.click(true), ["hidden"]);
+}
+
+#[test]
+fn world_routing_rejects_rays_from_a_different_render_source_or_target() {
+    let mut fixture = Fixture::new();
+    let panel = fixture.mount("panel", panel(0.5, true), fixture.view);
+    let ray = fixture.ray();
+    let wrong_image = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    for (projection, actions) in [
+        (
+            PresentedRay3d {
+                presentation: RenderPresentationStamp {
+                    source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                    ..ray.presentation
+                },
+                ..ray
+            },
+            &[][..],
+        ),
+        (
+            PresentedRay3d {
+                target: wrong_image,
+                ..ray
+            },
+            &[][..],
+        ),
+        (ray, &["panel"][..]),
+    ] {
+        let mut queries = WorldPointerHits3d::default();
+        queries.begin_batch(2);
+        for index in 0..2 {
+            queries.set(index, projection, None);
+        }
+        fixture.app.world_mut().unwrap().insert_resource(queries);
+        assert_eq!(fixture.click(true), actions);
+        assert_eq!(fixture.capture(panel), None);
+    }
+}
+
+#[test]
+fn world_capture_continues_across_frames_of_the_same_render_source() {
+    let mut fixture = Fixture::new();
+    let id = fixture.mount("panel", panel(0.5, true), fixture.view);
+    let target = RenderTarget::Window(fixture.window.id);
+    let geometry = fixture
+        .app
+        .world()
+        .non_send::<Ui>()
+        .world_presentation(id, target, fixture.view, fixture.presentation)
+        .unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        load: ViewLoadOp::Clear(Color::BLACK),
+        ..geometry.view
+    });
+    fixture.send([button(MouseButton::Left, Pressed, CENTER)], false);
+    assert_eq!(fixture.capture(id), Some(PointerButton::Primary));
+
+    let current = fixture.presentation.source_generation;
+    let replacement = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (generation, expected_capture) in
+        [(current, Some(PointerButton::Primary)), (replacement, None)]
+    {
+        let frame = build_render_frame_packet_for_source(
+            generation,
+            2,
+            Some(fixture.window.id),
+            [&fixture.window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let world = fixture.app.world_mut().unwrap();
+        publish_presented_world_frame(world, &frame, Some(WorldInputMapping2d::identity()));
+        world
+            .non_send::<Ui>()
+            .surfaces
+            .borrow_mut()
+            .get_mut(&id)
+            .unwrap()
+            .publish_world_view(target, frame.presentation_stamp(), geometry, None);
+        fixture.tick(16);
+        assert_eq!(fixture.capture(id), expected_capture);
+    }
+    assert!(
+        fixture
+            .send([button(MouseButton::Left, Released, CENTER)], false)
+            .is_empty()
+    );
+    assert_eq!(fixture.click(false), ["panel"]);
 }
 
 #[test]

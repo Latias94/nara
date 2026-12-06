@@ -449,7 +449,10 @@ impl DesktopPresentationDriver {
                 }
                 renderer.check_errors().map_err(desktop_error)?;
                 for (id, extent, present_mode, stamp) in presented {
-                    let (_, packet) = packets[&id];
+                    let (_, input) = packets[&id];
+                    let Some(packet) = output.report.presented_packet(input.target()) else {
+                        continue;
+                    };
                     if handles.current_presentation(id) != Some(stamp) {
                         invalidated.push(id);
                         continue;

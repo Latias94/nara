@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::{RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
+use nara_core::Vec2;
 use nara_render_core::{CapturedRenderTime, ExtractedView, ViewMapping2d};
 
 pub(crate) const VIEW_UNIFORM_BYTES: u64 = crate::material::__STOCK_VIEW_UNIFORM_BYTES as u64;
@@ -11,7 +12,7 @@ const TIME_PERIOD_SECONDS: u64 = 3_600;
 
 /// Compact world-to-clip affine for the tile vertex stage.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct WgpuTileView {
     linear: [f32; 4],
     translation: [f32; 4],
@@ -19,8 +20,15 @@ pub(super) struct WgpuTileView {
 
 impl From<ViewMapping2d> for WgpuTileView {
     fn from(mapping: ViewMapping2d) -> Self {
-        let [[xx, xy, _], [yx, yy, _], [tx, ty, _]] =
+        Self::projecting_translation(mapping, Vec2::ZERO)
+    }
+}
+
+impl WgpuTileView {
+    pub(super) fn projecting_translation(mapping: ViewMapping2d, translation: Vec2) -> Self {
+        let [[xx, xy, _], [yx, yy, _], [_, _, _]] =
             mapping.world_to_clip_matrix().to_cols_array_2d();
+        let [tx, ty] = mapping.world_to_clip(translation).to_array();
         Self {
             linear: [xx, xy, yx, yy],
             translation: [tx, ty, 0.0, 0.0],

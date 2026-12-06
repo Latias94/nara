@@ -31,7 +31,10 @@ pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::{Gpu3dPass, Render3dShared};
-pub use lod::{LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState};
+pub use lod::{
+    LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
+    ShadowLodPolicy,
+};
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
@@ -85,6 +88,8 @@ impl Plugin for Render3dPlugin {
         lod::install(app)?;
         vfx::install(app)?;
         app.init_resource::<ShadowConfig3d>()?;
+        #[cfg(feature = "interaction")]
+        app.init_resource::<gpu::presentation::PresentedLodMeshes3d>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();
         world

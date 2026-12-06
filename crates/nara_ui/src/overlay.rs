@@ -11,22 +11,24 @@ use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUi
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderTarget,
+    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderPresentationStamp, RenderTarget,
     RenderViewId, ViewportRect,
     gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
-    runtime_integration::PresentedDepthPanels,
 };
 use nara_render_data::RenderLayers;
+use nara_scene::spatial::GlobalTransform3d;
 use nara_window::{
     Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeRect, WindowImeState,
     WindowSafeAreaInsets,
 };
 
 use crate::{
-    Ui, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
-    surface::{Surface, WorldUiPresentation},
+    Ui, UiFrameWork, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUiPresentation,
+    surface::Surface,
+    world_ui::{BillboardCamera, billboard_transform},
 };
 
+mod presentation;
 mod resources;
 use resources::RenderResources;
 
@@ -58,15 +60,26 @@ pub(crate) struct FretOverlay {
     gpu: BTreeMap<UiId, SurfaceGpu>,
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
+    pending: Vec<RecordedSurface>,
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
-    view_layers: BTreeMap<RenderViewId, RenderLayers>,
+    prepared_target: Option<(RenderTarget, RenderPresentationStamp)>,
+    cameras: BTreeMap<RenderViewId, ViewCamera>,
 }
 
 struct RecordedSurface {
     id: UiId,
-    presented: UiPresentation,
-    world: Option<(RenderViewId, UiSurfaceMode, u64)>,
+    target: RenderTarget,
+    stamp: RenderPresentationStamp,
+    work: UiFrameWork,
+    world: Option<WorldUiPresentation>,
+    world_input_revision: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ViewCamera {
+    layers: RenderLayers,
+    billboard: Option<BillboardCamera>,
 }
 
 struct SurfaceGpu {
@@ -74,7 +87,7 @@ struct SurfaceGpu {
     renderer: WgpuUiRenderer,
     states: Vec<UiPassState>,
     prepared_targets: usize,
-    frame: Option<(RenderFrameSourceGeneration, u64)>,
+    frame: Option<RenderPresentationStamp>,
     resources: RenderResources,
 }
 
@@ -100,9 +113,11 @@ impl FretOverlay {
             gpu: BTreeMap::new(),
             windows: BTreeSet::new(),
             recorded: Vec::new(),
+            pending: Vec::new(),
             touched: Vec::new(),
             order: Vec::new(),
-            view_layers: BTreeMap::new(),
+            prepared_target: None,
+            cameras: BTreeMap::new(),
         }
     }
 }
@@ -110,15 +125,26 @@ impl FretOverlay {
 impl RenderPass for FretOverlay {
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         if matches!(self.kind, OverlayKind::World) {
-            self.view_layers.clear();
-            self.view_layers.extend(frame.views().iter().map(|view| {
-                (
+            self.prepared_target = Some((
+                frame.target().logical_id(),
+                frame.presentation_stamp().extracted(),
+            ));
+            self.cameras.clear();
+            self.cameras.extend(frame.views().iter().filter_map(|view| {
+                let mapping = view.mapping_3d()?;
+                Some((
                     view.id,
-                    world
-                        .get::<RenderLayers>(view.camera_entity)
-                        .copied()
-                        .unwrap_or_default(),
-                )
+                    ViewCamera {
+                        layers: world
+                            .get::<RenderLayers>(view.camera_entity)
+                            .copied()
+                            .unwrap_or_default(),
+                        billboard: BillboardCamera::from_mapping(
+                            mapping,
+                            world.get::<GlobalTransform3d>(view.camera_entity),
+                        ),
+                    },
+                ))
             }));
         }
     }
@@ -144,29 +170,35 @@ impl RenderPass for FretOverlay {
             if let Some(gpu) = self.gpu.get_mut(&id) {
                 gpu.frame = None;
             }
-            if let Some(surface) = surfaces.get_mut(&id) {
+            if matches!(self.kind, OverlayKind::Screen)
+                && let Some(surface) = surfaces.get_mut(&id)
+            {
                 surface.presented = None;
-                surface.invalidate_world_input();
             }
         }
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let target = context.frame.target();
-        let stamp = (
-            context.frame.source_generation(),
-            context.frame.frame_index(),
-        );
+        let stamp = context.frame.presentation_stamp();
+        let view = context.active_view().copied();
+        let camera = view.and_then(|view| {
+            if self.prepared_target == Some((target.logical_id(), stamp.extracted()))
+                && let Some(&camera) = self.cameras.get(&view.id)
+            {
+                return Some(camera);
+            }
+            // Manually managed destinations may use only the extracted projection.
+            Some(ViewCamera {
+                layers: RenderLayers::DEFAULT,
+                billboard: BillboardCamera::from_mapping(view.mapping_3d()?, None),
+            })
+        });
         let mut surfaces = self.surfaces.borrow_mut();
-        let view_layers = context
-            .active_view()
-            .and_then(|view| self.view_layers.get(&view.id))
-            .copied()
-            .unwrap_or_default();
         self.kind.draw_order(
             &surfaces,
-            context.active_view(),
-            view_layers,
+            view.as_ref(),
+            camera.map_or(RenderLayers::DEFAULT, |camera| camera.layers),
             &mut self.order,
         );
         for entry in &self.order {
@@ -174,7 +206,15 @@ impl RenderPass for FretOverlay {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
-            let Some(draw) = self.kind.project(surface.mode, context)? else {
+            let mut mode = surface.mode;
+            if let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode {
+                *transform = billboard_transform(
+                    *transform,
+                    surface.world.billboard,
+                    camera.and_then(|camera| camera.billboard),
+                );
+            }
+            let Some(draw) = self.kind.project(mode, context)? else {
                 continue;
             };
             self.touched.push(id);
@@ -188,7 +228,7 @@ impl RenderPass for FretOverlay {
             if gpu.device != *context.device {
                 *gpu = SurfaceGpu::new(context.device, context.adapter)?;
             }
-            let elapsed = if gpu.frame != Some(stamp) {
+            let elapsed = if gpu.frame != Some(stamp.extracted()) {
                 context
                     .frame
                     .captured_time()
@@ -210,7 +250,9 @@ impl RenderPass for FretOverlay {
             key = key
                 .with_sample_count(context.target.view.texture().sample_count())
                 .map_err(validation)?;
-            if let Some(patch) = surface.pending_patch.take() {
+            let prepare_layout =
+                gpu.prepared_targets == 0 || matches!(self.kind, OverlayKind::Screen);
+            if prepare_layout && let Some(patch) = surface.pending_patch.take() {
                 match gpu
                     .resources
                     .stage(&gpu.renderer, context, key, &patch.resources)
@@ -245,13 +287,13 @@ impl RenderPass for FretOverlay {
                 gpu.resources
                     .apply(&mut gpu.renderer, &mut surface.document, staged);
             }
-            if gpu.prepared_targets == 0 || matches!(self.kind, OverlayKind::Screen) {
+            if prepare_layout {
                 surface
                     .document
                     .prepare_surface(draw.metrics(surface.safe_area_mode), draw.surface, elapsed)
                     .map_err(validation)?;
             }
-            gpu.frame = Some(stamp);
+            gpu.frame = Some(stamp.extracted());
             // A submission can record several views of this layout before the queue submits.
             let slot = gpu.prepared_targets;
             gpu.prepared_targets += 1;
@@ -350,21 +392,19 @@ impl RenderPass for FretOverlay {
                 draw_calls: stats.draw_calls,
                 glyphs: surface.document.draw_list().glyphs().len(),
             };
-            if let RenderFrameTarget::Window(window) = target {
+            if view.is_some() || matches!(target, RenderFrameTarget::Window(_)) {
                 self.recorded.push(RecordedSurface {
                     id,
-                    presented: UiPresentation {
-                        window: window.id,
-                        frame_index: stamp.1,
+                    target: target.logical_id(),
+                    stamp,
+                    work: surface.work,
+                    world: view.map(|view| WorldUiPresentation {
+                        view,
+                        mode,
                         work: surface.work,
-                    },
-                    world: if matches!(self.kind, OverlayKind::World) && surface.world.interactive {
-                        context.active_view().map(|view| {
-                            (view.id, surface.mode, surface.document.prepared_revision())
-                        })
-                    } else {
-                        None
-                    },
+                        layout_revision: surface.document.prepared_revision(),
+                    }),
+                    world_input_revision: surface.world_input_revision,
                 });
             }
         }
@@ -378,155 +418,15 @@ impl RenderPass for FretOverlay {
     fn clear_caches(&mut self) {
         self.gpu.clear();
         self.abort_frame();
-    }
-}
-
-impl RenderPresentationHook for FretOverlay {
-    fn on_presented(
-        &mut self,
-        world: &mut World,
-        frame: &RenderFramePacket,
-    ) -> Result<(), WgpuRenderError> {
-        let RenderFrameTarget::Window(window) = frame.target() else {
-            return Ok(());
-        };
-        self.windows.insert(window.id);
-        let mut surfaces = self.surfaces.borrow_mut();
-        for surface in surfaces
-            .values_mut()
-            .filter(|surface| self.kind.owns(surface.mode))
-        {
-            if surface
-                .presented
-                .is_some_and(|previous| previous.window == window.id)
-            {
-                surface.presented = None;
-            }
-            if matches!(self.kind, OverlayKind::Screen) && surface.screen_owner == Some(window.id) {
-                surface.screen_owner = None;
-            }
-            if let Some(previous) = surface.world_presented.get_mut(&window.id) {
-                previous.views.clear();
-            }
-        }
-        self.recorded.retain(|record| {
-            let presented = record.presented;
-            if presented.window != window.id || presented.frame_index != frame.frame_index() {
-                return true;
-            }
-            if let Some(surface) = surfaces.get_mut(&record.id)
-                && self.kind.owns(surface.mode)
-                && record.world.is_none_or(|(_, mode, revision)| {
-                    mode == surface.mode && revision == surface.document.prepared_revision()
-                })
-            {
-                surface.presented = Some(presented);
-                if matches!(self.kind, OverlayKind::Screen) {
-                    surface.screen_owner = Some(window.id);
-                }
-                if let Some((view, mode, layout_revision)) = record.world
-                    && let Some(view) = frame.views().iter().find(|candidate| candidate.id == view)
-                {
-                    let current = surface.world_presented.entry(window.id).or_insert_with(|| {
-                        WorldUiPresentation {
-                            frame_index: presented.frame_index,
-                            layout_revision,
-                            mode,
-                            views: Vec::new(),
-                        }
-                    });
-                    current.frame_index = presented.frame_index;
-                    current.layout_revision = layout_revision;
-                    current.mode = mode;
-                    current.views.push(*view);
-                }
-            }
-            false
-        });
         if matches!(self.kind, OverlayKind::World) {
-            for surface in surfaces.values_mut() {
-                if surface
-                    .world_presented
-                    .get(&window.id)
-                    .is_some_and(|previous| previous.views.is_empty())
-                {
-                    surface.retire_world_window(window.id);
-                }
-            }
-            let views = surfaces
-                .values()
-                .filter_map(|surface| surface.world_presented.get(&window.id))
-                .filter(|present| {
-                    present.frame_index == frame.frame_index()
-                        && matches!(
-                            present.mode,
-                            UiSurfaceMode::WorldSpace3d {
-                                depth_test: true,
-                                ..
-                            }
-                        )
-                })
-                .flat_map(|present| present.views.iter().map(|view| view.id));
-            PresentedDepthPanels::publish(world, window.id, frame.frame_index(), views);
-        }
-        let ime = window_ime(
-            &mut surfaces,
-            window.id,
-            window.resolution.scale_factor as f32,
-        );
-        set_ime(world, window.id, ime.unwrap_or_default());
-        // Screen hooks run first. Let the world hook settle the cursor after it publishes its views.
-        let has_pointer_surface = surfaces.values().any(|surface| match surface.mode {
-            UiSurfaceMode::ScreenOverlay { .. } => surface
-                .presented
-                .is_some_and(|present| present.window == window.id),
-            UiSurfaceMode::WorldSpace3d { .. } => {
-                matches!(self.kind, OverlayKind::Screen)
-                    || surface.world_presented.contains_key(&window.id)
-            }
-            UiSurfaceMode::Offscreen(_) => false,
-        });
-        if !has_pointer_surface {
-            clear_cursor(world, window.id);
-        }
-        Ok(())
-    }
-
-    fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
-        self.recorded
-            .retain(|record| record.presented.window != window);
-        for surface in self
-            .surfaces
-            .borrow_mut()
-            .values_mut()
-            .filter(|surface| self.kind.owns(surface.mode))
-        {
-            surface.retire_world_window(window);
-            if surface
-                .presented
-                .is_some_and(|previous| previous.window == window)
+            for surface in self
+                .surfaces
+                .borrow_mut()
+                .values_mut()
+                .filter(|surface| self.kind.owns(surface.mode))
             {
                 surface.presented = None;
-            }
-        }
-        match self.kind {
-            OverlayKind::World => PresentedDepthPanels::clear(world, window),
-            OverlayKind::Screen => {
-                clear_cursor(world, window);
-            }
-        }
-    }
-
-    fn on_surface_detached(&mut self, world: &mut World) {
-        for window in std::mem::take(&mut self.windows) {
-            self.on_surface_invalidated(world, window);
-            if matches!(self.kind, OverlayKind::Screen) {
-                for surface in self.surfaces.borrow_mut().values_mut() {
-                    if surface.screen_owner == Some(window) {
-                        surface.screen_owner = None;
-                    }
-                }
-                set_ime(world, window, Default::default());
+                surface.invalidate_world_input();
             }
         }
     }
@@ -719,6 +619,7 @@ fn logical_safe_area(insets: WindowSafeAreaInsets, scale: f32) -> Edges<f32> {
 pub(crate) fn window_ime(
     surfaces: &mut BTreeMap<UiId, Surface>,
     window: WindowId,
+    stamp: Option<RenderPresentationStamp>,
     scale: f32,
 ) -> Option<(WindowImeState, WindowImeClient)> {
     let screen_modal = surfaces
@@ -741,7 +642,8 @@ pub(crate) fn window_ime(
     } else {
         let world = surfaces.iter().rev().find_map(|(&id, surface)| {
             (surface.document.tree().focused().is_some()
-                && surface.world_focus_view(window).is_some())
+                && stamp
+                    .is_some_and(|stamp| surface.world_focus_presentation(window, stamp).is_some()))
             .then_some(id)
         });
         world.or_else(|| {
@@ -759,12 +661,13 @@ pub(crate) fn window_ime(
                 .map(|(&id, _)| id)
         })?
     };
-    ime_state(surfaces.get_mut(&id)?, window, scale)
+    ime_state(surfaces.get_mut(&id)?, window, stamp, scale)
 }
 
 fn ime_state(
     surface: &mut Surface,
     window: WindowId,
+    stamp: Option<RenderPresentationStamp>,
     scale: f32,
 ) -> Option<(WindowImeState, WindowImeClient)> {
     let query = surface.document.ime_query()?;
@@ -776,13 +679,9 @@ fn ime_state(
         surface.ime_client = Some((tree, query.node, WindowImeClient::allocate()));
     }
     let area = query.cursor_area;
-    let candidate_rect = if let Some(view) = surface.world_focus_view(window) {
-        project_ime_rect(
-            view,
-            surface.world_presented.get(&window)?.mode,
-            area,
-            scale,
-        )
+    let candidate_rect = if matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. }) {
+        let presented = surface.world_focus_presentation(window, stamp?)?;
+        project_ime_rect(&presented.view, presented.mode, area, scale)
     } else {
         [area.x, area.y, area.width, area.height]
             .into_iter()

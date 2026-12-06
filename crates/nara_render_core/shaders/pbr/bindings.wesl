@@ -54,7 +54,7 @@ struct DrawData {
     skin_count: u32,
     surface_index: u32,
     flags: u32,
-    // Word offsets for the mesh table and weight slice, followed by the target count.
+    // Mesh and weight word offsets, morph target count, and signed LOD dither threshold.
     morph: vec4u,
 };
 

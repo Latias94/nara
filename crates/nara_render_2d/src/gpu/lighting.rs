@@ -1,13 +1,19 @@
-use std::{collections::VecDeque, mem::size_of};
-
-use bytemuck::{Pod, Zeroable};
-
-use nara_render_core::{
-    ExtractedView, MAX_VIEWS_PER_TARGET, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
-    shader::builtin::LIGHTING_2D,
+use std::{
+    collections::{HashMap, VecDeque},
+    mem::size_of,
+    sync::Arc,
 };
 
-use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS};
+use bytemuck::{Pod, Zeroable};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::io::{self, Write};
+
+use nara_render_core::{
+    ExtractedView, MAX_VIEWS_PER_TARGET, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d,
+    ViewportRect, shader::builtin::LIGHTING_2D,
+};
+
+use crate::lighting::{LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS, ViewLightingStats2d};
 
 use super::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError};
 use nara_render_core::gpu::premultiplied_clear_color;
@@ -25,6 +31,14 @@ const _: () = assert!(MAX_LIGHT_OCCLUDERS <= u32::BITS as usize);
 pub struct LightPass2d {
     pipelines: Option<Pipelines>,
     bindings: Bindings,
+    diagnostics_frame: Option<Arc<()>>,
+    overflowing_views: HashMap<(RenderTarget, RenderViewId), LightingOverflow>,
+}
+
+struct LightingOverflow {
+    frame: u64,
+    lights: bool,
+    occluders: bool,
 }
 
 impl LightPass2d {
@@ -32,6 +46,9 @@ impl LightPass2d {
     /// Call even when the frame has no lighting so idle source bindings can expire.
     pub fn begin_frame(&mut self) {
         let bindings = &mut self.bindings;
+        self.diagnostics_frame = None;
+        self.overflowing_views
+            .retain(|_, overflow| overflow.frame == bindings.frame);
         bindings.frame = bindings.frame.saturating_add(1);
         // Bind groups keep backing textures alive even after the pool evicts them.
         bindings.groups.retain(|entry| {
@@ -41,6 +58,7 @@ impl LightPass2d {
 
     /// Discards uniforms and source bindings used by a rejected submission.
     pub fn abort_frame(&mut self) {
+        self.diagnostics_frame = None;
         let bindings = &mut self.bindings;
         bindings
             .uniforms
@@ -154,7 +172,82 @@ impl LightPass2d {
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);
+        self.record_budget(view.id, context.frame.target().logical_id(), lighting);
         Ok(())
+    }
+
+    fn record_budget(
+        &mut self,
+        view: RenderViewId,
+        target: RenderTarget,
+        lighting: &LightingSnapshot2d,
+    ) {
+        let counts = lighting.stats();
+        let stats = ViewLightingStats2d {
+            view,
+            target,
+            counts,
+        };
+        if let Some(diagnostics) = lighting.diagnostics() {
+            diagnostics.record(self.diagnostics_frame.get_or_insert_default(), stats);
+        }
+        if self.should_warn(stats) {
+            let message = format!(
+                "warning[nara.2d.lighting.overflow] 2D lighting budget exceeded for view \
+                 {view:?} on {target:?}. Applied {} of {} point lights ({} dropped), {} of {} \
+                 spot lights ({} dropped), and {} of {} occluders ({} dropped). The shared \
+                 light limit is {MAX_LIGHTS} and the occluder limit is {MAX_LIGHT_OCCLUDERS}.",
+                counts.point_lights.applied,
+                counts.point_lights.submitted,
+                counts.point_lights.dropped(),
+                counts.spot_lights.applied,
+                counts.spot_lights.submitted,
+                counts.spot_lights.dropped(),
+                counts.occluders.applied,
+                counts.occluders.submitted,
+                counts.occluders.dropped(),
+            );
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                use wgpu::web_sys::{
+                    js_sys::{Function, Reflect, global},
+                    wasm_bindgen::{JsCast, JsValue},
+                };
+
+                // Standalone render_2d builds do not enable web-sys's console feature.
+                if let Ok(console) = Reflect::get(&global(), &JsValue::from_str("console"))
+                    && let Ok(warn) = Reflect::get(&console, &JsValue::from_str("warn"))
+                    && let Some(warn) = warn.dyn_ref::<Function>()
+                {
+                    let _ = warn.call1(&console, &JsValue::from_str(&message));
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let _ = writeln!(io::stderr().lock(), "{message}");
+        }
+    }
+
+    fn should_warn(&mut self, stats: ViewLightingStats2d) -> bool {
+        let key = (stats.target, stats.view);
+        let lights =
+            stats.counts.point_lights.dropped() != 0 || stats.counts.spot_lights.dropped() != 0;
+        let occluders = stats.counts.occluders.dropped() != 0;
+        if !lights && !occluders {
+            self.overflowing_views.remove(&key);
+            return false;
+        }
+        self.overflowing_views
+            .insert(
+                key,
+                LightingOverflow {
+                    frame: self.bindings.frame,
+                    lights,
+                    occluders,
+                },
+            )
+            .is_none_or(|previous| {
+                (lights && !previous.lights) || (occluders && !previous.occluders)
+            })
     }
 }
 

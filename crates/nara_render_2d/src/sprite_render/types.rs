@@ -55,6 +55,10 @@ pub struct ExtractedSprite {
     pub world_z: f32,
     pub sort_key: i32,
     pub world_sort_y: f32,
+    pub(crate) tracks_world_sort_y: bool,
+    pub(crate) center_from_entity: Option<Vec2>,
+    pub(crate) sort_y_from_entity: Option<f32>,
+    pub(crate) pickable: bool,
     pub(crate) trail_end: Option<TrailVertex>,
 }
 
@@ -317,6 +321,7 @@ pub struct QueuedSpriteItem {
     pub source_order: u64,
     pub instance: SpriteInstance,
     pub tile_chunk: Option<SpriteTileChunk>,
+    pub(crate) pickable: bool,
 }
 
 /// The beginning of a visible run in one immutable world-space tile chunk.
@@ -327,6 +332,7 @@ pub struct SpriteTileChunk {
     pub change: DirtyTileChunk,
     pub(crate) geometry: Arc<[SpriteInstance]>,
     pub(crate) first_instance: usize,
+    pub(crate) world_translation: Vec2,
 }
 
 impl SpriteTileChunk {
@@ -334,6 +340,7 @@ impl SpriteTileChunk {
         self.view == next.view
             && self.entity == next.entity
             && self.change == next.change
+            && self.world_translation == next.world_translation
             && Arc::ptr_eq(&self.geometry, &next.geometry)
             && self.first_instance.checked_add(count) == Some(next.first_instance)
     }
@@ -421,6 +428,8 @@ pub struct SpriteBatch {
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct SpriteBatches {
     batches: Arc<[SpriteBatch]>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) picks: Arc<[crate::sprite_render::presentation::PickQuad2d]>,
 }
 
 impl SpriteBatches {
@@ -430,6 +439,10 @@ impl SpriteBatches {
 
     pub(crate) fn replace(&mut self, batches: Vec<SpriteBatch>) {
         self.batches = batches.into();
+        #[cfg(feature = "wgpu")]
+        {
+            self.picks = Arc::default();
+        }
     }
 
     #[must_use]

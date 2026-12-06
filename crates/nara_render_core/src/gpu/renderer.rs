@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use nara_asset::RuntimeAssetSource;
 use nara_ecs::World;
@@ -6,8 +12,8 @@ use nara_window::WindowId;
 
 use crate::{
     ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
-    RenderFrameTarget, RenderImagePacket, RenderTargetDependency, ViewDimension, ViewLoadOp,
-    frame::order_target_dependencies,
+    RenderFrameTarget, RenderImagePacket, RenderPresentationStamp, RenderTargetDependency,
+    ViewDimension, ViewLoadOp, frame::order_target_dependencies,
 };
 
 use super::{
@@ -139,7 +145,10 @@ struct SubmissionRecording<'a> {
 }
 
 struct TargetReport {
-    target: RenderFrameTarget,
+    packet: RenderFramePacket,
+    image_output: bool,
+    views: usize,
+    pass_count: usize,
     world_instances: usize,
     draw_calls: usize,
     #[cfg(feature = "render-diagnostics")]
@@ -159,6 +168,26 @@ impl RenderReport {
     /// Whether this destination was recorded and can be presented.
     pub fn includes_target(&self, target: RenderFrameTarget) -> bool {
         self.target(target).is_some()
+    }
+
+    /// Returns the packet stamped with the submission that rendered this destination.
+    pub fn presented_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
+        Some(&self.target(target)?.packet)
+    }
+
+    /// Returns the exact presentation stamp for a successfully submitted destination.
+    pub fn presentation_stamp(&self, target: RenderFrameTarget) -> Option<RenderPresentationStamp> {
+        Some(self.presented_packet(target)?.presentation_stamp())
+    }
+
+    /// Returns the number of views in a successfully recorded destination.
+    pub fn view_count(&self, target: RenderFrameTarget) -> usize {
+        self.target(target).map_or(0, |report| report.views)
+    }
+
+    /// Returns the number of graph passes executed for a successfully recorded destination.
+    pub fn pass_count(&self, target: RenderFrameTarget) -> usize {
+        self.target(target).map_or(0, |report| report.pass_count)
     }
 
     /// Returns the world instance count recorded by the passes drawing this destination.
@@ -181,7 +210,9 @@ impl RenderReport {
     }
 
     fn target(&self, target: RenderFrameTarget) -> Option<&TargetReport> {
-        self.targets.iter().find(|report| report.target == target)
+        self.targets
+            .iter()
+            .find(|report| report.packet.target() == target)
     }
 }
 
@@ -327,7 +358,7 @@ impl Renderer {
         target: RenderTargetView<'_>,
     ) -> Result<RenderReport, WgpuRenderError> {
         self.validate_extent(input, target.extent)?;
-        Ok(self.submit(world, &[(input, Some(target))], false)?.report)
+        Ok(self.submit(world, &[(input, Some(target))], None)?.report)
     }
 
     /// Draws into a leased sRGB image for sampling on the same queue, using caller-prepared overlays.
@@ -344,7 +375,7 @@ impl Renderer {
         };
         self.validate_extent(input, image.extent())?;
         let RenderFrameOutput { report, mut images } =
-            self.submit(world, &[(input, None)], false)?;
+            self.submit(world, &[(input, None)], None)?;
         let (_, output) = images
             .pop()
             .ok_or(WgpuRenderError::InvalidTarget("missing rendered image"))?;
@@ -408,7 +439,7 @@ impl Renderer {
             self.validate_extent(input, extent)?;
             jobs.push((input, target));
         }
-        self.submit(world, &jobs, true)
+        self.submit(world, &jobs, Some(frame))
     }
 
     fn validate_extent(
@@ -637,14 +668,20 @@ impl Renderer {
         &mut self,
         world: &World,
         jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
-        prepare_overlays: bool,
+        frame: Option<&RenderFrame>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        let submission_id = next_presentation_id()?;
+        let prepare_overlays = frame.is_some();
         let context = self.context.clone();
         let owner = context.owner()?;
         context.collect(&owner)?;
+        let frames: Vec<_> = frame.map_or_else(
+            || jobs.iter().map(|(input, _)| input.packet()).collect(),
+            |frame| frame.packets().iter().collect(),
+        );
         self.passes
-            .begin_frame_extraction(world, jobs.iter().map(|(input, _)| input.packet()));
+            .begin_frame_extraction(world, &frames, frame.is_some());
         let ordered_inputs = self.resolve_frame_images(world, jobs)?;
         let reordered_jobs;
         let jobs = if let Some(inputs) = &ordered_inputs {
@@ -742,6 +779,8 @@ impl Renderer {
                     // A producer in this submission is still waiting for its own image upload.
                     return Ok(());
                 }
+                let mut frame = frame.clone();
+                frame.packet.submission_id = Some(submission_id);
                 if prepare_overlays {
                     self.passes.prepare(world, frame.packet());
                 }
@@ -757,7 +796,7 @@ impl Renderer {
                     .then(|| context.device().create_command_encoder(&Default::default()));
                 let result = self.record_target(
                     world,
-                    frame,
+                    &frame,
                     target,
                     plan,
                     &mut images,
@@ -787,7 +826,10 @@ impl Renderer {
                     commands.push(encoder.finish());
                 }
                 targets.push(TargetReport {
-                    target: frame.packet.target(),
+                    views: frame.packet.views().len(),
+                    packet: frame.packet,
+                    image_output: target.is_none(),
+                    pass_count: plan.frame.graph.passes().len(),
                     world_instances,
                     draw_calls,
                     #[cfg(feature = "render-diagnostics")]
@@ -829,8 +871,13 @@ impl Renderer {
             }
             self.resources.retain_transients(&mut retained);
             let (ticket, submission) = context.submit_owned(&owner, commands, retained)?;
-            for (_, image) in &images {
-                image.mark_produced(&ticket);
+            let mut image_outputs = images.iter();
+            for target in &targets {
+                if target.image_output
+                    && let Some((_, image)) = image_outputs.next()
+                {
+                    image.mark_produced(&ticket, target.packet.presentation_stamp());
+                }
             }
             #[cfg(feature = "gpu-timestamps")]
             if let (Some((recording, packet)), Some(profiler)) = (timing, &mut self.timing) {
@@ -864,10 +911,11 @@ impl Renderer {
         ) {
             self.discard_caches();
         }
-        Ok(RenderFrameOutput {
-            report: rendered?,
-            images,
-        })
+        let report = rendered?;
+        for target in &report.targets {
+            self.passes.on_submitted(world, &target.packet);
+        }
+        Ok(RenderFrameOutput { report, images })
     }
 
     fn resolve_frame_images(
@@ -905,4 +953,12 @@ impl Renderer {
                 .collect(),
         ))
     }
+}
+
+fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or(WgpuRenderError::Capacity("render presentation IDs"))
 }

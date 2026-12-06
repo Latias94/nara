@@ -10,8 +10,8 @@ use nara_window::{
 };
 
 use crate::{
-    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderViewId, RenderWindowPacket,
-    ViewLoadOp, WorldCanvas, WorldCanvasFrame,
+    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderPresentationStamp, RenderTarget,
+    RenderViewId, RenderWindowPacket, ViewLoadOp, ViewMapping2d, WorldCanvas, WorldCanvasFrame,
 };
 
 /// A frozen affine inverse from final-target physical pixels to original-target physical pixels.
@@ -97,9 +97,12 @@ impl WorldPointer<'_, '_> {
             .filter(|point| point.is_finite())?;
         Some(PresentedPoint2d {
             window: frame.window.id,
-            frame_index: frame.frame_index,
+            frame_index: frame.presentation.frame_index,
+            presentation: frame.presentation,
+            target: RenderTarget::Window(frame.window.id),
             camera: view.camera_entity,
             view: view.id,
+            mapping: view.mapping_2d()?,
             screen_position,
             world_position,
         })
@@ -146,7 +149,13 @@ impl WorldPointer<'_, '_> {
     /// The frame index of the window's current world geometry, if still valid.
     #[must_use]
     pub fn frame_index(&self, window: WindowId) -> Option<u64> {
-        Some(self.presented_in(window)?.frame_index)
+        Some(self.presentation_stamp(window)?.frame_index)
+    }
+
+    /// The producer generation and frame of the currently displayed world geometry.
+    #[must_use]
+    pub fn presentation_stamp(&self, window: WindowId) -> Option<RenderPresentationStamp> {
+        Some(self.presented_in(window)?.presentation)
     }
 
     fn presented(&self) -> Option<&PresentedWorldFrame> {
@@ -166,8 +175,11 @@ impl WorldPointer<'_, '_> {
 pub struct PresentedPoint2d {
     pub window: WindowId,
     pub frame_index: u64,
+    pub presentation: RenderPresentationStamp,
+    pub target: RenderTarget,
     pub camera: Entity,
     pub view: RenderViewId,
+    pub mapping: ViewMapping2d,
     /// Target raster pixels inside the presented view's viewport.
     pub screen_position: Vec2,
     pub world_position: Vec2,
@@ -178,11 +190,82 @@ pub struct PresentedPoint2d {
 pub struct PresentedRay3d {
     pub window: WindowId,
     pub frame_index: u64,
+    pub presentation: RenderPresentationStamp,
+    pub target: RenderTarget,
     pub camera: Entity,
     pub view: RenderViewId,
     pub ray: Ray3d,
+    /// Scene raster position used for fragment coverage tests.
+    pub raster_position: Vec2,
     /// Distance to the far clip plane along this ray. `None` denotes an infinite far plane.
     pub far_distance: Option<f32>,
+}
+
+impl PresentedRay3d {
+    /// Projects final target pixels through a particular view of a submitted packet.
+    /// The packet can come from an offscreen image or a presented window.
+    #[must_use]
+    pub fn from_target_pixel(
+        packet: &RenderFramePacket,
+        view: RenderViewId,
+        pixel: Vec2,
+    ) -> Option<Self> {
+        let stamp = packet.presentation_stamp();
+        stamp.submission_id?;
+        let views = packet.views();
+        let start = views
+            .iter()
+            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+            .unwrap_or(0);
+        let view = views[start..]
+            .iter()
+            .find(|candidate| candidate.id == view)?;
+        let raster_position = if let Some(canvas) = packet.world_canvas() {
+            let mapping = canvas.mapping();
+            Vec2::from_array(
+                mapping.panel_to_target((pixel / mapping.pixels_per_point()).to_array())?,
+            )
+        } else {
+            pixel
+        };
+        if !contains_raster(view, raster_position) {
+            return None;
+        }
+        let window = packet.source_window().unwrap_or(WindowId::PRIMARY);
+        Self::project(
+            window,
+            packet.target().logical_id(),
+            stamp,
+            view,
+            raster_position,
+        )
+    }
+
+    fn project(
+        window: WindowId,
+        target: RenderTarget,
+        presentation: RenderPresentationStamp,
+        view: &ExtractedView,
+        raster_position: Vec2,
+    ) -> Option<Self> {
+        let (ray, far_distance) =
+            view.mapping_3d()?
+                .ray_range(crate::viewport_physical_to_clip(
+                    view.viewport,
+                    raster_position,
+                )?)?;
+        Some(Self {
+            window,
+            target,
+            frame_index: presentation.frame_index,
+            presentation,
+            camera: view.camera_entity,
+            view: view.id,
+            ray,
+            raster_position,
+            far_distance,
+        })
+    }
 }
 
 /// A world-space scene intersection. Distances are measured from the ray origin.
@@ -257,9 +340,9 @@ pub struct PresentedDepthPanels {
     windows: BTreeMap<WindowId, DepthPanelPresentation>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DepthPanelPresentation {
-    frame_index: u64,
+    stamp: RenderPresentationStamp,
     views: Vec<RenderViewId>,
 }
 
@@ -268,7 +351,7 @@ impl PresentedDepthPanels {
     pub fn publish(
         world: &mut World,
         window: WindowId,
-        frame_index: u64,
+        stamp: RenderPresentationStamp,
         views: impl IntoIterator<Item = RenderViewId>,
     ) {
         let mut views = views.into_iter().peekable();
@@ -277,8 +360,14 @@ impl PresentedDepthPanels {
             return;
         }
         let mut panels = world.get_resource_or_init::<Self>();
-        let presentation = panels.windows.entry(window).or_default();
-        presentation.frame_index = frame_index;
+        let presentation = panels
+            .windows
+            .entry(window)
+            .or_insert_with(|| DepthPanelPresentation {
+                stamp,
+                views: Vec::new(),
+            });
+        presentation.stamp = stamp;
         presentation.views.clear();
         presentation.views.extend(views);
         presentation.views.sort_unstable();
@@ -294,9 +383,14 @@ impl PresentedDepthPanels {
 
     /// Returns whether this exact presented view needs independent scene occlusion testing.
     #[must_use]
-    pub fn contains(&self, window: WindowId, frame_index: u64, view: RenderViewId) -> bool {
+    pub fn contains(
+        &self,
+        window: WindowId,
+        stamp: RenderPresentationStamp,
+        view: RenderViewId,
+    ) -> bool {
         self.windows.get(&window).is_some_and(|panels| {
-            panels.frame_index == frame_index && panels.views.binary_search(&view).is_ok()
+            panels.stamp == stamp && panels.views.binary_search(&view).is_ok()
         })
     }
 }
@@ -310,7 +404,7 @@ pub(crate) struct PresentedWorldFrames {
 #[derive(Debug)]
 struct PresentedWorldFrame {
     window: RenderWindowPacket,
-    frame_index: u64,
+    presentation: RenderPresentationStamp,
     canvas: Option<WorldCanvasFrame>,
     input_mapping: WorldInputMapping2d,
     views: Arc<[ExtractedView]>,
@@ -354,17 +448,13 @@ impl PresentedWorldFrame {
     }
 
     fn ray(&self, view: &ExtractedView, point: Vec2) -> Option<PresentedRay3d> {
-        let (ray, far_distance) = view
-            .mapping_3d()?
-            .ray_range(crate::viewport_physical_to_clip(view.viewport, point)?)?;
-        Some(PresentedRay3d {
-            window: self.window.id,
-            frame_index: self.frame_index,
-            camera: view.camera_entity,
-            view: view.id,
-            ray,
-            far_distance,
-        })
+        PresentedRay3d::project(
+            self.window.id,
+            RenderTarget::Window(self.window.id),
+            self.presentation,
+            view,
+            point,
+        )
     }
 
     fn raster_point(&self, position: Vec2) -> Option<Vec2> {
@@ -471,7 +561,7 @@ fn publish_world_frame(
             window.id,
             PresentedWorldFrame {
                 window,
-                frame_index: packet.frame_index(),
+                presentation: packet.presentation_stamp(),
                 canvas: packet.world_canvas(),
                 input_mapping,
                 views: packet.shared_views(),
@@ -526,7 +616,7 @@ pub(crate) fn invalidate_window_presentation(
                 presented
                     .windows
                     .get(window)
-                    .is_some_and(|frame| frame.frame_index == panel.frame_index)
+                    .is_some_and(|frame| frame.presentation == panel.stamp)
             });
         }
     }

@@ -188,15 +188,13 @@ fn shade_lit(input: Varyings, surface: SurfaceData, base: vec3f, front: bool, vi
     return apply_fog(shaded, input.world);
 }
 
-@fragment
-fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn opaque_color(input: Varyings, front: bool) -> vec4f {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
     return vec4(shade(input, surface, base.rgb, front, true), 1.0);
 }
 
-@fragment
-fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn masked_color(input: Varyings, front: bool) -> vec4f {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
     let shaded = shade(input, surface, base.rgb, front, true);
@@ -206,11 +204,56 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
     return vec4(shaded, 1.0);
 }
 
-@fragment
-fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn blended_color(input: Varyings, front: bool) -> vec4f {
     let surface = surfaces[draws[input.draw_index].surface_index];
     let base = base_color(input, surface);
     return vec4(shade(input, surface, base.rgb, front, false) * base.a, base.a);
+}
+
+@fragment
+fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return opaque_color(input, front);
+}
+
+@fragment
+fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return masked_color(input, front);
+}
+
+@fragment
+fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return blended_color(input, front);
+}
+
+// Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
+fn clip_lod(input: Varyings) {
+    let t = bitcast<f32>(draws[input.draw_index].morph.w);
+    let pixel = floor(input.position.xy);
+    let noise = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
+    if (noise < abs(t)) == (t > 0.0) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_opaque_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let color = opaque_color(input, front);
+    clip_lod(input);
+    return color;
+}
+
+@fragment
+fn fs_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let color = masked_color(input, front);
+    clip_lod(input);
+    return color;
+}
+
+@fragment
+fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let color = blended_color(input, front);
+    clip_lod(input);
+    return color;
 }
 
 @fragment
@@ -223,7 +266,6 @@ fn fs_shadow_mask(input: ShadowVertex) {
     }
 }
 
-@if(DEPTH_MASK)
 fn apply_depth_mask(input: Varyings) {
     let surface = surfaces[draws[input.draw_index].surface_index];
     if base_color(input, surface).a < surface.emissive_cutoff.w {
@@ -261,6 +303,44 @@ fn fs_outline_mask(input: Varyings) -> @location(0) f32 {
 fn fs_outline_blend(input: Varyings) -> @location(0) f32 {
     let surface = surfaces[draws[input.draw_index].surface_index];
     return base_color(input, surface).a;
+}
+
+@fragment
+fn fs_depth_lod(input: Varyings) {
+    clip_lod(input);
+}
+
+@fragment
+fn fs_depth_mask_lod(input: Varyings) {
+    apply_depth_mask(input);
+    clip_lod(input);
+}
+
+@fragment
+fn fs_wireframe_lod(input: Varyings) -> @location(0) vec4f {
+    clip_lod(input);
+    return vec4f(0.18, 0.85, 0.96, 1.0);
+}
+
+@fragment
+fn fs_outline_lod(input: Varyings) -> @location(0) f32 {
+    clip_lod(input);
+    return 1.0;
+}
+
+@fragment
+fn fs_outline_mask_lod(input: Varyings) -> @location(0) f32 {
+    apply_depth_mask(input);
+    clip_lod(input);
+    return 1.0;
+}
+
+@fragment
+fn fs_outline_blend_lod(input: Varyings) -> @location(0) f32 {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    let alpha = base_color(input, surface).a;
+    clip_lod(input);
+    return alpha;
 }
 
 struct SkyVertex {

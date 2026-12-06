@@ -1,22 +1,25 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use nara_core::Vec2;
 use nara_ecs::World;
 use nara_render_core::{
-    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, ViewDimension, ViewLoadOp,
-    ViewportRect,
+    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, RenderPresentationStamp,
+    RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
     gpu::{
         GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPassRegistry,
-        RenderTargetView, RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass,
-        premultiplied_clear_color,
+        RenderPresentationHook, RenderTargetView, RenderViewPass, ViewGraph, WgpuRenderError,
+        begin_color_pass, premultiplied_clear_color,
     },
     graph::PassId,
 };
+use nara_window::WindowId;
 
 use crate::{
     gpu::LightPass2d,
     lighting::{LightingSnapshot2d, LightingSources},
     sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteBatches},
+    sprite_render::presentation::{PresentedSpritePicks2d, PresentedTarget2d},
 };
 
 use super::lighting::SOURCE_FORMAT;
@@ -46,6 +49,9 @@ pub struct SpriteTilePass {
     sprites: SpriteBatches,
     view_lighting: Vec<ViewLighting>,
     prepared: Option<Vec<PreparedView>>,
+    capture_picks: bool,
+    recorded_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
+    pending_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
 }
 
 impl SpriteTilePass {
@@ -58,6 +64,13 @@ impl SpriteTilePass {
         self.prepared = None;
         self.sprites = SpriteBatches::default();
         self.view_lighting.clear();
+        self.recorded_picks.clear();
+    }
+
+    fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.publish(world, frame, capture);
+        }
     }
 
     fn prepare_draws(
@@ -164,35 +177,35 @@ impl SpriteTilePass {
                             "scene instance buffer is missing",
                         ))?
                     };
-                    native.prepare_draw(
+                    let mut prepared = native.prepare_draw(
                         ctx,
                         draw.batch,
                         buffer,
                         draw.instances,
                         uniforms.as_ref().zip(draw.uniform_offset),
                         (format, mixed),
-                    )
+                    )?;
+                    prepared.view_binding = uniforms
+                        .as_ref()
+                        .zip(draw.shifted_view_offset)
+                        .map(|(buffer, offset)| native.bind_view(ctx, buffer, offset))
+                        .transpose()?;
+                    if prepared.projection == Projection::TileImmediate
+                        && let Some(chunk) = &draw.batch.tile_chunk
+                        && chunk.world_translation != Vec2::ZERO
+                    {
+                        prepared.immediates = Some(WgpuTileView::projecting_translation(
+                            mapping,
+                            chunk.world_translation,
+                        ));
+                    }
+                    Ok(prepared)
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, WgpuRenderError>>()?;
             let view_binding = uniforms
                 .as_ref()
                 .zip(geometry.uniform_offset)
-                .map(|(buffer, offset)| {
-                    let layout = native.pipelines.view_layout.as_ref().ok_or_else(|| {
-                        WgpuRenderError::Validation("the 2D view layout is missing".into())
-                    })?;
-                    Ok::<_, WgpuRenderError>(native.uniforms.bind(
-                        ctx.device,
-                        layout,
-                        wgpu::BufferBinding {
-                            buffer,
-                            offset,
-                            size: wgpu::BufferSize::new(VIEW_UNIFORM_BYTES),
-                        },
-                        Vec::new(),
-                        submission,
-                    ))
-                })
+                .map(|(buffer, offset)| native.bind_view(ctx, buffer, offset))
                 .transpose()?;
             let immediates = (native.tile_projection == Projection::TileImmediate)
                 .then(|| WgpuTileView::from(mapping));
@@ -225,6 +238,7 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
         self.sprites = world
             .get_resource::<SpriteBatches>()
             .cloned()
@@ -377,13 +391,69 @@ impl RenderViewPass for SpriteTilePass {
                 .map(|draw| draw.instances.len())
                 .sum(),
         );
+        if self.capture_picks {
+            self.recorded_picks
+                .entry(pick_key(ctx.frame))
+                .or_insert_with(|| PresentedTarget2d::capture(ctx.frame, &self.sprites.picks));
+        }
         Ok(())
     }
 
+    fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+        Some(self)
+    }
+
     fn clear_caches(&mut self) {
-        self.prepared = None;
+        self.clear_capture();
+        self.pending_picks.clear();
         self.native = None;
         self.lighting.clear_caches();
+    }
+}
+
+fn pick_key(frame: &RenderFramePacket) -> (RenderTarget, RenderPresentationStamp) {
+    (frame.target().logical_id(), frame.presentation_stamp())
+}
+
+impl RenderPresentationHook for SpriteTilePass {
+    fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+        let key = pick_key(frame);
+        self.pending_picks.retain(|(target, _), _| *target != key.0);
+        if let Some(picks) = self.recorded_picks.remove(&key) {
+            self.pending_picks.insert(key, picks);
+        }
+    }
+
+    fn on_presented(
+        &mut self,
+        world: &mut World,
+        frame: &RenderFramePacket,
+    ) -> Result<(), WgpuRenderError> {
+        let picks = self.pending_picks.remove(&pick_key(frame));
+        Self::publish_picks(world, frame, picks);
+        Ok(())
+    }
+
+    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        let picks = self.recorded_picks.remove(&pick_key(frame));
+        Self::publish_picks(world, frame, picks);
+    }
+
+    fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        let target = RenderTarget::Window(window);
+        self.pending_picks
+            .retain(|(pending, _), _| *pending != target);
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.invalidate(target);
+        }
+    }
+
+    fn on_surface_detached(&mut self, world: &mut World) {
+        self.clear_capture();
+        self.pending_picks.clear();
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.clear();
+        }
     }
 }
 
@@ -428,6 +498,29 @@ impl NativeScene {
             tile_projection: Projection::for_tiles(device),
             uniforms: UniformBindings::default(),
         }
+    }
+
+    fn bind_view(
+        &mut self,
+        ctx: &RenderPassContext<'_>,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let layout =
+            self.pipelines.view_layout.as_ref().ok_or_else(|| {
+                WgpuRenderError::Validation("the 2D view layout is missing".into())
+            })?;
+        Ok(self.uniforms.bind(
+            ctx.device,
+            layout,
+            wgpu::BufferBinding {
+                buffer,
+                offset,
+                size: wgpu::BufferSize::new(VIEW_UNIFORM_BYTES),
+            },
+            Vec::new(),
+            self.frame,
+        ))
     }
 
     fn prepare_draw(
@@ -516,6 +609,8 @@ impl NativeScene {
             instances,
             texture,
             material,
+            view_binding: None,
+            immediates: None,
         })
     }
 }
@@ -531,20 +626,34 @@ fn pack_uniforms(
     let mut bytes = Vec::new();
     let mut material_offsets = HashMap::new();
     for (geometry, view) in geometry.views.iter_mut().zip(views) {
+        let mut shifted_views = HashMap::new();
         for draw in &mut geometry.batches {
             let material = draw.batch.material_extension.as_ref();
             let projection = tile_projection.for_batch(draw.batch);
-            if geometry.uniform_offset.is_none()
-                && projection.needs_view_uniform(material.is_some())
-            {
-                let uniform = WgpuViewUniform::capture(view, time).ok_or(
-                    WgpuRenderError::InvalidTarget("a scene batch requires a 2D view"),
-                )?;
-                geometry.uniform_offset = Some(append_uniform(
-                    &mut bytes,
-                    alignment,
-                    bytemuck::bytes_of(&uniform),
-                )?);
+            if projection.needs_view_uniform(material.is_some()) {
+                let translation = draw
+                    .batch
+                    .tile_chunk
+                    .as_ref()
+                    .map_or(Vec2::ZERO, |chunk| chunk.world_translation);
+                if projection == Projection::TileUniform && translation != Vec2::ZERO {
+                    let key = translation.to_array().map(f32::to_bits);
+                    let offset = match shifted_views.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                            append_view_uniform(&mut bytes, alignment, view, time, translation)?,
+                        ),
+                    };
+                    draw.shifted_view_offset = Some(offset);
+                } else if geometry.uniform_offset.is_none() {
+                    geometry.uniform_offset = Some(append_view_uniform(
+                        &mut bytes,
+                        alignment,
+                        view,
+                        time,
+                        Vec2::ZERO,
+                    )?);
+                }
             }
             let Some(material) = material else {
                 continue;
@@ -564,6 +673,25 @@ fn pack_uniforms(
         }
     }
     Ok(bytes)
+}
+
+fn append_view_uniform(
+    bytes: &mut Vec<u8>,
+    alignment: usize,
+    view: &ExtractedView,
+    time: Option<CapturedRenderTime>,
+    world_translation: Vec2,
+) -> Result<u64, WgpuRenderError> {
+    let mut uniform = WgpuViewUniform::capture(view, time).ok_or(
+        WgpuRenderError::InvalidTarget("a scene batch requires a 2D view"),
+    )?;
+    if world_translation != Vec2::ZERO
+        && let Some(mapping) = view.mapping_2d()
+    {
+        let translation = mapping.world_to_clip(world_translation);
+        uniform.world_to_clip[2][..2].copy_from_slice(&translation.to_array());
+    }
+    append_uniform(bytes, alignment, bytemuck::bytes_of(&uniform))
 }
 
 fn append_uniform(
@@ -595,6 +723,8 @@ struct Draw {
     instances: Range<u32>,
     texture: wgpu::BindGroup,
     material: Option<wgpu::BindGroup>,
+    view_binding: Option<wgpu::BindGroup>,
+    immediates: Option<WgpuTileView>,
 }
 
 fn draw_view(
@@ -672,6 +802,7 @@ fn draw_run(
     );
     pass.set_scissor_rect(physical_x, physical_y, physical_width, physical_height);
     let mut pipeline = None;
+    let mut immediates = None;
     for draw in draws {
         let selected = draw
             .coverage_pipeline
@@ -681,10 +812,15 @@ fn draw_run(
         if pipeline != Some(selected) {
             pass.set_pipeline(selected);
             pipeline = Some(selected);
-            if draw.projection == Projection::TileImmediate
-                && let Some(immediates) = &prepared.immediates
+            immediates = None;
+        }
+        if draw.projection == Projection::TileImmediate {
+            let tile_view = draw.immediates.as_ref().or(prepared.immediates.as_ref());
+            if tile_view != immediates
+                && let Some(tile_view) = tile_view
             {
-                pass.set_immediates(0, bytemuck::bytes_of(immediates));
+                pass.set_immediates(0, bytemuck::bytes_of(tile_view));
+                immediates = Some(tile_view);
             }
         }
         pass.set_bind_group(0, &draw.texture, &[]);
@@ -692,7 +828,10 @@ fn draw_run(
             pass.set_bind_group(1, material, &[]);
         }
         if draw.projection.needs_view_uniform(draw.material.is_some())
-            && let Some(view) = &prepared.view_binding
+            && let Some(view) = draw
+                .view_binding
+                .as_ref()
+                .or(prepared.view_binding.as_ref())
         {
             pass.set_bind_group(2, view, &[]);
         }

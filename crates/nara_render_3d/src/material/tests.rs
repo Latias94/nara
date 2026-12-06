@@ -106,13 +106,22 @@ fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
         let entry_info = info.get_entry_point(index);
         assert_eq!(
             !entry_info[handle].is_empty(),
-            matches!(entry.name.as_str(), "fs_opaque" | "fs_mask" | "fs_blend"),
+            matches!(
+                entry.name.as_str(),
+                "fs_opaque"
+                    | "fs_mask"
+                    | "fs_blend"
+                    | "fs_opaque_lod"
+                    | "fs_mask_lod"
+                    | "fs_blend_lod"
+            ),
             "{}",
             entry.name,
         );
         assert_eq!(
             entry_info.may_kill,
-            matches!(entry.name.as_str(), "fs_mask" | "fs_shadow_mask"),
+            matches!(entry.name.as_str(), "fs_mask" | "fs_shadow_mask")
+                || entry.name.ends_with("_lod"),
             "{}",
             entry.name,
         );

@@ -1,224 +1,102 @@
-use nara_asset::allocate_anonymous_handle;
-use nara_core::Color;
-use nara_render_core::{RenderImage2d, RenderTarget};
-use nara_scene::spatial::{ChildOf, Transform3d, Visibility, register_spatial_3d};
+use nara_asset::AssetProductRef;
 
 use super::*;
 
 #[test]
-fn extraction_uses_propagated_transforms_and_hysteresis_at_each_boundary() {
-    let mut app = fixture();
+fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        nara_scene::spatial::Spatial3dPlugin,
+        crate::Render3dPlugin,
+    ))
+    .unwrap();
     let world = app.world_mut().unwrap();
-    let camera_parent = world.spawn(Transform3d::IDENTITY).id();
-    let camera = world
-        .spawn((Camera3d::default(), ChildOf(camera_parent)))
+    let entity = world
+        .spawn(LodGroup3dHandles(vec![LodLevel3dHandles {
+            max_distance: 2.0,
+            mesh: nara_asset::allocate_anonymous_handle().unwrap(),
+            material: None,
+        }]))
         .id();
-    let image = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
-    let fallback = world
-        .spawn((
-            Camera3d::default().with_target(image).with_order(-1),
-            Transform3d::from_translation(Vec3::X * 40.0),
-        ))
-        .id();
-    let near = insert_mesh(world, 1.0);
-    let far = insert_mesh(world, 2.0);
-    let group = world
-        .spawn((
-            LodGroup3dHandles(vec![
-                LodLevel3dHandles {
-                    max_distance: 20.0,
-                    mesh: far,
-                    material: None,
-                },
-                LodLevel3dHandles {
-                    max_distance: 10.0,
-                    mesh: near,
-                    material: None,
-                },
-            ]),
-            LodGroup3d {
-                hysteresis: 1.0,
-                ..Default::default()
-            },
-            Transform3d::from_translation(Vec3::X * 40.0),
-            Visibility::Inherited,
-        ))
-        .id();
-
-    for (distance, size, culled) in [
-        (9.0, 1.0, false),
-        (10.5, 1.0, false),
-        (11.5, 2.0, false),
-        (9.5, 2.0, false),
-        (8.5, 1.0, false),
-        (20.5, 2.0, false),
-        (21.0, 2.0, false),
-        (21.5, 2.0, true),
-        (19.5, 2.0, true),
-        (19.0, 2.0, false),
-    ] {
-        app.world_mut()
-            .unwrap()
-            .get_mut::<Transform3d>(camera_parent)
-            .unwrap()
-            .translation
-            .x = 40.0 - distance;
-        app.update().unwrap();
-        let world = app.world();
-        assert_eq!(mesh_size(world, group), size, "distance {distance}");
-        assert_eq!(world.get::<LodCulled3d>(group).is_some(), culled);
-        assert_eq!(world.get::<Visibility>(group), Some(&Visibility::Inherited));
-        assert!(world.get::<InheritedVisibility>(group).unwrap().get());
-    }
-
-    app.world_mut()
-        .unwrap()
-        .get_mut::<Camera3d>(camera)
-        .unwrap()
-        .enabled = false;
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), group), 1.0);
-    assert!(app.world_mut().unwrap().despawn(fallback));
-    app.update().unwrap();
-    assert!(app.world().get::<Mesh3d>(group).is_none());
-    assert!(app.world().get::<LodCulled3d>(group).is_none());
+    assert!(world.get::<LodState>(entity).is_some());
+    world.entity_mut(entity).remove::<LodGroup3d>();
+    world.flush();
+    assert!(world.get::<LodGroup3dHandles>(entity).is_none());
+    assert!(world.get::<LodState>(entity).is_none());
+    let authored = LodGroup3d {
+        levels: vec![LodLevel3d {
+            max_distance: None,
+            mesh: AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap()),
+            material: None,
+        }],
+        ..Default::default()
+    };
+    world.entity_mut(entity).insert(authored.clone());
+    assert_eq!(world.get::<LodGroup3d>(entity), Some(&authored));
+    assert!(world.get::<LodState>(entity).is_some());
+    assert!(world.get::<LodGroup3dHandles>(entity).is_none());
 }
 
 #[test]
-fn unavailable_lods_keep_the_current_draw_and_resident_replacements_are_reversible() {
-    let mut app = fixture();
-    let world = app.world_mut().unwrap();
-    let camera = world.spawn(Camera3d::default()).id();
-    let near = allocate_anonymous_handle().unwrap();
-    let far = insert_mesh(world, 2.0);
-    let material_handle = allocate_anonymous_handle().unwrap();
-    let authored = StandardMaterial::default();
-    let override_material = authored.clone().with_base_color(Color::BLACK).unwrap();
-    let entity = world
-        .spawn((
-            LodGroup3dHandles(vec![
-                LodLevel3dHandles {
-                    max_distance: 10.0,
-                    mesh: near,
-                    material: Some(material_handle),
-                },
-                LodLevel3dHandles {
-                    max_distance: 20.0,
-                    mesh: far,
-                    material: None,
-                },
-            ]),
-            LodGroup3d {
-                ..Default::default()
-            },
-            Mesh3d(Arc::new(mesh(0.5))),
-            authored.clone(),
-            Visibility::Hidden,
-        ))
-        .id();
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 0.5);
-
-    move_camera(&mut app, camera, 15.0);
-    assert_eq!(mesh_size(app.world(), entity), 2.0);
-    move_camera(&mut app, camera, 25.0);
-    assert!(app.world().get::<LodCulled3d>(entity).is_some());
-    move_camera(&mut app, camera, 1.0);
-    assert!(app.world().get::<LodCulled3d>(entity).is_none());
-    assert_eq!(mesh_size(app.world(), entity), 2.0);
-    assert!(Arc::ptr_eq(
-        &app.world().get::<StandardMaterial>(entity).unwrap().0,
-        &authored.0
-    ));
-
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<MeshAsset>>()
-        .insert(near, mesh(1.0));
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 2.0);
-    assert!(Arc::ptr_eq(
-        &app.world().get::<StandardMaterial>(entity).unwrap().0,
-        &authored.0
-    ));
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<StandardMaterial>>()
-        .insert(material_handle, override_material.clone());
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 1.0);
-    assert!(Arc::ptr_eq(
-        &app.world().get::<StandardMaterial>(entity).unwrap().0,
-        &override_material.0,
-    ));
-
-    let world = app.world_mut().unwrap();
-    let edited = authored.with_base_color(Color::rgb(0.1, 0.2, 0.3)).unwrap();
-    world.entity_mut(entity).insert(edited.clone());
-    world
-        .resource_mut::<Assets<MeshAsset>>()
-        .insert(near, mesh(3.0));
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 3.0);
-
-    move_camera(&mut app, camera, 15.0);
-    assert_eq!(mesh_size(app.world(), entity), 2.0);
-    assert!(Arc::ptr_eq(
-        &app.world().get::<StandardMaterial>(entity).unwrap().0,
-        &edited.0,
-    ));
-    move_camera(&mut app, camera, 25.0);
-    assert!(app.world().get::<LodCulled3d>(entity).is_some());
-
-    app.world_mut()
-        .unwrap()
-        .entity_mut(entity)
-        .remove::<LodGroup3d>();
-    app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 0.5);
-    assert!(app.world().get::<LodCulled3d>(entity).is_none());
-    assert_eq!(
-        app.world().get::<Visibility>(entity),
-        Some(&Visibility::Hidden)
+fn unordered_bands_use_the_first_tie_and_keep_hysteresis_through_culling() {
+    let mut bands = Vec::new();
+    let mesh = nara_asset::allocate_anonymous_handle().unwrap();
+    let handles = LodGroup3dHandles(
+        [20.0, 10.0, f32::NAN, 20.0, -1.0]
+            .map(|max_distance| LodLevel3dHandles {
+                max_distance,
+                mesh,
+                material: None,
+            })
+            .into(),
     );
+    capture_bands(&mut bands, &LodGroup3d::default(), Some(&handles));
+    assert_eq!(
+        bands.iter().map(|band| band.index).collect::<Vec<_>>(),
+        [1, 0]
+    );
+
+    let mut previous = None;
+    for (distance, selection) in [
+        (9.0, Selection::Level(1)),
+        (10.5, Selection::Level(1)),
+        (11.5, Selection::Level(0)),
+        (9.5, Selection::Level(0)),
+        (8.5, Selection::Level(1)),
+        (20.5, Selection::Level(0)),
+        (21.0, Selection::Level(0)),
+        (21.5, Selection::Culled),
+        (19.5, Selection::Culled),
+        (19.0, Selection::Level(0)),
+    ] {
+        let actual = select(&bands, distance, previous, 1.0);
+        assert_eq!(actual, selection, "distance {distance}");
+        previous = Some(actual);
+    }
 }
 
-fn fixture() -> App {
-    let mut app = App::new();
-    register_spatial_3d(app.world_mut().unwrap());
-    app.init_resource::<Assets<MeshAsset>>().unwrap();
-    crate::camera::install(&mut app).unwrap();
-    install(&mut app).unwrap();
-    app
-}
-
-fn insert_mesh(world: &mut World, size: f32) -> Handle<MeshAsset> {
-    let handle = allocate_anonymous_handle().unwrap();
-    world
-        .resource_mut::<Assets<MeshAsset>>()
-        .insert(handle, mesh(size));
-    handle
-}
-
-fn mesh(size: f32) -> MeshAsset {
-    MeshAsset::new(
-        vec![Vec3::ZERO, Vec3::X * size, Vec3::Y * size],
-        vec![0, 1, 2],
-        Default::default(),
-    )
-    .unwrap()
-}
-
-fn mesh_size(world: &World, entity: Entity) -> f32 {
-    world.get::<Mesh3d>(entity).unwrap().0.positions()[1].x
-}
-
-fn move_camera(app: &mut App, camera: Entity, x: f32) {
-    app.world_mut()
-        .unwrap()
-        .get_mut::<Transform3d>(camera)
-        .unwrap()
-        .translation
-        .x = x;
-    app.update().unwrap();
+#[test]
+fn unbounded_authored_band_and_optional_transition_cover_the_distance_range() {
+    let mesh = AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap());
+    let group = LodGroup3d {
+        levels: [Some(10.0), Some(12.0), None]
+            .map(|max_distance| LodLevel3d {
+                max_distance,
+                mesh,
+                material: None,
+            })
+            .into(),
+        ..Default::default()
+    };
+    let mut bands = Vec::new();
+    capture_bands(&mut bands, &group, None);
+    assert_eq!(select(&bands, f32::MAX, None, 0.0), Selection::Level(2));
+    assert_eq!(transition(&bands, 10.0, 0.0), None);
+    assert_eq!(transition(&bands, 10.0, 2.0), Some((0, Some(1), 0.5)));
+    assert_eq!(transition(&bands, 11.0, 4.0), None);
+    assert_eq!(transition(&bands, 12.0, 4.0), Some((1, Some(2), 1.0 / 3.0)));
+    assert_eq!(transition(&bands, 12.0, 2.0), Some((1, Some(2), 0.5)));
+    bands.pop();
+    assert_eq!(transition(&bands, 12.0, 2.0), Some((1, None, 0.5)));
 }

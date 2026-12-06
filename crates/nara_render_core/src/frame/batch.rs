@@ -173,6 +173,7 @@ impl<'a> RenderFrameBuilder<'a> {
             packets.push(Some(RenderFramePacket {
                 source_generation: self.source,
                 frame_index: self.index,
+                submission_id: None,
                 target,
                 logical_target,
                 adapted_from_window: None,

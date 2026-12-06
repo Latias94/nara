@@ -1,9 +1,12 @@
 use nara_app::RuntimeGeneration;
 use nara_asset::Handle;
 use nara_window::{Window, WindowId};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 static NEXT_RENDER_SOURCE: AtomicU64 = AtomicU64::new(1);
@@ -31,6 +34,27 @@ enum RenderFrameSourceKind {
 /// Exact producer generation for one immutable render-frame packet stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RenderFrameSourceGeneration(RenderFrameSourceKind);
+
+/// Identifies an extracted frame and, once submitted, one exact rendering of it.
+/// Pair a submitted stamp with its target for presentation lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RenderPresentationStamp {
+    pub source_generation: RenderFrameSourceGeneration,
+    pub frame_index: u64,
+    /// `None` for an extracted packet or a host-managed presentation without a GPU submission.
+    pub submission_id: Option<NonZeroU64>,
+}
+
+impl RenderPresentationStamp {
+    /// Identifies the original extracted frame independently of any GPU submission.
+    #[must_use]
+    pub const fn extracted(self) -> Self {
+        Self {
+            submission_id: None,
+            ..self
+        }
+    }
+}
 
 impl RenderFrameSourceGeneration {
     /// Allocates one non-reused process-local stream without constructing a gameplay Runtime.
@@ -86,6 +110,7 @@ impl From<RuntimeGeneration> for RenderFrameSourceGeneration {
 pub struct RenderFramePacket {
     pub(crate) source_generation: RenderFrameSourceGeneration,
     frame_index: u64,
+    pub(crate) submission_id: Option<NonZeroU64>,
     pub(crate) target: RenderFrameTarget,
     logical_target: RenderTarget,
     adapted_from_window: Option<WindowId>,
@@ -100,6 +125,15 @@ pub struct RenderFramePacket {
 }
 
 impl RenderFramePacket {
+    #[must_use]
+    pub const fn presentation_stamp(&self) -> RenderPresentationStamp {
+        RenderPresentationStamp {
+            source_generation: self.source_generation,
+            frame_index: self.frame_index,
+            submission_id: self.submission_id,
+        }
+    }
+
     #[must_use]
     pub const fn source_generation(&self) -> RenderFrameSourceGeneration {
         self.source_generation
@@ -227,6 +261,7 @@ impl RenderFramePacket {
         Ok(Self {
             target: RenderFrameTarget::Image(target),
             adapted_from_window: Some(window.id),
+            submission_id: None,
             ..self.clone()
         })
     }
@@ -246,6 +281,7 @@ pub fn build_window_overlay_frame_packet(
     Some(RenderFramePacket {
         source_generation: RenderFrameSourceGeneration::runtime(generation),
         frame_index,
+        submission_id: None,
         target: RenderFrameTarget::Window(window),
         logical_target: RenderTarget::Window(window.id),
         adapted_from_window: None,
@@ -361,6 +397,7 @@ pub fn build_render_frame_packet_for_source<'a>(
     Ok(Some(RenderFramePacket {
         source_generation,
         frame_index,
+        submission_id: None,
         target,
         logical_target: first.target,
         adapted_from_window: None,

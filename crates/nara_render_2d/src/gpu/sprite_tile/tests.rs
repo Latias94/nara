@@ -193,6 +193,7 @@ fn tile_chunk(
         },
         geometry: geometry.into(),
         first_instance: 0,
+        world_translation: Vec2::ZERO,
     }
 }
 

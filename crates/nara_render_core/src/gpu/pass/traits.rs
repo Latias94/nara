@@ -13,7 +13,7 @@ use super::RenderPassContext;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass {
-    /// Starts a new submission and discards any unpublished results from the previous one.
+    /// Starts recording a new submission.
     fn begin_frame(&mut self) {}
 
     /// Discards unpublished results when any pass rejects the submission.
@@ -53,9 +53,16 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
-    /// Starts CPU extraction for a submission, before discovering image reads or planning targets.
-    /// The hook also runs when no destination uses this pass's view dimension.
-    fn begin_frame_extraction(&mut self, _world: &World, _has_views: bool) {}
+    /// Starts CPU extraction before target planning. A complete batch lists all destinations,
+    /// including windows waiting for an attachment. A single-target submission only updates
+    /// the views of its destination.
+    fn begin_frame_extraction(
+        &mut self,
+        _world: &World,
+        _frames: &[&RenderFramePacket],
+        _complete: bool,
+    ) {
+    }
 
     /// Advances frame-local state after the renderer accepts the batch for recording.
     fn begin_frame(&mut self) {}
@@ -114,17 +121,28 @@ pub trait RenderViewPass: Any {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError>;
 
+    fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+        None
+    }
+
     fn clear_caches(&mut self) {}
 }
 
-/// Connects an overlay's recorded frame to the window that displays it.
+/// Connects recorded geometry to the exact frame made available to display or sample.
 pub trait RenderPresentationHook {
-    /// Publishes the result of this frame and target once its swapchain image presents.
+    /// Retains recorded geometry for a window that can now be presented.
+    fn on_window_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    /// Publishes the submitted result once its swapchain image presents.
     fn on_presented(
         &mut self,
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError>;
+
+    /// Publishes the geometry of an image output submitted on the renderer's queue.
+    /// Hosts displaying a leased image can pair input with that image's presentation stamp.
+    fn on_image_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     /// Invalidates visible geometry while the host restores or reconfigures the surface.
     fn on_surface_invalidated(&mut self, _world: &mut World, _window: WindowId) {}
