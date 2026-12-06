@@ -1235,6 +1235,154 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
 }
 
 #[test]
+fn standalone_prefab_cooks_into_npak_and_loads_as_an_independent_instance() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, Assets, RuntimeAssetSource, image::ImageAssetLoader,
+        load_asset_sync,
+    };
+    use nara_core::{EntityUuid, Vec2};
+    use nara_reflect::ComponentRegistryPlugin;
+    use nara_render_2d::material::SpriteMaterialLoader;
+    use nara_scene::{
+        Name, PrefabAsset, PrefabInstantiateOptions, PrefabMember, PrefabOrigin, SceneManager,
+        ScenePlugin, components::SpriteSource, cooked::CookedPrefab, instantiate_prefab_sync,
+    };
+
+    const STANDALONE: &str = "0193a100-1111-7000-8000-000000000007";
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    fixture(project);
+    fs::write(project.join("nara.toml"), format!(
+        "[project]\nname = 'Prefab fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{STANDALONE}']\n",
+    )).unwrap();
+    let root = project.join("assets");
+    fs::write(
+        root.join("standalone.prefab.ron"),
+        format!(
+            r#"
+Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000005",
+    assets: {{"node": (id: "{PREFAB}", hint: "node.prefab.ron")}},
+    entities: [
+        (id: "0513a100-1111-7000-8000-000000000006", name: "Standalone", prefab: "@node"),
+        (id: "0513a100-1111-7000-8000-000000000007", name: "Child",
+         parent: Some("0513a100-1111-7000-8000-000000000006")),
+    ])"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("standalone.prefab.ron.meta"),
+        format!(r#"AssetMeta(id: "{STANDALONE}", importer: "nara.prefab", settings: ())"#,),
+    )
+    .unwrap();
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let id: AssetId = STANDALONE.parse().unwrap();
+    let root_uuid: EntityUuid = "0513a100-1111-7000-8000-000000000008".parse().unwrap();
+    let first = cook().unwrap();
+    assert_eq!(
+        (first.assets, first.cache_hits, first.cache_misses),
+        (4, 0, 4)
+    );
+    let bytes = fs::read(&first.archive).unwrap();
+    let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
+    assert!(archive.entry(ENTRY.parse().unwrap()).is_none());
+    assert!(archive.entry(PREFAB.parse().unwrap()).is_none());
+    assert_eq!(archive.entry(id).unwrap().kind.to_wire(), 20);
+    let payload = archive.read_kind(id, NpakEntryKind::Prefab).unwrap();
+    assert_eq!(&payload[..8], b"NPRF\x01\x00\x00\x00");
+    let prefab = CookedPrefab::parse(&payload).unwrap();
+    assert_eq!(prefab.entity_count(), 2);
+    assert_eq!(
+        prefab.asset_dependencies(),
+        &[
+            AssetProductRef::primary(PNG.parse().unwrap()),
+            AssetProductRef::primary(MATERIAL.parse().unwrap()),
+        ]
+    );
+    {
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+            .unwrap()
+            .register_asset_loader(ImageAssetLoader)
+            .unwrap()
+            .register_asset_loader(SpriteMaterialLoader)
+            .unwrap();
+        app.set_asset_source(RuntimeAssetSource::from_npak(&first.archive).unwrap())
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_sync::<PrefabAsset>(world, id).unwrap();
+        let loaded = world.resource::<Assets<PrefabAsset>>().get(handle).unwrap();
+        assert_eq!(loaded.bytes(), payload);
+        let spawned = instantiate_prefab_sync(
+            world,
+            id,
+            PrefabInstantiateOptions::default().with_instance_uuid(root_uuid),
+        )
+        .unwrap();
+        assert_eq!(
+            world.get::<Name>(spawned.root).unwrap().as_str(),
+            "Standalone"
+        );
+        assert_eq!(
+            world.get::<SpriteSource>(spawned.root).unwrap().size,
+            Vec2::new(12.0, 8.0)
+        );
+        assert_eq!(
+            world.get::<PrefabOrigin>(spawned.root),
+            Some(&PrefabOrigin {
+                prefab: id,
+                instance_uuid: root_uuid
+            })
+        );
+        assert_eq!(
+            world.resource::<SceneManager>().entities(spawned.instance),
+            Some(&spawned.entities)
+        );
+        let child = spawned
+            .entities
+            .iter()
+            .find(|&(&uuid, _)| uuid != root_uuid)
+            .unwrap()
+            .1;
+        assert_eq!(world.get::<PrefabMember>(*child).unwrap().root, root_uuid);
+    }
+
+    let warm = cook().unwrap();
+    assert_eq!((warm.cache_hits, warm.cache_misses), (4, 0));
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+    let nested_meta = root.join("node.prefab.ron.meta");
+    let meta = fs::read_to_string(&nested_meta).unwrap();
+    fs::write(
+        &nested_meta,
+        format!("{meta}\n// fingerprinted nested sidecar\n"),
+    )
+    .unwrap();
+    let meta_edit = cook().unwrap();
+    assert_eq!((meta_edit.cache_hits, meta_edit.cache_misses), (3, 1));
+    assert_eq!(fs::read(&meta_edit.archive).unwrap(), bytes);
+
+    let nested = root.join("node.prefab.ron");
+    let source = fs::read_to_string(&nested)
+        .unwrap()
+        .replace("(12.0, 8.0)", "(14.0, 8.0)");
+    fs::write(&nested, &source).unwrap();
+    let edited = cook().unwrap();
+    assert_eq!((edited.cache_hits, edited.cache_misses), (3, 1));
+    let edited_bytes = fs::read(&edited.archive).unwrap();
+    assert_ne!(edited_bytes, bytes);
+    fs::write(
+        &nested,
+        source.replace(r#"image: "@pixel""#, r#"image: "@paint""#),
+    )
+    .unwrap();
+    assert!(matches!(cook(), Err(DeliveryError::WrongProductKind {
+        owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
+    }) if owner == AssetProductRef::primary(id) && reference.source_id() == MATERIAL.parse().unwrap()));
+    assert_eq!(fs::read(&edited.archive).unwrap(), edited_bytes);
+}
+
+#[test]
 fn cook_requires_the_prefab_importer_for_instance_sources() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();

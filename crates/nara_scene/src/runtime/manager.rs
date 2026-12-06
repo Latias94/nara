@@ -27,9 +27,15 @@ use crate::{
 
 use super::{SceneAsset, SceneAssetError, SceneRegistry};
 
+mod prefab;
 mod preload;
 mod spawn;
 
+pub use prefab::{
+    PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, instantiate_prefab_asset_sync,
+    instantiate_prefab_sync,
+};
 use preload::{Preload, PreloadStamp, Progress, validate_resident_dependencies};
 pub use spawn::{
     instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
@@ -211,6 +217,12 @@ pub enum SceneError {
     DependencyValidationFailed { scene_id: AssetId, message: String },
     #[error("scene '{scene_id}' failed application validation: {message}")]
     ValidationFailed { scene_id: AssetId, message: String },
+    #[error("parent entity {parent:?} of scene or prefab '{scene_id}' does not exist")]
+    MissingParent { scene_id: AssetId, parent: Entity },
+    #[error("prefab would reuse the UUID of a live entity: {0}")]
+    PrefabUuidInUse(EntityUuid),
+    #[error("could not generate a prefab instance UUID: {0}")]
+    PrefabUuidGeneration(#[source] std::io::Error),
     #[error("scene '{scene_id}' was cancelled during activation")]
     ActivationCancelled { scene_id: AssetId },
     #[error("scene preload {preload:?} is unknown, cancelled, or already consumed")]
@@ -511,7 +523,7 @@ fn instantiate_pending(
         validate(&prepared)
             .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
     }
-    commit_scene(world, instance, scene_id, prepared);
+    commit_scene(world, instance, scene_id, prepared, None);
     Ok(())
 }
 
@@ -520,54 +532,91 @@ fn commit_scene(
     instance: SceneInstanceId,
     scene_id: AssetId,
     prepared: PreparedScene<'_>,
+    parent: Option<Entity>,
+) -> bool {
+    commit_instance(world, instance, scene_id, |world| {
+        prepared.spawn_with(
+            world,
+            parent,
+            |entity| membership(instance, entity),
+            |_, _| {},
+        )
+    })
+}
+
+fn membership(instance: SceneInstanceId, entity: EntityUuid) -> (SceneMember, SceneEntityIdentity) {
+    (
+        SceneMember(instance),
+        SceneEntityIdentity(LiveEntityAddress { instance, entity }),
+    )
+}
+
+fn commit_instance(
+    world: &mut World,
+    instance: SceneInstanceId,
+    scene_id: AssetId,
+    spawn: impl FnOnce(&mut World) -> BTreeMap<EntityUuid, Entity>,
 ) -> bool {
     let mut manager = world.resource_mut::<SceneManager>();
     if !manager.instances.contains_key(&instance) {
         return false;
     }
-    let promote = manager.switching == Some(instance);
-    if promote {
-        let previous = manager.main;
-        // Unload and spawn hooks can request the next switch.
-        manager.switching = None;
-        if let Some(previous) = previous {
-            unload(world, previous);
-        }
-    }
-    let manager = world.resource::<SceneManager>();
-    if manager.unload.contains(&instance) || promote && manager.main.is_some() {
+    if manager.unload.contains(&instance) {
         unload(world, instance);
         return false;
     }
-    if !manager.instances.contains_key(&instance) {
-        return false;
+    let promotion = (manager.switching == Some(instance)).then_some(manager.main);
+    if promotion.is_some() {
+        manager.switching = None;
     }
-    let entities = prepared.spawn(world, |entity| {
-        (
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress { instance, entity }),
-        )
-    });
-    // Batch insertion invokes hooks but leaves their queued commands deferred.
+
+    let entities = spawn(world);
+    world
+        .resource_mut::<SceneManager>()
+        .instances
+        .get_mut(&instance)
+        .expect("batch insertion does not flush commands")
+        .entities = entities;
     world.flush();
+
     let world_id = world.id();
-    let mut manager = world.resource_mut::<SceneManager>();
-    let cancelled = manager.unload.contains(&instance) || promote && manager.main.is_some();
-    let Some(entry) = manager.instances.get_mut(&instance) else {
-        despawn_members(world, instance);
+    let manager = world.resource::<SceneManager>();
+    let Some(entry) = manager.instances.get(&instance) else {
         return false;
     };
-    entry.entities = entities;
-    if cancelled {
+    if manager.unload.contains(&instance)
+        || promotion.is_some_and(|previous| manager.main != previous)
+        || !entry.entities.iter().all(|(&entity, &live)| {
+            has_live_identity(world, LiveEntityAddress { instance, entity }, live)
+        })
+    {
         unload(world, instance);
         return false;
     }
-    entry.state = SceneLoadState::Ready;
+
+    let mut manager = world.resource_mut::<SceneManager>();
+    manager
+        .instances
+        .get_mut(&instance)
+        .expect("validated instance")
+        .state = SceneLoadState::Ready;
     manager.world = Some(world_id);
     manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);
-    if promote {
+    if promotion.is_some() {
         manager.main = Some(instance);
+    }
+    if let Some(Some(previous)) = promotion {
+        unload(world, previous);
+    }
+
+    let manager = world.resource::<SceneManager>();
+    if manager.unload.contains(&instance) {
+        unload(world, instance);
+        return false;
+    }
+    if manager.state(instance) != Some(&SceneLoadState::Ready) {
+        return false;
     }
     emit(world, SceneEvent::Ready { instance, scene_id });
     true
@@ -594,61 +643,89 @@ fn fail(world: &mut World, instance: SceneInstanceId, scene_id: AssetId, error: 
 }
 
 fn unload(world: &mut World, instance: SceneInstanceId) {
-    let mut manager = world.resource_mut::<SceneManager>();
-    manager.unload.remove(&instance);
-    let Some(entry) = manager.instances.remove(&instance) else {
-        return;
-    };
-    manager.world_revision = manager.world_revision.saturating_add(1);
-    manager.pending.remove(&instance);
-    if manager.main == Some(instance) {
-        manager.main = None;
+    let mut pending = vec![instance];
+    while let Some(instance) = pending.pop() {
+        let mut manager = world.resource_mut::<SceneManager>();
+        manager.unload.remove(&instance);
+        let Some(entry) = manager.instances.remove(&instance) else {
+            continue;
+        };
+        manager.world_revision = manager.world_revision.saturating_add(1);
+        manager.pending.remove(&instance);
+        if manager.main == Some(instance) {
+            manager.main = None;
+        }
+        if manager.switching == Some(instance) {
+            manager.switching = None;
+        }
+        if entry.state == SceneLoadState::Ready || !entry.entities.is_empty() {
+            // A cancelled activation owns all of its allocated slots, even if a hook
+            // detached one or changed its SceneMember before the commit was published.
+            let staged =
+                (entry.state != SceneLoadState::Ready).then(|| entry.entities.into_values());
+            pending.extend(
+                despawn_members(world, instance, staged.into_iter().flatten())
+                    .into_iter()
+                    .rev(),
+            );
+        }
+        emit(
+            world,
+            SceneEvent::Unloaded {
+                instance,
+                scene_id: entry.scene_id,
+            },
+        );
     }
-    if manager.switching == Some(instance) {
-        manager.switching = None;
-    }
-    if entry.state == SceneLoadState::Ready || !entry.entities.is_empty() {
-        despawn_members(world, instance);
-    }
-    emit(
-        world,
-        SceneEvent::Unloaded {
-            instance,
-            scene_id: entry.scene_id,
-        },
-    );
 }
 
-fn despawn_members(world: &mut World, instance: SceneInstanceId) {
+fn despawn_members(
+    world: &mut World,
+    instance: SceneInstanceId,
+    staged: impl Iterator<Item = Entity>,
+) -> BTreeSet<SceneInstanceId> {
     let entities = world
         .query_filtered::<(Entity, &SceneMember), Allow<Disabled>>()
         .iter(world)
         .filter_map(|(entity, member)| (member.0 == instance).then_some(entity))
-        .collect::<Vec<_>>();
-    detach_other_instances(world, instance, &entities);
+        .chain(staged)
+        .collect::<BTreeSet<_>>();
+    let dependents = detach_other_instances(world, instance, &entities);
     for entity in entities {
         if let Ok(entity) = world.get_entity_mut(entity) {
             entity.despawn();
         }
     }
+    dependents
 }
 
-fn detach_other_instances(world: &mut World, instance: SceneInstanceId, entities: &[Entity]) {
+fn detach_other_instances(
+    world: &mut World,
+    instance: SceneInstanceId,
+    entities: &BTreeSet<Entity>,
+) -> BTreeSet<SceneInstanceId> {
     let mut visited = EntityHashSet::default();
-    let mut pending = entities.to_vec();
+    let mut dependents = BTreeSet::new();
+    let mut pending: Vec<_> = entities.iter().copied().collect();
     while let Some(entity) = pending.pop() {
         if !visited.insert(entity) {
             continue;
         }
-        if world
-            .get::<SceneMember>(entity)
-            .is_some_and(|member| member.0 != instance)
+        if !entities.contains(&entity)
+            && let Some(&SceneMember(child)) = world.get::<SceneMember>(entity)
+            && child != instance
         {
+            if world.get::<PrefabParentUnloadPolicy>(entity)
+                == Some(&PrefabParentUnloadPolicy::DespawnWithParent)
+            {
+                dependents.insert(child);
+            }
             world.entity_mut(entity).remove::<ChildOf>();
         } else if let Some(children) = world.get::<Children>(entity) {
             pending.extend(children);
         }
     }
+    dependents
 }
 
 fn emit(world: &mut World, event: SceneEvent) {

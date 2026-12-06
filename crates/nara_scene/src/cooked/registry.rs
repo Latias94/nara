@@ -1,4 +1,4 @@
-use std::{any::Any, collections::BTreeMap};
+use std::{any::Any, collections::BTreeMap, sync::Arc};
 
 use bevy_ecs::{component::Component, entity::Entity, world::World};
 #[cfg(feature = "runtime")]
@@ -27,11 +27,13 @@ use crate::{
         SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource, Transform2d,
         Transform3d, Visibility,
     },
+    prefab_identity::visit_entity_references_mut,
     spatial::MorphWeights3d,
 };
 
 use super::{
-    CookedScene, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,
+    CookedRows, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,
+    prefab::PrefabRemap,
     wire::{self, Column},
 };
 
@@ -86,6 +88,7 @@ impl CookedRegistry {
                     field.has_capability(ComponentCapability::AssetRef)
                         || field.has_capability(ComponentCapability::EntityRef)
                 }),
+                schema: Arc::new(schema.clone()),
                 decode: decode_column::<T>,
                 #[cfg(feature = "runtime")]
                 prepare_property: prepare_schema_field::<T>,
@@ -157,9 +160,10 @@ impl CookedRegistry {
 
     pub(super) fn prepare(
         &self,
-        scene: &CookedScene<'_>,
+        scene: &CookedRows<'_>,
         unknown: UnknownComponentPolicy,
         skipped: &mut SkippedColumns,
+        remap: Option<&PrefabRemap<'_>>,
     ) -> Result<Vec<Box<dyn ReadyColumn>>, CookedSceneError> {
         let entries = scene
             .columns
@@ -167,7 +171,7 @@ impl CookedRegistry {
             .map(|column| {
                 let Some(entry) = self.entries.get(&column.type_hash) else {
                     if unknown == UnknownComponentPolicy::Skip {
-                        column.read_rows(scene.entity_count(), |_index, _| {
+                        column.read_rows(scene.entities.len(), |_index, _| {
                             #[cfg(feature = "runtime")]
                             skipped
                                 .rows
@@ -200,7 +204,7 @@ impl CookedRegistry {
             .iter()
             .zip(entries)
             .filter_map(|(column, entry)| Some((column, entry?)))
-            .map(|(column, entry)| (entry.decode)(scene, column, entry))
+            .map(|(column, entry)| (entry.decode)(scene, column, entry, remap))
             .collect()
     }
 
@@ -222,8 +226,12 @@ impl CookedRegistry {
     }
 }
 
-type DecodeColumn =
-    fn(&CookedScene<'_>, &Column<'_>, &Entry) -> Result<Box<dyn ReadyColumn>, CookedSceneError>;
+type DecodeColumn = fn(
+    &CookedRows<'_>,
+    &Column<'_>,
+    &Entry,
+    Option<&PrefabRemap<'_>>,
+) -> Result<Box<dyn ReadyColumn>, CookedSceneError>;
 
 #[derive(Clone)]
 struct Entry {
@@ -232,6 +240,7 @@ struct Entry {
     native_type: std::any::TypeId,
     schema_hash: [u8; 32],
     has_references: bool,
+    schema: Arc<TypeSchema>,
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
     prepare_property: PrepareSchemaProperty,
@@ -270,9 +279,16 @@ impl dyn ReadyColumn {
             .downcast_ref::<TypedColumn<T>>()
             .map(|column| column.0.as_slice())
     }
+
+    #[cfg(feature = "runtime")]
+    pub(super) fn typed_rows_mut<T: Component>(&mut self) -> Option<&mut Vec<(usize, T)>> {
+        (self as &mut dyn Any)
+            .downcast_mut::<TypedColumn<T>>()
+            .map(|column| &mut column.0)
+    }
 }
 
-struct TypedColumn<T>(Vec<(usize, T)>);
+pub(super) struct TypedColumn<T>(pub(super) Vec<(usize, T)>);
 
 impl<T: Schema> ReadyColumn for TypedColumn<T> {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]) {
@@ -322,31 +338,35 @@ impl<T: Schema> ReadyColumn for TypedColumn<T> {
 }
 
 fn decode_column<T: Component + Schema>(
-    scene: &CookedScene<'_>,
+    scene: &CookedRows<'_>,
     column: &Column<'_>,
     entry: &Entry,
+    remap: Option<&PrefabRemap<'_>>,
 ) -> Result<Box<dyn ReadyColumn>, CookedSceneError> {
     Ok(Box::new(TypedColumn(decode_rows::<T>(
-        scene, column, entry,
+        scene, column, entry, remap,
     )?)))
 }
 
 fn decode_rows<T: Schema>(
-    scene: &CookedScene<'_>,
+    scene: &CookedRows<'_>,
     column: &Column<'_>,
     entry: &Entry,
+    remap: Option<&PrefabRemap<'_>>,
 ) -> Result<Vec<(usize, T)>, CookedSceneError> {
     let mut values = Vec::with_capacity(column.row_count);
-    column.read_rows(scene.entity_count(), |index, payload| {
+    column.read_rows(scene.entities.len(), |index, payload| {
         let entity = scene.entities[index].id;
         let invalid = |source| CookedSceneError::Component {
             component: entry.component,
             entity,
             source,
         };
-        let component = T::decode_postcard(payload).map_err(invalid)?;
-        if entry.has_references {
+        let mut component = T::decode_postcard(payload).map_err(invalid)?;
+        let mount_fields = remap.and_then(|remap| remap.mount_fields(column.type_hash, index));
+        if entry.has_references || mount_fields.is_some() {
             let mut missing = None;
+            let mut changed = false;
             component
                 .visit_postcard_references(&mut |reference| {
                     if missing.is_some() {
@@ -369,12 +389,48 @@ fn decode_rows<T: Schema>(
                                 target,
                             })
                         }
+                        PostcardReference::Entity(target) => {
+                            changed |= remap.is_some_and(|remap| remap.ids[&target] != target);
+                            None
+                        }
                         _ => None,
                     };
                 })
                 .map_err(invalid)?;
             if let Some(error) = missing {
                 return Err(error);
+            }
+            if let Some(remap) = remap.filter(|_| changed || mount_fields.is_some()) {
+                let mut value = component.encode_component().map_err(invalid)?;
+                visit_entity_references_mut(&mut value, |id| {
+                    if let Some(&derived) = remap.ids.get(id) {
+                        *id = derived;
+                    } else {
+                        missing = Some(CookedSceneError::MissingEntityReference {
+                            component: entry.component,
+                            entity,
+                            target: *id,
+                        });
+                    }
+                });
+                if let Some(error) = missing {
+                    return Err(error);
+                }
+                for (path, &authored) in mount_fields.into_iter().flatten() {
+                    let Ok(ComponentValue::EntityReference(id)) = value.get_path_mut(path) else {
+                        return Err(CookedSceneError::Format(
+                            "NPRF mount binding does not select an entity reference",
+                        ));
+                    };
+                    if authored == remap.root {
+                        *id = remap.root;
+                    }
+                }
+                let payload = entry
+                    .schema
+                    .encode_postcard_value(&value)
+                    .map_err(invalid)?;
+                component = T::decode_postcard(&payload).map_err(invalid)?;
             }
         }
         values.push((index, component));

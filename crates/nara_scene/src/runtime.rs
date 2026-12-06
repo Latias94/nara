@@ -1,5 +1,6 @@
 pub mod bridge;
 mod manager;
+mod prefab_asset;
 mod tilemap;
 
 use std::sync::Arc;
@@ -27,11 +28,15 @@ use crate::{
 
 use crate::cooked::UnknownComponentPolicy;
 pub use manager::{
-    LiveEntityAddress, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
-    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePreloadId,
-    SceneSpawnOptions, SceneSpawnOutcome, instantiate_scene_asset_sync, instantiate_scene_sync,
-    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
+    LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneError, SceneEvent,
+    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
+    SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
+    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+    instantiate_scene_sync, switch_scene_asset_sync, switch_scene_asset_sync_with_options,
+    switch_scene_sync,
 };
+pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
 /// Validated NSCN bytes with the product references required by their component values.
@@ -93,12 +98,37 @@ impl AssetLoader for SceneAssetLoader {
 }
 
 #[cfg(feature = "cook")]
+type ReadPrefabSource<'a> =
+    dyn FnMut(AssetId) -> Result<crate::authoring::SceneDocument, String> + 'a;
+
+#[cfg(feature = "cook")]
 impl SceneAssetLoader {
     fn cook(
         &self,
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<SceneAsset, SceneAssetError> {
+        let cooked = self.with_source_documents(
+            bytes,
+            context,
+            nara_asset::SCENE_IMPORTER,
+            |_, scene, schemas, load| crate::cook::cook_scene(scene, schemas, load),
+        )?;
+        Ok(SceneAsset::from_cooked(cooked.bytes)?)
+    }
+
+    fn with_source_documents<T>(
+        &self,
+        bytes: &[u8],
+        context: &mut AssetLoadContext<'_>,
+        importer: &'static str,
+        compile: impl FnOnce(
+            AssetId,
+            &crate::authoring::SceneDocument,
+            &nara_reflect::ComponentSchemaCatalog,
+            &mut ReadPrefabSource<'_>,
+        ) -> Result<T, crate::cook::CookSceneError>,
+    ) -> Result<T, SceneAssetError> {
         use crate::authoring::SceneDocument;
 
         fn parse(
@@ -121,23 +151,23 @@ impl SceneAssetLoader {
             .clone();
         if context
             .meta()
-            .is_some_and(|meta| meta.importer() != "nara.scene")
+            .is_some_and(|meta| meta.importer() != importer)
         {
             return Err(SceneAssetError::WrongImporter {
                 id: context.id(),
-                expected: "nara.scene",
+                expected: importer,
             });
         }
         let scene = parse(bytes, &schemas)?;
         let mut prefab_read_error = None;
-        let cooked = crate::cook::cook_scene(&scene, &schemas, |id| {
+        let cooked = compile(context.id(), &scene, &schemas, &mut |id| {
             if context
                 .meta_for(id)
-                .is_some_and(|meta| meta.importer() != "nara.prefab")
+                .is_some_and(|meta| meta.importer() != nara_asset::PREFAB_IMPORTER)
             {
                 return Err(SceneAssetError::WrongImporter {
                     id,
-                    expected: "nara.prefab",
+                    expected: nara_asset::PREFAB_IMPORTER,
                 }
                 .to_string());
             }
@@ -152,7 +182,7 @@ impl SceneAssetLoader {
         if let Some(error) = prefab_read_error {
             return Err(error.into());
         }
-        Ok(SceneAsset::from_cooked(cooked?.bytes)?)
+        Ok(cooked?)
     }
 }
 
@@ -161,7 +191,7 @@ pub enum SceneAssetError {
     #[error(transparent)]
     Cooked(#[from] CookedSceneError),
     #[cfg(not(feature = "cook"))]
-    #[error("source scene loading requires the 'cook' feature")]
+    #[error("source scene or prefab loading requires the 'cook' feature")]
     SourceDisabled,
     #[cfg(feature = "cook")]
     #[error("the scene Schema catalog is unavailable")]
@@ -173,7 +203,7 @@ pub enum SceneAssetError {
     #[error("asset '{id}' does not use the '{expected}' importer")]
     WrongImporter { id: AssetId, expected: &'static str },
     #[cfg(feature = "cook")]
-    #[error("scene source is not UTF-8: {0}")]
+    #[error("scene or prefab source is not UTF-8: {0}")]
     Utf8(#[from] std::str::Utf8Error),
     #[cfg(feature = "cook")]
     #[error(transparent)]
@@ -346,7 +376,7 @@ fn validate_asset_references(
         }
     }
     for row in prepared.rows() {
-        for (field, reference, expected) in row.asset_links_3d().iter() {
+        for (field, reference, expected) in row.asset_links_3d() {
             let actual = source
                 .ok_or(AssetError::MissingRuntimeSource)?
                 .backend()
@@ -480,7 +510,17 @@ impl Plugin for ScenePlugin {
                 message: error.to_string(),
             })?;
         let loader = SceneAssetLoader::default();
+        app.register_schema::<PrefabOrigin>()
+            .and_then(|app| app.register_schema::<PrefabMember>())
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: SCENE_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
         app.register_asset_loader(loader.clone())?
+            .register_asset_loader(PrefabAssetLoader {
+                #[cfg(feature = "cook")]
+                source: loader.clone(),
+            })?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
             .insert_resource(SceneRegistry {
                 native,

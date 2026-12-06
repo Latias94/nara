@@ -90,6 +90,15 @@ uuid_identity!(
     "Stable UUID of a document across open and close cycles."
 );
 
+impl EntityUuid {
+    /// Generates a fresh entity identity using the platform random-byte source.
+    pub fn try_random() -> Result<Self, getrandom::Error> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+        Ok(Self(uuid::Builder::from_random_bytes(bytes).into_uuid()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UuidIdError {
     Invalid(uuid::Error),

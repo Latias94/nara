@@ -1,18 +1,17 @@
-use bevy_ecs::{
-    hierarchy::ChildOf,
-    prelude::{Entity, Messages, World},
-};
+use bevy_ecs::prelude::{Entity, Messages, World};
 use nara_asset::{
-    AssetError, AssetLoadError, RuntimeAssetSource, is_runtime_asset_resident, load_asset_sync,
-    load_product_dependency_sync,
+    AssetError, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
+    is_runtime_asset_resident, load_asset_sync, load_product_dependency_sync,
 };
 use nara_core::AssetId;
 
 use super::{
-    CookedScene, SceneAsset, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
-    SceneManager, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, commit_scene,
+    CookedScene, PreparedScene, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
+    SceneInstantiateOptions, SceneManager, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
+    commit_scene,
     preload::{resident_scene, validate_resident_dependencies},
 };
+use crate::spatial::{Transform2d, Transform3d};
 
 /// Immediately loads and activates an entry scene during app setup. A validation or loading error
 /// preserves the main scene and any pending switch.
@@ -81,48 +80,29 @@ pub fn instantiate_scene_asset_sync(
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
     let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = world.resource::<SceneRegistry>().prepare_with_policy(
+    let mut prepared = world.resource::<SceneRegistry>().prepare_with_policy(
         &scene,
         scene_id,
         world.get_resource::<RuntimeAssetSource>(),
         None,
         options.unknown_components,
     )?;
-    let mut skipped_dependencies = Vec::new();
-    for &reference in asset.asset_dependencies() {
-        let handle = match load_product_dependency_sync(world, reference) {
-            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
-                if options.skip_unregistered_dependencies =>
-            {
-                skipped_dependencies.push((reference, kind));
-                continue;
-            }
-            result => result?,
-        };
-        if !is_runtime_asset_resident(world, handle) {
-            return Err(SceneError::DependencyNotResident {
-                scene_id,
-                reference,
-            });
-        }
-    }
+    offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
+    let skipped_dependencies = load_dependencies(
+        world,
+        scene_id,
+        asset.asset_dependencies(),
+        options.skip_unregistered_dependencies,
+    )?;
     validate_resident_dependencies(world, scene_id, &prepared)?;
-    if let Some(parent) = options.parent
-        && world.get_entity(parent).is_err()
-    {
-        return Err(SceneError::ValidationFailed {
-            scene_id,
-            message: format!("instantiate parent entity {parent:?} does not exist"),
-        });
-    }
+    validate_parent(world, scene_id, options.parent)?;
     let skipped_components = prepared.skipped_components().to_vec();
     let instance = world
         .resource_mut::<SceneManager>()
         .reserve_instance(scene_id);
-    if !commit_scene(world, instance, scene_id, prepared) {
+    if !commit_scene(world, instance, scene_id, prepared, options.parent) {
         return Err(SceneError::ActivationCancelled { scene_id });
     }
-    apply_instantiate_root_overrides(world, instance, options);
     Ok(SceneSpawnOutcome {
         instance,
         skipped_components,
@@ -130,59 +110,34 @@ pub fn instantiate_scene_asset_sync(
     })
 }
 
-fn apply_instantiate_root_overrides(
-    world: &mut World,
-    instance: SceneInstanceId,
-    options: SceneInstantiateOptions,
+pub(super) fn offset_roots(
+    prepared: &mut PreparedScene<'_>,
+    transform_2d: Option<Transform2d>,
+    transform_3d: Option<Transform3d>,
 ) {
-    if options.parent.is_none() && options.transform_2d.is_none() && options.transform_3d.is_none()
+    if let Some(offset) = transform_2d {
+        prepared.map_root_components::<Transform2d>(|original| {
+            original.map_or(offset, |transform| offset.mul_transform(transform))
+        });
+    }
+    if let Some(offset) = transform_3d {
+        prepared.map_root_components::<Transform3d>(|original| {
+            original.map_or(offset, |transform| offset.mul_transform(transform))
+        });
+    }
+}
+
+pub(super) fn validate_parent(
+    world: &World,
+    scene_id: AssetId,
+    parent: Option<Entity>,
+) -> Result<(), SceneError> {
+    if let Some(parent) = parent
+        && world.get_entity(parent).is_err()
     {
-        return;
+        return Err(SceneError::MissingParent { scene_id, parent });
     }
-    let Some(entities) = world
-        .resource::<SceneManager>()
-        .entities(instance)
-        .map(|map| map.values().copied().collect::<Vec<_>>())
-    else {
-        return;
-    };
-    let roots: Vec<Entity> = entities
-        .into_iter()
-        .filter(|&entity| {
-            world
-                .get_entity(entity)
-                .is_ok_and(|entry| !entry.contains::<ChildOf>())
-        })
-        .collect();
-    let valid_parent = options
-        .parent
-        .filter(|&parent| world.get_entity(parent).is_ok());
-    for root in roots {
-        if let Some(parent) = valid_parent
-            && parent != root
-            && let Ok(mut entry) = world.get_entity_mut(root)
-        {
-            entry.insert(ChildOf(parent));
-        }
-        if let Some(offset_2d) = options.transform_2d
-            && let Ok(mut entry) = world.get_entity_mut(root)
-        {
-            let combined = entry
-                .get::<crate::spatial::Transform2d>()
-                .copied()
-                .map_or(offset_2d, |existing| offset_2d.mul_transform(existing));
-            entry.insert(combined);
-        }
-        if let Some(offset_3d) = options.transform_3d
-            && let Ok(mut entry) = world.get_entity_mut(root)
-        {
-            let combined = entry
-                .get::<crate::spatial::Transform3d>()
-                .copied()
-                .map_or(offset_3d, |existing| offset_3d.mul_transform(existing));
-            entry.insert(combined);
-        }
-    }
+    Ok(())
 }
 
 /// Synchronously activates a scene with explicit preview loading options.
@@ -201,31 +156,18 @@ pub fn switch_scene_asset_sync_with_options(
         None,
         options.unknown_components,
     )?;
-    let mut skipped_dependencies = Vec::new();
-    for &reference in asset.asset_dependencies() {
-        let handle = match load_product_dependency_sync(world, reference) {
-            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
-                if options.skip_unregistered_dependencies =>
-            {
-                skipped_dependencies.push((reference, kind));
-                continue;
-            }
-            result => result?,
-        };
-        if !is_runtime_asset_resident(world, handle) {
-            return Err(SceneError::DependencyNotResident {
-                scene_id,
-                reference,
-            });
-        }
-    }
+    let skipped_dependencies = load_dependencies(
+        world,
+        scene_id,
+        asset.asset_dependencies(),
+        options.skip_unregistered_dependencies,
+    )?;
     validate_resident_dependencies(world, scene_id, &prepared)?;
     let skipped_components = prepared.skipped_components().to_vec();
-    // A synchronous switch enters the manager only after all fallible preparation succeeds.
     let mut manager = world.resource_mut::<SceneManager>();
     let instance = manager.reserve_instance(scene_id);
     manager.begin_switch(instance);
-    if commit_scene(world, instance, scene_id, prepared) {
+    if commit_scene(world, instance, scene_id, prepared, None) {
         Ok(SceneSpawnOutcome {
             instance,
             skipped_components,
@@ -236,7 +178,38 @@ pub fn switch_scene_asset_sync_with_options(
     }
 }
 
-fn require_plugin(world: &World) -> Result<(), SceneError> {
+pub(super) fn load_dependencies(
+    world: &mut World,
+    scene_id: AssetId,
+    dependencies: &[AssetProductRef],
+    skip_unregistered: bool,
+) -> Result<Vec<(AssetProductRef, NpakEntryKind)>, SceneError> {
+    let mut skipped_dependencies = Vec::new();
+    let mut handles = Vec::with_capacity(dependencies.len());
+    for &reference in dependencies {
+        let handle = match load_product_dependency_sync(world, reference) {
+            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
+                if skip_unregistered =>
+            {
+                skipped_dependencies.push((reference, kind));
+                continue;
+            }
+            result => result?,
+        };
+        handles.push((reference, handle));
+    }
+    for (reference, handle) in handles {
+        if !is_runtime_asset_resident(world, handle) {
+            return Err(SceneError::DependencyNotResident {
+                scene_id,
+                reference,
+            });
+        }
+    }
+    Ok(skipped_dependencies)
+}
+
+pub(super) fn require_plugin(world: &World) -> Result<(), SceneError> {
     if world.contains_resource::<SceneManager>()
         && world.contains_resource::<SceneRegistry>()
         && world.contains_resource::<Messages<SceneEvent>>()

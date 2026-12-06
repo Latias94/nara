@@ -11,7 +11,10 @@ use nara_reflect::{
     ComponentValueShape, Schema, validate_component_value,
 };
 
-use crate::{animation::AnimationTargetBindings, components::AnimationSource};
+use crate::{
+    animation::AnimationTargetBindings, components::AnimationSource,
+    prefab_identity::visit_entity_references_mut,
+};
 
 use super::{
     super::{
@@ -28,8 +31,9 @@ pub(super) fn expand(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
     mode: Mode,
+    standalone: bool,
     load: impl FnMut(AssetId) -> Result<SceneDocument, PrefabError>,
-) -> Result<ExpandedScene, PrefabError> {
+) -> Result<(ExpandedScene, Option<TemplateMountBindings>), PrefabError> {
     validate_source(source)?;
     let mut expansion = Expansion {
         schemas,
@@ -44,16 +48,21 @@ pub(super) fn expand(
         asset_hints: BTreeMap::new(),
         deferred_overrides: Vec::new(),
         animation_targets: source.valid_animation_targets().into_owned(),
+        mount_bindings: standalone.then(TemplateMountBindings::default),
     };
     expansion.collect_hints(source);
     let outer = Scope {
         document: source.id,
         schemas,
-        ids: source
-            .entities
-            .iter()
-            .map(|entity| (entity.id, entity.id))
-            .collect(),
+        ids: if standalone {
+            BTreeMap::new()
+        } else {
+            source
+                .entities
+                .iter()
+                .map(|entity| (entity.id, entity.id))
+                .collect()
+        },
         parent: None,
         assets: &source.assets,
         animation_index: Cell::new(None),
@@ -64,19 +73,45 @@ pub(super) fn expand(
         expansion.entity(entity, entity.id, entity.parent, &outer, None)?;
     }
     expansion.entities.sort_unstable_by_key(|entity| entity.id);
-    Ok(ExpandedScene {
-        document: SceneDocument {
-            id: source.id,
-            assets: source.assets.clone(),
-            entities: expansion.entities,
-            animation_targets: expansion.animation_targets,
+    Ok((
+        ExpandedScene {
+            document: SceneDocument {
+                id: source.id,
+                assets: source.assets.clone(),
+                entities: expansion.entities,
+                animation_targets: expansion.animation_targets,
+            },
+            provenance: expansion.provenance,
+            asset_hints: expansion.asset_hints,
+            deferred_overrides: expansion.deferred_overrides,
+            instance_ids: expansion.instance_ids,
+            authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
         },
-        provenance: expansion.provenance,
-        asset_hints: expansion.asset_hints,
-        deferred_overrides: expansion.deferred_overrides,
-        instance_ids: expansion.instance_ids,
-        authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
-    })
+        expansion.mount_bindings,
+    ))
+}
+
+type FieldBindings = BTreeMap<ComponentFieldPath, TemplateEntityBinding>;
+
+pub(crate) enum TemplateEntityBinding {
+    MountFallback(EntityUuid),
+    Unresolved(EntityUuid),
+}
+
+#[derive(Default)]
+pub(crate) struct TemplateMountBindings {
+    pub(crate) fields: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, FieldBindings>>,
+    pub(crate) animation: BTreeSet<EntityUuid>,
+}
+
+impl TemplateMountBindings {
+    fn fields(&mut self, entity: EntityUuid, component: &ComponentTypeId) -> &mut FieldBindings {
+        self.fields
+            .entry(entity)
+            .or_default()
+            .entry(component.clone())
+            .or_default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,23 +141,52 @@ impl Scope<'_> {
         None
     }
 
-    fn remap(&self, value: &mut ComponentValue, fallback: Option<&Scope<'_>>) {
-        let mut pending = vec![value];
-        while let Some(value) = pending.pop() {
-            match value {
-                ComponentValue::EntityReference(id) => {
-                    if let Some(final_id) = self
-                        .resolve(*id)
-                        .or_else(|| fallback.and_then(|scope| scope.ids.get(id).copied()))
-                    {
-                        *id = final_id;
+    fn remap(
+        &self,
+        value: &mut ComponentValue,
+        fallback: Option<&Scope<'_>>,
+        trace: Option<(&mut FieldBindings, &ComponentFieldPath)>,
+    ) {
+        if let Some((fields, prefix)) = trace {
+            // Enum variants are one-key maps in ComponentValue. Use the concrete key so
+            // a sparse variant edit can replace bindings recorded for that subtree.
+            let mut path: Vec<_> = prefix
+                .segments()
+                .iter()
+                .map(|segment| match segment {
+                    ComponentFieldPathSegment::Variant(variant) => {
+                        ComponentFieldPathSegment::field(variant)
                     }
+                    segment => segment.clone(),
+                })
+                .collect();
+            fields.retain(|key, _| !key.segments().starts_with(&path));
+            remap_with_paths(value, &mut path, &mut |id, path| {
+                if let Some(target) = self.resolve(*id) {
+                    *id = target;
+                } else if let Some(&target) = fallback.and_then(|scope| scope.ids.get(id)) {
+                    fields.insert(
+                        path.iter().cloned().collect(),
+                        TemplateEntityBinding::MountFallback(*id),
+                    );
+                    *id = target;
+                } else {
+                    fields.insert(
+                        path.iter().cloned().collect(),
+                        TemplateEntityBinding::Unresolved(*id),
+                    );
                 }
-                ComponentValue::List(items) => pending.extend(items),
-                ComponentValue::Map(fields) => pending.extend(fields.values_mut()),
-                _ => {}
-            }
+            });
+            return;
         }
+        visit_entity_references_mut(value, |id| {
+            if let Some(final_id) = self
+                .resolve(*id)
+                .or_else(|| fallback.and_then(|scope| scope.ids.get(id).copied()))
+            {
+                *id = final_id;
+            }
+        });
     }
 
     fn component(
@@ -131,6 +195,7 @@ impl Scope<'_> {
         id: &ComponentTypeId,
         source: &SceneComponent,
         fallback: Option<&Scope<'_>>,
+        fields: Option<&mut FieldBindings>,
     ) -> Result<SceneComponent, PrefabError> {
         let SceneComponent::Known { version, value } = source else {
             return Ok(source.clone());
@@ -150,7 +215,8 @@ impl Scope<'_> {
                 )
             })?;
         }
-        self.remap(&mut value, fallback);
+        let root = ComponentFieldPath::empty();
+        self.remap(&mut value, fallback, fields.map(|fields| (fields, &root)));
         Ok(SceneComponent::known(*version, value))
     }
 
@@ -168,6 +234,7 @@ impl Scope<'_> {
             // must take precedence over a mounted prefab's fallback map.
             .filter(|scope| scope.parent.is_some() || fallback.is_some())
             .chain(fallback)
+            .filter(|scope| !scope.ids.is_empty())
             .map(|scope| {
                 if let Some(index) = scope.animation_index.get() {
                     return index;
@@ -182,6 +249,31 @@ impl Scope<'_> {
     }
 }
 
+fn remap_with_paths(
+    value: &mut ComponentValue,
+    path: &mut Vec<ComponentFieldPathSegment>,
+    remap: &mut impl FnMut(&mut EntityUuid, &[ComponentFieldPathSegment]),
+) {
+    match value {
+        ComponentValue::EntityReference(id) => remap(id, path),
+        ComponentValue::List(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(ComponentFieldPathSegment::index(index as u32));
+                remap_with_paths(item, path, remap);
+                path.pop();
+            }
+        }
+        ComponentValue::Map(fields) => {
+            for (key, value) in fields {
+                path.push(ComponentFieldPathSegment::field(key));
+                remap_with_paths(value, path, remap);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
 struct Mount {
     id: EntityUuid,
     parent: Option<EntityUuid>,
@@ -191,6 +283,20 @@ struct Mount {
 struct PrefabSource {
     document: SceneDocument,
     root: EntityUuid,
+}
+
+pub(super) fn prefab_root(
+    document: &SceneDocument,
+    asset: AssetId,
+) -> Result<EntityUuid, PrefabError> {
+    let mut roots = document.entities.iter().filter(|row| row.parent.is_none());
+    let root = roots.next().map(|row| row.id);
+    let remaining = roots.count();
+    root.filter(|_| remaining == 0)
+        .ok_or(PrefabError::InvalidRootCount {
+            asset,
+            roots: remaining + usize::from(root.is_some()),
+        })
 }
 
 struct Expansion<'a, F> {
@@ -206,6 +312,7 @@ struct Expansion<'a, F> {
     asset_hints: BTreeMap<AssetId, AssetPath>,
     deferred_overrides: Vec<DeferredPrefabOverride>,
     animation_targets: AnimationTargetBindings,
+    mount_bindings: Option<TemplateMountBindings>,
 }
 
 impl<F> Expansion<'_, F>
@@ -230,18 +337,7 @@ where
         if !document.animation_targets.is_empty() {
             return Err(PrefabError::FlattenedPrefab { asset });
         }
-        let mut roots = document
-            .entities
-            .iter()
-            .filter(|entity| entity.parent.is_none());
-        let root = roots.next().map(|entity| entity.id);
-        let remaining = roots.count();
-        let root = root
-            .filter(|_| remaining == 0)
-            .ok_or(PrefabError::InvalidRootCount {
-                asset,
-                roots: remaining + usize::from(root.is_some()),
-            })?;
+        let root = prefab_root(&document, asset)?;
         self.collect_hints(&document);
         let source = Rc::new(PrefabSource { document, root });
         self.sources.insert(asset, Rc::clone(&source));
@@ -294,11 +390,17 @@ where
             .components
             .iter()
             .map(|(component, record)| {
-                scope
-                    .component(entity.id, component, record, None)
-                    .map(|record| (component.clone(), record))
+                let mut fields = FieldBindings::new();
+                let trace = self.mount_bindings.as_ref().map(|_| &mut fields);
+                let record = scope.component(entity.id, component, record, None, trace)?;
+                if let Some(bindings) = &mut self.mount_bindings
+                    && !fields.is_empty()
+                {
+                    *bindings.fields(id, component) = fields;
+                }
+                Ok((component.clone(), record))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, PrefabError>>()?;
         if entity
             .components
             .keys()
@@ -371,8 +473,16 @@ where
         }
         for component in &instance.removed_components {
             root.components.remove(component);
+            if let Some(bindings) = &mut self.mount_bindings
+                && let Some(fields) = bindings.fields.get_mut(&mount.id)
+            {
+                fields.remove(component);
+            }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 self.animation_targets.players.remove(&mount.id);
+                if let Some(bindings) = &mut self.mount_bindings {
+                    bindings.animation.remove(&mount.id);
+                }
             }
         }
         for (component, record) in entity.components.iter().chain(&instance.added_components) {
@@ -390,9 +500,22 @@ where
                     component: component.clone(),
                 });
             };
-            entry.insert(enclosing.component(entity.id, component, record, Some(&scope))?);
+            let fields = self
+                .mount_bindings
+                .as_mut()
+                .map(|bindings| bindings.fields(mount.id, component));
+            entry.insert(enclosing.component(
+                entity.id,
+                component,
+                record,
+                Some(&scope),
+                fields,
+            )?);
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
+                if let Some(bindings) = &mut self.mount_bindings {
+                    bindings.animation.insert(mount.id);
+                }
             }
         }
         self.overrides(instance, mount.id, start, enclosing, &scope)?;
@@ -499,7 +622,11 @@ where
                 if let Some(shape) = edit.path.value_shape(self.schemas).map_err(invalid)? {
                     shape.materialize_defaults(&mut replacement);
                 }
-                enclosing.remap(&mut replacement, Some(prefab));
+                let trace = self
+                    .mount_bindings
+                    .as_mut()
+                    .map(|bindings| (bindings.fields(target_id, &component), edit.path.field()));
+                enclosing.remap(&mut replacement, Some(prefab), trace);
                 edit.previous = value
                     .set_path(edit.path.field(), replacement)
                     .map_err(|error| invalid(error.into()))?;
@@ -524,6 +651,9 @@ where
             }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab));
+                if let Some(bindings) = &mut self.mount_bindings {
+                    bindings.animation.insert(target_id);
+                }
             }
         }
         Ok(())

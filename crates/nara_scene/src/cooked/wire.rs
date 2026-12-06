@@ -9,8 +9,8 @@ use crate::animation::AnimationTargetBindings;
 use super::CookedSceneError;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NSCN";
+pub(crate) const PREFAB_MAGIC: &[u8; 4] = b"NPRF";
 pub(crate) const VERSION: u16 = 1;
-pub(crate) const HEADER_LEN: usize = 32;
 const UUID_LEN: usize = 16;
 const PRODUCT_REF_LEN: usize = 32;
 const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
@@ -18,7 +18,7 @@ const COLUMN_HEADER_LEN: usize = 8 + 32 + 4 + 4;
 const COLUMN_ROW_HEADER_LEN: usize = 4 + 4;
 pub(crate) const ROOT_PARENT: i32 = -1;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct EntityRow {
     pub(crate) id: EntityUuid,
     pub(crate) parent: Option<usize>,
@@ -83,6 +83,21 @@ impl<'a> Reader<'a> {
         Self(bytes)
     }
 
+    pub(crate) fn versioned(&mut self, magic: &[u8; 4]) -> Result<(), CookedSceneError> {
+        if &self.read_array()? != magic {
+            return Err(CookedSceneError::Format("invalid signature"));
+        }
+        let version = self.read_u16()?;
+        if version != VERSION {
+            return Err(CookedSceneError::UnsupportedVersion(version));
+        }
+        let flags = self.read_u16()?;
+        if flags != 0 {
+            return Err(CookedSceneError::UnsupportedFlags(flags));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_array<const WIDTH: usize>(
         &mut self,
     ) -> Result<[u8; WIDTH], CookedSceneError> {
@@ -103,7 +118,7 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    pub(crate) fn read_u16(&mut self) -> Result<u16, CookedSceneError> {
+    fn read_u16(&mut self) -> Result<u16, CookedSceneError> {
         Ok(u16::from_le_bytes(self.read_array()?))
     }
 
@@ -111,7 +126,20 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.read_array()?))
     }
 
-    fn expect_minimum(&self, count: usize, item_len: usize) -> Result<(), CookedSceneError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, CookedSceneError> {
+        Ok(i32::from_le_bytes(self.read_array()?))
+    }
+
+    pub(crate) fn read_uuid(&mut self) -> Result<EntityUuid, CookedSceneError> {
+        EntityUuid::try_from_uuid(Uuid::from_bytes(self.read_array()?))
+            .map_err(|_| CookedSceneError::Format("nil entity UUID"))
+    }
+
+    pub(crate) fn expect_minimum(
+        &self,
+        count: usize,
+        item_len: usize,
+    ) -> Result<(), CookedSceneError> {
         if count > self.0.len() / item_len {
             return Err(CookedSceneError::Truncated);
         }
@@ -139,14 +167,13 @@ impl<'a> Reader<'a> {
         self.expect_minimum(count, ENTITY_ROW_LEN)?;
         let mut entities = Vec::<EntityRow>::with_capacity(count);
         for _ in 0..count {
-            let id = EntityUuid::try_from_uuid(Uuid::from_bytes(self.read_array()?))
-                .map_err(|_| CookedSceneError::Format("nil entity UUID"))?;
+            let id = self.read_uuid()?;
             if entities.last().is_some_and(|previous| previous.id >= id) {
                 return Err(CookedSceneError::Format(
                     "entity IDs must be strictly ascending",
                 ));
             }
-            let parent = i32::from_le_bytes(self.read_array()?);
+            let parent = self.read_i32()?;
             let parent = match parent {
                 ROOT_PARENT => None,
                 parent if parent >= 0 && (parent as usize) < count => Some(parent as usize),
@@ -154,7 +181,8 @@ impl<'a> Reader<'a> {
             };
             entities.push(EntityRow { id, parent });
         }
-        validate_hierarchy(&entities)?;
+        hierarchy_order(count, |slot| entities[slot].parent)
+            .map_err(|slot| CookedSceneError::HierarchyCycle(entities[slot].id))?;
         Ok(entities)
     }
 
@@ -217,8 +245,8 @@ impl<'a> Reader<'a> {
             self.expect_minimum(count, UUID_LEN * 2)?;
             let mut scope = BTreeMap::new();
             for _ in 0..count {
-                let local = self.binding_uuid()?;
-                let expanded = self.binding_uuid()?;
+                let local = self.read_uuid()?;
+                let expanded = self.read_uuid()?;
                 if scope.insert(local, expanded).is_some() {
                     return Err(CookedSceneError::Format("duplicate local animation target"));
                 }
@@ -237,7 +265,7 @@ impl<'a> Reader<'a> {
         self.expect_minimum(player_count, UUID_LEN + 4)?;
         let mut players = BTreeMap::new();
         for _ in 0..player_count {
-            let owner = self.binding_uuid()?;
+            let owner = self.read_uuid()?;
             let count = self.read_u32()? as usize;
             self.expect_minimum(count, 4)?;
             if !(1..=AnimationTargetBindings::MAX_SCOPES_PER_PLAYER).contains(&count) {
@@ -253,11 +281,6 @@ impl<'a> Reader<'a> {
         Ok(AnimationTargetBindings { scopes, players })
     }
 
-    fn binding_uuid(&mut self) -> Result<EntityUuid, CookedSceneError> {
-        EntityUuid::try_from_uuid(Uuid::from_bytes(self.read_array()?))
-            .map_err(|_| CookedSceneError::Format("nil UUID in animation bindings"))
-    }
-
     pub(crate) fn finish(self) -> Result<(), CookedSceneError> {
         if !self.0.is_empty() {
             return Err(CookedSceneError::Format("unexpected trailing bytes"));
@@ -266,21 +289,28 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn validate_hierarchy(entities: &[EntityRow]) -> Result<(), CookedSceneError> {
-    let mut visited_by = vec![usize::MAX; entities.len()];
-    for origin in 0..entities.len() {
+pub(super) fn hierarchy_order(
+    count: usize,
+    parent: impl Fn(usize) -> Option<usize>,
+) -> Result<Vec<usize>, usize> {
+    let mut visited_by = vec![usize::MAX; count];
+    let mut order = Vec::with_capacity(count);
+    for origin in 0..count {
+        let start = order.len();
         let mut next = Some(origin);
         while let Some(index) = next {
             let visitor = &mut visited_by[index];
             if *visitor == origin {
-                return Err(CookedSceneError::HierarchyCycle(entities[index].id));
+                return Err(index);
             }
             if *visitor != usize::MAX {
                 break;
             }
             *visitor = origin;
-            next = entities[index].parent;
+            order.push(index);
+            next = parent(index);
         }
+        order[start..].reverse();
     }
-    Ok(())
+    Ok(order)
 }

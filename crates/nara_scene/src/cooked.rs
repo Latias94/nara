@@ -19,10 +19,11 @@
 //! by the UTF-8 component ID. The schema-set digest uses the first 16 bytes of BLAKE3 over
 //! `nara.nscn.schema-set.v1\0` followed by each column's type and schema hashes in wire order.
 
+mod prefab;
 mod registry;
 pub(crate) mod wire;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use bevy_ecs::{
     bundle::{Bundle, NoBundleEffect},
@@ -38,12 +39,16 @@ use nara_core::EntityUuid;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentTypeId};
 use thiserror::Error;
 
-pub use registry::CookedRegistry;
+pub use {
+    prefab::{CookedPrefab, PreparedPrefab},
+    registry::CookedRegistry,
+};
 
 use crate::animation::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
 use crate::animation::AnimationTargetScope;
 
+use prefab::PrefabRemap;
 use wire::{Column, EntityRow, Reader};
 
 /// Controls whether missing component codecs prevent a cooked scene from spawning.
@@ -91,6 +96,11 @@ pub(crate) fn skipped_component(
 /// A structurally validated NSCN scene borrowing its component payloads.
 #[derive(Debug)]
 pub struct CookedScene<'a> {
+    rows: CookedRows<'a>,
+}
+
+#[derive(Debug)]
+struct CookedRows<'a> {
     assets: Vec<AssetProductRef>,
     entities: Vec<EntityRow>,
     columns: Vec<Column<'a>>,
@@ -100,61 +110,26 @@ pub struct CookedScene<'a> {
 impl<'a> CookedScene<'a> {
     /// Validates framing, identity tables, hierarchy, column ordering, and the schema-set digest.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
-        if bytes.len() < wire::HEADER_LEN {
-            return Err(CookedSceneError::Truncated);
-        }
         let mut reader = Reader::new(bytes);
-        if &reader.read_array()? != wire::MAGIC {
-            return Err(CookedSceneError::Format("invalid NSCN signature"));
-        }
-        let version = reader.read_u16()?;
-        if version != wire::VERSION {
-            return Err(CookedSceneError::UnsupportedVersion(version));
-        }
-        let flags = reader.read_u16()?;
-        if flags != 0 {
-            return Err(CookedSceneError::UnsupportedFlags(flags));
-        }
+        reader.versioned(wire::MAGIC)?;
         let entity_count = reader.read_u32()? as usize;
         let column_count = reader.read_u32()? as usize;
-        let digest: [u8; 16] = reader.read_array()?;
+        let digest = reader.read_array()?;
         let assets = reader.assets()?;
         let entities = reader.entities(entity_count)?;
-        let columns = reader.columns(column_count, entity_count)?;
-        let animation_targets = reader.animation_targets(entity_count)?;
-        if !animation_targets
-            .validate(|owner| entities.binary_search_by_key(&owner, |row| row.id).is_ok())
-        {
-            return Err(CookedSceneError::Format(
-                "invalid animation target bindings",
-            ));
-        }
-        reader.finish()?;
-        if digest
-            != wire::schema_digest(
-                columns
-                    .iter()
-                    .map(|column| (column.type_hash, &column.schema_hash)),
-            )
-        {
-            return Err(CookedSceneError::SchemaDigestMismatch);
-        }
         Ok(Self {
-            assets,
-            entities,
-            columns,
-            animation_targets: Arc::new(animation_targets),
+            rows: CookedRows::parse_tail(reader, column_count, digest, assets, entities)?,
         })
     }
 
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
-        &self.assets
+        &self.rows.assets
     }
 
     #[must_use]
     pub fn entity_count(&self) -> usize {
-        self.entities.len()
+        self.rows.entities.len()
     }
 
     /// Decodes all component payloads and validates their references before mutating `world`.
@@ -182,12 +157,60 @@ impl<'a> CookedScene<'a> {
         registry: &CookedRegistry,
         unknown: UnknownComponentPolicy,
     ) -> Result<PreparedScene<'_>, CookedSceneError> {
+        self.rows.prepare(registry, unknown, None)
+    }
+}
+
+impl<'a> CookedRows<'a> {
+    fn parse_tail(
+        mut reader: Reader<'a>,
+        column_count: usize,
+        digest: [u8; 16],
+        assets: Vec<AssetProductRef>,
+        entities: Vec<EntityRow>,
+    ) -> Result<Self, CookedSceneError> {
+        let columns = reader.columns(column_count, entities.len())?;
+        let animation_targets = reader.animation_targets(entities.len())?;
+        reader.finish()?;
+        if digest
+            != wire::schema_digest(
+                columns
+                    .iter()
+                    .map(|column| (column.type_hash, &column.schema_hash)),
+            )
+        {
+            return Err(CookedSceneError::SchemaDigestMismatch);
+        }
+        let rows = Self {
+            assets,
+            entities,
+            columns,
+            animation_targets: Arc::new(animation_targets),
+        };
+        if !rows
+            .animation_targets
+            .validate(|owner| rows.contains_entity(owner))
+        {
+            return Err(CookedSceneError::Format(
+                "invalid animation target bindings",
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn prepare(
+        &self,
+        registry: &CookedRegistry,
+        unknown: UnknownComponentPolicy,
+        remap: Option<&PrefabRemap<'_>>,
+    ) -> Result<PreparedScene<'_>, CookedSceneError> {
         let mut skipped = SkippedColumns::default();
-        let prepared = PreparedScene {
-            columns: registry.prepare(self, unknown, &mut skipped)?,
+        let mut prepared = PreparedScene {
+            columns: registry.prepare(self, unknown, &mut skipped, remap)?,
             skipped,
-            entities: &self.entities,
-            animation_targets: &self.animation_targets,
+            entities: Cow::Borrowed(&self.entities),
+            by_id: None,
+            animation_targets: Arc::clone(&self.animation_targets),
         };
         if !self.animation_targets.validate(|owner| {
             prepared
@@ -197,6 +220,9 @@ impl<'a> CookedScene<'a> {
             return Err(CookedSceneError::Format(
                 "animation binding owner has no animation source",
             ));
+        }
+        if let Some(remap) = remap {
+            prepared.remap_identities(remap);
         }
         Ok(prepared)
     }
@@ -212,17 +238,33 @@ impl<'a> CookedScene<'a> {
 pub struct PreparedScene<'a> {
     columns: Vec<Box<dyn registry::ReadyColumn>>,
     skipped: SkippedColumns,
-    entities: &'a [EntityRow],
-    animation_targets: &'a Arc<AnimationTargetBindings>,
+    entities: Cow<'a, [EntityRow]>,
+    by_id: Option<BTreeMap<EntityUuid, usize>>,
+    animation_targets: Arc<AnimationTargetBindings>,
 }
 
 impl PreparedScene<'_> {
+    fn remap_identities(&mut self, remap: &PrefabRemap<'_>) {
+        self.by_id = Some(
+            self.entities
+                .to_mut()
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, row)| {
+                    row.id = remap.ids[&row.id];
+                    (row.id, slot)
+                })
+                .collect(),
+        );
+        self.animation_targets = Arc::new(remap.remap_animation(&self.animation_targets));
+    }
+
     #[must_use]
     pub fn skipped_components(&self) -> &[SkippedComponent] {
         &self.skipped.summary
     }
 
-    /// Visits scene rows in UUID order, matching the order of the instantiated entity map.
+    /// Visits rows in wire slot order. NSCN rows are sorted by UUID.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = PreparedSceneRow<'_>> {
         (0..self.entities.len()).map(move |index| PreparedSceneRow { scene: self, index })
     }
@@ -230,8 +272,36 @@ impl PreparedScene<'_> {
     /// Looks up a stored row by its final scene UUID.
     #[must_use]
     pub fn row(&self, id: EntityUuid) -> Option<PreparedSceneRow<'_>> {
-        let index = self.entities.binary_search_by_key(&id, |row| row.id).ok()?;
+        let index = match &self.by_id {
+            Some(by_id) => *by_id.get(&id)?,
+            None => self.entities.binary_search_by_key(&id, |row| row.id).ok()?,
+        };
         Some(PreparedSceneRow { scene: self, index })
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn map_root_components<T: nara_reflect::Schema>(
+        &mut self,
+        mut map: impl FnMut(Option<T>) -> T,
+    ) {
+        let mut new_column = registry::TypedColumn::<T>(Vec::new());
+        let rows = self
+            .columns
+            .iter_mut()
+            .find_map(|column| column.typed_rows_mut::<T>())
+            .unwrap_or(&mut new_column.0);
+        let mut existing = std::mem::take(rows).into_iter().peekable();
+        rows.extend(self.entities.iter().enumerate().filter_map(|(slot, row)| {
+            let value = existing.next_if(|(index, _)| *index == slot);
+            if row.parent.is_none() {
+                Some((slot, map(value.map(|(_, component)| component))))
+            } else {
+                value
+            }
+        }));
+        if !new_column.0.is_empty() {
+            self.columns.push(Box::new(new_column));
+        }
     }
 
     #[cfg(feature = "runtime")]
@@ -287,15 +357,34 @@ impl PreparedScene<'_> {
     pub(crate) fn spawn<B: Bundle<Effect: NoBundleEffect>>(
         self,
         world: &mut World,
-        mut bundle: impl FnMut(EntityUuid) -> B,
+        bundle: impl FnMut(EntityUuid) -> B,
     ) -> BTreeMap<EntityUuid, Entity> {
-        let spawned: Vec<_> = world
-            .spawn_batch(self.entities.iter().map(|row| bundle(row.id)))
+        self.spawn_with(world, None, bundle, |_, _| {})
+    }
+
+    pub(crate) fn spawn_with<B: Bundle<Effect: NoBundleEffect>>(
+        self,
+        world: &mut World,
+        parent: Option<Entity>,
+        mut bundle: impl FnMut(EntityUuid) -> B,
+        initialize: impl FnOnce(&mut World, &[Entity]),
+    ) -> BTreeMap<EntityUuid, Entity> {
+        let spawned: Vec<_> = (0..self.entities.len())
+            .map(|_| world.spawn_empty().id())
             .collect();
+        world.insert_batch(
+            self.entities
+                .iter()
+                .enumerate()
+                .map(|(slot, row)| (spawned[slot], bundle(row.id))),
+        );
         world.insert_batch(self.entities.iter().enumerate().filter_map(|(index, row)| {
             row.parent
-                .map(|parent| (spawned[index], ChildOf(spawned[parent])))
+                .map(|slot| spawned[slot])
+                .or(parent)
+                .map(|parent| (spawned[index], ChildOf(parent)))
         }));
+        initialize(world, &spawned);
         #[cfg(feature = "runtime")]
         if !self.animation_targets.is_empty() {
             world.insert_batch(
@@ -306,7 +395,7 @@ impl PreparedScene<'_> {
                     .map(|(row, &entity)| {
                         (
                             entity,
-                            AnimationTargetScope(Arc::clone(self.animation_targets), row.id),
+                            AnimationTargetScope(Arc::clone(&self.animation_targets), row.id),
                         )
                     }),
             );
@@ -349,8 +438,11 @@ impl<'a> PreparedSceneRow<'a> {
             })
     }
 
-    #[cfg(feature = "runtime")]
-    pub(crate) fn asset_links_3d(&self) -> crate::components::links3d::Links3d<'a> {
+    /// Exact 3D product references and their expected kinds.
+    pub fn asset_links_3d(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, AssetProductRef, nara_asset::NpakEntryKind)> + use<>
+    {
         crate::components::links3d::Links3d {
             skybox: self.get(),
             environment: self.get(),
@@ -363,6 +455,7 @@ impl<'a> PreparedSceneRow<'a> {
             particles: self.get(),
             trail: self.get(),
         }
+        .iter()
     }
 
     #[must_use]
@@ -417,23 +510,23 @@ impl<'a> PreparedSceneRow<'a> {
 
 #[derive(Debug, Error)]
 pub enum CookedSceneError {
-    #[error("truncated NSCN scene")]
+    #[error("truncated cooked scene or prefab")]
     Truncated,
-    #[error("unsupported NSCN version {0}")]
+    #[error("unsupported cooked scene or prefab version {0}")]
     UnsupportedVersion(u16),
-    #[error("unsupported NSCN flags {0:#06x}")]
+    #[error("unsupported cooked scene or prefab flags {0:#06x}")]
     UnsupportedFlags(u16),
-    #[error("invalid NSCN framing: {0}")]
+    #[error("invalid cooked scene or prefab framing: {0}")]
     Format(&'static str),
-    #[error("NSCN entity {entity} has invalid parent index {parent}")]
+    #[error("cooked entity {entity} has invalid parent index {parent}")]
     InvalidParent { entity: EntityUuid, parent: i32 },
-    #[error("NSCN hierarchy cycles through entity {0}")]
+    #[error("cooked hierarchy cycles through entity {0}")]
     HierarchyCycle(EntityUuid),
-    #[error("NSCN schema-set digest does not match its columns")]
+    #[error("cooked schema-set digest does not match its columns")]
     SchemaDigestMismatch,
-    #[error("no native NSCN schema is registered for component hash {type_hash:016x}")]
+    #[error("no native schema is registered for cooked component hash {type_hash:016x}")]
     MissingSchema { type_hash: u64 },
-    #[error("NSCN schema hash differs from the native schema for '{component}'")]
+    #[error("cooked schema hash differs from the native schema for '{component}'")]
     SchemaMismatch { component: &'static str },
     #[error(
         "NSCN type hash {type_hash:016x} is already registered for '{registered}', cannot register '{candidate}'"
@@ -456,23 +549,34 @@ pub enum CookedSceneError {
     },
     #[error(transparent)]
     InvalidSchema(#[from] ComponentRegistryError),
-    #[error("could not decode NSCN component '{component}' on {entity}: {source}")]
+    #[error("could not decode cooked component '{component}' on {entity}: {source}")]
     Component {
         component: &'static str,
         entity: EntityUuid,
         #[source]
         source: ComponentCodecError,
     },
-    #[error("NSCN component '{component}' on {entity} refers to unlisted asset product {asset}")]
+    #[error("cooked component '{component}' on {entity} refers to unlisted asset product {asset}")]
     MissingAssetReference {
         component: &'static str,
         entity: EntityUuid,
         asset: AssetProductRef,
     },
-    #[error("NSCN component '{component}' on {entity} refers to missing entity {target}")]
+    #[error("cooked component '{component}' on {entity} refers to missing entity {target}")]
     MissingEntityReference {
         component: &'static str,
         entity: EntityUuid,
         target: EntityUuid,
     },
+    #[error("NPRF entity {entity} has invalid namespace parent slot {parent}")]
+    InvalidNamespaceParent { entity: EntityUuid, parent: i32 },
+    #[error("NPRF namespace chain cycles through entity {0}")]
+    NamespaceCycle(EntityUuid),
+    #[error("NPRF cannot derive a UUID for namespace {namespace} and segment {segment}")]
+    InvalidPrefabUuid {
+        namespace: EntityUuid,
+        segment: EntityUuid,
+    },
+    #[error("NPRF derives duplicate entity UUID {0}")]
+    PrefabUuidCollision(EntityUuid),
 }

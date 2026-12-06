@@ -348,10 +348,13 @@ pub mod prelude {
     pub use nara_scene::{DespawnAfter, Name, Tags};
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
+        PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember,
+        PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
         RegisterSceneComponent, SceneAsset, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
         SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-        SceneRegistry, instantiate_scene_asset_sync, instantiate_scene_sync,
-        switch_scene_asset_sync, switch_scene_sync,
+        SceneRegistry, instantiate_prefab_asset_sync, instantiate_prefab_sync,
+        instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
+        switch_scene_sync,
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{

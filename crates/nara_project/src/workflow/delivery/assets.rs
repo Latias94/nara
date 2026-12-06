@@ -31,8 +31,8 @@ use nara_scene::{
     animation::PropertyAnimationClip,
     authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
     components::{AnimationSource, SpriteAnimatorSource},
-    cook::{CookSceneError, cook_flattened_scene},
-    cooked::CookedScene,
+    cook::{CookSceneError, PrefabCook, cook_flattened_scene},
+    cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
 
 use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
@@ -337,7 +337,11 @@ impl Cooker {
             ));
         }
         if importer == PREFAB_IMPORTER {
-            return Err(asset.error("prefabs are expanded into scenes during Cook"));
+            let (bytes, hit) = self.cook_prefab(asset)?;
+            return Ok((
+                ImportedBundle::primary_only(asset.id, NpakEntryKind::Prefab, bytes, Vec::new()),
+                hit,
+            ));
         }
         if importer == SHADER_LIB_IMPORTER {
             return Err(asset
@@ -389,6 +393,14 @@ impl Cooker {
             NpakEntryKind::Scene => {
                 let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
                 dependencies.extend_from_slice(scene.asset_dependencies());
+            }
+            NpakEntryKind::Prefab => {
+                let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
+                dependencies.extend_from_slice(prefab.asset_dependencies());
+                let prepared = prefab
+                    .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .map_err(|error| asset.error(error))?;
+                record_component_links(asset, &prepared, links)?;
             }
             NpakEntryKind::Image => {
                 let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
@@ -518,8 +530,7 @@ impl Cooker {
                     .insert(reference, material_uv_sets(&material));
                 linked.extend(material.dependencies());
             }
-            NpakEntryKind::Prefab
-            | NpakEntryKind::AnimationGraph
+            NpakEntryKind::AnimationGraph
             | NpakEntryKind::Material3dShader
             | NpakEntryKind::LocalizationCatalog
             | NpakEntryKind::DataTable
@@ -563,93 +574,65 @@ impl Cooker {
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
-            let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
-            let source = self.read(prefab, DOCUMENT_LIMIT)?;
-            let mut fingerprint = blake3::Hasher::new();
-            fingerprint.update(blake3::hash(&source).as_bytes());
-            fingerprint.update(blake3::hash(prefab.meta.as_ron().as_bytes()).as_bytes());
-            prefab_inputs.insert(id, fingerprint.finalize());
-            self.parse_document(prefab, &source)
+            self.read_prefab(id, &mut prefab_inputs)
         })?;
+        let version = self.document_cache_version("nara.scene.nscn.v2", prefab_inputs);
+        let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
+            cook_flattened_scene(&expanded.document, &self.catalog)
+                .map(|scene| scene.bytes)
+                .map_err(|error| asset.cook_error(error))
+        })?;
+        let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
+        let prepared = scene
+            .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+            .map_err(|error| asset.error(error))?;
+        record_component_links(asset, &prepared, links)?;
+        Ok((bytes, hit))
+    }
+
+    fn cook_prefab(&self, asset: Source<'_>) -> Result<(Vec<u8>, bool), DeliveryError> {
+        let source = self.read(asset, DOCUMENT_LIMIT)?;
+        let prefab = self.parse_document(asset, &source)?;
+        let mut prefab_inputs = BTreeMap::new();
+        let prepared = PrefabCook::prepare(asset.id, &prefab, &self.catalog, |id| {
+            self.read_prefab(id, &mut prefab_inputs)
+        })
+        .map_err(|error| asset.cook_error(error))?;
+        let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
+        self.cached(asset, source, &version, NpakEntryKind::Prefab, |_| {
+            prepared
+                .encode()
+                .map(|prefab| prefab.bytes)
+                .map_err(|error| asset.cook_error(error))
+        })
+    }
+
+    fn read_prefab(
+        &self,
+        id: AssetId,
+        inputs: &mut BTreeMap<AssetId, blake3::Hash>,
+    ) -> Result<SceneDocument, DeliveryError> {
+        let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
+        let source = self.read(prefab, DOCUMENT_LIMIT)?;
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(blake3::hash(&source).as_bytes());
+        fingerprint.update(blake3::hash(prefab.meta.as_ron().as_bytes()).as_bytes());
+        inputs.insert(id, fingerprint.finalize());
+        self.parse_document(prefab, &source)
+    }
+
+    fn document_cache_version(
+        &self,
+        version: &str,
+        prefab_inputs: BTreeMap<AssetId, blake3::Hash>,
+    ) -> String {
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(self.catalog.fingerprint().as_bytes());
         for (id, hash) in prefab_inputs {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());
         }
-        let version = format!("nara.scene.nscn.v2.{}", fingerprint.finalize().to_hex());
-        let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
-            cook_flattened_scene(&expanded.document, &self.catalog)
-                .map(|scene| scene.bytes)
-                .map_err(|error| match error {
-                    CookSceneError::Opaque {
-                        component, version, ..
-                    } => DeliveryError::MissingComponentSchema {
-                        id: asset.id,
-                        path: asset.record.path().to_string(),
-                        component: component.to_string(),
-                        version: version.0,
-                    },
-                    error => asset.error(error),
-                })
-        })?;
-        let owner = AssetProductRef::primary(asset.id);
-        for row in &expanded.document.entities {
-            for (reference, expected) in row.asset_links_3d().map_err(|error| asset.error(error))? {
-                links.product_kinds.push((owner, reference, expected));
-            }
-            if let Some(sprite) = row
-                .typed::<SpriteSource>()
-                .map_err(|error| asset.error(error))?
-            {
-                if let Some(image) = sprite.image {
-                    links.require_primary(asset.id, image, NpakEntryKind::Image);
-                }
-                if let Some(material) = sprite.material {
-                    links.require_primary(asset.id, material, NpakEntryKind::Material);
-                }
-            }
-            if let Some(audio) = row
-                .typed::<AudioClipSource>()
-                .map_err(|error| asset.error(error))?
-            {
-                links.require_primary(asset.id, audio.clip, NpakEntryKind::Audio);
-            }
-            if let Some(map) = row
-                .typed::<TilemapSource>()
-                .map_err(|error| asset.error(error))?
-            {
-                links.require_primary(asset.id, map.tileset, NpakEntryKind::TileSet);
-                links.tilemaps.push(TilemapReference {
-                    scene: asset.id,
-                    entity: row.id,
-                    tileset: map.tileset,
-                    largest_cell: map.cells.0.into_iter().max().unwrap_or(0),
-                });
-            }
-            if let Some(animation) = row
-                .typed::<SpriteAnimatorSource>()
-                .map_err(|error| asset.error(error))?
-            {
-                links.require_primary(asset.id, animation.set, NpakEntryKind::SpriteAnimation);
-                links
-                    .sprite_animations
-                    .entry(animation.set)
-                    .or_default()
-                    .push(SpriteAnimationReference {
-                        scene: asset.id,
-                        entity: row.id,
-                        clip: animation.clip,
-                    });
-            }
-            if let Some(animation) = row
-                .typed::<AnimationSource>()
-                .map_err(|error| asset.error(error))?
-            {
-                links.require_primary(asset.id, animation.clip, NpakEntryKind::PropertyAnimation);
-            }
-        }
-        Ok((bytes, hit))
+        format!("{version}.{}", fingerprint.finalize().to_hex())
     }
 
     fn missing_product(
@@ -771,6 +754,65 @@ impl Cooker {
     }
 }
 
+fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .and_then(|registry| registry.register::<AudioClipSource>())
+        .map_err(|error| asset.error(error))?;
+    Ok(registry)
+}
+
+fn record_component_links(
+    asset: Source<'_>,
+    prepared: &PreparedScene<'_>,
+    links: &mut ProductLinks,
+) -> Result<(), DeliveryError> {
+    let owner = AssetProductRef::primary(asset.id);
+    for row in prepared.rows() {
+        for (_, reference, expected) in row.asset_links_3d() {
+            links.product_kinds.push((owner, reference, expected));
+        }
+        if let Some(sprite) = row.get::<SpriteSource>() {
+            if let Some(image) = sprite.image {
+                links.require_primary(asset.id, image, NpakEntryKind::Image);
+            }
+            if let Some(material) = sprite.material {
+                links.require_primary(asset.id, material, NpakEntryKind::Material);
+            }
+        }
+        if let Some(audio) = row.get::<AudioClipSource>() {
+            links.require_primary(asset.id, audio.clip, NpakEntryKind::Audio);
+        }
+        if let Some(map) = row.get::<TilemapSource>() {
+            map.validate().map_err(|error| asset.error(error))?;
+            links.require_primary(asset.id, map.tileset, NpakEntryKind::TileSet);
+            links.tilemaps.push(TilemapReference {
+                scene: asset.id,
+                entity: row.id(),
+                tileset: map.tileset,
+                largest_cell: map.cells.0.iter().copied().max().unwrap_or(0),
+            });
+        }
+        if let Some(animation) = row.get::<SpriteAnimatorSource>() {
+            links.require_primary(asset.id, animation.set, NpakEntryKind::SpriteAnimation);
+            links
+                .sprite_animations
+                .entry(animation.set)
+                .or_default()
+                .push(SpriteAnimationReference {
+                    scene: asset.id,
+                    entity: row.id(),
+                    clip: animation.clip.clone(),
+                });
+        }
+        if let Some(animation) = row.get::<AnimationSource>() {
+            links.require_primary(asset.id, animation.clip, NpakEntryKind::PropertyAnimation);
+        }
+    }
+    Ok(())
+}
+
 fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
     let descriptor = material.descriptor();
     let mut sets = [false; 2];
@@ -814,6 +856,20 @@ impl Source<'_> {
             id: self.id,
             path: self.record.path().to_string(),
             message: message.to_string(),
+        }
+    }
+
+    fn cook_error(self, error: CookSceneError) -> DeliveryError {
+        match error {
+            CookSceneError::Opaque {
+                component, version, ..
+            } => DeliveryError::MissingComponentSchema {
+                id: self.id,
+                path: self.record.path().to_string(),
+                component: component.to_string(),
+                version: version.0,
+            },
+            error => self.error(error),
         }
     }
 }

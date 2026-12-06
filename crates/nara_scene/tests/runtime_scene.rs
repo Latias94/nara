@@ -1138,18 +1138,31 @@ fn a_reentrant_sync_switch_keeps_the_newest_main_scene() {
 }
 
 #[test]
-fn an_on_add_hook_can_cancel_its_own_sync_activation() {
+fn an_on_add_hook_can_cancel_its_own_sync_activation_and_keep_the_main_scene() {
+    #[derive(Resource)]
+    struct CancelActivation;
+
     let mut app = app(pack(true));
     let world = app.world_mut().unwrap();
     world
         .register_component_hooks::<Sector>()
         .on_add(|mut world, context| {
+            if !world.contains_resource::<CancelActivation>() {
+                return;
+            }
             let instance = world.get::<SceneMember>(context.entity).unwrap().0;
             world.commands().queue(move |world: &mut World| {
                 world.resource_mut::<SceneManager>().despawn_scene(instance);
             });
         });
-    let id = FIRST.parse().unwrap();
+    let original = switch_scene_sync(world, FIRST.parse().unwrap()).unwrap();
+    let original_entities = world
+        .resource::<SceneManager>()
+        .entities(original)
+        .unwrap()
+        .clone();
+    world.insert_resource(CancelActivation);
+    let id = SECOND.parse().unwrap();
     let mut events = world
         .resource::<Messages<SceneEvent>>()
         .get_cursor_current();
@@ -1166,30 +1179,44 @@ fn an_on_add_hook_can_cancel_its_own_sync_activation() {
     };
     assert_eq!(*scene_id, id);
     let manager = world.resource::<SceneManager>();
-    assert_eq!(manager.main_instance(), None);
+    assert_eq!(manager.main_instance(), Some(original));
+    assert_eq!(manager.entities(original), Some(&original_entities));
     assert_eq!(manager.state(*instance), None);
-    assert_eq!(world.query::<&SceneMember>().iter(world).count(), 0);
+    assert_eq!(
+        world
+            .query::<&SceneMember>()
+            .iter(world)
+            .copied()
+            .collect::<Vec<_>>(),
+        [SceneMember(original); 2]
+    );
 }
 
 #[test]
-fn an_unload_hook_can_cancel_the_incoming_scene_before_it_spawns() {
+fn an_unload_hook_sees_the_new_main_scene_and_can_request_its_unload() {
     #[derive(Resource)]
-    struct Cancel(SceneInstanceId);
+    struct Cancel(Option<SceneInstanceId>);
 
     let mut app = app(pack(true));
     let world = app.world_mut().unwrap();
     world
         .register_component_hooks::<Sector>()
         .on_remove(|mut world, _| {
-            if let Some(instance) = world.get_resource::<Cancel>().map(|cancel| cancel.0) {
-                world.resource_mut::<SceneManager>().despawn_scene(instance);
+            if let Some(instance) = world
+                .get_resource_mut::<Cancel>()
+                .and_then(|mut cancel| cancel.0.take())
+            {
+                let mut manager = world.resource_mut::<SceneManager>();
+                assert_eq!(manager.main_instance(), Some(instance));
+                assert_eq!(manager.state(instance), Some(&SceneLoadState::Ready));
+                manager.despawn_scene(instance);
             }
         });
     let first = FIRST.parse().unwrap();
     let second = SECOND.parse().unwrap();
     let original = switch_scene_sync(world, first).unwrap();
     let incoming = world.resource_mut::<SceneManager>().switch_scene(second);
-    world.insert_resource(Cancel(incoming));
+    world.insert_resource(Cancel(Some(incoming)));
     let mut cursor = world
         .resource::<Messages<SceneEvent>>()
         .get_cursor_current();

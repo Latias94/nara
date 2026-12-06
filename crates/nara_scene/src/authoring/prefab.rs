@@ -6,6 +6,8 @@ mod expansion;
 pub use address::{
     PrefabOverrideError, PrefabOverridePath, decode_override_value, encode_override_value,
 };
+#[cfg(feature = "cook")]
+pub(crate) use expansion::{TemplateEntityBinding, TemplateMountBindings};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,12 +17,10 @@ use std::{
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, ComponentValue};
 use thiserror::Error;
-use uuid::Uuid;
 
 use super::{SceneComponent, SceneDocument, SceneDocumentError, SceneEntity};
-
-pub const MAX_PREFAB_DEPTH: usize = 32;
-pub const MAX_EXPANDED_ENTITIES: usize = 65_536;
+use crate::prefab_identity::child_id;
+pub use crate::prefab_identity::{MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH};
 
 type EntityIds = BTreeMap<EntityUuid, EntityUuid>;
 
@@ -241,12 +241,39 @@ fn expand<E: Display>(
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     mode: expansion::Mode,
 ) -> Result<ExpandedScene, PrefabError> {
-    expansion::expand(source, schemas, mode, |asset| {
+    expansion::expand(source, schemas, mode, false, |asset| {
         load(asset).map_err(|error| PrefabError::Load {
             asset,
             message: error.to_string(),
         })
     })
+    .map(|(expanded, _)| expanded)
+}
+
+#[cfg(feature = "cook")]
+pub(crate) fn expand_template<E: Display>(
+    prefab: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
+    let root = expansion::prefab_root(source, prefab)?;
+    let mut scene = SceneDocument::new(source.id);
+    let mut mount = SceneEntity::new(root, "");
+    mount.prefab = Some(super::PrefabInstance::new(prefab));
+    scene.entities.push(mount);
+    let (expanded, bindings) =
+        expansion::expand(&scene, schemas, expansion::Mode::Strict, true, |asset| {
+            if asset == prefab {
+                Ok(source.clone())
+            } else {
+                load(asset).map_err(|error| PrefabError::Load {
+                    asset,
+                    message: error.to_string(),
+                })
+            }
+        })?;
+    Ok((root, expanded, bindings.unwrap_or_default()))
 }
 
 #[derive(Debug, Error)]
@@ -306,14 +333,6 @@ pub struct PrefabDocumentError {
     pub document: DocumentId,
     #[source]
     pub source: SceneDocumentError,
-}
-
-fn child_id(instance: EntityUuid, child: EntityUuid) -> Option<EntityUuid> {
-    EntityUuid::try_from_uuid(Uuid::new_v5(
-        &instance.as_uuid(),
-        child.as_uuid().as_bytes(),
-    ))
-    .ok()
 }
 
 fn derive_path(instance: EntityUuid, child_path: &[EntityUuid]) -> Option<EntityUuid> {

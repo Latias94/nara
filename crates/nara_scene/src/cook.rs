@@ -1,4 +1,4 @@
-//! Compiles authored scenes to the NSCN runtime format.
+//! Compiles authored scenes and reusable prefabs to their runtime formats.
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -19,13 +19,17 @@ use crate::{
     animation::AnimationTargetBindings,
     authoring::{
         SceneDocument, SceneDocumentError, TilemapSource, builtin_component_schemas,
-        prefab::{PrefabError, expand_prefabs},
+        prefab::{
+            ExpandedScene, PrefabError, TemplateEntityBinding, TemplateMountBindings,
+            expand_prefabs, expand_template,
+        },
     },
     components::{
         Camera3dSource, Collider3dSource, Fog3dSource, ModelScene3dSource, Projection3dSource,
         ReflectionProbe3dSource, SpatialAudio3d, SpotLight, TilemapSourceError,
     },
     cooked::wire,
+    prefab_identity::{PrefabRootBindings, PrefabRootField},
 };
 
 /// A cooked scene and its stable dependency inventory.
@@ -36,6 +40,69 @@ pub struct CookedSceneOutput {
     pub asset_dependencies: Vec<AssetProductRef>,
     /// Source prefabs read during expansion, in UUID order.
     pub prefab_dependencies: Vec<AssetId>,
+}
+
+/// A cooked prefab, the hard product dependencies of its flattened components, and the
+/// source prefab inputs read during expansion (excluding the prefab being cooked).
+#[derive(Debug)]
+pub struct CookedPrefabOutput {
+    pub bytes: Vec<u8>,
+    pub asset_dependencies: Vec<AssetProductRef>,
+    pub prefab_dependencies: Vec<AssetId>,
+}
+
+/// Compiles a self-contained prefab and its nested mounts to NPRF.
+pub fn cook_prefab<E: Display>(
+    prefab: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<CookedPrefabOutput, CookSceneError> {
+    PrefabCook::prepare(prefab, source, schemas, load_prefab)?.encode()
+}
+
+/// The expansion stage of prefab Cook. Build the cache key from the observed source reads
+/// before calling [`Self::encode`] on a cache miss.
+pub struct PrefabCook {
+    root: EntityUuid,
+    expanded: ExpandedScene,
+    mount_bindings: TemplateMountBindings,
+    schemas: ComponentSchemaCatalog,
+    prefab_dependencies: Vec<AssetId>,
+}
+
+impl PrefabCook {
+    pub fn prepare<E: Display>(
+        prefab: AssetId,
+        source: &SceneDocument,
+        schemas: &ComponentSchemaCatalog,
+        mut load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    ) -> Result<Self, CookSceneError> {
+        let schemas = with_builtins(schemas)?;
+        let mut prefabs = BTreeSet::new();
+        let (root, expanded, mount_bindings) =
+            expand_template(prefab, source, &schemas, |asset| {
+                let document = load_prefab(asset)?;
+                prefabs.insert(asset);
+                Ok::<_, E>(document)
+            })?;
+        Ok(Self {
+            root,
+            expanded,
+            mount_bindings,
+            schemas,
+            prefab_dependencies: prefabs.into_iter().collect(),
+        })
+    }
+
+    pub fn encode(self) -> Result<CookedPrefabOutput, CookSceneError> {
+        let output = encode_flattened(&self.expanded.document, &self.schemas, Some(&self))?;
+        Ok(CookedPrefabOutput {
+            bytes: output.bytes,
+            asset_dependencies: output.asset_dependencies,
+            prefab_dependencies: self.prefab_dependencies,
+        })
+    }
 }
 
 /// Expands prefab instances and sparse overrides before compiling the scene.
@@ -51,7 +118,7 @@ pub fn cook_scene<E: Display>(
         prefabs.insert(asset);
         Ok::<_, E>(document)
     })?;
-    let mut output = encode_flattened(&expanded.document, &schemas)?;
+    let mut output = encode_flattened(&expanded.document, &schemas, None)?;
     output.prefab_dependencies = prefabs.into_iter().collect();
     Ok(output)
 }
@@ -61,7 +128,7 @@ pub fn cook_flattened_scene(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
 ) -> Result<CookedSceneOutput, CookSceneError> {
-    encode_flattened(source, &with_builtins(schemas)?)
+    encode_flattened(source, &with_builtins(schemas)?, None)
 }
 
 fn validate_3d_component(
@@ -141,6 +208,7 @@ fn with_builtins(
 fn encode_flattened(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
+    prefab: Option<&PrefabCook>,
 ) -> Result<CookedSceneOutput, CookSceneError> {
     source.validate()?;
     let entity_count =
@@ -150,6 +218,10 @@ fn encode_flattened(
 
     let names = Name::type_schema()?;
     let mut name_column = EncodedColumn::new(&names);
+    let binding_schema = prefab
+        .map(|_| PrefabRootBindings::type_schema())
+        .transpose()?;
+    let mut binding_column = binding_schema.as_ref().map(EncodedColumn::new);
     let mut columns = BTreeMap::<&ComponentTypeId, EncodedColumn<'_>>::new();
     let mut assets = BTreeSet::new();
     for (index, entity) in (0..entity_count as u32).zip(&entities) {
@@ -159,8 +231,46 @@ fn encode_flattened(
         let mut name = Vec::new();
         write_postcard_field(&mut name, &entity.name, "value")?;
         name_column.push(index, &name)?;
+        if let Some((prefab, column)) = prefab.zip(binding_column.as_mut()) {
+            let mut fields = Vec::new();
+            for (component, paths) in prefab
+                .mount_bindings
+                .fields
+                .get(&entity.id)
+                .into_iter()
+                .flatten()
+            {
+                for (path, binding) in paths {
+                    let authored = match binding {
+                        TemplateEntityBinding::MountFallback(authored) => authored,
+                        TemplateEntityBinding::Unresolved(target) => {
+                            return Err(CookSceneError::MissingEntityReference {
+                                entity: entity.id,
+                                component: component.clone(),
+                                target: *target,
+                            });
+                        }
+                    };
+                    fields.push(PrefabRootField {
+                        component: component.to_string(),
+                        path: path.to_string(),
+                        authored: authored.to_string(),
+                    });
+                }
+            }
+            let animation_fallback = prefab.mount_bindings.animation.contains(&entity.id);
+            if !fields.is_empty() || animation_fallback {
+                let bindings = PrefabRootBindings {
+                    fields,
+                    animation_fallback,
+                };
+                column.push(index, &bindings.encode_postcard()?)?;
+            }
+        }
         for (id, component) in &entity.components {
-            if id == names.id() {
+            if id == names.id()
+                || prefab.is_some() && id.as_str() == PrefabRootBindings::COMPONENT_ID
+            {
                 return Err(CookSceneError::ReservedComponent(id.clone()));
             }
             let value = component.value().ok_or_else(|| CookSceneError::Opaque {
@@ -249,6 +359,7 @@ fn encode_flattened(
     if entity_count != 0 {
         columns.push(name_column);
     }
+    columns.extend(binding_column.filter(|column| column.rows != 0));
     columns.sort_unstable_by_key(|column| column.type_hash);
     for pair in columns.windows(2) {
         if pair[0].type_hash == pair[1].type_hash {
@@ -260,10 +371,20 @@ fn encode_flattened(
     }
 
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(wire::MAGIC);
+    bytes.extend_from_slice(if prefab.is_some() {
+        wire::PREFAB_MAGIC
+    } else {
+        wire::MAGIC
+    });
     bytes.extend_from_slice(&wire::VERSION.to_le_bytes());
     bytes.extend_from_slice(&0_u16.to_le_bytes());
     bytes.extend_from_slice(&(entity_count as u32).to_le_bytes());
+    if let Some(prefab) = prefab {
+        let root_slot = entities
+            .binary_search_by_key(&prefab.root, |row| row.id)
+            .map_err(|_| CookSceneError::PrefabLayout)?;
+        bytes.extend_from_slice(&(root_slot as u32).to_le_bytes());
+    }
     bytes.extend_from_slice(&length(columns.len(), "component columns")?.to_le_bytes());
     bytes.extend_from_slice(&wire::schema_digest(
         columns
@@ -276,7 +397,31 @@ fn encode_flattened(
     for reference in &assets {
         bytes.extend_from_slice(&reference.to_bytes());
     }
-    for entity in &entities {
+
+    let paths = prefab
+        .map(|prefab| {
+            entities
+                .iter()
+                .map(|entity| {
+                    prefab
+                        .expanded
+                        .provenance
+                        .get(&entity.id)
+                        .filter(|origin| origin.instance == prefab.root)
+                        .map(|origin| origin.child_path.as_slice())
+                        .ok_or(CookSceneError::PrefabLayout)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let slots = paths.as_ref().map(|paths| {
+        paths
+            .iter()
+            .zip(0..entity_count)
+            .map(|(&path, slot)| (path, slot))
+            .collect::<BTreeMap<_, _>>()
+    });
+    for (slot, entity) in entities.iter().enumerate() {
         let parent = match entity.parent {
             Some(parent) => entities
                 .binary_search_by_key(&parent, |row| row.id)
@@ -288,6 +433,17 @@ fn encode_flattened(
         };
         bytes.extend_from_slice(entity.id.as_uuid().as_bytes());
         bytes.extend_from_slice(&parent.to_le_bytes());
+        if let Some((paths, slots)) = paths.as_ref().zip(slots.as_ref()) {
+            let (namespace, segment) = match paths[slot].split_last() {
+                Some((&segment, prefix)) => (
+                    *slots.get(prefix).ok_or(CookSceneError::PrefabLayout)?,
+                    segment,
+                ),
+                None => (wire::ROOT_PARENT, entity.id),
+            };
+            bytes.extend_from_slice(&namespace.to_le_bytes());
+            bytes.extend_from_slice(segment.as_uuid().as_bytes());
+        }
     }
     for column in columns {
         bytes.extend_from_slice(&column.type_hash.to_le_bytes());
@@ -398,13 +554,13 @@ pub enum CookSceneError {
         #[source]
         source: TilemapSourceError,
     },
-    #[error("NSCN {0} exceeds the format length limit")]
+    #[error("cooked {0} exceeds the format length limit")]
     Length(&'static str),
-    #[error("NSCN input still contains a prefab instance at entity {0}")]
+    #[error("Cook input still contains a prefab instance at entity {0}")]
     UnexpandedPrefab(EntityUuid),
-    #[error("NSCN reserves '{0}' for the entity name column")]
+    #[error("Cook reserves the component '{0}' for generated data")]
     ReservedComponent(ComponentTypeId),
-    #[error("NSCN component type hash collides for '{first}' and '{second}'")]
+    #[error("cooked component type hash collides for '{first}' and '{second}'")]
     TypeHashCollision {
         first: ComponentTypeId,
         second: ComponentTypeId,
@@ -429,7 +585,7 @@ pub enum CookSceneError {
         stored: ComponentSchemaVersion,
         expected: ComponentSchemaVersion,
     },
-    #[error("could not encode NSCN component '{component}' on {entity}: {source}")]
+    #[error("could not encode component '{component}' on {entity}: {source}")]
     Component {
         entity: EntityUuid,
         component: ComponentTypeId,
@@ -442,4 +598,6 @@ pub enum CookSceneError {
         component: ComponentTypeId,
         target: EntityUuid,
     },
+    #[error("expanded prefab entities do not match their namespace layout")]
+    PrefabLayout,
 }
