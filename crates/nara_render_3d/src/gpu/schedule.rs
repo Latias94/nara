@@ -35,6 +35,7 @@ pub(super) const NORMAL_LOAD: u8 = 18;
 pub(super) const AFTER_TRANSPARENT: u8 = 19;
 pub(super) const DECAL_EXCLUSIONS: u8 = 20;
 pub(super) const SCENE_COLOR_COPY: u8 = 21;
+pub(super) const SCENE_COLOR_OPAQUE: u8 = 22;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -53,7 +54,8 @@ pub(super) fn plan(
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = !renderer.after_opaque.is_empty();
     let after_transparent = !renderer.after_transparent.is_empty();
-    let continues_color = transparent || after_transparent;
+    let scene_color_opaque = !batches.scene_color_opaque().is_empty();
+    let continues_color = scene_color_opaque || transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
@@ -135,8 +137,13 @@ pub(super) fn plan(
     }
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
+    if let Some(prewarm) = &renderer.startup_prewarm {
+        prewarm.plan(graph.format(), samples);
+    }
     let multisampled = samples == MsaaSamples::X4;
-    let resolve_final = multisampled && needs_final_depth && (after_opaque || after_transparent);
+    let resolve_final = multisampled
+        && needs_final_depth
+        && (after_opaque || scene_color_opaque || after_transparent);
     let resolve_early = multisampled && (needs_gtao || needs_final_depth && !resolve_final);
     let depth = plan_depth(
         graph,
@@ -190,7 +197,7 @@ pub(super) fn plan(
         (graph.next_version(prior_scene), load.then_some(prior_scene))
     };
 
-    let scene_color_copy = batches.uses_scene_color.then(|| {
+    let scene_color_copy = (batches.uses_scene_color && continues_color).then(|| {
         graph.transient(
             "3d.scene_color_copy",
             PooledTextureDescriptor::target(extent, graph.format()),
@@ -209,6 +216,7 @@ pub(super) fn plan(
         read_count += 1;
     }
     let opaque_resolves_final = multisampled && !continues_color && !needs_decals;
+    let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals;
     let mut scene_color = if opaque_resolves_final {
         graph.next_version(prior_scene)
     } else {
@@ -218,9 +226,11 @@ pub(super) fn plan(
     if after_opaque {
         raster_depth = graph.next_version(depth);
     }
-    let opaque_resolve = opaque_resolves_final
-        .then_some(scene_color)
-        .or(snapshot_resolve.filter(|_| !needs_decals));
+    let opaque_resolve = if snapshot_from_opaque {
+        snapshot_resolve
+    } else {
+        opaque_resolves_final.then_some(scene_color)
+    };
     let opaque_writes = [
         opaque_color,
         opaque_resolve.unwrap_or(raster_depth),
@@ -273,6 +283,37 @@ pub(super) fn plan(
             &[mesh_color],
             &[copy],
         );
+    }
+    if scene_color_opaque {
+        let copy = scene_color_copy.ok_or(WgpuRenderError::InvalidTarget(
+            "3D scene-color opaque pass requires a color snapshot",
+        ))?;
+        let color = graph.next_version(mesh_color);
+        let next_depth = graph.next_version(raster_depth);
+        let resolves = multisampled && !transparent && !after_transparent;
+        scene_color = if resolves {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        let writes = [
+            color,
+            if resolves { scene_color } else { next_depth },
+            next_depth,
+        ];
+        let mut late_reads = reads;
+        late_reads[0] = raster_depth;
+        late_reads[1] = copy;
+        late_reads[2..color_index + 1].copy_from_slice(&reads[1..color_index]);
+        late_reads[color_index + 1] = mesh_color;
+        graph.add_pass(
+            PassId("3d.scene_color_opaque"),
+            SCENE_COLOR_OPAQUE,
+            &late_reads[..color_index + 2],
+            &writes[..2 + usize::from(resolves)],
+        );
+        mesh_color = color;
+        raster_depth = next_depth;
     }
     if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
         let has_draws = !batches.outlines.is_empty();
@@ -366,7 +407,11 @@ pub(super) fn plan(
         &renderer.scene,
         batches,
         (graph.format(), samples),
-        csm.is_some() || atlas.is_some(),
+        (
+            csm.is_some() || atlas.is_some(),
+            graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
+        ),
+        &renderer.draws.instances,
     );
     Ok(())
 }

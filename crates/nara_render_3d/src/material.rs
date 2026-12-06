@@ -138,16 +138,21 @@ impl Material3d {
     ) -> Result<Self, Material3dShaderError> {
         let reflected = Self::cooked_layout(asset)?;
         let layout = Arc::new(T::parameter_layout()?);
-        // Authored WGSL has no Rust semantic IDs. Its actual binding interface must still
-        // match every name, type and byte offset of the typed layout.
-        if reflected.byte_size() != layout.byte_size()
-            || reflected.fields().len() != layout.fields().len()
-            || !reflected
-                .fields()
-                .iter()
-                .zip(layout.fields())
-                .all(|(a, b)| (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset()))
-        {
+        let matches = if asset.compiled().generated_parameters() {
+            reflected == layout
+        } else {
+            // Authored WGSL has physical fields and no stable Rust field IDs.
+            reflected.byte_size() == layout.byte_size()
+                && reflected.fields().len() == layout.fields().len()
+                && reflected
+                    .fields()
+                    .iter()
+                    .zip(layout.fields())
+                    .all(|(a, b)| {
+                        (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset())
+                    })
+        };
+        if !matches {
             return Err(Material3dShaderError::ParameterLayout);
         }
         let uniform = MaterialUniform::from_typed(layout, parameters)?;

@@ -99,11 +99,9 @@ impl DeviceData {
         };
         let attachments =
             ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
-        let scene_color = record
-            .batches
-            .uses_scene_color
-            .then(|| graph.read(1 + usize::from(!first)))
-            .transpose()?
+        let scene_color = graph
+            .read(1 + usize::from(!first))
+            .ok()
             .map(|resource| resource.target.view);
         self.prepare_commands(
             context,
@@ -134,16 +132,17 @@ impl DeviceData {
         feature_view: impl FnOnce(wgpu::TextureFormat) -> RenderFeature3dView<'a>,
         features: &mut [Box<dyn RenderFeature3d>],
     ) -> Result<(), WgpuRenderError> {
-        let final_resolve = !record.transparent && !record.after_transparent;
+        let post_snapshot = !record.batches.scene_color_opaque().is_empty();
+        let later_color = post_snapshot || record.transparent || record.after_transparent;
         let mut attachments = ColorAttachments::new(
             graph,
             record.samples == MsaaSamples::X4
-                && (final_resolve || record.batches.uses_scene_color)
+                && (!later_color || record.batches.uses_scene_color)
                 && !record.decals,
             color_load(record.view.load),
             !features.is_empty(),
         )?;
-        attachments.preserve_color = !final_resolve;
+        attachments.preserve_color = later_color;
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let mut sky = None;
         let mut bindings = ColorBindings {
@@ -200,7 +199,7 @@ impl DeviceData {
             ),
             feature_view.map(|view| (features, view)),
         )?;
-        self.color_bindings = record.transparent.then_some(bindings);
+        self.color_bindings = (post_snapshot || record.transparent).then_some(bindings);
         Ok(())
     }
 
@@ -251,6 +250,36 @@ impl DeviceData {
         )
     }
 
+    pub(super) fn record_scene_color_opaque(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let bindings = self
+            .color_bindings
+            .take()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D scene-color opaque pass requires its opaque bindings",
+            ))?;
+        let attachments = ColorAttachments::new(
+            graph,
+            record.samples == MsaaSamples::X4 && !record.transparent && !record.after_transparent,
+            wgpu::LoadOp::Load,
+            true,
+        )?;
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &bindings,
+            ColorLayer::SceneColorOpaque(graph.read(1)?.target.view),
+            None,
+        )?;
+        self.color_bindings = record.transparent.then_some(bindings);
+        Ok(())
+    }
+
     pub(super) fn record_transparent(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -297,6 +326,11 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         let (batches, label, scene_color) = match &layer {
             ColorLayer::Opaque(_) => (record.batches.opaque(), "nara_3d_opaque_sky", None),
+            ColorLayer::SceneColorOpaque(scene_color) => (
+                record.batches.scene_color_opaque(),
+                "nara_3d_scene_color_opaque",
+                Some(*scene_color),
+            ),
             ColorLayer::Transparent(_, scene_color) => (
                 record.batches.transparent(),
                 "nara_3d_transparent",
@@ -413,6 +447,7 @@ fn record_features(
 
 enum ColorLayer<'a> {
     Opaque(Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>),
+    SceneColorOpaque(&'a wgpu::TextureView),
     Transparent(Option<VfxDraws<'a>>, Option<&'a wgpu::TextureView>),
 }
 

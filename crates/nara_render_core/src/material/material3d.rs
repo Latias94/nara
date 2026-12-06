@@ -175,6 +175,12 @@ impl CompiledMaterial3d {
         self.parameter_layout.as_ref()
     }
 
+    /// Whether the shader declares stable semantic IDs from a supplied parameter layout.
+    #[must_use]
+    pub const fn generated_parameters(&self) -> bool {
+        self.generated_parameters
+    }
+
     #[must_use]
     pub const fn options(&self) -> Material3dOptions {
         self.options

@@ -37,6 +37,16 @@ struct DifferentLayout {
     strength: f32,
 }
 
+#[derive(MaterialParameters)]
+struct DifferentIds {
+    #[material(id = "surface.strength")]
+    strength: f32,
+    #[material(id = "surface.color")]
+    tint: Vec3,
+    #[material(id = "surface.channel")]
+    channel: u32,
+}
+
 fn parameters(strength: f32) -> Tint {
     Tint {
         strength,
@@ -92,6 +102,15 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
         Err(Material3dShaderError::ParameterLayout)
     ));
 
+    let different_ids = DifferentIds {
+        strength: tint.strength,
+        tint: tint.tint,
+        channel: tint.channel,
+    };
+    assert!(matches!(
+        Material3d::from_cooked_parameters(&shader, &different_ids),
+        Err(Material3dShaderError::ParameterLayout)
+    ));
     let source = format!(
         "struct MaterialParameters {{ strength: f32, tint: vec3f, channel: u32 }};\n\
         @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n{TYPED}"
@@ -101,6 +120,8 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
     );
     let authored = Material3dShaderAsset::from_cooked(&authored.encode_cooked().unwrap()).unwrap();
     let typed = Material3d::from_cooked_parameters(&authored, &tint).unwrap();
+    let rebound = Material3d::from_cooked_parameters(&authored, &different_ids).unwrap();
+    assert_eq!(typed.uniform_data(), rebound.uniform_data());
     let values = MaterialParameterValues::from([
         ("field.0".into(), MaterialParameterValue::F32(tint.strength)),
         (

@@ -230,48 +230,11 @@ fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
 }
 
 #[test]
-fn cook_rolls_back_archive_and_pso_on_manifest_failure_and_serializes_publications() {
+fn cook_serializes_concurrent_publications() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let workspace = root.join(".nara");
     let scenes = scene_ids();
-    let old = two_scene_pack(b"first scene");
-    cook(&old, &scenes, &[], root, &mut || false).unwrap();
-    let old_archive = fs::read(workspace.join(GAME_ARCHIVE)).unwrap();
-    let old_manifest = fs::read(workspace.join(ASSET_BUILD_MANIFEST)).unwrap();
-    assert_pso_files(&workspace, &old);
-    let state = SourceDirectory::open_root(&workspace).unwrap();
-    let lock = state.lock_file("cook.lock").unwrap();
-    lock.lock().unwrap();
-    let failed = two_scene_pack(b"failed publish");
-    let mut archive = state.stage_file(false).unwrap();
-    write_archive(&failed, archive.file()).unwrap();
-    let [pso_json, pso_cooked] = stage_pso(&state, &failed, false).unwrap();
-    let error = commit(
-        &state,
-        [archive, pso_json, pso_cooked],
-        blake3::hash(b"new manifest"),
-        failed.pso_files().map(|(_, bytes)| blake3::hash(bytes)),
-        || {
-            assert_ne!(fs::read(workspace.join(GAME_ARCHIVE)).unwrap(), old_archive);
-            assert_pso_files(&workspace, &failed);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "injected manifest replacement failure",
-            ))
-        },
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(fs::read(workspace.join(GAME_ARCHIVE)).unwrap(), old_archive);
-    assert_pso_files(&workspace, &old);
-    assert_eq!(
-        fs::read(workspace.join(ASSET_BUILD_MANIFEST)).unwrap(),
-        old_manifest
-    );
-    assert!(!workspace.join(PENDING_COOK).exists());
-    drop(lock);
-
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|threads| {
         let start = &start;
@@ -317,48 +280,203 @@ fn failed_first_manifest_rename_leaves_no_desktop_archive() {
 }
 
 #[test]
-fn pending_cook_recovers_after_interruption_during_rollback() {
+fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let old = two_scene_pack(b"first scene");
     cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
     let state_path = root.join(".nara");
-    let archive = fs::read(state_path.join(GAME_ARCHIVE)).unwrap();
-    let manifest = fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap();
     let state = SourceDirectory::open_root(&state_path).unwrap();
+    let lock = state.lock_file(COOK_LOCK).unwrap();
+    lock.lock().unwrap();
+    let original = ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
     let replacement = two_scene_pack(b"new build");
-    let mut previous = [Some(blake3::hash(&archive)), None, None];
-    for ((name, backup), old) in ROLLBACK_FILES[1..].iter().zip(&mut previous[1..]) {
-        *old = backup_file(&state, name, backup).unwrap();
-    }
-    {
-        let mut journal = state.stage_file(false).unwrap();
-        write_journal(
-            journal.file(),
-            blake3::hash(b"new build"),
-            replacement
-                .pso_files()
-                .map(|(_, bytes)| blake3::hash(bytes)),
-            previous,
-        )
-        .unwrap();
-        journal.publish(PENDING_COOK, false).unwrap();
-    }
-    for (name, bytes) in replacement.pso_files() {
+    let packs = publish_packs(
+        &replacement,
+        &scene_ids(),
+        &[],
+        &state.open_dir("packs").unwrap(),
+        false,
+        &mut || false,
+    )
+    .unwrap();
+    let manifest = packs.manifest.encode();
+    let mut archive = state.stage_file(false).unwrap();
+    write_archive(&replacement, archive.file()).unwrap();
+    archive.file().rewind().unwrap();
+    let [json, binary] = replacement.pso_files();
+    let mut journal = state.stage_file(false).unwrap();
+    write_journal(
+        journal.file(),
+        [
+            hash(archive.file()).unwrap(),
+            blake3::hash(json.1),
+            blake3::hash(binary.1),
+            blake3::hash(&manifest),
+        ],
+        previous,
+    )
+    .unwrap();
+    journal.publish(PENDING_COOK, false).unwrap();
+    archive.publish(GAME_ARCHIVE, true).unwrap();
+    for (name, bytes) in [json, binary, (ASSET_BUILD_MANIFEST, &manifest)] {
         stage_bytes(&state, bytes, false)
             .unwrap()
             .publish(name, true)
             .unwrap();
     }
-    // Recovery already moved the archive back into place and must still restore the PSO files.
+    // A previous recovery attempt put the old archive back before it was interrupted.
+    let (name, backup) = ROLLBACK_FILES[0];
+    restore_file(&state, name, backup, previous[0]).unwrap();
+    assert_ne!(
+        fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
+        original[3]
+    );
     recover(&state).unwrap();
-    assert_eq!(fs::read(state_path.join(GAME_ARCHIVE)).unwrap(), archive);
-    assert_pso_files(&state_path, &old);
+    for ((name, backup), bytes) in ROLLBACK_FILES.into_iter().zip(original) {
+        assert_eq!(fs::read(state_path.join(name)).unwrap(), bytes);
+        assert!(!state_path.join(backup).exists());
+    }
+    assert!(!state_path.join(PENDING_COOK).exists());
+}
+
+#[test]
+fn cook_recovers_the_65_byte_record_on_both_sides_of_publication() {
+    for published in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let old = two_scene_pack(b"old");
+        let next = two_scene_pack(b"next");
+        cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
+        let state_path = root.join(".nara");
+        let state = SourceDirectory::open_root(&state_path).unwrap();
+        let lock = state.lock_file(COOK_LOCK).unwrap();
+        lock.lock().unwrap();
+        let packs = publish_packs(
+            &next,
+            &scene_ids(),
+            &[],
+            &state.open_dir("packs").unwrap(),
+            false,
+            &mut || false,
+        )
+        .unwrap();
+        let (name, backup) = ROLLBACK_FILES[0];
+        let previous = backup_file(&state, name, backup).unwrap().unwrap();
+        let mut record = Vec::new();
+        record.extend_from_slice(packs.manifest.build_id().as_bytes());
+        record.push(1);
+        record.extend_from_slice(previous.as_bytes());
+        assert_eq!(record.len(), 65);
+        stage_bytes(&state, &record, false)
+            .unwrap()
+            .publish(PENDING_COOK, false)
+            .unwrap();
+        let mut archive = state.stage_file(false).unwrap();
+        write_archive(&next, archive.file()).unwrap();
+        archive.publish(GAME_ARCHIVE, true).unwrap();
+        if published {
+            packs
+                .stage_manifest(&state, false)
+                .unwrap()
+                .publish(ASSET_BUILD_MANIFEST, true)
+                .unwrap();
+        }
+        recover(&state).unwrap();
+        let archive = NpakArchive::open(state_path.join(GAME_ARCHIVE)).unwrap();
+        assert_eq!(
+            archive.read(key(1).source_id()).unwrap(),
+            if published {
+                b"next".as_slice()
+            } else {
+                b"old"
+            }
+        );
+        assert!(!state_path.join(backup).exists());
+        assert!(!state_path.join(PENDING_COOK).exists());
+        drop(lock);
+        cook(&next, &scene_ids(), &[], root, &mut || false).unwrap();
+        assert_pso_files(&state_path, &next);
+    }
+}
+
+#[test]
+fn ncp1_recovery_rolls_back_a_partial_pso_publication_with_the_same_build_id() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let pack = two_scene_pack(b"unchanged build");
+    let (packs, _) = cook(&pack, &scene_ids(), &[], root, &mut || false).unwrap();
+    let state_path = root.join(".nara");
+    let state = SourceDirectory::open_root(&state_path).unwrap();
+    let lock = state.lock_file(COOK_LOCK).unwrap();
+    lock.lock().unwrap();
+
+    let next = two_scene_pack(b"different PSO");
+    let mut record = b"NCP1".to_vec();
+    record.extend_from_slice(packs.manifest.build_id().as_bytes());
+    for (_, bytes) in next.pso_files() {
+        record.extend_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    for (name, backup) in ROLLBACK_FILES.into_iter().take(3) {
+        let digest = backup_file(&state, name, backup).unwrap().unwrap();
+        record.push(1);
+        record.extend_from_slice(digest.as_bytes());
+    }
+    assert_eq!(record.len() as u64, NCP1_JOURNAL_BYTES);
+    stage_bytes(&state, &record, false)
+        .unwrap()
+        .publish(PENDING_COOK, false)
+        .unwrap();
+    let [(name, bytes), _] = next.pso_files();
+    stage_bytes(&state, bytes, false)
+        .unwrap()
+        .publish(name, true)
+        .unwrap();
+
+    recover(&state).unwrap();
+    assert_pso_files(&state_path, &pack);
     assert_eq!(
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
-        manifest
+        packs.manifest.encode()
     );
     assert!(!state_path.join(PENDING_COOK).exists());
+}
+
+#[test]
+fn cook_snapshot_shares_readers_and_excludes_writers() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    cook(
+        &two_scene_pack(b"snapshot"),
+        &scene_ids(),
+        &[],
+        root,
+        &mut || false,
+    )
+    .unwrap();
+    with_cook_snapshot(root, |state| {
+        let writer = state.lock_file(COOK_LOCK)?;
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        with_cook_snapshot(root, |state| {
+            let archive = NpakArchive::from_file(state.open_file(GAME_ARCHIVE)?).unwrap();
+            assert_eq!(archive.read(key(1).source_id()).unwrap(), b"snapshot");
+            Ok(())
+        })
+    })
+    .unwrap();
+    let state = SourceDirectory::open_root(&root.join(".nara")).unwrap();
+    let writer = state.lock_file(COOK_LOCK).unwrap();
+    writer.try_lock().unwrap();
+    stage_bytes(&state, b"pending", false)
+        .unwrap()
+        .publish(PENDING_COOK, false)
+        .unwrap();
+    drop(writer);
+    assert!(with_cook_snapshot::<()>(root, |_| panic!("incomplete publication admitted")).is_err());
 }
 
 #[cfg(unix)]

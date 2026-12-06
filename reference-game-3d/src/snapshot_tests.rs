@@ -215,6 +215,30 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
 }
 
 #[test]
+fn snapshot_mount_loads_a_3d_wesl_material_without_a_cooked_archive() -> GameResult<()> {
+    use nara::render_core::material::{Material3dShaderAsset, Material3dShaderLoader};
+
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let assets = root.join("assets");
+    let shader = "0193f300-657f-7000-8000-000000000098";
+    fs::write(
+        assets.join("glow.3d.wesl"),
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.base_color; }",
+    )?;
+    fs::write(
+        assets.join("glow.3d.wesl.meta"),
+        format!(r#"AssetMeta(id: "{shader}", importer: "nara.shader-3d", settings: ())"#),
+    )?;
+    let source = editor_play::mount_snapshot(root, &assets.join(ROOM), None)?;
+    let product = nara::asset::prepare_asset(&source, shader.parse()?, &Material3dShaderLoader)?;
+    let material: &Material3dShaderAsset = product.value();
+    assert!(material.compiled().hooks().lighting_custom);
+    assert!(!root.join(".nara/game.npak").exists());
+    Ok(())
+}
+
+#[test]
 fn snapshot_mount_cooks_render_layers_from_the_scene_and_its_prefab() -> GameResult<()> {
     use nara::{
         render_data::{RenderLayers, builtin_render_data_schemas},

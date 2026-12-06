@@ -1,4 +1,4 @@
-use std::{cell::RefCell, ops::Range, sync::Arc};
+use std::{cell::RefCell, ops::Range, sync::Arc, task::Waker};
 
 use crate::{
     BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, RenderFeature3d,
@@ -18,8 +18,9 @@ use nara_ecs::{
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, ViewLoadOp, ViewportRect,
     gpu::{
-        GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache, RenderPassContext,
-        RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass, premultiplied_clear_color,
+        GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache,
+        RenderPassContext, RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass,
+        premultiplied_clear_color,
     },
     material::{Material3dShaderAsset, PsoManifest},
 };
@@ -28,6 +29,7 @@ use nara_scene::spatial::GlobalTransform3d;
 
 mod batch;
 mod clusters;
+mod custom_bindings;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod decal_render_tests;
 mod decals;
@@ -53,6 +55,7 @@ mod outline_render_tests;
 mod pipeline;
 #[cfg(feature = "interaction")]
 pub(crate) mod presentation;
+mod pso_delivery;
 mod raster;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod readback;
@@ -65,8 +68,9 @@ mod shadow_pass;
 mod shadows;
 mod vfx;
 
-use batch::{DrawBatch, ViewBatches, ViewDraws};
+use batch::{DrawBatch, DrawLayer, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
+use custom_bindings::CustomBindings;
 use decals::{DecalScene, DecalTargets, GpuDecals};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
 use gtao::GtaoPipelines;
@@ -75,8 +79,14 @@ use lod::LodViews;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
-use pipeline::{DEPTH_FORMAT, MaterialRequests, MeshPipeline, PassPipeline, Pipelines};
+use pipeline::{
+    DEPTH_FORMAT, FrameMaterial, MaterialRequests, MeshPipeline, PassPipeline, Pipelines,
+};
 pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
+use pso_delivery::StartupPrewarm;
+pub use pso_delivery::configure_pso_prewarm;
+#[cfg(any(unix, windows))]
+pub use pso_delivery::{open_archive_with_pso, read_pso_manifest};
 use raster::{ColorBindings, ShadowFallback};
 use reflections::ReflectionBuffer;
 use scene::{Background, CapturedScene, Scene};
@@ -161,6 +171,9 @@ pub struct Gpu3dPass {
     gpu: Option<DeviceData>,
     pipeline_cache: Option<PersistentPipelineCache>,
     material_requests: RefCell<MaterialRequests>,
+    selected_for_target: bool,
+    startup_prewarm: Option<StartupPrewarm>,
+    redraw_waker: Option<Waker>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
     after_transparent: Vec<Box<dyn RenderFeature3d>>,
 }
@@ -253,20 +266,45 @@ impl Gpu3dPass {
         self.pipeline_cache = cache;
     }
 
-    /// Warms the same pipeline cache used to draw a view. Browser callers can poll pending
-    /// validation by calling again with the same manifest and target on later frames.
+    /// Warms the same pipeline cache used to draw a view. Pending browser validation is
+    /// serviced at frame boundaries and can also be polled by calling this method again.
     pub fn prewarm_pso_manifest<'a>(
         &mut self,
-        device: &wgpu::Device,
+        context: &GpuContext,
         manifest: &PsoManifest,
         target: &PsoPrewarmTarget,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         let frame = self.frame;
-        let gpu = self.device_data(device);
+        if context.is_lost() {
+            return Err(WgpuRenderError::DeviceLost);
+        }
+        let gpu = self.device_data(context);
+        gpu.pipelines.poll_groups(frame);
         Ok(gpu
             .pipelines
             .prewarm(manifest, target, resolve_shader, frame))
+    }
+
+    /// Clears startup prewarming and pending validation owned only by prewarming.
+    /// Admitted pipelines remain cached.
+    pub fn clear_prewarming(&mut self) {
+        self.startup_prewarm = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.clear_prewarming();
+        }
+    }
+
+    /// Supplies a host redraw waker for pending validation and staged material resources.
+    /// With no override, the renderer uses its GPU context's host wake hook when available.
+    pub fn set_redraw_waker(&mut self, waker: Option<Waker>) {
+        self.redraw_waker = waker;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.redraw_waker = self
+                .redraw_waker
+                .clone()
+                .or_else(|| gpu.context_waker.clone());
+        }
     }
 
     /// Derives a driver-cache fingerprint from the stock shaders and a cooked shader inventory.
@@ -301,17 +339,29 @@ impl Gpu3dPass {
         self.gpu.as_ref()?.pipelines.rejection(entity)
     }
 
-    fn device_data(&mut self, device: &wgpu::Device) -> &mut DeviceData {
-        if self.gpu.as_ref().is_some_and(|gpu| gpu.device != *device) {
-            self.clear_caches();
-        }
-        let cache = self
-            .pipeline_cache
+    fn device_data(&mut self, context: &GpuContext) -> &mut DeviceData {
+        if self
+            .gpu
             .as_ref()
-            .and_then(|cache| cache.pipeline_cache_for(device))
-            .cloned();
-        self.gpu
-            .get_or_insert_with(|| DeviceData::new(device, cache))
+            .is_some_and(|gpu| gpu.epoch != context.epoch())
+        {
+            // Keep the current graph's requests. They describe CPU data for the new device.
+            self.gpu = None;
+            self.uploaded = None;
+            self.pipeline_cache = None;
+            self.clear_feature_caches();
+        }
+        let waker = self.redraw_waker.clone();
+        self.gpu.get_or_insert_with(|| {
+            let cache = self
+                .pipeline_cache
+                .as_ref()
+                .and_then(|cache| cache.pipeline_cache_for(context.device()))
+                .cloned();
+            let mut gpu = DeviceData::new(context, cache);
+            gpu.pipelines.redraw_waker = waker.or_else(|| gpu.context_waker.clone());
+            gpu
+        })
     }
 
     /// Adds a feature in registration order within its stage, for every 3D view.
@@ -357,11 +407,12 @@ impl Gpu3dPass {
             self.draws = ViewDraws::default();
             self.upload_bytes = Vec::new();
         }
-        self.draws.prepare(&self.scene, frame);
+        self.draws.prepare(&self.scene, frame, None);
     }
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.uploaded = None;
+        self.selected_for_target = false;
         self.capture_draws(world, frame, outlines);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
@@ -456,6 +507,7 @@ impl RenderViewPass for Gpu3dPass {
             gpu.meshes.prune(self.frame, 3);
             gpu.geometry.prune();
             gpu.images.begin_frame(self.frame);
+            gpu.custom_bindings.begin_frame(self.frame);
             gpu.ibl.begin_frame();
             gpu.color_bindings = None;
         }
@@ -547,12 +599,24 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
-        if self.gpu.as_ref().is_some_and(|gpu| {
-            gpu.device != *context.device || gpu.epoch.is_some_and(|epoch| epoch != context.epoch)
-        }) {
-            self.gpu = None;
-            self.uploaded = None;
-            self.clear_feature_caches();
+        if !self.selected_for_target {
+            self.prewarm_startup(context.gpu_context())?;
+            self.device_data(context.gpu_context());
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let requests = std::mem::take(self.material_requests.get_mut());
+            gpu.pipelines
+                .select_groups(requests, context, &mut gpu.images, self.frame);
+            if self.scene.instances.draws.iter().any(|draw| {
+                let material = self.scene.instances.materials.get(draw.material);
+                material.custom.as_ref().is_some_and(|custom| {
+                    gpu.pipelines.frame_material(draw.entity, custom)
+                        != FrameMaterial::Custom(custom.material_gen())
+                })
+            }) {
+                self.draws
+                    .prepare(&self.scene, context.frame, Some(&gpu.pipelines));
+            }
+            self.selected_for_target = true;
         }
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.target.views.get(&view.id);
@@ -560,7 +624,8 @@ impl RenderViewPass for Gpu3dPass {
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
         let after_transparent = !self.after_transparent.is_empty();
-        let continues_color = transparent || after_transparent;
+        let continues_color =
+            !batches.scene_color_opaque().is_empty() || transparent || after_transparent;
         if step == schedule::DECALS {
             let resolve = (samples == MsaaSamples::X4
                 && (!continues_color || batches.uses_scene_color))
@@ -616,15 +681,7 @@ impl RenderViewPass for Gpu3dPass {
             );
         }
         let decals = schedule::has_decals(self, batches);
-        let cache = self
-            .pipeline_cache
-            .as_ref()
-            .and_then(|cache| cache.pipeline_cache_for(context.device))
-            .cloned();
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DeviceData::new(context.device, cache));
-        gpu.epoch = Some(context.epoch);
+        let gpu = self.gpu.as_mut().expect("3D device data initialized");
 
         match step {
             schedule::GTAO | schedule::GTAO_BLUR => {
@@ -724,9 +781,6 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         if self.uploaded.is_none() {
-            let requests = std::mem::take(self.material_requests.get_mut());
-            gpu.pipelines
-                .select_groups(requests, context.epoch, self.frame);
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
                 context,
@@ -778,6 +832,7 @@ impl RenderViewPass for Gpu3dPass {
                 );
                 Ok(())
             }
+            schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
             schedule::TRANSPARENT => {
                 let vfx = self.vfx.prepare(
                     context,
@@ -808,6 +863,7 @@ impl RenderViewPass for Gpu3dPass {
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.scene.instances.last_good.clear();
         self.gpu = None;
+        self.pipeline_cache = None;
         self.uploaded = None;
         self.vfx.clear_caches();
         self.decals.clear_caches();
@@ -887,14 +943,16 @@ fn validate_viewport(viewport: ViewportRect, extent: Extent2d) -> Result<(), Wgp
 }
 
 struct DeviceData {
-    epoch: Option<GpuEpoch>,
+    epoch: GpuEpoch,
     device: wgpu::Device,
+    context_waker: Option<Waker>,
     pipelines: Pipelines,
     meshes: GpuMeshCache<MeshKey>,
     instances: InstanceBuffer,
     geometry: GeometryBindings,
     vertex_scratch: Vec<Vertex>,
     images: ImageBindings,
+    custom_bindings: CustomBindings,
     commands: Vec<DrawCommand>,
     shadow_commands: Vec<ShadowCommand>,
     shadow_fallback: Option<ShadowFallback>,
@@ -907,16 +965,19 @@ struct DeviceData {
 }
 
 impl DeviceData {
-    fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
+    fn new(context: &GpuContext, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
+        let device = context.device();
         Self {
-            epoch: None,
+            epoch: context.epoch(),
             device: device.clone(),
+            context_waker: context.callbacks().redraw_waker(),
             pipelines: Pipelines::new(device, pipeline_cache),
             meshes: GpuMeshCache::new(device, 1024),
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),
             vertex_scratch: Vec::new(),
             images: ImageBindings::new(),
+            custom_bindings: CustomBindings::default(),
             commands: Vec::new(),
             shadow_commands: Vec::new(),
             shadow_fallback: None,
@@ -952,7 +1013,12 @@ impl DeviceData {
         let material = scene.instances.materials.get(draw.material);
         let key = MeshPipeline::for_draw(draw, material.alpha);
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-        let kind = PassPipeline::new(pass, key, occluded, draw.after_opaque(key.alpha));
+        let layer = DrawLayer::new(
+            key.alpha,
+            draw.route.scene_color,
+            record.batches.shading == crate::CameraShading3d::Wireframe,
+        );
+        let kind = PassPipeline::new(pass, key, occluded, layer);
         let prepared = self.pipelines.draw(
             kind,
             draw.entity,
@@ -962,18 +1028,12 @@ impl DeviceData {
         let tier = prepared.tier;
         let custom_group = self
             .pipelines
-            .selected_material(draw.entity)
+            .selected_resources(draw.entity)
             .zip(prepared.layout.as_ref())
-            .map(|(material, layout)| {
-                record.data.custom_group(
-                    context,
-                    &mut self.images,
-                    material,
-                    (layout, scene_color),
-                    frame,
-                )
-            })
-            .transpose()?;
+            .map(|(resources, layout)| {
+                self.custom_bindings
+                    .group(context.device, layout, resources, scene_color, frame)
+            });
         let textures = pass
             .uses_surface(key.alpha)
             .then(|| {
@@ -1247,7 +1307,7 @@ mod tests {
         for frame in [&consumer, &producer] {
             assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
             scene.capture(&world, frame, false, &LodViews::default());
-            draws.prepare(&scene, frame);
+            draws.prepare(&scene, frame, None);
         }
         for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
             assert!(cache.select(&frame, false, &mut scene.target, &mut draws));

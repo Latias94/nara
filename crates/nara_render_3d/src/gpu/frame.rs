@@ -1,6 +1,4 @@
-use std::{
-    cell::RefCell, collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak,
-};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
@@ -9,14 +7,8 @@ use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
-    material::Material3dBindingKind,
 };
 use nara_scene::spatial::Frustum;
-
-use crate::{
-    Material3d, Material3dResourceError,
-    material::{CustomResource, binding_kind_name},
-};
 
 use super::{
     batch::ViewDraws,
@@ -194,15 +186,10 @@ impl GeometryBindings {
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
-    uniforms: HashMap<u64, Binding>,
-    custom_groups: RefCell<CustomGroups>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) shadow_camera: Option<wgpu::BindGroup>,
     pub(super) geometry: wgpu::BindGroup,
 }
-
-type CustomGroups =
-    HashMap<(u64, wgpu::BindGroupLayout, Option<wgpu::TextureView>), wgpu::BindGroup>;
 
 struct ViewBindings {
     main: Binding,
@@ -374,29 +361,6 @@ impl FrameData {
             );
         }
 
-        let mut uniforms = HashMap::new();
-        for draw in &scene.instances.draws {
-            let Some(material) = pipelines.selected_material(draw.entity) else {
-                continue;
-            };
-            if let Some(data) = material.uniform_data()
-                && let std::collections::hash_map::Entry::Vacant(entry) =
-                    uniforms.entry(material.material_gen())
-            {
-                let size = data.len() as u64;
-                let limit = limits.max_uniform_buffer_binding_size;
-                if size > limit {
-                    return Err(Material3dResourceError::BufferLimit {
-                        binding: 0,
-                        size,
-                        limit,
-                    }
-                    .into());
-                }
-                entry.insert(append(bytes, data, uniform_alignment)?);
-            }
-        }
-
         let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
         let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
@@ -437,8 +401,6 @@ impl FrameData {
         Ok(Self {
             buffer,
             views,
-            uniforms,
-            custom_groups: RefCell::default(),
             shadow_views,
             shadow_camera,
             geometry,
@@ -551,93 +513,6 @@ impl FrameData {
         ))
     }
 
-    pub(super) fn custom_group(
-        &self,
-        context: &mut RenderPassContext<'_>,
-        images: &mut ImageBindings,
-        material: &Material3d,
-        (layout, scene_color): (&wgpu::BindGroupLayout, Option<&wgpu::TextureView>),
-        frame: u64,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let scene_color = scene_color.filter(|_| material.options().uses_scene_color);
-        let generation = material.material_gen();
-        let key = (generation, layout.clone(), scene_color.cloned());
-        if let Some(group) = self.custom_groups.borrow().get(&key) {
-            return Ok(group.clone());
-        }
-        material.validate_resources()?;
-        let resources = material
-            .resource_layout()
-            .bindings()
-            .iter()
-            .map(|entry| {
-                let binding = entry.binding;
-                let missing = || Material3dResourceError::Missing {
-                    binding,
-                    kind: binding_kind_name(entry.kind),
-                };
-                let resource = match entry.kind {
-                    Material3dBindingKind::Uniform { .. } => BoundResource::Uniform(
-                        self.uniforms
-                            .get(&generation)
-                            .copied()
-                            .ok_or_else(missing)?,
-                    ),
-                    Material3dBindingKind::SceneColorImage => {
-                        BoundResource::Texture(match scene_color {
-                            Some(view) => view.clone(),
-                            // Coverage passes can precede the scene snapshot. They bind a
-                            // placeholder for the fragment-only slot in the shared layout.
-                            None => context.white_image()?,
-                        })
-                    }
-                    Material3dBindingKind::SceneColorSampler => BoundResource::Sampler(
-                        context.image_sampler(SamplerDescriptor::LINEAR_CLAMP),
-                    ),
-                    _ => match material.resource(binding).ok_or_else(missing)? {
-                        CustomResource::Storage { bytes, digest } => BoundResource::Storage(
-                            images.custom_storage(context, (bytes, *digest), frame)?,
-                        ),
-                        CustomResource::Image(image) => {
-                            check_texture_extent(&context.device.limits(), binding, image, 1)?;
-                            BoundResource::Texture(images.view(context, Some(image))?)
-                        }
-                        CustomResource::ImageArray(layers) => {
-                            let first = layers
-                                .first()
-                                .ok_or(Material3dResourceError::ArrayLayers { binding })?;
-                            check_texture_extent(
-                                &context.device.limits(),
-                                binding,
-                                first,
-                                layers.len(),
-                            )?;
-                            BoundResource::Texture(context.sampled_image_array(layers)?)
-                        }
-                        CustomResource::Sampler(sampler) => {
-                            BoundResource::Sampler(context.image_sampler(*sampler))
-                        }
-                        CustomResource::Uniform(_) => return Err(missing().into()),
-                    },
-                };
-                Ok((binding, resource))
-            })
-            .collect::<Result<Vec<_>, WgpuRenderError>>()?;
-        let entries = resources
-            .iter()
-            .map(|(binding, resource)| resource.entry(*binding, &self.buffer))
-            .collect::<Vec<_>>();
-        let group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_material_custom"),
-                layout,
-                entries: &entries,
-            });
-        self.custom_groups.borrow_mut().insert(key, group.clone());
-        Ok(group)
-    }
-
     pub(super) fn cascades(&self, id: RenderViewId) -> &[ShadowCamera] {
         self.views
             .get(&id)
@@ -651,96 +526,6 @@ impl FrameData {
         let (layout, cameras) = self.views.get(&id)?.lighting.atlas.as_ref()?;
         Some((*layout, &self.shadow_views[cameras.clone()]))
     }
-}
-
-enum BoundResource {
-    Uniform(Binding),
-    Storage(wgpu::Buffer),
-    Texture(wgpu::TextureView),
-    Sampler(wgpu::Sampler),
-}
-
-impl BoundResource {
-    fn entry<'a>(
-        &'a self,
-        binding: u32,
-        frame_buffer: &'a wgpu::Buffer,
-    ) -> wgpu::BindGroupEntry<'a> {
-        let resource = match self {
-            Self::Uniform(uniform) => return uniform.entry(binding, frame_buffer),
-            Self::Storage(buffer) => buffer.as_entire_binding(),
-            Self::Texture(view) => wgpu::BindingResource::TextureView(view),
-            Self::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
-        };
-        wgpu::BindGroupEntry { binding, resource }
-    }
-}
-
-pub(super) fn validate_material_resources(
-    material: &Material3d,
-    limits: &wgpu::Limits,
-) -> Result<(), Material3dResourceError> {
-    material.validate_resources()?;
-    if let Some(bytes) = material.uniform_data() {
-        let size = bytes.len() as u64;
-        let limit = limits
-            .max_uniform_buffer_binding_size
-            .min(limits.max_buffer_size);
-        if size > limit {
-            return Err(Material3dResourceError::BufferLimit {
-                binding: 0,
-                size,
-                limit,
-            });
-        }
-    }
-    for entry in material.resource_layout().bindings() {
-        let binding = entry.binding;
-        match material.resource(binding) {
-            Some(CustomResource::Storage { bytes, .. }) => {
-                let size = bytes.len() as u64;
-                let limit = limits
-                    .max_storage_buffer_binding_size
-                    .min(limits.max_buffer_size);
-                if size > limit {
-                    return Err(Material3dResourceError::BufferLimit {
-                        binding,
-                        size,
-                        limit,
-                    });
-                }
-            }
-            Some(CustomResource::Image(image)) => check_texture_extent(limits, binding, image, 1)?,
-            Some(CustomResource::ImageArray(layers)) => {
-                let first = layers
-                    .first()
-                    .ok_or(Material3dResourceError::ArrayLayers { binding })?;
-                check_texture_extent(limits, binding, first, layers.len())?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn check_texture_extent(
-    limits: &wgpu::Limits,
-    binding: u32,
-    image: &nara_asset::image::ImageAsset,
-    layers: usize,
-) -> Result<(), Material3dResourceError> {
-    let extent = image.extent();
-    if extent.width.max(extent.height) > limits.max_texture_dimension_2d
-        || layers > limits.max_texture_array_layers as usize
-    {
-        return Err(Material3dResourceError::TextureLimit {
-            binding,
-            width: extent.width,
-            height: extent.height,
-            layers,
-        });
-    }
-    Ok(())
 }
 
 fn append_lighting(

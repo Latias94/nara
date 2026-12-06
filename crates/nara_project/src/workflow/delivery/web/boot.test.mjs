@@ -71,7 +71,7 @@ function response(bytes, { status = 200, range = null, reads = [], name, type, c
   return { ok: status === 200, status, headers: { get: () => range }, body };
 }
 
-async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false } = {}) {
+async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false, pso } = {}) {
   const calls = [];
   const gets = [];
   const reads = [];
@@ -83,8 +83,9 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
   let bootRef;
   let requestProduct;
   const context = {
-    AbortController, Error,
+    AbortController, Error, URL,
     document: {
+      baseURI: "https://example.test/relay/",
       getElementById: (id) => id === "nara-status" ? status : saveStatus,
       querySelector(key) {
         return { content: key.includes("asset-manifest") ? "./assets.manifest" : "./hook.js" };
@@ -92,10 +93,14 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     },
     window: { addEventListener() {} },
     navigator: { gpu: {} },
-    async fetch(url, options) {
+    async fetch(input, options) {
+      const url = String(input);
       gets.push([url, options?.headers?.Range ?? null]);
       if (url === "./assets.manifest") return response(manifest, { type: "byob" });
       if (url === "./game_bg.wasm") return { ok: true };
+      if (url === "https://example.test/relay/pso_manifest.npso") {
+        return response(pso ?? new Uint8Array(), { status: pso ? 200 : 404, type: "byob" });
+      }
       assert.equal(options.method, "GET");
       const index = packs.findIndex((pack) => `./${pack.path}` === url);
       assert.notEqual(index, -1, `unexpected request for ${url}`);
@@ -204,6 +209,16 @@ test("initializes hooks in order and only fetches the second scene on its first 
   assert.deepEqual(result.received, [1, 2]);
 });
 
+test("loads and bounds the optional pipeline manifest beside the asset manifest", async () => {
+  const pso = Uint8Array.of(78, 80, 83, 79);
+  const present = await harness({ pso });
+  assert.deepEqual(Buffer.from(await present.boot.loadPsoManifest(4)), Buffer.from(pso));
+  assert.deepEqual(present.gets.at(-1), ["https://example.test/relay/pso_manifest.npso", null]);
+  await assert.rejects(present.boot.loadPsoManifest(3), /Byte limit exceeded/);
+  const absent = await harness();
+  assert.equal(await absent.boot.loadPsoManifest(4), null);
+});
+
 for (const mode of ["partial", "ignored", "unsupported"]) {
   test(`optional Range uses the full GET contract when ${mode}`, async () => {
     const { gets, status } = await harness({ mode });
@@ -256,7 +271,7 @@ test("failure on a second startup pack leaves no pack or manifest references on 
   assert.match(status.textContent, /Truncated stream/);
   assert.deepEqual(received, [1]);
   assert.equal(boot, undefined);
-  assert.deepEqual(Object.keys(bootRef).sort(), ["canvasId", "openSegment", "plugins", "preferRange"]);
+  assert.deepEqual(Object.keys(bootRef).sort(), ["canvasId", "loadPsoManifest", "openSegment", "plugins", "preferRange"]);
 });
 
 test("fatal WASM initialization skips startup and afterInit", async () => {

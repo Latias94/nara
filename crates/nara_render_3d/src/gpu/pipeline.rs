@@ -1,9 +1,11 @@
-use std::{borrow::Cow, collections::HashMap, mem::size_of, sync::Arc};
+#[cfg(test)]
+use std::cell::Cell;
+use std::{borrow::Cow, collections::HashMap, mem::size_of, task::Waker};
 
 use nara_asset::model::MeshTopology;
 use nara_ecs::Entity;
 use nara_render_core::gpu::{
-    GpuEpoch, RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+    RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
 use nara_render_core::{
     material::{
@@ -16,6 +18,7 @@ use crate::MsaaSamples;
 
 use super::{
     DrawPass,
+    batch::DrawLayer,
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::DrawData,
     lighting::LightData,
@@ -76,7 +79,6 @@ impl MeshPipeline {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CustomPipelineKey {
     digest: [u8; 32],
-    tier: MaterialLayoutTier,
     layout: Material3dResourceLayout,
 }
 
@@ -92,7 +94,7 @@ struct PipelineKey(PassPipeline, MaterialPipelineKey);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PassPipeline {
-    Mesh(MeshPipeline, wgpu::TextureFormat, MsaaSamples, bool),
+    Mesh(MeshPipeline, wgpu::TextureFormat, MsaaSamples, DrawLayer),
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Sky(wgpu::TextureFormat, MsaaSamples),
     Depth(MeshPipeline, MsaaSamples, bool),
@@ -101,14 +103,9 @@ pub(super) enum PassPipeline {
 }
 
 impl PassPipeline {
-    pub(super) fn new(
-        pass: DrawPass,
-        key: MeshPipeline,
-        occluded: bool,
-        after_opaque: bool,
-    ) -> Self {
+    pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
         match pass {
-            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, after_opaque),
+            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer),
             DrawPass::Wireframe(format, samples) => Self::Wireframe(
                 MeshPipeline {
                     topology: match key.topology {
@@ -125,7 +122,10 @@ impl PassPipeline {
             ),
             DrawPass::Depth(samples, biased) => Self::Depth(key, samples, biased),
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
-            DrawPass::Shadow => Self::Shadow(key),
+            DrawPass::Shadow => Self::Shadow(MeshPipeline {
+                dithered: false,
+                ..key
+            }),
         }
     }
 
@@ -149,8 +149,8 @@ mod groups;
 mod prewarm;
 mod promotion;
 
-pub(super) use groups::MaterialRequests;
-use groups::{MaterialState, ValidatedMaterial};
+pub(super) use groups::{FrameMaterial, MaterialRequests};
+use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
 pub use prewarm::{PsoPrewarmReport, PsoPrewarmTarget};
 
 pub(super) struct Pipelines {
@@ -171,11 +171,16 @@ pub(super) struct Pipelines {
     pub(super) shadow_sampler: wgpu::Sampler,
     entries: PipelineCache,
     depth_entries: PipelineCache,
-    epoch: Option<GpuEpoch>,
     promotions: HashMap<Entity, MaterialState>,
-    material_selection: HashMap<Entity, Arc<ValidatedMaterial>>,
-    #[cfg(target_family = "wasm")]
-    prewarming: groups::PrewarmValidation,
+    material_selection: HashMap<Entity, ValidatedMaterial>,
+    groups: HashMap<GroupKey, TrackedGroup>,
+    #[cfg(any(target_family = "wasm", test))]
+    pending_groups: Vec<GroupKey>,
+    pub(super) redraw_waker: Option<Waker>,
+    #[cfg(test)]
+    pub(super) test_validation: Option<promotion::Validation>,
+    #[cfg(test)]
+    pub(super) creations: Cell<usize>,
 }
 
 impl Pipelines {
@@ -299,11 +304,16 @@ impl Pipelines {
             shadow_sampler,
             entries: RenderPipelineCache::new(device, 128),
             depth_entries: RenderPipelineCache::new(device, 48),
-            epoch: None,
             promotions: HashMap::new(),
             material_selection: HashMap::new(),
-            #[cfg(target_family = "wasm")]
-            prewarming: groups::PrewarmValidation::default(),
+            groups: HashMap::new(),
+            #[cfg(any(target_family = "wasm", test))]
+            pending_groups: Vec::new(),
+            redraw_waker: None,
+            #[cfg(test)]
+            test_validation: None,
+            #[cfg(test)]
+            creations: Cell::default(),
         }
     }
 
@@ -313,6 +323,7 @@ impl Pipelines {
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.material_selection.clear();
+        self.poll_groups(frame);
         self.custom_layouts
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
     }
@@ -430,11 +441,13 @@ impl Pipelines {
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::RenderPipeline {
+        #[cfg(test)]
+        self.creations.set(self.creations.get() + 1);
         let device = &self.device;
         let material_layout = self.material_layout(tier);
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
         {
-            PassPipeline::Mesh(key, format, _, after_opaque) => (
+            PassPipeline::Mesh(key, format, _, layer) => (
                 if tier == MaterialLayoutTier::UnlitCustom {
                     &self.unlit_view_layout
                 } else {
@@ -451,11 +464,11 @@ impl Pipelines {
                     (Alpha::Blend, true) => "fs_blend_lod",
                 }),
                 key.primitive(),
-                false,
-                if after_opaque {
-                    wgpu::CompareFunction::GreaterEqual
-                } else {
+                layer == DrawLayer::SceneColorOpaque,
+                if layer == DrawLayer::Opaque {
                     wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
                 },
                 Some(color_target(format, key.alpha == Alpha::Blend)),
             ),

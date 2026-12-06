@@ -224,6 +224,7 @@ pub(super) struct CallbackIngress {
     lost: AtomicBool,
     inbox: Mutex<Inbox>,
     retired: Mutex<DeferredRetirement>,
+    redraw: AtomicBool,
 }
 
 type RetiredResource = Box<dyn Send + Sync>;
@@ -232,6 +233,26 @@ type RetiredResource = Box<dyn Send + Sync>;
 struct DeferredRetirement {
     closed: bool,
     resources: Vec<RetiredResource>,
+}
+
+struct RedrawWake(std::sync::Weak<CallbackIngress>);
+
+impl std::task::Wake for RedrawWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(ingress) = self.0.upgrade()
+            && !ingress.unavailable.load(Ordering::Acquire)
+            && !ingress.redraw.swap(true, Ordering::AcqRel)
+        {
+            let wake = lock(&ingress.inbox).wake.clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
 }
 
 impl CallbackIngress {
@@ -395,6 +416,19 @@ impl GpuCallbackHub {
     pub fn set_wake_hook(&self, wake: Option<WakeHook>) {
         let previous = std::mem::replace(&mut lock(&self.ingress.inbox).wake, wake);
         drop(previous);
+    }
+
+    /// A coalesced request to redraw the latest frame through the host's wake hook.
+    pub fn redraw_waker(&self) -> Option<std::task::Waker> {
+        lock(&self.ingress.inbox).wake.as_ref()?;
+        Some(std::task::Waker::from(Arc::new(RedrawWake(
+            Arc::downgrade(&self.ingress),
+        ))))
+    }
+
+    /// Acknowledges a redraw request at the host's presentation boundary.
+    pub fn take_redraw_request(&self) -> bool {
+        self.ingress.redraw.swap(false, Ordering::AcqRel)
     }
 
     pub fn is_lost(&self) -> bool {

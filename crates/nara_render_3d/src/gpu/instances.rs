@@ -116,12 +116,6 @@ pub(super) struct Draw {
     uncertain_winding: bool,
 }
 
-impl Draw {
-    pub(super) fn after_opaque(&self, alpha: Alpha) -> bool {
-        alpha == Alpha::Blend || self.route.scene_color
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MaterialRoute {
     pub(super) scene_color: bool,
@@ -676,6 +670,10 @@ pub(super) struct MaterialTable {
 }
 
 impl Material {
+    pub(super) fn surface_binding(&self) -> (Option<usize>, Option<Handle<RenderImage2d>>) {
+        (self.key.base, self.key.image)
+    }
+
     pub(super) fn tier(&self) -> MaterialLayoutTier {
         self.custom
             .as_ref()

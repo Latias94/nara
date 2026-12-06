@@ -10,7 +10,7 @@ use crate::{
 use super::*;
 use crate::gpu::{
     readback::capture_pixels,
-    schedule::{DECALS, OPAQUE, SCENE_COLOR_COPY, TRANSPARENT},
+    schedule::{DECALS, OPAQUE, SCENE_COLOR_COPY, SCENE_COLOR_OPAQUE, TRANSPARENT},
 };
 
 #[derive(Default)]
@@ -76,7 +76,7 @@ impl RenderViewPass for SceneColorGraphProbe {
                 assert_ne!(step, SCENE_COLOR_COPY);
             }
         }
-        if step == TRANSPARENT && batches.uses_scene_color {
+        if matches!(step, SCENE_COLOR_OPAQUE | TRANSPARENT) && batches.uses_scene_color {
             let snapshot = graph.read(1)?.texture;
             assert_eq!(snapshot, self.snapshot.as_ref());
             assert!(snapshot.is_some());
@@ -292,5 +292,162 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             "{samples:?}"
         );
         renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn scene_color_opaque_and_mask_publish_depth_and_visible_outline_after_the_snapshot() {
+    let gpu = request_gpu();
+    let image = image_target(96, 96);
+    let color_image = image.with_post_process_mode(PostProcessMode::Disabled);
+    let extent = image.extent();
+    let readback = ImageReadback::new(&gpu, extent);
+    let mut world = scene_world();
+    let camera = world.spawn(Camera3d::default()).id();
+    let only = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let color = single_target(
+        color_image,
+        [full_view(color_image, camera, Mat4::IDENTITY)],
+    );
+    let options = Material3dOptions {
+        tier: MaterialLayoutTier::UnlitCustom,
+        uses_scene_color: true,
+        ..Default::default()
+    };
+    let shader = r#"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    let snapshot = textureSampleLevel(scene_color_image, scene_color_sampler, input.screen_uv, 0.0);
+    return input.base_color + snapshot.rgb * 0.25;
+}
+"#;
+    let opaque = Material3d::from_wgsl_with_options(shader, options).unwrap();
+    let masked = Material3d::from_wgsl_with_options(
+        &format!(
+            r#"
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
+    let base = vec4f(input.base_color.rgb, select(0.0, 1.0, input.uv0.x > 0.5));
+    return SurfaceOverrideOutput(base, input.world_normal, input.metallic,
+        input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}}
+{shader}
+"#
+        ),
+        options,
+    )
+    .unwrap();
+    let mut probe = renderer(&gpu, Gpu3dPass::default());
+    probe
+        .passes_mut()
+        .register_post_process(
+            PassId("test.scene_color_depth_outline"),
+            PostProcessStage::BeforeToneMapping,
+            SharedProbe {
+                outline_mask: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut normals = renderer(&gpu, Gpu3dPass::default());
+    register_probe(&mut normals);
+    let plane = |z, angle| Transform3d {
+        translation: Vec3::NEG_Z * z,
+        rotation: Quat::from_rotation_y(angle),
+        ..Default::default()
+    };
+    let front = world
+        .spawn((
+            quad(Vec2::splat(0.8)),
+            opaque.clone(),
+            unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+            Outline3d::VISIBLE,
+            plane(3.0, 0.0),
+        ))
+        .id();
+    // Assign the scene anew for each sample count so every readback includes the first draw.
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world.entity_mut(front).insert((
+            opaque.clone(),
+            plane(3.0, 0.0),
+            unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+        ));
+        propagate_scene(&mut world);
+        let render = |renderer: &mut Renderer, world: &World, packet: &RenderFramePacket, name| {
+            let (output, _) = renderer
+                .render_to_image(world, &RenderInput::capture(world, packet.clone()))
+                .unwrap();
+            let pixels = readback.read(&gpu, &output);
+            capture_pixels(name, samples, extent, &pixels);
+            renderer.check_errors().unwrap();
+            pixels
+        };
+        let single = render(
+            &mut probe,
+            &world,
+            &only,
+            "scene-color-opaque-depth-outline",
+        );
+        assert!(raster_pixel(&single, extent, 48, 48)[0] > 100);
+        let single_normal = render(
+            &mut normals,
+            &world,
+            &only,
+            "scene-color-opaque-depth-normal",
+        );
+        assert_eq!(raster_pixel(&single_normal, extent, 48, 48)[1], 255);
+
+        // The red plane's center is nearer, but the green plane is nearer at the right edge.
+        world.entity_mut(front).insert(plane(3.0, 0.55));
+        let crossing = world
+            .spawn((
+                quad(Vec2::splat(0.8)),
+                opaque.clone(),
+                unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+                plane(3.08, -0.55),
+            ))
+            .id();
+        propagate_scene(&mut world);
+        let crossed = render(
+            &mut probe,
+            &world,
+            &color,
+            "scene-color-opaque-intersection",
+        );
+        assert_srgb(raster_pixel(&crossed, extent, 30, 48), Vec3::X, 2);
+        assert_srgb(raster_pixel(&crossed, extent, 66, 48), Vec3::Y, 2);
+        let depth = render(
+            &mut probe,
+            &world,
+            &only,
+            "scene-color-opaque-intersection-depth-outline",
+        );
+        let left = raster_pixel(&depth, extent, 30, 48);
+        let right = raster_pixel(&depth, extent, 66, 48);
+        assert!(left[0] > 100 && right[0] > 100);
+        assert_eq!(left[1], 255);
+        assert_eq!(
+            right[1], 0,
+            "the front green surface must occlude the red outline"
+        );
+
+        world.despawn(crossing);
+        world.entity_mut(front).insert((
+            masked.clone(),
+            plane(3.0, 0.0),
+            unlit(
+                Color::rgb(0.0, 0.0, 1.0),
+                MaterialAlphaMode::Mask { cutoff: 0.5 },
+            ),
+        ));
+        propagate_scene(&mut world);
+        let mask = render(&mut probe, &world, &only, "scene-color-mask-depth-outline");
+        let mask_color = render(&mut probe, &world, &color, "scene-color-mask-color");
+        for (x, covered) in [(26, false), (70, true)] {
+            let [depth, outline, _, _] = raster_pixel(&mask, extent, x, 48);
+            assert_eq!(depth > 100, covered, "{samples:?} x={x}");
+            assert_eq!(outline == 255, covered, "{samples:?} x={x}");
+            assert_eq!(raster_pixel(&mask_color, extent, x, 48)[2] == 255, covered);
+        }
     }
 }

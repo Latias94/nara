@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    task::Poll,
+};
 
 use nara_asset::AssetProductRef;
 use nara_render_core::material::{
@@ -7,8 +10,8 @@ use nara_render_core::material::{
 };
 
 use super::{
-    Alpha, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline, Pipelines,
-    groups::{GroupValidation, validate_group},
+    Alpha, DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline,
+    PipelineKey, Pipelines,
 };
 
 /// Color attachments and MSAA modes the host plans to render.
@@ -49,7 +52,19 @@ impl Pipelines {
         }
         for entry in manifest.entries() {
             let passes = expand(entry, target);
-            let shader = if let Some(reference) = entry.custom_shader {
+            let fallback = MaterialPipelineKey {
+                tier: entry.tier,
+                custom: None,
+                fallback: entry.custom_shader.is_some(),
+            };
+            if let Some(reference) = entry.custom_shader {
+                // Fallbacks must be resident even when the custom shader is unavailable or
+                // its browser validation is still in flight.
+                groups
+                    .entry(fallback)
+                    .or_default()
+                    .passes
+                    .extend(passes.iter().copied());
                 let Some(asset) = resolve_shader(reference) else {
                     report.skipped += passes.len();
                     continue;
@@ -63,31 +78,21 @@ impl Pipelines {
                     report.failed += passes.len();
                     continue;
                 }
-                Some(shader)
+                let group = groups
+                    .entry(MaterialPipelineKey::custom(shader))
+                    .or_default();
+                group.shader = Some(shader);
+                group
+                    .passes
+                    .extend(passes.into_iter().filter(|pass| pass.uses_hooks(shader)));
+            } else if entry.uses_scene_color
+                || entry
+                    .shader_digest
+                    .is_some_and(|digest| digest != stock_shader_digest(entry.tier))
+            {
+                report.failed += passes.len();
             } else {
-                if entry.uses_scene_color
-                    || entry
-                        .shader_digest
-                        .is_some_and(|digest| digest != stock_shader_digest(entry.tier))
-                {
-                    report.failed += passes.len();
-                    continue;
-                }
-                None
-            };
-            for pass in passes {
-                let custom = shader.filter(|shader| pass.uses_hooks(shader));
-                let key = custom.map_or(
-                    MaterialPipelineKey {
-                        tier: entry.tier,
-                        custom: None,
-                        fallback: shader.is_some(),
-                    },
-                    MaterialPipelineKey::custom,
-                );
-                let group = groups.entry(key).or_default();
-                group.shader = custom;
-                group.passes.insert(pass);
+                groups.entry(fallback).or_default().passes.extend(passes);
             }
         }
         let mut depth = 0;
@@ -116,81 +121,24 @@ impl Pipelines {
         frame: u64,
         report: &mut PsoPrewarmReport,
     ) {
-        #[cfg(target_family = "wasm")]
-        if let Some((passes, prepared, future)) = self.prewarming.groups.remove(&key)
-            && passes == group.passes
-        {
-            self.poll_prewarm(key, passes, prepared, future, frame, report);
-            return;
-        }
-        let device = self.device.clone();
         let count = group.passes.len();
         let hits = group
             .passes
             .iter()
             .filter(|&&pass| {
                 self.cache(pass)
-                    .resident(&super::PipelineKey(pass, key.clone()), frame)
+                    .resident(&PipelineKey(pass, key.clone()), frame)
                     .is_some()
             })
             .count();
+        report.cache_hits += hits;
         if hits == count {
-            report.cache_hits += hits;
             return;
         }
-        match validate_group(&device, || {
-            self.create_group(
-                key.clone(),
-                group.shader,
-                group.passes.iter().copied(),
-                frame,
-            )
-        }) {
-            GroupValidation::Ready(Ok(prepared)) => {
-                let (compiled, hits) = prepared.counts();
-                report.compiled += compiled;
-                report.cache_hits += hits;
-                self.publish_group(&prepared, frame);
-            }
-            GroupValidation::Ready(Err(_)) => {
-                report.cache_hits += hits;
-                report.failed += count - hits;
-            }
-            #[cfg(target_family = "wasm")]
-            GroupValidation::Pending(prepared, future) => {
-                self.poll_prewarm(key, group.passes, prepared, future, frame, report);
-            }
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn poll_prewarm(
-        &mut self,
-        key: MaterialPipelineKey,
-        passes: HashSet<PassPipeline>,
-        prepared: super::groups::PipelineGroup,
-        mut future: super::promotion::Validation,
-        frame: u64,
-        report: &mut PsoPrewarmReport,
-    ) {
-        use std::task::{Context, Poll, Waker};
-        let (compiled, hits) = prepared.counts();
-        report.cache_hits += hits;
-        match future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Pending => {
-                report.skipped += compiled;
-                self.prewarming
-                    .groups
-                    .insert(key, (passes, prepared, future));
-            }
-            Poll::Ready(Ok(())) => {
-                report.compiled += compiled;
-                self.publish_group(&prepared, frame);
-            }
-            Poll::Ready(Err(_)) => report.failed += compiled,
+        match self.ensure_group(key, group.shader, group.passes, None, (frame, true)) {
+            Poll::Ready(Ok(_)) => report.compiled += count - hits,
+            Poll::Ready(Err(_)) => report.failed += count - hits,
+            Poll::Pending => report.skipped += count - hits,
         }
     }
 }
@@ -208,32 +156,42 @@ fn expand(entry: &PsoManifestEntry, target: &PsoPrewarmTarget) -> HashSet<PassPi
         double_sided: entry.double_sided,
     };
     let mut variants = HashSet::new();
-    let mut add = |flag, pass, occluded| {
-        if entry.passes.contains(flag) {
-            variants.insert(PassPipeline::new(
-                pass,
-                mesh,
-                occluded,
-                entry.uses_scene_color || mesh.alpha == Alpha::Blend,
-            ));
-        }
-    };
-    add(PsoPassMask::SHADOW, DrawPass::Shadow, false);
-    for &samples in &target.sample_counts {
-        add(PsoPassMask::DEPTH, DrawPass::Depth(samples, false), false);
-        if entry.passes.contains(PsoPassMask::WIREFRAME) {
-            add(PsoPassMask::DEPTH, DrawPass::Depth(samples, true), false);
-        }
-        for occluded in [false, true] {
-            add(PsoPassMask::OUTLINE, DrawPass::Outline(samples), occluded);
-        }
-        for &format in &target.color_formats {
-            add(PsoPassMask::MESH, DrawPass::Scene(format, samples), false);
-            add(
-                PsoPassMask::WIREFRAME,
-                DrawPass::Wireframe(format, samples),
-                false,
-            );
+    for reflected in [false, true] {
+        for dithered in [false, true] {
+            let mesh = MeshPipeline {
+                reflected,
+                dithered,
+                ..mesh
+            };
+            let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
+            let mut add = |pass, occluded| {
+                variants.insert(PassPipeline::new(pass, mesh, occluded, layer));
+            };
+            if entry.passes.contains(PsoPassMask::SHADOW) {
+                add(DrawPass::Shadow, false);
+            }
+            let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
+            for &samples in &target.sample_counts {
+                if entry.passes.contains(PsoPassMask::DEPTH) {
+                    add(DrawPass::Depth(samples, false), false);
+                }
+                if wireframe && mesh.alpha != Alpha::Blend {
+                    add(DrawPass::Depth(samples, true), false);
+                }
+                if entry.passes.contains(PsoPassMask::OUTLINE) {
+                    for occluded in [false, true] {
+                        add(DrawPass::Outline(samples), occluded);
+                    }
+                }
+                for &format in &target.color_formats {
+                    if entry.passes.contains(PsoPassMask::MESH) {
+                        add(DrawPass::Scene(format, samples), false);
+                    }
+                    if wireframe {
+                        add(DrawPass::Wireframe(format, samples), false);
+                    }
+                }
+            }
         }
     }
     variants

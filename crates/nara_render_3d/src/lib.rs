@@ -30,7 +30,11 @@ pub use camera_rig::{
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
-pub use gpu::{Gpu3dPass, PsoPrewarmReport, PsoPrewarmTarget, Render3dShared};
+pub use gpu::{
+    Gpu3dPass, PsoPrewarmReport, PsoPrewarmTarget, Render3dShared, configure_pso_prewarm,
+};
+#[cfg(any(unix, windows))]
+pub use gpu::{open_archive_with_pso, read_pso_manifest};
 pub use lod::{
     LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
     ShadowLodPolicy,

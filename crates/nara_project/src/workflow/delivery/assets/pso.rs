@@ -136,14 +136,12 @@ impl PsoProducts {
                     .map(|material| self.materials[&material])
                     .unwrap_or_default();
                 let links = material.and_then(|material| shader_links.get(&material));
-                let default = links
-                    .is_none()
-                    .then(|| variant(topology, surface, None, stock));
+                let default = variant(topology, surface, None, stock);
                 let custom = links
                     .into_iter()
                     .flatten()
                     .map(move |&key| variant(topology, surface, Some(key), self.shaders[&key]));
-                default.into_iter().chain(custom)
+                std::iter::once(default).chain(custom)
             });
         let standalone_shaders = self
             .shaders

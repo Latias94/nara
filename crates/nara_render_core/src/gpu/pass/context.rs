@@ -68,6 +68,11 @@ impl<'a> RenderPassContext<'a> {
         }
     }
 
+    /// The device context shared by passes in this submission.
+    pub fn gpu_context(&self) -> &'a GpuContext {
+        self.gpu
+    }
+
     /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`](super::RenderPass::scratch_textures).
     pub fn scratch_texture(&self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
         self.overlay

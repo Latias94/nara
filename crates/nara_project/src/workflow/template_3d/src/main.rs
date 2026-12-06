@@ -8,7 +8,8 @@ use nara::{
         RegisterSceneComponent, Res, RuntimeAssetSource, StandardMaterial, Transform3d, Update,
         Vec3, VirtualTime,
     },
-    render3d::geometry::cuboid,
+    render_core::material::PsoManifest,
+    render3d::{configure_pso_prewarm, geometry::cuboid},
     scene::{SceneManager, components::Collider3dSource},
 };
 
@@ -29,7 +30,14 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
         RuntimeAssetSource::preload_web(nara::asset::SegmentBudgetConfig::default()).await?;
         let source = RuntimeAssetSource::from_web_preload()?.ok_or("missing prepared boot pack")?;
-        build_app(source)?.run()?;
+        let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+            .await
+            .map_err(|error| {
+                error
+                    .as_string()
+                    .unwrap_or_else(|| "could not load the web PSO manifest".into())
+            })?;
+        build_app(source, manifest)?.run()?;
         Ok::<(), Box<dyn Error>>(())
     }
     .await
@@ -43,20 +51,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         return editor_play::run(&snapshot);
     }
     #[cfg(feature = "source")]
-    let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
+    let (source, manifest) = {
+        let project = std::env::current_dir()?;
+        (
+            RuntimeAssetSource::from_project_dir(&project, "assets")?,
+            nara::render3d::read_pso_manifest(&project.join(".nara"))?,
+        )
+    };
     #[cfg(not(feature = "source"))]
-    let source = {
+    let (source, manifest) = {
         let path = std::env::current_exe()?.with_file_name("game.npak");
-        RuntimeAssetSource::from_npak(&path)
+        nara::render3d::open_archive_with_pso(&path)
             .map_err(|error| format!("could not open {}: {error}", path.display()))?
     };
-    build_app(source)?.run()?;
+    build_app(source, manifest)?.run()?;
     Ok(())
 }
 
-fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
+fn build_app(
+    source: RuntimeAssetSource,
+    manifest: Option<PsoManifest>,
+) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
+    configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
     app.set_asset_source(source)?;
     app.register_scene_component::<Turntable>()?;
 

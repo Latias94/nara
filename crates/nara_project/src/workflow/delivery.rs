@@ -8,6 +8,8 @@ mod static_files;
 mod tests;
 mod web;
 
+pub use segments::with_cook_snapshot;
+
 use std::{
     collections::BTreeSet,
     fs,

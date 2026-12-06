@@ -1,18 +1,40 @@
 use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
-use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError};
+use nara_asset::Handle;
+use nara_render_core::{
+    RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId, gpu::WgpuRenderError,
+};
 
-use nara_ecs::Entity;
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
 use super::{
+    instances::Material,
     local_shadows::LocalShadows,
+    material::Alpha,
+    pipeline::{FrameMaterial, Pipelines},
     scene::{Camera, Scene},
     shadows::{Cascades, casts_shadow},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum DrawLayer {
+    Opaque,
+    SceneColorOpaque,
+    Transparent,
+}
+
+impl DrawLayer {
+    pub(super) fn new(alpha: Alpha, scene_color: bool, wireframe: bool) -> Self {
+        match alpha {
+            Alpha::Blend => Self::Transparent,
+            _ if scene_color && !wireframe => Self::SceneColorOpaque,
+            _ => Self::Opaque,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ViewDraws {
@@ -25,14 +47,24 @@ pub(super) struct ViewDraws {
 }
 
 impl ViewDraws {
-    pub(super) fn prepare(&mut self, scene: &Scene, frame: &RenderFramePacket) {
+    pub(super) fn prepare(
+        &mut self,
+        scene: &Scene,
+        frame: &RenderFramePacket,
+        selected: Option<&Pipelines>,
+    ) {
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
-        self.capacity_error = self.capture(scene, frame).err();
+        self.capacity_error = self.capture(scene, frame, selected).err();
     }
 
-    fn capture(&mut self, scene: &Scene, frame: &RenderFramePacket) -> Result<(), &'static str> {
+    fn capture(
+        &mut self,
+        scene: &Scene,
+        frame: &RenderFramePacket,
+        selected: Option<&Pipelines>,
+    ) -> Result<(), &'static str> {
         if let Some(error) = scene.instances.capacity_error {
             return Err(error);
         }
@@ -59,6 +91,7 @@ impl ViewDraws {
                     layers,
                     batches: Vec::new(),
                     outlines: Vec::new(),
+                    scene_color_opaque: 0,
                     transparent: 0,
                     uses_scene_color: false,
                     has_pbr: false,
@@ -85,6 +118,7 @@ impl ViewDraws {
                     frustum,
                     layers,
                 ),
+                (shading == CameraShading3d::Wireframe, selected),
                 &mut self.instances,
                 &mut batches.batches,
             )?;
@@ -97,10 +131,12 @@ impl ViewDraws {
                     &mut batches.outlines,
                 )?;
             }
-            batches.transparent = batches.batches.partition_point(|batch| {
-                let draw = &scene.instances.draws[batch.draw];
-                !draw.after_opaque(scene.instances.materials.get(draw.material).alpha)
-            });
+            batches.scene_color_opaque = batches
+                .batches
+                .partition_point(|batch| batch.layer == DrawLayer::Opaque);
+            batches.transparent = batches
+                .batches
+                .partition_point(|batch| batch.layer != DrawLayer::Transparent);
             batches.uses_scene_color = false;
             batches.has_pbr = false;
             batches.has_unlit = false;
@@ -175,6 +211,7 @@ pub(super) struct ViewBatches {
     pub(super) has_unlit: bool,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
+    scene_color_opaque: usize,
     transparent: usize,
     cascades: OnceCell<Option<Cascades>>,
     local_shadows: OnceCell<Option<LocalShadows>>,
@@ -207,7 +244,15 @@ impl ViewBatches {
     }
 
     pub(super) fn opaque(&self) -> &[DrawBatch] {
-        &self.batches[..self.transparent]
+        &self.batches[..self.scene_color_opaque]
+    }
+
+    pub(super) fn scene_color_opaque(&self) -> &[DrawBatch] {
+        &self.batches[self.scene_color_opaque..self.transparent]
+    }
+
+    pub(super) fn all(&self) -> &[DrawBatch] {
+        &self.batches
     }
 
     pub(super) fn transparent(&self) -> &[DrawBatch] {
@@ -248,6 +293,7 @@ impl ViewBatches {
 pub(super) struct DrawBatch {
     pub(super) draw: usize,
     pub(super) instances: Range<u32>,
+    layer: DrawLayer,
 }
 
 fn outline_batches(
@@ -267,6 +313,7 @@ fn outline_batches(
                 outlines.push(DrawBatch {
                     draw: run[0] as usize,
                     instances: start..end,
+                    layer: batch.layer,
                 });
             }
             start = end;
@@ -278,15 +325,17 @@ fn outline_batches(
 #[derive(PartialEq, Eq, Hash)]
 struct BatchKey {
     mesh: usize,
-    material: usize,
-    custom_entity: Option<Entity>,
+    surface: (Option<usize>, Option<Handle<RenderImage2d>>),
+    material: FrameMaterial,
+    layer: DrawLayer,
+    double_sided: bool,
     reflected: bool,
     dithered: bool,
 }
 
 #[derive(Default)]
 struct BatchScratch {
-    visible: Vec<(usize, bool, f32)>,
+    visible: Vec<(usize, DrawLayer, f32)>,
     groups: HashMap<BatchKey, usize>,
     members: Vec<(usize, u32)>,
 }
@@ -302,6 +351,7 @@ impl BatchScratch {
             Frustum,
             RenderLayers,
         ),
+        (wireframe, selected): (bool, Option<&Pipelines>),
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
@@ -323,18 +373,18 @@ impl BatchScratch {
             self.visible
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
-            let after_opaque =
-                draw.after_opaque(scene.instances.materials.get(draw.material).alpha);
-            decal_exclusions |= !after_opaque && draw.no_decal_receiver;
+            let material = scene.instances.materials.get(draw.material);
+            let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
+            decal_exclusions |= layer == DrawLayer::Opaque && draw.no_decal_receiver;
             self.visible
-                .push((index, after_opaque, camera.distance(draw.center)));
+                .push((index, layer, camera.distance(draw.center)));
         }
         self.visible.sort_unstable_by(
-            |&(first, first_blend, first_distance), &(second, second_blend, second_distance)| {
-                first_blend
-                    .cmp(&second_blend)
+            |&(first, first_layer, first_distance), &(second, second_layer, second_distance)| {
+                first_layer
+                    .cmp(&second_layer)
                     .then_with(|| {
-                        if first_blend {
+                        if first_layer == DrawLayer::Transparent {
                             second_distance.total_cmp(&first_distance)
                         } else {
                             first_distance.total_cmp(&second_distance)
@@ -348,23 +398,21 @@ impl BatchScratch {
             },
         );
         append_batches(
-            self.visible.iter().map(|&(index, blend, _)| {
+            self.visible.iter().map(|&(index, layer, _)| {
                 let draw = &scene.instances.draws[index];
-                let key = (!blend && draw.mesh.0.attributes().skin.is_none()).then_some(BatchKey {
+                let material = scene.instances.materials.get(draw.material);
+                let key = (layer != DrawLayer::Transparent
+                    && draw.mesh.0.attributes().skin.is_none())
+                .then(|| BatchKey {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,
-                    material: draw.material,
-                    // Equal requested materials can have different last-good generations.
-                    custom_entity: scene
-                        .instances
-                        .materials
-                        .get(draw.material)
-                        .custom
-                        .as_ref()
-                        .map(|_| draw.entity),
+                    surface: material.surface_binding(),
+                    material: frame_material(selected, draw.entity, material),
+                    layer,
+                    double_sided: draw.double_sided,
                     reflected: draw.reflected,
                     dithered: draw.dithered,
                 });
-                (index, key)
+                (index, layer, key)
             }),
             draw_indices,
             batches,
@@ -375,8 +423,22 @@ impl BatchScratch {
     }
 }
 
+fn frame_material(
+    selected: Option<&Pipelines>,
+    entity: nara_ecs::Entity,
+    material: &Material,
+) -> FrameMaterial {
+    material
+        .custom
+        .as_ref()
+        .map_or(FrameMaterial::Stock, |requested| match selected {
+            Some(pipelines) => pipelines.frame_material(entity, requested),
+            None => FrameMaterial::Custom(requested.material_gen()),
+        })
+}
+
 fn append_batches(
-    visible: impl ExactSizeIterator<Item = (usize, Option<BatchKey>)>,
+    visible: impl ExactSizeIterator<Item = (usize, DrawLayer, Option<BatchKey>)>,
     draw_indices: &mut Vec<u32>,
     batches: &mut Vec<DrawBatch>,
     groups: &mut HashMap<BatchKey, usize>,
@@ -393,7 +455,7 @@ fn append_batches(
     draw_indices
         .try_reserve(count as usize)
         .map_err(|_| CAPACITY)?;
-    for (draw, key) in visible {
+    for (draw, layer, key) in visible {
         let next = batches.len();
         let index = if let Some(key) = key {
             groups.try_reserve(1).map_err(|_| CAPACITY)?;
@@ -406,6 +468,7 @@ fn append_batches(
             batches.push(DrawBatch {
                 draw,
                 instances: 0..0,
+                layer,
             });
         }
         batches[index].instances.end += 1;
@@ -448,8 +511,10 @@ mod tests {
         let key = |mesh| {
             Some(BatchKey {
                 mesh,
-                material: 0,
-                custom_entity: None,
+                surface: (None, None),
+                material: FrameMaterial::Stock,
+                layer: DrawLayer::Opaque,
+                double_sided: false,
                 reflected: false,
                 dithered: false,
             })
@@ -458,7 +523,9 @@ mod tests {
         for _ in 0..3 {
             indices.truncate(1);
             append_batches(
-                [(7, key(1)), (9, key(2)), (3, key(1)), (6, None), (4, None)].into_iter(),
+                [(7, key(1)), (9, key(2)), (3, key(1)), (6, None), (4, None)]
+                    .into_iter()
+                    .map(|(draw, key)| (draw, DrawLayer::Opaque, key)),
                 &mut indices,
                 &mut batches,
                 &mut scratch.groups,
@@ -543,7 +610,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
         let mut draws = ViewDraws::default();
-        draws.prepare(&scene, &frame);
+        draws.prepare(&scene, &frame, None);
         for (id, entities) in expected {
             let view = draws.view(id).unwrap();
             let drawn: Vec<_> = view

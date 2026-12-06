@@ -600,6 +600,11 @@ fn cook_synthesizes_canonical_pso_manifests_from_model_draws_and_shader_products
                 ..stock
             },
             PsoManifestEntry {
+                alpha: PsoAlphaMode::Mask,
+                double_sided: true,
+                ..stock
+            },
+            PsoManifestEntry {
                 alpha: PsoAlphaMode::Blend,
                 topology: MeshTopology::LineList,
                 passes: color,

@@ -1,22 +1,28 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap, HashSet,
+        hash_map::{DefaultHasher, Entry},
+    },
+    hash::{Hash, Hasher},
     sync::Arc,
+    task::Poll,
 };
 
 use nara_ecs::{Entity, World};
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::validate_custom_pipeline;
-use nara_render_core::material::Material3dOptions;
+use nara_render_core::{gpu::RenderPassContext, material::Material3dOptions};
 
 use crate::{CameraShading3d, Material3d};
 
 use super::{
-    Alpha, CompiledMaterial3d, CustomPipelineKey, DrawPass, GpuEpoch, MaterialLayoutTier,
+    CompiledMaterial3d, CustomPipelineKey, DrawLayer, DrawPass, MaterialLayoutTier,
     MaterialPipelineKey, MeshPipeline, PassPipeline, PipelineKey, Pipelines, PreparedPipeline,
     WgpuRenderError,
-    promotion::{Fence, Promotion},
+    promotion::{Promotion, ValidationState, resource_readiness},
 };
-use crate::gpu::{batch::ViewBatches, frame::validate_material_resources, scene::Scene, shadows};
+use crate::gpu::{
+    batch::ViewBatches, custom_bindings::PreparedResources, material::ImageBindings, scene::Scene,
+    shadows,
+};
 
 #[derive(Default)]
 pub(in crate::gpu) struct MaterialRequests(HashMap<Entity, MaterialRequest>);
@@ -34,7 +40,8 @@ impl MaterialRequests {
         scene: &Scene,
         view: &ViewBatches,
         (format, samples): (wgpu::TextureFormat, crate::MsaaSamples),
-        shadows: bool,
+        (shadows, outlines): (bool, bool),
+        instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
         let color = if wireframe {
@@ -42,24 +49,36 @@ impl MaterialRequests {
         } else {
             DrawPass::Scene(format, samples)
         };
-        for batch in view.opaque().iter().chain(view.transparent()) {
-            self.add(scene, batch.draw, DrawPass::Depth(samples, wireframe));
-            self.add(scene, batch.draw, color);
+        // Planning may provisionally batch entities that ultimately select different materials.
+        let members = |range: std::ops::Range<u32>| {
+            instances[range.start as usize..range.end as usize]
+                .iter()
+                .map(|&index| index as usize)
+        };
+        for batch in view.all() {
+            for index in members(batch.instances.clone()) {
+                self.add(scene, index, DrawPass::Depth(samples, wireframe), wireframe);
+                self.add(scene, index, color, wireframe);
+            }
         }
-        for batch in &view.outlines {
-            self.add(scene, batch.draw, DrawPass::Outline(samples));
+        if outlines {
+            for batch in &view.outlines {
+                for index in members(batch.instances.clone()) {
+                    self.add(scene, index, DrawPass::Outline(samples), wireframe);
+                }
+            }
         }
         if shadows {
             for &index in &scene.instances.order {
                 let draw = &scene.instances.draws[index];
                 if view.layers.intersects(draw.layers) && shadows::casts_shadow(scene, draw) {
-                    self.add(scene, index, DrawPass::Shadow);
+                    self.add(scene, index, DrawPass::Shadow, wireframe);
                 }
             }
         }
     }
 
-    fn add(&mut self, scene: &Scene, index: usize, pass: DrawPass) {
+    fn add(&mut self, scene: &Scene, index: usize, pass: DrawPass, wireframe: bool) {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         if let Some(custom) = &material.custom {
@@ -75,109 +94,89 @@ impl MaterialRequests {
             let mesh = MeshPipeline::for_draw(draw, material.alpha);
             let occluded =
                 matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-            let add = |passes: &mut HashSet<PassPipeline>, after_opaque: bool| {
-                if !matches!(pass, DrawPass::Depth(..)) || !after_opaque {
-                    passes.insert(PassPipeline::new(pass, mesh, occluded, after_opaque));
+            let add = |passes: &mut HashSet<PassPipeline>, scene_color| {
+                let layer = DrawLayer::new(material.alpha, scene_color, wireframe);
+                if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
+                    passes.insert(PassPipeline::new(pass, mesh, occluded, layer));
                 }
             };
-            add(&mut request.recorded, draw.after_opaque(material.alpha));
-            add(
-                &mut request.candidate,
-                material.alpha == Alpha::Blend || custom.options().uses_scene_color,
-            );
+            add(&mut request.recorded, draw.route.scene_color);
+            add(&mut request.candidate, custom.options().uses_scene_color);
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum FrameMaterial {
+    Stock,
+    Fallback(MaterialLayoutTier),
+    Custom(u64),
+}
+
+#[derive(Clone)]
 pub(super) struct ValidatedMaterial {
     material: Material3d,
-    pipelines: PipelineGroup,
+    resources: Arc<PreparedResources>,
+    pipelines: Arc<PipelineGroup>,
 }
 
 #[derive(Default)]
 pub(super) struct MaterialState {
-    requested: Promotion<Arc<ValidatedMaterial>>,
-    expansion: Option<Expansion>,
+    promotion: Promotion<ValidatedMaterial>,
+    resource_error: Option<(u64, WgpuRenderError)>,
 }
 
-struct Expansion {
-    fence: Fence,
-    passes: HashSet<PassPipeline>,
-    promotion: Promotion<Arc<ValidatedMaterial>>,
+/// The owning `Pipelines` belongs to exactly one `GpuEpoch`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct GroupKey {
+    material: MaterialPipelineKey,
+    passes: PassSet,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PassSet(HashSet<PassPipeline>);
+
+impl Hash for PassSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Required passes are a set, independent of the order in which views request them.
+        self.0.len().hash(state);
+        self.0
+            .iter()
+            .fold(0, |set, pass| {
+                let mut hasher = DefaultHasher::new();
+                pass.hash(&mut hasher);
+                set ^ hasher.finish()
+            })
+            .hash(state);
+    }
+}
+
+pub(super) struct TrackedGroup {
+    validation: ValidationState<Arc<PipelineGroup>>,
+    used: u64,
+    prewarm_only: bool,
 }
 
 pub(super) struct PipelineGroup {
     material: MaterialPipelineKey,
     passes: HashMap<PassPipeline, PreparedPipeline>,
-    created: usize,
 }
 
 impl PipelineGroup {
     fn covers(&self, shader: &CompiledMaterial3d, passes: &HashSet<PassPipeline>) -> bool {
-        passes
-            .iter()
-            .all(|pass| !pass.uses_hooks(shader) || self.passes.contains_key(pass))
-    }
-
-    pub(super) fn counts(&self) -> (usize, usize) {
-        (self.created, self.passes.len() - self.created)
-    }
-}
-
-#[cfg(target_family = "wasm")]
-#[derive(Default)]
-pub(super) struct PrewarmValidation {
-    pub groups: HashMap<
-        MaterialPipelineKey,
-        (
-            HashSet<PassPipeline>,
-            PipelineGroup,
-            super::promotion::Validation,
-        ),
-    >,
-}
-
-pub(super) enum GroupValidation<T> {
-    Ready(Result<T, WgpuRenderError>),
-    #[cfg(target_family = "wasm")]
-    Pending(T, super::promotion::Validation),
-}
-
-pub(super) fn validate_group<T>(
-    device: &wgpu::Device,
-    create: impl FnOnce() -> Result<T, WgpuRenderError>,
-) -> GroupValidation<T> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        GroupValidation::Ready(validate_custom_pipeline(device, create).and_then(|result| result))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = create();
-        let validation = scope.pop();
-        match result {
-            Ok(group) => GroupValidation::Pending(
-                group,
-                Box::pin(async move {
-                    validation.await.map_or(Ok(()), |error| {
-                        Err(WgpuRenderError::Validation(error.to_string()))
-                    })
-                }),
-            ),
-            Err(error) => GroupValidation::Ready(Err(error)),
-        }
+        self.material == MaterialPipelineKey::custom(shader)
+            && passes
+                .iter()
+                .all(|pass| !pass.uses_hooks(shader) || self.passes.contains_key(pass))
     }
 }
 
 impl MaterialPipelineKey {
     pub(super) fn custom(shader: &CompiledMaterial3d) -> Self {
-        let tier = shader.options().tier;
         Self {
-            tier,
+            tier: shader.options().tier,
             custom: Some(CustomPipelineKey {
                 digest: shader.digest(),
-                tier,
                 layout: shader.resource_layout().clone(),
             }),
             fallback: false,
@@ -191,6 +190,8 @@ pub(in crate::gpu) struct DrawPipeline {
     pub tier: MaterialLayoutTier,
 }
 
+type ResourceResults = HashMap<u64, Result<Arc<PreparedResources>, WgpuRenderError>>;
+
 impl Pipelines {
     pub(in crate::gpu) fn capture_last_good(
         &mut self,
@@ -200,180 +201,142 @@ impl Pipelines {
         self.promotions
             .retain(|entity, _| world.get::<Material3d>(*entity).is_some());
         options.extend(self.promotions.iter().filter_map(|(&entity, state)| {
-            let (_, active) = state.requested.active.as_ref()?;
-            Some((entity, active.material.options()))
+            Some((entity, state.promotion.active.as_ref()?.material.options()))
         }));
     }
 
     pub(in crate::gpu) fn clear_material_groups(&mut self) {
         self.promotions.clear();
         self.material_selection.clear();
+        self.groups.retain(|_, group| group.prewarm_only);
     }
 
     pub(in crate::gpu) fn select_groups(
         &mut self,
         requests: MaterialRequests,
-        epoch: GpuEpoch,
+        context: &mut RenderPassContext<'_>,
+        images: &mut ImageBindings,
         frame: u64,
     ) {
-        if self.epoch != Some(epoch) {
-            self.clear_material_groups();
-            self.epoch = Some(epoch);
-        }
+        let mut resources = ResourceResults::new();
         for (entity, request) in requests.0 {
-            let fence = Fence {
-                epoch,
-                entity,
-                generation: request.material.material_gen(),
-                digest: request.material.digest(),
-            };
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
-            state.requested.request(fence);
-            let previous = state.requested.active.clone();
-            let existing = previous
-                .as_ref()
-                .filter(|(old, _)| *old == fence)
-                .map(|(_, group)| group.as_ref());
-            self.advance_material_group(
-                &mut state.requested,
-                fence,
-                &request.material,
-                &request.candidate,
-                existing,
-                frame,
-            );
-            // A scene-color transition changes graph edges and the depth comparison.
-            // Use the old group for this graph and the promoted group on the next graph.
-            let render_group =
-                state
-                    .requested
-                    .active
-                    .as_ref()
-                    .and_then(|(active_fence, active)| {
-                        if active.material.options().uses_scene_color == request.scene_color {
-                            Some((*active_fence, Arc::clone(active)))
-                        } else {
-                            previous
+            let mut prepared = |material: &Material3d| {
+                resources
+                    .entry(material.material_gen())
+                    .or_insert_with(|| {
+                        PreparedResources::prepare(context, images, material, frame).map(Arc::new)
+                    })
+                    .clone()
+            };
+            let candidate = self.candidate(&request, &mut state, &mut prepared, frame);
+            let mut previous_route = None;
+            if let Poll::Ready(Ok(next)) = &candidate
+                && let Some(active) = &state.promotion.active
+                && next.material.options().uses_scene_color
+                    != active.material.options().uses_scene_color
+            {
+                previous_route = Some(active.clone());
+                self.wake_redraw();
+            }
+            state.promotion.apply(candidate);
+            if let Some(mut selected) = state
+                .promotion
+                .active
+                .iter()
+                .chain(&previous_route)
+                .find(|active| active.material.options().uses_scene_color == request.scene_color)
+                .cloned()
+            {
+                match self.material_group(
+                    selected.material.shader(),
+                    &request.recorded,
+                    Some(&selected.pipelines),
+                    frame,
+                ) {
+                    Poll::Ready(Ok(group)) => {
+                        selected.pipelines = group;
+                        if let Some(active) = &mut state.promotion.active
+                            && active.material.material_gen() == selected.material.material_gen()
+                        {
+                            active.pipelines = Arc::clone(&selected.pipelines);
                         }
-                    });
-            if let Some((active_fence, group)) = render_group {
-                let selected = if group
-                    .pipelines
-                    .covers(group.material.shader(), &request.recorded)
-                {
-                    state.expansion = None;
-                    Some(group)
-                } else if active_fence != fence {
-                    self.expand_last_good(&mut state, active_fence, group, &request.recorded, frame)
-                } else {
-                    // The candidate for this generation already handles these new passes.
-                    state.expansion = None;
-                    None
-                };
-                if let Some(group) = selected {
-                    self.material_selection.insert(entity, group);
+                        self.material_selection.insert(entity, selected);
+                    }
+                    Poll::Ready(Err(error)) => {
+                        state.promotion.rejection.get_or_insert(error);
+                    }
+                    Poll::Pending => {}
                 }
-            } else {
-                state.expansion = None;
             }
             self.promotions.insert(entity, state);
         }
     }
 
-    fn advance_material_group(
+    fn candidate(
         &mut self,
-        promotion: &mut Promotion<Arc<ValidatedMaterial>>,
-        fence: Fence,
-        material: &Material3d,
-        passes: &HashSet<PassPipeline>,
-        existing: Option<&ValidatedMaterial>,
-        frame: u64,
-    ) {
-        let mut promoted = false;
-        if promotion.needs_candidate(|group| group.pipelines.covers(material.shader(), passes)) {
-            let device = self.device.clone();
-            let candidate = validate_group(&device, || {
-                let pipelines = self.create_custom_group(
-                    material.shader(),
-                    passes,
-                    existing.map(|group| &group.pipelines),
-                    frame,
-                )?;
-                validate_material_resources(material, &device.limits())?;
-                Ok(Arc::new(ValidatedMaterial {
-                    material: material.clone(),
-                    pipelines,
-                }))
-            });
-            match candidate {
-                GroupValidation::Ready(result) => promoted = promotion.finish(fence, result),
-                #[cfg(target_family = "wasm")]
-                GroupValidation::Pending(group, validation) => {
-                    promotion.start(fence, group, validation)
-                }
-            }
-        }
-        promoted |= promotion.poll();
-        if promoted && let Some((_, active)) = &promotion.active {
-            self.publish_group(&active.pipelines, frame);
-        }
-    }
-
-    fn expand_last_good(
-        &mut self,
+        request: &MaterialRequest,
         state: &mut MaterialState,
-        fence: Fence,
-        group: Arc<ValidatedMaterial>,
-        passes: &HashSet<PassPipeline>,
+        prepare: &mut impl FnMut(&Material3d) -> Result<Arc<PreparedResources>, WgpuRenderError>,
         frame: u64,
-    ) -> Option<Arc<ValidatedMaterial>> {
-        // A view may request a new format, sample count, or pass while a replacement is
-        // pending or rejected. Validate the missing variants using the admitted shader.
-        if !state
-            .expansion
-            .as_ref()
-            .is_some_and(|expansion| expansion.fence == fence && expansion.passes == *passes)
+    ) -> Poll<Result<ValidatedMaterial, WgpuRenderError>> {
+        let material = &request.material;
+        let generation = material.material_gen();
+        if let Some((rejected, error)) = &state.resource_error
+            && *rejected == generation
         {
-            let mut promotion = Promotion::default();
-            promotion.request(fence);
-            state.expansion = Some(Expansion {
-                fence,
-                passes: passes.clone(),
-                promotion,
-            });
+            return Poll::Ready(Err(error.clone()));
         }
-        let expansion = state.expansion.as_mut()?;
-        self.advance_material_group(
-            &mut expansion.promotion,
-            fence,
-            &group.material,
-            passes,
-            Some(&group),
+        state.resource_error = None;
+        let active = state.promotion.active.as_ref();
+        let pipelines = match self.material_group(
+            material.shader(),
+            &request.candidate,
+            active.map(|active| &active.pipelines),
             frame,
-        );
-        let (_, expanded) = expansion.promotion.active.take()?;
-        if state
-            .requested
-            .active
-            .as_ref()
-            .is_some_and(|(active, _)| *active == fence)
-        {
-            state.requested.active = Some((fence, Arc::clone(&expanded)));
-        }
-        state.expansion = None;
-        Some(expanded)
+        ) {
+            Poll::Ready(Ok(pipelines)) => pipelines,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        };
+        let resources = match active.filter(|active| active.material.material_gen() == generation) {
+            Some(active) => Arc::clone(&active.resources),
+            None => match resource_readiness(prepare(material)) {
+                Poll::Ready(Ok(resources)) => resources,
+                Poll::Ready(Err(error)) => {
+                    state.resource_error = Some((generation, error.clone()));
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Pending => {
+                    self.wake_redraw();
+                    return Poll::Pending;
+                }
+            },
+        };
+        Poll::Ready(Ok(ValidatedMaterial {
+            material: material.clone(),
+            resources,
+            pipelines,
+        }))
     }
 
     pub(in crate::gpu) fn rejection(&self, entity: Entity) -> Option<&WgpuRenderError> {
-        self.promotions.get(&entity)?.requested.rejection.as_ref()
+        self.promotions.get(&entity)?.promotion.rejection.as_ref()
     }
 
-    fn active_for_frame(&self, entity: Entity) -> Option<&ValidatedMaterial> {
-        self.material_selection.get(&entity).map(Arc::as_ref)
+    pub(in crate::gpu) fn selected_resources(&self, entity: Entity) -> Option<&PreparedResources> {
+        Some(&self.material_selection.get(&entity)?.resources)
     }
 
-    pub(in crate::gpu) fn selected_material(&self, entity: Entity) -> Option<&Material3d> {
-        Some(&self.active_for_frame(entity)?.material)
+    pub(in crate::gpu) fn frame_material(
+        &self,
+        entity: Entity,
+        requested: &Material3d,
+    ) -> FrameMaterial {
+        self.material_selection.get(&entity).map_or(
+            FrameMaterial::Fallback(requested.options().tier),
+            |active| FrameMaterial::Custom(active.material.material_gen()),
+        )
     }
 
     pub(in crate::gpu) fn draw(
@@ -384,7 +347,7 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
         let mut tier = requested_tier;
-        if custom && let Some(active) = self.active_for_frame(entity) {
+        if custom && let Some(active) = self.material_selection.get(&entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
                 let (pipeline, layout) =
@@ -410,90 +373,215 @@ impl Pipelines {
         })
     }
 
-    fn create_custom_group(
+    fn material_group(
         &mut self,
         shader: &CompiledMaterial3d,
         passes: &HashSet<PassPipeline>,
-        existing: Option<&PipelineGroup>,
+        active: Option<&Arc<PipelineGroup>>,
         frame: u64,
-    ) -> Result<PipelineGroup, WgpuRenderError> {
-        let mut group = self.create_group(
+    ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
+        if let Some(active) = active.filter(|active| active.covers(shader, passes)) {
+            return Poll::Ready(Ok(Arc::clone(active)));
+        }
+        self.ensure_group(
             MaterialPipelineKey::custom(shader),
             Some(shader),
-            passes.iter().copied().filter(|pass| {
-                pass.uses_hooks(shader)
-                    && existing.is_none_or(|group| !group.passes.contains_key(pass))
-            }),
-            frame,
-        )?;
-        if let Some(existing) = existing {
-            group.passes.extend(
-                existing
-                    .passes
-                    .iter()
-                    .map(|(&pass, prepared)| (pass, prepared.clone())),
-            );
-        }
-        Ok(group)
+            passes
+                .iter()
+                .copied()
+                .filter(|pass| pass.uses_hooks(shader))
+                .collect(),
+            active,
+            (frame, false),
+        )
     }
 
-    pub(super) fn create_group(
+    pub(super) fn ensure_group(
         &mut self,
         material: MaterialPipelineKey,
         shader: Option<&CompiledMaterial3d>,
-        passes: impl IntoIterator<Item = PassPipeline>,
-        frame: u64,
-    ) -> Result<PipelineGroup, WgpuRenderError> {
-        let mut pipelines = HashMap::new();
+        passes: HashSet<PassPipeline>,
+        active: Option<&Arc<PipelineGroup>>,
+        (frame, prewarm_only): (u64, bool),
+    ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
+        let key = GroupKey {
+            material,
+            passes: PassSet(passes),
+        };
+        if let Some(group) = self.groups.get_mut(&key) {
+            group.used = frame;
+            group.prewarm_only &= prewarm_only;
+            return match &group.validation {
+                ValidationState::Ready(result) => Poll::Ready(result.clone()),
+                #[cfg(any(target_family = "wasm", test))]
+                ValidationState::Pending(..) => Poll::Pending,
+            };
+        }
+        #[cfg(any(target_family = "wasm", test))]
+        for (other, group) in &mut self.groups {
+            if other.material == key.material
+                && matches!(group.validation, ValidationState::Pending(..))
+                && !other.passes.0.is_disjoint(&key.passes.0)
+            {
+                // A prewarm or another draw already owns the missing variants. Reuse its
+                // published pipelines once the error scope settles.
+                group.used = frame;
+                group.prewarm_only &= prewarm_only;
+                return Poll::Pending;
+            }
+        }
+        let mut group = PipelineGroup {
+            material: key.material.clone(),
+            passes: HashMap::new(),
+        };
         let mut missing = Vec::new();
-        for pass in passes {
-            let key = PipelineKey(pass, material.clone());
-            if let Some(pipeline) = self.cache(pass).resident(&key, frame) {
-                pipelines.insert(pass, pipeline);
+        for &pass in &key.passes.0 {
+            let resident = active
+                .filter(|active| active.material == key.material)
+                .and_then(|active| active.passes.get(&pass).cloned())
+                .or_else(|| {
+                    self.cache(pass)
+                        .resident(&PipelineKey(pass, key.material.clone()), frame)
+                });
+            if let Some(pipeline) = resident {
+                group.passes.insert(pass, pipeline);
             } else {
                 missing.push(pass);
             }
         }
-        let created = missing.len();
-        if created != 0 {
-            let (shader, layout) = if let Some(shader) = shader {
-                let layout = self.custom_layout(shader.resource_layout(), frame)?;
-                (
-                    self.device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("nara_custom_material_3d"),
-                            source: wgpu::ShaderSource::Wgsl(shader.source().into()),
-                        }),
-                    layout,
-                )
-            } else {
-                (self.stock_shader(material.tier, material.fallback), None)
-            };
-            for pass in missing {
-                let pipeline = self.create_pipeline(pass, material.tier, &shader, layout.as_ref());
-                pipelines.insert(pass, (pipeline, layout.clone()));
-            }
+        if missing.is_empty() {
+            return Poll::Ready(Ok(Arc::new(group)));
         }
-        Ok(PipelineGroup {
-            material,
-            passes: pipelines,
-            created,
-        })
+        let device = self.device.clone();
+        let create = || {
+            self.compile_group(&mut group, shader, missing, frame)?;
+            Ok(Arc::new(group))
+        };
+        // The tier fallbacks are built into the engine and must be available in the frame
+        // that starts asynchronous custom shader validation.
+        let state = if cfg!(not(target_family = "wasm")) || shader.is_some() {
+            ValidationState::start(&device, create)
+        } else {
+            ValidationState::Ready(create())
+        };
+        #[cfg(test)]
+        let state = match state {
+            ValidationState::Ready(Ok(group)) if shader.is_some() => {
+                match self.test_validation.take() {
+                    Some(validation) => ValidationState::Pending(group, validation),
+                    None => ValidationState::Ready(Ok(group)),
+                }
+            }
+            state => state,
+        };
+        let validation = state.poll(self.redraw_waker.as_ref());
+        let result = match &validation {
+            ValidationState::Ready(result) => {
+                if let Ok(group) = result {
+                    self.publish_group(group, frame);
+                }
+                Poll::Ready(result.clone())
+            }
+            #[cfg(any(target_family = "wasm", test))]
+            ValidationState::Pending(..) => Poll::Pending,
+        };
+        if !prewarm_only || matches!(result, Poll::Pending) {
+            self.groups.insert(
+                key,
+                TrackedGroup {
+                    validation,
+                    used: frame,
+                    prewarm_only,
+                },
+            );
+        }
+        result
     }
 
-    pub(super) fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
+    pub(in crate::gpu) fn poll_groups(&mut self, frame: u64) {
+        self.groups
+            .retain(|_, group| group.prewarm_only || frame.saturating_sub(group.used) <= 3);
+        #[cfg(any(target_family = "wasm", test))]
+        {
+            self.pending_groups.clear();
+            self.pending_groups.extend(
+                self.groups
+                    .iter()
+                    .filter(|(_, group)| matches!(group.validation, ValidationState::Pending(..)))
+                    .map(|(key, _)| key.clone()),
+            );
+            while let Some(key) = self.pending_groups.pop() {
+                let Some(mut group) = self.groups.remove(&key) else {
+                    continue;
+                };
+                group.validation = group.validation.poll(self.redraw_waker.as_ref());
+                if let ValidationState::Ready(result) = &group.validation {
+                    if let Ok(ready) = result {
+                        self.publish_group(ready, frame);
+                    }
+                    if group.prewarm_only {
+                        continue;
+                    }
+                }
+                self.groups.insert(key, group);
+            }
+        }
+    }
+
+    pub(in crate::gpu) fn clear_prewarming(&mut self) {
+        self.groups.retain(|_, group| !group.prewarm_only);
+    }
+
+    fn compile_group(
+        &mut self,
+        group: &mut PipelineGroup,
+        shader: Option<&CompiledMaterial3d>,
+        missing: Vec<PassPipeline>,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        let (shader, layout) = if let Some(shader) = shader {
+            let layout = self.custom_layout(shader.resource_layout(), frame)?;
+            (
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("nara_custom_material_3d"),
+                        source: wgpu::ShaderSource::Wgsl(shader.source().into()),
+                    }),
+                layout,
+            )
+        } else {
+            (
+                self.stock_shader(group.material.tier, group.material.fallback),
+                None,
+            )
+        };
+        for pass in missing {
+            let pipeline =
+                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref());
+            group.passes.insert(pass, (pipeline, layout.clone()));
+        }
+        Ok(())
+    }
+
+    fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
         for (&pass, prepared) in &group.passes {
             if let Some(layout) = &prepared.1
                 && let Some(custom) = &group.material.custom
                 && self.custom_layouts.len() < 1024
+                && let Entry::Vacant(entry) = self.custom_layouts.entry(custom.layout.clone())
             {
-                self.custom_layouts
-                    .insert(custom.layout.clone(), (layout.clone(), frame));
+                entry.insert((layout.clone(), frame));
             }
             let key = PipelineKey(pass, group.material.clone());
             let _ = self
                 .cache(pass)
                 .get_or_try_create(key, frame, |_| Ok(prepared.clone()));
+        }
+    }
+
+    fn wake_redraw(&self) {
+        if let Some(waker) = &self.redraw_waker {
+            waker.wake_by_ref();
         }
     }
 }

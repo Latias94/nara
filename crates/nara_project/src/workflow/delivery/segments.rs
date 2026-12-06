@@ -14,7 +14,6 @@ use nara_asset::{
     source::{SourceDirectory, StagedSourceFile},
 };
 use nara_core::AssetId;
-use nara_render_core::material::{MAX_PSO_MANIFEST_BYTES, MAX_PSO_MANIFEST_COOKED_BYTES};
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
@@ -162,48 +161,64 @@ pub(super) fn cook(
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_dir(super::PROJECT_STATE)?;
     let directory = state.ensure_dir("packs")?;
-    let lock = state.lock_file("cook.lock")?;
+    let lock = state.lock_file(COOK_LOCK)?;
     lock.lock()?;
     recover(&state)?;
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(pack, archive.file())?;
     let packs = publish_packs(pack, scenes, declared, &directory, false, stop)?;
-    let mut manifest = packs.stage_manifest(&state, false)?;
+    let manifest = packs.stage_manifest(&state, false)?;
     let [pso_json, pso_cooked] = stage_pso(&state, pack, false)?;
     check_stop(stop)?;
     project.sync_entries()?;
-    commit(
-        &state,
-        [archive, pso_json, pso_cooked],
-        packs.manifest.build_id(),
-        pack.pso_files().map(|(_, bytes)| blake3::hash(bytes)),
-        || manifest.publish(ASSET_BUILD_MANIFEST, true),
-    )?;
+    commit(&state, [archive, pso_json, pso_cooked, manifest])?;
     Ok((packs, bytes))
 }
 
+const COOK_LOCK: &str = "cook.lock";
 const PENDING_COOK: &str = "cook-pending";
-const JOURNAL_MAGIC: &[u8; 4] = b"NCP1";
-const ROLLBACK_FILES: [(&str, &str); 3] = [
+const JOURNAL_MAGIC: &[u8; 4] = b"NCP2";
+const ROLLBACK_FILES: [(&str, &str); 4] = [
     (GAME_ARCHIVE, "cook-rollback.npak"),
     (PSO_MANIFEST, "cook-rollback.pso.json"),
     (PSO_MANIFEST_COOKED, "cook-rollback.npso"),
+    (ASSET_BUILD_MANIFEST, "cook-rollback.assets.manifest"),
 ];
-const JOURNAL_BYTES: u64 = JOURNAL_MAGIC.len() as u64 + 3 * 32 + ROLLBACK_FILES.len() as u64 * 33;
+const JOURNAL_BYTES: u64 = 4 + ROLLBACK_FILES.len() as u64 * (32 + 33);
+const NCP1_JOURNAL_BYTES: u64 = 4 + 3 * (32 + 33);
+const ARCHIVE_JOURNAL_BYTES: u64 = 32 + 33;
+
+/// Opens one coherent Cook generation under a shared reader lock. Open every required
+/// file inside `read`; archive handles and immutable packs can outlive the lock.
+/// An interrupted publication requires Cook recovery before readers can use the files.
+pub fn with_cook_snapshot<T>(
+    project: &Path,
+    read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
+) -> io::Result<T> {
+    let state = SourceDirectory::open_root(project)?.open_dir(super::PROJECT_STATE)?;
+    let lock = state.open_file(COOK_LOCK)?;
+    lock.lock_shared()?;
+    if optional(state.open_file(PENDING_COOK))?.is_some() {
+        return Err(io::Error::other("an interrupted Cook needs recovery"));
+    }
+    read(&state)
+}
 
 fn commit(
     state: &SourceDirectory,
-    staged: [StagedSourceFile<'_>; ROLLBACK_FILES.len()],
-    build: blake3::Hash,
-    pso_digests: [blake3::Hash; 2],
-    publish_manifest: impl FnOnce() -> io::Result<()>,
+    mut staged: [StagedSourceFile<'_>; ROLLBACK_FILES.len()],
 ) -> io::Result<()> {
+    let mut next = [blake3::Hash::from_bytes([0; 32]); ROLLBACK_FILES.len()];
+    for (file, digest) in staged.iter_mut().zip(&mut next) {
+        file.file().rewind()?;
+        *digest = hash(file.file())?;
+    }
     let mut previous = [None; ROLLBACK_FILES.len()];
     for (digest, (name, backup)) in previous.iter_mut().zip(ROLLBACK_FILES) {
         *digest = backup_file(state, name, backup)?;
     }
     let mut journal = state.stage_file(false)?;
-    write_journal(journal.file(), build, pso_digests, previous)?;
+    write_journal(journal.file(), next, previous)?;
     journal.file().sync_all()?;
     // Backups and the packs directory link must be durable before any replacement.
     state.sync_entries()?;
@@ -213,8 +228,15 @@ fn commit(
         .into_iter()
         .zip(ROLLBACK_FILES)
         .try_for_each(|(mut file, (name, _))| file.publish(name, true))
-        .and_then(|()| state.sync_entries())
-        .and_then(|()| publish_manifest());
+        .and_then(|()| {
+            if publication_matches(state, next)? {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "published Cook files do not match their digests",
+                ))
+            }
+        });
     if let Err(error) = result {
         rollback(state, previous)
             .and_then(|()| finish_commit(state, journal))
@@ -247,13 +269,11 @@ fn backup_file(
 
 fn write_journal(
     file: &mut File,
-    build: blake3::Hash,
-    pso_digests: [blake3::Hash; 2],
+    next: [blake3::Hash; ROLLBACK_FILES.len()],
     previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
 ) -> io::Result<()> {
     file.write_all(JOURNAL_MAGIC)?;
-    file.write_all(build.as_bytes())?;
-    for digest in pso_digests {
+    for digest in next {
         file.write_all(digest.as_bytes())?;
     }
     for old in previous {
@@ -268,47 +288,101 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
         return remove_backups(state);
     };
     let file = journal.file();
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic)?;
-    if &magic != JOURNAL_MAGIC || file.metadata()?.len() != JOURNAL_BYTES {
-        return Err(invalid_journal());
-    }
-    let build = read_digest(file)?;
-    let [pso_json, pso_cooked] = [read_digest(file)?, read_digest(file)?];
-    let mut previous = [None; ROLLBACK_FILES.len()];
-    for old in &mut previous {
-        let mut present = [0];
-        file.read_exact(&mut present)?;
-        let digest = read_digest(file)?;
-        *old = match present[0] {
-            0 if digest == blake3::Hash::from_bytes([0; 32]) => None,
-            1 => Some(digest),
-            _ => return Err(invalid_journal()),
-        };
-    }
-    let mut header = [0; 40];
-    let committed = if let Some(mut manifest) = optional(state.open_file(ASSET_BUILD_MANIFEST))? {
-        match manifest.read_exact(&mut header) {
-            Ok(()) => &header[..8] == b"NMAN\x01\0\0\0" && &header[8..] == build.as_bytes(),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
-            Err(error) => return Err(error),
+    let len = file.metadata()?.len();
+    match len {
+        JOURNAL_BYTES => {
+            read_magic(file, JOURNAL_MAGIC)?;
+            let mut next = [blake3::Hash::from_bytes([0; 32]); ROLLBACK_FILES.len()];
+            for digest in &mut next {
+                *digest = read_digest(file)?;
+            }
+            let mut previous = [None; ROLLBACK_FILES.len()];
+            for old in &mut previous {
+                *old = read_previous(file)?;
+            }
+            if !publication_matches(state, next)? {
+                rollback(state, previous)?;
+            }
         }
-    } else {
-        false
-    };
-    // An unchanged build ID can already have been published before this transaction.
-    if !committed
-        || !matches_pso(state, PSO_MANIFEST, MAX_PSO_MANIFEST_BYTES, pso_json)?
-        || !matches_pso(
-            state,
-            PSO_MANIFEST_COOKED,
-            MAX_PSO_MANIFEST_COOKED_BYTES,
-            pso_cooked,
-        )?
-    {
-        rollback(state, previous)?;
+        ARCHIVE_JOURNAL_BYTES => {
+            // Before NCP1, the manifest was the final publication marker and only the
+            // previous archive was backed up. PSO files were not part of that transaction.
+            let build = read_digest(file)?;
+            let previous = read_previous(file)?;
+            if manifest_has_build(state, build)? {
+                state.open_file(GAME_ARCHIVE)?;
+            } else {
+                let (name, backup) = ROLLBACK_FILES[0];
+                restore_file(state, name, backup, previous)?;
+            }
+        }
+        NCP1_JOURNAL_BYTES => {
+            read_magic(file, b"NCP1")?;
+            let build = read_digest(file)?;
+            let pso = [read_digest(file)?, read_digest(file)?];
+            let previous = [
+                read_previous(file)?,
+                read_previous(file)?,
+                read_previous(file)?,
+            ];
+            let committed = manifest_has_build(state, build)?
+                && matches_digest(state, PSO_MANIFEST, pso[0])?
+                && matches_digest(state, PSO_MANIFEST_COOKED, pso[1])?;
+            if committed {
+                state.open_file(GAME_ARCHIVE)?;
+            } else {
+                for ((name, backup), digest) in ROLLBACK_FILES.into_iter().zip(previous) {
+                    restore_file(state, name, backup, digest)?;
+                }
+            }
+        }
+        _ => return Err(invalid_journal()),
     }
     finish_commit(state, journal)
+}
+
+fn read_magic(file: &mut File, expected: &[u8; 4]) -> io::Result<()> {
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != expected {
+        return Err(invalid_journal());
+    }
+    Ok(())
+}
+
+fn read_previous(file: &mut File) -> io::Result<Option<blake3::Hash>> {
+    let mut present = [0];
+    file.read_exact(&mut present)?;
+    let digest = read_digest(file)?;
+    match present[0] {
+        0 if digest == blake3::Hash::from_bytes([0; 32]) => Ok(None),
+        1 => Ok(Some(digest)),
+        _ => Err(invalid_journal()),
+    }
+}
+
+fn manifest_has_build(state: &SourceDirectory, build: blake3::Hash) -> io::Result<bool> {
+    let Some(mut manifest) = optional(state.open_file(ASSET_BUILD_MANIFEST))? else {
+        return Ok(false);
+    };
+    let mut header = [0; 40];
+    match manifest.read_exact(&mut header) {
+        Ok(()) => Ok(&header[..8] == b"NMAN\x01\0\0\0" && &header[8..] == build.as_bytes()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn publication_matches(
+    state: &SourceDirectory,
+    next: [blake3::Hash; ROLLBACK_FILES.len()],
+) -> io::Result<bool> {
+    for ((name, _), digest) in ROLLBACK_FILES.into_iter().zip(next) {
+        if !matches_digest(state, name, digest)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn read_digest(file: &mut File) -> io::Result<blake3::Hash> {
@@ -321,16 +395,11 @@ fn invalid_journal() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid pending Cook record")
 }
 
-fn matches_pso(
-    state: &SourceDirectory,
-    name: &str,
-    byte_limit: usize,
-    expected: blake3::Hash,
-) -> io::Result<bool> {
+fn matches_digest(state: &SourceDirectory, name: &str, expected: blake3::Hash) -> io::Result<bool> {
     let Some(mut file) = optional(state.open_file(name))? else {
         return Ok(false);
     };
-    Ok(file.metadata()?.len() <= byte_limit as u64 && hash(&mut file)? == expected)
+    Ok(hash(&mut file)? == expected)
 }
 
 fn rollback(
