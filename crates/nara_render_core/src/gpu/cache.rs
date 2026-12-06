@@ -8,7 +8,7 @@ use std::{
 };
 
 use nara_asset::{
-    GpuStagingLease, RuntimeAssetSource,
+    AssetLoadError, GpuStagingLease, RuntimeAssetSource,
     image::{
         AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent,
         ImageFormat, MipmapFilterMode, SamplerDescriptor,
@@ -530,7 +530,10 @@ fn reserve_upload(
     match source {
         Some(source) => source
             .reserve_gpu_staging(bytes)
-            .map_err(|_| WgpuRenderError::Capacity("GPU image staging budget")),
+            .map_err(|error| match error {
+                AssetLoadError::GpuStagingBusy { .. } => WgpuRenderError::TargetsBusy,
+                _ => WgpuRenderError::Capacity("GPU image staging budget"),
+            }),
         None => Ok(None),
     }
 }

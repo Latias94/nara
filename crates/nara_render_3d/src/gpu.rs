@@ -79,9 +79,7 @@ use lod::LodViews;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
-use pipeline::{
-    DEPTH_FORMAT, FrameMaterial, MaterialRequests, MeshPipeline, PassPipeline, Pipelines,
-};
+use pipeline::{DEPTH_FORMAT, MaterialRequests, MeshPipeline, PassPipeline, Pipelines};
 pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
@@ -286,7 +284,7 @@ impl Gpu3dPass {
             .prewarm(manifest, target, resolve_shader, frame))
     }
 
-    /// Clears startup prewarming and pending validation owned only by prewarming.
+    /// Clears startup prewarming and its pending or failed validation.
     /// Admitted pipelines remain cached.
     pub fn clear_prewarming(&mut self) {
         self.startup_prewarm = None;
@@ -407,7 +405,7 @@ impl Gpu3dPass {
             self.draws = ViewDraws::default();
             self.upload_bytes = Vec::new();
         }
-        self.draws.prepare(&self.scene, frame, None);
+        self.draws.prepare(&self.scene, frame);
     }
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
@@ -606,16 +604,10 @@ impl RenderViewPass for Gpu3dPass {
             let requests = std::mem::take(self.material_requests.get_mut());
             gpu.pipelines
                 .select_groups(requests, context, &mut gpu.images, self.frame);
-            if self.scene.instances.draws.iter().any(|draw| {
-                let material = self.scene.instances.materials.get(draw.material);
-                material.custom.as_ref().is_some_and(|custom| {
-                    gpu.pipelines.frame_material(draw.entity, custom)
-                        != FrameMaterial::Custom(custom.material_gen())
-                })
-            }) {
-                self.draws
-                    .prepare(&self.scene, context.frame, Some(&gpu.pipelines));
-            }
+            self.draws
+                .select_materials(&self.scene, |entity, material| {
+                    gpu.pipelines.frame_material(entity, material)
+                });
             self.selected_for_target = true;
         }
         let batches = self.draws.view(view.id)?;
@@ -1307,7 +1299,7 @@ mod tests {
         for frame in [&consumer, &producer] {
             assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
             scene.capture(&world, frame, false, &LodViews::default());
-            draws.prepare(&scene, frame, None);
+            draws.prepare(&scene, frame);
         }
         for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
             assert!(cache.select(&frame, false, &mut scene.target, &mut draws));

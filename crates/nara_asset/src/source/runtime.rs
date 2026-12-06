@@ -63,6 +63,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     fn mode(&self) -> RuntimeAssetMode;
 
     /// Reserves upload bytes. `Ok(None)` means this backend does not track staging.
+    /// Return [`AssetLoadError::GpuStagingBusy`] if active leases temporarily prevent a fit.
     fn reserve_gpu_staging(
         &self,
         _bytes: usize,

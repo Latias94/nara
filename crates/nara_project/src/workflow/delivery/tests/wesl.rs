@@ -191,7 +191,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
     let prefix = format!(
-        "nara.material3d.nm3s.v1.abi1.{}.",
+        "nara.material3d.nm3s.v1.abi1.uniformity2.{}.",
         wesl_library_fingerprint()
     );
     assert_eq!(version.strip_prefix(prefix.as_str()).unwrap().len(), 64);
@@ -719,6 +719,56 @@ fn cook_discovers_and_validates_post_process_wgsl_as_an_entry_shader() {
 }
 
 #[test]
+fn post_process_import_revalidates_uncalled_helpers_from_pre_uniformity_nic1_entries() {
+    use nara_asset::{AssetMeta, ImportContext, ImporterRegistry, cook::ImportCache};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(temp.path()).unwrap();
+    let mut source = POST_PROCESS.replace("import package::shaders::tuning::gain;", GAIN);
+    source.push_str(
+        "\nfn unused(value: f32) -> f32 {
+        if dpdx(value) > 0.0 { return dpdy(value); }
+        return value;
+    }",
+    );
+    let mut previous = ImporterRegistry::default();
+    previous
+        .register_adapter(
+            POST_PROCESS_SHADER_IMPORTER,
+            format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint()),
+            |bytes, context| {
+                Ok(ImportedBundle::primary_only(
+                    context.source_id(),
+                    NpakEntryKind::PostProcessShader,
+                    bytes.to_vec(),
+                    Vec::new(),
+                ))
+            },
+        )
+        .unwrap();
+    let meta = AssetMeta::from_ron(format!(
+        r#"AssetMeta(id: "{POST_SHADER}", importer: "{POST_PROCESS_SHADER_IMPORTER}", settings: ())"#
+    ))
+    .unwrap();
+    let path = AssetSourcePath::new("filter.post.wgsl").unwrap();
+    let context = ImportContext::new(&meta, "test").with_source_path(&path);
+    for expected_hit in [false, true] {
+        let (_, hit) = cache
+            .get_or_import_bundle(&previous, source.as_bytes(), &context)
+            .unwrap();
+        assert_eq!(hit, expected_hit);
+    }
+    let current = default_importers().unwrap();
+    let error = cache
+        .get_or_import_bundle(&current, source.as_bytes(), &context)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("dpdy requires uniform"),
+        "{error}"
+    );
+}
+
+#[test]
 fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
@@ -738,7 +788,10 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
             .get(POST_PROCESS_SHADER_IMPORTER)
             .unwrap()
             .version(),
-        format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint())
+        format!(
+            "nara.post-process.wgsl.v2.uniformity2.{}",
+            wesl_library_fingerprint()
+        )
     );
     assert_eq!(NpakEntryKind::PostProcessShader.to_wire(), 15);
 

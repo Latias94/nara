@@ -117,28 +117,28 @@ impl Pipelines {
     fn prewarm_group(
         &mut self,
         key: MaterialPipelineKey,
-        group: WarmGroup<'_>,
+        mut group: WarmGroup<'_>,
         frame: u64,
         report: &mut PsoPrewarmReport,
     ) {
         let count = group.passes.len();
-        let hits = group
-            .passes
-            .iter()
-            .filter(|&&pass| {
-                self.cache(pass)
-                    .resident(&PipelineKey(pass, key.clone()), frame)
-                    .is_some()
-            })
-            .count();
-        report.cache_hits += hits;
-        if hits == count {
+        group.passes.retain(|&pass| {
+            self.cache(pass)
+                .resident(&PipelineKey(pass, key.clone()), frame)
+                .is_none()
+        });
+        report.cache_hits += count - group.passes.len();
+        let (failed, pending) = self.tracked_prewarm_passes(&key, &mut group.passes, frame);
+        report.failed += failed;
+        report.skipped += pending;
+        let remaining = group.passes.len();
+        if remaining == 0 {
             return;
         }
         match self.ensure_group(key, group.shader, group.passes, None, (frame, true)) {
-            Poll::Ready(Ok(_)) => report.compiled += count - hits,
-            Poll::Ready(Err(_)) => report.failed += count - hits,
-            Poll::Pending => report.skipped += count - hits,
+            Poll::Ready(Ok(_)) => report.compiled += remaining,
+            Poll::Ready(Err(_)) => report.failed += remaining,
+            Poll::Pending => report.skipped += remaining,
         }
     }
 }

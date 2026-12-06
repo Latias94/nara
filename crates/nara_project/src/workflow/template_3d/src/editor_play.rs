@@ -156,7 +156,7 @@ mod tests {
             .read_product(entry, Some(NpakEntryKind::Scene))?;
         assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
         assert!(payload.bytes.starts_with(b"NSCN"));
-        let mut app = build_app(source)?;
+        let mut app = build_app(source, None)?;
         let world = app.world_mut()?;
         let turntable = world.query::<&Turntable>().single(world)?;
         assert_eq!(turntable.radians_per_second, 0.75);

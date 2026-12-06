@@ -154,7 +154,8 @@ impl Hash for PassSet {
 pub(super) struct TrackedGroup {
     validation: ValidationState<Arc<PipelineGroup>>,
     used: u64,
-    prewarm_only: bool,
+    prewarm: bool,
+    draw_requested: bool,
 }
 
 pub(super) struct PipelineGroup {
@@ -208,7 +209,10 @@ impl Pipelines {
     pub(in crate::gpu) fn clear_material_groups(&mut self) {
         self.promotions.clear();
         self.material_selection.clear();
-        self.groups.retain(|_, group| group.prewarm_only);
+        self.groups.retain(|_, group| {
+            group.draw_requested = false;
+            group.prewarm
+        });
     }
 
     pub(in crate::gpu) fn select_groups(
@@ -396,13 +400,45 @@ impl Pipelines {
         )
     }
 
+    pub(super) fn tracked_prewarm_passes(
+        &mut self,
+        material: &MaterialPipelineKey,
+        remaining: &mut HashSet<PassPipeline>,
+        frame: u64,
+    ) -> (usize, usize) {
+        let mut remove_passes = |matches: fn(&TrackedGroup) -> bool| {
+            let before = remaining.len();
+            for (key, group) in &mut self.groups {
+                if key.material != *material || !matches(group) {
+                    continue;
+                }
+                let unclaimed = remaining.len();
+                remaining.retain(|pass| !key.passes.0.contains(pass));
+                if remaining.len() != unclaimed {
+                    group.used = frame;
+                    group.prewarm = true;
+                }
+            }
+            before - remaining.len()
+        };
+        let failed = remove_passes(|group| {
+            group.prewarm && matches!(group.validation, ValidationState::Ready(Err(_)))
+        });
+        #[cfg(any(target_family = "wasm", test))]
+        let pending =
+            remove_passes(|group| matches!(group.validation, ValidationState::Pending(..)));
+        #[cfg(not(any(target_family = "wasm", test)))]
+        let pending = 0;
+        (failed, pending)
+    }
+
     pub(super) fn ensure_group(
         &mut self,
         material: MaterialPipelineKey,
         shader: Option<&CompiledMaterial3d>,
         passes: HashSet<PassPipeline>,
         active: Option<&Arc<PipelineGroup>>,
-        (frame, prewarm_only): (u64, bool),
+        (frame, prewarm): (u64, bool),
     ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
         let key = GroupKey {
             material,
@@ -410,7 +446,8 @@ impl Pipelines {
         };
         if let Some(group) = self.groups.get_mut(&key) {
             group.used = frame;
-            group.prewarm_only &= prewarm_only;
+            group.draw_requested |= !prewarm;
+            group.prewarm |= prewarm && !matches!(group.validation, ValidationState::Ready(Ok(_)));
             return match &group.validation {
                 ValidationState::Ready(result) => Poll::Ready(result.clone()),
                 #[cfg(any(target_family = "wasm", test))]
@@ -418,16 +455,16 @@ impl Pipelines {
             };
         }
         #[cfg(any(target_family = "wasm", test))]
-        for (other, group) in &mut self.groups {
-            if other.material == key.material
-                && matches!(group.validation, ValidationState::Pending(..))
-                && !other.passes.0.is_disjoint(&key.passes.0)
-            {
-                // A prewarm or another draw already owns the missing variants. Reuse its
-                // published pipelines once the error scope settles.
-                group.used = frame;
-                group.prewarm_only &= prewarm_only;
-                return Poll::Pending;
+        if !prewarm {
+            for (other, group) in &mut self.groups {
+                if other.material == key.material
+                    && matches!(group.validation, ValidationState::Pending(..))
+                    && !other.passes.0.is_disjoint(&key.passes.0)
+                {
+                    group.used = frame;
+                    group.draw_requested = true;
+                    return Poll::Pending;
+                }
             }
         }
         let mut group = PipelineGroup {
@@ -457,13 +494,7 @@ impl Pipelines {
             self.compile_group(&mut group, shader, missing, frame)?;
             Ok(Arc::new(group))
         };
-        // The tier fallbacks are built into the engine and must be available in the frame
-        // that starts asynchronous custom shader validation.
-        let state = if cfg!(not(target_family = "wasm")) || shader.is_some() {
-            ValidationState::start(&device, create)
-        } else {
-            ValidationState::Ready(create())
-        };
+        let state = ValidationState::start(&device, create);
         #[cfg(test)]
         let state = match state {
             ValidationState::Ready(Ok(group)) if shader.is_some() => {
@@ -485,13 +516,14 @@ impl Pipelines {
             #[cfg(any(target_family = "wasm", test))]
             ValidationState::Pending(..) => Poll::Pending,
         };
-        if !prewarm_only || matches!(result, Poll::Pending) {
+        if !prewarm || !matches!(result, Poll::Ready(Ok(_))) {
             self.groups.insert(
                 key,
                 TrackedGroup {
                     validation,
                     used: frame,
-                    prewarm_only,
+                    prewarm,
+                    draw_requested: !prewarm,
                 },
             );
         }
@@ -500,7 +532,7 @@ impl Pipelines {
 
     pub(in crate::gpu) fn poll_groups(&mut self, frame: u64) {
         self.groups
-            .retain(|_, group| group.prewarm_only || frame.saturating_sub(group.used) <= 3);
+            .retain(|_, group| group.prewarm || frame.saturating_sub(group.used) <= 3);
         #[cfg(any(target_family = "wasm", test))]
         {
             self.pending_groups.clear();
@@ -515,13 +547,12 @@ impl Pipelines {
                     continue;
                 };
                 group.validation = group.validation.poll(self.redraw_waker.as_ref());
-                if let ValidationState::Ready(result) = &group.validation {
-                    if let Ok(ready) = result {
-                        self.publish_group(ready, frame);
-                    }
-                    if group.prewarm_only {
+                if let ValidationState::Ready(Ok(ready)) = &group.validation {
+                    self.publish_group(ready, frame);
+                    if !group.draw_requested {
                         continue;
                     }
+                    group.prewarm = false;
                 }
                 self.groups.insert(key, group);
             }
@@ -529,7 +560,10 @@ impl Pipelines {
     }
 
     pub(in crate::gpu) fn clear_prewarming(&mut self) {
-        self.groups.retain(|_, group| !group.prewarm_only);
+        self.groups.retain(|_, group| {
+            group.prewarm = false;
+            group.draw_requested
+        });
     }
 
     fn compile_group(

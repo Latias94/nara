@@ -17,6 +17,25 @@ use super::{
     lower_wesl_modules, validate_post_process_wgsl, wesl_library_fingerprint,
 };
 
+const UNIFORMITY_RULES_VERSION: u32 = 2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_3d_import_version_includes_the_uniformity_rules() {
+        let pre_uniformity = format!(
+            "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.{}.{}",
+            wesl_library_fingerprint(),
+            material_3d_bases_fingerprint(),
+        );
+        let version = Material3dShaderImporter.version();
+        assert_ne!(version, pre_uniformity);
+        assert!(version.contains(&format!(".uniformity{UNIFORMITY_RULES_VERSION}.")));
+    }
+}
+
 /// Registers the `.post.wesl` and `.post.wgsl` importer for Cook and development project mounts.
 /// The product contains a complete WGSL post-process module with a validated binding layout.
 pub fn register_post_process_wesl_importer(
@@ -33,8 +52,12 @@ impl AssetImporter for PostProcessWeslImporter {
     }
 
     fn version(&self) -> &str {
-        static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint()));
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "nara.post-process.wgsl.v2.uniformity{UNIFORMITY_RULES_VERSION}.{}",
+                wesl_library_fingerprint()
+            )
+        });
         &VERSION
     }
 
@@ -100,7 +123,7 @@ impl AssetImporter for Material3dShaderImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.{}.{}",
+                "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.uniformity{UNIFORMITY_RULES_VERSION}.{}.{}",
                 wesl_library_fingerprint(),
                 material_3d_bases_fingerprint(),
             )

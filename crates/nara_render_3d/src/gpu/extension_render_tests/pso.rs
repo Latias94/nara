@@ -1,7 +1,11 @@
 use std::{
+    cell::Cell,
     fs,
+    future::poll_fn,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
+    task::Poll,
 };
 
 struct TestTempDir(PathBuf);
@@ -35,12 +39,15 @@ impl Drop for TestTempDir {
 use nara_asset::{AssetProductRef, Assets, allocate_anonymous_handle, model::MeshTopology};
 use nara_render_core::{
     gpu::{PersistentPipelineCache, RenderViewPass},
-    material::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask, compile_material_3d},
+    material::{
+        PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+        compile_material_3d,
+    },
 };
 
 use crate::{
-    LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, Material3d, Material3dOptions,
-    Material3dShaderAsset, MaterialLayoutTier, PsoPrewarmTarget,
+    DirectionalLight, LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, Material3d,
+    Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PsoPrewarmTarget,
 };
 
 use super::*;
@@ -67,6 +74,306 @@ fn targets() -> PsoPrewarmTarget {
         color_formats: vec![wgpu::TextureFormat::Rgba16Float],
         sample_counts: SAMPLE_MODES.to_vec(),
     }
+}
+
+fn custom_inventory() -> (PsoManifest, Material3dShaderAsset) {
+    let shader = Material3dShaderAsset::from_compiled(
+        compile_material_3d(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+            None,
+            Material3dOptions::default(),
+        )
+        .unwrap(),
+    );
+    let reference =
+        AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        custom_shader: Some(reference),
+        shader_digest: Some(shader.compiled().digest()),
+        passes: PsoPassMask::MESH,
+        ..stock()
+    }])
+    .unwrap();
+    (manifest, shader)
+}
+
+#[test]
+fn cook_state_requires_a_lock_before_reading_an_archive_but_exports_do_not() {
+    let temp = TestTempDir::new("pso-delivery");
+    let state = temp.path().join(".nara");
+    fs::create_dir(&state).unwrap();
+    let manifest = PsoManifest::new([stock()]).unwrap();
+    let cooked = manifest.encode_cooked();
+    let pack = nara_asset::cooked::encode_npak(&[]).unwrap();
+    for directory in [temp.path(), state.as_path()] {
+        fs::write(directory.join("game.npak"), &pack).unwrap();
+        fs::write(directory.join(PSO_MANIFEST_COOKED), &cooked).unwrap();
+    }
+    let read = |directory: &Path| crate::open_archive_with_pso(&directory.join("game.npak"));
+    assert_eq!(read(temp.path()).unwrap().1, Some(manifest.clone()));
+    assert!(matches!(read(&state), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+    fs::write(state.join("cook.lock"), []).unwrap();
+    assert_eq!(read(&state).unwrap().1, Some(manifest));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
+    let gpu = request_gpu();
+    let (custom, _) = custom_inventory();
+    let manifest = PsoManifest::new([
+        PsoManifestEntry {
+            passes: PsoPassMask::MESH,
+            ..stock()
+        },
+        custom.entries()[0],
+    ])
+    .unwrap();
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Depth32Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let mut pass = Gpu3dPass::default();
+    for _ in 0..2 {
+        let report = pass
+            .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
+            .unwrap();
+        assert_eq!((report.failed, report.skipped), (8, 4), "{report:?}");
+        assert_eq!((report.compiled, report.cache_hits), (0, 0), "{report:?}");
+        Renderer::new(gpu.clone()).check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
+    let gpu = request_gpu();
+    let (manifest, shader) = custom_inventory();
+    let target = PsoPrewarmTarget {
+        sample_counts: vec![MsaaSamples::Off],
+        ..targets()
+    };
+    let mut pass = Gpu3dPass::default();
+    let ready = Rc::new(Cell::new(false));
+    let completion = Rc::clone(&ready);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        if completion.get() {
+            Poll::Ready(Err(WgpuRenderError::Validation("prewarm failure".into())))
+        } else {
+            Poll::Pending
+        }
+    })));
+    let first = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!((first.compiled, first.skipped, first.failed), (4, 4, 0));
+    ready.set(true);
+    for _ in 0..5 {
+        pass.begin_frame();
+    }
+    let settled = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!(
+        (
+            settled.compiled,
+            settled.cache_hits,
+            settled.skipped,
+            settled.failed
+        ),
+        (0, 4, 0, 4),
+        "{settled:?}"
+    );
+    pass.clear_prewarming();
+    let retried = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!((retried.compiled, retried.cache_hits), (4, 4));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
+    let gpu = request_gpu();
+    let (manifest, shader) = custom_inventory();
+    let mut target = PsoPrewarmTarget {
+        sample_counts: vec![MsaaSamples::Off],
+        ..targets()
+    };
+    let mut pass = Gpu3dPass::default();
+    let ready = Rc::new(Cell::new(false));
+    let completion = Rc::clone(&ready);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        if completion.get() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })));
+    let first = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!((first.compiled, first.skipped), (4, 4));
+    target.sample_counts.push(MsaaSamples::X4);
+    let expanded = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!(
+        (
+            expanded.compiled,
+            expanded.cache_hits,
+            expanded.skipped,
+            expanded.failed
+        ),
+        (8, 4, 4, 0),
+        "{expanded:?}"
+    );
+    ready.set(true);
+    let complete = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!(
+        (
+            complete.compiled,
+            complete.cache_hits,
+            complete.skipped,
+            complete.failed
+        ),
+        (0, 16, 0, 0),
+        "{complete:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
+    use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
+
+    let gpu = request_gpu();
+    let (manifest, shader) = custom_inventory();
+    let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+        .with_product_overrides(
+            [(
+                manifest.entries()[0].custom_shader.unwrap(),
+                NpakEntryKind::Material3dShader,
+                shader.encode_cooked().unwrap(),
+            )],
+            None,
+        );
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest(manifest, &source);
+    let ready = Rc::new(Cell::new(false));
+    let settled = Rc::new(Cell::new(false));
+    let release = Rc::clone(&ready);
+    let observed = Rc::clone(&settled);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+        if release.get() {
+            observed.set(true);
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })));
+    for samples in SAMPLE_MODES {
+        pass.startup_prewarm
+            .as_ref()
+            .unwrap()
+            .plan(wgpu::TextureFormat::Rgba16Float, samples);
+        pass.prewarm_startup(&gpu).unwrap();
+    }
+    ready.set(true);
+    pass.prewarm_startup(&gpu).unwrap();
+    assert!(settled.get());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
+    let gpu = request_gpu();
+    let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d::default(),
+    ));
+    let unlit_options = Material3dOptions {
+        tier: MaterialLayoutTier::UnlitCustom,
+        ..Default::default()
+    };
+    let unlit = Material3d::from_wgsl_with_options(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0, 0.0, 0.0); }",
+        unlit_options,
+    )
+    .unwrap();
+    let pbr = Material3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.75, 0.0); }",
+    )
+    .unwrap();
+    let mesh = quad(Vec2::splat(0.3));
+    let entities = [
+        (unlit, Vec3::new(-0.45, 0.0, -3.0)),
+        (pbr, Vec3::new(0.45, 0.0, -4.0)),
+    ]
+    .map(|(material, position)| {
+        world
+            .spawn((
+                mesh.clone(),
+                material,
+                Transform3d::from_translation(position),
+            ))
+            .id()
+    });
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+        .unwrap();
+    let candidate = Material3d::from_wgsl_with_options(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.0, 1.0); }",
+        unlit_options,
+    )
+    .unwrap();
+    for entity in entities {
+        world.entity_mut(entity).insert(candidate.clone());
+    }
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .unwrap();
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(std::future::ready(Err(
+        WgpuRenderError::Validation("candidate failure".into()),
+    ))));
+    let (output, _) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+        .unwrap();
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .unwrap();
+    for entity in entities {
+        assert!(matches!(
+            pass.material_pipeline_error(entity),
+            Some(WgpuRenderError::Validation(message)) if message == "candidate failure"
+        ));
+    }
+    let view = pass.draws.view(packet.views()[0].id).unwrap();
+    assert_eq!(view.opaque().len(), 2);
+    assert!(view.cascades(&pass.scene, 128).is_some());
+    let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);
+    assert!(pixels.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 10));
+    assert!(pixels.iter().any(|pixel| pixel[1] > 100 && pixel[2] < 100));
+    super::super::readback::capture_pixels(
+        "pso-rejected-unlit",
+        MsaaSamples::Off,
+        image.extent(),
+        &pixels,
+    );
+    renderer.check_errors().unwrap();
 }
 
 #[test]

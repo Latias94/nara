@@ -132,12 +132,15 @@ pub fn validate(module: &Module, info: &ModuleInfo) -> Result<(), UniformityErro
                     }
                 })
                 .collect();
-            analyzer.call(CallContext {
-                function: handle,
-                uniform: true,
-                arguments,
-                variables,
-            })?;
+            analyzer.call(
+                CallContext {
+                    function: handle,
+                    uniform: true,
+                    arguments,
+                    variables,
+                },
+                module.functions.get_span(handle),
+            )?;
         }
     }
     Ok(())
@@ -187,14 +190,27 @@ impl Uniformity {
     }
 }
 
-#[derive(Clone)]
 struct State {
     variables: Vec<Uniformity>,
     uniform: bool,
 }
 
 impl State {
-    fn join(&mut self, other: &Self) -> bool {
+    fn fork(&self, analyzer: &mut Analyzer<'_>, span: Span) -> Result<Self, UniformityError> {
+        analyzer.spend(self.variables.len(), span)?;
+        Ok(Self {
+            variables: self.variables.clone(),
+            uniform: self.uniform,
+        })
+    }
+
+    fn join(
+        &mut self,
+        other: &Self,
+        analyzer: &mut Analyzer<'_>,
+        span: Span,
+    ) -> Result<bool, UniformityError> {
+        analyzer.spend(self.variables.len(), span)?;
         let mut changed = self.uniform && !other.uniform;
         self.uniform &= other.uniform;
         for (value, &incoming) in self.variables.iter_mut().zip(&other.variables) {
@@ -202,18 +218,24 @@ impl State {
             changed |= *value != joined;
             *value = joined;
         }
-        changed
+        Ok(changed)
     }
 }
 
-fn join_paths(target: &mut Option<State>, incoming: Option<State>) {
+fn join_paths(
+    target: &mut Option<State>,
+    incoming: Option<State>,
+    analyzer: &mut Analyzer<'_>,
+    span: Span,
+) -> Result<(), UniformityError> {
     if let Some(incoming) = incoming {
         if let Some(target) = target {
-            target.join(&incoming);
+            target.join(&incoming, analyzer, span)?;
         } else {
             *target = Some(incoming);
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -233,12 +255,18 @@ impl Flow {
         }
     }
 
-    fn join(&mut self, other: Self) {
-        join_paths(&mut self.next, other.next);
-        join_paths(&mut self.broken, other.broken);
-        join_paths(&mut self.continued, other.continued);
-        join_paths(&mut self.returned, other.returned);
+    fn join(
+        &mut self,
+        other: Self,
+        analyzer: &mut Analyzer<'_>,
+        span: Span,
+    ) -> Result<(), UniformityError> {
+        join_paths(&mut self.next, other.next, analyzer, span)?;
+        join_paths(&mut self.broken, other.broken, analyzer, span)?;
+        join_paths(&mut self.continued, other.continued, analyzer, span)?;
+        join_paths(&mut self.returned, other.returned, analyzer, span)?;
         self.return_value = self.return_value.join(other.return_value);
+        Ok(())
     }
 
     fn divergent_exit(&self) -> bool {
@@ -338,7 +366,7 @@ impl<'a> Analyzer<'a> {
             values: vec![Uniformity::Uniform; function.expressions.len()],
         };
         let mut flow = frame.block(&function.body, State { variables, uniform })?;
-        join_paths(&mut flow.returned, flow.next);
+        join_paths(&mut flow.returned, flow.next, self, span)?;
         Ok(CallSummary {
             returned: flow.returned.map(|mut state| {
                 state.variables.truncate(local_start);
@@ -348,10 +376,14 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    fn call(&mut self, context: CallContext) -> Result<CallSummary, UniformityError> {
-        if let Some(summary) = self.calls.get(&context) {
-            return Ok(summary.clone());
+    fn call(&mut self, context: CallContext, span: Span) -> Result<CallSummary, UniformityError> {
+        let lookup_work = 1 + context.arguments.len() + context.variables.len();
+        self.spend(lookup_work, span)?;
+        if let Some(summary) = self.calls.get(&context).cloned() {
+            self.spend(summary.returned.as_ref().map_or(0, Vec::len), span)?;
+            return Ok(summary);
         }
+        self.spend(context.variables.len(), span)?;
         let module = self.module;
         let handle = context.function;
         self.analyzed[handle.index()] = true;
@@ -362,6 +394,10 @@ impl<'a> Analyzer<'a> {
             context.variables.clone(),
             context.uniform,
             module.functions.get_span(handle),
+        )?;
+        self.spend(
+            lookup_work + summary.returned.as_ref().map_or(0, Vec::len),
+            span,
         )?;
         self.calls.insert(context, summary.clone());
         Ok(summary)
@@ -385,7 +421,7 @@ impl Frame<'_, '_> {
         if self.analyzer.depth == MAX_ANALYSIS_DEPTH {
             return Err(UniformityError::analysis_limit(self.span));
         }
-        self.analyzer.spend(1 + state.variables.len(), self.span)?;
+        self.analyzer.spend(1, self.span)?;
         self.analyzer.depth += 1;
         let flow = self.block_statements(block, state);
         self.analyzer.depth -= 1;
@@ -399,8 +435,8 @@ impl Frame<'_, '_> {
                 break;
             };
             let span = if span.is_defined() { span } else { self.span };
-            self.analyzer.spend(1 + state.variables.len(), span)?;
-            flow.join(self.statement(statement, span, state)?);
+            self.analyzer.spend(1, span)?;
+            flow.join(self.statement(statement, span, state)?, self.analyzer, span)?;
         }
         Ok(flow)
     }
@@ -427,19 +463,20 @@ impl Frame<'_, '_> {
                 let condition = self.value(*condition);
                 let parent_uniform = state.uniform;
                 state.uniform &= condition == Uniformity::Uniform;
-                let mut flow = self.block(accept, state.clone())?;
-                flow.join(self.block(reject, state)?);
+                let accept_state = state.fork(self.analyzer, span)?;
+                let mut flow = self.block(accept, accept_state)?;
+                flow.join(self.block(reject, state)?, self.analyzer, span)?;
                 flow.rejoin(parent_uniform);
                 return Ok(flow);
             }
             Statement::Switch { selector, cases } => {
-                return self.switch(state, self.value(*selector), cases);
+                return self.switch(state, self.value(*selector), cases, span);
             }
             Statement::Loop {
                 body,
                 continuing,
                 break_if,
-            } => return self.loop_flow(state, body, continuing, *break_if),
+            } => return self.loop_flow(state, body, continuing, *break_if, span),
             Statement::Break => {
                 return Ok(Flow {
                     broken: Some(state),
@@ -478,10 +515,7 @@ impl Frame<'_, '_> {
                 function,
                 arguments,
                 result,
-            } => {
-                self.analyzer.spend(arguments.len(), span)?;
-                return self.call(state, *function, arguments, *result);
-            }
+            } => return self.call(state, *function, arguments, *result, span),
             Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
                 require_uniform(&state, span, "a barrier", HOIST)?;
             }
@@ -527,23 +561,24 @@ impl Frame<'_, '_> {
         mut state: State,
         selector: Uniformity,
         cases: &[SwitchCase],
+        span: Span,
     ) -> Result<Flow, UniformityError> {
         let parent_uniform = state.uniform;
         state.uniform &= selector == Uniformity::Uniform;
         let mut flow = Flow::default();
         let mut fallthrough: Option<State> = None;
         for case in cases {
-            let mut entry = state.clone();
+            let mut entry = state.fork(self.analyzer, span)?;
             if let Some(previous) = fallthrough.take() {
-                entry.join(&previous);
+                entry.join(&previous, self.analyzer, span)?;
             }
             let mut case_flow = self.block(&case.body, entry)?;
             if case.fall_through {
                 fallthrough = case_flow.next.take();
             }
-            flow.join(case_flow);
+            flow.join(case_flow, self.analyzer, span)?;
         }
-        join_paths(&mut flow.next, flow.broken.take());
+        join_paths(&mut flow.next, flow.broken.take(), self.analyzer, span)?;
         flow.rejoin(parent_uniform);
         Ok(flow)
     }
@@ -556,26 +591,34 @@ impl Frame<'_, '_> {
         body: &Block,
         continuing: &Block,
         break_if: Option<Handle<Expression>>,
+        span: Span,
     ) -> Result<Flow, UniformityError> {
         let parent_uniform = header.uniform;
         loop {
-            let mut flow = self.block(body, header.clone())?;
+            let body_state = header.fork(self.analyzer, span)?;
+            let mut flow = self.block(body, body_state)?;
             let divergent_body = flow.divergent_exit();
             let mut to_continuing = flow.next.take();
-            join_paths(&mut to_continuing, flow.continued.take());
+            join_paths(
+                &mut to_continuing,
+                flow.continued.take(),
+                self.analyzer,
+                span,
+            )?;
             if let Some(mut entry) = to_continuing {
                 entry.uniform &= !divergent_body;
-                flow.join(self.block(continuing, entry)?);
+                flow.join(self.block(continuing, entry)?, self.analyzer, span)?;
             }
             let mut back_edge = flow.next.take();
             if let (Some(state), Some(condition)) = (&mut back_edge, break_if) {
                 state.uniform &= self.value(condition) == Uniformity::Uniform;
-                join_paths(&mut flow.broken, Some(state.clone()));
+                let exit = state.fork(self.analyzer, span)?;
+                join_paths(&mut flow.broken, Some(exit), self.analyzer, span)?;
             }
             let divergent_exit = divergent_body || flow.divergent_exit();
             if let Some(mut back_edge) = back_edge {
                 back_edge.uniform &= !divergent_exit;
-                if header.join(&back_edge) {
+                if header.join(&back_edge, self.analyzer, span)? {
                     continue;
                 }
             }
@@ -592,6 +635,7 @@ impl Frame<'_, '_> {
         function: Handle<Function>,
         arguments: &[Handle<Expression>],
         result: Option<Handle<Expression>>,
+        span: Span,
     ) -> Result<Flow, UniformityError> {
         let module = self.analyzer.module;
         let mut variables = Vec::new();
@@ -621,12 +665,15 @@ impl Frame<'_, '_> {
                 }
             })
             .collect();
-        let summary = self.analyzer.call(CallContext {
-            function,
-            uniform: state.uniform,
-            arguments,
-            variables,
-        })?;
+        let summary = self.analyzer.call(
+            CallContext {
+                function,
+                uniform: state.uniform,
+                arguments,
+                variables,
+            },
+            span,
+        )?;
         let next = summary.returned.map(|variables| {
             for (slot, value) in borrowed.into_iter().zip(variables) {
                 state.variables[slot] = value;

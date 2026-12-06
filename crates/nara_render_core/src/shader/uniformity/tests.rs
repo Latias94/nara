@@ -442,6 +442,22 @@ fn subgroup_relative_gathers_require_uniform_offsets() {
 }
 
 #[test]
+fn analyzes_a_straight_line_helper_with_512_local_assignments() {
+    use std::fmt::Write as _;
+
+    let mut helper = String::from("fn generated(value: u32) -> u32 {\n");
+    for index in 0..512 {
+        writeln!(helper, "var local_{index}: u32;").unwrap();
+    }
+    for index in 0..512 {
+        writeln!(helper, "local_{index} = value + {index}u;").unwrap();
+    }
+    helper.push_str("return local_511;\n}");
+    let source = fragment(&helper, "color = vec4f(f32(generated(u32(uv.x))));");
+    check(&module(&source)).unwrap();
+}
+
+#[test]
 fn analysis_work_is_bounded_across_helper_contexts() {
     use std::fmt::Write as _;
 

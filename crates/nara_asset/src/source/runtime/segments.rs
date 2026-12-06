@@ -800,7 +800,13 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
     }
 
     fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
-        Ok(Some(GpuStagingLease::new(self.reserve_gpu_staging(bytes)?)))
+        match self.reserve_gpu_staging(bytes) {
+            Ok(lease) => Ok(Some(GpuStagingLease::new(lease))),
+            Err(SegmentError::Budget {
+                requested, limit, ..
+            }) if requested <= limit => Err(AssetLoadError::GpuStagingBusy { requested, limit }),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn has_verified_product_kinds(&self) -> bool {

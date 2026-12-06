@@ -9,7 +9,7 @@ use nara_render_core::{
 
 use super::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget};
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct WarmedTarget {
     formats: Vec<wgpu::TextureFormat>,
     samples: Vec<MsaaSamples>,
@@ -85,14 +85,8 @@ impl Gpu3dPass {
             },
             |reference| prewarm.shaders.get(&reference),
         );
-        if result.is_ok() {
-            prewarm.warmed = Some((
-                gpu.epoch(),
-                WarmedTarget {
-                    formats: target.formats.clone(),
-                    samples: target.samples.clone(),
-                },
-            ));
+        if result.as_ref().is_ok_and(|report| report.skipped == 0) {
+            prewarm.warmed = Some((gpu.epoch(), target.clone()));
         }
         self.startup_prewarm = Some(prewarm);
         result.map(|_| ())
@@ -151,11 +145,15 @@ mod native {
     }
 
     /// Opens a game archive and its optional pipeline inventory from one Cook generation.
-    /// Published exports have no Cook writer and require no lock.
+    /// Cook state requires its reader lock even on the first publication. Published exports
+    /// without a Cook writer require no lock.
     pub fn open_archive_with_pso(
         path: &Path,
     ) -> io::Result<(RuntimeAssetSource, Option<PsoManifest>)> {
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
+        let cook_state = directory
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".nara"));
         let _lock = match File::open(directory.join("cook.lock")) {
             Ok(lock) => {
                 lock.lock_shared()?;
@@ -164,7 +162,7 @@ mod native {
                 }
                 Some(lock)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if !cook_state && error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let archive = NpakArchive::open(path).map_err(io::Error::other)?;
