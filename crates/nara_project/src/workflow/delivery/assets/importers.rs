@@ -1,5 +1,6 @@
 use std::str;
 
+use nara_asset::{ANIMATION_GRAPH_EXTENSIONS, ANIMATION_GRAPH_IMPORTER};
 use nara_asset::{
     AssetProductRef, FONT_EXTENSIONS, FONT_IMPORTER, ImportContext, ImportError, ImportedBundle,
     ImporterRegistry, MATERIAL_EXTENSIONS, MATERIAL_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
@@ -12,6 +13,7 @@ use nara_asset::{
 use nara_audio::register_audio_importer;
 use nara_core::Vec4;
 use nara_render_2d::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
+use nara_scene::animation::graph::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
 use nara_scene::animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
 
 use super::*;
@@ -107,6 +109,23 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
                 .and_then(|asset| asset.encode_cooked())
                 .map_err(ImportError::adapter)?;
             Ok((bytes, Vec::new()))
+        },
+    )?;
+    register(
+        &mut importers,
+        ANIMATION_GRAPH_IMPORTER,
+        ANIMATION_GRAPH_EXTENSIONS,
+        "nara.animation-graph.nagr.v1",
+        MAX_ANIMATION_GRAPH_SOURCE_BYTES,
+        NpakEntryKind::AnimationGraph,
+        |bytes, _| {
+            let graph = AnimationGraphSource::from_ron(utf8(bytes)?)
+                .and_then(AnimationGraphSource::cook)
+                .map_err(ImportError::adapter)?;
+            Ok((
+                graph.encode_cooked().map_err(ImportError::adapter)?,
+                graph.clip_dependencies().to_vec(),
+            ))
         },
     )?;
     register_raw_importer(&mut importers)?;

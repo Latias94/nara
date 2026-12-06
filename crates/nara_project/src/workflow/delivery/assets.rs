@@ -462,6 +462,16 @@ impl Cooker {
             NpakEntryKind::PropertyAnimation => {
                 PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::AnimationGraph => {
+                let graph = nara_scene::animation::graph::CookedAnimationGraph::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                linked.extend(
+                    graph
+                        .clip_dependencies()
+                        .iter()
+                        .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
+                );
+            }
             NpakEntryKind::NavMesh => {
                 nara_nav::NavMeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
@@ -519,7 +529,6 @@ impl Cooker {
                 linked.extend(material.dependencies());
             }
             NpakEntryKind::Prefab
-            | NpakEntryKind::AnimationGraph
             | NpakEntryKind::Material3dShader
             | NpakEntryKind::LocalizationCatalog
             | NpakEntryKind::DataTable

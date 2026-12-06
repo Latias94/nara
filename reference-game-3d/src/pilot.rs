@@ -26,7 +26,7 @@ use nara::{
             graph::{
                 AnimCondition, AnimParam, AnimParameter, AnimationEvent, AnimationGraph,
                 AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode,
-                StateMachineNode, StateTransition,
+                StateMachineNode, StateTransition, TransitionSource,
             },
         },
         spatial::{ChildOf, Children, MorphWeights3d, Transform3d},
@@ -188,16 +188,15 @@ fn pilot_graph(
     const RUN: usize = 1;
     const JUMP: usize = 2;
 
-    let state = |name: &str, clip, mode| AnimationState {
-        name: name.into(),
-        node: ClipNode::new(clip).with_mode(mode).into(),
+    let state = |name: &str, clip, mode| {
+        AnimationState::new(name, ClipNode::new(clip).with_mode(mode).into())
     };
     let condition = |parameter: &str, value| AnimCondition::Bool {
         parameter: parameter.into(),
         value,
     };
     let transition = |to, conditions, crossfade| StateTransition {
-        from: None,
+        from: TransitionSource::Any,
         to,
         conditions,
         exit_time: None,
@@ -207,6 +206,7 @@ fn pilot_graph(
     AnimationGraph::new(
         AnimationNode::StateMachine(StateMachineNode {
             initial: IDLE,
+            aliases: Vec::new(),
             states: vec![
                 state("Idle", idle, Loop),
                 state("Run", run, Loop),

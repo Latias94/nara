@@ -17,8 +17,8 @@ use nara_app::{
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadSet, AssetProductRef, AssetServer,
+    AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
 };
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
@@ -36,7 +36,9 @@ use crate::{
 use super::{
     AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
     PropertyAnimationLoader, PropertyMarker, PropertyPlaybackMode,
-    graph::{self, AnimationEvent, AnimationGraph, AnimationGraphPlayer},
+    graph::{
+        self, AnimationEvent, AnimationGraphAssetLoader, AnimationGraphPlayer, AnimationStateEvent,
+    },
 };
 
 mod blend;
@@ -299,8 +301,9 @@ impl Plugin for AnimationPlugin {
         PropertyAnimationLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<Messages<PropertyAnimationEvent>>()?
-            .init_resource::<Assets<AnimationGraph>>()?
+            .register_asset_loader(AnimationGraphAssetLoader)?
             .init_resource::<Messages<AnimationEvent>>()?
+            .init_resource::<Messages<AnimationStateEvent>>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
@@ -338,6 +341,9 @@ impl Plugin for AnimationPlugin {
                     .resource_mut::<Messages<PropertyAnimationEvent>>()
                     .update();
                 world.resource_mut::<Messages<AnimationEvent>>().update();
+                world
+                    .resource_mut::<Messages<AnimationStateEvent>>()
+                    .update();
             })?;
         Ok(())
     }

@@ -20,32 +20,37 @@ enum CommitWrite {
 }
 
 impl CommitProperty {
-    pub(in crate::animation) fn commit(self, world: &mut World) {
+    pub(in crate::animation) fn commit(self, world: &mut World) -> bool {
         match self.0 {
             CommitWrite::Callback(write) => write(world),
             CommitWrite::Transform3d(entity, write) => {
-                if let Some(transform) = world.get_mut::<Transform3d>(entity) {
-                    write.commit(transform);
-                }
+                let Some(transform) = world.get_mut::<Transform3d>(entity) else {
+                    return false;
+                };
+                write.commit(transform);
             }
             CommitWrite::MorphWeights3d(entity, writes) => {
-                if let Some(mut morph) = world.get_mut::<MorphWeights3d>(entity) {
-                    let weights = &mut morph.bypass_change_detection().weights;
-                    let mut changed = false;
-                    for (index, value) in writes {
-                        if let Some(weight) = weights.get_mut(index as usize)
-                            && *weight != value
-                        {
-                            *weight = value;
-                            changed = true;
-                        }
+                let Some(mut morph) = world.get_mut::<MorphWeights3d>(entity) else {
+                    return false;
+                };
+                let weights = &mut morph.bypass_change_detection().weights;
+                if writes.keys().any(|&index| index as usize >= weights.len()) {
+                    return false;
+                }
+                let mut changed = false;
+                for (index, value) in writes {
+                    let weight = &mut weights[index as usize];
+                    if *weight != value {
+                        *weight = value;
+                        changed = true;
                     }
-                    if changed {
-                        morph.set_changed();
-                    }
+                }
+                if changed {
+                    morph.set_changed();
                 }
             }
         }
+        true
     }
 }
 

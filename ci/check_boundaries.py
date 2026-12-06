@@ -270,8 +270,13 @@ if __name__ == "__main__":
         profile_bans[f"full-{profile}"] = opposite
         check_game_ui("nara", "--no-default-features", "--features", f"full-{profile}")
     for target in ((), wasm):
+        check_dependencies("nara_scene", re.compile(r"^spade$"), *target,
+                           "--no-default-features", "--features", "runtime")
         for profile, forbidden in profile_bans.items():
             options = (*target, "--no-default-features", "--features", profile)
+            # Rapier 2D still uses Spade through Parry, independently of animation graphs.
+            if profile in ("headless", "3d", "full-3d"):
+                forbidden += r"|^spade$"
             if target == wasm:
                 forbidden += r"|^zstd-sys$"
             elif profile in ("full-2d", "full-3d"):
@@ -294,12 +299,10 @@ if __name__ == "__main__":
         desktop = (*manifest, "--features", "desktop")
         check_game_ui(package, *desktop)
         for target in ((), wasm):
-            forbidden = (
-                re.compile(rf"{export_assets.pattern}|^zstd-sys$")
-                if target == wasm
-                else re.compile(rf"{export_assets.pattern}|^web-sys$")
-            )
-            check_dependencies(package, forbidden, *desktop, *target)
+            forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
+            if game == "reference-game-3d":
+                forbidden += r"|^spade$"
+            check_dependencies(package, re.compile(forbidden), *desktop, *target)
             check_play_features("-p", package, *desktop, *target)
             check_dependencies(package, shader_compiler, *desktop, *target, edges="normal")
         check_play_features(*manifest, "--features", "editor-play", development=True)
