@@ -19,11 +19,20 @@ use crate::play::{
 pub const SCHEMA_BINARY: &str = "nara_schema";
 pub const SCHEMA_CACHE_PATH: &str = ".nara/schema_cache.json";
 
+/// Returns the subsystem schemas available to Cook and the editor.
+pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
+    let mut schemas = nara_render_data::builtin_render_data_schemas()?;
+    schemas.extend(nara_audio::builtin_audio_schemas()?);
+    schemas.extend(nara_physics2d::builtin_physics2d_schemas()?);
+    schemas.extend(nara_physics3d::builtin_physics3d_schemas()?);
+    Ok(schemas)
+}
+
 pub(super) fn scene_schemas(
     project: &ComponentSchemaCatalog,
 ) -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     let mut builtin = nara_scene::authoring::builtin_component_schemas()?;
-    builtin.extend(nara_render_data::builtin_render_data_schemas()?);
+    builtin.extend(builtin_subsystem_schemas()?);
     let mut schemas: Vec<_> = project
         .components()
         .iter()

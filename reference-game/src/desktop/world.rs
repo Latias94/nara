@@ -5,9 +5,9 @@ use nara::{
     prelude::*,
     render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
     render2d::{
-        camera::{CameraBounds2d, CameraRig2d, CameraShake2d},
+        camera::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
         material::{AlphaMode2d, SamplerDescriptor},
-        particles::{ParticleEmitter2d, ParticleEmitterConfig},
+        particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d},
     },
     scene::components::{Camera2dSource, SpriteSource},
 };
@@ -111,18 +111,23 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         .map(|(entity, _, _)| entity);
     if let Some(camera) = effects.camera {
         let rig = CameraRig2d {
-            target: effects.pilot,
             deadzone: Vec2::new(110.0, 68.0),
             smooth_time: 0.18,
-            bounds: Some(CameraBounds2d::new(
-                Vec2::new(-354.0, -212.0),
-                Vec2::new(354.0, 212.0),
-            )),
             ..Default::default()
         };
-        world
-            .entity_mut(camera)
-            .insert((rig, CameraShake2d::default()));
+        let bounds = CameraBounds2d::new(Vec2::new(-354.0, -212.0), Vec2::new(354.0, 212.0));
+        let mut camera = world.entity_mut(camera);
+        camera.insert((
+            rig,
+            bounds,
+            CameraShake2d::default(),
+            CameraShake2dState::default(),
+        ));
+        if let Some(pilot) = effects.pilot {
+            camera.insert(CameraTarget2d(pilot));
+        } else {
+            camera.remove::<CameraTarget2d>();
+        }
     }
     if switching_sectors {
         world.resource_mut::<PostProcess2d>().screen_fade = Some(ScreenFade2d {
@@ -278,14 +283,15 @@ fn detail(
 fn spawn_tail(world: &mut World, owner: SceneMember, pilot: Entity) -> SystemResult<Entity> {
     let emitter = ParticleEmitter2d::new(ParticleEmitterConfig {
         max_particles: 24,
-        lifetime_range: 0.18..=0.36,
-        speed_range: 34.0..=66.0,
-        angle_range: (-FRAC_PI_2 - 0.30)..=(-FRAC_PI_2 + 0.30),
-        size_over_life: [5.0, 1.0],
+        lifetime_range: (0.18..=0.36).into(),
+        speed_range: (34.0..=66.0).into(),
+        angle_range: ((-FRAC_PI_2 - 0.30)..=(-FRAC_PI_2 + 0.30)).into(),
+        size_over_life: [5.0, 1.0].into(),
         color_over_life: [
             Color::rgba(0.24, 0.90, 0.80, 0.83),
             Color::rgba(0.03, 0.45, 0.72, 0.0),
-        ],
+        ]
+        .into(),
         alpha_mode: AlphaMode2d::Additive,
         seed: 971,
         layer: 4,
@@ -309,13 +315,14 @@ fn spawn_cell_sparks(
 ) -> SystemResult<Entity> {
     let emitter = ParticleEmitter2d::new(ParticleEmitterConfig {
         max_particles: 16,
-        lifetime_range: 0.25..=0.54,
-        speed_range: 34.0..=91.0,
-        size_over_life: [6.0, 1.0],
+        lifetime_range: (0.25..=0.54).into(),
+        speed_range: (34.0..=91.0).into(),
+        size_over_life: [6.0, 1.0].into(),
         color_over_life: [
             Color::rgba(1.0, 0.76, 0.27, 0.92),
             Color::rgba(0.96, 0.26, 0.07, 0.0),
-        ],
+        ]
+        .into(),
         alpha_mode: AlphaMode2d::Additive,
         seed: 4831 + index as u64,
         layer: 3,
@@ -334,10 +341,11 @@ pub(super) fn update_appearance(
     mut commands: Commands,
     (round, arena): (Res<Round>, Res<Arena>),
     effects: Option<ResMut<ArenaEffects>>,
-    (mut animators, mut emitters, mut shakes): (
+    (mut animators, mut emitters, mut particles, mut shakes): (
         Query<&mut SpriteAnimator>,
         Query<&mut ParticleEmitter2d>,
-        Query<&mut CameraShake2d>,
+        Query<&mut ParticleEmitterState2d>,
+        Query<&mut CameraShake2dState>,
     ),
     mut gates: Query<(&SpriteSource, &mut Sprite, &mut Transform2d)>,
     (settings, device): (Option<Res<Settings>>, Option<Res<ActiveInputDevice>>),
@@ -376,7 +384,7 @@ pub(super) fn update_appearance(
         if picked_up && !effects.collected[index] {
             picked_up_cell = true;
             if let Some(cell) = effects.cells[index]
-                && let Ok(mut emitter) = emitters.get_mut(cell)
+                && let Ok(mut emitter) = particles.get_mut(cell)
             {
                 emitter.emit(16);
             }

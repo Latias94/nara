@@ -105,8 +105,8 @@ fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
     let emitter = ParticleEmitter2d::new(ParticleEmitterConfig {
         max_particles: 1,
         burst: 1,
-        size_over_life: [2.0; 2],
-        color_over_life: [Color::rgba(1.0, 0.5, 0.0, 0.5); 2],
+        size_over_life: [2.0; 2].into(),
+        color_over_life: [Color::rgba(1.0, 0.5, 0.0, 0.5); 2].into(),
         alpha_mode: AlphaMode2d::Additive,
         ..ParticleEmitterConfig::default()
     })

@@ -22,11 +22,12 @@ use nara_asset::{
 use nara_audio::{AudioClipSource, AudioCodec, validate_cooked_audio};
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
-use nara_render_2d::{
-    animation::{SpriteAnimationSet, validate_sprite_animation_clip},
-    material::SpriteMaterialAsset,
-};
+use nara_render_2d::material::SpriteMaterialAsset;
 use nara_render_core::shader::validate_post_process_wgsl;
+use nara_render_data::{
+    SpriteMaterialData,
+    animation::{SpriteAnimationSet, validate_sprite_animation_clip},
+};
 use nara_scene::{
     animation::PropertyAnimationClip,
     authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
@@ -429,7 +430,7 @@ impl Cooker {
             }
             NpakEntryKind::Material => {
                 let material =
-                    SpriteMaterialAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                    SpriteMaterialData::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 linked.push((
                     AssetProductRef::primary(material.shader()),
                     NpakEntryKind::Shader,

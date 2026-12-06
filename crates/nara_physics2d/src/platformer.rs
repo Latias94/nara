@@ -177,7 +177,7 @@ impl PhysicsWorld2d {
         let layers = character.config.one_way_layer.unwrap_or(0);
         let is_one_way = |_, collider: &Collider| {
             let memberships = collider.collision_groups().memberships.bits();
-            memberships != CollisionGroups2d::ALL.memberships && memberships & layers != 0
+            memberships != CollisionGroups2d::ALL.memberships.0 && memberships & layers != 0
         };
         let is_solid = |handle, collider: &Collider| !is_one_way(handle, collider);
         let solids = if layers == 0 {

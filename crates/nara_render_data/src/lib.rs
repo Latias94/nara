@@ -6,45 +6,88 @@
 //! `nara_render_3d`, `nara_ui`) and headless tooling (`nara_project`) share exact Rust component
 //! identities from this crate.
 
+pub mod animation;
+mod components2d;
+mod components3d;
 mod layers;
+mod lighting2d;
+mod material;
+mod particles;
+mod sprite;
+mod world_ui;
 
+pub use components2d::{
+    CameraBounds2d, CameraRig2d, CameraShake2d, ParallaxLayer2d, Pickable2d, Trail2d,
+};
+pub use components3d::{
+    EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, NotShadowCaster,
+    NotShadowReceiver, OrbitCamera3d, Outline3d, ProceduralSky, SpringArm3d, SpringArmSweep3d,
+};
 pub use layers::RenderLayers;
+pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
+pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
 pub use nara_core::RenderLayerMask;
+pub use particles::{
+    EmissionShape2d, MAX_PARTICLES_PER_EMITTER_2D, ParticleClock2d, ParticleColorRamp2d,
+    ParticleColorStop2d, ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterError,
+    ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
+};
+pub use sprite::{AlphaMode2d, SpriteAnchor, TextureRegion};
+pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 
-/// Returns built-in render-data component schemas owned by this crate.
-///
-/// Populated incrementally as built-in 2D/3D/UI render authoring components converge onto
-/// direct `#[derive(Schema)]` types in this crate.
+macro_rules! render_components {
+    ($visit:ident) => {
+        $visit!(
+            RenderLayers,
+            NotShadowCaster,
+            NotShadowReceiver,
+            Unlit2d,
+            Pickable2d,
+            PointLight2d,
+            SpotLight2d,
+            Lighting2d,
+            LightOccluder2d,
+            ParallaxLayer2d,
+            Trail2d,
+            CameraBounds2d,
+            CameraRig2d,
+            CameraShake2d,
+            ParticleEmitter2d,
+            LodGroup3d,
+            Outline3d,
+            ProceduralSky,
+            GtaoSettings,
+            EnvironmentSettings3d,
+            OrbitCamera3d,
+            SpringArm3d,
+            WorldUi3d,
+        )
+    };
+}
+
+/// Returns the complete built-in rendering authoring catalog.
 pub fn builtin_render_data_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     use nara_reflect::Schema as _;
 
-    Ok(vec![RenderLayers::type_schema()?])
+    macro_rules! schemas {
+        ($($component:ty,)*) => { Ok(vec![$(<$component>::type_schema()?),*]) };
+    }
+    render_components!(schemas)
 }
 
-/// Registers the render schemas in the app's installed reflection and scene registries.
+/// Registers the built-in schemas with reflection and native scene loading when installed.
 #[cfg(feature = "runtime")]
 pub fn register_render_data_schemas(
     app: &mut nara_app::App,
 ) -> Result<(), Box<nara_scene::SceneError>> {
-    use nara_reflect::{
-        RegisterSchema as _, Schema as _, SchemaRegistrationError, component_registry,
-    };
-    use nara_scene::{RegisterSceneComponent as _, SceneRegistry};
+    use nara_scene::register_builtin_scene_component;
 
-    if app.world().contains_resource::<SceneRegistry>() {
-        app.register_scene_component::<RenderLayers>()
-            .map_err(Box::new)?;
-    } else if let Some(catalog) = component_registry(app.world()) {
-        let expected = RenderLayers::type_schema()
-            .map_err(SchemaRegistrationError::from)
-            .map_err(nara_scene::SceneError::from)?;
-        if !catalog.components().contains(&expected) {
-            app.register_schema::<RenderLayers>()
-                .map_err(nara_scene::SceneError::from)?;
-        }
+    macro_rules! register {
+        ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
-    Ok(())
+    render_components!(register);
+    register_builtin_scene_component::<nara_scene::Tags>(app)
 }
 
 #[cfg(all(test, feature = "runtime"))]

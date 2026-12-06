@@ -2453,6 +2453,7 @@ dependencies = [
  "nara_reflect",
  "nara_scene",
  "send_wrapper",
+ "serde",
  "symphonia",
  "symphonia-metadata",
  "symphonia-opus",
@@ -2581,6 +2582,7 @@ version = "0.1.0"
 dependencies = [
  "nara_app",
  "nara_ecs",
+ "nara_reflect",
 ]
 
 [[package]]
@@ -2607,6 +2609,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_physics",
+ "nara_reflect",
  "nara_scene",
  "rapier3d",
  "thiserror 2.0.21",
@@ -2625,6 +2628,8 @@ dependencies = [
  "nara_import_baozi",
  "nara_input",
  "nara_nav",
+ "nara_physics2d",
+ "nara_physics3d",
  "nara_reflect",
  "nara_render_2d",
  "nara_render_core",
@@ -2683,10 +2688,7 @@ dependencies = [
  "nara_render_data",
  "nara_scene",
  "nara_window",
- "ron",
- "serde",
  "thiserror 2.0.21",
- "uuid",
  "wgpu",
 ]
 
@@ -2748,7 +2750,10 @@ dependencies = [
  "nara_ecs",
  "nara_reflect",
  "nara_scene",
+ "ron",
+ "serde",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

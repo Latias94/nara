@@ -1,89 +1,71 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use nara_app::{App, CoreStage, PluginError};
-use nara_asset::{Assets, Handle, model::MeshAsset};
+use nara_asset::{
+    Assets, Handle,
+    image::ImageAsset,
+    model::{Material3dAsset, MeshAsset},
+};
 use nara_core::Vec3;
 use nara_ecs::{
     Component, DetectChanges, Entity, EntityWorldMut, Has, IntoScheduleConfigs, Local, Or,
     QueryState, Ref, With, World,
 };
 use nara_render_core::runtime_integration::RenderExtractSet;
-use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
-};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, propagate_spatial_3d};
 use nara_window::{PrimaryWindowId, WindowId};
 
-use crate::{Camera3d, Mesh3d, StandardMaterial, model_scene::share};
+use crate::{Camera3d, Mesh3d, StandardMaterial, authored::resident_handle, model_scene::share};
 
-/// One distance band for a [`LodGroup3d`]. Mesh and material handles refer to resident assets.
+pub use nara_render_data::{LodGroup3d, LodLevel3d};
+
+/// A distance band for assets already held by a code-first game.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LodLevel3d {
-    /// Inclusive distance in world units. Positive infinity keeps the level visible at any range.
+pub struct LodLevel3dHandles {
     pub max_distance: f32,
     pub mesh: Handle<MeshAsset>,
-    /// A material in `Assets<StandardMaterial>`. `None` uses the entity's authored material.
     pub material: Option<Handle<StandardMaterial>>,
 }
 
-/// Selects one mesh and optional material using the distance from this entity's world origin
-/// to the primary 3D camera. Attach it to a mesh instance or let it supply the mesh itself.
-///
-/// The enabled, visible camera targeting the primary window takes precedence. Within that group,
-/// or when falling back to another target, the lowest camera order wins, then entity order.
-/// With no eligible camera, the entity uses its authored mesh and material.
-/// Unavailable level assets keep the current mesh and material in use until both are resident.
-#[derive(Debug, Default, Clone, PartialEq, Component)]
-#[require(Transform3d)]
-pub struct LodGroup3d {
-    /// Uses the nearest applicable distance cutoff. Equal cutoffs prefer the first entry.
-    /// Negative and NaN cutoffs are ignored. An empty list leaves the entity as authored.
-    pub levels: Vec<LodLevel3d>,
-    /// Extra travel past a level boundary before switching, in world units.
-    /// The farthest boundary applies this margin to culling and becoming visible again.
-    pub hysteresis: f32,
-}
+/// Supplies code-first levels for the associated [`LodGroup3d`].
+/// The group's hysteresis applies to these levels.
+#[derive(Debug, Clone, Component)]
+#[require(LodGroup3d)]
+pub struct LodGroup3dHandles(pub Vec<LodLevel3dHandles>);
 
-impl LodGroup3d {
-    fn select(&self, distance: f32, previous: Option<usize>) -> Selection {
-        let margin = if self.hysteresis.is_finite() {
-            self.hysteresis.max(0.0)
-        } else {
-            0.0
-        };
-        let previous_limit = previous
-            .and_then(|index| self.levels.get(index))
-            .map(|level| level.max_distance);
-        let mut levels = self
-            .levels
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, level)| level.max_distance >= 0.0)
-            .peekable();
-        if levels.peek().is_none() {
-            return Selection::Authored;
-        }
-        levels
-            .filter(|(_, level)| {
-                let limit = level.max_distance;
-                let threshold = match previous {
-                    None => limit,
-                    Some(_) if previous_limit.is_none_or(|last| limit < last) => {
-                        (limit - margin).max(0.0)
-                    }
-                    Some(_) => limit + margin,
-                };
-                distance <= threshold
-            })
-            .min_by(|(_, a), (_, b)| {
-                a.max_distance
-                    .partial_cmp(&b.max_distance)
-                    .unwrap_or(Ordering::Equal)
-            })
-            .map_or(Selection::Culled, |(index, level)| {
-                Selection::Level(index, level)
-            })
+fn select(
+    distance: f32,
+    previous: Option<usize>,
+    hysteresis: f32,
+    len: usize,
+    limit: impl Fn(usize) -> f32,
+) -> Selection {
+    let margin = if hysteresis.is_finite() {
+        hysteresis.max(0.0)
+    } else {
+        0.0
+    };
+    let previous_limit = previous.filter(|&index| index < len).map(&limit);
+    let mut levels = (0..len)
+        .map(|index| (index, limit(index)))
+        .filter(|&(_, limit)| limit >= 0.0)
+        .peekable();
+    if levels.peek().is_none() {
+        return Selection::Authored;
     }
+    levels
+        .filter(|&(_, limit)| {
+            let threshold = match previous {
+                None => limit,
+                Some(_) if previous_limit.is_none_or(|last| limit < last) => {
+                    (limit - margin).max(0.0)
+                }
+                Some(_) => limit + margin,
+            };
+            distance <= threshold
+        })
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+        .map_or(Selection::Culled, |(index, _)| Selection::Level(index))
 }
 
 /// Runtime distance culling consumed by instance extraction.
@@ -91,10 +73,11 @@ impl LodGroup3d {
 #[component(clone_behavior = Ignore)]
 pub(crate) struct LodCulled3d;
 
-#[derive(Clone, Component)]
+/// Tracks the active replacement and preserves the authored draw while switching LODs.
+#[derive(Clone, Default, Component)]
 #[component(clone_behavior = Ignore)]
-struct LodState {
-    index: usize,
+pub struct LodState {
+    index: Option<usize>,
     mesh: Option<Replacement<Mesh3d>>,
     material: Option<Replacement<StandardMaterial>>,
 }
@@ -109,7 +92,7 @@ struct Replacement<T> {
 enum Selection {
     Authored,
     Culled,
-    Level(usize, LodLevel3d),
+    Level(usize),
 }
 
 type Cameras = QueryState<(
@@ -122,14 +105,23 @@ type LodEntities = QueryState<
     (
         Entity,
         Option<Ref<'static, LodGroup3d>>,
+        Option<Ref<'static, LodGroup3dHandles>>,
         Option<&'static GlobalTransform3d>,
         Option<&'static LodState>,
         Has<LodCulled3d>,
     ),
-    Or<(With<LodGroup3d>, With<LodState>, With<LodCulled3d>)>,
+    Or<(
+        With<LodGroup3d>,
+        With<LodState>,
+        With<LodCulled3d>,
+        With<LodGroup3dHandles>,
+    )>,
 >;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    let _ = app
+        .world_mut()?
+        .try_register_required_components::<LodGroup3d, LodState>();
     app.init_resource::<Assets<StandardMaterial>>()?
         .add_systems(
             CoreStage::Extract,
@@ -168,25 +160,46 @@ fn update_lod_groups(
     }
     let camera = primary_camera_position(world, cameras);
     pending.extend(
-        groups.filter_map(|(entity, group, transform, state, culled)| {
+        groups.filter_map(|(entity, group, handles, transform, state, culled)| {
+            let has_group = group.is_some();
             let selection = match (camera, group, transform) {
                 (Some(camera), Some(group), Some(transform))
                     if transform.translation().is_finite() =>
                 {
-                    let previous = if group.is_changed() {
+                    let len = handles
+                        .as_ref()
+                        .map_or(group.levels.len(), |handles| handles.0.len());
+                    let previous = if group.is_changed()
+                        || handles.as_ref().is_some_and(|handles| handles.is_changed())
+                    {
                         None
                     } else if culled {
-                        Some(group.levels.len())
+                        Some(len)
                     } else {
-                        state.map(|state| state.index)
+                        state.and_then(|state| state.index)
                     };
-                    group.select(camera.distance(transform.translation()), previous)
+                    select(
+                        camera.distance(transform.translation()),
+                        previous,
+                        group.hysteresis,
+                        len,
+                        |index| {
+                            handles.as_ref().map_or_else(
+                                || group.levels[index].max_distance,
+                                |handles| handles.0[index].max_distance,
+                            )
+                        },
+                    )
                 }
                 _ => Selection::Authored,
             };
             match selection {
-                Selection::Authored if state.is_none() && !culled => None,
-                Selection::Culled if culled => None,
+                Selection::Authored
+                    if state.is_some_and(|state| state.index.is_none()) && !culled && has_group =>
+                {
+                    None
+                }
+                Selection::Culled if culled && state.is_some() => None,
                 selection => Some((entity, selection)),
             }
         }),
@@ -196,51 +209,71 @@ fn update_lod_groups(
         let Ok(mut instance) = world.get_entity_mut(entity) else {
             continue;
         };
+        if instance.get::<LodGroup3d>().is_some() {
+            instance.insert_if_new(LodState::default());
+        }
         match selection {
             Selection::Authored => restore_authored(&mut instance),
             Selection::Culled => {
                 instance.insert(LodCulled3d);
             }
-            Selection::Level(index, level) => {
-                instance.remove::<LodCulled3d>();
-                apply_level(world, entity, index, level);
-            }
+            Selection::Level(index) => apply_level(world, entity, index),
         }
     }
 }
 
-fn apply_level(world: &mut World, entity: Entity, index: usize, level: LodLevel3d) {
-    let material = if let Some(handle) = level.material {
-        let Some(material) = world
-            .get_resource::<Assets<StandardMaterial>>()
-            .and_then(|assets| assets.get(handle))
-        else {
-            return;
+fn level_assets(
+    world: &mut World,
+    entity: Entity,
+    index: usize,
+) -> Option<(Mesh3d, Option<StandardMaterial>)> {
+    if let Some(handles) = world.get::<LodGroup3dHandles>(entity) {
+        let level = *handles.0.get(index)?;
+        let material = match level.material {
+            Some(handle) => Some(
+                world
+                    .get_resource::<Assets<StandardMaterial>>()?
+                    .get(handle)?
+                    .clone(),
+            ),
+            None => None,
         };
-        Some(material.clone())
-    } else {
-        None
+        return Some((Mesh3d(share(world, level.mesh).ok()?), material));
+    }
+    let level = *world.get::<LodGroup3d>(entity)?.levels.get(index)?;
+    let handle = resident_handle::<MeshAsset>(world, level.mesh)?;
+    let mesh = Mesh3d(share(world, handle).ok()?);
+    let material = match level.material {
+        Some(reference) => {
+            let handle = resident_handle::<Material3dAsset>(world, reference)?;
+            let material = share(world, handle).ok()?;
+            for (image, _) in material.dependencies() {
+                resident_handle::<ImageAsset>(world, image);
+            }
+            Some(StandardMaterial(material))
+        }
+        None => None,
     };
-    let Ok(mesh) = share(world, level.mesh) else {
+    Some((mesh, material))
+}
+
+fn apply_level(world: &mut World, entity: Entity, index: usize) {
+    let Some((mesh, material)) = level_assets(world, entity, index) else {
         return;
     };
     let Ok(mut entity) = world.get_entity_mut(entity) else {
         return;
     };
-    let mut state = entity.get::<LodState>().cloned().unwrap_or(LodState {
-        index,
-        mesh: None,
-        material: None,
+    entity.remove::<LodCulled3d>();
+    let mut state = entity.get::<LodState>().cloned().unwrap_or_default();
+    let mesh_changed = apply_replacement(&mut entity, &mut state.mesh, Some(mesh), |a, b| {
+        Arc::ptr_eq(&a.0, &b.0)
     });
-    let mesh_changed =
-        apply_replacement(&mut entity, &mut state.mesh, Some(Mesh3d(mesh)), |a, b| {
-            Arc::ptr_eq(&a.0, &b.0)
-        });
     let material_changed = apply_replacement(&mut entity, &mut state.material, material, |a, b| {
         Arc::ptr_eq(&a.0, &b.0)
     });
-    if mesh_changed || material_changed || state.index != index {
-        state.index = index;
+    if mesh_changed || material_changed || state.index != Some(index) {
+        state.index = Some(index);
         entity.insert(state);
     }
 }
@@ -254,6 +287,11 @@ fn restore_authored(entity: &mut EntityWorldMut<'_>) {
         apply_replacement(entity, &mut state.material, None, |a, b| {
             Arc::ptr_eq(&a.0, &b.0)
         });
+    }
+    if entity.contains::<LodGroup3d>() {
+        entity.insert(LodState::default());
+    } else {
+        entity.remove::<LodGroup3dHandles>();
     }
 }
 

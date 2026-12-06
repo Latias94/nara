@@ -303,9 +303,13 @@ fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
         bus: AudioBusId::BGM,
         autoplay: false,
         paused: true,
-        ..AudioStreamPlayer::new(opus())
+        ..AudioStreamPlayer::default()
     };
-    let entity = app.world_mut().unwrap().spawn(player.clone()).id();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((player.clone(), AudioStreamPlayback::with_stream(opus())))
+        .id();
     let state = |app: &App| {
         app.world()
             .get::<AudioStreamPlayback>(entity)
@@ -385,15 +389,15 @@ fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
     app.step_fixed(millis(1)).unwrap();
     assert_eq!(meter(&app), AudioBusMeter::default());
 
-    app.world_mut()
-        .unwrap()
-        .entity_mut(entity)
-        .insert(AudioStreamPlayer {
+    app.world_mut().unwrap().entity_mut(entity).insert((
+        AudioStreamPlayer {
             autoplay: true,
             looping: true,
             paused: false,
             ..player
-        });
+        },
+        AudioStreamPlayback::with_stream(opus()),
+    ));
     step_until(&mut app, |app| meter(app).peak_left > 0.17);
     app.world_mut().unwrap().despawn(entity);
     app.step_fixed(millis(1)).unwrap();
@@ -407,10 +411,13 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn(AudioStreamPlayer {
-            bus: AudioBusId::new("missing"),
-            ..AudioStreamPlayer::new(opus())
-        })
+        .spawn((
+            AudioStreamPlayer {
+                bus: AudioBusId::new("missing"),
+                ..AudioStreamPlayer::default()
+            },
+            AudioStreamPlayback::with_stream(opus()),
+        ))
         .id();
     app.step_fixed(millis(1)).unwrap();
     let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();

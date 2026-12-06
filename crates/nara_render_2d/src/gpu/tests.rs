@@ -13,7 +13,9 @@ use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 use crate::{
     Camera2d, Camera2dPlugin, Trail2d,
-    lighting::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d},
+    lighting::{
+        LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
+    },
     material::AlphaMode2d,
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
@@ -38,9 +40,9 @@ fn scene_lights_cast_shadows_and_reuse_gpu_resources() {
     .unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<RenderImageTargets>().insert(image);
-    world.insert_resource(Lighting2d {
+    world.insert_resource(LightingDefaults2d(Lighting2d {
         ambient: Color::rgb(0.08, 0.08, 0.08),
-    });
+    }));
     world.spawn((
         Camera2d {
             target: RenderTarget::Image(image.image()),
@@ -121,9 +123,9 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
     .unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<RenderImageTargets>().insert(image);
-    world.insert_resource(Lighting2d {
+    world.insert_resource(LightingDefaults2d(Lighting2d {
         ambient: Color::rgb(0.1, 0.1, 0.1),
-    });
+    }));
     world.spawn(
         Camera2d::default()
             .with_target(RenderTarget::Image(image.image()))
@@ -163,13 +165,15 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
             .with_alpha_mode(AlphaMode2d::Additive),
         Transform2d::from_xy(-4.0, -2.5),
     ));
-    let mut trail = Trail2d::default();
-    trail.lifetime = 0.9;
-    trail.width_start = 0.85;
-    trail.width_end = 0.05;
-    trail.color_start = Color::rgb(1.0, 0.55, 0.15);
-    trail.color_end = Color::rgba(0.58, 0.14, 0.97, 0.1);
-    trail.layer = 4;
+    let trail = Trail2d {
+        lifetime: 0.9,
+        width_start: 0.85,
+        width_end: 0.05,
+        color_start: Color::rgb(1.0, 0.55, 0.15),
+        color_end: Color::rgba(0.58, 0.14, 0.97, 0.1),
+        layer: 4,
+        ..Trail2d::default()
+    };
     let trail = world
         .spawn((trail, Unlit2d, Transform2d::from_xy(2.25, -3.65)))
         .id();

@@ -2,13 +2,52 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
-    ComponentCapability, ComponentFieldPath, ComponentFieldPathError, ComponentFieldSchema,
-    ComponentNumericDomain, ComponentRegistryError, ComponentSchema, ComponentSchemaCatalog,
-    ComponentSchemaVersion, ComponentTypeId, ComponentValue, ComponentValueShape,
+    BitmaskPatch, ComponentCapability, ComponentCodecError, ComponentFieldPath,
+    ComponentFieldPathError, ComponentFieldSchema, ComponentNumericDomain, ComponentRegistryError,
+    ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
+    ComponentValue, ComponentValueShape, SetPatch,
 };
 use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity, prefab::ExpandedScene};
 
-use crate::{EditorError, EditorSession, value_draft};
+use crate::{EditorCommand, EditorError, EditorSession, value_draft};
+
+/// An incremental edit evaluated against each target's current authored value.
+#[derive(Debug, Clone)]
+pub enum InspectorPatch {
+    Bitmask(BitmaskPatch),
+    Set(SetPatch),
+}
+
+impl InspectorPatch {
+    fn accepts(&self, shape: &ComponentValueShape) -> bool {
+        matches!(
+            (self, shape),
+            (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
+                | (Self::Set(_), ComponentValueShape::Set { .. })
+        )
+    }
+
+    pub(crate) fn apply(
+        &self,
+        current: &ComponentValue,
+        field: &ComponentFieldSchema,
+    ) -> Result<ComponentValue, ComponentCodecError> {
+        match (self, field.shape(), current) {
+            (
+                Self::Bitmask(patch),
+                ComponentValueShape::Bitmask { bits, .. },
+                ComponentValue::U64(mask),
+            ) => patch.apply(*mask, *bits).map(ComponentValue::U64),
+            (Self::Set(patch), ComponentValueShape::Set { .. }, _) => {
+                patch.apply(current, field.shape())
+            }
+            _ => Err(ComponentCodecError::invalid_field(
+                field.path().to_string(),
+                "a value matching the patch shape",
+            )),
+        }
+    }
+}
 
 /// Owns the engine and last successfully discovered project schemas.
 #[derive(Clone, Default)]
@@ -20,19 +59,24 @@ impl EditorRegistry {
     pub fn new(
         engine: impl IntoIterator<Item = ComponentSchema>,
         project: ComponentSchemaCatalog,
-    ) -> Result<Self, ComponentRegistryError> {
+    ) -> Result<Self, EditorRegistryError> {
         let engine = ComponentSchemaCatalog::from_components(engine)?;
         let mut schemas: BTreeMap<_, _> = engine
             .components()
             .iter()
             .map(|schema| (schema.id().clone(), schema.clone()))
             .collect();
-        for schema in project.components() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let subsystem = nara_project::workflow::builtin_subsystem_schemas()?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let subsystem = nara_render_data::builtin_render_data_schemas()?;
+        let subsystem = ComponentSchemaCatalog::from_components(subsystem)?;
+        for schema in subsystem.components().iter().chain(project.components()) {
             match schemas.get(schema.id()) {
                 Some(built_in) if built_in != schema => {
-                    return Err(ComponentRegistryError::DuplicateComponentId(
-                        schema.id().clone(),
-                    ));
+                    return Err(
+                        ComponentRegistryError::DuplicateComponentId(schema.id().clone()).into(),
+                    );
                 }
                 Some(_) => {}
                 None => {
@@ -62,6 +106,14 @@ impl EditorRegistry {
             .filter(|schema| schema.has_capability(ComponentCapability::Edit))
             .ok_or_else(|| EditorError::ReadOnlyComponent(id.clone()))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EditorRegistryError {
+    #[error(transparent)]
+    Codec(#[from] ComponentCodecError),
+    #[error(transparent)]
+    Catalog(#[from] ComponentRegistryError),
 }
 
 fn find<'a>(
@@ -202,6 +254,26 @@ pub struct InspectorField {
     pub state: InspectorFieldState,
 }
 
+impl InspectorField {
+    /// Returns project labels for this field's declared registry and bit width.
+    pub fn bitmask_labels<'a>(
+        &self,
+        manifest: &'a nara_project::ProjectManifest,
+    ) -> impl Iterator<Item = (u8, &'a str)> {
+        let (bits, labels) = match self.schema.shape() {
+            ComponentValueShape::Bitmask {
+                bits,
+                registry: Some(registry),
+            } => (*bits, manifest.bitmasks.get(registry)),
+            _ => (0, None),
+        };
+        labels
+            .into_iter()
+            .flat_map(|labels| labels.iter())
+            .filter(move |(bit, _)| *bit < bits)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InspectorComponent {
     pub id: ComponentTypeId,
@@ -262,6 +334,47 @@ impl InspectorModel {
 
     pub fn all_components(&self) -> impl Iterator<Item = &InspectorComponent> {
         self.components.iter().chain(&self.partial_components)
+    }
+
+    /// Creates one edit for all selected targets, including mixed values.
+    pub fn patch_field(
+        &self,
+        component: &ComponentTypeId,
+        path: &ComponentFieldPath,
+        patch: InspectorPatch,
+    ) -> Result<EditorCommand, EditorError> {
+        let field = self
+            .components
+            .iter()
+            .find(|entry| &entry.id == component)
+            .and_then(|entry| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|field| field.schema.path() == path)
+            })
+            .filter(|field| {
+                field.editable
+                    && field
+                        .state
+                        .targets
+                        .iter()
+                        .all(|target| target.persistent_value.is_some())
+            })
+            .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))?;
+        if !patch.accepts(field.schema.shape()) {
+            return Err(ComponentCodecError::invalid_field(
+                path.to_string(),
+                "a field matching the patch shape",
+            )
+            .into());
+        }
+        Ok(EditorCommand::PatchField {
+            entities: self.targets.clone(),
+            component: component.clone(),
+            path: path.clone(),
+            patch,
+        })
     }
 
     fn build(
@@ -471,7 +584,12 @@ fn inspect_field(
         Some(InspectorAccessReason::ComponentNotEditable)
     } else if !field.has_capability(ComponentCapability::Edit) {
         Some(InspectorAccessReason::FieldNotEditable)
-    } else if !value_draft::supported(field.shape()) {
+    } else if !value_draft::supported(field.shape())
+        && !matches!(
+            field.shape(),
+            ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
+        )
+    {
         Some(InspectorAccessReason::UnsupportedDraft)
     } else {
         None

@@ -1,0 +1,621 @@
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "scene-cook",
+    feature = "presentation-2d",
+    feature = "presentation-ui",
+    feature = "render-3d",
+    feature = "physics-2d",
+    feature = "physics-3d",
+    feature = "audio",
+))]
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use nara::{
+    asset::{
+        AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+        cooked::NpakArchive,
+        model::MeshAsset,
+        source::{MemoryAssetSource, asset_id_path},
+    },
+    audio::PlaybackState,
+    prelude::*,
+    reflect::{
+        BitmaskPatch, ComponentFieldPath, ComponentSchema, ComponentSchemaCatalog, ComponentTypeId,
+        ComponentValue, SchemaHash, SetPatch, component_registry,
+    },
+    render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
+    scene::{
+        authoring::{SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas},
+        cook::cook_scene,
+    },
+    ui::{Ui, UiSurfaceMode},
+};
+use nara_editor_core::{
+    AggregateState, EditorCommand, EditorDocument, EditorRegistry, EditorSession, InspectorModel,
+    InspectorPatch,
+};
+use nara_project::{
+    ProjectManifest,
+    play::ProjectTrust,
+    workflow::{builtin_subsystem_schemas, delivery::cook_project},
+};
+
+const SCENE: &str = "ab700000-6231-7000-8000-000000000001";
+const LEFT: &str = "ab700000-6231-7000-8000-000000000002";
+const RIGHT: &str = "ab700000-6231-7000-8000-000000000003";
+const PANEL: &str = "ab700000-6231-7000-8000-000000000004";
+const MUSIC: &str = "ab700000-6231-7000-8000-000000000005";
+const MESH: &str = "ab700000-6231-7000-8000-000000000006";
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::headless()).unwrap();
+    app.add_plugins((
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        CameraRig2dPlugin,
+        nara::render_core::image::ImagePreparePlugin,
+        SpriteRenderPlugin,
+    ))
+    .unwrap();
+    register_render_data_schemas(&mut app).unwrap();
+    app
+}
+
+fn registry() -> EditorRegistry {
+    EditorRegistry::new(
+        builtin_component_schemas().unwrap(),
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap()
+}
+
+fn new_schemas() -> Vec<ComponentSchema> {
+    let mut schemas = builtin_subsystem_schemas().unwrap();
+    schemas.push(Tags::type_schema().unwrap());
+    schemas
+}
+
+#[test]
+fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
+    fn check<T: Default + Schema>(
+        catalog: &ComponentSchemaCatalog,
+        runtime: &ComponentSchemaCatalog,
+    ) {
+        let direct = T::type_schema().unwrap();
+        let normalized = ComponentSchemaCatalog::from_components([direct.clone()]).unwrap();
+        let schema = &normalized.components()[0];
+        let installed = |catalog: &ComponentSchemaCatalog| {
+            catalog
+                .components()
+                .iter()
+                .find(|entry| entry.id() == schema.id())
+                .cloned()
+        };
+        assert_eq!(installed(catalog).as_ref(), Some(schema), "{}", schema.id());
+        assert_eq!(installed(runtime).as_ref(), Some(schema), "{}", schema.id());
+        assert!(schema.supports_postcard(), "{}", schema.id());
+        let hash = schema.postcard_schema_hash();
+        assert_eq!(hash, direct.postcard_schema_hash());
+        assert_eq!(hash, SchemaHash::from_hex(&hash.to_hex()).unwrap());
+        assert_ne!(hash.as_bytes(), &[0; 32]);
+        let native = T::default();
+        let initial = schema.authoring_initial_value().unwrap();
+        assert_eq!(
+            initial,
+            &native.encode_component().unwrap(),
+            "{}",
+            schema.id()
+        );
+        assert_eq!(
+            initial,
+            T::type_schema().unwrap().authoring_initial_value().unwrap()
+        );
+        let bytes = native.encode_postcard().unwrap();
+        assert_eq!(
+            schema.encode_postcard_value(initial).unwrap(),
+            bytes,
+            "{}",
+            schema.id()
+        );
+        assert_eq!(
+            &T::decode_postcard(&bytes)
+                .unwrap()
+                .encode_component()
+                .unwrap(),
+            initial
+        );
+    }
+
+    let app = app();
+    let runtime = component_registry(app.world()).unwrap();
+    let catalog = ComponentSchemaCatalog::from_components(new_schemas()).unwrap();
+    let ids: BTreeSet<_> = catalog
+        .components()
+        .iter()
+        .map(|schema| schema.id().as_str())
+        .collect();
+    macro_rules! check_components {
+        ($($component:ty),+ $(,)?) => {{
+            $(check::<$component>(&catalog, runtime);)+
+            assert_eq!(ids, BTreeSet::from([$(<$component>::COMPONENT_ID),+]));
+        }};
+    }
+    check_components!(
+        RenderLayers,
+        NotShadowCaster,
+        NotShadowReceiver,
+        Unlit2d,
+        Pickable2d,
+        PointLight2d,
+        SpotLight2d,
+        Lighting2d,
+        LightOccluder2d,
+        ParallaxLayer2d,
+        Trail2d,
+        CameraBounds2d,
+        CameraRig2d,
+        CameraShake2d,
+        ParticleEmitter2d,
+        LodGroup3d,
+        Outline3d,
+        ProceduralSky,
+        GtaoSettings,
+        EnvironmentSettings3d,
+        OrbitCamera3d,
+        SpringArm3d,
+        WorldUi3d,
+        AudioStreamPlayer,
+        AudioOcclusion,
+        CollisionGroups2d,
+        PhysicsMaterial2d,
+        Damping2d,
+        GravityScale2d,
+        LockedAxes2d,
+        Ccd2d,
+        Sensor2d,
+        Dominance2d,
+        MassProperties2d,
+        Velocity2d,
+        RigidBody2d,
+        CollisionGroups3d,
+        PhysicsMaterial3d,
+        Damping3d,
+        GravityScale3d,
+        LockedAxes3d,
+        Ccd3d,
+        Dominance3d,
+        MassProperties3d,
+        Velocity3d,
+        Tags,
+    );
+    assert_eq!(ids.len(), 46);
+}
+
+fn project(root: &Path) -> std::path::PathBuf {
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(root.join("nara.toml"), format!("[project]\nname = 'Built-in schemas'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}']\n")).unwrap();
+    write_source(&assets, "example.scene.ron", SCENE, "nara.scene", []);
+    assets
+}
+
+fn write_source(assets: &Path, filename: &str, id: &str, importer: &str, bytes: impl AsRef<[u8]>) {
+    fs::write(assets.join(filename), bytes).unwrap();
+    fs::write(
+        assets.join(format!("{filename}.meta")),
+        format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+    )
+    .unwrap();
+}
+
+fn cooked_source(root: &Path) -> RuntimeAssetSource {
+    let report = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+    let bytes = archive
+        .read_product_kind(
+            AssetProductRef::primary(SCENE.parse().unwrap()),
+            NpakEntryKind::Scene,
+        )
+        .unwrap();
+    assert_eq!(&bytes[..4], b"NSCN");
+    RuntimeAssetSource::from_npak_archive(Arc::new(archive))
+}
+
+fn spawn_scene(app: &mut App, source: RuntimeAssetSource) -> SceneInstanceId {
+    app.set_asset_source(source).unwrap();
+    switch_scene_sync(app.world_mut().unwrap(), SCENE.parse().unwrap()).unwrap()
+}
+
+fn entity(app: &App, instance: SceneInstanceId, id: &str) -> Entity {
+    app.world()
+        .resource::<SceneManager>()
+        .entities(instance)
+        .unwrap()[&id.parse().unwrap()]
+}
+
+#[test]
+fn authored_catalog_cooks_and_attaches_runtime_state_before_the_first_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets = project(temp.path());
+    write_source(
+        &assets,
+        "status.fret",
+        PANEL,
+        "nara.fret",
+        r#"template Status { box id=lamp width=12 height=12; }"#,
+    );
+    write_source(
+        &assets,
+        "music.ogg",
+        MUSIC,
+        "nara.audio",
+        include_bytes!("../reference-game-3d/assets/music-idle.ogg"),
+    );
+
+    let mut document = SceneDocument::new(SCENE.parse().unwrap());
+    let mut row = SceneEntity::new(LEFT.parse().unwrap(), "Authored subsystems");
+    for schema in new_schemas() {
+        let initial = schema.authoring_initial_value().unwrap().clone();
+        row.components.insert(
+            schema.id().clone(),
+            SceneComponent::known(schema.version(), initial),
+        );
+    }
+    let panel = WorldUi3d::from_document(
+        AssetProductRef::primary(PANEL.parse().unwrap()),
+        Vec2::new(2.0, 1.0),
+        WorldUiResolution {
+            width: 192,
+            height: 96,
+        },
+    )
+    .with_template("Status");
+    let audio = AudioStreamPlayer {
+        volume: 0.25,
+        paused: true,
+        ..AudioStreamPlayer::new(MUSIC.parse().unwrap())
+    };
+    let trail = Trail2d {
+        lifetime: 1.25,
+        ..Default::default()
+    };
+    let particles = ParticleEmitter2d::new(ParticleEmitterConfig {
+        burst: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    row.set(&panel).unwrap();
+    row.set(&audio).unwrap();
+    row.set(&trail).unwrap();
+    row.set(&particles).unwrap();
+    document.entities.push(row);
+    let registry = registry();
+    let ron = document
+        .to_ron_with(registry.catalog().components())
+        .unwrap();
+    fs::write(assets.join("example.scene.ron"), ron).unwrap();
+
+    let mut app = app();
+    let instance = spawn_scene(&mut app, cooked_source(temp.path()));
+    let root = entity(&app, instance, LEFT);
+    let world = app.world();
+    assert_eq!(world.get::<Trail2d>(root), Some(&trail));
+    assert_eq!(world.get::<Trail2dState>(root).unwrap().point_count(), 0);
+    assert_eq!(world.get::<ParticleEmitter2d>(root), Some(&particles));
+    assert_eq!(
+        world
+            .get::<ParticleEmitterState2d>(root)
+            .unwrap()
+            .particle_count(),
+        0
+    );
+    assert!(world.get::<CameraTracking2d>(root).is_some());
+    assert!(world.get::<CameraShake2dState>(root).is_some());
+    assert!(world.get::<OrbitCameraState3d>(root).is_some());
+    assert!(world.get::<SpringArmState3d>(root).is_some());
+    assert!(world.get::<LodState>(root).is_some());
+    assert_eq!(world.get::<WorldUi3d>(root), Some(&panel));
+    assert!(world.get::<WorldUiMount>(root).is_some());
+    assert_eq!(
+        world.get::<AudioStreamPlayer>(root).unwrap().clip,
+        audio.clip
+    );
+    assert_eq!(
+        world.get::<AudioStreamPlayback>(root).unwrap().state(),
+        PlaybackState::Idle
+    );
+    assert!(world.get::<Transform2d>(root).is_some());
+    assert!(world.get::<Transform3d>(root).is_some());
+
+    let tick = FixedTime::DEFAULT_TIMESTEP;
+    app.step_fixed(tick).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<ParticleEmitterState2d>(root)
+            .unwrap()
+            .particle_count(),
+        2
+    );
+    let mut playback = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayback>(root)
+        .unwrap();
+    playback.stop();
+    app.step_fixed(tick).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AudioStreamPlayback>(root)
+            .unwrap()
+            .state(),
+        PlaybackState::Stopped
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayback>(root)
+        .unwrap()
+        .play();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.step_fixed(tick).unwrap();
+        let world = app.world();
+        let ui = world.non_send::<Ui>();
+        let playback = world.get::<AudioStreamPlayback>(root).unwrap();
+        assert!(playback.error().is_none(), "{:?}", playback.error());
+        assert!(
+            ui.world_ui_mount_error(root).is_none(),
+            "{:?}",
+            ui.world_ui_mount_error(root)
+        );
+        if let Some(id) = ui.world_ui_id(root)
+            && playback.state() == PlaybackState::Paused
+        {
+            assert!(
+                matches!(ui.surface_mode(id), Some(UiSurfaceMode::WorldSpace3d { size_meters, resolution, .. })
+                if size_meters == panel.size_meters && resolution == Extent2d::new(192, 96).unwrap())
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "world UI or audio clip did not hydrate"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn inspector_patches_mixed_masks_and_tags_through_undo_save_cook_and_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets = project(temp.path());
+    let path = assets.join("example.scene.ron");
+    let registry = registry();
+    let mut source = SceneDocument::new(SCENE.parse().unwrap());
+    for (id, layer, group, filter, tag) in [
+        (LEFT, 63, 31, 0b0100, "left"),
+        (RIGHT, 62, 30, 0b1000, "right"),
+    ] {
+        let mut row = SceneEntity::new(id.parse().unwrap(), tag);
+        row.set(&RenderLayers::from_bits((1 << layer) | 1)).unwrap();
+        row.set(&CollisionGroups2d::new((1 << group) | 1, filter))
+            .unwrap();
+        row.set(&CollisionGroups3d::new((1 << group) | 1, filter))
+            .unwrap();
+        row.set(&Tags::single(tag).with_tag("retired")).unwrap();
+        source.entities.push(row);
+    }
+    let ron = source.to_ron_with(registry.catalog().components()).unwrap();
+    fs::write(&path, ron).unwrap();
+    let mut session = EditorSession::new(
+        EditorDocument::open_with(&path, registry.catalog().components()).unwrap(),
+        registry,
+    );
+    let baseline = session.document().scene().clone();
+    session
+        .selection_mut()
+        .replace([LEFT.parse().unwrap(), RIGHT.parse().unwrap()]);
+    let model = InspectorModel::for_session(&session);
+    let manifest = ProjectManifest::parse_toml("[project]\nname = 'Layers'\nversion = '0.1.0'\n[bitmasks.render_layers]\n63 = 'Backdrop'\n[bitmasks.collision_layers]\n31 = 'Actors'\n").unwrap();
+    let mask = || {
+        InspectorPatch::Bitmask(BitmaskPatch {
+            set: 0b10,
+            clear: 1,
+        })
+    };
+    let mut edits = Vec::new();
+    for (id, name, label) in [
+        (RenderLayers::COMPONENT_ID, None, Some((63, "Backdrop"))),
+        (
+            CollisionGroups2d::COMPONENT_ID,
+            Some("memberships"),
+            Some((31, "Actors")),
+        ),
+        (
+            CollisionGroups3d::COMPONENT_ID,
+            Some("memberships"),
+            Some((31, "Actors")),
+        ),
+        (Tags::COMPONENT_ID, None, None),
+    ] {
+        let id = ComponentTypeId::new(id);
+        let field_path = name
+            .map(|name| name.parse().unwrap())
+            .unwrap_or_else(ComponentFieldPath::empty);
+        let field = model
+            .components
+            .iter()
+            .find(|component| component.id == id)
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.schema.path() == &field_path)
+            .unwrap();
+        assert_eq!(field.state.aggregate, AggregateState::Mixed);
+        assert_eq!(
+            field.bitmask_labels(&manifest).collect::<Vec<_>>(),
+            label.into_iter().collect::<Vec<_>>()
+        );
+        let patch = if id.as_str() == Tags::COMPONENT_ID {
+            InspectorPatch::Set(SetPatch {
+                add: vec![ComponentValue::String("selected".into())],
+                remove: vec![ComponentValue::String("retired".into())],
+            })
+        } else {
+            mask()
+        };
+        edits.push(model.patch_field(&id, &field_path, patch).unwrap());
+    }
+    let invalid = model
+        .patch_field(
+            &ComponentTypeId::new(CollisionGroups2d::COMPONENT_ID),
+            &"memberships".parse().unwrap(),
+            InspectorPatch::Bitmask(BitmaskPatch {
+                set: 1 << 32,
+                clear: 0,
+            }),
+        )
+        .unwrap();
+    assert!(
+        session
+            .apply(EditorCommand::Batch(vec![edits[0].clone(), invalid]))
+            .is_err()
+    );
+    assert_eq!(session.document().scene(), &baseline);
+    assert!(!session.undo().unwrap());
+
+    assert!(session.apply(EditorCommand::Batch(edits)).unwrap());
+    let edited = session.document().scene().clone();
+    assert_ne!(edited, baseline);
+    assert!(session.undo().unwrap());
+    assert_eq!(session.document().scene(), &baseline);
+    assert!(!session.undo().unwrap());
+    assert!(session.redo().unwrap());
+    assert_eq!(session.document().scene(), &edited);
+    session.save().unwrap();
+    assert_eq!(
+        SceneDocument::parse_with(
+            &fs::read_to_string(path).unwrap(),
+            session.registry().catalog().components()
+        )
+        .unwrap(),
+        edited
+    );
+
+    let mut app = app();
+    let instance = spawn_scene(&mut app, cooked_source(temp.path()));
+    for (id, layer, group, filter, tag) in [
+        (LEFT, 63, 31, 0b0100, "left"),
+        (RIGHT, 62, 30, 0b1000, "right"),
+    ] {
+        let root = entity(&app, instance, id);
+        let world = app.world();
+        assert_eq!(
+            world.get::<RenderLayers>(root).unwrap().bits(),
+            (1 << layer) | 2
+        );
+        assert_eq!(
+            world.get::<CollisionGroups2d>(root),
+            Some(&CollisionGroups2d::new((1 << group) | 2, filter))
+        );
+        assert_eq!(
+            world.get::<CollisionGroups3d>(root),
+            Some(&CollisionGroups3d::new((1 << group) | 2, filter))
+        );
+        assert_eq!(
+            world.get::<Tags>(root),
+            Some(&Tags::single(tag).with_tag("selected"))
+        );
+    }
+}
+
+#[test]
+fn cooked_lod_resolves_a_mesh_product_and_restores_the_original_draw() {
+    let mesh_id = MESH.parse().unwrap();
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    let mut row = SceneEntity::new(LEFT.parse().unwrap(), "LOD model");
+    let group = LodGroup3d {
+        levels: vec![LodLevel3d {
+            max_distance: 10.0,
+            mesh: AssetProductRef::primary(mesh_id),
+            material: None,
+        }],
+        hysteresis: 0.5,
+    };
+    row.set(&group).unwrap();
+    scene.entities.push(row);
+    let registry = registry();
+    let schemas = registry.catalog().components();
+    let scene = SceneDocument::parse_with(&scene.to_ron_with(schemas).unwrap(), schemas).unwrap();
+    let cooked = cook_scene(&scene, registry.catalog(), |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    assert_eq!(
+        cooked.asset_dependencies,
+        [AssetProductRef::primary(mesh_id)]
+    );
+    let mesh = |width| {
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X * width, Vec3::Y],
+            vec![0, 1, 2],
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let mut source = MemoryAssetSource::new();
+    let scene_id = SCENE.parse().unwrap();
+    source
+        .insert(&asset_id_path(scene_id), cooked.bytes)
+        .unwrap();
+    source
+        .insert(&asset_id_path(mesh_id), mesh(2.0).encode_cooked().unwrap())
+        .unwrap();
+    let source = RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        source,
+        [
+            (scene_id, NpakEntryKind::Scene),
+            (mesh_id, NpakEntryKind::Mesh),
+        ],
+    );
+    let mut app = app();
+    let instance = spawn_scene(&mut app, source);
+    let root = entity(&app, instance, LEFT);
+    assert_eq!(app.world().get::<LodGroup3d>(root), Some(&group));
+    assert!(app.world().get::<LodState>(root).is_some());
+    let original = Arc::new(mesh(1.0));
+    let world = app.world_mut().unwrap();
+    world.entity_mut(root).insert(Mesh3d(Arc::clone(&original)));
+    world.spawn(Camera3d::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if app.world().get::<Mesh3d>(root).unwrap().0.positions()[1].x == 2.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "LOD mesh product did not hydrate"
+        );
+        std::thread::yield_now();
+    }
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .remove::<LodGroup3d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(Arc::ptr_eq(
+        &app.world().get::<Mesh3d>(root).unwrap().0,
+        &original
+    ));
+    assert!(app.world().get::<LodState>(root).is_none());
+}

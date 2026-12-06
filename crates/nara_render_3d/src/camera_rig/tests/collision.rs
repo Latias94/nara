@@ -3,7 +3,7 @@ use nara_physics3d::{
     RigidBody3d, Sensor3d,
 };
 
-use super::super::SpringArmCollision3d;
+use super::super::{SpringArmCollision3d, SpringArmSweep3d};
 use super::*;
 
 #[test]
@@ -23,10 +23,7 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
     world.spawn((
         Transform3d::from_translation(Vec3::Z * 2.0),
         Collider3d::Sphere { radius: 0.3 },
-        CollisionGroups3d {
-            memberships: 4,
-            filters: 1,
-        },
+        CollisionGroups3d::new(4, 1),
     ));
     let wall = world
         .spawn((
@@ -34,25 +31,20 @@ fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {
             Collider3d::Cuboid {
                 half_extents: Vec3::new(3.0, 3.0, 0.25),
             },
-            CollisionGroups3d {
-                memberships: 2,
-                filters: 1,
-            },
+            CollisionGroups3d::new(2, 1),
         ))
         .id();
-    let mut arm = SpringArmCamera3d::new(player, Vec3::Z * ARM);
+    let mut arm = SpringArm3d::new(Vec3::Z * ARM);
     arm.extension_damping = 2.0;
-    let mut collision = SpringArmCollision3d {
+    arm.collision = Some(SpringArmSweep3d {
         radius: 0.25,
         padding: 0.1,
-        ..Default::default()
-    };
-    collision.filter.groups = Some(CollisionGroups3d {
-        memberships: 1,
-        filters: 2,
     });
-    arm.collision = Some(collision);
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let mut collision = SpringArmCollision3d::default();
+    collision.filter.groups = Some(CollisionGroups3d::new(1, 2));
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(player), collision))
+        .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::Z * 4.4);
 
@@ -109,9 +101,11 @@ fn default_sweep_skips_target_and_descendants_but_hits_the_parent_platform() {
         Transform3d::from_translation(Vec3::Z * 2.0),
         Collider3d::Sphere { radius: 0.25 },
     ));
-    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 8.0);
-    arm.collision = Some(SpringArmCollision3d::default());
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmSweep3d::default());
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::Z * 3.45);
 }
@@ -144,19 +138,25 @@ fn player_subtree_skips_capsule_and_sibling_weapon_but_hits_the_scene_wall() {
             half_extents: Vec3::new(1.0, 1.0, 0.25),
         },
     ));
-    let mut arm = SpringArmCamera3d::new(pivot, Vec3::Z * 8.0);
-    arm.collision = Some(SpringArmCollision3d {
+    let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmSweep3d::default());
+    let collision = SpringArmCollision3d {
         exclude_root: Some(player),
         ..Default::default()
-    });
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    };
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(pivot), collision))
+        .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::Z * 4.45);
 
     // The single-body override makes the weapon solid again.
     let world = app.world_mut().unwrap();
-    let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
-    arm.collision.as_mut().unwrap().filter.exclude = Some(player);
+    world
+        .get_mut::<SpringArmCollision3d>(camera)
+        .unwrap()
+        .filter
+        .exclude = Some(player);
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::Z * 1.45);
 }
@@ -175,12 +175,15 @@ fn unrelated_cyclic_exclusion_root_leaves_target_collidable() {
             Collider3d::Sphere { radius: 0.3 },
         ))
         .id();
-    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 8.0);
-    arm.collision = Some(SpringArmCollision3d {
+    let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
+    arm.collision = Some(SpringArmSweep3d::default());
+    let collision = SpringArmCollision3d {
         exclude_root: Some(root),
         ..Default::default()
-    });
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    };
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target), collision))
+        .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::X * 3.0);
 }
@@ -197,10 +200,12 @@ fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
             half_extents: Vec3::new(0.5, 3.0, 0.25),
         },
     ));
-    let mut arm = SpringArmCamera3d::new(player, Vec3::Z * 8.0);
+    let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
     arm.follow_damping = 1.0;
-    arm.collision = Some(SpringArmCollision3d::default());
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    arm.collision = Some(SpringArmSweep3d::default());
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(player)))
+        .id();
     app.step_fixed(STEP).unwrap();
     app.world_mut()
         .unwrap()
@@ -231,10 +236,12 @@ fn invalid_sweep_keeps_the_last_length_and_recovers_when_repaired() {
             },
         ))
         .id();
-    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 5.0);
+    let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.extension_damping = 0.0;
-    arm.collision = Some(SpringArmCollision3d::default());
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    arm.collision = Some(SpringArmSweep3d::default());
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
     app.step_fixed(STEP).unwrap();
     let shortened = Vec3::Z * 2.45;
     assert_vec(camera_at(&app, camera).translation, shortened);
@@ -242,16 +249,16 @@ fn invalid_sweep_keeps_the_last_length_and_recovers_when_repaired() {
     app.world_mut().unwrap().despawn(wall);
     for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         let world = app.world_mut().unwrap();
-        let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
+        let mut arm = world.get_mut::<SpringArm3d>(camera).unwrap();
         arm.collision.as_mut().unwrap().radius = radius;
         app.step_fixed(STEP).unwrap();
         assert_vec(camera_at(&app, camera).translation, shortened);
     }
     app.world_mut()
         .unwrap()
-        .get_mut::<SpringArmCamera3d>(camera)
+        .get_mut::<SpringArm3d>(camera)
         .unwrap()
-        .collision = Some(SpringArmCollision3d::default());
+        .collision = Some(SpringArmSweep3d::default());
     app.step_fixed(STEP).unwrap();
     assert_vec(camera_at(&app, camera).translation, Vec3::Z * 5.0);
 }
@@ -265,10 +272,12 @@ fn unrepresentable_sphere_bounds_at_a_distant_pivot_do_not_fault_the_rig() {
     let pivot = Vec3::X * 33_554_432.0;
     let offset = Vec3::Z * 5.0;
     let target = world.spawn(Transform3d::from_translation(pivot)).id();
-    let mut arm = SpringArmCamera3d::new(target, offset);
-    let collision = SpringArmCollision3d::default();
+    let mut arm = SpringArm3d::new(offset);
+    let collision = SpringArmSweep3d::default();
     arm.collision = Some(collision);
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
     app.step_fixed(STEP).unwrap();
     let sphere = Collider3d::Sphere {
         radius: collision.radius,
@@ -276,7 +285,7 @@ fn unrepresentable_sphere_bounds_at_a_distant_pivot_do_not_fault_the_rig() {
     let physics = app.world().resource::<PhysicsWorld3d>();
     let start = PhysicsPose3d::new(pivot, Quat::IDENTITY);
     assert_eq!(
-        physics.cast_shape(&sphere, start, offset, collision.filter),
+        physics.cast_shape(&sphere, start, offset, Default::default()),
         Err(PhysicsError::InvalidCollider)
     );
     assert_vec(camera_at(&app, camera).translation, pivot + offset);

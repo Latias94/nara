@@ -27,9 +27,10 @@ pub mod trail;
 
 #[cfg(feature = "runtime")]
 pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
+pub use nara_render_data::{Pickable2d, RenderLayers, Trail2d};
 #[cfg(feature = "sprites")]
-pub use picking::{Pickable2d, PointerPickEvent2d, RayPick2d, pick_2d};
+pub use picking::{PointerPickEvent2d, RayPick2d, pick_2d};
 #[cfg(feature = "picking-input")]
 pub use picking::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
 #[cfg(feature = "sprite-render")]
-pub use trail::Trail2d;
+pub use trail::Trail2dState;

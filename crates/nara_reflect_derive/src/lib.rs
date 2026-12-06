@@ -230,7 +230,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             continue;
         }
         match (args.authoring_initial, &field.initial) {
-            (Some(_), None) => {
+            (Some(_), None) if args.use_default.is_none() => {
                 return Err(Error::new(
                     field.ident.span(),
                     "authoring_initial requires an explicit `initial` literal on every field",
@@ -287,13 +287,16 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         .iter()
         .map(|field| field_schema(field, &support, use_default));
     let authoring_initial = if args.authoring_initial.is_some() {
+        let from_default = persistent_fields
+            .iter()
+            .any(|field| field.initial.is_none());
         let values = persistent_fields.iter().map(|field| {
             let id = &field.id;
             let ty = &field.ty;
-            let initial = field
-                .initial
-                .as_ref()
-                .expect("creation fields were validated");
+            let Some(initial) = &field.initial else {
+                let ident = &field.ident;
+                return quote!((#id, #support::encode_persistent_field(&initial_default.#ident)?));
+            };
             let value = match initial {
                 Expr::Lit(literal) if matches!(literal.lit, Lit::Str(_)) => {
                     quote!(::std::string::String::from(#initial))
@@ -312,7 +315,9 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         } else {
             quote!(#support::ComponentValue::map([#(#values),*]))
         };
-        quote!(.with_authoring_initial_value(#value))
+        let defaults = from_default
+            .then(|| quote!(let initial_default = <Self as ::core::default::Default>::default();));
+        quote!(.with_authoring_initial_value({ #defaults #value }))
     } else {
         TokenStream2::new()
     };

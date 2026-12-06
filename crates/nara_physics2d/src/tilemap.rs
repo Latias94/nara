@@ -99,10 +99,7 @@ pub(super) fn hydrate_tilemap_colliders(
                         .spawn((
                             ChildOf(entity),
                             Transform2d::from_translation(position),
-                            CollisionGroups2d {
-                                memberships,
-                                filters: u32::MAX,
-                            },
+                            CollisionGroups2d::new(memberships, u32::MAX),
                             collider,
                         ))
                         .id()

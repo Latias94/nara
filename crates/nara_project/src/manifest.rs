@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 use nara_core::{AssetId, vfs::AssetPath};
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -21,6 +24,13 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub editor: ProjectEditor,
     pub delivery: Option<ProjectDelivery>,
+    /// Human-readable names for individual bits, keyed by Schema bitmask registry name.
+    #[serde(
+        default,
+        deserialize_with = "bitmask_tables",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub bitmasks: BTreeMap<String, BitmaskLabels>,
     /// Project-wide settings keyed by plugin ID. Each plugin owns its table's schema.
     #[serde(
         default,
@@ -28,6 +38,67 @@ pub struct ProjectManifest {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub plugins: BTreeMap<String, toml::Table>,
+}
+
+/// Labels indexed by bit position in ascending order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmaskLabels(BTreeMap<u8, String>);
+
+impl BitmaskLabels {
+    pub fn iter(&self) -> impl Iterator<Item = (u8, &str)> {
+        self.0.iter().map(|(&bit, label)| (bit, label.as_str()))
+    }
+}
+
+impl serde::Serialize for BitmaskLabels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter().map(|(bit, label)| (bit.to_string(), label)))
+    }
+}
+
+fn bitmask_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BitmaskLabels>, D::Error> {
+    let tables = BTreeMap::<String, BTreeMap<String, String>>::deserialize(deserializer)?;
+    let mut registries = BTreeMap::new();
+    for (registry, labels) in tables {
+        if !is_valid_plugin_id(&registry) {
+            return Err(D::Error::custom(format!(
+                "invalid bitmask registry name {registry:?}"
+            )));
+        }
+        let bits = if registry == "collision_layers" {
+            32
+        } else {
+            64
+        };
+        let mut used_labels = BTreeSet::new();
+        let mut indexed = BTreeMap::new();
+        for (index, label) in labels {
+            let bit = index
+                .parse::<u8>()
+                .ok()
+                .filter(|bit| *bit < bits && bit.to_string() == index)
+                .ok_or_else(|| {
+                    D::Error::custom(format!(
+                        "bitmask {registry:?} index {index:?} must be a decimal bit position in 0..{bits}"
+                    ))
+                })?;
+            if label.trim().is_empty() || label.chars().any(char::is_control) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} index {bit} needs a visible label"
+                )));
+            }
+            if !used_labels.insert(label.trim().to_owned()) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} repeats the label {label:?}"
+                )));
+            }
+            indexed.insert(bit, label);
+        }
+        registries.insert(registry, BitmaskLabels(indexed));
+    }
+    Ok(registries)
 }
 
 impl ProjectManifest {
@@ -266,6 +337,48 @@ mod tests {
     use super::*;
 
     const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
+
+    #[test]
+    fn named_bitmasks_validate_indices_and_have_independent_label_namespaces() {
+        let source = format!(
+            "{PROJECT}[bitmasks.render_layers]\n63 = 'Actors'\n0 = 'Default'\n[bitmasks.collision_layers]\n31 = 'Actors'\n"
+        );
+        let manifest = ProjectManifest::parse_toml(&source).unwrap();
+        assert_eq!(
+            manifest.bitmasks["render_layers"]
+                .iter()
+                .collect::<Vec<_>>(),
+            [(0, "Default"), (63, "Actors")]
+        );
+        assert_eq!(
+            manifest.bitmasks["collision_layers"]
+                .iter()
+                .collect::<Vec<_>>(),
+            [(31, "Actors")]
+        );
+        assert!(
+            ProjectManifest::parse_toml(PROJECT)
+                .unwrap()
+                .bitmasks
+                .is_empty()
+        );
+
+        for (table, entries) in [
+            ("render_layers", "64 = 'Overflow'"),
+            ("collision_layers", "32 = 'Overflow'"),
+            ("render_layers", "-1 = 'Negative'"),
+            ("render_layers", "0 = 'Default'\n00 = 'Leading zero'"),
+            ("render_layers", "0 = 'Default'\n0 = 'Duplicate bit'"),
+            ("render_layers", "0 = 'Default'\n1 = 'Default'"),
+            ("render_layers", "0 = ' '"),
+        ] {
+            assert!(
+                ProjectManifest::parse_toml(&format!("{PROJECT}[bitmasks.{table}]\n{entries}\n"))
+                    .is_err(),
+                "{table}\n{entries}"
+            );
+        }
+    }
 
     #[test]
     fn manifest_accepts_only_namespaced_plugin_configuration() {

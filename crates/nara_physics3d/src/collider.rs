@@ -3,6 +3,8 @@ use std::sync::Arc;
 use bevy_ecs::component::Component;
 use nara_asset::model::MeshTopology;
 use nara_core::{Affine3A, Mat3, Vec3};
+use nara_physics::CollisionLayerMask;
+use nara_reflect::Schema;
 use nara_scene::{
     components::{MeshCollider3d, MeshColliderMode},
     spatial::Transform3d,
@@ -295,24 +297,36 @@ pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<()
 
 /// Collider layer membership and interaction masks. A pair interacts when both masks agree.
 /// A collider without this component uses [`Self::ALL`].
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.CollisionGroups3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct CollisionGroups3d {
-    pub memberships: u32,
-    pub filters: u32,
+    pub memberships: CollisionLayerMask,
+    pub filters: CollisionLayerMask,
 }
 
 impl CollisionGroups3d {
     /// Participates in and accepts every layer.
-    pub const ALL: Self = Self {
-        memberships: u32::MAX,
-        filters: u32::MAX,
-    };
+    pub const ALL: Self = Self::new(u32::MAX, u32::MAX);
+
+    #[must_use]
+    pub const fn new(memberships: u32, filters: u32) -> Self {
+        Self {
+            memberships: CollisionLayerMask(memberships),
+            filters: CollisionLayerMask(filters),
+        }
+    }
 
     pub(super) fn native(self) -> InteractionGroups {
         InteractionGroups::new(
-            Group::from_bits_retain(self.memberships),
-            Group::from_bits_retain(self.filters),
+            Group::from_bits_retain(self.memberships.0),
+            Group::from_bits_retain(self.filters.0),
             InteractionTestMode::And,
         )
     }
@@ -325,8 +339,15 @@ impl Default for CollisionGroups3d {
 }
 
 /// Finite, nonnegative friction and restitution for a collider.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.PhysicsMaterial3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct PhysicsMaterial3d {
     pub friction: f32,
     pub restitution: f32,

@@ -264,10 +264,7 @@ pub(crate) fn advance_round(
             displacement,
             delta,
             PhysicsQueryFilter2d {
-                groups: Some(CollisionGroups2d {
-                    memberships: COURIER,
-                    filters: WALLS,
-                }),
+                groups: Some(CollisionGroups2d::new(COURIER, WALLS)),
                 ..Default::default()
             },
         )?;

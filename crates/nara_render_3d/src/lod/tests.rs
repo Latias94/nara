@@ -1,7 +1,7 @@
 use nara_asset::allocate_anonymous_handle;
 use nara_core::Color;
 use nara_render_core::{RenderImage2d, RenderTarget};
-use nara_scene::spatial::{ChildOf, Visibility, register_spatial_3d};
+use nara_scene::spatial::{ChildOf, Transform3d, Visibility, register_spatial_3d};
 
 use super::*;
 
@@ -24,20 +24,21 @@ fn extraction_uses_propagated_transforms_and_hysteresis_at_each_boundary() {
     let far = insert_mesh(world, 2.0);
     let group = world
         .spawn((
+            LodGroup3dHandles(vec![
+                LodLevel3dHandles {
+                    max_distance: 20.0,
+                    mesh: far,
+                    material: None,
+                },
+                LodLevel3dHandles {
+                    max_distance: 10.0,
+                    mesh: near,
+                    material: None,
+                },
+            ]),
             LodGroup3d {
-                levels: vec![
-                    LodLevel3d {
-                        max_distance: 20.0,
-                        mesh: far,
-                        material: None,
-                    },
-                    LodLevel3d {
-                        max_distance: 10.0,
-                        mesh: near,
-                        material: None,
-                    },
-                ],
                 hysteresis: 1.0,
+                ..Default::default()
             },
             Transform3d::from_translation(Vec3::X * 40.0),
             Visibility::Inherited,
@@ -95,19 +96,19 @@ fn unavailable_lods_keep_the_current_draw_and_resident_replacements_are_reversib
     let override_material = authored.clone().with_base_color(Color::BLACK).unwrap();
     let entity = world
         .spawn((
+            LodGroup3dHandles(vec![
+                LodLevel3dHandles {
+                    max_distance: 10.0,
+                    mesh: near,
+                    material: Some(material_handle),
+                },
+                LodLevel3dHandles {
+                    max_distance: 20.0,
+                    mesh: far,
+                    material: None,
+                },
+            ]),
             LodGroup3d {
-                levels: vec![
-                    LodLevel3d {
-                        max_distance: 10.0,
-                        mesh: near,
-                        material: Some(material_handle),
-                    },
-                    LodLevel3d {
-                        max_distance: 20.0,
-                        mesh: far,
-                        material: None,
-                    },
-                ],
                 ..Default::default()
             },
             Mesh3d(Arc::new(mesh(0.5))),

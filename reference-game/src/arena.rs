@@ -40,10 +40,7 @@ impl Actor {
             Self::Cell(_) => (CELLS, COURIER),
             Self::Gate => (GATE, COURIER),
         };
-        CollisionGroups2d {
-            memberships,
-            filters,
-        }
+        CollisionGroups2d::new(memberships, filters)
     }
 }
 
@@ -283,13 +280,7 @@ impl ArenaPlan {
                     entity.insert((collider, body, Sensor2d));
                 }
             } else if let Some(collider) = row.collider {
-                entity.insert((
-                    collider,
-                    CollisionGroups2d {
-                        memberships: WALLS,
-                        filters: COURIER,
-                    },
-                ));
+                entity.insert((collider, CollisionGroups2d::new(WALLS, COURIER)));
             }
         }
         (self.arena, self.rules)

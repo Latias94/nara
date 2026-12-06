@@ -184,9 +184,9 @@ pub mod prelude {
     pub use nara_audio::{
         AttenuationModel, AudioAttenuation, AudioBusId, AudioClip, AudioClipBank, AudioClipSource,
         AudioClockMode, AudioCone3d, AudioFinished, AudioListener, AudioListener3d, AudioMixer,
-        AudioOcclusion, AudioPlayback, AudioPlayer, AudioStream, AudioStreamPlayer,
-        AudioStreamSettings, BusDucking, OneShotOptions, SpatialAudio, SpatialAudio3d,
-        StreamPlayback,
+        AudioOcclusion, AudioPlayback, AudioPlayer, AudioStream, AudioStreamPlayback,
+        AudioStreamPlayer, AudioStreamSettings, BusDucking, OneShotOptions, SpatialAudio,
+        SpatialAudio3d, StreamPlayback, builtin_audio_schemas,
     };
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
@@ -224,10 +224,12 @@ pub mod prelude {
         PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
         PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement,
         PointProjection2d, RigidBody2d, Sensor2d, Teleport2d, TopDownCharacter, Velocity2d,
+        builtin_physics2d_schemas,
     };
     #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::{
-        CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+        CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
+        SensorEvent,
     };
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{
@@ -239,28 +241,29 @@ pub mod prelude {
         ExternalImpulseAtPoint3d, GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d,
         MassProperties3d, Physics3dPlugin, Physics3dSet, PhysicsMaterial3d, PhysicsPose3d,
         PhysicsQueryFilter3d, PhysicsWorld3d, PointProjection3d, RigidBody3d, Sensor3d, Sleeping3d,
-        Teleport3d, Velocity3d,
+        Teleport3d, Velocity3d, builtin_physics3d_schemas,
     };
     #[cfg(all(feature = "physics-3d", not(feature = "physics-2d")))]
     pub use nara_physics3d::{
-        CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+        CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
+        SensorEvent,
     };
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue};
-    #[cfg(feature = "presentation-2d")]
-    pub use nara_render_2d::Trail2d;
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::camera::{
-        CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, ParallaxLayer2d,
+        CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, CameraShake2dState,
+        CameraTarget2d, ParallaxLayer2d,
     };
     #[cfg(feature = "presentation-2d")]
     pub use nara_render_2d::lighting::{
-        LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d,
+        LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
     };
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::particles::{
-        EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin,
+        EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
+        ParticleEmitterState2d, ParticlePlugin,
     };
     #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
     pub use nara_render_2d::sprite::SpriteSourceHydrationPlugin;
@@ -276,6 +279,8 @@ pub mod prelude {
         Camera2d, Camera2dPlugin, Pickable2d, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
         pick_2d,
     };
+    #[cfg(feature = "presentation-2d")]
+    pub use nara_render_2d::{Trail2d, Trail2dState};
     #[cfg(all(
         feature = "render-3d",
         feature = "runtime-input",
@@ -292,17 +297,18 @@ pub mod prelude {
     pub use nara_render_3d::{
         AmbientLight, BaseColorRenderImage, Camera3d, CameraShading3d, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings, LodGroup3d,
-        LodLevel3d, Material3d, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations,
-        ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MsaaSamples,
-        NotShadowCaster, NotShadowReceiver, Outline3d, PointLight, ProceduralSky, Projection3d,
-        ReflectionProbe3d, Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
+        LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState, Material3d, Mesh3d,
+        MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
+        ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
+        OrbitCamera3d, Outline3d, PointLight, ProceduralSky, Projection3d, ReflectionProbe3d,
+        Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
-        Skybox, SpotLight, StandardMaterial,
+        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial,
     };
     #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
     pub use nara_render_3d::{
-        CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, Pickable3d, PointerPickEvent3d, RayPick3d,
-        RayPick3dPlugin, SpringArmCamera3d,
+        CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, OrbitCameraState3d, Pickable3d,
+        PointerPickEvent3d, RayPick3d, RayPick3dPlugin, SpringArmState3d,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -329,6 +335,8 @@ pub mod prelude {
         Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
         RenderTarget, RenderTargetDependency,
     };
+    #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+    pub use nara_render_data::register_render_data_schemas;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",
@@ -336,7 +344,7 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_data::RenderLayers;
+    pub use nara_render_data::{AlphaMode2d, RenderLayers, builtin_render_data_schemas};
     pub use nara_scene::spatial::{
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
         Transform2d, Visibility,
@@ -371,22 +379,12 @@ pub mod prelude {
         ))
     ))]
     pub use nara_ui::Extent2d;
-    #[cfg(all(
-        feature = "runtime-ui",
-        not(any(
-            feature = "runtime-2d",
-            feature = "render-3d",
-            feature = "presentation-ui",
-            feature = "render-wgpu"
-        ))
-    ))]
-    pub use nara_ui::RenderLayers;
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::UiDebugHudPlugin;
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
         Ui, UiActionEvent, UiDocument, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUi3d,
-        WorldUiBillboard, WorldUiSource, binding::UiBindable,
+        WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource, binding::UiBindable,
     };
     #[cfg(feature = "presentation-ui")]
     pub use nara_ui::{UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState};

@@ -316,6 +316,7 @@ impl Visibility {
 /// Built-in metadata with complete creation values for a source document inspector.
 pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     Ok(vec![
+        crate::Tags::type_schema()?,
         schema_with_initial::<Transform2d>()?,
         schema_with_initial::<Transform3d>()?,
         schema_with_initial::<MorphWeights3d>()?,

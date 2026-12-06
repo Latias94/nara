@@ -142,6 +142,21 @@ fn despawn_virtual(time: Res<VirtualTime>, mut lifetimes: Lifetimes) {
 
 /// Lightweight set of string tags attached to an entity for gameplay grouping and queries.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "authoring", feature = "cooked"),
+    derive(nara_reflect::Schema)
+)]
+#[cfg_attr(
+    any(feature = "authoring", feature = "cooked"),
+    schema(
+        id = "nara.Tags",
+        version = 1,
+        group = "Gameplay",
+        transparent,
+        default,
+        authoring_initial
+    )
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Tags(BTreeSet<String>);
 

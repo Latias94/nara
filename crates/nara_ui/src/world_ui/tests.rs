@@ -15,7 +15,7 @@ fn app() -> App {
     app
 }
 
-fn mount(app: &mut App) -> (UiId, WorldUi3d) {
+fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
     let document = UiDocument::new(
         parse_blueprint("template Panel { button width=40 height=40; }").unwrap(),
         "Panel",
@@ -29,7 +29,7 @@ fn mount(app: &mut App) -> (UiId, WorldUi3d) {
     );
     (
         id,
-        WorldUi3d::from_ui_id(id, Vec2::new(1.0, 0.5), Extent2d::new(100, 50).unwrap()),
+        WorldUiMount::from_ui_id(id, Vec2::new(1.0, 0.5), Extent2d::new(100, 50).unwrap()),
     )
 }
 
@@ -124,8 +124,8 @@ fn billboards_follow_the_current_primary_camera_and_keep_position_and_scale() {
     let mut app = app();
     let (sphere, mut spherical) = mount(&mut app);
     let (cylinder, mut cylindrical) = mount(&mut app);
-    spherical.billboard = WorldUiBillboard::Spherical;
-    cylindrical.billboard = WorldUiBillboard::CylindricalY;
+    spherical.0.billboard = WorldUiBillboard::Spherical;
+    cylindrical.0.billboard = WorldUiBillboard::CylindricalY;
     let transform = Transform3d {
         translation: Vec3::X,
         scale: Vec3::new(2.0, 3.0, 1.0),

@@ -9,7 +9,10 @@ use nara_ecs::{
 };
 use nara_render_core::{ExtractedView, ViewMapping2d};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, Transform2d};
+pub use nara_render_data::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
+#[cfg(test)]
+use nara_scene::spatial::Transform2d;
+use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use crate::camera::CameraLayers2d;
 
@@ -17,193 +20,61 @@ pub(crate) const MAX_LIGHTS: usize = 16;
 pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 32;
 const MAX_HDR_CHANNEL: f32 = 65_504.0;
 
-/// Keeps an entity's 2D draw colors independent of ambient light, local lights, and shadows.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component)]
-pub struct Unlit2d;
+/// Global fallback when a view has no authored [`Lighting2d`].
+#[derive(Debug, Default, Clone, Copy, Resource)]
+pub struct LightingDefaults2d(pub Lighting2d);
 
-/// An omnidirectional light centered on the entity's propagated 2D position.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform2d)]
-pub struct PointLight2d {
-    /// Linear RGB tint. The alpha channel is ignored.
-    pub color: Color,
-    /// Nonnegative multiplier applied to the light's color.
-    pub intensity: f32,
-    /// Positive world-space radius, independent of the entity's scale.
-    pub radius: f32,
-}
-
-impl Default for PointLight2d {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 1.0,
-            radius: 128.0,
-        }
+fn capture_point(light: &PointLight2d, position: Vec2) -> Option<ExtractedPointLight2d> {
+    if !position.is_finite()
+        || !light.radius.is_finite()
+        || light.radius <= 0.0
+        || !light.intensity.is_finite()
+        || light.intensity <= 0.0
+    {
+        return None;
     }
+    let radiance =
+        (nonnegative_rgb(light.color)? * light.intensity).min(Vec3::splat(MAX_HDR_CHANNEL));
+    (radiance != Vec3::ZERO).then_some(ExtractedPointLight2d {
+        position,
+        radius: light.radius,
+        radiance,
+    })
 }
 
-impl PointLight2d {
-    fn capture(self, position: Vec2) -> Option<ExtractedPointLight2d> {
-        if !position.is_finite()
-            || !self.radius.is_finite()
-            || self.radius <= 0.0
-            || !self.intensity.is_finite()
-            || self.intensity <= 0.0
-        {
-            return None;
-        }
-        let radiance =
-            (nonnegative_rgb(self.color)? * self.intensity).min(Vec3::splat(MAX_HDR_CHANNEL));
-        (radiance != Vec3::ZERO).then_some(ExtractedPointLight2d {
-            position,
-            radius: self.radius,
-            radiance,
-        })
+fn capture_spot(spot: &SpotLight2d, transform: &GlobalTransform2d) -> Option<ExtractedSpotLight2d> {
+    let direction = spot.world_direction(transform)?;
+    let light = capture_point(
+        &PointLight2d {
+            color: spot.color,
+            intensity: spot.intensity,
+            radius: spot.radius,
+        },
+        transform.translation(),
+    )?;
+    Some(ExtractedSpotLight2d {
+        light,
+        direction,
+        inner_cos: spot.inner_angle.cos(),
+        outer_cos: spot.outer_angle.cos(),
+    })
+}
+
+fn capture_occluder(
+    blocker: &LightOccluder2d,
+    transform: &GlobalTransform2d,
+) -> Option<ExtractedLightOccluder2d> {
+    if !blocker.half_extents.is_finite() || blocker.half_extents.min_element() <= 0.0 {
+        return None;
     }
-}
-
-/// A cone of light aimed along a local direction, with soft falloff between its half-angles.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform2d)]
-pub struct SpotLight2d {
-    /// Linear RGB tint. The alpha channel is ignored.
-    pub color: Color,
-    pub intensity: f32,
-    /// Positive world-space radius, independent of entity scale.
-    pub radius: f32,
-    /// Inner half-angle in radians, in `0.0..=outer_angle`.
-    pub inner_angle: f32,
-    /// Outer half-angle in radians, greater than zero and at most π.
-    pub outer_angle: f32,
-    /// Local direction, transformed and normalized in world space.
-    pub direction: Vec2,
-    pub enabled: bool,
-}
-
-impl Default for SpotLight2d {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-            intensity: 1.0,
-            radius: 128.0,
-            inner_angle: std::f32::consts::FRAC_PI_6,
-            outer_angle: std::f32::consts::FRAC_PI_4,
-            direction: Vec2::X,
-            enabled: true,
-        }
-    }
-}
-
-impl SpotLight2d {
-    fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
-        if !self.enabled
-            || !(0.0..=std::f32::consts::PI).contains(&self.outer_angle)
-            || self.outer_angle == 0.0
-            || !(0.0..=self.outer_angle).contains(&self.inner_angle)
-        {
-            return None;
-        }
-        let direction = transform
-            .affine()
-            .transform_vector2(self.direction)
-            .as_dvec2();
-        Some(direction.try_normalize()?.as_vec2())
-    }
-
-    fn capture(self, transform: &GlobalTransform2d) -> Option<ExtractedSpotLight2d> {
-        let direction = self.world_direction(transform)?;
-        let light = PointLight2d {
-            color: self.color,
-            intensity: self.intensity,
-            radius: self.radius,
-        }
-        .capture(transform.translation())?;
-        Some(ExtractedSpotLight2d {
-            light,
-            direction,
-            inner_cos: self.inner_angle.cos(),
-            outer_cos: self.outer_angle.cos(),
-        })
-    }
-
-    /// Emits world-space segments for the cone's sides, outer arc, and inner angle.
-    pub fn outline(self, transform: &GlobalTransform2d, mut line: impl FnMut(Vec2, Vec2)) {
-        let Some(direction) = self.world_direction(transform) else {
-            return;
-        };
-        let (origin, radius) = (transform.translation(), self.radius);
-        if !origin.is_finite() || !radius.is_finite() || radius <= 0.0 {
-            return;
-        }
-        let offset = |angle| direction.rotate(Vec2::from_angle(angle)) * radius;
-        let outer = self.outer_angle;
-        let mut previous = origin + offset(-outer);
-        line(origin, previous);
-        const SEGMENTS: usize = 24;
-        for step in 1..=SEGMENTS {
-            let next = origin + offset(outer * (2.0 * step as f32 / SEGMENTS as f32 - 1.0));
-            line(previous, next);
-            previous = next;
-        }
-        line(origin, previous);
-        let inner = self.inner_angle;
-        if inner < outer {
-            line(origin, origin + offset(-inner) * 0.6);
-            if inner > 0.0 {
-                line(origin, origin + offset(inner) * 0.6);
-            }
-        }
-    }
-}
-
-/// A hard shadow blocker centered on the entity's propagated 2D position.
-///
-/// The blocker is the world-space axis-aligned bounding box of the transformed local rectangle.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-#[require(Transform2d)]
-pub struct LightOccluder2d {
-    /// Positive half width and half height in local units.
-    pub half_extents: Vec2,
-}
-
-impl Default for LightOccluder2d {
-    fn default() -> Self {
-        Self {
-            half_extents: Vec2::splat(0.5),
-        }
-    }
-}
-
-impl LightOccluder2d {
-    fn capture(self, transform: &GlobalTransform2d) -> Option<ExtractedLightOccluder2d> {
-        if !self.half_extents.is_finite() || self.half_extents.min_element() <= 0.0 {
-            return None;
-        }
-        let linear = transform.affine().matrix2;
-        let half_extents =
-            linear.x_axis.abs() * self.half_extents.x + linear.y_axis.abs() * self.half_extents.y;
-        let center = transform.translation();
-        let min = center - half_extents;
-        let max = center + half_extents;
-        (min.is_finite() && max.is_finite() && min.cmplt(max).all())
-            .then_some(ExtractedLightOccluder2d { min, max })
-    }
-}
-
-/// Global illumination settings for 2D views.
-#[derive(Debug, Clone, Copy, PartialEq, Resource)]
-pub struct Lighting2d {
-    /// Linear RGB multiplier before local lights are added. White is neutral. Alpha is ignored.
-    pub ambient: Color,
-}
-
-impl Default for Lighting2d {
-    fn default() -> Self {
-        Self {
-            ambient: Color::WHITE,
-        }
-    }
+    let linear = transform.affine().matrix2;
+    let half_extents =
+        linear.x_axis.abs() * blocker.half_extents.x + linear.y_axis.abs() * blocker.half_extents.y;
+    let center = transform.translation();
+    let min = center - half_extents;
+    let max = center + half_extents;
+    (min.is_finite() && max.is_finite() && min.cmplt(max).all())
+        .then_some(ExtractedLightOccluder2d { min, max })
 }
 
 /// A point light captured in world space.
@@ -280,7 +151,8 @@ impl LightingSnapshot2d {
 /// ambient with an empty light list returns `None`.
 #[must_use]
 pub fn capture_lighting_2d(world: &World) -> Option<LightingSnapshot2d> {
-    LightingSources::capture(world).select(None, RenderLayers::DEFAULT)
+    let sources = LightingSources::capture(world);
+    sources.select(None, RenderLayers::DEFAULT, sources.ambient)
 }
 
 /// Captures illumination for a 2D view. Lights sharing its render layers compete for 16 slots,
@@ -345,13 +217,18 @@ impl LightingSources {
         let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
             world.get::<RenderLayers>(entity).copied()
         });
-        self.select(Some(mapping), layers)
+        let ambient = world
+            .get::<Lighting2d>(view.camera_entity)
+            .and_then(|settings| ambient_radiance(settings.ambient))
+            .unwrap_or(self.ambient);
+        self.select(Some(mapping), layers, ambient)
     }
 
     fn select(
         &self,
         mapping: Option<ViewMapping2d>,
         layers: RenderLayers,
+        ambient: Vec3,
     ) -> Option<LightingSnapshot2d> {
         let mut lights = Vec::new();
         for source in self
@@ -369,7 +246,7 @@ impl LightingSources {
                 MAX_LIGHTS,
             );
         }
-        if lights.is_empty() && self.ambient == Vec3::ONE {
+        if lights.is_empty() && ambient == Vec3::ONE {
             return None;
         }
 
@@ -402,7 +279,7 @@ impl LightingSources {
             }
         }
         Some(LightingSnapshot2d(Arc::new(LightingData {
-            ambient: self.ambient,
+            ambient,
             point_lights,
             spot_lights,
             occluders: blockers.into_iter().map(|(_, blocker)| blocker).collect(),
@@ -427,30 +304,24 @@ struct LightingExtractor2d {
 impl LightingExtractor2d {
     fn capture(&mut self, world: &World) -> LightingSources {
         let ambient = world
-            .get_resource::<Lighting2d>()
-            .and_then(|settings| nonnegative_rgb(settings.ambient))
-            .map_or(Vec3::ONE, |rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)));
+            .get_resource::<LightingDefaults2d>()
+            .and_then(|settings| ambient_radiance(settings.0.ambient))
+            .unwrap_or(Vec3::ONE);
         let mut lights = Vec::new();
         lights.extend(capture_sources(
             &mut self.points,
             world,
-            |light, transform| {
-                light
-                    .capture(transform.translation())
-                    .map(LocalLight::Point)
-            },
+            |light, transform| capture_point(light, transform.translation()).map(LocalLight::Point),
         ));
         lights.extend(capture_sources(
             &mut self.spots,
             world,
-            |light, transform| light.capture(transform).map(LocalLight::Spot),
+            |light, transform| capture_spot(light, transform).map(LocalLight::Spot),
         ));
         let occluders = if lights.is_empty() {
             Vec::new()
         } else {
-            capture_sources(&mut self.blockers, world, |blocker, transform| {
-                blocker.capture(transform)
-            })
+            capture_sources(&mut self.blockers, world, capture_occluder)
         };
         LightingSources {
             ambient,
@@ -458,6 +329,10 @@ impl LightingExtractor2d {
             occluders,
         }
     }
+}
+
+fn ambient_radiance(color: Color) -> Option<Vec3> {
+    nonnegative_rgb(color).map(|rgb| rgb.min(Vec3::splat(MAX_HDR_CHANNEL)))
 }
 
 fn capture_sources<C: Component, T>(
@@ -678,9 +553,9 @@ mod tests {
     fn neutral_ambient_hidden_lights_and_invalid_inputs_skip_lighting() {
         let mut world = World::new();
         assert!(capture_lighting_2d(&world).is_none());
-        world.insert_resource(Lighting2d {
+        world.insert_resource(LightingDefaults2d(Lighting2d {
             ambient: Color::rgb(1.0, f32::INFINITY, 0.0),
-        });
+        }));
         let hidden = world
             .spawn((Transform2d::default(), Visibility::Hidden))
             .id();
@@ -697,7 +572,8 @@ mod tests {
         spatial_schedule(&mut world).run(&mut world);
         assert!(capture_lighting_2d(&world).is_none());
 
-        world.resource_mut::<Lighting2d>().ambient = Color::rgba(-1.0, 0.25, 2.0, f32::NAN);
+        world.resource_mut::<LightingDefaults2d>().0.ambient =
+            Color::rgba(-1.0, 0.25, 2.0, f32::NAN);
         let ambient_only = capture_lighting_2d(&world).unwrap();
         assert_eq!(ambient_only.ambient(), Vec3::new(0.0, 0.25, 2.0));
         assert!(ambient_only.point_lights().is_empty());

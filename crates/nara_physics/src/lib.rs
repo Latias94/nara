@@ -130,3 +130,8 @@ fn advance_events(
         sensors.update();
     }
 }
+
+/// The 32 collision layers supported by both physics backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, nara_reflect::SchemaValue)]
+#[schema(bitmask(bits = 32, registry = "collision_layers"))]
+pub struct CollisionLayerMask(pub u32);

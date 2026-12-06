@@ -42,13 +42,18 @@ impl Plugin for Camera2dPlugin {
                 message: error.to_string(),
             }
         })?;
+        super::register_rig_requirements(app)?;
         app.init_resource::<AdditionalViews>()?
             .init_resource::<CameraLayers2d>()?
             .add_systems(
                 CoreStage::Extract,
                 (
                     propagate_spatial.before(RenderExtractSet::AdditionalViews),
-                    (extract_views, parallax::apply.pipe(parallax::publish))
+                    (
+                        super::ensure_rig_state,
+                        extract_views,
+                        parallax::apply.pipe(parallax::publish),
+                    )
                         .chain()
                         .in_set(RenderExtractSet::AdditionalViews)
                         .after(RenderExtractSet::Camera3d),

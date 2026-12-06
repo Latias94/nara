@@ -56,7 +56,7 @@ impl SpriteAnimationSet {
     }
 }
 
-pub(super) fn validate_source_len(len: usize) -> Result<(), SpriteAnimationAssetError> {
+fn validate_source_len(len: usize) -> Result<(), SpriteAnimationAssetError> {
     if len > MAX_SPRITE_ANIMATION_SOURCE_BYTES {
         return Err(SpriteAnimationAssetError::SourceTooLarge);
     }

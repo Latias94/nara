@@ -12,8 +12,9 @@ use nara_reflect::Schema;
     id = "nara.RenderLayers",
     version = 1,
     group = "Rendering",
-    transparent,
-    default
+    bitmask(bits = 64, registry = "render_layers"),
+    default,
+    authoring_initial
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -157,8 +158,11 @@ mod tests {
         };
 
         let schemas = crate::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas.len(), 1);
-        let schema = schemas[0].clone();
+        let schema = schemas
+            .iter()
+            .find(|schema| schema.id().as_str() == RenderLayers::COMPONENT_ID)
+            .unwrap()
+            .clone();
         assert_eq!(schema.id().as_str(), RenderLayers::COMPONENT_ID);
         assert_eq!(
             schema.fields()[0].shape(),

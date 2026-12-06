@@ -78,7 +78,7 @@ mod native {
         GpuContext, GpuFrameResources, WgpuNativeWorkStats, begin_color_pass,
     };
 
-    use crate::lighting::Lighting2d;
+    use crate::lighting::{Lighting2d, LightingDefaults2d};
     use nara_render_core::{
         Color, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
         RenderImagePacket, RenderTarget, ViewLoadOp, build_image_render_frame_packet,
@@ -150,11 +150,11 @@ mod native {
             .each_ref()
             .map(|texture| texture.create_view(&Default::default()));
         let mut world = World::new();
-        world.insert_resource(Lighting2d {
+        world.insert_resource(LightingDefaults2d(Lighting2d {
             ambient: Color::rgb(1.0, 0.25, 1.0),
-        });
+        }));
         let dim_green = capture_lighting_2d(&world).unwrap();
-        world.resource_mut::<Lighting2d>().ambient = Color::rgb(0.0, 1.0, 0.0);
+        world.resource_mut::<LightingDefaults2d>().0.ambient = Color::rgb(0.0, 1.0, 0.0);
         let bright_green = capture_lighting_2d(&world).unwrap();
 
         let mut resources = GpuFrameResources::new(&gpu);

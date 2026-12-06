@@ -62,6 +62,9 @@ impl Plugin for SpriteRenderPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_sprite_material_loader(app)?;
+        let _ = app
+            .world_mut()?
+            .try_register_required_components::<crate::Trail2d, crate::Trail2dState>();
         app.init_resource::<ExtractedSprites>()?;
         app.init_resource::<extract::ExtractedSpriteScratch>()?;
         app.init_resource::<QueuedSpriteItems>()?;

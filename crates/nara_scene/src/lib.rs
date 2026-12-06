@@ -30,6 +30,22 @@ pub use runtime::{
 };
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 
+/// Registers a built-in with the reflection catalog and any installed native scene registry.
+#[cfg(feature = "runtime")]
+pub fn register_builtin_scene_component<T: nara_reflect::Schema>(
+    app: &mut nara_app::App,
+) -> Result<(), Box<SceneError>> {
+    use nara_reflect::RegisterSchema as _;
+
+    if nara_reflect::component_registry(app.world()).is_some() {
+        app.ensure_schema::<T>().map_err(SceneError::from)?;
+    }
+    if app.world().contains_resource::<SceneRegistry>() {
+        app.register_scene_component::<T>().map_err(Box::new)?;
+    }
+    Ok(())
+}
+
 use bevy_ecs::component::Component;
 
 /// A human-readable label for an entity.

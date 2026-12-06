@@ -10,7 +10,7 @@ use nara_ecs::{Entity, Query, Res};
 use nara_render_2d::material::AlphaMode2d;
 use nara_render_2d::particles::{
     EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
-    ParticleEmitterError, ParticlePlugin, ParticleRenderInstance,
+    ParticleEmitterError, ParticleEmitterState2d, ParticlePlugin, ParticleRenderInstance,
 };
 use nara_render_2d::sprite::TextureRegion;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
@@ -31,8 +31,9 @@ fn spawn_emitter(app: &mut App, config: ParticleEmitterConfig) -> Entity {
 fn instances(app: &App, entity: Entity) -> impl ExactSizeIterator<Item = ParticleRenderInstance> {
     let world = app.world();
     let emitter = world.get::<ParticleEmitter2d>(entity).unwrap();
+    let state = world.get::<ParticleEmitterState2d>(entity).unwrap();
     let global = world.get::<GlobalTransform2d>(entity).unwrap();
-    emitter.render_instances(global)
+    state.render_instances(emitter, global)
 }
 
 #[test]
@@ -42,11 +43,11 @@ fn equal_seeds_replay_identically_across_expiry_and_pool_reuse() {
         max_particles: 8,
         rate: 14.0,
         burst: 3,
-        lifetime_range: 0.2..=0.8,
-        speed_range: 5.0..=20.0,
-        angle_range: -1.3..=2.0,
+        lifetime_range: (0.2..=0.8).into(),
+        speed_range: (5.0..=20.0).into(),
+        angle_range: (-1.3..=2.0).into(),
         gravity: Vec2::new(0.0, -3.0),
-        size_over_life: [4.0, 1.0],
+        size_over_life: [4.0, 1.0].into(),
         seed: 0,
         ..Default::default()
     };
@@ -72,8 +73,8 @@ fn full_pool_drops_excess_emissions_and_reuses_expired_slots() {
         ParticleEmitterConfig {
             max_particles: 3,
             rate: f32::MAX,
-            burst: usize::MAX,
-            lifetime_range: 0.5..=0.5,
+            burst: u32::MAX,
+            lifetime_range: (0.5..=0.5).into(),
             ..Default::default()
         },
     );
@@ -84,10 +85,14 @@ fn full_pool_drops_excess_emissions_and_reuses_expired_slots() {
     assert_eq!(instances(&app, entity).len(), 3);
     {
         let world = app.world_mut().unwrap();
-        let mut emitter = world.get_mut::<ParticleEmitter2d>(entity).unwrap();
-        emitter.set_rate(0.0).unwrap();
-        emitter.emit(usize::MAX);
-        emitter.emit(usize::MAX);
+        world
+            .get_mut::<ParticleEmitter2d>(entity)
+            .unwrap()
+            .set_rate(0.0)
+            .unwrap();
+        let mut state = world.get_mut::<ParticleEmitterState2d>(entity).unwrap();
+        state.emit(usize::MAX);
+        state.emit(usize::MAX);
     }
 
     app.step_fixed(tick).unwrap();
@@ -98,9 +103,9 @@ fn full_pool_drops_excess_emissions_and_reuses_expired_slots() {
 
     {
         let world = app.world_mut().unwrap();
-        let mut emitter = world.get_mut::<ParticleEmitter2d>(entity).unwrap();
-        emitter.emit(1);
-        emitter.emit(2);
+        let mut state = world.get_mut::<ParticleEmitterState2d>(entity).unwrap();
+        state.emit(1);
+        state.emit(2);
     }
     app.step_fixed(tick).unwrap();
     assert_eq!(instances(&app, entity).len(), 3);
@@ -159,16 +164,16 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     let config = ParticleEmitterConfig {
         max_particles: 2,
         burst: 1,
-        lifetime_range: 1.0..=1.0,
-        speed_range: 2.0..=2.0,
-        angle_range: 0.0..=0.0,
+        lifetime_range: (1.0..=1.0).into(),
+        speed_range: (2.0..=2.0).into(),
+        angle_range: (0.0..=0.0).into(),
         gravity: Vec2::new(0.0, -4.0),
-        size_over_life: [4.0, 2.0],
+        size_over_life: [4.0, 2.0].into(),
         color_over_life: [
             Color::rgba(0.25, 0.5, 1.0, 1.0),
             Color::rgba(0.75, 1.5, 0.5, 0.0),
-        ],
-        texture: Some(texture),
+        ]
+        .into(),
         alpha_mode: AlphaMode2d::Additive,
         layer: -2,
         sort_key: 6,
@@ -206,6 +211,12 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
             .unwrap(),
         ))
         .id();
+    for entity in [detached_space, local_space] {
+        world
+            .get_mut::<ParticleEmitterState2d>(entity)
+            .unwrap()
+            .set_texture(Some(texture));
+    }
     app.add_systems(
         CoreStage::FixedUpdate,
         (move |time: Res<FixedTime>, mut transforms: Query<&mut Transform2d>| {
@@ -230,7 +241,7 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
         assert_eq!(born.world_z, 7.0);
         app.world_mut()
             .unwrap()
-            .get_mut::<ParticleEmitter2d>(entity)
+            .get_mut::<ParticleEmitterState2d>(entity)
             .unwrap()
             .emit(1);
     }
@@ -311,17 +322,17 @@ fn construction_rejects_invalid_settings_and_impossible_capacity() {
     ));
     assert!(matches!(
         ParticleEmitter2d::new(ParticleEmitterConfig {
-            lifetime_range: 0.0..=1.0,
+            lifetime_range: (0.0..=1.0).into(),
             ..config.clone()
         }),
         Err(ParticleEmitterError::InvalidLifetimeRange)
     ));
     assert!(matches!(
         ParticleEmitter2d::new(ParticleEmitterConfig {
-            max_particles: usize::MAX,
+            max_particles: u32::MAX,
             ..config
         }),
-        Err(ParticleEmitterError::PoolAllocation { .. })
+        Err(ParticleEmitterError::CapacityLimit)
     ));
 }
 
@@ -333,7 +344,7 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
         ParticleEmitterConfig {
             max_particles: 4,
             burst: 2,
-            lifetime_range: 4.0..=4.0,
+            lifetime_range: (4.0..=4.0).into(),
             ..Default::default()
         },
     );
@@ -343,20 +354,20 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
     let region = TextureRegion::new(Vec2::splat(0.5), Vec2::splat(0.25));
     let tint = Color::rgb(0.8, 0.4, 0.2);
     {
-        let mut emitter = app
-            .world_mut()
-            .unwrap()
-            .get_mut::<ParticleEmitter2d>(entity)
+        let world = app.world_mut().unwrap();
+        let (mut emitter, mut state) = world
+            .query::<(&mut ParticleEmitter2d, &mut ParticleEmitterState2d)>()
+            .get_mut(world, entity)
             .unwrap();
-        assert_eq!(emitter.capacity(), 4);
-        assert_eq!(emitter.particle_count(), 2);
-        emitter.pause();
-        assert!(emitter.is_paused());
-        emitter.burst(usize::MAX);
+        assert_eq!(emitter.config().max_particles, 4);
+        assert_eq!(state.particle_count(), 2);
+        state.pause();
+        assert!(state.is_paused());
+        state.burst(usize::MAX);
         emitter.set_gravity(Vec2::new(0.0, -8.0)).unwrap();
         emitter.set_color_over_life([tint; 2]).unwrap();
         emitter.set_size_over_life([2.0; 2]).unwrap();
-        emitter.set_texture(Some(texture));
+        state.set_texture(Some(texture));
         emitter.set_texture_region(Some(region)).unwrap();
         emitter.set_layer(5);
         emitter.set_sort_key(-2);
@@ -364,17 +375,23 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
 
         let prior = emitter.config().clone();
         assert!(matches!(
-            emitter.apply_config(ParticleEmitterConfig {
-                max_particles: usize::MAX,
-                ..prior.clone()
-            }),
-            Err(ParticleEmitterError::PoolAllocation { .. })
+            state.apply_config(
+                &mut emitter,
+                ParticleEmitterConfig {
+                    max_particles: u32::MAX,
+                    ..prior.clone()
+                }
+            ),
+            Err(ParticleEmitterError::CapacityLimit)
         ));
         assert!(matches!(
-            emitter.apply_config(ParticleEmitterConfig {
-                size_stops: Some(vec![(0.5, 2.0), (0.5, 4.0)]),
-                ..prior.clone()
-            }),
+            state.apply_config(
+                &mut emitter,
+                ParticleEmitterConfig {
+                    size_stops: Some(vec![(0.5, 2.0).into(), (0.5, 4.0).into()]),
+                    ..prior.clone()
+                }
+            ),
             Err(ParticleEmitterError::InvalidCurveStops)
         ));
         assert!(emitter.set_gravity(Vec2::splat(f32::NAN)).is_err());
@@ -408,7 +425,7 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
     }
     app.world_mut()
         .unwrap()
-        .get_mut::<ParticleEmitter2d>(entity)
+        .get_mut::<ParticleEmitterState2d>(entity)
         .unwrap()
         .resume();
     app.step_fixed(tick).unwrap();
@@ -418,21 +435,24 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
     assert_eq!(resumed[3].world_center, Vec2::ZERO);
 
     {
-        let mut emitter = app
-            .world_mut()
-            .unwrap()
-            .get_mut::<ParticleEmitter2d>(entity)
+        let world = app.world_mut().unwrap();
+        let (mut emitter, mut state) = world
+            .query::<(&mut ParticleEmitter2d, &mut ParticleEmitterState2d)>()
+            .get_mut(world, entity)
             .unwrap();
         let config = ParticleEmitterConfig {
             max_particles: 3,
             burst: 10,
             ..emitter.config().clone()
         };
-        emitter.apply_config(config).unwrap();
-        assert_eq!((emitter.particle_count(), emitter.capacity()), (3, 3));
-        emitter.burst(2);
-        emitter.clear();
-        assert_eq!(emitter.particle_count(), 0);
+        state.apply_config(&mut emitter, config).unwrap();
+        assert_eq!(
+            (state.particle_count(), emitter.config().max_particles),
+            (3, 3)
+        );
+        state.burst(2);
+        state.clear();
+        assert_eq!(state.particle_count(), 0);
     }
     app.step_fixed(tick).unwrap();
     assert_eq!(instances(&app, entity).len(), 0);
@@ -507,11 +527,19 @@ fn rotation_and_curves_follow_age_and_clamp_to_the_nearest_stop() {
         &mut app,
         ParticleEmitterConfig {
             burst: 1,
-            lifetime_range: 1.0..=1.0,
-            initial_rotation_range: FRAC_PI_2..=FRAC_PI_2,
-            angular_velocity_range: std::f32::consts::PI..=std::f32::consts::PI,
-            size_stops: Some(vec![(0.25, 2.0), (0.5, 6.0), (0.75, 4.0)]),
-            color_stops: Some(vec![(0.25, red), (0.5, green), (0.75, Color::TRANSPARENT)]),
+            lifetime_range: (1.0..=1.0).into(),
+            initial_rotation_range: (FRAC_PI_2..=FRAC_PI_2).into(),
+            angular_velocity_range: (std::f32::consts::PI..=std::f32::consts::PI).into(),
+            size_stops: Some(vec![
+                (0.25, 2.0).into(),
+                (0.5, 6.0).into(),
+                (0.75, 4.0).into(),
+            ]),
+            color_stops: Some(vec![
+                (0.25, red).into(),
+                (0.5, green).into(),
+                (0.75, Color::TRANSPARENT).into(),
+            ]),
             ..Default::default()
         },
     );
@@ -537,9 +565,9 @@ fn virtual_emitters_advance_between_fixed_ticks_and_respect_clock_pause() {
     let mut app = particle_app();
     let config = ParticleEmitterConfig {
         burst: 1,
-        lifetime_range: 1.0..=1.0,
-        speed_range: 10.0..=10.0,
-        angle_range: 0.0..=0.0,
+        lifetime_range: (1.0..=1.0).into(),
+        speed_range: (10.0..=10.0).into(),
+        angle_range: (0.0..=0.0).into(),
         ..Default::default()
     };
     let virtual_emitter = spawn_emitter(

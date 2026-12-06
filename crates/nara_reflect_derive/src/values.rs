@@ -94,7 +94,9 @@ pub(super) fn expand_root_component(
             "component version must be non-zero",
         ));
     }
-    if let Some(span) = args.authoring_initial {
+    if let Some(span) = args.authoring_initial
+        && args.use_default.is_none()
+    {
         return Err(Error::new(
             span,
             "authoring_initial requires a named-field component",
@@ -174,11 +176,15 @@ pub(super) fn expand_root_component(
         };
         quote! {
             let default = <Self as ::core::default::Default>::default();
-            let field = field.with_default_value(#support::encode_persistent_field(#borrow)?);
+            let default_value = #support::encode_persistent_field(#borrow)?;
+            let field = field.with_default_value(default_value.clone());
         }
     } else {
         TokenStream2::new()
     };
+    let authoring_initial = args
+        .authoring_initial
+        .map(|_| quote!(.with_authoring_initial_value(default_value)));
     Ok(quote! {
         #implementation
 
@@ -208,7 +214,8 @@ pub(super) fn expand_root_component(
                 .with_postcard_codec()
                 .with_capabilities([#(#capabilities),*])
                 .with_fields([field])
-                .with_field_tombstones([#(#support::ComponentFieldId::new(#tombstones)),*]))
+                .with_field_tombstones([#(#support::ComponentFieldId::new(#tombstones)),*])
+                #authoring_initial)
             }
 
             fn decode_component(

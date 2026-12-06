@@ -298,10 +298,7 @@ fn validate_room_actor(world: &World, entity: Entity, name: &str, size: &str) ->
 }
 
 const fn groups(memberships: u32, filters: u32) -> CollisionGroups3d {
-    CollisionGroups3d {
-        memberships,
-        filters,
-    }
+    CollisionGroups3d::new(memberships, filters)
 }
 
 const fn cuboid(half_extents: Vec3) -> Collider3d {

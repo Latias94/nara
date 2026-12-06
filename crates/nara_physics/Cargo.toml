@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 nara_app.workspace = true
 nara_ecs.workspace = true
+nara_reflect.workspace = true

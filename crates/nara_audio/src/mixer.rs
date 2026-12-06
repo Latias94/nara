@@ -24,6 +24,11 @@ use kira::{
     track::{MainTrackBuilder, TrackBuilder, TrackHandle},
 };
 
+use nara_reflect::{
+    ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape,
+    PostcardElementBudget, PostcardField, SchemaValue,
+};
+
 use crate::{AudioClip, backend::OutputBackend, one_shot::AudioRandom};
 
 mod ducking;
@@ -59,6 +64,41 @@ impl AudioBusId {
 impl Default for AudioBusId {
     fn default() -> Self {
         Self::SFX
+    }
+}
+
+impl SchemaValue for AudioBusId {
+    const HAS_ASSET_REFERENCES: bool = false;
+
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        String::value_shape()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        String::decode(value, field).map(Self::new)
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        Ok(ComponentValue::String(self.as_str().to_owned()))
+    }
+}
+
+impl PostcardField for AudioBusId {
+    fn write<S: serde::Serializer>(
+        &self,
+        serializer: S,
+        _: usize,
+        _: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+
+    fn read<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<Self, D::Error> {
+        String::read(deserializer, depth, budget).map(Self::new)
     }
 }
 

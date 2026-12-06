@@ -12,6 +12,10 @@ nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_physics.workspace = true
+nara_reflect.workspace = true
 nara_scene = { workspace = true, features = ["cooked"] }
 rapier3d.workspace = true
 thiserror.workspace = true
+
+[features]
+scene-runtime = ["nara_scene/runtime"]

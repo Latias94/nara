@@ -5,7 +5,7 @@ use nara::{
     },
     ecs::With,
     prelude::{
-        AssetAppExt, NavAgent3d, NavMeshAsset, RenderTarget, RuntimeAssetSource, SpringArmCamera3d,
+        AssetAppExt, NavAgent3d, NavMeshAsset, RenderTarget, RuntimeAssetSource, SpringArm3d,
     },
 };
 
@@ -129,7 +129,7 @@ fn survey_camera_clears_the_gate_at_golden_checkpoints() -> GameResult<()> {
         let physics = world.resource::<PhysicsWorld3d>();
         let player = physics.body_pose(actors.player).unwrap().translation;
         assert!(player.abs_diff_eq(checkpoint, 0.01), "{player:?}");
-        let arm = world.get::<SpringArmCamera3d>(camera).unwrap();
+        let arm = world.get::<SpringArm3d>(camera).unwrap();
         let collision = arm.collision.unwrap();
         let sphere = Collider3d::Sphere {
             radius: collision.radius,
@@ -215,7 +215,7 @@ fn restart_resets_camera_and_patrol_in_the_same_fixed_tick() -> GameResult<()> {
     step(&mut app, 150)?;
     let second_leg = patrol_state(&app, drone);
     assert_ne!(second_leg.1, first_step.1);
-    let arm = app.world().get::<SpringArmCamera3d>(camera).unwrap();
+    let arm = app.world().get::<SpringArm3d>(camera).unwrap();
     let pivot = pose(&app, player)?.translation + arm.pivot_offset;
     assert!((0.01..0.4).contains(&pose(&app, camera)?.translation.distance(pivot)));
 
