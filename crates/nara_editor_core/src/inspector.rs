@@ -80,12 +80,20 @@ impl EditorRegistry {
             .collect();
         for schema in engine.components().iter().chain(project.components()) {
             match schemas.get(schema.id()) {
-                Some(built_in) if built_in != schema => {
-                    return Err(
-                        ComponentRegistryError::DuplicateComponentId(schema.id().clone()).into(),
-                    );
+                Some(built_in) => {
+                    let compatible = built_in == schema
+                        || (schema.authoring_initial_value().is_none()
+                            && built_in.authoring_initial_value().is_some_and(|initial| {
+                                &schema.clone().with_authoring_initial_value(initial.clone())
+                                    == built_in
+                            }));
+                    if !compatible {
+                        return Err(ComponentRegistryError::DuplicateComponentId(
+                            schema.id().clone(),
+                        )
+                        .into());
+                    }
                 }
-                Some(_) => {}
                 None => {
                     schemas.insert(schema.id().clone(), schema.clone());
                 }

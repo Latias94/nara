@@ -1,6 +1,6 @@
 use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec2;
-use nara_reflect::{Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use rapier2d::prelude::{
     LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, Shape,
 };
@@ -205,7 +205,8 @@ pub enum ColliderMass2d {
     version = 1,
     group = "Physics",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 pub struct MassProperties2d {
     pub mass: ColliderMass2d,
@@ -220,6 +221,14 @@ impl Default for MassProperties2d {
 }
 
 impl MassProperties2d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        self.validate().map_err(|_| {
+            ComponentCodecError::invalid_field(
+                "mass",
+                "a positive finite mass or density and finite center of mass",
+            )
+        })
+    }
     #[must_use]
     pub const fn mass(mass: f32) -> Self {
         Self {

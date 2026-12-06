@@ -153,6 +153,12 @@ pub fn cooked_audio_codec(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
     parse_cooked_header(bytes).map(|(header, _)| header.codec)
 }
 
+/// Reports whether a NAUD v1 header's frame count fits within [`AudioClip`]'s static PCM budget.
+pub fn cooked_audio_fits_static_limit(bytes: &[u8]) -> Result<bool, AudioClipError> {
+    let (header, _) = parse_cooked_header(bytes)?;
+    Ok(decode::validate_static_frame_count(header.frame_count).is_ok())
+}
+
 /// Validates a NAUD v1 header and its complete audio payload without retaining decoded frames.
 pub fn validate_cooked_audio(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
     let (header, payload) = parse_cooked_header(bytes)?;

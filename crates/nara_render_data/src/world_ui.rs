@@ -1,7 +1,7 @@
 use nara_asset::AssetProductRef;
 use nara_core::Vec2;
 use nara_ecs::Component;
-use nara_reflect::{Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
 
 use crate::RenderLayers;
@@ -48,7 +48,8 @@ pub struct WorldUiResolution {
     version = 1,
     group = "UI",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(Transform3d)]
 pub struct WorldUi3d {
@@ -61,6 +62,18 @@ pub struct WorldUi3d {
     pub interactive: bool,
     pub render_layers: RenderLayers,
     pub visible: bool,
+}
+
+impl WorldUi3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.size_meters.is_finite() || self.size_meters.x <= 0.0 || self.size_meters.y <= 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "size_meters",
+                "positive finite width and height in meters",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for WorldUi3d {

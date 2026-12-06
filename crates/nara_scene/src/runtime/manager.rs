@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Bound::{Excluded, Included, Unbounded},
+    sync::Arc,
 };
 
 use bevy_ecs::{
@@ -17,6 +18,7 @@ use nara_core::{AssetId, EntityUuid};
 use thiserror::Error;
 
 use crate::{
+    animation::AnimationTargetBindings,
     components::TilemapSourceError,
     cooked::{
         CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
@@ -252,6 +254,7 @@ struct Instance {
     scene_id: AssetId,
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
+    prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
 }
 
 #[derive(Default)]
@@ -332,9 +335,43 @@ impl SceneManager {
                 scene_id,
                 state: SceneLoadState::LoadingScene,
                 entities: BTreeMap::new(),
+                prefab_targets: None,
             },
         );
         instance
+    }
+
+    fn set_prefab_targets(
+        &mut self,
+        instance: SceneInstanceId,
+        bindings: Arc<AnimationTargetBindings>,
+    ) {
+        if let Some(entry) = self.instances.get_mut(&instance) {
+            let entity_uuids = entry
+                .entities
+                .iter()
+                .map(|(&uuid, &live)| (live, uuid))
+                .collect();
+            entry.prefab_targets = Some((bindings, entity_uuids));
+        }
+    }
+
+    pub(crate) fn resolve_prefab_target(
+        &self,
+        instance: SceneInstanceId,
+        entity: Entity,
+        authored: EntityUuid,
+    ) -> EntityUuid {
+        let Some(entry) = self.instances.get(&instance) else {
+            return authored;
+        };
+        let Some((bindings, entity_uuids)) = &entry.prefab_targets else {
+            return authored;
+        };
+        let Some(&owner) = entity_uuids.get(&entity) else {
+            return authored;
+        };
+        bindings.resolve(owner, authored)
     }
 
     fn begin_switch(&mut self, instance: SceneInstanceId) {
@@ -350,10 +387,14 @@ impl SceneManager {
                 .or_default()
                 .insert(live, instance);
         }
-        self.instances
+        let entry = self
+            .instances
             .get_mut(&instance)
-            .expect("batch insertion does not flush commands")
-            .entities = entities;
+            .expect("batch insertion does not flush commands");
+        if let Some((_, entity_uuids)) = &mut entry.prefab_targets {
+            *entity_uuids = entities.iter().map(|(&uuid, &live)| (live, uuid)).collect();
+        }
+        entry.entities = entities;
     }
 
     fn remove_uuid_candidates(&mut self, entities: &BTreeMap<EntityUuid, Entity>) {
@@ -779,7 +820,7 @@ fn despawn_members(
         (entity.get::<SceneMember>() == Some(&SceneMember(instance))).then_some(entity.id())
     }));
     let (despawn, detach) = retirement_order(world, instance, &owned, &transferred_slots);
-    let dependents: BTreeSet<_> = detach
+    let mut dependents: BTreeSet<_> = detach
         .iter()
         .filter_map(|&(_, dependent)| dependent)
         .collect();
@@ -824,9 +865,66 @@ fn despawn_members(
                 entity.remove::<ChildOf>();
             }
         } else if (owned.contains(&entity) || under_retiring_owner(world, entity))
-            && let Ok(entity) = world.get_entity_mut(entity)
+            && world.get_entity(entity).is_ok()
         {
-            entity.despawn();
+            // Earlier despawn hooks may have reparented foreign instances under this entity.
+            loop {
+                let mut foreign = Vec::new();
+                let mut visited = EntityHashSet::default();
+                let mut stack = vec![entity];
+                while let Some(node) = stack.pop() {
+                    if !visited.insert(node) {
+                        continue;
+                    }
+                    let Some(children) = world.get::<Children>(node) else {
+                        continue;
+                    };
+                    for &child in children.iter() {
+                        if let Some(&SceneMember(owner)) = world.get::<SceneMember>(child)
+                            && owner != instance
+                            && (!owned.contains(&child) || transferred(world, child))
+                        {
+                            let dependent = (!transferred_slots.contains(&child)
+                                && !transferred(world, child)
+                                && world.get::<PrefabParentUnloadPolicy>(child)
+                                    == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
+                            .then_some(owner);
+                            foreign.push((child, dependent));
+                        } else {
+                            stack.push(child);
+                        }
+                    }
+                }
+                if foreign.is_empty() {
+                    break;
+                }
+                {
+                    let mut manager = world.resource_mut::<SceneManager>();
+                    for &(child, dependent) in &foreign {
+                        if let Some(dependent) = dependent {
+                            if dependents.insert(dependent)
+                                && manager.retiring.instances.insert(dependent)
+                            {
+                                newly_retiring.instances.insert(dependent);
+                            }
+                            if manager.retiring.entities.insert(child) {
+                                newly_retiring.entities.insert(child);
+                            }
+                        }
+                    }
+                }
+                for (child, _) in foreign {
+                    if let Ok(mut target) = world.get_entity_mut(child) {
+                        target.remove::<ChildOf>();
+                    }
+                }
+            }
+            if !transferred(world, entity)
+                && (owned.contains(&entity) || under_retiring_owner(world, entity))
+                && let Ok(entity) = world.get_entity_mut(entity)
+            {
+                entity.despawn();
+            }
         }
     }
     dependents

@@ -1742,3 +1742,212 @@ fn standalone_scene_plugin_cooks_and_loads_scene_and_prefab_with_tags() {
     );
     assert_ne!(prefab_root, instance_uuid);
 }
+
+#[test]
+fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children() {
+    use nara_scene::animation::{
+        Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
+        PropertyTrack,
+        graph::{AnimationGraph, AnimationGraphPlayer, AnimationNode, ClipNode},
+    };
+
+    const CHILD: u128 = 911;
+    let mut root_row = row(ROOT, "Rig Root", None);
+    root_row
+        .set(&Transform2d::from_translation(Vec2::ZERO))
+        .unwrap();
+    let mut child_row = row(CHILD, "Rig Child", Some(ROOT));
+    child_row
+        .set(&Transform2d::from_translation(Vec2::new(1.0, 0.0)))
+        .unwrap();
+    let cooked_prefab = cook_single(document(910, vec![root_row, child_row]), &catalog()).bytes;
+
+    let clip = PropertyAnimationClip::new(
+        Duration::from_millis(500),
+        PropertyPlaybackMode::Once,
+        vec![
+            PropertyTrack::new(
+                Some(entity(CHILD)),
+                ComponentTypeId::new(Transform2d::COMPONENT_ID),
+                "translation.x".parse().unwrap(),
+                vec![
+                    PropertyKeyframe::new(Duration::ZERO, KeyframeValue::F32(1.0), Easing::Linear),
+                    PropertyKeyframe::new(
+                        Duration::from_millis(500),
+                        KeyframeValue::F32(11.0),
+                        Easing::Linear,
+                    ),
+                ],
+            )
+            .unwrap(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let graph_clip_id = asset(912);
+    let mut app = app(cooked_source([
+        (asset(PREFAB), NpakEntryKind::Prefab, cooked_prefab),
+        (
+            graph_clip_id,
+            NpakEntryKind::PropertyAnimation,
+            clip.encode_cooked().unwrap(),
+        ),
+    ]));
+
+    let clip_handle =
+        load_asset_sync::<PropertyAnimationClip>(app.world_mut().unwrap(), graph_clip_id).unwrap();
+    let graph = AnimationGraph::new(AnimationNode::Clip(ClipNode::new(clip_handle)), []).unwrap();
+    let graph_handle = add_asset(app.world_mut().unwrap(), graph).unwrap();
+
+    #[derive(Resource)]
+    struct SharedGraph(nara_asset::Handle<AnimationGraph>);
+
+    app.world_mut()
+        .unwrap()
+        .insert_resource(SharedGraph(graph_handle));
+    app.world_mut().unwrap().add_observer(
+        |ready: On<PrefabReady>,
+         graph: Res<SharedGraph>,
+         mut commands: bevy_ecs::prelude::Commands| {
+            commands
+                .entity(ready.entity)
+                .insert(AnimationGraphPlayer::new(graph.0));
+        },
+    );
+
+    let first = instantiate_prefab_sync(
+        app.world_mut().unwrap(),
+        asset(PREFAB),
+        PrefabInstantiateOptions::default().with_instance_uuid(entity(913)),
+    )
+    .unwrap();
+    let second = instantiate_prefab_sync(
+        app.world_mut().unwrap(),
+        asset(PREFAB),
+        PrefabInstantiateOptions::default().with_instance_uuid(entity(914)),
+    )
+    .unwrap();
+
+    app.step_fixed(Duration::from_millis(250)).unwrap();
+
+    let first_child = first.entities[&child(entity(913), CHILD)];
+    let second_child = second.entities[&child(entity(914), CHILD)];
+    assert_ne!(first_child, second_child);
+    let world = app.world();
+    assert!(
+        world
+            .get::<AnimationGraphPlayer>(first.root)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    assert!(
+        world
+            .get::<AnimationGraphPlayer>(second.root)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    assert!((world.get::<Transform2d>(first_child).unwrap().translation.x - 6.0).abs() < 1e-3);
+    assert!(
+        (world
+            .get::<Transform2d>(second_child)
+            .unwrap()
+            .translation
+            .x
+            - 6.0)
+            .abs()
+            < 1e-3
+    );
+}
+
+#[test]
+fn retirement_detaches_detach_and_survive_prefab_reparented_by_unload_hook() {
+    #[derive(Resource)]
+    struct ReparentSurviving {
+        first: Entity,
+        second: Entity,
+        prefab_root: Entity,
+    }
+
+    let cooked_prefab =
+        cook_single(document(920, vec![row(ROOT, "Survivor", None)]), &catalog()).bytes;
+    let mut app = app(cooked_source([(
+        asset(PREFAB),
+        NpakEntryKind::Prefab,
+        cooked_prefab,
+    )]));
+    let world = app.world_mut().unwrap();
+    world
+        .register_component_hooks::<Name>()
+        .on_remove(|mut world, context| {
+            let Some(&ReparentSurviving {
+                first,
+                second,
+                prefab_root,
+            }) = world.get_resource::<ReparentSurviving>()
+            else {
+                return;
+            };
+            if context.entity == first {
+                world.commands().entity(prefab_root).insert(ChildOf(second));
+            }
+        });
+    let (_, scene_instance, [first, second]) = two_root_scene(world);
+    let prefab = instantiate_prefab_sync(
+        world,
+        asset(PREFAB),
+        PrefabInstantiateOptions::default()
+            .with_instance_uuid(entity(921))
+            .with_parent_unload_policy(PrefabParentUnloadPolicy::DetachAndSurvive),
+    )
+    .unwrap();
+    world.insert_resource(ReparentSurviving {
+        first,
+        second,
+        prefab_root: prefab.root,
+    });
+    world
+        .resource_mut::<SceneManager>()
+        .despawn_scene(scene_instance);
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert!(world.get_entity(first).is_err());
+    assert!(world.get_entity(second).is_err());
+    assert!(world.get_entity(prefab.root).is_ok());
+    assert!(world.get::<ChildOf>(prefab.root).is_none());
+    assert_eq!(
+        world.resource::<SceneManager>().state(prefab.instance),
+        Some(&nara_scene::SceneLoadState::Ready)
+    );
+}
+
+#[test]
+fn register_builtin_scene_component_does_not_pollute_reflection_on_native_id_conflict() {
+    #[derive(Component, Schema)]
+    #[schema(id = "nara.Name", version = 1)]
+    struct BogusName {
+        wrong_field: u32,
+    }
+
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    let error = nara_scene::register_builtin_scene_component::<BogusName>(&mut app).unwrap_err();
+    assert!(matches!(
+        *error,
+        SceneError::Cooked(CookedSceneError::DuplicateType {
+            registered: "nara.Name",
+            ..
+        })
+    ));
+    let catalog = nara_reflect::component_registry(app.world()).unwrap();
+    assert!(
+        catalog
+            .components()
+            .iter()
+            .all(|schema| schema.id().as_str() != "nara.Name"),
+        "failed native registration must not leave a bogus schema in ComponentRegistry"
+    );
+}

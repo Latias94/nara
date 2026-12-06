@@ -88,6 +88,20 @@ pub trait Schema: Component + Sized + 'static {
         Ok(write)
     }
 
+    /// Stages one field write onto a complete candidate snapshot without running component-level
+    /// validators yet. Callers batching multiple field updates validate the final staged value
+    /// with [`crate::validate_component_value`] before committing.
+    #[doc(hidden)]
+    fn prepare_field_write_unvalidated(
+        &self,
+        path: &ComponentFieldPath,
+        value: ComponentValue,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<PreparedFieldWrite<Self>, ComponentCodecError> {
+        self.prepare_field_write(path, value, schema, staged)
+    }
+
     #[doc(hidden)]
     fn prepare_native_field<T: SchemaValue>(
         native: &T,

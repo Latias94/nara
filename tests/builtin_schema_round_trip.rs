@@ -1024,4 +1024,224 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
     // 4. Shared immediate + deferred clip stays in immediate preload and hydrates Assets<AudioClip>.
     switch_scene_sync(app.world_mut().unwrap(), SHARED_SCENE.parse().unwrap()).unwrap();
     assert!(!app.world().resource::<Assets<AudioClip>>().is_empty());
+
+    // 5. Using a >128 MiB Vorbis clip through an immediate AudioClipSource must be rejected at Cook.
+    let mut bad_shared = SceneDocument::new(SHARED_SCENE.parse().unwrap());
+    let mut bad_entity = SceneEntity::new(LEFT.parse().unwrap(), "Long Static + Stream");
+    bad_entity
+        .set(&AudioClipSource {
+            clip: LONG_MUSIC.parse().unwrap(),
+            bus: AudioBusId::SFX.as_str().to_owned(),
+            volume: 1.0,
+            looping: false,
+            autoplay: false,
+            spatial: false,
+        })
+        .unwrap();
+    bad_entity.set(&stream_player).unwrap();
+    bad_shared.entities.push(bad_entity);
+    write_source(
+        &assets,
+        "shared.scene.ron",
+        SHARED_SCENE,
+        "nara.scene",
+        bad_shared.to_ron_with(&all_schemas).unwrap(),
+    );
+    let err = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        err.to_string().contains("static PCM limit"),
+        "expected static PCM limit Cook rejection, got: {err}"
+    );
+}
+
+#[test]
+fn component_validators_apply_to_set_field_batched_animation_and_invalid_geometry_or_mass() {
+    use nara::scene::animation::{
+        AnimationPlayer, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
+        PropertyPlaybackMode, PropertyTrack,
+    };
+
+    // 1. Schema::set_field must enforce component-level validator without mutating on error.
+    let mut emitter = ParticleEmitter2d::default();
+    let baseline = emitter.clone();
+    assert!(
+        emitter
+            .set_field(
+                &"config.lifetime_range.min".parse().unwrap(),
+                ComponentValue::f64(1.0).unwrap(),
+            )
+            .is_err()
+    );
+    assert_eq!(emitter, baseline);
+
+    // 2. Additional built-in validators reject degenerate UI geometry, bounds, orbit distances, and mass.
+    for (component_id, field, invalid) in [
+        (
+            WorldUi3d::COMPONENT_ID,
+            "size_meters.x",
+            ComponentValue::f64(0.0).unwrap(),
+        ),
+        (
+            CameraBounds2d::COMPONENT_ID,
+            "min.x",
+            ComponentValue::f64(5.0).unwrap(),
+        ),
+        (
+            OrbitCamera3d::COMPONENT_ID,
+            "min_distance",
+            ComponentValue::f64(200.0).unwrap(),
+        ),
+        (
+            MassProperties2d::COMPONENT_ID,
+            "mass",
+            ComponentValue::map([("Mass", ComponentValue::f64(0.0).unwrap())]),
+        ),
+        (
+            MassProperties3d::COMPONENT_ID,
+            "mass",
+            ComponentValue::map([("Density", ComponentValue::f64(-1.0).unwrap())]),
+        ),
+    ] {
+        let registry = registry();
+        let schema = registry
+            .schema(&ComponentTypeId::new(component_id))
+            .unwrap();
+        let mut candidate = schema.authoring_initial_value().unwrap().clone();
+        *candidate.get_path_mut(&field.parse().unwrap()).unwrap() = invalid;
+        assert!(
+            nara::reflect::validate_component_value(schema, &candidate).is_err(),
+            "expected {component_id}.{field} rejection"
+        );
+    }
+
+    // 3. Property animation validates batched writes atomically:
+    //    - single-field invalid LodGroup3d cutoff is rejected before mutating the entity;
+    //    - simultaneous valid OrbitCamera3d min_distance=200 + max_distance=300 succeeds atomically!
+    let mut app = app();
+    let valid_batch_clip = PropertyAnimationClip::new(
+        Duration::from_millis(100),
+        PropertyPlaybackMode::Once,
+        vec![
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(OrbitCamera3d::COMPONENT_ID),
+                "min_distance".parse().unwrap(),
+                vec![PropertyKeyframe::new(
+                    Duration::ZERO,
+                    KeyframeValue::F32(200.0),
+                    Easing::Step,
+                )],
+            )
+            .unwrap(),
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(OrbitCamera3d::COMPONENT_ID),
+                "max_distance".parse().unwrap(),
+                vec![PropertyKeyframe::new(
+                    Duration::ZERO,
+                    KeyframeValue::F32(300.0),
+                    Easing::Step,
+                )],
+            )
+            .unwrap(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let valid_handle = nara::asset::add_asset(app.world_mut().unwrap(), valid_batch_clip).unwrap();
+    let orbit_entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((OrbitCamera3d::default(), AnimationPlayer::new(valid_handle)))
+        .id();
+
+    let invalid_lod_clip = PropertyAnimationClip::new(
+        Duration::from_millis(100),
+        PropertyPlaybackMode::Once,
+        vec![
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(LodGroup3d::COMPONENT_ID),
+                "levels[0].max_distance".parse().unwrap(),
+                vec![PropertyKeyframe::new(
+                    Duration::ZERO,
+                    KeyframeValue::F32(-5.0),
+                    Easing::Step,
+                )],
+            )
+            .unwrap(),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let invalid_handle =
+        nara::asset::add_asset(app.world_mut().unwrap(), invalid_lod_clip).unwrap();
+    let initial_lod = LodGroup3d {
+        levels: vec![LodLevel3d {
+            max_distance: Some(10.0),
+            mesh: AssetProductRef::primary(MESH.parse().unwrap()),
+            material: None,
+        }],
+        hysteresis: 0.0,
+    };
+    let lod_entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((initial_lod.clone(), AnimationPlayer::new(invalid_handle)))
+        .id();
+
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+    let world = app.world();
+    let updated_orbit = world.get::<OrbitCamera3d>(orbit_entity).unwrap();
+    assert_eq!(updated_orbit.min_distance, 200.0);
+    assert_eq!(updated_orbit.max_distance, 300.0);
+    assert!(
+        world
+            .get::<AnimationPlayer>(orbit_entity)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    assert_eq!(world.get::<LodGroup3d>(lod_entity), Some(&initial_lod));
+    assert!(
+        world
+            .get::<AnimationPlayer>(lod_entity)
+            .unwrap()
+            .error()
+            .is_some()
+    );
+
+    // 4. Clearing an unresolved AudioStreamPlayer.clip exits WaitingForClip cleanly.
+    let mut headless = App::new();
+    headless.add_plugins(DefaultPlugins::headless()).unwrap();
+    let stream_entity = headless
+        .world_mut()
+        .unwrap()
+        .spawn(AudioStreamPlayer::new(MUSIC.parse().unwrap()))
+        .id();
+    headless.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        headless
+            .world()
+            .get::<AudioStreamPlayback>(stream_entity)
+            .unwrap()
+            .state(),
+        PlaybackState::WaitingForClip
+    );
+    headless
+        .world_mut()
+        .unwrap()
+        .get_mut::<AudioStreamPlayer>(stream_entity)
+        .unwrap()
+        .clip = None;
+    headless.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        headless
+            .world()
+            .get::<AudioStreamPlayback>(stream_entity)
+            .unwrap()
+            .state(),
+        PlaybackState::Idle
+    );
 }

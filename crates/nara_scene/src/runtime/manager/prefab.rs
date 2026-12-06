@@ -147,13 +147,13 @@ fn instantiate_prefab_asset(
         None => EntityUuid::try_random()
             .map_err(|error| SceneError::PrefabUuidGeneration(std::io::Error::other(error)))?,
     };
-    let mut prepared = prefab
+    let (mut prepared, prefab_targets) = prefab
         .prepare_with_policy(
             &world.resource::<SceneRegistry>().native,
             root_uuid,
             options.unknown_components,
         )?
-        .into_scene();
+        .into_parts();
     offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
     validate_asset_references(
         world.get_resource::<RuntimeAssetSource>(),
@@ -180,9 +180,12 @@ fn instantiate_prefab_asset(
     let expected_transform_3d = root_row.get::<Transform3d>().copied();
     let expected_components = prepared.expected_components();
     let skipped_components = prepared.skipped_components().to_vec();
-    let instance = world
-        .resource_mut::<SceneManager>()
-        .reserve_instance(prefab_id);
+    let instance = {
+        let mut manager = world.resource_mut::<SceneManager>();
+        let instance = manager.reserve_instance(prefab_id);
+        manager.set_prefab_targets(instance, prefab_targets);
+        instance
+    };
     *attempted = Some(instance);
     let root_slot = prefab.root_slot() as usize;
     let origin = PrefabOrigin {

@@ -83,11 +83,13 @@ impl WorldUiMount {
 }
 
 fn clone_document_mount(source: &SourceComponent, context: &mut ComponentCloneCtx) {
-    if let Some(WorldUiMount(Some(document @ LiveSource::Document { .. }))) =
-        source.read::<WorldUiMount>()
-    {
-        context.write_target_component(WorldUiMount(Some(document.clone())));
-    }
+    let cloned = match source.read::<WorldUiMount>() {
+        Some(WorldUiMount(Some(document @ LiveSource::Document { .. }))) => {
+            WorldUiMount(Some(document.clone()))
+        }
+        _ => WorldUiMount::default(),
+    };
+    context.write_target_component(cloned);
 }
 
 pub(crate) struct MountedWorldSurface {

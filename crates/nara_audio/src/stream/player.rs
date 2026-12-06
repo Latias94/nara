@@ -102,12 +102,12 @@ pub struct AudioStreamPlayback {
 }
 
 fn clone_stream_source(source: &SourceComponent, context: &mut ComponentCloneCtx) {
-    if let Some(stream) = source
+    let cloned = source
         .read::<AudioStreamPlayback>()
         .and_then(|playback| playback.stream.clone())
-    {
-        context.write_target_component(AudioStreamPlayback::with_stream(stream));
-    }
+        .map(AudioStreamPlayback::with_stream)
+        .unwrap_or_default();
+    context.write_target_component(cloned);
 }
 
 impl AudioStreamPlayback {
@@ -185,7 +185,7 @@ impl AudioStreamPlayback {
             if self.request == Some(Request::Stop) {
                 self.request = None;
                 self.reset(PlaybackState::Stopped);
-            } else if had_asset || had_source {
+            } else if had_asset || had_source || self.state == PlaybackState::WaitingForClip {
                 self.reset(PlaybackState::Idle);
             }
             return;

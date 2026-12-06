@@ -14,6 +14,7 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
         bytes: bytes.into(),
         compression: NpakCompression::None,
         dependencies,
+        deferred_dependencies: Vec::new(),
     }
 }
 
@@ -431,4 +432,82 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
         b"second scene"
     );
     assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, SegmentId(1)]);
+}
+
+#[test]
+fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
+    use crate::play::ProjectTrust;
+    use crate::workflow::delivery::cook_project;
+    use nara_audio::AudioStreamPlayer;
+    use nara_core::{DocumentId, EntityUuid};
+    use nara_reflect::ComponentSchemaCatalog;
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+    const ENTRY: &str = "0513a100-1111-7000-8000-000000000091";
+    const MUSIC: &str = "0513a100-1111-7000-8000-000000000092";
+    const NODE: &str = "0513a100-1111-7000-8000-000000000093";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Web Boot'\nversion = '0.1.0'\n[delivery]\nscenes = ['{ENTRY}']\n"
+        ),
+    )
+    .unwrap();
+    let entry_id: AssetId = ENTRY.parse().unwrap();
+    let music_id: AssetId = MUSIC.parse().unwrap();
+    let schemas =
+        crate::workflow::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    let mut doc = SceneDocument::new(DocumentId::try_from_uuid(entry_id.as_uuid()).unwrap());
+    let mut entity = SceneEntity::new(NODE.parse::<EntityUuid>().unwrap(), "Bgm");
+    entity.set(&AudioStreamPlayer::new(music_id)).unwrap();
+    doc.entities.push(entity);
+    fs::write(
+        assets.join("entry.scene.ron"),
+        doc.to_ron_with(&schemas).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("entry.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{ENTRY}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("music.ogg"),
+        include_bytes!("../../../../../../reference-game-3d/assets/music-idle.ogg"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("music.ogg.meta"),
+        format!(r#"AssetMeta(id: "{MUSIC}", importer: "nara.audio", settings: ())"#),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let segmented = report.segmented.expect("segmented delivery report");
+    let manifest = AssetBuildManifest::decode(&fs::read(&segmented.manifest).unwrap()).unwrap();
+    assert_eq!(manifest.boot().product_count, 1);
+    assert!(manifest.boot().dependencies.is_empty());
+    let boot_archive = NpakArchive::open(
+        segmented
+            .manifest
+            .parent()
+            .unwrap()
+            .join(manifest.boot().relative_url()),
+    )
+    .unwrap();
+    assert!(boot_archive.entry(entry_id).is_some());
+    assert!(
+        boot_archive.entry(music_id).is_none(),
+        "deferred AudioStreamPlayer clip must not enter BOOT segment"
+    );
+    let music_entry = manifest
+        .index()
+        .get(&AssetProductRef::primary(music_id))
+        .expect("deferred clip packaged in its own on-demand segment");
+    assert_ne!(music_entry.segment, SegmentId::BOOT);
 }

@@ -2472,4 +2472,69 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
         assert!(message.contains(&owner.to_string()), "{message}");
         assert!(message.contains("Ogg Vorbis"), "{message}");
     }
+
+    // Custom importer emitting a cooked NSCN must run the exact same link & Vorbis checks.
+    {
+        const CUSTOM_SCENE: &str = "0513a100-1111-7000-8000-000000000046";
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        fixture(project);
+        let root = project.join("assets");
+        fs::write(root.join("sfx.wav"), minimal_pcm_wav()).unwrap();
+        fs::write(
+            root.join("sfx.wav.meta"),
+            format!(r#"AssetMeta(id: "{WAV}", importer: "nara.audio", settings: ())"#),
+        )
+        .unwrap();
+        fs::write(root.join("generated.custom"), b"gen").unwrap();
+        fs::write(
+            root.join("generated.custom.meta"),
+            format!(
+                r#"AssetMeta(id: "{CUSTOM_SCENE}", importer: "fixture.custom_scene", settings: ())"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.join("nara.toml"),
+            format!("[project]\nname = \"CustomScene\"\nversion = \"0.1.0\"\n[delivery]\nscenes = []\nassets = [\"{CUSTOM_SCENE}\"]\n"),
+        )
+        .unwrap();
+
+        let custom_id: AssetId = CUSTOM_SCENE.parse().unwrap();
+        let mut doc = SceneDocument::new(DocumentId::try_from_uuid(custom_id.as_uuid()).unwrap());
+        let mut row = SceneEntity::new(entity_id, "Custom Bad Stream");
+        row.set(&AudioStreamPlayer::new(wav_id)).unwrap();
+        doc.entities.push(row);
+        let catalog = ComponentSchemaCatalog::from_components(schemas.clone()).unwrap();
+        let cooked_bytes = nara_scene::cook::cook_flattened_scene(&doc, &catalog)
+            .unwrap()
+            .bytes;
+
+        let mut custom_importers = default_importers().unwrap();
+        custom_importers
+            .register_adapter("fixture.custom_scene", "1", move |_, context| {
+                ImportedBundle::new(
+                    ImportedProduct::new(
+                        AssetProductRef::primary(context.source_id()),
+                        NpakEntryKind::Scene,
+                        cooked_bytes.clone(),
+                        Vec::new(),
+                    ),
+                    Vec::new(),
+                )
+                .map_err(nara_asset::ImportError::adapter)
+            })
+            .unwrap();
+        let Err(DeliveryError::Asset { id, message, .. }) = cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            custom_importers,
+            || false,
+            |_| {},
+        ) else {
+            panic!("expected custom NSCN importer AudioStreamPlayer WAV rejection");
+        };
+        assert_eq!(id, custom_id);
+        assert!(message.contains("Ogg Vorbis"), "{message}");
+    }
 }

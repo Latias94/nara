@@ -59,7 +59,10 @@ pub(super) use rest::{
 };
 pub(crate) use staging::CommitProperty;
 pub(super) use staging::commit_properties;
-use staging::{CheckedCallback, CommitCallback, PropertyBatch, restore_component};
+use staging::{
+    CheckedCallback, CommitCallback, PropertyBatch, SchemaStage, ValidatedSchemaSlot,
+    restore_component,
+};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
@@ -768,15 +771,16 @@ pub(super) fn stage_properties<'a, T: Copy>(
             return Ok(None);
         }
     }
-    Ok(Some(staged.into_writes()))
+    Ok(Some(staged.finish()?))
 }
 
 fn prepare_schema_property<T>(
     world: &World,
     entity: Entity,
     sample: &PropertySample<'_, T>,
-    staged: &mut Option<ComponentValue>,
-) -> Result<CommitProperty, PropertyAnimationError> {
+    staged: &mut SchemaStage,
+    next_slot: usize,
+) -> Result<Option<CommitProperty>, PropertyAnimationError> {
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
@@ -786,31 +790,80 @@ fn prepare_schema_property<T>(
             _ => None,
         })
         .ok_or_else(|| PropertyAnimationError::MissingApplier(sample.component.clone()))?;
-    prepare(world, entity, sample.path, sample.value.as_ref(), staged)
+    prepare(
+        world,
+        entity,
+        sample.path,
+        sample.value.as_ref(),
+        staged,
+        next_slot,
+    )
 }
 
-pub(crate) type PrepareSchemaProperty = fn(
-    &World,
-    Entity,
-    &ComponentFieldPath,
-    &KeyframeValue,
-    &mut Option<ComponentValue>,
-) -> Result<CommitProperty, PropertyAnimationError>;
+pub(crate) type PrepareSchemaProperty =
+    fn(
+        &World,
+        Entity,
+        &ComponentFieldPath,
+        &KeyframeValue,
+        &mut SchemaStage,
+        usize,
+    ) -> Result<Option<CommitProperty>, PropertyAnimationError>;
 
 pub(crate) fn prepare_schema_field<T: Schema>(
     world: &World,
     entity: Entity,
     path: &ComponentFieldPath,
     value: &KeyframeValue,
-    staged: &mut Option<ComponentValue>,
-) -> Result<CommitProperty, PropertyAnimationError> {
+    staged: &mut SchemaStage,
+    next_slot: usize,
+) -> Result<Option<CommitProperty>, PropertyAnimationError> {
     let component = world
         .get::<T>(entity)
         .ok_or(PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
     let schema = T::type_schema()?;
     let value = schema_value(component, &schema, path, value)?;
-    let first_field = staged.is_none();
-    component.prepare_field_write(path, value.clone(), &schema, staged)?;
+    let first_field = staged.value.is_none();
+    let restore_path = ComponentFieldPath::new(path.segments().first().cloned());
+    if schema.has_value_validator() {
+        component.prepare_field_write_unvalidated(
+            path,
+            value.clone(),
+            &schema,
+            &mut staged.value,
+        )?;
+        let reinsert = if first_field {
+            let before = T::decode_component((&component.encode_component()?).into())?;
+            Some(Box::new(move |world: &mut World| {
+                if let Ok(mut target) = world.get_entity_mut(entity)
+                    && !target.contains::<T>()
+                {
+                    target.insert(before);
+                }
+            }) as CommitCallback)
+        } else {
+            None
+        };
+        let slot = staged.validated.get_or_insert_with(|| ValidatedSchemaSlot {
+            slot: next_slot,
+            schema,
+            entries: Vec::new(),
+            restores: Vec::new(),
+            reinsert,
+            build: build_validated_schema_commit::<T>,
+        });
+        if !slot
+            .restores
+            .iter()
+            .any(|(existing, _)| existing == &restore_path)
+        {
+            let before = component.get_field(&restore_path)?;
+            slot.restores.push((restore_path, before));
+        }
+        slot.entries.push((path.clone(), value));
+        return Ok(None);
+    }
+    component.prepare_field_write(path, value.clone(), &schema, &mut staged.value)?;
     let reinsert = if first_field {
         let before = T::decode_component((&component.encode_component()?).into())?;
         Some(Box::new(move |world: &mut World| {
@@ -823,10 +876,9 @@ pub(crate) fn prepare_schema_field<T: Schema>(
     } else {
         None
     };
-    let restore_path = ComponentFieldPath::new(path.segments().first().cloned());
     let before = component.get_field(&restore_path)?;
     let path = path.clone();
-    Ok(CommitProperty::schema(
+    Ok(Some(CommitProperty::schema(
         move |world| write_schema_field::<T>(world, entity, &path, value, &schema),
         move |world| {
             if let Ok(schema) = T::type_schema() {
@@ -834,7 +886,77 @@ pub(crate) fn prepare_schema_field<T: Schema>(
             }
         },
         reinsert,
-    ))
+    )))
+}
+
+fn build_validated_schema_commit<T: Schema>(
+    entity: Entity,
+    schema: TypeSchema,
+    entries: Vec<(ComponentFieldPath, ComponentValue)>,
+    restores: Vec<(ComponentFieldPath, ComponentValue)>,
+    reinsert: Option<CommitCallback>,
+) -> CommitProperty {
+    CommitProperty::schema(
+        move |world| write_validated_schema_fields::<T>(world, entity, &entries, &schema),
+        move |world| {
+            if let Ok(schema) = T::type_schema() {
+                let _ = write_validated_schema_fields::<T>(world, entity, &restores, &schema);
+            }
+        },
+        reinsert,
+    )
+}
+
+fn write_validated_schema_fields<T: Schema>(
+    world: &mut World,
+    entity: Entity,
+    entries: &[(ComponentFieldPath, ComponentValue)],
+    schema: &TypeSchema,
+) -> bool {
+    let Some(component) = world.get::<T>(entity) else {
+        return false;
+    };
+    let Ok(mut staged) = component.encode_component().map(Some) else {
+        return false;
+    };
+    let mut writes = Vec::with_capacity(entries.len());
+    for (path, value) in entries {
+        let Ok(write) =
+            component.prepare_field_write_unvalidated(path, value.clone(), schema, &mut staged)
+        else {
+            return false;
+        };
+        if let Some(write) = write {
+            writes.push(write);
+        }
+    }
+    if let Some(candidate) = staged.as_ref()
+        && nara_reflect::validate_component_value(schema, candidate).is_err()
+    {
+        return false;
+    }
+    if writes.is_empty() {
+        return true;
+    }
+    let apply = move |component: &mut T| {
+        for write in writes {
+            write(component);
+        }
+    };
+    if T::Mutability::MUTABLE {
+        let Ok(mut entity) = world.get_entity_mut(entity) else {
+            return false;
+        };
+        // SAFETY: this branch is only used for a mutable Bevy component.
+        let Some(mut component) = (unsafe { entity.get_mut_assume_mutable::<T>() }) else {
+            return false;
+        };
+        apply(&mut component);
+        true
+    } else {
+        matches!(world.modify_component(entity, apply), Ok(Some(())))
+            && world.get::<T>(entity).is_some()
+    }
 }
 
 fn write_schema_field<T: Schema>(
@@ -878,7 +1000,7 @@ pub fn validate_schema_keyframe<T: Schema>(
 ) -> Result<(), PropertyAnimationError> {
     let schema = T::type_schema()?;
     let value = schema_value(component, &schema, path, value)?;
-    let _ = component.prepare_field_write(path, value, &schema, &mut None)?;
+    let _ = component.prepare_field_write_unvalidated(path, value, &schema, &mut None)?;
     Ok(())
 }
 
@@ -1145,9 +1267,15 @@ pub(super) fn scene_target(
     let (target, resolved) = if let Some(entities) = world.get::<AnimationTargetEntities>(entity) {
         (authored, entities.get(authored))
     } else {
-        let target = world
-            .get::<AnimationTargetScope>(entity)
-            .map_or(authored, |scope| scope.resolve(authored));
+        let target = if let Some(scope) = world.get::<AnimationTargetScope>(entity) {
+            scope.resolve(authored)
+        } else if let Some(member) = world.get::<SceneMember>(entity)
+            && let Some(manager) = world.get_resource::<SceneManager>()
+        {
+            manager.resolve_prefab_target(member.0, entity, authored)
+        } else {
+            authored
+        };
         let resolved = world
             .get::<SceneMember>(entity)
             .and_then(|member| world.get_resource::<SceneManager>()?.entities(member.0))

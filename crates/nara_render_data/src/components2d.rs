@@ -1,6 +1,6 @@
 use nara_core::{Affine2, Color, EntityUuid, Vec2};
 use nara_ecs::Component;
-use nara_reflect::Schema;
+use nara_reflect::{ComponentCodecError, Schema};
 use nara_scene::spatial::Transform2d;
 
 use crate::AlphaMode2d;
@@ -77,7 +77,8 @@ impl Default for Trail2d {
     version = 1,
     group = "Camera",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(CameraRig2d)]
 pub struct CameraBounds2d {
@@ -86,6 +87,15 @@ pub struct CameraBounds2d {
 }
 
 impl CameraBounds2d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.is_valid() {
+            return Err(ComponentCodecError::invalid_field(
+                "max",
+                "finite camera bounds with min <= max on both axes",
+            ));
+        }
+        Ok(())
+    }
     #[must_use]
     pub const fn new(min: Vec2, max: Vec2) -> Self {
         Self { min, max }

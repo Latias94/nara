@@ -1,6 +1,6 @@
 use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec3;
-use nara_reflect::{Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use rapier3d::{
     math::Pose,
     prelude::{
@@ -188,7 +188,8 @@ pub enum ColliderMass3d {
     version = 1,
     group = "Physics",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 pub struct MassProperties3d {
     pub mass: ColliderMass3d,
@@ -203,6 +204,14 @@ impl Default for MassProperties3d {
 }
 
 impl MassProperties3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        self.validate().map_err(|_| {
+            ComponentCodecError::invalid_field(
+                "mass",
+                "a positive finite mass or density and finite center of mass",
+            )
+        })
+    }
     #[must_use]
     pub const fn mass(mass: f32) -> Self {
         Self {

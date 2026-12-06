@@ -376,7 +376,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             })
         }
     });
-    let field_access = field_accessors(&persistent_fields, &support);
+    let field_access = field_accessors(&persistent_fields, args.validator.is_some(), &support);
     let postcard = postcard_methods(
         &persistent_fields,
         &skipped_decoders,
@@ -435,7 +435,11 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     })
 }
 
-fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenStream2 {
+fn field_accessors(
+    fields: &[PersistentField],
+    has_validator: bool,
+    support: &TokenStream2,
+) -> TokenStream2 {
     if fields.is_empty() {
         return TokenStream2::new();
     }
@@ -463,6 +467,104 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
             }))
         })
     });
+    let set_and_prepare = if has_validator {
+        quote! {
+            fn set_field(&mut self, path: &#support::ComponentFieldPath, value: #support::ComponentValue)
+                -> ::core::result::Result<(), #support::ComponentCodecError>
+            {
+                let schema = <Self as #support::Schema>::type_schema()?;
+                let mut staged = ::core::option::Option::None;
+                if let ::core::option::Option::Some(write) =
+                    <Self as #support::Schema>::prepare_field_write(self, path, value, &schema, &mut staged)?
+                {
+                    write(self);
+                }
+                ::core::result::Result::Ok(())
+            }
+
+            fn prepare_field_write_unvalidated(
+                &self,
+                path: &#support::ComponentFieldPath,
+                value: #support::ComponentValue,
+                schema: &#support::TypeSchema,
+                staged: &mut ::core::option::Option<#support::ComponentValue>,
+            ) -> ::core::result::Result<
+                ::core::option::Option<::std::boxed::Box<dyn ::core::ops::FnOnce(&mut Self)>>,
+                #support::ComponentCodecError,
+            > {
+                if staged.is_none() {
+                    *staged = ::core::option::Option::Some(
+                        <Self as #support::Schema>::encode_component(self)?,
+                    );
+                }
+                let (field, relative) = #support::split_field_path(path)?;
+                match field {
+                    #(#preparers,)*
+                    _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
+                }
+            }
+
+            fn prepare_field_write(
+                &self,
+                path: &#support::ComponentFieldPath,
+                value: #support::ComponentValue,
+                schema: &#support::TypeSchema,
+                staged: &mut ::core::option::Option<#support::ComponentValue>,
+            ) -> ::core::result::Result<
+                ::core::option::Option<::std::boxed::Box<dyn ::core::ops::FnOnce(&mut Self)>>,
+                #support::ComponentCodecError,
+            > {
+                let previous = staged.clone();
+                match <Self as #support::Schema>::prepare_field_write_unvalidated(
+                    self, path, value, schema, staged,
+                ) {
+                    ::core::result::Result::Ok(write) => {
+                        if let ::core::option::Option::Some(candidate) = staged.as_ref()
+                            && let ::core::result::Result::Err(error) =
+                                #support::validate_component_value(schema, candidate)
+                        {
+                            *staged = previous;
+                            return ::core::result::Result::Err(error);
+                        }
+                        ::core::result::Result::Ok(write)
+                    }
+                    ::core::result::Result::Err(error) => {
+                        *staged = previous;
+                        ::core::result::Result::Err(error)
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {
+            fn set_field(&mut self, path: &#support::ComponentFieldPath, value: #support::ComponentValue)
+                -> ::core::result::Result<(), #support::ComponentCodecError>
+            {
+                let (field, relative) = #support::split_field_path(path)?;
+                match field {
+                    #(#writers,)*
+                    _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
+                }
+            }
+
+            fn prepare_field_write(
+                &self,
+                path: &#support::ComponentFieldPath,
+                value: #support::ComponentValue,
+                schema: &#support::TypeSchema,
+                staged: &mut ::core::option::Option<#support::ComponentValue>,
+            ) -> ::core::result::Result<
+                ::core::option::Option<::std::boxed::Box<dyn ::core::ops::FnOnce(&mut Self)>>,
+                #support::ComponentCodecError,
+            > {
+                let (field, relative) = #support::split_field_path(path)?;
+                match field {
+                    #(#preparers,)*
+                    _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
+                }
+            }
+        }
+    };
     quote! {
         fn get_field(&self, path: &#support::ComponentFieldPath)
             -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError>
@@ -477,32 +579,7 @@ fn field_accessors(fields: &[PersistentField], support: &TokenStream2) -> TokenS
             }
         }
 
-        fn set_field(&mut self, path: &#support::ComponentFieldPath, value: #support::ComponentValue)
-            -> ::core::result::Result<(), #support::ComponentCodecError>
-        {
-            let (field, relative) = #support::split_field_path(path)?;
-            match field {
-                #(#writers,)*
-                _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
-            }
-        }
-
-        fn prepare_field_write(
-            &self,
-            path: &#support::ComponentFieldPath,
-            value: #support::ComponentValue,
-            schema: &#support::TypeSchema,
-            staged: &mut ::core::option::Option<#support::ComponentValue>,
-        ) -> ::core::result::Result<
-            ::core::option::Option<::std::boxed::Box<dyn ::core::ops::FnOnce(&mut Self)>>,
-            #support::ComponentCodecError,
-        > {
-            let (field, relative) = #support::split_field_path(path)?;
-            match field {
-                #(#preparers,)*
-                _ => ::core::result::Result::Err(#support::ComponentCodecError::missing_field(field)),
-            }
-        }
+        #set_and_prepare
     }
 }
 

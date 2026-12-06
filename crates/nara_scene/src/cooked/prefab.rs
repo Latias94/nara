@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "runtime")]
+use std::sync::Arc;
 
 use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
@@ -374,6 +376,8 @@ impl<'a> CookedPrefab<'a> {
             }
             derived[slot] = id;
         }
+        #[cfg(feature = "runtime")]
+        let prefab_targets = Arc::new(self.build_prefab_targets(&derived));
         let prefab = PrefabPreparation {
             mount_bindings: &self.mount_bindings,
             remap: Some(PrefabRemap {
@@ -390,7 +394,52 @@ impl<'a> CookedPrefab<'a> {
         Ok(PreparedPrefab {
             scene: self.rows.prepare(registry, unknown, Some(&prefab))?,
             root_uuid: instance_uuid,
+            #[cfg(feature = "runtime")]
+            prefab_targets,
         })
+    }
+
+    #[cfg(feature = "runtime")]
+    fn build_prefab_targets(&self, derived: &[EntityUuid]) -> AnimationTargetBindings {
+        let mut slot_children = vec![Vec::new(); self.slots.len()];
+        for (slot, meta) in self.slots.iter().enumerate() {
+            if let Some(parent) = meta.parent {
+                slot_children[parent].push(slot);
+            }
+        }
+        let mut scope_indices = vec![None; self.slots.len()];
+        let mut scopes = Vec::new();
+        for slot in 0..self.slots.len() {
+            if slot != self.root_slot && slot_children[slot].is_empty() {
+                continue;
+            }
+            let mut scope = BTreeMap::new();
+            if slot == self.root_slot {
+                scope.insert(self.slots[slot].segment, derived[slot]);
+            }
+            for &child in &slot_children[slot] {
+                scope.insert(self.slots[child].segment, derived[child]);
+            }
+            if !scope.is_empty() {
+                scope_indices[slot] = Some(scopes.len() as u32);
+                scopes.push(scope);
+            }
+        }
+        let mut players = BTreeMap::new();
+        for (slot, &target) in derived.iter().enumerate() {
+            let mut order = Vec::new();
+            let mut cursor = Some(slot);
+            while let Some(current) = cursor {
+                if let Some(index) = scope_indices[current] {
+                    order.push(index);
+                }
+                cursor = self.slots[current].parent;
+            }
+            if !order.is_empty() {
+                players.insert(target, order);
+            }
+        }
+        AnimationTargetBindings { scopes, players }
     }
 
     #[cfg(feature = "runtime")]
@@ -417,6 +466,8 @@ fn parent_slot(parent: i32, count: usize, root: bool) -> Option<Option<usize>> {
 pub struct PreparedPrefab<'a> {
     scene: PreparedScene<'a>,
     root_uuid: EntityUuid,
+    #[cfg(feature = "runtime")]
+    prefab_targets: Arc<AnimationTargetBindings>,
 }
 
 impl<'a> PreparedPrefab<'a> {
@@ -431,7 +482,7 @@ impl<'a> PreparedPrefab<'a> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn into_scene(self) -> PreparedScene<'a> {
-        self.scene
+    pub(crate) fn into_parts(self) -> (PreparedScene<'a>, Arc<AnimationTargetBindings>) {
+        (self.scene, self.prefab_targets)
     }
 }

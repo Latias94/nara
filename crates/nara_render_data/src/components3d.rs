@@ -176,7 +176,8 @@ impl LodGroup3d {
     version = 1,
     group = "Camera",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(Transform3d)]
 pub struct OrbitCamera3d {
@@ -224,6 +225,21 @@ impl Default for OrbitCamera3d {
 }
 
 impl OrbitCamera3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.min_distance.is_finite() || self.min_distance <= 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "min_distance",
+                "a positive finite minimum orbit distance",
+            ));
+        }
+        if !self.max_distance.is_finite() || self.max_distance < self.min_distance {
+            return Err(ComponentCodecError::invalid_field(
+                "max_distance",
+                "a finite maximum orbit distance greater than or equal to min_distance",
+            ));
+        }
+        Ok(())
+    }
     #[must_use]
     pub const fn with_target(mut self, target: Option<EntityUuid>) -> Self {
         self.target = target;

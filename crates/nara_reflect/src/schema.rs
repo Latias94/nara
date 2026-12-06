@@ -152,6 +152,11 @@ impl ComponentSchema {
     }
 
     #[must_use]
+    pub const fn has_value_validator(&self) -> bool {
+        self.value_validator.is_some()
+    }
+
+    #[must_use]
     pub fn with_aliases(mut self, aliases: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.aliases.extend(aliases.into_iter().map(Into::into));
         self

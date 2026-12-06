@@ -19,7 +19,10 @@ use nara_asset::{
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
 };
-use nara_audio::{AudioClipSource, AudioCodec, AudioStreamPlayer, validate_cooked_audio};
+use nara_audio::{
+    AudioClipSource, AudioCodec, AudioStreamPlayer, cooked_audio_fits_static_limit,
+    validate_cooked_audio,
+};
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render_2d::material::SpriteMaterialAsset;
@@ -83,8 +86,8 @@ struct ProductLinks {
     tile_counts: BTreeMap<AssetProductRef, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
     audio_streams: Vec<AudioStreamReference>,
-    audio_codecs: BTreeMap<AssetProductRef, AudioCodec>,
-    product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
+    audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
+    product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
     image_extents: BTreeMap<AssetProductRef, ImageExtent>,
     fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
     skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
@@ -98,7 +101,17 @@ struct ProductLinks {
 impl ProductLinks {
     fn require_primary(&mut self, owner: AssetProductRef, target: AssetId, kind: NpakEntryKind) {
         self.product_kinds
-            .push((owner, AssetProductRef::primary(target), kind));
+            .push((owner, AssetProductRef::primary(target), kind, true));
+    }
+
+    fn require_deferred_primary(
+        &mut self,
+        owner: AssetProductRef,
+        target: AssetId,
+        kind: NpakEntryKind,
+    ) {
+        self.product_kinds
+            .push((owner, AssetProductRef::primary(target), kind, false));
     }
 }
 
@@ -165,11 +178,11 @@ impl Cooker {
                     }
                     error => error,
                 })?;
-                let (bundle, hit) = self.cook_asset(source, &mut links)?;
+                let (bundle, hit) = self.cook_asset(source)?;
                 for product in bundle.into_products() {
                     let product_ref = product.reference;
                     let payload = self.pack_product(source, product, &mut links)?;
-                    for &dependency in &payload.dependencies {
+                    for dependency in payload.all_dependencies() {
                         if !pack.contains_key(&dependency) {
                             pending.entry(dependency).or_insert(Some(product_ref));
                         }
@@ -183,7 +196,7 @@ impl Cooker {
                 return Err(self.missing_product(reference, owner));
             }
         }
-        for (owner, reference, expected) in links.product_kinds {
+        for (owner, reference, expected, immediate) in links.product_kinds {
             let actual = pack
                 .get(&reference)
                 .ok_or_else(|| self.missing_product(reference, Some(owner)))?
@@ -196,8 +209,10 @@ impl Cooker {
                     actual,
                 });
             }
-            if owner != reference
+            if immediate
+                && owner != reference
                 && let Some(payload) = pack.get_mut(&owner)
+                && !payload.dependencies.contains(&reference)
             {
                 payload.dependencies.push(reference);
             }
@@ -309,8 +324,8 @@ impl Cooker {
         for stream in links.audio_streams {
             check_stop(stop)?;
             let clip = AssetProductRef::primary(stream.clip);
-            let codec = *links
-                .audio_codecs
+            let (codec, _) = *links
+                .audio_products
                 .get(&clip)
                 .ok_or_else(|| self.missing_product(clip, Some(stream.owner)))?;
             if codec != AudioCodec::OggVorbis {
@@ -318,6 +333,16 @@ impl Cooker {
                     "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis audio, got {codec:?} from '{}'",
                     stream.entity, stream.field, stream.owner, stream.clip
                 )));
+            }
+        }
+        for (&owner, payload) in &pack {
+            check_stop(stop)?;
+            for &dependency in &payload.dependencies {
+                if let Some(&(_, false)) = links.audio_products.get(&dependency) {
+                    return Err(self.asset(owner.source_id())?.error(format!(
+                        "product {owner} requires audio {dependency} as an immediate static clip, exceeding the static PCM limit"
+                    )));
+                }
             }
         }
         if self.cache_misses > 0
@@ -346,15 +371,11 @@ impl Cooker {
         }
     }
 
-    fn cook_asset(
-        &self,
-        asset: Source<'_>,
-        links: &mut ProductLinks,
-    ) -> Result<(ImportedBundle, bool), DeliveryError> {
+    fn cook_asset(&self, asset: Source<'_>) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
-            let (bytes, hit) = self.cook_scene(asset, links)?;
+            let (bytes, hit) = self.cook_scene(asset)?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, Vec::new()),
                 hit,
@@ -411,16 +432,23 @@ impl Cooker {
             mut dependencies,
             compression,
         } = product;
+        let mut deferred_dependencies = Vec::new();
         let mut linked = Vec::new();
         let mut compress = bytes.len() >= 1_024;
         match kind {
             NpakEntryKind::Scene => {
                 let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend(scene.all_asset_dependencies());
+                dependencies.extend_from_slice(scene.asset_dependencies());
+                deferred_dependencies.extend_from_slice(scene.deferred_asset_dependencies());
+                let prepared = scene
+                    .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .map_err(|error| asset.error(error))?;
+                record_component_links(asset, reference, &prepared, links)?;
             }
             NpakEntryKind::Prefab => {
                 let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend(prefab.all_asset_dependencies());
+                dependencies.extend_from_slice(prefab.asset_dependencies());
+                deferred_dependencies.extend_from_slice(prefab.deferred_asset_dependencies());
                 let prepared = prefab
                     .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
@@ -475,7 +503,11 @@ impl Cooker {
             NpakEntryKind::Custom(_) => compress = true,
             NpakEntryKind::Audio => {
                 let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
-                links.audio_codecs.insert(reference, codec);
+                let static_eligible =
+                    cooked_audio_fits_static_limit(&bytes).map_err(|error| asset.error(error))?;
+                links
+                    .audio_products
+                    .insert(reference, (codec, static_eligible));
                 compress = matches!(codec, AudioCodec::PcmWav);
             }
             NpakEntryKind::Font => {
@@ -579,7 +611,9 @@ impl Cooker {
                 return Err(asset.error(format!("product {reference} links to itself")));
             }
             dependencies.push(target);
-            links.product_kinds.push((reference, target, expected));
+            links
+                .product_kinds
+                .push((reference, target, expected, true));
         }
         let compression = match compression {
             ProductCompression::None => NpakCompression::None,
@@ -594,14 +628,11 @@ impl Cooker {
             bytes,
             compression,
             dependencies,
+            deferred_dependencies,
         })
     }
 
-    fn cook_scene(
-        &self,
-        asset: Source<'_>,
-        links: &mut ProductLinks,
-    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+    fn cook_scene(&self, asset: Source<'_>) -> Result<(Vec<u8>, bool), DeliveryError> {
         let source = self.read(asset, DOCUMENT_LIMIT)?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
@@ -609,17 +640,11 @@ impl Cooker {
             self.read_prefab(id, &mut prefab_inputs)
         })?;
         let version = self.document_cache_version("nara.scene.nscn.v3", prefab_inputs);
-        let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
+        self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)
                 .map_err(|error| asset.cook_error(error))
-        })?;
-        let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
-        let prepared = scene
-            .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
-            .map_err(|error| asset.error(error))?;
-        record_component_links(asset, AssetProductRef::primary(asset.id), &prepared, links)?;
-        Ok((bytes, hit))
+        })
     }
 
     fn cook_prefab(&self, asset: Source<'_>) -> Result<(Vec<u8>, bool), DeliveryError> {
@@ -807,7 +832,7 @@ fn record_component_links(
 ) -> Result<(), DeliveryError> {
     for row in prepared.rows() {
         for (_, reference, expected) in row.asset_links_3d() {
-            links.product_kinds.push((owner, reference, expected));
+            links.product_kinds.push((owner, reference, expected, true));
         }
         if let Some(sprite) = row.get::<SpriteSource>() {
             if let Some(image) = sprite.image {
@@ -823,7 +848,7 @@ fn record_component_links(
         if let Some(stream) = row.get::<AudioStreamPlayer>()
             && let Some(clip) = stream.clip
         {
-            links.require_primary(owner, clip, NpakEntryKind::Audio);
+            links.require_deferred_primary(owner, clip, NpakEntryKind::Audio);
             links.audio_streams.push(AudioStreamReference {
                 owner,
                 entity: row.id(),
@@ -835,11 +860,11 @@ fn record_component_links(
             for level in &lod.levels {
                 links
                     .product_kinds
-                    .push((owner, level.mesh, NpakEntryKind::Mesh));
+                    .push((owner, level.mesh, NpakEntryKind::Mesh, true));
                 if let Some(material) = level.material {
                     links
                         .product_kinds
-                        .push((owner, material, NpakEntryKind::Material3d));
+                        .push((owner, material, NpakEntryKind::Material3d, true));
                 }
             }
         }
@@ -850,14 +875,14 @@ fn record_component_links(
         {
             links
                 .product_kinds
-                .push((owner, *document, NpakEntryKind::FretBundle));
+                .push((owner, *document, NpakEntryKind::FretBundle, true));
         }
         if let Some(particles) = row.get::<ParticleEmitter2d>()
             && let Some(texture) = particles.config.texture
         {
             links
                 .product_kinds
-                .push((owner, texture, NpakEntryKind::Image));
+                .push((owner, texture, NpakEntryKind::Image, true));
         }
         if let Some(map) = row.get::<TilemapSource>() {
             map.validate().map_err(|error| {
@@ -958,7 +983,19 @@ pub(super) struct Payload {
     pub(super) kind: NpakEntryKind,
     pub(super) bytes: Vec<u8>,
     pub(super) compression: NpakCompression,
+    /// Immediate activation dependencies (used for segment grouping and manifest prefetch edges).
     pub(super) dependencies: Vec<AssetProductRef>,
+    /// Deferred on-demand dependencies (packaged into archives without forcing boot residency).
+    pub(super) deferred_dependencies: Vec<AssetProductRef>,
+}
+
+impl Payload {
+    pub(super) fn all_dependencies(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.dependencies
+            .iter()
+            .chain(&self.deferred_dependencies)
+            .copied()
+    }
 }
 
 pub(super) struct Pack(pub(super) BTreeMap<AssetProductRef, Payload>);

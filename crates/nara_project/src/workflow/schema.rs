@@ -45,11 +45,19 @@ pub(super) fn scene_schemas(
             .components()
             .binary_search_by(|internal| internal.id().cmp(schema.id()))
         {
-            Ok(index) if &builtin.components()[index] != schema => {
-                let error = ComponentRegistryError::DuplicateComponentId(schema.id().clone());
-                return Err(ComponentCodecError::Message(error.to_string()));
+            Ok(index) => {
+                let internal = &builtin.components()[index];
+                let compatible = internal == schema
+                    || (schema.authoring_initial_value().is_none()
+                        && internal.authoring_initial_value().is_some_and(|initial| {
+                            &schema.clone().with_authoring_initial_value(initial.clone())
+                                == internal
+                        }));
+                if !compatible {
+                    let error = ComponentRegistryError::DuplicateComponentId(schema.id().clone());
+                    return Err(ComponentCodecError::Message(error.to_string()));
+                }
             }
-            Ok(_) => {}
             Err(_) => schemas.push(schema.clone()),
         }
     }
@@ -288,5 +296,24 @@ mod tests {
         let error = scene_schemas(&conflict).unwrap_err();
         assert!(error.to_string().contains("nara.RenderLayers"));
         assert!(error.to_string().contains("already registered"));
+
+        // Exporting an engine built-in whose native type_schema() omits authoring_initial_value
+        // must remain compatible with the enriched built-in catalog.
+        let native_sprite = nara_scene::components::SpriteSource::type_schema().unwrap();
+        assert!(native_sprite.authoring_initial_value().is_none());
+        let project_sprite =
+            ComponentSchemaCatalog::from_components([native_sprite.clone()]).unwrap();
+        let merged = scene_schemas(&project_sprite).unwrap();
+        let resolved = merged
+            .iter()
+            .find(|schema| schema.id() == native_sprite.id())
+            .unwrap();
+        assert!(resolved.authoring_initial_value().is_some());
+
+        let conflicting_sprite = ComponentSchemaCatalog::from_components([
+            native_sprite.with_group("Conflicting sprite group")
+        ])
+        .unwrap();
+        assert!(scene_schemas(&conflicting_sprite).is_err());
     }
 }

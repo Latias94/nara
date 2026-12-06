@@ -6,7 +6,10 @@ use bevy_ecs::{
     entity::Entity,
     world::World,
 };
-use nara_reflect::{ComponentTypeId, ComponentValue, Schema};
+use nara_reflect::{
+    ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, TypeSchema,
+    validate_component_value,
+};
 
 use super::{
     MorphWeights3d, PrepareProperty, PreparedPropertyWrite, PropertyAnimationError,
@@ -72,6 +75,14 @@ impl CommitProperty {
             write: Some(CommitWrite::Callback(Box::new(write))),
             restore_field: Some(Box::new(restore_field)),
             restore_component: reinsert.map(RestoreComponent::Schema),
+        }
+    }
+
+    pub(super) fn placeholder() -> Self {
+        Self {
+            write: None,
+            restore_field: None,
+            restore_component: None,
         }
     }
 
@@ -148,8 +159,32 @@ pub(super) fn restore_component<T: Component<Mutability = Mutable> + PartialEq>(
 }
 
 #[derive(Default)]
+pub(crate) struct SchemaStage {
+    pub(crate) value: Option<ComponentValue>,
+    pub(crate) validated: Option<ValidatedSchemaSlot>,
+}
+
+pub(crate) type SchemaFieldWrite = (ComponentFieldPath, ComponentValue);
+pub(crate) type ValidatedSchemaCommitBuilder = fn(
+    Entity,
+    TypeSchema,
+    Vec<SchemaFieldWrite>,
+    Vec<SchemaFieldWrite>,
+    Option<CommitCallback>,
+) -> CommitProperty;
+
+pub(crate) struct ValidatedSchemaSlot {
+    pub(crate) slot: usize,
+    pub(crate) schema: TypeSchema,
+    pub(crate) entries: Vec<SchemaFieldWrite>,
+    pub(crate) restores: Vec<SchemaFieldWrite>,
+    pub(crate) reinsert: Option<CommitCallback>,
+    pub(crate) build: ValidatedSchemaCommitBuilder,
+}
+
+#[derive(Default)]
 pub(super) struct PropertyBatch<'a> {
-    schema: HashMap<(Entity, &'a ComponentTypeId), Option<ComponentValue>>,
+    schema: HashMap<(Entity, &'a ComponentTypeId), SchemaStage>,
     writes: Vec<CommitProperty>,
     morph_slots: HashMap<Entity, usize>,
 }
@@ -197,9 +232,16 @@ impl<'a> PropertyBatch<'a> {
                 self.stage_morph_weight(entity, morph, index, value);
             }
             _ => {
+                let next_slot = self.writes.len();
                 let staged = self.schema.entry((entity, component)).or_default();
-                let write = prepare_schema_property(world, entity, sample, staged)?;
-                self.push_callback(write);
+                let had_validated = staged.validated.is_some();
+                if let Some(write) =
+                    prepare_schema_property(world, entity, sample, staged, next_slot)?
+                {
+                    self.push_callback(write);
+                } else if !had_validated && staged.validated.is_some() {
+                    self.push_callback(CommitProperty::placeholder());
+                }
             }
         }
         Ok(true)
@@ -233,8 +275,22 @@ impl<'a> PropertyBatch<'a> {
         weights.insert(index, value);
     }
 
-    pub(super) fn into_writes(self) -> Vec<CommitProperty> {
-        self.writes
+    pub(super) fn finish(mut self) -> Result<Vec<CommitProperty>, PropertyAnimationError> {
+        for ((entity, _), stage) in self.schema {
+            if let Some(validated) = stage.validated {
+                if let Some(candidate) = stage.value.as_ref() {
+                    validate_component_value(&validated.schema, candidate)?;
+                }
+                self.writes[validated.slot] = (validated.build)(
+                    entity,
+                    validated.schema,
+                    validated.entries,
+                    validated.restores,
+                    validated.reinsert,
+                );
+            }
+        }
+        Ok(self.writes)
     }
 }
 
