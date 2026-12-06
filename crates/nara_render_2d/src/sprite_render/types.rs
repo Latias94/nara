@@ -376,6 +376,8 @@ impl SpriteMaterialKey {
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct QueuedSpriteItems {
     items: Vec<QueuedSpriteItem>,
+    #[cfg(feature = "wgpu")]
+    pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
 }
 
 impl QueuedSpriteItems {
@@ -429,6 +431,8 @@ pub struct SpriteBatch {
 pub struct SpriteBatches {
     batches: Arc<[SpriteBatch]>,
     #[cfg(feature = "wgpu")]
+    pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
+    #[cfg(feature = "wgpu")]
     pub(crate) picks: Arc<[crate::sprite_render::presentation::PickQuad2d]>,
 }
 
@@ -441,6 +445,7 @@ impl SpriteBatches {
         self.batches = batches.into();
         #[cfg(feature = "wgpu")]
         {
+            self.views = None;
             self.picks = Arc::default();
         }
     }

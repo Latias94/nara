@@ -144,7 +144,7 @@ pub struct Gpu3dPass {
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     #[cfg(feature = "interaction")]
-    lod_presentation: presentation::LodPresentation,
+    mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
     scene: Scene,
     vfx_scene: VfxScene,
@@ -322,7 +322,7 @@ impl RenderViewPass for Gpu3dPass {
         complete: bool,
     ) {
         #[cfg(feature = "interaction")]
-        self.lod_presentation.set_enabled(world);
+        self.mesh_presentation.set_enabled(world);
         self.lod_views.capture(world, frames, complete);
         self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
@@ -363,7 +363,7 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.frame = self.frame.saturating_add(1);
         #[cfg(feature = "interaction")]
-        self.lod_presentation.abort_recording();
+        self.mesh_presentation.abort_recording();
         self.uploaded = None;
         self.vfx.begin_frame(self.frame);
         if let Some(gpu) = &mut self.gpu {
@@ -377,7 +377,7 @@ impl RenderViewPass for Gpu3dPass {
 
     fn abort_frame(&mut self) {
         #[cfg(feature = "interaction")]
-        self.lod_presentation.abort_recording();
+        self.mesh_presentation.abort_recording();
         self.target_captures.clear();
         self.uploaded = None;
         self.vfx.abort_frame();
@@ -667,7 +667,7 @@ impl RenderViewPass for Gpu3dPass {
             schedule::OPAQUE => {
                 gpu.record_opaque(context, record, pass, feature_view, &mut self.after_opaque)?;
                 #[cfg(feature = "interaction")]
-                self.lod_presentation.record(
+                self.mesh_presentation.record(
                     context.frame,
                     view.id,
                     &self.scene.instances,
@@ -699,7 +699,7 @@ impl RenderViewPass for Gpu3dPass {
     fn clear_caches(&mut self) {
         #[cfg(feature = "interaction")]
         {
-            self.lod_presentation = presentation::LodPresentation::default();
+            self.mesh_presentation = presentation::MeshPresentation::default();
         }
         self.target_captures.clear();
         self.gpu = None;
@@ -713,7 +713,17 @@ impl RenderViewPass for Gpu3dPass {
 impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
     fn on_window_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {
         #[cfg(feature = "interaction")]
-        self.lod_presentation.window_submitted(_world, _frame);
+        self.mesh_presentation.window_submitted(_frame);
+    }
+
+    fn on_window_discarded(
+        &mut self,
+        _window: nara_window::WindowId,
+        _stamp: nara_render_core::RenderPresentationStamp,
+    ) {
+        #[cfg(feature = "interaction")]
+        self.mesh_presentation
+            .discard(nara_render_core::RenderTarget::Window(_window), _stamp);
     }
 
     fn on_presented(
@@ -722,26 +732,38 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         _frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
         #[cfg(feature = "interaction")]
-        self.lod_presentation.present_window(_world, _frame);
+        self.mesh_presentation.present_window(_world, _frame);
         Ok(())
     }
 
     fn on_image_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {
         #[cfg(feature = "interaction")]
-        self.lod_presentation.submit_image(_world, _frame);
+        self.mesh_presentation.submit_image(_world, _frame);
+    }
+
+    fn on_image_invalidated(
+        &mut self,
+        _world: &World,
+        image: Handle<RenderImage2d>,
+        _stamp: Option<nara_render_core::RenderPresentationStamp>,
+    ) {
+        let target = nara_render_core::RenderTarget::Image(image);
+        self.scene.instances.lods.retire_target(target);
+        #[cfg(feature = "interaction")]
+        self.mesh_presentation.invalidate(_world, target, _stamp);
     }
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
         let target = nara_render_core::RenderTarget::Window(window);
         self.scene.instances.lods.retire_target(target);
         #[cfg(feature = "interaction")]
-        self.lod_presentation.invalidate(_world, target);
+        self.mesh_presentation.invalidate(_world, target, None);
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
         self.scene.instances.lods.clear_history();
         #[cfg(feature = "interaction")]
-        self.lod_presentation.detach(_world);
+        self.mesh_presentation.detach(_world);
     }
 }
 

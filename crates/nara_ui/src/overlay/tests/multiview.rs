@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
+use fret_core::{PointerButton, UiValue};
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_core::{
@@ -80,13 +81,13 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     let mut image_targets = RenderImageTargets::default();
     image_targets.insert(image);
     world.insert_resource(image_targets);
-    let document = UiDocument::new(
+    let mut document = UiDocument::new(
         crate::parse_blueprint(
             r##"
             template Panel {
                 box width=128 height=128 flex-direction="row" {
-                    box bg="#ec6f31" width=64 height=128 {
-                        button width=64 height=40 on-click="orange";
+                    box bg="{warm ? '#ec6f31' : '#34d05a'}" width=64 height=128 {
+                        button width="{button_width}" height=40 on-click="orange";
                     }
                     box bg="#249fd0" width=64 height=128 {
                         button width=64 height=40 on-click="blue";
@@ -99,6 +100,10 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         "Panel",
     )
     .unwrap();
+    let warm = document.data_mut().path("warm");
+    let button_width = document.data_mut().path("button_width");
+    assert!(document.data_mut().set(warm, UiValue::Bool(true)));
+    assert!(document.data_mut().set(button_width, UiValue::I64(64)));
     let id = world.non_send_mut::<Ui>().mount(
         document,
         UiSurfaceMode::ScreenOverlay {
@@ -292,21 +297,186 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
         panel_pixel(views[1], eyes[1], Vec2::new(96.0, 20.0)),
     ];
     assert_window_clicks(&mut app, window.id, clicks);
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<RenderImageTargets>()
-        .remove(image.image());
-    app.update_with_delta(Duration::ZERO).unwrap();
-    let ui = app.world().non_send::<Ui>();
-    let stamp = last_stamp.unwrap();
+
+    let mut window_views = ExtractedViews::default();
+    for &view in &views[..2] {
+        window_views.push(view);
+    }
+    let window_frame = |index, views: &ExtractedViews| {
+        let mut batch = RenderFrameBuilder::new(generation, index, views);
+        batch.primary_window(Some(window.id));
+        batch.add_window(&window, true);
+        batch.build().unwrap()
+    };
+    let first = window_frame(7, &window_views);
+    let mut shifted_views = ExtractedViews::default();
+    for (view, eye) in views[..2].iter().zip(eyes) {
+        shifted_views.push(ExtractedView {
+            mapping: ViewMapping3d::new(projection * look_at_mat4(-eye, Vec3::ZERO, Vec3::Y))
+                .unwrap()
+                .into(),
+            ..*view
+        });
+    }
+    let second = window_frame(8, &shifted_views);
+    let submit = |renderer: &mut Renderer, world: &World, batch: &nara_render_core::RenderFrame| {
+        renderer
+            .render_frame(world, batch, &[(window.id, window_target)])
+            .unwrap()
+            .report
+            .presented_packet(batch.packets()[0].target())
+            .unwrap()
+            .clone()
+    };
+    let first = submit(&mut renderer, app.world(), &first);
+    let second = submit(&mut renderer, app.world(), &second);
+    let world = app.world_mut().unwrap();
+    renderer.passes_mut().on_presented(world, &first).unwrap();
+    publish_presented_world_frame(world, &first, Some(WorldInputMapping2d::identity()));
+    let stamp = first.presentation_stamp();
+    let window_id = RenderTarget::Window(window.id);
+    let rtt_id = RenderTarget::Image(image.image());
+    for view in &views[..2] {
+        let ui = world.non_send::<Ui>();
+        assert_eq!(
+            ui.world_presentation(id, window_id, view.id, stamp)
+                .unwrap()
+                .view,
+            *view
+        );
+        assert!(
+            ui.world_presentation(id, window_id, view.id, second.presentation_stamp())
+                .is_none()
+        );
+    }
+    renderer
+        .passes_mut()
+        .discard_window_submission(window.id, second.presentation_stamp());
+    renderer.passes_mut().on_presented(world, &second).unwrap();
     assert!(
-        ui.world_presentation(id, RenderTarget::Image(image.image()), views[2].id, stamp)
+        world
+            .non_send::<Ui>()
+            .world_presentation(id, window_id, views[0].id, stamp)
+            .is_some()
+    );
+
+    let before_reinsert = last_stamp.unwrap();
+    assert!(
+        world
+            .non_send::<Ui>()
+            .world_presentation(id, rtt_id, views[2].id, before_reinsert)
+            .is_some()
+    );
+    let mut targets = world.resource_mut::<RenderImageTargets>();
+    targets.remove(image.image());
+    targets.insert(image);
+    assert!(
+        world
+            .non_send::<Ui>()
+            .world_presentation(id, rtt_id, views[2].id, before_reinsert)
+            .is_none()
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let mut image_views = ExtractedViews::default();
+    image_views.push(views[2]);
+    let submit_image = |renderer: &mut Renderer, world: &World, index| {
+        let mut batch = RenderFrameBuilder::new(generation, index, &image_views);
+        batch.add_image_targets(world.resource::<RenderImageTargets>());
+        renderer
+            .render_frame(world, &batch.build().unwrap(), &[])
+            .unwrap()
+    };
+    assert!(
+        send_window_buttons(
+            &mut app,
+            window.id,
+            [(clicks[0], ButtonTransitionPhase::Pressed)]
+        )
+        .is_empty()
+    );
+    let ui = app.world().non_send::<Ui>();
+    let (layout, paint, focus) = {
+        let document = ui.document(id).unwrap();
+        assert_eq!(
+            document.mouse_capture_button(),
+            Some(PointerButton::Primary)
+        );
+        (
+            document.layout_revision(),
+            document.prepared_revision(),
+            document.tree().focused().unwrap(),
+        )
+    };
+    {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        assert!(
+            ui.document_mut(id)
+                .unwrap()
+                .data_mut()
+                .set(warm, UiValue::Bool(false))
+        );
+    }
+    let repaint = submit_image(&mut renderer, app.world(), 9);
+    let texture = repaint.images[0].1.native_texture().unwrap();
+    let pixels = readback(&gpu, texture, image_extent);
+    let pixel = panel_pixel(views[2], eyes[2], Vec2::new(32.0, 96.0));
+    let index = (pixel.y as usize * image_extent.width as usize + pixel.x as usize) * 4;
+    assert!(pixels[index + 1] > 150 && pixels[index] < 100);
+    dump_readback("world-ui-rtt-repaint", image_extent, &pixels);
+    let ui = app.world().non_send::<Ui>();
+    {
+        let document = ui.document(id).unwrap();
+        assert!(document.prepared_revision() > paint);
+        assert_eq!(document.layout_revision(), layout);
+        assert_eq!(document.tree().focused(), Some(focus));
+        assert_eq!(
+            document.mouse_capture_button(),
+            Some(PointerButton::Primary)
+        );
+    }
+    assert!(
+        ui.surfaces.borrow()[&id]
+            .world_focus_presentation(window.id, stamp)
+            .is_some()
+    );
+    assert_eq!(
+        send_window_buttons(
+            &mut app,
+            window.id,
+            [(clicks[0], ButtonTransitionPhase::Released)]
+        ),
+        ["orange"]
+    );
+    assert_window_clicks(&mut app, window.id, clicks);
+
+    {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        assert!(
+            ui.document_mut(id)
+                .unwrap()
+                .data_mut()
+                .set(button_width, UiValue::I64(32))
+        );
+    }
+    let resized = submit_image(&mut renderer, app.world(), 10);
+    let ui = app.world().non_send::<Ui>();
+    assert!(ui.document(id).unwrap().layout_revision() > layout);
+    assert!(
+        ui.world_presentation(id, window_id, views[0].id, stamp)
             .is_none()
     );
     assert!(
-        ui.world_presentation(id, RenderTarget::Window(window.id), views[1].id, stamp)
+        ui.surfaces.borrow()[&id]
+            .world_focus_presentation(window.id, stamp)
+            .is_none()
+    );
+    let resized_stamp = resized.images[0].1.presentation_stamp().unwrap();
+    assert!(
+        ui.world_presentation(id, rtt_id, views[2].id, resized_stamp)
             .is_some()
     );
+    renderer.check_errors().unwrap();
 }
 
 fn panel_pixel(view: ExtractedView, eye: Vec3, local: Vec2) -> Vec2 {
@@ -340,37 +510,47 @@ fn assert_panel_colors(pixels: &[u8], extent: Extent2d, view: ExtractedView, eye
 }
 
 fn assert_window_clicks(app: &mut App, window: WindowId, positions: [Vec2; 2]) {
-    let edges = positions.into_iter().flat_map(|position| {
+    let buttons = positions.into_iter().flat_map(|position| {
         [
             ButtonTransitionPhase::Pressed,
             ButtonTransitionPhase::Released,
         ]
-        .map(|phase| {
-            InputEdge::new(
-                InputWindowId::new(window.get()),
-                InputSeatId::PRIMARY,
-                InputEdgeKind::PointerButton {
-                    pointer: InputPointerId::PRIMARY,
-                    button: MouseButton::Left,
-                    phase,
-                    position: Some(position),
-                },
-            )
-        })
+        .map(|phase| (position, phase))
+    });
+    assert_eq!(
+        send_window_buttons(app, window, buttons),
+        ["orange", "blue"]
+    );
+}
+
+fn send_window_buttons(
+    app: &mut App,
+    window: WindowId,
+    buttons: impl IntoIterator<Item = (Vec2, ButtonTransitionPhase)>,
+) -> Vec<String> {
+    let edges = buttons.into_iter().map(|(position, phase)| {
+        InputEdge::new(
+            InputWindowId::new(window.get()),
+            InputSeatId::PRIMARY,
+            InputEdgeKind::PointerButton {
+                pointer: InputPointerId::PRIMARY,
+                button: MouseButton::Left,
+                phase,
+                position: Some(position),
+            },
+        )
     });
     app.world_mut()
         .unwrap()
         .resource_mut::<Messages<InputEdge>>()
         .write_batch(edges);
     app.update_with_delta(Duration::ZERO).unwrap();
-    let actions: Vec<_> = app
-        .world_mut()
+    app.world_mut()
         .unwrap()
         .resource_mut::<Messages<UiActionEvent>>()
         .drain()
         .filter_map(|event| event.name)
-        .collect();
-    assert_eq!(actions, ["orange", "blue"]);
+        .collect()
 }
 
 fn dump_readback(name: &str, extent: Extent2d, pixels: &[u8]) {

@@ -1,9 +1,9 @@
 use std::{collections::HashMap, sync::RwLock};
 
 use nara_core::Vec2;
-use nara_ecs::{Entity, Resource, World, bevy_ecs::entity::Entities};
+use nara_ecs::{Entity, Resource, bevy_ecs::entity::Entities};
 use nara_render_core::{
-    ExtractedView, ExtractedViews, RenderFramePacket, RenderImageTargets, RenderPresentationStamp,
+    ExtractedView, RenderFramePacket, RenderImageRegistration, RenderPresentationStamp,
     RenderTarget, RenderViewId, ViewLoadOp, WorldCanvasFrame, viewport_physical_to_clip,
 };
 
@@ -50,6 +50,7 @@ struct PresentedView {
 
 pub(crate) struct PresentedTarget2d {
     stamp: RenderPresentationStamp,
+    registration: Option<RenderImageRegistration>,
     canvas: Option<WorldCanvasFrame>,
     views: HashMap<RenderViewId, PresentedView>,
 }
@@ -83,6 +84,7 @@ impl PresentedTarget2d {
         }
         Self {
             stamp: frame.presentation_stamp(),
+            registration: frame.image_registration().cloned(),
             canvas: frame.world_canvas(),
             views,
         }
@@ -93,28 +95,11 @@ impl PresentedTarget2d {
 pub(crate) struct PresentedSpritePicks2d(RwLock<HashMap<RenderTarget, PresentedTarget2d>>);
 
 impl PresentedSpritePicks2d {
-    pub(crate) fn publish(
-        &self,
-        world: &World,
-        frame: &RenderFramePacket,
-        capture: Option<PresentedTarget2d>,
-    ) {
+    pub(crate) fn publish(&self, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         let Ok(mut targets) = self.0.write() else {
             return;
         };
-        let stamp = frame.presentation_stamp();
-        let image_targets = world.get_resource::<RenderImageTargets>();
-        let views = world.get_resource::<ExtractedViews>();
-        targets.retain(|target, value| match target {
-            RenderTarget::Image(image) => {
-                value.stamp == stamp
-                    || image_targets.is_some_and(|targets| targets.get(*image).is_some())
-                    || views.is_some_and(|views| {
-                        views.as_slice().iter().any(|view| view.target == *target)
-                    })
-            }
-            _ => true,
-        });
+        targets.retain(|_, value| value.is_live());
         let target = frame.target().logical_id();
         if let Some(capture) = capture {
             targets.insert(target, capture);
@@ -123,8 +108,14 @@ impl PresentedSpritePicks2d {
         }
     }
 
-    pub(crate) fn invalidate(&self, target: RenderTarget) {
-        if let Ok(mut targets) = self.0.write() {
+    pub(crate) fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
+        if let Ok(mut targets) = self.0.write()
+            && stamp.is_none_or(|stamp| {
+                targets
+                    .get(&target)
+                    .is_some_and(|entry| entry.stamp == stamp)
+            })
+        {
             targets.remove(&target);
         }
     }
@@ -144,7 +135,7 @@ impl PresentedSpritePicks2d {
         entities: &Entities,
     ) -> Option<PointerPickEvent2d> {
         let targets = self.0.read().ok()?;
-        let presented = targets.get(&target).filter(|entry| entry.stamp == stamp)?;
+        let presented = targets.get(&target).filter(|entry| entry.matches(stamp))?;
         let raster_position = if let Some(canvas) = presented.canvas {
             let mapping = canvas.mapping();
             let logical = position / mapping.pixels_per_point();
@@ -167,12 +158,22 @@ impl PresentedSpritePicks2d {
         let targets = self.0.read().ok()?;
         let target = targets
             .get(&target)
-            .filter(|target| target.stamp == stamp)?;
+            .filter(|target| target.matches(stamp))?;
         target.pick(view, screen_position, screen_position, entities)
     }
 }
 
 impl PresentedTarget2d {
+    fn is_live(&self) -> bool {
+        self.registration
+            .as_ref()
+            .is_none_or(RenderImageRegistration::is_live)
+    }
+
+    fn matches(&self, stamp: RenderPresentationStamp) -> bool {
+        self.stamp == stamp && self.is_live()
+    }
+
     fn pick(
         &self,
         view: RenderViewId,

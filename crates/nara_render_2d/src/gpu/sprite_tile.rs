@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use nara_asset::Handle;
 use nara_core::Vec2;
 use nara_ecs::World;
 use nara_render_core::{
-    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, RenderPresentationStamp,
-    RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
+    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, RenderImage2d,
+    RenderPresentationStamp, RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
     gpu::{
         GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPassRegistry,
         RenderPresentationHook, RenderTargetView, RenderViewPass, ViewGraph, WgpuRenderError,
@@ -69,7 +70,7 @@ impl SpriteTilePass {
 
     fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
-            presented.publish(world, frame, capture);
+            presented.publish(frame, capture);
         }
     }
 
@@ -241,8 +242,9 @@ impl RenderViewPass for SpriteTilePass {
         self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
         self.sprites = world
             .get_resource::<SpriteBatches>()
-            .cloned()
-            .unwrap_or_default();
+            .map_or_else(SpriteBatches::default, |batches| {
+                batches.for_packet(world, frame)
+            });
         self.view_lighting.clear();
         self.view_lighting
             .resize_with(frame.views().len(), ViewLighting::default);
@@ -418,10 +420,15 @@ fn pick_key(frame: &RenderFramePacket) -> (RenderTarget, RenderPresentationStamp
 impl RenderPresentationHook for SpriteTilePass {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
         let key = pick_key(frame);
-        self.pending_picks.retain(|(target, _), _| *target != key.0);
+        self.lighting.finish_target(key.0);
         if let Some(picks) = self.recorded_picks.remove(&key) {
             self.pending_picks.insert(key, picks);
         }
+    }
+
+    fn on_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        self.pending_picks
+            .remove(&(RenderTarget::Window(window), stamp));
     }
 
     fn on_presented(
@@ -435,16 +442,32 @@ impl RenderPresentationHook for SpriteTilePass {
     }
 
     fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
-        let picks = self.recorded_picks.remove(&pick_key(frame));
+        let key = pick_key(frame);
+        self.lighting.finish_target(key.0);
+        let picks = self.recorded_picks.remove(&key);
         Self::publish_picks(world, frame, picks);
+    }
+
+    fn on_image_invalidated(
+        &mut self,
+        world: &World,
+        image: Handle<RenderImage2d>,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        let target = RenderTarget::Image(image);
+        self.lighting.retire_target(target);
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.invalidate(target, stamp);
+        }
     }
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         let target = RenderTarget::Window(window);
+        self.lighting.retire_target(target);
         self.pending_picks
             .retain(|(pending, _), _| *pending != target);
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
-            presented.invalidate(target);
+            presented.invalidate(target, None);
         }
     }
 

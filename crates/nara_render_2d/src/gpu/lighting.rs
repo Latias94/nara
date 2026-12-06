@@ -47,13 +47,22 @@ impl LightPass2d {
     pub fn begin_frame(&mut self) {
         let bindings = &mut self.bindings;
         self.diagnostics_frame = None;
-        self.overflowing_views
-            .retain(|_, overflow| overflow.frame == bindings.frame);
         bindings.frame = bindings.frame.saturating_add(1);
         // Bind groups keep backing textures alive even after the pool evicts them.
         bindings.groups.retain(|entry| {
             bindings.frame.saturating_sub(entry.last_used) <= RETAIN_BINDING_FRAMES
         });
+    }
+
+    pub(super) fn finish_target(&mut self, target: RenderTarget) {
+        self.overflowing_views.retain(|(pending, _), overflow| {
+            *pending != target || overflow.frame == self.bindings.frame
+        });
+    }
+
+    pub(super) fn retire_target(&mut self, target: RenderTarget) {
+        self.overflowing_views
+            .retain(|(pending, _), _| *pending != target);
     }
 
     /// Discards uniforms and source bindings used by a rejected submission.

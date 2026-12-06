@@ -38,12 +38,11 @@ fn gpu() -> Renderer {
 #[cfg(feature = "debug-draw")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn debug_draw_plugin_records_its_lines_in_a_manual_offscreen_host() {
+fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() {
     let extent = Extent2d::new(16, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let frame = window_packet(extent, None, Color::BLACK)
-        .with_image_target(image)
-        .unwrap();
+    let window = window_packet(extent, None, Color::BLACK);
+    let frame = window.with_image_target(image).unwrap();
     let mut app = App::new();
     app.add_plugin(crate::gpu::DebugDrawPlugin).unwrap();
     let world = app.world_mut().unwrap();
@@ -53,20 +52,51 @@ fn debug_draw_plugin_records_its_lines_in_a_manual_offscreen_host() {
         Color::WHITE,
     );
     let mut renderer = gpu();
+    let adapter = renderer.context().adapter().get_info();
+    println!(
+        "Manual debug draw on {:?} ({}, {:?})",
+        adapter.backend, adapter.name, adapter.device_type
+    );
+    if std::env::var("NARA_REQUIRE_HARDWARE_GPU").as_deref() == Ok("1") {
+        assert_ne!(adapter.device_type, wgpu::DeviceType::Cpu);
+    }
     *renderer.passes_mut() = world.remove_non_send::<RenderPassRegistry>().unwrap();
+    let texture = renderer
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("manual debug draw window"),
+            size: size(extent),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: WgpuImageOutput::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let view = texture.create_view(&Default::default());
+    renderer.passes_mut().prepare(world, &window);
+    renderer
+        .render_to_view(
+            world,
+            &RenderInput::capture(world, window),
+            RenderTargetView {
+                view: &view,
+                format: WgpuImageOutput::FORMAT,
+                extent,
+            },
+        )
+        .unwrap();
     renderer.passes_mut().prepare(world, &frame);
     let (output, _) = renderer
         .render_to_image(world, &RenderInput::capture(world, frame))
         .unwrap();
     let context = renderer.context();
-    let pixels = read(
-        context.device(),
-        context.queue(),
-        output.native_texture().unwrap(),
-        extent,
-    );
-    assert!(pixels.iter().filter(|pixel| **pixel == [255; 4]).count() >= 8);
-    assert_eq!(pixels[0], [0, 0, 0, 255]);
+    for texture in [&texture, output.native_texture().unwrap()] {
+        let pixels = read(context.device(), context.queue(), texture, extent);
+        assert!(pixels.iter().filter(|pixel| **pixel == [255; 4]).count() >= 8);
+        assert_eq!(pixels[0], [0, 0, 0, 255]);
+    }
 }
 
 #[cfg(feature = "gpu-timestamps")]

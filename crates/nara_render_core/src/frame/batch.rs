@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Weak, atomic::AtomicBool},
+};
 
 use crate::graph::topological_order;
 
@@ -11,11 +14,80 @@ pub struct RenderTargetDependency {
     pub consumer: RenderTarget,
 }
 
+static NEXT_IMAGE_REGISTRATION: AtomicU64 = AtomicU64::new(1);
+
+/// The lifetime of one registered image descriptor. Capturing a frame does not keep it live.
+#[derive(Debug, Clone)]
+pub struct RenderImageRegistration {
+    generation: u64,
+    live: Weak<AtomicBool>,
+}
+
+impl RenderImageRegistration {
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.live
+            .upgrade()
+            .is_some_and(|live| live.load(Ordering::Acquire))
+    }
+}
+
+impl PartialEq for RenderImageRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredImage {
+    packet: RenderImagePacket,
+    registration: RenderImageRegistration,
+    live: Arc<AtomicBool>,
+}
+
+impl RegisteredImage {
+    fn new(packet: RenderImagePacket) -> Self {
+        let generation = NEXT_IMAGE_REGISTRATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .expect("image registration generations exhausted");
+        let live = Arc::new(AtomicBool::new(true));
+        let registration = RenderImageRegistration {
+            generation,
+            live: Arc::downgrade(&live),
+        };
+        Self {
+            packet,
+            registration,
+            live,
+        }
+    }
+
+    fn retire(&self) {
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+impl PartialEq for RegisteredImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.packet == other.packet && self.registration == other.registration
+    }
+}
+
+impl Eq for RegisteredImage {}
+
 /// Offscreen destinations and same-frame sampling dependencies owned by the game.
 /// Register a destination before extraction to let cameras use its physical extent.
+/// Copies retain the captured descriptors and share the lifetime of each registration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, nara_ecs::Resource)]
 pub struct RenderImageTargets {
-    images: Vec<RenderImagePacket>,
+    images: Vec<RegisteredImage>,
     dependencies: Vec<RenderTargetDependency>,
 }
 
@@ -25,24 +97,43 @@ impl RenderImageTargets {
         if let Some(previous) = self
             .images
             .iter_mut()
-            .find(|entry| entry.image() == image.image())
+            .find(|entry| entry.packet.image() == image.image())
         {
-            *previous = image;
+            if previous.packet != image || !previous.registration.is_live() {
+                previous.retire();
+                *previous = RegisteredImage::new(image);
+            }
         } else {
-            self.images.push(image);
+            self.images.push(RegisteredImage::new(image));
         }
     }
 
     pub fn get(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
         self.images
             .iter()
-            .copied()
-            .find(|entry| entry.image() == image)
+            .find(|entry| entry.packet.image() == image)
+            .map(|entry| entry.packet)
+    }
+
+    pub(crate) fn registration(
+        &self,
+        packet: RenderImagePacket,
+    ) -> Option<RenderImageRegistration> {
+        self.images
+            .iter()
+            .find(|entry| entry.packet == packet)
+            .map(|entry| entry.registration.clone())
     }
 
     /// Removes an image and its incoming and outgoing dependencies.
     pub fn remove(&mut self, image: Handle<RenderImage2d>) {
-        self.images.retain(|entry| entry.image() != image);
+        if let Some(index) = self
+            .images
+            .iter()
+            .position(|entry| entry.packet.image() == image)
+        {
+            self.images.remove(index).retire();
+        }
         self.dependencies.retain(|dependency| {
             dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
         });
@@ -78,6 +169,7 @@ pub struct RenderFrameBuilder<'a> {
 
 struct Destination {
     target: RenderFrameTarget,
+    image_registration: Option<RenderImageRegistration>,
     world_canvas: Option<WorldCanvas>,
     draw_without_views: bool,
 }
@@ -105,14 +197,24 @@ impl<'a> RenderFrameBuilder<'a> {
                 resolution: window.resolution,
                 present_mode: window.present_mode,
             }),
+            image_registration: None,
             world_canvas: self.views.world_canvas(),
             draw_without_views,
         });
     }
 
     pub fn add_image(&mut self, image: RenderImagePacket) {
+        self.add_image_with_registration(image, self.views.image_targets().registration(image));
+    }
+
+    fn add_image_with_registration(
+        &mut self,
+        image: RenderImagePacket,
+        image_registration: Option<RenderImageRegistration>,
+    ) {
         self.targets.push(Destination {
             target: RenderFrameTarget::Image(image),
+            image_registration,
             world_canvas: None,
             draw_without_views: true,
         });
@@ -124,8 +226,8 @@ impl<'a> RenderFrameBuilder<'a> {
 
     /// Adds the game's registered image targets and sampling dependencies.
     pub fn add_image_targets(&mut self, targets: &RenderImageTargets) {
-        for &image in &targets.images {
-            self.add_image(image);
+        for entry in &targets.images {
+            self.add_image_with_registration(entry.packet, Some(entry.registration.clone()));
         }
         self.dependencies.extend_from_slice(&targets.dependencies);
     }
@@ -175,6 +277,7 @@ impl<'a> RenderFrameBuilder<'a> {
                 frame_index: self.index,
                 submission_id: None,
                 target,
+                image_registration: destination.image_registration,
                 logical_target,
                 adapted_from_window: None,
                 views: views.into(),
@@ -272,6 +375,36 @@ mod tests {
     use crate::{Extent2d, RenderViewId, ViewMapping2d, ViewportRect};
 
     use super::*;
+
+    #[test]
+    fn reinserting_an_image_retires_captured_registration_even_at_the_same_extent() {
+        let mut images = RenderImageTargets::default();
+        let image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(16, 16).unwrap(),
+        )
+        .unwrap();
+        images.insert(image);
+        let captured = images.clone();
+        let views = ExtractedViews::default();
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let build = |images: &RenderImageTargets| {
+            let mut builder = RenderFrameBuilder::new(source, 1, &views);
+            builder.add_image_targets(images);
+            builder.build().unwrap().packets()[0].clone()
+        };
+        let previous = build(&captured);
+        let registration = previous.image_registration().unwrap();
+        assert!(registration.is_live());
+        images.remove(image.image());
+        images.insert(image);
+        assert!(!registration.is_live());
+        let current = build(&images);
+        let current = current.image_registration().unwrap();
+        assert!(current.is_live());
+        assert!(current.generation() > registration.generation());
+        assert!(!build(&captured).image_registration().unwrap().is_live());
+    }
 
     #[test]
     fn views_route_to_targets_and_dependencies_order_reverse_declarations() {

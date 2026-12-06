@@ -189,6 +189,14 @@ fn overflow_warns_once_per_view_until_recovery_or_absence() {
     assert!(pass.should_warn(overflow));
     assert!(!pass.should_warn(overflow));
     assert!(pass.should_warn(other_view));
+    pass.finish_target(overflow.target);
+    pass.begin_frame();
+    let other_target = ViewLightingStats2d {
+        target: RenderTarget::Window(nara_window::WindowId::new(2)),
+        ..overflow
+    };
+    assert!(pass.should_warn(other_target));
+    pass.finish_target(other_target.target);
     pass.begin_frame();
     assert!(!pass.should_warn(overflow));
     assert!(pass.should_warn(both_budgets));
@@ -197,9 +205,11 @@ fn overflow_warns_once_per_view_until_recovery_or_absence() {
         counts: LightingStats2d::default(),
         ..overflow
     }));
+    pass.finish_target(overflow.target);
     pass.begin_frame();
     assert!(pass.should_warn(overflow));
     assert!(pass.should_warn(other_view));
+    assert!(!pass.should_warn(other_target));
 }
 
 #[test]

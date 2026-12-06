@@ -14,8 +14,6 @@ use nara_ecs::{
 };
 use nara_render_core::Extent2d;
 #[cfg(feature = "wgpu")]
-use nara_render_core::RenderImageTargets;
-#[cfg(feature = "wgpu")]
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
@@ -207,11 +205,10 @@ fn sync_world_ui(
     panels: Query<WorldUiPanelItem<'_>, Allow<Disabled>>,
     assets: (Res<Assets<UiDocumentAsset>>, Res<AssetStates>),
     mut server: ResMut<AssetServer>,
-    #[cfg(feature = "wgpu")] registered_images: Option<Res<RenderImageTargets>>,
     mut discarded: ResMut<DiscardedMounts>,
 ) {
     #[cfg(feature = "wgpu")]
-    ui.retire_unregistered_world_images(registered_images.as_deref());
+    ui.retire_expired_world_images();
     let (assets, states) = assets;
     let mut mounts = std::mem::take(&mut ui.world_mounts);
     mounts.retain(|entity, mount| {

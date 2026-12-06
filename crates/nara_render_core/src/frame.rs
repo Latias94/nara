@@ -20,7 +20,10 @@ use crate::{
 mod batch;
 #[cfg(feature = "wgpu")]
 pub(crate) use batch::order_target_dependencies;
-pub use batch::{RenderFrame, RenderFrameBuilder, RenderImageTargets, RenderTargetDependency};
+pub use batch::{
+    RenderFrame, RenderFrameBuilder, RenderImageRegistration, RenderImageTargets,
+    RenderTargetDependency,
+};
 
 /// Maximum number of world views in one frame for a target.
 pub const MAX_VIEWS_PER_TARGET: usize = 16;
@@ -112,6 +115,7 @@ pub struct RenderFramePacket {
     frame_index: u64,
     pub(crate) submission_id: Option<NonZeroU64>,
     pub(crate) target: RenderFrameTarget,
+    pub(crate) image_registration: Option<RenderImageRegistration>,
     logical_target: RenderTarget,
     adapted_from_window: Option<WindowId>,
     views: Arc<[ExtractedView]>,
@@ -125,6 +129,18 @@ pub struct RenderFramePacket {
 }
 
 impl RenderFramePacket {
+    /// Matches the destination and projection captured during pass preparation.
+    #[must_use]
+    pub fn matches_prepared(&self, other: &Self) -> bool {
+        self.source_generation == other.source_generation
+            && self.frame_index == other.frame_index
+            && self.target == other.target
+            && self.logical_target == other.logical_target
+            && self.adapted_from_window == other.adapted_from_window
+            && self.world_canvas == other.world_canvas
+            && self.views == other.views
+    }
+
     #[must_use]
     pub const fn presentation_stamp(&self) -> RenderPresentationStamp {
         RenderPresentationStamp {
@@ -145,6 +161,12 @@ impl RenderFramePacket {
     #[must_use]
     pub const fn target(&self) -> RenderFrameTarget {
         self.target
+    }
+
+    /// The registration captured for this image, if the image is managed by the runtime.
+    #[must_use]
+    pub const fn image_registration(&self) -> Option<&RenderImageRegistration> {
+        self.image_registration.as_ref()
     }
     /// The captured destination before any physical image-target adaptation.
     #[must_use]
@@ -175,6 +197,15 @@ impl RenderFramePacket {
         match &self.extraction_indices {
             Some(indices) => indices.binary_search(&extraction_index).ok(),
             None => (extraction_index < self.views.len()).then_some(extraction_index),
+        }
+    }
+
+    /// Returns the index this packet-local view occupied in the shared extraction.
+    #[must_use]
+    pub fn extraction_view_index(&self, local_index: usize) -> Option<usize> {
+        match &self.extraction_indices {
+            Some(indices) => indices.get(local_index).copied(),
+            None => (local_index < self.views.len()).then_some(local_index),
         }
     }
 
@@ -260,6 +291,7 @@ impl RenderFramePacket {
         }
         Ok(Self {
             target: RenderFrameTarget::Image(target),
+            image_registration: None,
             adapted_from_window: Some(window.id),
             submission_id: None,
             ..self.clone()
@@ -283,6 +315,7 @@ pub fn build_window_overlay_frame_packet(
         frame_index,
         submission_id: None,
         target: RenderFrameTarget::Window(window),
+        image_registration: None,
         logical_target: RenderTarget::Window(window.id),
         adapted_from_window: None,
         views: Arc::default(),
@@ -344,6 +377,8 @@ pub fn build_render_frame_packet_for_source<'a>(
     world_canvas: Option<WorldCanvas>,
 ) -> Result<Option<RenderFramePacket>, RenderFramePacketError> {
     let captured_time = views.captured_time();
+    let image_registration =
+        image_target.and_then(|image| views.image_targets().registration(image));
     let views = views.as_slice();
     let Some(first) = views.first() else {
         return Ok(None);
@@ -399,6 +434,7 @@ pub fn build_render_frame_packet_for_source<'a>(
         frame_index,
         submission_id: None,
         target,
+        image_registration,
         logical_target: first.target,
         adapted_from_window: None,
         views: Arc::from(views),

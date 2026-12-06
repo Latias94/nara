@@ -1,11 +1,12 @@
+use nara_asset::Handle;
 use nara_render_core::runtime_integration::PresentedDepthPanels;
-use nara_render_core::{RenderImagePacket, RenderImageTargets, ViewLoadOp};
+use nara_render_core::{RenderImage2d, ViewLoadOp};
 
 use super::*;
 use crate::UiPresentation;
 
 impl FretOverlay {
-    fn publish(&mut self, frame: &RenderFramePacket, registered_image: Option<RenderImagePacket>) {
+    fn publish(&mut self, frame: &RenderFramePacket) {
         let target = frame.target().logical_id();
         let stamp = frame.presentation_stamp();
         let window = target.window_id(None);
@@ -38,20 +39,21 @@ impl FretOverlay {
             .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
             .unwrap_or(0);
         let visible_views = &views[first_visible..];
-        let records = if window.is_some() {
-            &mut self.pending
+        let records = if let Some(window) = window {
+            self.pending.remove(&(window, stamp)).unwrap_or_default()
         } else {
-            &mut self.recorded
+            self.recorded
+                .extract_if(.., |record| {
+                    record.target == target && record.stamp == stamp
+                })
+                .collect()
         };
-        records.retain(|record| {
-            if record.target != target || record.stamp != stamp {
-                return true;
-            }
+        for record in records {
             if let Some(surface) = surfaces.get_mut(&record.id)
                 && self.kind.owns(surface.mode)
                 && record.world.is_none_or(|view| {
                     record.world_input_revision == surface.world_input_revision
-                        && view.layout_revision == surface.document.prepared_revision()
+                        && view.layout_revision == surface.document.layout_revision()
                         && visible_views.contains(&view.view)
                 })
             {
@@ -66,11 +68,10 @@ impl FretOverlay {
                     }
                 }
                 if let Some(view) = record.world.filter(|_| surface.world.interactive) {
-                    surface.publish_world_view(target, stamp, view, registered_image);
+                    surface.publish_world_view(target, stamp, view, frame.image_registration());
                 }
             }
-            false
-        });
+        }
         if world_overlay {
             for surface in surfaces.values_mut() {
                 surface.retire_empty_world_target(target);
@@ -81,12 +82,23 @@ impl FretOverlay {
 
 impl RenderPresentationHook for FretOverlay {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        let target = frame.target().logical_id();
+        let RenderFrameTarget::Window(window) = frame.target() else {
+            return;
+        };
         let stamp = frame.presentation_stamp();
-        self.pending.retain(|record| record.target != target);
-        self.pending.extend(self.recorded.extract_if(.., |record| {
-            record.target == target && record.stamp == stamp
-        }));
+        let records: Vec<_> = self
+            .recorded
+            .extract_if(.., |record| {
+                record.target == RenderTarget::Window(window.id) && record.stamp == stamp
+            })
+            .collect();
+        if !records.is_empty() {
+            self.pending.insert((window.id, stamp), records);
+        }
+    }
+
+    fn on_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        self.pending.remove(&(window, stamp));
     }
 
     fn on_presented(
@@ -98,7 +110,7 @@ impl RenderPresentationHook for FretOverlay {
             return Ok(());
         };
         self.windows.insert(window.id);
-        self.publish(frame, None);
+        self.publish(frame);
         let stamp = frame.presentation_stamp();
         let mut surfaces = self.surfaces.borrow_mut();
         if matches!(self.kind, OverlayKind::World) {
@@ -143,20 +155,34 @@ impl RenderPresentationHook for FretOverlay {
         Ok(())
     }
 
-    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
-        if matches!(self.kind, OverlayKind::World)
-            && let RenderFrameTarget::Image(image) = frame.target()
-        {
-            let registered_image = world
-                .get_resource::<RenderImageTargets>()
-                .and_then(|targets| targets.get(image.image()));
-            self.publish(frame, registered_image);
+    fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+        if matches!(self.kind, OverlayKind::World) {
+            self.publish(frame);
+        }
+    }
+
+    fn on_image_invalidated(
+        &mut self,
+        _world: &World,
+        image: Handle<RenderImage2d>,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        if matches!(self.kind, OverlayKind::World) {
+            for surface in self.surfaces.borrow_mut().values_mut() {
+                if stamp.is_none_or(|stamp| {
+                    surface
+                        .world_images
+                        .get(&image)
+                        .is_some_and(|entry| entry.stamp == stamp)
+                }) {
+                    surface.world_images.remove(&image);
+                }
+            }
         }
     }
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
-        self.pending
-            .retain(|record| record.target != RenderTarget::Window(window));
+        self.pending.retain(|(target, _), _| *target != window);
         for surface in self
             .surfaces
             .borrow_mut()

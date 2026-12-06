@@ -129,7 +129,6 @@ impl DrawRequest {
 #[derive(Clone, Copy)]
 struct ViewSelection {
     config: (Tick, Option<Tick>, u32),
-    target: RenderTarget,
     camera: Option<Entity>,
     applied: Selection,
     filtered_distance: Option<f32>,
@@ -146,7 +145,7 @@ struct MeshSnapshot {
 
 #[derive(Default)]
 pub(super) struct LodFrame {
-    selections: HashMap<(RenderViewId, Entity), ViewSelection>,
+    selections: HashMap<(RenderTarget, RenderViewId, Entity), ViewSelection>,
     mesh_snapshots: HashMap<Handle<MeshAsset>, MeshSnapshot>,
     extraction: u64,
     bands: Vec<Band>,
@@ -160,17 +159,26 @@ impl LodFrame {
     }
 
     pub(super) fn prune(&mut self, world: &World, views: &LodViews) {
-        self.selections.retain(|&(view, entity), selection| {
-            world.get::<LodGroup3d>(entity).is_some()
-                && selection
-                    .camera
-                    .is_none_or(|camera| world.entities().contains(camera))
-                && (views
-                    .active
-                    .iter()
-                    .any(|current| current.id == view && current.target == selection.target)
-                    || (!views.complete && !views.targets.contains(&selection.target)))
-        });
+        self.selections
+            .retain(|&(target, view, entity), selection| {
+                world.get::<LodGroup3d>(entity).is_some()
+                    && selection
+                        .camera
+                        .is_none_or(|camera| world.entities().contains(camera))
+                    && (views
+                        .active
+                        .iter()
+                        .any(|current| current.id == view && current.target == target)
+                        || (!views.complete && !views.targets.contains(&target)))
+            });
+    }
+
+    pub(super) fn take_history(&mut self) -> Self {
+        Self {
+            selections: std::mem::take(&mut self.selections),
+            extraction: self.extraction,
+            ..Self::default()
+        }
     }
 
     pub(super) fn clear_history(&mut self) {
@@ -179,13 +187,12 @@ impl LodFrame {
 
     pub(super) fn retire_target(&mut self, target: RenderTarget) {
         self.selections
-            .retain(|_, selection| selection.target != target);
+            .retain(|&(previous, _, _), _| previous != target);
     }
 
     pub(super) fn finish(&mut self, views: &LodViews) {
-        self.selections.retain(|_, state| {
-            state.seen == self.extraction
-                || (!views.complete && !views.targets.contains(&state.target))
+        self.selections.retain(|&(target, _, _), state| {
+            state.seen == self.extraction || (!views.complete && !views.targets.contains(&target))
         });
         self.mesh_snapshots
             .retain(|_, snapshot| snapshot.seen == self.extraction);
@@ -193,9 +200,15 @@ impl LodFrame {
         self.requests.clear();
     }
 
-    pub(super) fn shows(&self, view: RenderViewId, entity: Entity, variant: Variant) -> bool {
+    pub(super) fn shows(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+        entity: Entity,
+        variant: Variant,
+    ) -> bool {
         self.selections
-            .get(&(view, entity))
+            .get(&(target, view, entity))
             .is_some_and(|state| state.drawn.contains(&Some(variant)))
     }
 
@@ -287,7 +300,7 @@ impl LodFrame {
             if !visible && (i != 0 || settings.shadow_lod != ShadowLodPolicy::PrimaryView) {
                 continue;
             }
-            let key = (view.id, entity.id());
+            let key = (view.target, view.id, entity.id());
             let previous = self
                 .selections
                 .get(&key)
@@ -354,7 +367,6 @@ impl LodFrame {
                 key,
                 ViewSelection {
                     config,
-                    target: view.target,
                     camera: view.camera,
                     applied: selected,
                     filtered_distance,
@@ -418,7 +430,7 @@ mod tests {
     use nara_core::{Color, Mat4};
     use nara_render_core::{
         ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
-        ViewMapping3d, ViewportRect,
+        RenderImage2d, RenderImagePacket, ViewMapping3d, ViewportRect,
     };
     use nara_scene::spatial::Transform3d;
     use nara_window::{Window, WindowResolution};
@@ -555,20 +567,87 @@ mod tests {
             views.capture(&world, &[&packet], false);
             prepare(&mut lods, &world, entity, &views);
             lods.finish(&views);
-            assert!(lods.shows(id, entity, Variant::Level(level)));
+            assert!(lods.shows(
+                packet.target().logical_id(),
+                id,
+                entity,
+                Variant::Level(level)
+            ));
         }
-        assert!(lods.shows(second, entity, Variant::Level(1)));
+        let left_target = RenderTarget::Window(left.id);
+        let right_target = RenderTarget::Window(right.id);
+        assert!(lods.shows(right_target, second, entity, Variant::Level(1)));
         let removed = packet(&right, []);
         views.capture(&world, &[&removed], false);
         lods.prune(&world, &views);
-        assert!(!lods.selections.contains_key(&(second, entity)));
-        assert!(lods.selections.contains_key(&(first, entity)));
+        assert!(
+            !lods
+                .selections
+                .contains_key(&(right_target, second, entity))
+        );
+        assert!(lods.selections.contains_key(&(left_target, first, entity)));
         world.despawn(entity);
         lods.prune(&world, &views);
         lods.begin();
         lods.finish(&views);
         assert!(lods.selections.is_empty());
         assert!(lods.mesh_snapshots.is_empty());
+    }
+
+    #[test]
+    fn lod_hysteresis_follows_the_physical_destination_of_a_reused_view() {
+        let mut world = World::new();
+        let mesh = mesh(&mut world);
+        let entity = group(&mut world, [mesh; 2]);
+        let camera = world.spawn_empty().id();
+        let id = RenderViewId::try_acquire().unwrap();
+        let window = window(WindowId::PRIMARY);
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), VIEWPORT.extent())
+                .unwrap();
+        let first = packet(&window, [view(id, camera, window.id, 4.0)]);
+        let later = packet(&window, [view(id, camera, window.id, 5.5)]);
+        let offscreen = later.with_image_target(image).unwrap();
+        let mut views = LodViews::default();
+        let mut lods = LodFrame::default();
+        for (packet, level) in [(&first, 0), (&offscreen, 1), (&later, 0)] {
+            views.capture(&world, &[packet], false);
+            prepare(&mut lods, &world, entity, &views);
+            lods.finish(&views);
+            assert!(lods.shows(
+                packet.target().logical_id(),
+                id,
+                entity,
+                Variant::Level(level)
+            ));
+        }
+    }
+
+    #[test]
+    fn instance_history_keeps_lod_selection_without_retaining_mesh_assets() {
+        let mut world = World::new();
+        let handle = mesh(&mut world);
+        let entity = group(&mut world, [handle; 2]);
+        let camera = world.spawn_empty().id();
+        let id = RenderViewId::try_acquire().unwrap();
+        let window = window(WindowId::PRIMARY);
+        let packet = packet(&window, [view(id, camera, window.id, 4.0)]);
+        let mut views = LodViews::default();
+        views.capture(&world, &[&packet], false);
+        let mut instances = crate::gpu::instances::InstanceTable::default();
+        prepare(&mut instances.lods, &world, entity, &views);
+        instances.lods.finish(&views);
+        let mesh = Arc::downgrade(&instances.lods.mesh_snapshots[&handle].mesh);
+        world.resource_mut::<Assets<MeshAsset>>().remove(handle);
+
+        let history = instances.take_history();
+        drop(instances);
+        assert!(mesh.upgrade().is_none());
+        assert!(
+            history
+                .lods
+                .shows(packet.target().logical_id(), id, entity, Variant::Level(0))
+        );
     }
 
     #[test]
@@ -629,7 +708,12 @@ mod tests {
         assert_eq!(views.active[0].eye, eye);
         let mut lods = LodFrame::default();
         prepare(&mut lods, &world, entity, &views);
-        assert!(lods.shows(view.id, entity, Variant::Level(1)));
+        assert!(lods.shows(
+            packet.target().logical_id(),
+            view.id,
+            entity,
+            Variant::Level(1)
+        ));
     }
 
     #[test]
@@ -652,7 +736,12 @@ mod tests {
             prepare(&mut lods, &world, entity, &views);
             lods.finish(&views);
             assert!(
-                lods.shows(id, entity, Variant::Level(expected)),
+                lods.shows(
+                    packet.target().logical_id(),
+                    id,
+                    entity,
+                    Variant::Level(expected)
+                ),
                 "distance {distance}"
             );
         }

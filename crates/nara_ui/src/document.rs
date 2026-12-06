@@ -3,8 +3,8 @@ use std::{mem, sync::Arc};
 #[cfg(feature = "wgpu")]
 use fret_core::NodeKind;
 use fret_core::{
-    ImeQuery, InputEvent, InputResponse, NodeId, PointerButton, PointerEvents, PointerId, SeatId,
-    UiAction, UiCue, UiTree,
+    DirtyFlags, ImeQuery, InputEvent, InputResponse, NodeId, PointerButton, PointerEvents,
+    PointerId, SeatId, UiAction, UiCue, UiTree,
     layout::{EdgeInsets, LayoutPass, Length, SafeEdge, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{Blob, GenericFamily, TextLayoutCache},
@@ -43,8 +43,8 @@ pub struct UiDocument {
     scratch_draw_list: DrawList,
     draw_fingerprint: u64,
     prepared: Option<(ViewportMetrics, f32, bool)>,
-    #[cfg(feature = "wgpu")]
     prepared_revision: u64,
+    layout_revision: u64,
     resources: Arc<UiResources>,
     registered_fonts: Vec<Blob<u8>>,
     input_handler: Option<InputHandler>,
@@ -102,8 +102,8 @@ impl UiDocument {
             draw_list,
             scratch_draw_list: DrawList::new(),
             prepared: None,
-            #[cfg(feature = "wgpu")]
             prepared_revision: 0,
+            layout_revision: 0,
             resources: Arc::default(),
             registered_fonts: Vec::new(),
             input_handler: None,
@@ -257,7 +257,7 @@ impl UiDocument {
     pub(crate) fn set_atlas_regions(&mut self, regions: AtlasRegions) {
         if regions != self.atlas_regions {
             self.atlas_regions = regions;
-            self.prepared = None;
+            self.tree.mark_dirty(self.root(), DirtyFlags::PAINT);
         }
     }
 
@@ -330,10 +330,16 @@ impl UiDocument {
             scale,
             matches!(surface, UiSurface::ScreenOverlay { .. }),
         );
-        if self.prepared != Some(inputs)
-            || self.tree.has_dirty_visuals()
-            || self.draw_list.font_scope() != self.text.font_scope()
-        {
+        let metrics_changed = self.prepared != Some(inputs);
+        let geometry_dirty = |tree: &UiTree| {
+            tree.dirty_nodes().iter().any(|&id| {
+                tree.dirty_flags(id)
+                    .intersects(DirtyFlags::LAYOUT | DirtyFlags::HIT)
+            })
+        };
+        let layout_dirty = geometry_dirty(&self.tree);
+        let fonts_changed = self.draw_list.font_scope() != self.text.font_scope();
+        if metrics_changed || layout_dirty || self.tree.has_dirty_visuals() || fonts_changed {
             let root = self.root();
             self.tree.layout(
                 LayoutPass::new(metrics)
@@ -342,6 +348,9 @@ impl UiDocument {
             );
             self.widgets.sync_layout(&mut self.tree);
             self.tree.reconcile_active_pointer_hover();
+            if metrics_changed || layout_dirty || fonts_changed || geometry_dirty(&self.tree) {
+                self.layout_revision = self.layout_revision.wrapping_add(1);
+            }
             #[cfg(feature = "wgpu")]
             let atlas_nodes = map_atlas_nodes(&mut self.tree, root, &self.atlas_regions);
             extract_draw_list(
@@ -368,10 +377,7 @@ impl UiDocument {
                 self.draw_fingerprint = fingerprint;
             }
             self.prepared = Some(inputs);
-            #[cfg(feature = "wgpu")]
-            {
-                self.prepared_revision = self.prepared_revision.wrapping_add(1);
-            }
+            self.prepared_revision = self.prepared_revision.wrapping_add(1);
         }
         self.tree.clear_dirty();
         Ok(())
@@ -382,9 +388,14 @@ impl UiDocument {
         &self.draw_list
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) const fn prepared_revision(&self) -> u64 {
+    /// Advances when a new paint preparation processes dirty document state.
+    pub const fn prepared_revision(&self) -> u64 {
         self.prepared_revision
+    }
+
+    /// Advances when preparation updates the document's input geometry.
+    pub const fn layout_revision(&self) -> u64 {
+        self.layout_revision
     }
 
     /// Resolves a glyph font ID from this document's draw list.

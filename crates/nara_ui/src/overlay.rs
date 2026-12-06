@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -60,10 +60,10 @@ pub(crate) struct FretOverlay {
     gpu: BTreeMap<UiId, SurfaceGpu>,
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
-    pending: Vec<RecordedSurface>,
+    pending: HashMap<(WindowId, RenderPresentationStamp), Vec<RecordedSurface>>,
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
-    prepared_target: Option<(RenderTarget, RenderPresentationStamp)>,
+    prepared_frame: Option<RenderFramePacket>,
     cameras: BTreeMap<RenderViewId, ViewCamera>,
 }
 
@@ -113,10 +113,10 @@ impl FretOverlay {
             gpu: BTreeMap::new(),
             windows: BTreeSet::new(),
             recorded: Vec::new(),
-            pending: Vec::new(),
+            pending: HashMap::new(),
             touched: Vec::new(),
             order: Vec::new(),
-            prepared_target: None,
+            prepared_frame: None,
             cameras: BTreeMap::new(),
         }
     }
@@ -125,10 +125,7 @@ impl FretOverlay {
 impl RenderPass for FretOverlay {
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         if matches!(self.kind, OverlayKind::World) {
-            self.prepared_target = Some((
-                frame.target().logical_id(),
-                frame.presentation_stamp().extracted(),
-            ));
+            self.prepared_frame = Some(frame.clone());
             self.cameras.clear();
             self.cameras.extend(frame.views().iter().filter_map(|view| {
                 let mapping = view.mapping_3d()?;
@@ -183,7 +180,10 @@ impl RenderPass for FretOverlay {
         let stamp = context.frame.presentation_stamp();
         let view = context.active_view().copied();
         let camera = view.and_then(|view| {
-            if self.prepared_target == Some((target.logical_id(), stamp.extracted()))
+            if self
+                .prepared_frame
+                .as_ref()
+                .is_some_and(|frame| frame.matches_prepared(context.frame))
                 && let Some(&camera) = self.cameras.get(&view.id)
             {
                 return Some(camera);
@@ -402,7 +402,7 @@ impl RenderPass for FretOverlay {
                         view,
                         mode,
                         work: surface.work,
-                        layout_revision: surface.document.prepared_revision(),
+                        layout_revision: surface.document.layout_revision(),
                     }),
                     world_input_revision: surface.world_input_revision,
                 });
@@ -417,6 +417,7 @@ impl RenderPass for FretOverlay {
 
     fn clear_caches(&mut self) {
         self.gpu.clear();
+        self.pending.clear();
         self.abort_frame();
         if matches!(self.kind, OverlayKind::World) {
             for surface in self

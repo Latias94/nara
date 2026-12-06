@@ -1,6 +1,6 @@
 use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
-use nara_render_core::{RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
+use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError};
 
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
@@ -75,7 +75,13 @@ impl ViewDraws {
             batches.local_shadows.take();
             (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
                 scene,
-                (view.id, camera, frustum, layers),
+                (
+                    frame.target().logical_id(),
+                    view.id,
+                    camera,
+                    frustum,
+                    layers,
+                ),
                 &mut self.instances,
                 &mut batches.batches,
             )?;
@@ -270,7 +276,13 @@ impl BatchScratch {
     fn append_view(
         &mut self,
         scene: &Scene,
-        (view, camera, frustum, layers): (RenderViewId, Camera, Frustum, RenderLayers),
+        (target, view, camera, frustum, layers): (
+            RenderTarget,
+            RenderViewId,
+            Camera,
+            Frustum,
+            RenderLayers,
+        ),
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
@@ -282,7 +294,7 @@ impl BatchScratch {
                 continue;
             }
             shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
-            if !scene.instances.shows(view, draw)
+            if !scene.instances.shows(target, view, draw)
                 || draw
                     .bounds
                     .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
