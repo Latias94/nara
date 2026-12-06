@@ -305,7 +305,7 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
             .unwrap(),
         )),
         Material3d::from_wgsl(
-            "fn material_color(input: MaterialInput) -> vec3f { return input.shaded_color * 0.5; }",
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * 0.5; }",
         )
         .unwrap(),
         GlobalTransform3d::IDENTITY,
@@ -491,7 +491,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
         .spawn((
             Mesh3d(geometry::quad(Vec2::splat(2.0)).unwrap()),
             Material3d::from_wgsl(
-                "fn material_color(input: MaterialInput) -> vec3f { return vec3f(0.0); }",
+                "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0); }",
             )
             .unwrap(),
         ))

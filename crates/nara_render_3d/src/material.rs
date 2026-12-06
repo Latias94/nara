@@ -1,96 +1,145 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
+use nara_asset::image::{ImageAsset, SamplerDescriptor};
 use nara_ecs::Component;
+use nara_render_core::material::{
+    CompiledMaterial3d, Material3dShaderError as CompileError, compile_material_3d,
+};
 #[cfg(feature = "shader-wesl")]
-use nara_render_core::shader::WeslSource;
+use nara_render_core::{material::compile_material_3d_wesl, shader::WeslSource};
 
-mod shader;
+mod resources;
+use resources::MaterialResources;
+pub(crate) use resources::{CustomResource, binding_kind_name};
 
 #[doc(hidden)]
 pub use nara_render_core::material::__macro_support;
 pub use nara_render_core::material::{
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-    MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
-    Vec2, Vec3, Vec4,
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
+    Material3dResourceError, Material3dResourceLayout, MaterialDeclarationError,
+    MaterialLayoutTier, MaterialParameterKind, MaterialParameterLayout, MaterialParameterValue,
+    MaterialParameterValues, MaterialParameters, MaterialUniformField, Vec2, Vec3, Vec4,
 };
 
 pub(crate) const MATERIAL_BIND_GROUP: u32 = 3;
-pub(crate) const MATERIAL_UNIFORM_BINDING: u32 = 0;
+const PARAMETERS_BINDING: u32 = 0;
+const STORAGE_BINDING: u32 = 1;
+static NEXT_MATERIAL_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// A shader extension for the stock PBR mesh pipeline. Attach it alongside a `Mesh3d` and
-/// its `StandardMaterial` to modify the scene-linear color returned by the lighting model.
+/// Versioned vertex displacement, surface, and lighting hooks for a `Mesh3d`.
+/// Attach alongside `StandardMaterial` to supply the stock surface inputs.
 #[derive(Debug, Clone, Component)]
 pub struct Material3d {
-    source: Arc<str>,
-    digest: [u8; 32],
+    shader: Arc<CompiledMaterial3d>,
     uniform: Option<Arc<MaterialUniform>>,
+    resources: Arc<MaterialResources>,
+    material_gen: u64,
 }
 
 impl Material3d {
-    /// Compiles a WGSL function with signature `fn material_color(input: MaterialInput) -> vec3f`.
-    /// Its inputs include `world_position`, `world_normal`, `uv0`, `uv1`, `base_color`,
-    /// `shaded_color`, `roughness`, and `metallic`. Stock alpha and shadow coverage apply.
-    /// The extension may define helper functions and private globals. Additional bindings,
-    /// shader stages, pipeline overrides and `discard` in the color hook are rejected.
+    /// Compiles WGSL containing at least one of `vertex_displace`, `surface_override`,
+    /// and `lighting_custom`. The default tier is [`MaterialLayoutTier::FullPbr`].
     pub fn from_wgsl(source: &str) -> Result<Self, Material3dShaderError> {
-        let source = shader::compile(source, None)?;
-        Ok(Self::new(source, None))
+        Self::from_wgsl_with_options(source, Material3dOptions::default())
     }
 
-    /// Compiles the same color hook with typed fields from [`MaterialParameters`].
-    ///
-    /// Use `material_parameters.field_name` in WGSL. Nara declares the struct and the uniform
-    /// at group 3 binding 0 from the encase layout. For example, a Rust field named `tint`
-    /// can be read as `material_parameters.tint` regardless of its semantic ID.
-    /// The same color-hook rules as [`Self::from_wgsl`] apply.
+    /// Compiles WGSL with the specified layout tier, bounds padding, and scene color access.
+    pub fn from_wgsl_with_options(
+        source: &str,
+        options: Material3dOptions,
+    ) -> Result<Self, Material3dShaderError> {
+        Ok(Self::new(compile_material_3d(source, None, options)?, None))
+    }
+
+    /// Compiles WGSL with `material_parameters` generated from [`MaterialParameters`].
     pub fn from_parameters<T: MaterialParameters>(
         source: &str,
         parameters: &T,
     ) -> Result<Self, Material3dShaderError> {
-        Self::from_parameters_with(parameters, |layout| shader::compile(source, Some(layout)))
+        Self::from_parameters_with_options(source, parameters, Material3dOptions::default())
     }
 
-    /// Lowers a WESL color hook with the same interface and coverage rules as [`Self::from_wgsl`].
-    ///
-    /// The hook can use the stock `MaterialInput` type and import helpers such as
-    /// `nara::pbr::brdf::fresnel`. `read_import` receives the asset-root-relative path and
-    /// remaining byte limit of each project module. Engine imports resolve internally.
+    /// Compiles WGSL and generates the parameter uniform for the specified material options.
+    pub fn from_parameters_with_options<T: MaterialParameters>(
+        source: &str,
+        parameters: &T,
+        options: Material3dOptions,
+    ) -> Result<Self, Material3dShaderError> {
+        Self::from_parameters_with(parameters, |layout| {
+            compile_material_3d(source, Some(layout), options)
+        })
+    }
+
+    /// Lowers a WESL material. `read_import` receives the asset-root-relative module path
+    /// and remaining byte limit. Engine imports resolve internally.
     #[cfg(feature = "shader-wesl")]
     pub fn from_wesl(
         source: WeslSource<'_>,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
     ) -> Result<Self, Material3dShaderError> {
-        let source = shader::compile_wesl(source, None, read_import)?;
-        Ok(Self::new(source, None))
+        Self::from_wesl_with_options(source, Material3dOptions::default(), read_import)
     }
 
-    /// Lowers a WESL color hook that reads the generated uniform described by [`Self::from_parameters`].
+    /// Lowers a WESL material with the specified options.
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl_with_options(
+        source: WeslSource<'_>,
+        options: Material3dOptions,
+        read_import: impl FnMut(&str, usize) -> Result<String, String>,
+    ) -> Result<Self, Material3dShaderError> {
+        Ok(Self::new(
+            compile_material_3d_wesl(source, None, options, read_import)?,
+            None,
+        ))
+    }
+
+    /// Lowers a WESL material with the generated parameter uniform.
     #[cfg(feature = "shader-wesl")]
     pub fn from_wesl_parameters<T: MaterialParameters>(
         source: WeslSource<'_>,
         parameters: &T,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
     ) -> Result<Self, Material3dShaderError> {
+        Self::from_wesl_parameters_with_options(
+            source,
+            parameters,
+            Material3dOptions::default(),
+            read_import,
+        )
+    }
+
+    /// Lowers a WESL material and generates the parameter uniform for the specified options.
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl_parameters_with_options<T: MaterialParameters>(
+        source: WeslSource<'_>,
+        parameters: &T,
+        options: Material3dOptions,
+        read_import: impl FnMut(&str, usize) -> Result<String, String>,
+    ) -> Result<Self, Material3dShaderError> {
         Self::from_parameters_with(parameters, |layout| {
-            shader::compile_wesl(source, Some(layout), read_import)
+            compile_material_3d_wesl(source, Some(layout), options, read_import)
         })
     }
 
     fn from_parameters_with<T: MaterialParameters>(
         parameters: &T,
-        compile: impl FnOnce(&MaterialParameterLayout) -> Result<String, Material3dShaderError>,
+        compile: impl FnOnce(&MaterialParameterLayout) -> Result<CompiledMaterial3d, CompileError>,
     ) -> Result<Self, Material3dShaderError> {
         let layout = Arc::new(T::parameter_layout()?);
-        let source = compile(layout.as_ref())?;
+        let shader = compile(&layout)?;
         let uniform = Arc::new(MaterialUniform::from_typed(layout, parameters)?);
-        Ok(Self::new(source, Some(uniform)))
+        Ok(Self::new(shader, Some(uniform)))
     }
 
-    fn new(source: String, uniform: Option<Arc<MaterialUniform>>) -> Self {
+    fn new(shader: CompiledMaterial3d, uniform: Option<Arc<MaterialUniform>>) -> Self {
         Self {
-            digest: *blake3::hash(source.as_bytes()).as_bytes(),
-            source: source.into(),
+            shader: Arc::new(shader),
             uniform,
+            resources: Arc::default(),
+            material_gen: next_material_gen(),
         }
     }
 
@@ -116,6 +165,7 @@ impl Material3d {
         uniform.check_layout::<T>()?;
         let replacement = MaterialUniform::from_typed(uniform.layout.clone(), parameters)?;
         self.uniform = Some(Arc::new(replacement));
+        self.material_gen = next_material_gen();
         Ok(())
     }
 
@@ -126,24 +176,123 @@ impl Material3d {
     ) -> Result<(), Material3dShaderError> {
         let replacement = MaterialUniform::new(self.uniform()?.layout.clone(), values)?;
         self.uniform = Some(Arc::new(replacement));
+        self.material_gen = next_material_gen();
         Ok(())
     }
 
-    /// Returns the BLAKE3 pipeline identity of the assembled WGSL, including its uniform ABI.
+    /// Supplies bytes matching an authored `material_parameters` uniform.
+    pub fn set_uniform_bytes(
+        &mut self,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Result<(), Material3dResourceError> {
+        if self.uniform.is_some() {
+            return Err(Material3dResourceError::TypedUniform);
+        }
+        self.set_resource(PARAMETERS_BINDING, CustomResource::Uniform(bytes.into()))
+    }
+
+    /// Supplies read-only storage bytes at group 3 binding 1.
+    pub fn set_storage_bytes(
+        &mut self,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Result<(), Material3dResourceError> {
+        let bytes = bytes.into();
+        let digest = blake3::hash(&bytes);
+        self.set_resource(STORAGE_BINDING, CustomResource::Storage { bytes, digest })
+    }
+
+    /// Binds a sampled 2D image to the specified custom binding in group 3.
+    pub fn set_custom_image(
+        &mut self,
+        binding: u32,
+        image: ImageAsset,
+    ) -> Result<(), Material3dResourceError> {
+        self.set_resource(binding, CustomResource::Image(image))
+    }
+
+    /// Binds a sampled 2D array. All layers share dimensions, format, color space, and mip count.
+    pub fn set_custom_image_array(
+        &mut self,
+        binding: u32,
+        layers: Vec<ImageAsset>,
+    ) -> Result<(), Material3dResourceError> {
+        self.set_resource(binding, CustomResource::ImageArray(layers.into()))
+    }
+
+    /// Binds a non-comparison sampler to the specified custom binding in group 3.
+    pub fn set_custom_sampler(
+        &mut self,
+        binding: u32,
+        sampler: SamplerDescriptor,
+    ) -> Result<(), Material3dResourceError> {
+        self.set_resource(binding, CustomResource::Sampler(sampler))
+    }
+
+    /// Checks that all required authored resources have been supplied.
+    pub fn validate_resources(&self) -> Result<(), Material3dResourceError> {
+        self.resources
+            .validate(self.resource_layout(), self.uniform.is_some())
+    }
+
+    fn set_resource(
+        &mut self,
+        binding: u32,
+        resource: CustomResource,
+    ) -> Result<(), Material3dResourceError> {
+        let entry = self
+            .resource_layout()
+            .bindings()
+            .iter()
+            .find(|entry| entry.binding == binding)
+            .ok_or(Material3dResourceError::UnknownBinding(binding))?;
+        resource.validate(binding, entry.kind)?;
+        Arc::make_mut(&mut self.resources).insert(binding, resource);
+        self.material_gen = next_material_gen();
+        Ok(())
+    }
+
+    /// Returns the pipeline identity, including the hook ABI and material options.
     #[must_use]
-    pub const fn digest(&self) -> [u8; 32] {
-        self.digest
+    pub fn digest(&self) -> [u8; 32] {
+        self.shader.digest()
+    }
+
+    #[must_use]
+    pub fn options(&self) -> Material3dOptions {
+        self.shader.options()
+    }
+
+    #[must_use]
+    pub fn resource_layout(&self) -> &Material3dResourceLayout {
+        self.shader.resource_layout()
+    }
+
+    /// Identifies this component generation across shader creation and binding edits.
+    #[must_use]
+    pub const fn material_gen(&self) -> u64 {
+        self.material_gen
     }
 
     /// Returns the exact optional uniform bytes. Cloning the `Arc` yields an owned key
     /// whose equality and hash use the encoded bytes, including padding and signed zero.
     #[must_use]
     pub fn uniform_data(&self) -> Option<&Arc<[u8]>> {
+        if let Some(CustomResource::Uniform(bytes)) = self.resource(PARAMETERS_BINDING) {
+            return Some(bytes);
+        }
         self.uniform.as_ref().map(|uniform| &uniform.data)
     }
 
-    pub(crate) fn source(&self) -> &str {
-        &self.source
+    pub(crate) fn shader(&self) -> &CompiledMaterial3d {
+        &self.shader
+    }
+
+    pub(crate) fn resource(&self, binding: u32) -> Option<&CustomResource> {
+        self.resources.get(binding)
+    }
+
+    pub(crate) fn resource_digest(&self) -> [u8; 32] {
+        self.resources.digest()
     }
 
     fn uniform(&self) -> Result<&MaterialUniform, Material3dShaderError> {
@@ -151,6 +300,10 @@ impl Material3d {
             .as_deref()
             .ok_or(Material3dShaderError::MissingParameters)
     }
+}
+
+fn next_material_gen() -> u64 {
+    NEXT_MATERIAL_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Debug)]
@@ -196,16 +349,8 @@ impl MaterialUniform {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Material3dShaderError {
-    #[error("the material extension exceeds 64 KiB")]
-    TooLarge,
-    #[error(
-        "the material extension declares or uses resources or stages outside the PBR fragment interface"
-    )]
-    Interface,
-    #[error("material_color and its helpers must preserve stock fragment coverage")]
-    FragmentDiscard,
-    #[error("{0}")]
-    Invalid(String),
+    #[error(transparent)]
+    Shader(#[from] CompileError),
     #[error("the material shader has no parameter uniform")]
     MissingParameters,
     #[error("the Rust parameter layout differs from the admitted material layout")]

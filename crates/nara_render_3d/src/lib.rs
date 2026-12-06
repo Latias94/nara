@@ -35,7 +35,10 @@ pub use lod::{
     LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
     ShadowLodPolicy,
 };
-pub use material::{Material3d, Material3dShaderError};
+pub use material::{
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceError,
+    Material3dResourceLayout, Material3dShaderError, MaterialLayoutTier,
+};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
     ModelSceneFailure, ModelSceneOverrides,

@@ -31,6 +31,7 @@ use super::readback::{ImageReadback, wait_for_submission};
 mod audit;
 mod lod_render_tests;
 mod scale;
+mod scene_color;
 
 const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
 const ORTHOGRAPHIC: Projection3d = Projection3d::Orthographic {

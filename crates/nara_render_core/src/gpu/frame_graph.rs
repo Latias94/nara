@@ -74,9 +74,7 @@ impl FrameDeclaration {
         if candidates.iter().any(|effect| effect.labels.is_empty()) {
             hdr.get_or_insert_with(HdrSettings::default);
         }
-        let linear_blit = needs_hdr
-            && hdr.is_none()
-            && (canvas.is_some() || target_format != SceneComposite::FORMAT);
+        let linear_blit = needs_hdr && hdr.is_none();
         let declare_views = |linear| {
             declare_views(
                 world,

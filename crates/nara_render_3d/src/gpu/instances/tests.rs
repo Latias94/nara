@@ -202,7 +202,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
 
     let image = RenderImage2d::allocate_handle().unwrap();
     let shader = Material3d::from_parameters(
-        "fn material_color(input: MaterialInput) -> vec3f { return vec3f(material_parameters.value); }",
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.value); }",
         &Tint { value: 0.5 },
     ).unwrap();
     world
@@ -318,4 +318,44 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     assert!(refresh(&mut table, &world).is_empty());
     assert!(table.skin_joint_ranges.is_empty());
     assert!(released.upgrade().is_none());
+}
+
+#[test]
+fn vertex_padding_expands_the_world_aabb_and_does_not_accumulate() {
+    use crate::Material3dOptions;
+
+    const HOOK: &str = r#"
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    return VertexDisplaceOutput(input.world_position + vec3f(0.25), input.world_normal, input.world_tangent);
+}
+"#;
+    let mut world = World::new();
+    let translation = Vec3::new(5.0, -2.0, 4.0);
+    let entity = world
+        .spawn((
+            Mesh3d(Arc::new(triangle(MeshAttributes::default()))),
+            Transform3d::from_translation(translation),
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let base = table.draws[0].bounds.unwrap();
+    for amount in [0.25, 2.0, 0.0] {
+        world.entity_mut(entity).insert(
+            Material3d::from_wgsl_with_options(
+                HOOK,
+                Material3dOptions {
+                    vertex_bounds_padding: amount,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        refresh(&mut table, &world);
+        let expanded = table.draws[0].bounds.unwrap();
+        assert_eq!(expanded.min(), base.min() - Vec3::splat(amount));
+        assert_eq!(expanded.max(), base.max() + Vec3::splat(amount));
+        assert_eq!(table.draws[0].center, base.center());
+    }
 }

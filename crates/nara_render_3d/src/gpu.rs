@@ -1,8 +1,8 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    BaseColorRenderImage, LodGroup3d, Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage,
-    RenderFeature3dView,
+    BaseColorRenderImage, LodGroup3d, Material3d, MaterialLayoutTier, Mesh3d, MsaaSamples,
+    RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
     material::MATERIAL_BIND_GROUP,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
@@ -75,7 +75,7 @@ use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
 use pipeline::{DEPTH_FORMAT, MeshPipeline, Pipelines};
-use raster::ShadowFallback;
+use raster::{ColorBindings, ShadowFallback};
 use reflections::ReflectionBuffer;
 use scene::{Background, CapturedScene, Scene};
 use shadow_pass::ShadowCommand;
@@ -367,6 +367,7 @@ impl RenderViewPass for Gpu3dPass {
         self.uploaded = None;
         self.vfx.begin_frame(self.frame);
         if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.begin_frame(self.frame);
             gpu.meshes.prune(self.frame, 3);
             gpu.geometry.prune();
             gpu.images.begin_frame(self.frame);
@@ -435,7 +436,9 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn requires_linear_scene(&self) -> bool {
-        !self.after_opaque.is_empty() || !self.after_transparent.is_empty()
+        !self.after_opaque.is_empty()
+            || !self.after_transparent.is_empty()
+            || self.draws.uses_scene_color()
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
@@ -475,7 +478,8 @@ impl RenderViewPass for Gpu3dPass {
         let after_transparent = !self.after_transparent.is_empty();
         let continues_color = transparent || after_transparent;
         if step == schedule::DECALS {
-            let resolve = (samples == MsaaSamples::X4 && !continues_color)
+            let resolve = (samples == MsaaSamples::X4
+                && (!continues_color || batches.uses_scene_color))
                 .then(|| pass.write(1))
                 .transpose()?
                 .map(|output| output.target);
@@ -488,6 +492,7 @@ impl RenderViewPass for Gpu3dPass {
                     depth: pass.read(0)?.target,
                     color: pass.write(0)?.target,
                     resolve,
+                    preserve_color: continues_color,
                     excluded: batches
                         .has_decal_exclusions
                         .then(|| pass.read(2))
@@ -559,14 +564,19 @@ impl RenderViewPass for Gpu3dPass {
                 }
                 return Ok(());
             }
-            schedule::MSAA_SEED => {
+            schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
                 return gpu
                     .msaa
                     .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .seed(
+                    .copy_color(
                         context,
                         pass.read(0)?.target,
                         pass.write(0)?.target,
+                        if step == schedule::MSAA_SEED {
+                            MsaaSamples::X4
+                        } else {
+                            MsaaSamples::Off
+                        },
                         self.frame,
                     );
             }
@@ -792,7 +802,7 @@ struct DeviceData {
     commands: Vec<DrawCommand>,
     shadow_commands: Vec<ShadowCommand>,
     shadow_fallback: Option<ShadowFallback>,
-    color_bindings: Option<wgpu::BindGroup>,
+    color_bindings: Option<ColorBindings>,
     ibl: IblCache,
     reflection_buffer: ReflectionBuffer,
     gtao: Option<GtaoPipelines>,
@@ -834,11 +844,13 @@ impl DeviceData {
     fn command(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        scene: &Scene,
+        record: ViewRecord<'_>,
         index: usize,
-        frame: u64,
         pass: DrawPass,
+        scene_color: Option<&wgpu::TextureView>,
     ) -> Result<DrawCommand, WgpuRenderError> {
+        let scene = record.scene;
+        let frame = record.frame;
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         let key = MeshPipeline {
@@ -848,35 +860,49 @@ impl DeviceData {
             reflected: draw.reflected,
             topology: MeshPipeline::topology(draw.mesh.0.topology()),
         };
-        let pipeline = match pass {
-            DrawPass::Scene(format, samples) => {
-                self.pipelines
-                    .mesh(key, format, samples, frame, material.custom.as_ref())?
-            }
-            DrawPass::Wireframe(format, samples) => {
-                self.pipelines.wireframe(key, format, samples, frame)?
-            }
-            DrawPass::Depth(samples, biased) => {
-                self.pipelines.depth(key, samples, biased, frame)?
-            }
-            DrawPass::Outline(samples) => {
-                let occluded = scene.outline(index).ok_or(WgpuRenderError::InvalidTarget(
-                    "3D outline draw requires a marker",
-                ))?;
-                self.pipelines.outline(key, samples, occluded, frame)?
-            }
-            DrawPass::Shadow => self.pipelines.shadow(key, frame)?,
+        let occluded = if matches!(pass, DrawPass::Outline(_)) {
+            scene.outline(index).ok_or(WgpuRenderError::InvalidTarget(
+                "3D outline draw requires a marker",
+            ))?
+        } else {
+            false
         };
-        let uses_textures = match pass {
-            DrawPass::Scene(..) => true,
-            DrawPass::Wireframe(..) => false,
-            _ => material.alpha != Alpha::Opaque,
+        let tier = material.tier();
+        let custom = material
+            .custom
+            .as_ref()
+            .filter(|material| pass.uses_hooks(material, key.alpha));
+        let custom_layout = if let Some(material) = custom {
+            self.pipelines
+                .custom_layout(context.device, material.resource_layout(), frame)?
+        } else {
+            None
         };
-        let textures = uses_textures
+        let custom_group = custom
+            .zip(custom_layout.as_ref())
+            .map(|(material, layout)| {
+                record.data.custom_group(
+                    context,
+                    &mut self.images,
+                    (draw.material, material),
+                    (layout, scene_color),
+                    frame,
+                )
+            })
+            .transpose()?;
+        let pipeline = self.pipelines.draw(
+            pass,
+            (key, occluded),
+            (tier, custom),
+            frame,
+            custom_layout.as_ref(),
+        )?;
+        let textures = pass
+            .uses_surface(key.alpha)
             .then(|| {
                 self.images.material(
                     context,
-                    &self.pipelines.material_layout,
+                    (tier, self.pipelines.material_layout(tier)),
                     &material.images,
                     frame,
                 )
@@ -905,6 +931,9 @@ impl DeviceData {
             mesh,
             pipeline,
             textures,
+            custom_group,
+            unlit_view: matches!(pass, DrawPass::Scene(..))
+                && tier == MaterialLayoutTier::UnlitCustom,
             wireframe_edges,
         })
     }
@@ -915,13 +944,14 @@ impl DeviceData {
         record: ViewRecord<'_>,
         batches: &[DrawBatch],
         pass: DrawPass,
+        scene_color: Option<&wgpu::TextureView>,
     ) -> Result<(), WgpuRenderError> {
         self.commands.clear();
         self.commands
             .try_reserve(batches.len())
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
         for batch in batches {
-            let command = self.command(context, record.scene, batch.draw, record.frame, pass)?;
+            let command = self.command(context, record, batch.draw, pass, scene_color)?;
             self.commands.push(command);
         }
         Ok(())
@@ -1004,27 +1034,41 @@ enum DrawPass {
     Shadow,
 }
 
+impl DrawPass {
+    fn uses_surface(self, alpha: Alpha) -> bool {
+        match self {
+            Self::Scene(..) => true,
+            Self::Wireframe(..) => false,
+            Self::Depth(..) | Self::Shadow => alpha == Alpha::Mask,
+            Self::Outline(..) => alpha != Alpha::Opaque,
+        }
+    }
+
+    fn uses_hooks(self, material: &Material3d, alpha: Alpha) -> bool {
+        let hooks = material.shader().hooks();
+        matches!(self, Self::Scene(..))
+            || hooks.vertex_displace
+            || hooks.surface_override && self.uses_surface(alpha)
+    }
+}
+
 struct DrawCommand {
     index: usize,
     mesh: GpuMesh,
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
+    custom_group: Option<wgpu::BindGroup>,
+    unlit_view: bool,
     wireframe_edges: bool,
 }
 
 impl DrawCommand {
     fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) -> usize {
         let index = self.index as u32;
-        self.draw(pass, scene, index..index + 1, None)
+        self.draw(pass, scene, index..index + 1)
     }
 
-    fn draw(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        scene: &Scene,
-        instances: Range<u32>,
-        parameters: Option<&wgpu::BindGroup>,
-    ) -> usize {
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene, instances: Range<u32>) -> usize {
         let indices = if self.wireframe_edges {
             &self.mesh.wireframe_indices
         } else {
@@ -1037,8 +1081,8 @@ impl DrawCommand {
         if let Some(textures) = &self.textures {
             pass.set_bind_group(2, textures, &[]);
         }
-        if let Some(parameters) = parameters {
-            pass.set_bind_group(MATERIAL_BIND_GROUP, parameters, &[]);
+        if let Some(custom) = &self.custom_group {
+            pass.set_bind_group(MATERIAL_BIND_GROUP, custom, &[]);
         }
         pass.set_vertex_buffer(0, self.mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(indices.buffer.slice(..), indices.format);

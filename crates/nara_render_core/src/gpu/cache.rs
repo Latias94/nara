@@ -17,6 +17,7 @@ use nara_asset::{
 
 use super::{GpuContext, GpuEpoch, RenderPassContext, WgpuNativeWorkStats, WgpuRenderError};
 
+mod array;
 mod bc;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod image_tests;
@@ -25,7 +26,7 @@ pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 
 const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
 
-/// Device-local residency for immutable sampled images.
+/// Device-local residency for immutable sampled images and image arrays.
 ///
 /// The content digest includes the extent, format, color space, and pixels. Different asset
 /// revisions can share an upload when those match. Returned views retain their textures even
@@ -39,8 +40,10 @@ pub struct GpuImageCache {
     unavailable: Arc<AtomicBool>,
     label: &'static str,
     images: CacheEntries<ImageContentHash, wgpu::TextureView>,
+    arrays: CacheEntries<array::ImageArrayKey, wgpu::TextureView>,
     white: Option<wgpu::TextureView>,
     pending: HashMap<ImageContentHash, StagedImage>,
+    pending_arrays: HashMap<array::ImageArrayKey, StagedImage<Arc<[ImageAsset]>>>,
     strip: bc::StripDecoder,
     asset_source: Option<RuntimeAssetSource>,
     staging_bytes_per_frame: usize,
@@ -49,17 +52,23 @@ pub struct GpuImageCache {
     unreported_strip_writes: u64,
 }
 
-struct StagedImage {
-    image: ImageAsset,
+struct StagedImage<I = ImageAsset> {
+    image: I,
     texture: wgpu::Texture,
-    level: u32,
-    row: u32,
+    progress: StripProgress,
     used_at: u64,
 }
 
+#[derive(Default)]
+struct StripProgress {
+    layer: u32,
+    level: u32,
+    row: u32,
+}
+
 impl GpuImageCache {
-    /// `capacity` counts asset views, with zero disabling their retention. The lazily uploaded
-    /// white fallback has its own slot.
+    /// `capacity` limits image and array views independently. Zero disables their retention.
+    /// The lazily uploaded white fallback has its own slot.
     pub fn new(context: &GpuContext, label: &'static str, capacity: usize) -> Self {
         Self {
             instance: context.instance().clone(),
@@ -69,8 +78,10 @@ impl GpuImageCache {
             unavailable: Arc::clone(context.unavailable_signal()),
             label,
             images: CacheEntries::new(capacity),
+            arrays: CacheEntries::new(capacity),
             white: None,
             pending: HashMap::new(),
+            pending_arrays: HashMap::new(),
             strip: bc::StripDecoder::default(),
             asset_source: None,
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
@@ -109,8 +120,10 @@ impl GpuImageCache {
     /// Releases cached asset and fallback views. The cache stays bound to its original device.
     pub fn clear(&mut self) {
         self.images.clear();
+        self.arrays.clear();
         self.white = None;
         self.pending.clear();
+        self.pending_arrays.clear();
         self.unreported_strip_writes = 0;
         self.strip = bc::StripDecoder::default();
     }
@@ -155,6 +168,7 @@ impl GpuImageCache {
     fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
         self.check_device(context).inspect_err(|_| {
             self.pending.clear();
+            self.pending_arrays.clear();
             if self.unavailable.load(Ordering::Acquire) {
                 self.clear();
             }
@@ -169,15 +183,7 @@ impl GpuImageCache {
         format: wgpu::TextureFormat,
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        if self.staging_frame.is_none_or(|previous| frame > previous) {
-            self.staging_frame = Some(frame);
-            self.remaining = self.staging_bytes_per_frame;
-        }
-        let channels = format.block_copy_size(None).expect("sampled color format") as usize;
-        let pitch = bc::aligned_pitch(image.extent().width as usize, channels)?;
-        if pitch > self.staging_bytes_per_frame {
-            return Err(WgpuRenderError::Capacity("BC staging frame budget"));
-        }
+        let pitch = self.start_strip_upload(image, format, frame)?;
         let hash = image.content_hash();
         let mut staged = if let Some(staged) = self.pending.remove(&hash) {
             staged
@@ -185,26 +191,22 @@ impl GpuImageCache {
             if self.remaining < pitch {
                 return Err(WgpuRenderError::TargetsBusy);
             }
-            if self.pending.len() >= self.images.capacity.max(1) {
-                let oldest = self
-                    .pending
-                    .iter()
-                    .filter(|(_, staged)| staged.used_at < frame)
-                    .min_by_key(|(hash, staged)| (staged.used_at, hash.as_bytes()))
-                    .map(|(&hash, _)| hash)
-                    .ok_or(WgpuRenderError::TargetsBusy)?;
-                self.pending.remove(&oldest);
-            }
+            make_pending_space(&mut self.pending, self.images.capacity, frame, |hash| {
+                hash.as_bytes()
+            })?;
             StagedImage {
                 image: image.clone(),
-                texture: create_image_texture(context, work, self.label, image, format)?,
-                level: 0,
-                row: 0,
+                texture: create_image_texture(context, work, self.label, image, format, 1)?,
+                progress: StripProgress::default(),
                 used_at: frame,
             }
         };
         staged.used_at = frame;
-        let advanced = self.advance_strips(&mut staged);
+        let advanced = self.advance_strips(
+            &staged.texture,
+            std::slice::from_ref(&staged.image),
+            &mut staged.progress,
+        );
         self.report_strip_writes(work);
         if advanced? {
             Ok(staged.texture.create_view(&Default::default()))
@@ -218,48 +220,74 @@ impl GpuImageCache {
         work.issued_texture_write_calls += std::mem::take(&mut self.unreported_strip_writes);
     }
 
-    fn advance_strips(&mut self, staged: &mut StagedImage) -> Result<bool, WgpuRenderError> {
-        let image = &staged.image;
-        for mip in image.mips().skip(staged.level as usize) {
-            while staged.row < mip.extent.height {
-                if self.unavailable.load(Ordering::Acquire) {
-                    return Err(WgpuRenderError::DeviceUnavailable);
-                }
-                let Some(strip) =
-                    self.strip
-                        .decode(image.format(), mip, staged.row, self.remaining)?
-                else {
-                    return Ok(false);
-                };
-                let _staging = reserve_upload(self.asset_source.as_ref(), strip.bytes.len())?;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        mip_level: staged.level,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: staged.row,
-                            z: 0,
+    fn start_strip_upload(
+        &mut self,
+        image: &ImageAsset,
+        format: wgpu::TextureFormat,
+        frame: u64,
+    ) -> Result<usize, WgpuRenderError> {
+        if self.staging_frame.is_none_or(|previous| frame > previous) {
+            self.staging_frame = Some(frame);
+            self.remaining = self.staging_bytes_per_frame;
+        }
+        let channels = format.block_copy_size(None).expect("sampled color format") as usize;
+        let pitch = bc::aligned_pitch(image.extent().width as usize, channels)?;
+        if pitch > self.staging_bytes_per_frame {
+            return Err(WgpuRenderError::Capacity("BC staging frame budget"));
+        }
+        Ok(pitch)
+    }
+
+    fn advance_strips(
+        &mut self,
+        texture: &wgpu::Texture,
+        layers: &[ImageAsset],
+        progress: &mut StripProgress,
+    ) -> Result<bool, WgpuRenderError> {
+        for image in layers.iter().skip(progress.layer as usize) {
+            for mip in image.mips().skip(progress.level as usize) {
+                while progress.row < mip.extent.height {
+                    if self.unavailable.load(Ordering::Acquire) {
+                        return Err(WgpuRenderError::DeviceUnavailable);
+                    }
+                    let Some(strip) =
+                        self.strip
+                            .decode(image.format(), mip, progress.row, self.remaining)?
+                    else {
+                        return Ok(false);
+                    };
+                    let _staging = reserve_upload(self.asset_source.as_ref(), strip.bytes.len())?;
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            mip_level: progress.level,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: progress.row,
+                                z: progress.layer,
+                            },
+                            ..texture.as_image_copy()
                         },
-                        ..staged.texture.as_image_copy()
-                    },
-                    strip.bytes,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(strip.pitch),
-                        rows_per_image: Some(strip.rows),
-                    },
-                    wgpu::Extent3d {
-                        width: mip.extent.width,
-                        height: strip.rows,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                self.unreported_strip_writes += 1;
-                self.remaining -= strip.bytes.len();
-                staged.row += strip.rows;
+                        strip.bytes,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(strip.pitch),
+                            rows_per_image: Some(strip.rows),
+                        },
+                        wgpu::Extent3d {
+                            width: mip.extent.width,
+                            height: strip.rows,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.unreported_strip_writes += 1;
+                    self.remaining -= strip.bytes.len();
+                    progress.row += strip.rows;
+                }
+                progress.level += 1;
+                progress.row = 0;
             }
-            staged.level += 1;
-            staged.row = 0;
+            progress.layer += 1;
+            progress.level = 0;
         }
         Ok(true)
     }
@@ -270,7 +298,15 @@ impl GpuImageCache {
         };
         self.staging_frame = Some(previous.saturating_add(1));
         self.remaining = self.staging_bytes_per_frame;
-        if self.images.capacity == 0 || self.pending.is_empty() {
+        if self.images.capacity == 0 {
+            return;
+        }
+        self.advance_previous_images(previous);
+        self.advance_previous_arrays(previous);
+    }
+
+    fn advance_previous_images(&mut self, previous: u64) {
+        if self.pending.is_empty() {
             return;
         }
         let mut requested: Vec<_> = self
@@ -284,7 +320,11 @@ impl GpuImageCache {
                 break;
             }
             let mut staged = self.pending.remove(&hash).expect("pending image");
-            match self.advance_strips(&mut staged) {
+            match self.advance_strips(
+                &staged.texture,
+                std::slice::from_ref(&staged.image),
+                &mut staged.progress,
+            ) {
                 Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
                     let view = staged.texture.create_view(&Default::default());
                     let _ = self
@@ -356,20 +396,42 @@ impl GpuImageCache {
         }
     }
 
-    /// Retains asset views by content and last-used frame. The predicate sees `Some(hash)` for
-    /// each asset view. The white fallback stays resident independently of this policy.
+    /// Retains views by content and last-used frame. For each array, the predicate sees its
+    /// first layer's hash and the array's last-used frame. The white fallback stays resident.
     /// A renderer calls this once at the frame boundary, before recording passes. Surviving
     /// uploads requested in the preceding frame get first use of the new strip budget.
     pub fn retain(&mut self, mut keep: impl FnMut(Option<ImageContentHash>, u64) -> bool) {
         self.images.retain(|hash, frame| keep(Some(*hash), frame));
+        self.arrays
+            .retain(|key, frame| keep(Some(key.first_layer), frame));
         if self.unavailable.load(Ordering::Acquire) {
             self.clear();
         } else {
             self.pending
                 .retain(|hash, staged| keep(Some(*hash), staged.used_at));
+            self.pending_arrays
+                .retain(|key, staged| keep(Some(key.first_layer), staged.used_at));
             self.advance_previous_frame();
         }
     }
+}
+
+fn make_pending_space<K: Copy + Eq + Hash, I>(
+    pending: &mut HashMap<K, StagedImage<I>>,
+    capacity: usize,
+    frame: u64,
+    digest: impl Fn(&K) -> [u8; 32],
+) -> Result<(), WgpuRenderError> {
+    if pending.len() >= capacity.max(1) {
+        let oldest = pending
+            .iter()
+            .filter(|(_, staged)| staged.used_at < frame)
+            .min_by_key(|(key, staged)| (staged.used_at, digest(key)))
+            .map(|(&key, _)| key)
+            .ok_or(WgpuRenderError::TargetsBusy)?;
+        pending.remove(&oldest);
+    }
+    Ok(())
 }
 
 fn create_image_texture(
@@ -378,6 +440,7 @@ fn create_image_texture(
     label: &'static str,
     image: &ImageAsset,
     format: wgpu::TextureFormat,
+    layer_count: u32,
 ) -> Result<wgpu::Texture, WgpuRenderError> {
     let device = context.device();
     let ImageExtent { width, height } = image.extent();
@@ -386,7 +449,10 @@ fn create_image_texture(
     }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: copy_extent(image.extent(), format),
+        size: wgpu::Extent3d {
+            depth_or_array_layers: layer_count,
+            ..copy_extent(image.extent(), format)
+        },
         mip_level_count: image.mip_level_count(),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -415,7 +481,20 @@ fn upload_image(
     format: wgpu::TextureFormat,
     source: Option<&RuntimeAssetSource>,
 ) -> Result<wgpu::TextureView, WgpuRenderError> {
-    let texture = create_image_texture(context, work, label, image, format)?;
+    let texture = create_image_texture(context, work, label, image, format, 1)?;
+    upload_image_layer(context, work, &texture, image, 0, source)?;
+    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+fn upload_image_layer(
+    context: &GpuContext,
+    work: &mut WgpuNativeWorkStats,
+    texture: &wgpu::Texture,
+    image: &ImageAsset,
+    layer: u32,
+    source: Option<&RuntimeAssetSource>,
+) -> Result<(), WgpuRenderError> {
+    let format = texture.format();
     let block_bytes = format.block_copy_size(None).expect("sampled color format");
     let (block_width, block_height) = format.block_dimensions();
     for (level, mip) in image.mips().enumerate() {
@@ -424,6 +503,11 @@ fn upload_image(
         context.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 mip_level: level as u32,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
                 ..texture.as_image_copy()
             },
             mip.bytes,
@@ -436,7 +520,7 @@ fn upload_image(
         );
         work.issued_texture_write_calls += 1;
     }
-    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+    Ok(())
 }
 
 fn reserve_upload(

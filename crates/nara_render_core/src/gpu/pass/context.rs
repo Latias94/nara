@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nara_asset::{
     Handle,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
@@ -114,6 +116,23 @@ impl<'a> RenderPassContext<'a> {
         self.resources
             .images
             .view(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    /// Returns an immutable `D2Array` view, even for one layer. All layers must share the
+    /// same extent, format, color space, and mip count.
+    ///
+    /// [`WgpuRenderError::TargetsBusy`] means a BC fallback upload needs another frame. The array is only
+    /// available after every mip of every layer has been queued for upload. Like sampled
+    /// images, these writes survive a dropped pass encoder.
+    ///
+    /// WGPU's OpenGL backend cannot sample single-layer or cube-compatible textures as arrays.
+    pub fn sampled_image_array(
+        &mut self,
+        layers: &Arc<[ImageAsset]>,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .array_view(self.gpu, self.work, layers, self.resources.frame)
     }
 
     #[cfg(feature = "render-prepare")]

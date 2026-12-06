@@ -18,7 +18,7 @@ use nara_render_core::{
     gpu::{RenderPassContext, WgpuRenderError},
 };
 
-use crate::resolve_image_product;
+use crate::{MaterialLayoutTier, resolve_image_product};
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MATERIAL_UNLIT: u32 = 1 << 0;
@@ -189,10 +189,12 @@ impl MaterialImages {
 pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
+    storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
 struct MaterialKey {
+    tier: MaterialLayoutTier,
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
     frame_view: Option<wgpu::TextureView>,
 }
@@ -208,11 +210,14 @@ impl ImageBindings {
         Self {
             views: HashMap::new(),
             materials: HashMap::new(),
+            storage: HashMap::new(),
         }
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.views.clear();
+        self.storage
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
         self.materials.retain(|_, binding| {
             frame.saturating_sub(binding.used) <= 3
                 && binding
@@ -256,7 +261,7 @@ impl ImageBindings {
     pub(super) fn material(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        layout: &wgpu::BindGroupLayout,
+        (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
         images: &MaterialImages,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
@@ -271,8 +276,13 @@ impl ImageBindings {
         } else {
             (None, None)
         };
+        let slot_count = tier.material_texture_slots();
         let key = MaterialKey {
+            tier,
             slots: std::array::from_fn(|index| {
+                if index >= slot_count {
+                    return (None, SamplerDescriptor::default());
+                }
                 let slot = &images.slots[index];
                 (
                     slot.image.as_ref().map(ImageAsset::content_hash),
@@ -288,7 +298,7 @@ impl ImageBindings {
             return Ok(binding.group.clone());
         }
         // Touch each shared image's residency once per frame, including on a bind group hit.
-        for (index, slot) in images.slots.iter().enumerate() {
+        for (index, slot) in images.slots[..slot_count].iter().enumerate() {
             if index != 0 || frame_view.is_none() {
                 Self::cache_view(
                     &mut self.views,
@@ -302,10 +312,11 @@ impl ImageBindings {
             binding.used = frame;
             return Ok(binding.group.clone());
         }
-        let samplers: [wgpu::Sampler; TEXTURE_SLOTS] =
-            std::array::from_fn(|index| context.image_sampler(key.slots[index].1));
+        let samplers: [Option<wgpu::Sampler>; TEXTURE_SLOTS] = std::array::from_fn(|index| {
+            (index < slot_count).then(|| context.image_sampler(key.slots[index].1))
+        });
         let entries: [wgpu::BindGroupEntry<'_>; TEXTURE_SLOTS * 2] = std::array::from_fn(|index| {
-            let slot = index / 2;
+            let slot = (index / 2).min(slot_count - 1);
             let resource = if index.is_multiple_of(2) {
                 let view = if slot == 0
                     && let Some(view) = frame_view
@@ -316,7 +327,9 @@ impl ImageBindings {
                 };
                 wgpu::BindingResource::TextureView(view)
             } else {
-                wgpu::BindingResource::Sampler(&samplers[slot])
+                wgpu::BindingResource::Sampler(
+                    samplers[slot].as_ref().expect("active slot sampler"),
+                )
             };
             wgpu::BindGroupEntry {
                 binding: index as u32,
@@ -328,7 +341,7 @@ impl ImageBindings {
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_3d_material_textures"),
                 layout,
-                entries: &entries,
+                entries: &entries[..slot_count * 2],
             });
         // A pathological stream of different materials cannot grow device residency indefinitely.
         if self.materials.len() < MAX_MATERIAL_BINDINGS {
@@ -342,5 +355,41 @@ impl ImageBindings {
             );
         }
         Ok(group)
+    }
+
+    pub(super) fn custom_storage(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        (bytes, digest): (&[u8], blake3::Hash),
+        frame: u64,
+    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+        if let Some((buffer, used)) = self.storage.get_mut(&digest) {
+            *used = frame;
+            return Ok(buffer.clone());
+        }
+        let size = bytes.len() as u64;
+        let limits = context.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if size > limit {
+            return Err(crate::Material3dResourceError::BufferLimit {
+                binding: 1,
+                size,
+                limit,
+            }
+            .into());
+        }
+        let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_3d_material_storage"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        context.write_buffer(&buffer, 0, bytes);
+        if self.storage.len() < MAX_MATERIAL_BINDINGS {
+            self.storage.insert(digest, (buffer.clone(), frame));
+        }
+        Ok(buffer)
     }
 }

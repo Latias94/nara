@@ -18,8 +18,8 @@ use nara_render_core::{
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
-    Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, PointLight, Projection3d,
-    SkinnedMesh, SpotLight, StandardMaterial,
+    Camera3d, DirectionalLight, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
+    Mesh3d, PointLight, Projection3d, SkinnedMesh, SpotLight, StandardMaterial,
 };
 
 use super::{DEPTH_FORMAT, MsaaSamples};
@@ -314,7 +314,11 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
     )
     .unwrap();
     let material = Material3dAsset::new(Material3dDescriptor {
-        alpha_mode: alpha,
+        alpha_mode: if masked {
+            MaterialAlphaMode::Mask { cutoff: 0.0 }
+        } else {
+            alpha
+        },
         base_color: Color::rgba(
             1.0,
             1.0,
@@ -329,10 +333,44 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
     })
     .unwrap();
     let [red, green, blue] = color.to_array();
-    let shader = Material3d::from_wgsl(&format!(
-        "fn material_color(input: MaterialInput) -> vec3f {{ return vec3f({red:.1}, {green:.1}, {blue:.1}); }}"
-    ))
-    .unwrap();
+    let lighting = format!(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({red:.1}, {green:.1}, {blue:.1}); }}"
+    );
+    let shader = if let MaterialAlphaMode::Mask { cutoff } = alpha {
+        let hooks = r#"
+struct MaterialParameters { cutoff: f32 }
+@group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+@group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
+
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz,
+        input.world_normal, input.world_tangent);
+}
+
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    return SurfaceOverrideOutput(input.base_color, input.world_normal, input.metallic,
+        input.roughness, input.ao, input.emissive, material_parameters.cutoff);
+}
+"#;
+        let mut shader = Material3d::from_wgsl_with_options(
+            &format!("{hooks}{lighting}"),
+            Material3dOptions {
+                tier: MaterialLayoutTier::LeanPbr,
+                vertex_bounds_padding: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        shader
+            .set_uniform_bytes(cutoff.to_le_bytes().to_vec())
+            .unwrap();
+        shader
+            .set_storage_bytes(bytemuck::cast_slice(&[0.5f32, 0.0, 0.0, 0.0]).to_vec())
+            .unwrap();
+        shader
+    } else {
+        Material3d::from_wgsl(&lighting).unwrap()
+    };
     let mut entity = world.spawn((
         Mesh3d(Arc::new(mesh)),
         StandardMaterial(Arc::new(material)),
@@ -341,6 +379,6 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
         InheritedVisibility::VISIBLE,
     ));
     if masked {
-        entity.insert(SkinnedMesh::new(vec![Mat4::from_translation(Vec3::X)]).unwrap());
+        entity.insert(SkinnedMesh::new(vec![Mat4::from_translation(Vec3::X * 0.5)]).unwrap());
     }
 }

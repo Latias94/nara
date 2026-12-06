@@ -297,11 +297,11 @@ pub mod prelude {
     pub use nara_render_3d::{
         AmbientLight, BaseColorRenderImage, Camera3d, CameraShading3d, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings, LodGroup3d,
-        LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState, Material3d, Mesh3d,
-        MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
-        ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
-        OrbitCamera3d, Outline3d, PointLight, ProceduralSky, Projection3d, ReflectionProbe3d,
-        Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
+        LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState, Material3d, Material3dOptions,
+        MaterialLayoutTier, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d,
+        ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster,
+        NotShadowReceiver, OrbitCamera3d, Outline3d, PointLight, ProceduralSky, Projection3d,
+        ReflectionProbe3d, Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
         Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial,
     };

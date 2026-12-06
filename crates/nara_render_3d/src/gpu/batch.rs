@@ -5,11 +5,10 @@ use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuR
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::CameraShading3d;
+use crate::{CameraShading3d, MaterialLayoutTier};
 
 use super::{
     local_shadows::LocalShadows,
-    material::Alpha,
     scene::{Camera, Scene},
     shadows::{Cascades, casts_shadow},
 };
@@ -60,6 +59,9 @@ impl ViewDraws {
                     batches: Vec::new(),
                     outlines: Vec::new(),
                     transparent: 0,
+                    uses_scene_color: false,
+                    has_pbr: false,
+                    has_unlit: false,
                     cascades: OnceCell::new(),
                     local_shadows: OnceCell::new(),
                     shadow_casters: false,
@@ -95,13 +97,27 @@ impl ViewDraws {
                 )?;
             }
             batches.transparent = batches.batches.partition_point(|batch| {
-                scene
+                !scene
                     .instances
                     .materials
                     .get(scene.instances.draws[batch.draw].material)
-                    .alpha
-                    != Alpha::Blend
+                    .after_opaque()
             });
+            batches.uses_scene_color = false;
+            batches.has_pbr = false;
+            batches.has_unlit = false;
+            for batch in &batches.batches {
+                let material = scene
+                    .instances
+                    .materials
+                    .get(scene.instances.draws[batch.draw].material);
+                batches.uses_scene_color |= material.uses_scene_color();
+                if material.tier() == MaterialLayoutTier::UnlitCustom {
+                    batches.has_unlit = true;
+                } else {
+                    batches.has_pbr = true;
+                }
+            }
             self.views
                 .try_reserve(1)
                 .map_err(|_| "3D view draw lists")?;
@@ -126,6 +142,12 @@ impl ViewDraws {
         self.views
             .values()
             .any(|&slot| self.batches[slot].needs_lighting())
+    }
+
+    pub(super) fn uses_scene_color(&self) -> bool {
+        self.views
+            .values()
+            .any(|&slot| self.batches[slot].uses_scene_color)
     }
 
     /// Views can reuse the atlas when both their casters and admitted lights match.
@@ -156,6 +178,9 @@ pub(super) struct ViewBatches {
     pub(super) shading: CameraShading3d,
     pub(super) layers: RenderLayers,
     pub(super) has_decal_exclusions: bool,
+    pub(super) uses_scene_color: bool,
+    pub(super) has_pbr: bool,
+    pub(super) has_unlit: bool,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
     transparent: usize,
@@ -170,13 +195,14 @@ impl ViewBatches {
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.shading == CameraShading3d::Lit && !self.is_empty()
+        self.shading == CameraShading3d::Lit && self.has_pbr
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
         self.shading == CameraShading3d::Lit && (!self.opaque().is_empty() || after_opaque)
     }
 
+    #[cfg(feature = "interaction")]
     pub(super) fn mesh_slots<'a>(
         &'a self,
         instances: &'a [u32],
@@ -304,10 +330,10 @@ impl BatchScratch {
             self.visible
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
-            let blend = scene.instances.materials.get(draw.material).alpha == Alpha::Blend;
-            decal_exclusions |= !blend && draw.no_decal_receiver;
+            let after_opaque = scene.instances.materials.get(draw.material).after_opaque();
+            decal_exclusions |= !after_opaque && draw.no_decal_receiver;
             self.visible
-                .push((index, blend, camera.distance(draw.center)));
+                .push((index, after_opaque, camera.distance(draw.center)));
         }
         self.visible.sort_unstable_by(
             |&(first, first_blend, first_distance), &(second, second_blend, second_distance)| {

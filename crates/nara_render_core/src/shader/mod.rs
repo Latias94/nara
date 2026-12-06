@@ -16,10 +16,12 @@ mod import;
 mod lowering;
 #[cfg(feature = "material")]
 mod post_process;
+#[cfg(any(feature = "material", feature = "shader-wesl"))]
+pub mod uniformity;
 #[cfg(feature = "shader-wesl")]
 mod wesl;
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
-pub(crate) mod wgsl;
+pub mod wgsl;
 
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
 const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
@@ -144,7 +146,12 @@ mod tests {
             ("TILE_VERTEX_UNIFORM", builtin::TILE_VERTEX_UNIFORM),
             ("TILE_VERTEX_IMMEDIATE", builtin::TILE_VERTEX_IMMEDIATE),
             ("PBR", builtin::PBR),
-            ("PBR_MATERIAL", builtin::PBR_MATERIAL),
+            ("PBR_MATERIAL_FULL", builtin::PBR_MATERIAL_FULL),
+            ("PBR_MATERIAL_LEAN", builtin::PBR_MATERIAL_LEAN),
+            ("PBR_MATERIAL_UNLIT", builtin::PBR_MATERIAL_UNLIT),
+            ("PBR_FALLBACK_FULL", builtin::PBR_FALLBACK_FULL),
+            ("PBR_FALLBACK_LEAN", builtin::PBR_FALLBACK_LEAN),
+            ("PBR_FALLBACK_UNLIT", builtin::PBR_FALLBACK_UNLIT),
             ("IBL_BAKE", builtin::IBL_BAKE),
             ("MSAA_DEPTH", builtin::MSAA_DEPTH),
             ("GTAO", builtin::GTAO),

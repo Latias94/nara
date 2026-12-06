@@ -9,8 +9,11 @@ use wesl::{
 
 #[path = "src/shader/lowering.rs"]
 mod lowering;
+#[path = "src/shader/uniformity.rs"]
+mod uniformity;
 
 const PUBLIC_HELPERS: [&str; 4] = ["core::color", "core::math", "pbr::brdf", "post::fullscreen"];
+const PBR_HOOKS: [&str; 3] = ["vertex_displace", "surface_override", "lighting_custom"];
 
 fn main() -> ExitCode {
     match build() {
@@ -43,7 +46,12 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("TILE_VERTEX_UNIFORM", "render2d::tile_vertex"),
         ("TILE_VERTEX_IMMEDIATE", "render2d::tile_vertex"),
         ("PBR", "pbr::mesh"),
-        ("PBR_MATERIAL", "pbr::mesh"),
+        ("PBR_MATERIAL_FULL", "pbr::mesh"),
+        ("PBR_MATERIAL_LEAN", "pbr::mesh"),
+        ("PBR_MATERIAL_UNLIT", "pbr::mesh"),
+        ("PBR_FALLBACK_FULL", "pbr::mesh"),
+        ("PBR_FALLBACK_LEAN", "pbr::mesh"),
+        ("PBR_FALLBACK_UNLIT", "pbr::mesh"),
         ("IBL_BAKE", "pbr::ibl_bake"),
         ("MSAA_DEPTH", "pbr::msaa"),
         ("GTAO", "pbr::gtao"),
@@ -52,16 +60,16 @@ fn build() -> Result<(), Box<dyn Error>> {
         ("DECALS", "pbr::decals"),
         ("DECALS_MSAA", "pbr::decals"),
     ] {
-        let hook = match name {
-            "SPRITE_QUAD_MATERIAL" => Some("material_fragment"),
-            "PBR_MATERIAL" => Some("material_color"),
-            _ => None,
+        let hooks: &[&str] = match name {
+            "SPRITE_QUAD_MATERIAL" => &["material_fragment"],
+            "PBR_MATERIAL_FULL" | "PBR_MATERIAL_LEAN" | "PBR_MATERIAL_UNLIT" => &PBR_HOOKS,
+            _ => &[],
         };
         let mut options = compiler_options();
         options.mangler = ManglerKind::None;
         // Strip unreachable declarations from standalone stock shaders while keeping
         // documented helpers and constants available in custom material bases.
-        options.strip = hook.is_none();
+        options.strip = hooks.is_empty();
         let capabilities = if entry == "render2d::tile_vertex" {
             let immediate = name == "TILE_VERTEX_IMMEDIATE";
             options.features.set("TILE_IMMEDIATE", immediate);
@@ -72,7 +80,11 @@ fn build() -> Result<(), Box<dyn Error>> {
             }
         } else {
             if entry == "pbr::mesh" {
-                options.features.set("DEPTH_MASK", name == "PBR");
+                options
+                    .features
+                    .set("PBR_FULL", name == "PBR" || name.ends_with("_FULL"));
+                options.features.set("PBR_LIT", !name.ends_with("_UNLIT"));
+                options.features.set("CUSTOM_MATERIAL", name != "PBR");
             } else if entry == "pbr::decals" {
                 options.features.set("DECAL_MSAA", name == "DECALS_MSAA");
             } else if entry == "pbr::vfx" {
@@ -86,19 +98,18 @@ fn build() -> Result<(), Box<dyn Error>> {
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
         validate_wgsl(name, &wgsl, capabilities)?;
 
-        let wgsl = if let Some(hook) = hook {
-            let declarations = &mut compiled.syntax.global_declarations;
-            let count = declarations.len();
-            declarations.retain(|node| {
-                !matches!(node.node(), wesl::syntax::GlobalDeclaration::Function(function)
-                    if *function.ident.name() == hook)
-            });
-            if declarations.len() + 1 != count {
-                return Err(format!("{name}: expected one stock hook named {hook}").into());
+        let wgsl = if hooks.is_empty() {
+            wgsl
+        } else {
+            let defaults = strip_hooks(name, &mut compiled.syntax, hooks)?;
+            if name == "PBR_MATERIAL_FULL" {
+                writeln!(builtins, "#[cfg(feature = \"material\")]")?;
+                writeln!(
+                    builtins,
+                    "pub(crate) const PBR_MATERIAL_DEFAULT_HOOKS: &[(&str, &str)] = &{defaults:?};"
+                )?;
             }
             lowering::emit(&compiled.syntax, |_, _, _| {})
-        } else {
-            wgsl
         };
         fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
         writeln!(
@@ -111,6 +122,28 @@ fn build() -> Result<(), Box<dyn Error>> {
     write_public_helpers(shaders, out)
 }
 
+fn strip_hooks<'a>(
+    shader: &str,
+    syntax: &mut wesl::syntax::TranslationUnit,
+    hooks: &[&'a str],
+) -> Result<Vec<(&'a str, String)>, String> {
+    let mut defaults = Vec::with_capacity(hooks.len());
+    syntax.global_declarations.retain(|node| {
+        if let wesl::syntax::GlobalDeclaration::Function(function) = node.node()
+            && let Some(&name) = hooks.iter().find(|&&hook| *function.ident.name() == hook)
+        {
+            defaults.push((name, node.to_string()));
+            return false;
+        }
+        true
+    });
+    defaults.sort_unstable_by_key(|(name, _)| *name);
+    if defaults.len() != hooks.len() {
+        return Err(format!("{shader}: expected default hooks {hooks:?}"));
+    }
+    Ok(defaults)
+}
+
 fn validate_wgsl(
     name: &str,
     wgsl: &str,
@@ -121,6 +154,13 @@ fn validate_wgsl(
     Validator::new(ValidationFlags::all(), capabilities)
         .validate(&module)
         .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
+    uniformity::validate(&module).map_err(|error| {
+        let location = error.span().location(wgsl);
+        format!(
+            "{name}:{}:{}: {error}",
+            location.line_number, location.line_position
+        )
+    })?;
     Ok(module)
 }
 
