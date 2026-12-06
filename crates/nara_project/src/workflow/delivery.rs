@@ -29,10 +29,10 @@ use self::assets::Cooker;
 use super::{
     CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_project_manifest,
     read_schema_cache,
-    schema::{read_at, refresh_at},
+    schema::{read_at, refresh_at, scene_schemas},
 };
 use crate::{
-    ProjectDelivery, ProjectManifest,
+    BitmaskLabelError, ProjectDelivery, ProjectManifest,
     play::{BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible},
 };
 
@@ -193,6 +193,8 @@ pub enum DeliveryError {
     Schema(#[from] ComponentCodecError),
     #[error(transparent)]
     Catalog(#[from] ComponentRegistryError),
+    #[error(transparent)]
+    BitmaskLabels(#[from] BitmaskLabelError),
     #[error(transparent)]
     AssetScan(#[from] AssetScanError),
     #[error("asset {0} is not in the project asset database")]
@@ -531,6 +533,9 @@ fn prepare(
     } else {
         load_schemas(project, profile, target, policy.trust, stop, emit)?
     };
+    if !manifest.bitmasks.is_empty() {
+        manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
+    }
     Cooker::open(
         project,
         &manifest.paths.assets,

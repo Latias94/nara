@@ -106,7 +106,8 @@ pub use schema::{
     ComponentMemberPathSegment, ComponentNumericDomain, ComponentPropertyKey, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentShapeError, ComponentShapeErrorKind,
     ComponentShapeMember, ComponentTypeId, ComponentTypeIdError, ComponentValueKind,
-    ComponentValueShape, SchemaHash, SetPatch, TypeSchema, sort_set_items,
+    ComponentValueShape, SchemaHash, SetPatch, TypeSchema, same_set_members, sort_set_items,
+    validate_bitmask_registry_name,
 };
 #[cfg(any(feature = "serde", feature = "postcard"))]
 pub use value::ComponentValueDecodeBudget;

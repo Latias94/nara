@@ -461,7 +461,7 @@ fn inspector_patches_mixed_masks_and_tags_through_undo_save_cook_and_load() {
             .unwrap();
         assert_eq!(field.state.aggregate, AggregateState::Mixed);
         assert_eq!(
-            field.bitmask_labels(&manifest).collect::<Vec<_>>(),
+            field.bitmask_labels(&manifest).unwrap().collect::<Vec<_>>(),
             label.into_iter().collect::<Vec<_>>()
         );
         let patch = if id.as_str() == Tags::COMPONENT_ID {
@@ -538,13 +538,124 @@ fn inspector_patches_mixed_masks_and_tags_through_undo_save_cook_and_load() {
 }
 
 #[test]
-fn cooked_lod_resolves_a_mesh_product_and_restores_the_original_draw() {
+fn inspector_and_cook_reject_values_outside_physics_and_audio_ranges() {
+    let registry = registry();
+    for (component, field, invalid) in [
+        (Damping2d::COMPONENT_ID, "linear", -0.1),
+        (Damping3d::COMPONENT_ID, "angular", -0.1),
+        (PhysicsMaterial2d::COMPONENT_ID, "friction", -0.1),
+        (PhysicsMaterial2d::COMPONENT_ID, "restitution", -0.1),
+        (PhysicsMaterial3d::COMPONENT_ID, "friction", -0.1),
+        (PhysicsMaterial3d::COMPONENT_ID, "restitution", -0.1),
+        (AudioStreamPlayer::COMPONENT_ID, "volume", -0.1),
+        (AudioStreamPlayer::COMPONENT_ID, "volume", 2.01),
+        (AudioStreamPlayer::COMPONENT_ID, "pitch", 0.24),
+        (AudioStreamPlayer::COMPONENT_ID, "pitch", 4.01),
+    ] {
+        let id = ComponentTypeId::new(component);
+        let schema = registry.schema(&id).unwrap();
+        let value = ComponentValue::f64(invalid).unwrap();
+        reject_authored_value(&registry, schema, field, value, field);
+    }
+}
+
+#[test]
+fn inspector_cook_and_native_decoders_reject_invalid_particle_configs() {
+    use nara::render2d::particles::{ParticleRange2d, ParticleSizeStop2d};
+
+    let registry = registry();
+    let schema = registry
+        .schema(&ComponentTypeId::new(ParticleEmitter2d::COMPONENT_ID))
+        .unwrap();
+    for config in [
+        ParticleEmitterConfig {
+            speed_range: ParticleRange2d { min: 2.0, max: 1.0 },
+            ..Default::default()
+        },
+        ParticleEmitterConfig {
+            size_stops: Some(vec![
+                ParticleSizeStop2d::from((0.8, 2.0)),
+                ParticleSizeStop2d::from((0.3, 2.0)),
+            ]),
+            ..Default::default()
+        },
+    ] {
+        let expected = config.validate().unwrap_err().to_string();
+        let config_value = config.encode().unwrap();
+        let value = ComponentValue::map([("config", config_value.clone())]);
+        assert_eq!(
+            ParticleEmitter2d::decode_component((&value).into())
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        let bytes = config.encode_value_postcard().unwrap();
+        assert_eq!(
+            ParticleEmitter2d::decode_postcard(&bytes)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        reject_authored_value(&registry, schema, "config", config_value, &expected);
+    }
+}
+
+fn reject_authored_value(
+    registry: &EditorRegistry,
+    schema: &ComponentSchema,
+    field: &str,
+    invalid: ComponentValue,
+    expected: &str,
+) {
+    let entity = LEFT.parse().unwrap();
+    let path = ComponentFieldPath::from_fields([field]);
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    let mut row = SceneEntity::new(entity, "Validation fixture");
+    let base = schema.authoring_initial_value().unwrap().clone();
+    row.components.insert(
+        schema.id().clone(),
+        SceneComponent::known(schema.version(), base.clone()),
+    );
+    scene.entities.push(row);
+    let mut editor = EditorSession::new(
+        EditorDocument::new(scene.clone()).unwrap(),
+        registry.clone(),
+    );
+    let error = editor
+        .apply(EditorCommand::SetField {
+            entities: vec![entity],
+            component: schema.id().clone(),
+            path: path.clone(),
+            value: invalid.clone(),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(editor.document().scene(), &scene);
+    assert!(!editor.can_undo());
+
+    let mut invalid_component = base;
+    *invalid_component.get_path_mut(&path).unwrap() = invalid;
+    scene.entities[0].components.insert(
+        schema.id().clone(),
+        SceneComponent::known(schema.version(), invalid_component),
+    );
+    let error = cook_scene(&scene, registry.catalog(), |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    });
+    let Err(error) = error else {
+        panic!("cook accepted invalid authored {field}");
+    };
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[test]
+fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw() {
     let mesh_id = MESH.parse().unwrap();
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(LEFT.parse().unwrap(), "LOD model");
     let group = LodGroup3d {
         levels: vec![LodLevel3d {
-            max_distance: 10.0,
+            max_distance: None,
             mesh: AssetProductRef::primary(mesh_id),
             material: None,
         }],
@@ -595,7 +706,10 @@ fn cooked_lod_resolves_a_mesh_product_and_restores_the_original_draw() {
     let original = Arc::new(mesh(1.0));
     let world = app.world_mut().unwrap();
     world.entity_mut(root).insert(Mesh3d(Arc::clone(&original)));
-    world.spawn(Camera3d::default());
+    world.spawn((
+        Camera3d::default(),
+        Transform3d::from_translation(Vec3::X * 10_000.0),
+    ));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();

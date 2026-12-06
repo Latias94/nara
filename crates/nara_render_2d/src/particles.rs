@@ -6,7 +6,7 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, VirtualTime,
 };
-use nara_asset::{AssetServer, Handle};
+use nara_asset::{AssetServer, AssetStates, Assets, Handle};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use nara_ecs::{
@@ -355,9 +355,10 @@ impl Plugin for ParticlePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let _ = app
-            .world_mut()?
-            .try_register_required_components::<ParticleEmitter2d, ParticleEmitterState2d>();
+        crate::register_resetting_state::<ParticleEmitter2d, ParticleEmitterState2d>(
+            app,
+            PARTICLE_PLUGIN_ID,
+        )?;
         app.configure_sets(
             CoreStage::FixedUpdate,
             ParticleUpdateSet
@@ -399,6 +400,8 @@ type EmitterItem = (
 struct Emitters<'w, 's> {
     commands: Commands<'w, 's>,
     server: Option<ResMut<'w, AssetServer>>,
+    images: Option<Res<'w, Assets<ImageAsset>>>,
+    asset_states: Option<Res<'w, AssetStates>>,
     emitters: Query<'w, 's, EmitterItem>,
     orphans: Query<'w, 's, Entity, (With<ParticleEmitterState2d>, Without<ParticleEmitter2d>)>,
 }
@@ -424,8 +427,12 @@ impl Emitters<'_, '_> {
             live.resolved_texture = config.texture.and_then(|reference| {
                 let server = self.server.as_deref_mut()?;
                 server
-                    .get_product_handle(reference)
-                    .or_else(|| server.load_product(reference).ok())
+                    .get_or_load_product(
+                        reference,
+                        self.images.as_deref(),
+                        self.asset_states.as_deref(),
+                    )
+                    .ok()
             });
             if live.valid && !live.paused && !delta.is_zero() {
                 live.advance(config, delta, global);

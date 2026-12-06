@@ -37,6 +37,132 @@ fn instances(app: &App, entity: Entity) -> impl ExactSizeIterator<Item = Particl
 }
 
 #[test]
+fn installing_particle_plugin_after_an_emitter_was_spawned_reports_setup_failure() {
+    use nara_app::{AddPluginsError, PluginError};
+    use nara_render_2d::particles::PARTICLE_PLUGIN_ID;
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    app.world_mut().unwrap().spawn(ParticleEmitter2d::default());
+    let Err(AddPluginsError::Plugin(error)) = app.add_plugin(ParticlePlugin) else {
+        panic!("late particle plugin installation should fail");
+    };
+    let PluginError::SetupFailed { plugin, message } = error.error() else {
+        panic!("unexpected plugin error: {error}");
+    };
+    assert_eq!(*plugin, PARTICLE_PLUGIN_ID);
+    assert!(message.contains("ParticleEmitter2d"));
+    assert!(message.contains("ParticleEmitterState2d"));
+    assert!(message.to_lowercase().contains("archetype"));
+}
+
+#[test]
+fn replacing_a_removed_emitter_restarts_its_burst_rng_and_playback() {
+    let mut app = particle_app();
+    let emitter = ParticleEmitter2d::new(ParticleEmitterConfig {
+        burst: 2,
+        speed_range: (1.0..=10.0).into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let entity = app.world_mut().unwrap().spawn(emitter.clone()).id();
+    let tick = Duration::from_millis(10);
+    app.step_fixed(tick).unwrap();
+    assert_eq!(instances(&app, entity).len(), 2);
+    let world = app.world_mut().unwrap();
+    let mut state = world.get_mut::<ParticleEmitterState2d>(entity).unwrap();
+    state.pause();
+    state.burst(13);
+    let location = Transform2d::from_xy(100.0, -30.0);
+    world
+        .entity_mut(entity)
+        .remove::<ParticleEmitter2d>()
+        .insert((location, emitter.clone()));
+    let fresh = world.spawn((emitter, location)).id();
+    app.step_fixed(tick).unwrap();
+    assert_eq!(instances(&app, entity).len(), 2);
+    assert_eq!(
+        instances(&app, entity).collect::<Vec<_>>(),
+        instances(&app, fresh).collect::<Vec<_>>()
+    );
+    app.step_fixed(tick).unwrap();
+    assert_eq!(
+        instances(&app, entity).collect::<Vec<_>>(),
+        instances(&app, fresh).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reserved_particle_image_is_requested_and_becomes_resident() {
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
+        RuntimeAssetMode, RuntimeAssetSource,
+        image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use std::time::Instant;
+
+    let id = "5a254b7e-9e12-4eb6-b41b-12464c673c81".parse().unwrap();
+    let reference = AssetProductRef::primary(id);
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 4],
+    )
+    .unwrap();
+    let mut source = MemoryAssetSource::new();
+    source
+        .insert(&asset_id_path(id), image.encode_cooked().unwrap())
+        .unwrap();
+    let mut app = particle_app();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .register_asset_loader(ImageAssetLoader)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            source,
+            [(id, NpakEntryKind::Image)],
+        ))
+        .unwrap();
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(reference)
+        .unwrap();
+    let entity = spawn_emitter(
+        &mut app,
+        ParticleEmitterConfig {
+            burst: 1,
+            clock: ParticleClock2d::Virtual,
+            texture: Some(reference),
+            ..Default::default()
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app
+        .world()
+        .resource::<Assets<ImageAsset>>()
+        .get(handle)
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "reserved particle image never loaded"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        instances(&app, entity).next().unwrap().texture,
+        Some(handle)
+    );
+}
+
+#[test]
 fn equal_seeds_replay_identically_across_expiry_and_pool_reuse() {
     let mut app = particle_app();
     let config = ParticleEmitterConfig {

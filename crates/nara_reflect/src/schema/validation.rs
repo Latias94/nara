@@ -10,7 +10,7 @@ use super::{
     ComponentFieldId, ComponentFieldSchema, ComponentMemberPathSegment, ComponentPropertyKey,
     ComponentSchema, ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember,
     ComponentValueKind, ComponentValueShape, GeometryRecord, MAX_SHAPE_BYTES, SetItemKey,
-    ShapeBudget, keyed_list_member, validate_alias, validate_mask,
+    ShapeBudget, keyed_list_member, validate_bitmask_registry_name, validate_mask,
 };
 
 pub(super) const MAX_SHAPE_DEPTH: usize = 40;
@@ -255,7 +255,7 @@ impl ComponentValueShape {
             Self::Bitmask { bits, registry } => {
                 validate_mask(*bits, 0).map_err(|kind| shape_error(path, kind))?;
                 if let Some(registry) = registry {
-                    validate_alias(registry).map_err(|_| {
+                    validate_bitmask_registry_name(registry).map_err(|_| {
                         shape_error(
                             path,
                             ComponentShapeErrorKind::InvalidBitmaskRegistry(registry.clone()),

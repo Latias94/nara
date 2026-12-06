@@ -119,9 +119,7 @@ type LodEntities = QueryState<
 >;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    let _ = app
-        .world_mut()?
-        .try_register_required_components::<LodGroup3d, LodState>();
+    app.register_required_components::<LodGroup3d, LodState>(crate::RENDER_3D_PLUGIN_ID)?;
     app.init_resource::<Assets<StandardMaterial>>()?
         .add_systems(
             CoreStage::Extract,
@@ -185,7 +183,11 @@ fn update_lod_groups(
                         len,
                         |index| {
                             handles.as_ref().map_or_else(
-                                || group.levels[index].max_distance,
+                                || match group.levels[index].max_distance {
+                                    None => f32::INFINITY,
+                                    Some(distance) if distance.is_finite() => distance,
+                                    Some(_) => f32::NAN,
+                                },
                                 |handles| handles.0[index].max_distance,
                             )
                         },
@@ -217,7 +219,10 @@ fn update_lod_groups(
             Selection::Culled => {
                 instance.insert(LodCulled3d);
             }
-            Selection::Level(index) => apply_level(world, entity, index),
+            Selection::Level(index) => {
+                instance.remove::<LodCulled3d>();
+                apply_level(world, entity, index);
+            }
         }
     }
 }
@@ -264,7 +269,6 @@ fn apply_level(world: &mut World, entity: Entity, index: usize) {
     let Ok(mut entity) = world.get_entity_mut(entity) else {
         return;
     };
-    entity.remove::<LodCulled3d>();
     let mut state = entity.get::<LodState>().cloned().unwrap_or_default();
     let mesh_changed = apply_replacement(&mut entity, &mut state.mesh, Some(mesh), |a, b| {
         Arc::ptr_eq(&a.0, &b.0)

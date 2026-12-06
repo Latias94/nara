@@ -7,7 +7,7 @@ use std::{
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPathError, ComponentSchema, ComponentValue,
-    ComponentValueShape, decode_asset_reference_value, validate_component_value,
+    ComponentValueShape, decode_asset_reference_value, same_set_members, validate_component_value,
 };
 use nara_scene::authoring::{SceneDocument, SceneEntity, prefab::ExpandedScene};
 
@@ -256,7 +256,11 @@ fn apply_command(
                     Err(error) => return Err(error.into()),
                 };
                 let next = patch.apply(current, field)?;
-                if next != *current {
+                let changed = match field.shape() {
+                    ComponentValueShape::Set { item } => !same_set_members(item, current, &next),
+                    _ => next != *current,
+                };
+                if changed {
                     prefabs::set_field(
                         scene,
                         registry,

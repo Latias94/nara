@@ -475,9 +475,6 @@ fn validate_value(
     value: ComponentValueRef<'_>,
     require_all_fields: bool,
 ) -> Result<(), ComponentCodecError> {
-    if paths.is_empty() && value.as_map().is_some_and(|fields| fields.is_empty()) {
-        return Ok(());
-    }
     for field in &schema.fields {
         match value.get_path(&field.path) {
             Ok(value) => field.validate_value(value).map_err(|error| {
@@ -504,7 +501,13 @@ fn validate_value(
             Err(error) => return Err(error.into()),
         }
     }
-    validate_coverage(paths, value, &mut Vec::new())
+    if !(paths.is_empty() && value.as_map().is_some_and(|fields| fields.is_empty())) {
+        validate_coverage(paths, value, &mut Vec::new())?;
+    }
+    if let Some(validate) = schema.value_validator {
+        validate(schema, value)?;
+    }
+    Ok(())
 }
 
 fn validate_coverage(

@@ -5,7 +5,7 @@ use nara_reflect::{
     BitmaskPatch, ComponentCapability, ComponentCodecError, ComponentFieldPath,
     ComponentFieldPathError, ComponentFieldSchema, ComponentNumericDomain, ComponentRegistryError,
     ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
-    ComponentValue, ComponentValueShape, SetPatch,
+    ComponentValue, ComponentValueShape, SetPatch, same_set_members,
 };
 use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity, prefab::ExpandedScene};
 
@@ -19,6 +19,13 @@ pub enum InspectorPatch {
 }
 
 impl InspectorPatch {
+    fn supported(shape: &ComponentValueShape) -> bool {
+        matches!(
+            shape,
+            ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
+        )
+    }
+
     fn accepts(&self, shape: &ComponentValueShape) -> bool {
         matches!(
             (self, shape),
@@ -61,17 +68,17 @@ impl EditorRegistry {
         project: ComponentSchemaCatalog,
     ) -> Result<Self, EditorRegistryError> {
         let engine = ComponentSchemaCatalog::from_components(engine)?;
-        let mut schemas: BTreeMap<_, _> = engine
-            .components()
-            .iter()
-            .map(|schema| (schema.id().clone(), schema.clone()))
-            .collect();
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let subsystem = nara_project::workflow::builtin_subsystem_schemas()?;
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let subsystem = nara_render_data::builtin_render_data_schemas()?;
         let subsystem = ComponentSchemaCatalog::from_components(subsystem)?;
-        for schema in subsystem.components().iter().chain(project.components()) {
+        let mut schemas: BTreeMap<_, _> = subsystem
+            .components()
+            .iter()
+            .map(|schema| (schema.id().clone(), schema.clone()))
+            .collect();
+        for schema in engine.components().iter().chain(project.components()) {
             match schemas.get(schema.id()) {
                 Some(built_in) if built_in != schema => {
                     return Err(
@@ -250,27 +257,33 @@ pub struct InspectorField {
     pub schema: ComponentFieldSchema,
     /// Authoring value summary used by the legacy Inspector.
     pub value: InspectorValue,
+    /// Whether the desktop inspector can open a general value draft.
     pub editable: bool,
     pub state: InspectorFieldState,
 }
 
 impl InspectorField {
+    /// Whether an incremental edit can use each target's persistent value.
+    pub fn patchable(&self) -> bool {
+        InspectorPatch::supported(self.schema.shape())
+            && self.state.targets.iter().all(|target| {
+                target.access == AccessState::Editable && target.persistent_value.is_some()
+            })
+    }
+
     /// Returns project labels for this field's declared registry and bit width.
     pub fn bitmask_labels<'a>(
         &self,
         manifest: &'a nara_project::ProjectManifest,
-    ) -> impl Iterator<Item = (u8, &'a str)> {
-        let (bits, labels) = match self.schema.shape() {
+    ) -> Result<impl Iterator<Item = (u8, &'a str)>, nara_project::BitmaskLabelError> {
+        let labels = match self.schema.shape() {
             ComponentValueShape::Bitmask {
                 bits,
                 registry: Some(registry),
-            } => (*bits, manifest.bitmasks.get(registry)),
-            _ => (0, None),
+            } => manifest.bitmask_labels(registry, *bits)?,
+            _ => None,
         };
-        labels
-            .into_iter()
-            .flat_map(|labels| labels.iter())
-            .filter(move |(bit, _)| *bit < bits)
+        Ok(labels.into_iter().flat_map(|labels| labels.iter()))
     }
 }
 
@@ -353,14 +366,7 @@ impl InspectorModel {
                     .iter()
                     .find(|field| field.schema.path() == path)
             })
-            .filter(|field| {
-                field.editable
-                    && field
-                        .state
-                        .targets
-                        .iter()
-                        .all(|target| target.persistent_value.is_some())
-            })
+            .filter(|field| field.patchable())
             .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))?;
         if !patch.accepts(field.schema.shape()) {
             return Err(ComponentCodecError::invalid_field(
@@ -584,12 +590,7 @@ fn inspect_field(
         Some(InspectorAccessReason::ComponentNotEditable)
     } else if !field.has_capability(ComponentCapability::Edit) {
         Some(InspectorAccessReason::FieldNotEditable)
-    } else if !value_draft::supported(field.shape())
-        && !matches!(
-            field.shape(),
-            ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
-        )
-    {
+    } else if !value_draft::supported(field.shape()) && !InspectorPatch::supported(field.shape()) {
         Some(InspectorAccessReason::UnsupportedDraft)
     } else {
         None
@@ -621,24 +622,29 @@ fn inspect_field(
         .any(|target| target.displayed_value().is_none())
     {
         AggregateState::MissingOnSome
-    } else if targets
-        .windows(2)
-        .any(|pair| pair[0].displayed_value() != pair[1].displayed_value())
-    {
+    } else if targets.windows(2).any(|pair| {
+        !same_field_value(
+            field.shape(),
+            pair[0].displayed_value(),
+            pair[1].displayed_value(),
+        )
+    }) {
         AggregateState::Mixed
     } else {
         AggregateState::Uniform
     };
     InspectorField {
         schema: field.clone(),
-        value: summarize(
+        value: summarize_by(
             targets
                 .iter()
                 .map(|target| target.persistent_value.as_ref()),
+            |left, right| same_field_value(field.shape(), left, right),
         ),
-        editable: targets
-            .iter()
-            .all(|target| target.access == AccessState::Editable),
+        editable: value_draft::supported(field.shape())
+            && targets
+                .iter()
+                .all(|target| target.access == AccessState::Editable),
         state: InspectorFieldState { targets, aggregate },
     }
 }
@@ -715,7 +721,7 @@ impl InspectorTarget<'_> {
             (Some(value), Some(baseline))
                 if !effective_mismatch && field.shape().accepts_value(baseline) =>
             {
-                if value == baseline {
+                if same_field_value(field.shape(), Some(value), Some(baseline)) {
                     BaselineDiff::Unchanged
                 } else {
                     BaselineDiff::Changed
@@ -823,9 +829,29 @@ fn read_field(
     }
 }
 
-fn summarize<'a>(mut values: impl Iterator<Item = Option<&'a ComponentValue>>) -> InspectorValue {
+fn same_field_value(
+    shape: &ComponentValueShape,
+    left: Option<&ComponentValue>,
+    right: Option<&ComponentValue>,
+) -> bool {
+    match (shape, left, right) {
+        (ComponentValueShape::Set { item }, Some(left), Some(right)) => {
+            same_set_members(item, left, right)
+        }
+        _ => left == right,
+    }
+}
+
+fn summarize<'a>(values: impl Iterator<Item = Option<&'a ComponentValue>>) -> InspectorValue {
+    summarize_by(values, |left, right| left == right)
+}
+
+fn summarize_by<'a>(
+    mut values: impl Iterator<Item = Option<&'a ComponentValue>>,
+    same: impl Fn(Option<&'a ComponentValue>, Option<&'a ComponentValue>) -> bool,
+) -> InspectorValue {
     let first = values.next().flatten();
-    if values.any(|value| value != first) {
+    if values.any(|value| !same(value, first)) {
         InspectorValue::Mixed
     } else if let Some(value) = first {
         InspectorValue::Shared(value.clone())
@@ -912,6 +938,98 @@ mod tests {
             .property_fields()
             .find(|field| field.schema.path() == &health_path())
             .unwrap()
+    }
+
+    #[test]
+    fn inherited_tags_are_patchable_without_opening_a_draft_or_writing_noop_overrides() {
+        use nara_reflect::Schema;
+        use nara_scene::Tags;
+
+        let id = ComponentTypeId::new(Tags::COMPONENT_ID);
+        let path = ComponentFieldPath::empty();
+        let registry =
+            EditorRegistry::new([Tags::type_schema().unwrap()], Default::default()).unwrap();
+        let prefab_id = AssetId::try_from_uuid(entity(64).as_uuid()).unwrap();
+        let prefab = SceneDocument::parse_with(
+            &format!(
+                r#"Prefab(version: 1, id: "{}", entities: [
+                (id: "{}", name: "Template", components: {{"nara.Tags": ["z", "a"]}}),
+            ])"#,
+                document(32).id,
+                entity(11),
+            ),
+            registry.catalog().components(),
+        )
+        .unwrap();
+        let mut scene = document(31);
+        scene.assets.insert(
+            "tagged".into(),
+            SceneAsset {
+                id: prefab_id,
+                hint: AssetPath::new("tagged.prefab.ron").unwrap(),
+            },
+        );
+        let mut inherited = SceneEntity::new(entity(1), "Inherited");
+        inherited.prefab = Some(PrefabInstance::new(prefab_id));
+        let mut same = SceneEntity::new(entity(2), "Same tags in another order");
+        same.set(&Tags::single("a").with_tag("z")).unwrap();
+        let mut different = SceneEntity::new(entity(3), "Additional tag");
+        different
+            .set(&Tags::single("a").with_tag("another"))
+            .unwrap();
+        scene.entities = vec![inherited, same, different];
+        let temp = tempfile::tempdir().unwrap();
+        let path_on_disk = temp.path().join("tags.scene.ron");
+        let schemas = registry.catalog().components();
+        scene.write_with(&path_on_disk, schemas).unwrap();
+        let authored = EditorDocument::open_with(&path_on_disk, schemas).unwrap();
+        let mut session = EditorSession::new(authored, registry);
+        session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
+        assert!(!session.is_dirty());
+        session.selection_mut().replace([entity(1), entity(2)]);
+        let model = InspectorModel::for_session(&session);
+        let field = &model
+            .components
+            .iter()
+            .find(|component| component.id == id)
+            .unwrap()
+            .fields[0];
+        assert!(!field.editable);
+        assert!(field.patchable());
+        assert_eq!(field.state.aggregate, AggregateState::Uniform);
+        assert!(matches!(field.value, InspectorValue::Shared(_)));
+        assert_eq!(
+            field.state.targets[0].persistent_source,
+            Some(PersistentSource::InheritedFromPrefab { prefab_id })
+        );
+
+        session
+            .selection_mut()
+            .replace([entity(1), entity(2), entity(3)]);
+        let model = InspectorModel::for_session(&session);
+        let field = &model
+            .components
+            .iter()
+            .find(|component| component.id == id)
+            .unwrap()
+            .fields[0];
+        assert_eq!(field.state.aggregate, AggregateState::Mixed);
+        assert_eq!(field.value, InspectorValue::Mixed);
+        for patch in [
+            SetPatch::default(),
+            SetPatch {
+                add: vec![ComponentValue::String("a".into())],
+                remove: Vec::new(),
+            },
+        ] {
+            let command = model
+                .patch_field(&id, &path, InspectorPatch::Set(patch))
+                .unwrap();
+            assert!(!session.apply(command).unwrap());
+            assert_eq!(session.document().scene(), &scene);
+            assert!(!session.is_dirty());
+            assert!(!session.can_undo());
+        }
     }
 
     #[test]

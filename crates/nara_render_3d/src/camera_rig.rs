@@ -57,9 +57,10 @@ impl Plugin for CameraRig3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let world = app.world_mut()?;
-        let _ = world.try_register_required_components::<OrbitCamera3d, OrbitCameraState3d>();
-        let _ = world.try_register_required_components::<SpringArm3d, SpringArmState3d>();
+        app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
+            CAMERA_RIG_3D_PLUGIN_ID,
+        )?;
+        app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         app.add_systems(
             CoreStage::Extract,
             (maintain_rig_state, advance_rigs)

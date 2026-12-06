@@ -8,7 +8,8 @@ use std::{
 
 use crate::{
     AssetReferenceDemand, ComponentCodecError, ComponentFieldPath, ComponentFieldPathError,
-    ComponentFloat, ComponentNumericInterval, ComponentValue, validate_component_value,
+    ComponentFloat, ComponentNumericInterval, ComponentValue, ComponentValueRef,
+    validate_component_value,
 };
 
 mod attributes;
@@ -22,9 +23,10 @@ mod validation;
 #[cfg(feature = "serde")]
 use attributes::deserialize_attributes;
 pub(crate) use attributes::validate_attributes;
-pub use patch::{BitmaskPatch, SetPatch, sort_set_items};
+pub use patch::{BitmaskPatch, SetPatch, same_set_members, sort_set_items};
 pub(crate) use patch::{SetItemKey, asset_product, validate_mask};
 pub(crate) use path::validate_alias;
+pub use path::validate_bitmask_registry_name;
 use path::{SchemaIdErrorKind, insert_field_default, stable_schema_id, validate_schema_id};
 #[cfg(feature = "serde")]
 use shape::{default_immediate_demand, serialize_asset_reference_demand};
@@ -52,8 +54,11 @@ pub enum AliasError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComponentSchemaVersion(pub u32);
 
+type ComponentValueValidator =
+    fn(&ComponentSchema, ComponentValueRef<'_>) -> Result<(), ComponentCodecError>;
+
 /// Component metadata for human-readable schema catalogs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ComponentSchema {
@@ -93,6 +98,23 @@ pub struct ComponentSchema {
         )
     )]
     pub attributes: BTreeMap<String, ComponentValue>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) value_validator: Option<ComponentValueValidator>,
+}
+
+impl PartialEq for ComponentSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.aliases == other.aliases
+            && self.version == other.version
+            && self.group == other.group
+            && self.capabilities == other.capabilities
+            && self.fields == other.fields
+            && self.field_tombstones == other.field_tombstones
+            && self.supports_postcard == other.supports_postcard
+            && self.authoring_initial_value == other.authoring_initial_value
+            && self.attributes == other.attributes
+    }
 }
 
 /// Metadata exported by a native [`crate::Schema`] implementation.
@@ -116,7 +138,17 @@ impl ComponentSchema {
             supports_postcard: false,
             authoring_initial_value: None,
             attributes: BTreeMap::new(),
+            value_validator: None,
         }
+    }
+
+    /// Installs a native semantic check that runs after field and shape validation.
+    /// Catalog files carry the portable metadata only. A native definition must be supplied
+    /// when admitting a built-in schema to retain its validator.
+    #[must_use]
+    pub fn with_value_validator(mut self, validate: ComponentValueValidator) -> Self {
+        self.value_validator = Some(validate);
+        self
     }
 
     #[must_use]

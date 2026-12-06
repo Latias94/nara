@@ -255,6 +255,61 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
 }
 
 #[test]
+fn reattaching_a_trail_before_extract_starts_a_new_path_at_the_teleport_destination() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let trail = Trail2d {
+        lifetime: 10.0,
+        min_vertex_distance: 0.1,
+        ..Default::default()
+    };
+    let entity = world.spawn(trail.clone()).id();
+    let mut runtime = start_runtime(app);
+    runtime.drive(Duration::ZERO).unwrap();
+    let move_trail = |runtime: &mut RuntimeInstance, position: Vec2, reattach: bool| {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut item = world.entity_mut(entity);
+                    if reattach {
+                        item.remove::<Trail2d>();
+                    }
+                    item.get_mut::<Transform2d>().unwrap().translation = position;
+                    if reattach {
+                        item.insert(trail.clone());
+                    }
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::from_millis(16)).unwrap();
+    };
+    move_trail(&mut runtime, Vec2::X, false);
+    assert_eq!(
+        runtime
+            .world()
+            .get::<Trail2dState>(entity)
+            .unwrap()
+            .point_count(),
+        2
+    );
+    move_trail(&mut runtime, Vec2::new(5.0, 5.0), true);
+    assert_eq!(
+        runtime
+            .world()
+            .get::<Trail2dState>(entity)
+            .unwrap()
+            .point_count(),
+        1
+    );
+    assert!(runtime.world().resource::<ExtractedSprites>().is_empty());
+    move_trail(&mut runtime, Vec2::new(6.0, 5.0), false);
+    let sprites = runtime.world().resource::<ExtractedSprites>();
+    assert_eq!(sprites.as_slice()[0].world_center, Vec2::new(5.0, 5.0));
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();

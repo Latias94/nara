@@ -38,6 +38,18 @@ mod targets;
 mod wesl;
 
 #[test]
+fn cook_checks_manifest_labels_against_the_builtin_collision_width() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("nara.toml"),
+        "[project]\nname = 'Bit labels'\nversion = '0.1.0'\n[delivery]\n[bitmasks.collision_layers]\n32 = 'Too wide'\n",
+    ).unwrap();
+    let result = cook_project(project.path(), ProjectTrust::Untrusted, || false, |_| {});
+    assert!(
+        matches!(result, Err(DeliveryError::BitmaskLabels(BitmaskLabelError { registry, bit: 32, width: 32 })) if registry == "collision_layers")
+    );
+}
+
+#[test]
 fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixes() {
     use nara_asset::{
         self as asset, AssetSourcePath, SuffixClassification, classify_authoring_suffix,

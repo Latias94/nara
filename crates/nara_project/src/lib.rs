@@ -3,8 +3,8 @@
 mod manifest;
 
 pub use manifest::{
-    BitmaskLabels, EditorPlayMode, ProjectDelivery, ProjectEditor, ProjectInfo, ProjectManifest,
-    ProjectPaths, ProjectWindow, is_valid_plugin_id,
+    BitmaskLabelError, BitmaskLabels, EditorPlayMode, ProjectDelivery, ProjectEditor, ProjectInfo,
+    ProjectManifest, ProjectPaths, ProjectWindow, is_valid_plugin_id,
 };
 
 #[cfg(all(

@@ -3,7 +3,7 @@ use std::{collections::TryReserveError, ops::RangeInclusive};
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_reflect::{Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
 use crate::{AlphaMode2d, TextureRegion};
@@ -15,7 +15,8 @@ use crate::{AlphaMode2d, TextureRegion};
     version = 1,
     group = "Rendering",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(Transform2d)]
 pub struct ParticleEmitter2d {
@@ -23,6 +24,12 @@ pub struct ParticleEmitter2d {
 }
 
 impl ParticleEmitter2d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        self.config
+            .validate()
+            .map_err(|error| ComponentCodecError::Message(error.to_string()))
+    }
+
     pub fn new(config: ParticleEmitterConfig) -> Result<Self, ParticleEmitterError> {
         config.validate()?;
         Ok(Self { config })

@@ -70,7 +70,9 @@ pub struct ExternalImpulse3d {
     authoring_initial
 )]
 pub struct Damping3d {
+    #[schema(range(min_inclusive = 0.0))]
     pub linear: f32,
+    #[schema(range(min_inclusive = 0.0))]
     pub angular: f32,
 }
 

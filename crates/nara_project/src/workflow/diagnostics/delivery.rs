@@ -34,6 +34,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::MissingWebBootModule(_) => ("missing_web_boot_module", "export"),
             Delivery::Schema(_) => ("schema", "schema"),
             Delivery::Catalog(_) => ("catalog", "schema"),
+            Delivery::BitmaskLabels(_) => ("bitmask_labels", "manifest"),
             Delivery::MissingComponentSchema { .. } => ("missing_component_schema", "schema"),
             Delivery::MissingAsset(_) => ("missing_asset", "assets"),
             Delivery::MissingProduct { .. } => ("missing_product", "cook"),
@@ -87,6 +88,7 @@ impl From<&DeliveryError> for Diagnostic {
             }
             Delivery::MissingAsset(id) => diagnostic.asset_id = Some(*id),
             Delivery::MissingDeliveryProfile
+            | Delivery::BitmaskLabels(_)
             | Delivery::WebBootRequiresStaticDir
             | Delivery::MissingWebBootModule(_) => diagnostic.path = Some("nara.toml".into()),
             Delivery::DestinationExists(path)

@@ -1,7 +1,7 @@
 use nara_asset::AssetProductRef;
 use nara_core::{Color, EntityUuid, Vec3};
 use nara_ecs::Component;
-use nara_reflect::{Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
 
 /// Excludes an entity from shadow-map rendering.
@@ -127,7 +127,8 @@ impl Default for EnvironmentSettings3d {
 /// One distance band in a [`LodGroup3d`].
 #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
 pub struct LodLevel3d {
-    pub max_distance: f32,
+    /// A finite nonnegative cutoff. `None` leaves the band unbounded.
+    pub max_distance: Option<f32>,
     pub mesh: AssetProductRef,
     /// `None` uses the entity's authored material.
     pub material: Option<AssetProductRef>,
@@ -140,7 +141,8 @@ pub struct LodLevel3d {
     version = 1,
     group = "Rendering",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(Transform3d)]
 pub struct LodGroup3d {
@@ -148,6 +150,23 @@ pub struct LodGroup3d {
     pub levels: Vec<LodLevel3d>,
     /// Extra travel before crossing a distance boundary, including culling.
     pub hysteresis: f32,
+}
+
+impl LodGroup3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        for (index, level) in self.levels.iter().enumerate() {
+            if level
+                .max_distance
+                .is_some_and(|distance| !distance.is_finite() || distance < 0.0)
+            {
+                return Err(ComponentCodecError::invalid_field(
+                    format!("levels[{index}].max_distance"),
+                    "a finite nonnegative distance or None for an unbounded band",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The authored rest pose and control settings for an orbit camera.
@@ -341,5 +360,43 @@ impl SpringArm3d {
     pub const fn with_max_lag_distance(mut self, max_lag_distance: Option<f32>) -> Self {
         self.max_lag_distance = max_lag_distance;
         self
+    }
+}
+
+#[cfg(test)]
+mod lod_tests {
+    use nara_reflect::{ComponentValue, validate_component_value};
+
+    use super::*;
+
+    #[test]
+    fn authored_lod_rejects_negative_distances_and_uses_none_for_unbounded() {
+        let group = |max_distance| LodGroup3d {
+            levels: vec![LodLevel3d {
+                max_distance,
+                mesh: AssetProductRef::primary(
+                    "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
+                ),
+                material: None,
+            }],
+            ..Default::default()
+        };
+        let schema = LodGroup3d::type_schema().unwrap();
+        let invalid = group(Some(-1.0));
+        let value = ComponentValue::map([("levels", invalid.levels.encode().unwrap())]);
+        assert!(
+            validate_component_value(&schema, &value)
+                .unwrap_err()
+                .to_string()
+                .contains("max_distance")
+        );
+        assert!(group(Some(f32::INFINITY)).encode_component().is_err());
+        for authored in [group(Some(0.0)), group(None)] {
+            let encoded = authored.encode_component().unwrap();
+            assert_eq!(
+                LodGroup3d::decode_component((&encoded).into()).unwrap(),
+                authored
+            );
+        }
     }
 }

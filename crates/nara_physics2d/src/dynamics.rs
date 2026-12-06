@@ -78,8 +78,10 @@ pub struct ExternalImpulse2d {
 )]
 pub struct PhysicsMaterial2d {
     /// Resistance to sliding.
+    #[schema(range(min_inclusive = 0.0))]
     pub friction: f32,
     /// Resilience on impact. A value of zero is inelastic.
+    #[schema(range(min_inclusive = 0.0))]
     pub restitution: f32,
 }
 
@@ -112,7 +114,9 @@ impl PhysicsMaterial2d {
     authoring_initial
 )]
 pub struct Damping2d {
+    #[schema(range(min_inclusive = 0.0))]
     pub linear: f32,
+    #[schema(range(min_inclusive = 0.0))]
     pub angular: f32,
 }
 

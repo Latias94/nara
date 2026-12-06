@@ -34,3 +34,42 @@ pub use picking::{PointerPickEvent2d, RayPick2d, pick_2d};
 pub use picking::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
 #[cfg(feature = "sprite-render")]
 pub use trail::Trail2dState;
+
+#[cfg(feature = "runtime")]
+fn register_resetting_state<T, R>(
+    app: &mut nara_app::App,
+    plugin: nara_app::PluginId,
+) -> Result<(), nara_app::PluginError>
+where
+    T: nara_ecs::Component,
+    R: nara_ecs::Component<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Default,
+{
+    use std::any::type_name;
+
+    app.register_required_components::<T, R>(plugin)?;
+    let world = app.world_mut()?;
+    let component = world.register_component::<T>();
+    let setup_error = |reason| nara_app::PluginError::SetupFailed {
+        plugin,
+        message: format!(
+            "cannot register a removal hook for {}: {reason}",
+            type_name::<T>()
+        ),
+    };
+    if world
+        .archetypes()
+        .component_index()
+        .contains_key(&component)
+    {
+        return Err(setup_error("an archetype already contains the component"));
+    }
+    world
+        .register_component_hooks::<T>()
+        .try_on_remove(|mut world, context| {
+            if let Some(mut state) = world.get_mut::<R>(context.entity) {
+                *state = R::default();
+            }
+        })
+        .ok_or_else(|| setup_error("a removal hook is already registered"))?;
+    Ok(())
+}

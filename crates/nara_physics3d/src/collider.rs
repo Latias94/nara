@@ -349,7 +349,9 @@ impl Default for CollisionGroups3d {
     authoring_initial
 )]
 pub struct PhysicsMaterial3d {
+    #[schema(range(min_inclusive = 0.0))]
     pub friction: f32,
+    #[schema(range(min_inclusive = 0.0))]
     pub restitution: f32,
 }
 

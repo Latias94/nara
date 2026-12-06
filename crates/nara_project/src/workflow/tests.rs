@@ -696,6 +696,18 @@ fn only_successful_valid_producer_output_replaces_the_schema_cache() {
     ));
     assert_eq!(fs::read_to_string(&cache_path).unwrap(), json);
 
+    fs::write(root.join("nara.toml"), "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[bitmasks.collision_layers]\n32 = 'Out of range'\n").unwrap();
+    assert!(matches!(
+        finish_refresh(root, success, replacement.as_bytes(), || false),
+        Err(SchemaCacheError::BitmaskLabels(crate::BitmaskLabelError {
+            bit: 32,
+            width: 32,
+            ..
+        }))
+    ));
+    assert_eq!(fs::read_to_string(&cache_path).unwrap(), json);
+
+    fs::write(root.join("nara.toml"), "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[bitmasks.collision_layers]\n31 = 'Valid'\n").unwrap();
     finish_refresh(root, success, replacement.as_bytes(), || false).unwrap();
     assert_eq!(fs::read(cache_path).unwrap(), replacement.as_bytes());
 }

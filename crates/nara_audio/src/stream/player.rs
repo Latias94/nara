@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::{
+    entity::{ComponentCloneCtx, SourceComponent},
     lifecycle::HookContext,
     prelude::{Component, Query, Res, ResMut},
     world::DeferredWorld,
@@ -44,7 +45,9 @@ pub struct AudioStreamPlayer {
     #[schema(asset_demand = deferred)]
     pub clip: Option<AssetId>,
     pub bus: AudioBusId,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 2.0))]
     pub volume: f32,
+    #[schema(range(min_inclusive = 0.25, max_inclusive = 4.0))]
     pub pitch: f32,
     pub looping: bool,
     pub paused: bool,
@@ -87,7 +90,7 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 /// Play and stop are applied on the next fixed update. The last request before the update wins.
 /// Change the player's `paused` field to hold or resume its current voice.
 #[derive(Component, Default)]
-#[component(clone_behavior = Ignore)]
+#[component(clone_behavior = Custom(clone_stream_source))]
 pub struct AudioStreamPlayback {
     stream: Option<AudioStream>,
     asset: Option<StreamAsset>,
@@ -96,6 +99,15 @@ pub struct AudioStreamPlayback {
     request: Option<Request>,
     state: PlaybackState,
     error: Option<AudioError>,
+}
+
+fn clone_stream_source(source: &SourceComponent, context: &mut ComponentCloneCtx) {
+    if let Some(stream) = source
+        .read::<AudioStreamPlayback>()
+        .and_then(|playback| playback.stream.clone())
+    {
+        context.write_target_component(AudioStreamPlayback::with_stream(stream));
+    }
 }
 
 impl AudioStreamPlayback {
@@ -286,21 +298,21 @@ enum StreamAssetState {
 
 struct StreamRequest {
     task: Option<Task<Result<AudioStream, AudioError>>>,
-    #[cfg(feature = "scene-runtime")]
+    #[cfg(feature = "cooked")]
     cancel: nara_asset::SegmentCancellation,
 }
 
 impl StreamRequest {
     fn new(source: RuntimeAssetSource, clip: AssetId) -> Self {
-        #[cfg(feature = "scene-runtime")]
+        #[cfg(feature = "cooked")]
         let cancel = nara_asset::SegmentCancellation::default();
-        #[cfg(feature = "scene-runtime")]
+        #[cfg(feature = "cooked")]
         let request_cancel = cancel.clone();
         let task = io_pool().spawn(async move {
             let reference = AssetProductRef::primary(clip);
             let backend = source.backend();
             let payload = backend.read_resident(reference, Some(NpakEntryKind::Audio));
-            #[cfg(feature = "scene-runtime")]
+            #[cfg(feature = "cooked")]
             let payload = if matches!(payload, Err(nara_asset::AssetLoadError::NotResident { .. }))
             {
                 source
@@ -319,13 +331,13 @@ impl StreamRequest {
         });
         Self {
             task: Some(task),
-            #[cfg(feature = "scene-runtime")]
+            #[cfg(feature = "cooked")]
             cancel,
         }
     }
 }
 
-#[cfg(feature = "scene-runtime")]
+#[cfg(feature = "cooked")]
 impl Drop for StreamRequest {
     fn drop(&mut self) {
         self.cancel.cancel();

@@ -76,6 +76,60 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
 }
 
 #[test]
+fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
+    let mut app = app(false);
+    let shake = CameraShake2d {
+        initial_trauma: 0.25,
+        decay: 0.0,
+        ..Default::default()
+    };
+    let world = app.world_mut().unwrap();
+    let entity = world.spawn((image_camera(100.0), shake)).id();
+    advance(&mut app, 16);
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<CameraShake2dState>(entity)
+        .unwrap()
+        .add_trauma(0.5);
+    world.get_mut::<CameraShake2d>(entity).unwrap().seed = 42;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world()
+            .get::<CameraShake2dState>(entity)
+            .unwrap()
+            .trauma(),
+        0.75
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<CameraShake2d>()
+        .insert((Transform2d::from_xy(100.0, -20.0), shake));
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world()
+            .get::<CameraShake2dState>(entity)
+            .unwrap()
+            .trauma(),
+        0.25
+    );
+}
+
+#[test]
+fn camera_plugin_accepts_an_existing_tracking_requirement() {
+    use nara_render_2d::camera::CameraTracking2d;
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_required_components::<CameraRig2d, CameraTracking2d>();
+    let entity = world.spawn(CameraRig2d::default()).id();
+    app.add_plugin(Camera2dPlugin).unwrap();
+    assert!(app.world().get::<CameraTracking2d>(entity).is_some());
+}
+
+#[test]
 fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();

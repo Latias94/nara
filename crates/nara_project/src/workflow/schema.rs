@@ -7,13 +7,17 @@ use std::{
 
 use nara_core::vfs::write_atomic;
 use nara_reflect::{
-    ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError, ComponentSchema,
-    ComponentSchemaCatalog,
+    ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError,
+    ComponentRegistryError, ComponentSchema, ComponentSchemaCatalog,
 };
 use thiserror::Error;
 
-use crate::play::{
-    BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible, capture_stdout,
+use super::{ProjectCheckError, read_project_manifest};
+use crate::{
+    BitmaskLabelError,
+    play::{
+        BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible, capture_stdout,
+    },
 };
 
 pub const SCHEMA_BINARY: &str = "nara_schema";
@@ -33,13 +37,22 @@ pub(super) fn scene_schemas(
 ) -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     let mut builtin = nara_scene::authoring::builtin_component_schemas()?;
     builtin.extend(builtin_subsystem_schemas()?);
-    let mut schemas: Vec<_> = project
-        .components()
-        .iter()
-        .filter(|schema| builtin.iter().all(|internal| internal.id() != schema.id()))
-        .cloned()
-        .collect();
-    schemas.extend(builtin);
+    let builtin = ComponentSchemaCatalog::from_components(builtin)
+        .map_err(|error| ComponentCodecError::Message(error.to_string()))?;
+    let mut schemas = builtin.components().to_vec();
+    for schema in project.components() {
+        match builtin
+            .components()
+            .binary_search_by(|internal| internal.id().cmp(schema.id()))
+        {
+            Ok(index) if &builtin.components()[index] != schema => {
+                let error = ComponentRegistryError::DuplicateComponentId(schema.id().clone());
+                return Err(ComponentCodecError::Message(error.to_string()));
+            }
+            Ok(_) => {}
+            Err(_) => schemas.push(schema.clone()),
+        }
+    }
     Ok(schemas)
 }
 
@@ -61,6 +74,12 @@ pub enum SchemaCacheError {
     TooLarge { limit: usize },
     #[error("invalid Schema catalog: {0}")]
     InvalidCatalog(#[from] ComponentCatalogFileError),
+    #[error(transparent)]
+    Project(#[from] ProjectCheckError),
+    #[error(transparent)]
+    Schema(#[from] ComponentCodecError),
+    #[error(transparent)]
+    BitmaskLabels(#[from] BitmaskLabelError),
     #[error("could not access the Schema cache: {0}")]
     CacheIo(#[from] io::Error),
 }
@@ -194,6 +213,15 @@ fn finish_refresh_at(
         return Err(SchemaCacheError::ProducerFailed(status));
     }
     let catalog = ComponentSchemaCatalog::from_json_bytes(stdout)?;
+    match read_project_manifest(project_dir) {
+        Ok(manifest) if !manifest.bitmasks.is_empty() => {
+            manifest.validate_bitmasks(&scene_schemas(&catalog)?)?;
+        }
+        Ok(_) => {}
+        Err(ProjectCheckError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+        }
+        Err(error) => return Err(error.into()),
+    }
     let path = cache_path(project_dir, cache, true)?;
     if interrupted() {
         return Err(SchemaCacheError::Interrupted);
@@ -233,4 +261,32 @@ fn cache_path(project_dir: &Path, cache: &str, create: bool) -> io::Result<PathB
         ));
     }
     Ok(root.join(cache))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_reflect::Schema;
+    use nara_render_data::RenderLayers;
+
+    #[test]
+    fn cook_reuses_normalized_builtins_and_rejects_conflicting_project_definitions() {
+        let native = RenderLayers::type_schema().unwrap();
+        let equal = ComponentSchemaCatalog::from_components([native.clone()]).unwrap();
+        let combined = scene_schemas(&equal).unwrap();
+        assert_eq!(
+            combined
+                .iter()
+                .filter(|schema| schema.id() == native.id())
+                .count(),
+            1
+        );
+        let conflict = ComponentSchemaCatalog::from_components([
+            native.with_group("Conflicting project group")
+        ])
+        .unwrap();
+        let error = scene_schemas(&conflict).unwrap_err();
+        assert!(error.to_string().contains("nara.RenderLayers"));
+        assert!(error.to_string().contains("already registered"));
+    }
 }

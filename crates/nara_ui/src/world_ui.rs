@@ -1,10 +1,11 @@
 use nara_app::{App, CoreStage, PluginError};
-use nara_asset::{AssetServer, AssetSlotRevision, Assets, Handle};
+use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
 use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, ResMut, Resource,
     With, Without,
     bevy_ecs::{
+        entity::{ComponentCloneCtx, SourceComponent},
         entity_disabling::Disabled,
         lifecycle::HookContext,
         query::{Allow, Has},
@@ -33,7 +34,7 @@ enum LiveSource {
 
 /// Runtime companion for a [`WorldUi3d`]. Authored panels resolve their source by product ID.
 #[derive(Debug, Default, Clone, Component)]
-#[component(on_discard = discard_mount, clone_behavior = Ignore)]
+#[component(on_discard = discard_mount, clone_behavior = Custom(clone_document_mount))]
 pub struct WorldUiMount(Option<LiveSource>);
 
 impl WorldUiMount {
@@ -81,6 +82,14 @@ impl WorldUiMount {
     }
 }
 
+fn clone_document_mount(source: &SourceComponent, context: &mut ComponentCloneCtx) {
+    if let Some(WorldUiMount(Some(document @ LiveSource::Document { .. }))) =
+        source.read::<WorldUiMount>()
+    {
+        context.write_target_component(WorldUiMount(Some(document.clone())));
+    }
+}
+
 pub(crate) struct MountedWorldSurface {
     source: LiveSource,
     pub(crate) id: Option<UiId>,
@@ -123,9 +132,7 @@ impl Default for WorldSurfaceSettings {
 }
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
-    let _ = app
-        .world_mut()?
-        .try_register_required_components::<WorldUi3d, WorldUiMount>();
+    app.register_required_components::<WorldUi3d, WorldUiMount>(crate::UI_PLUGIN_ID)?;
     // Extract runs after PostUpdate spatial propagation and reads this frame's camera views.
     app.init_resource::<DiscardedMounts>()?.add_systems(
         CoreStage::Extract,
@@ -166,13 +173,15 @@ fn panel_source(
     panel: &WorldUi3d,
     mount: Option<&WorldUiMount>,
     server: &mut AssetServer,
+    assets: &Assets<UiDocumentAsset>,
+    states: &AssetStates,
 ) -> Option<LiveSource> {
     match &panel.source {
         WorldUiSource::External => mount?.0.clone(),
         WorldUiSource::Document { asset, template } => {
             let handle = server
-                .get_product_handle(*asset)
-                .or_else(|| server.load_product(*asset).ok())?;
+                .get_or_load_product(*asset, Some(assets), Some(states))
+                .ok()?;
             Some(LiveSource::Document {
                 handle,
                 template: template.clone(),
@@ -184,41 +193,24 @@ fn panel_source(
 fn sync_world_ui(
     mut ui: NonSendMut<Ui>,
     panels: Query<WorldUiPanelItem<'_>, Allow<Disabled>>,
-    assets: Res<Assets<UiDocumentAsset>>,
+    assets: (Res<Assets<UiDocumentAsset>>, Res<AssetStates>),
     mut server: ResMut<AssetServer>,
     view_state: (Option<Res<ExtractedViews>>, Option<Res<PrimaryWindowId>>),
     transforms: Query<&GlobalTransform3d>,
     mut discarded: ResMut<DiscardedMounts>,
 ) {
     let (views, primary) = view_state;
+    let (assets, states) = assets;
     let mut mounts = std::mem::take(&mut ui.world_mounts);
     mounts.retain(|entity, mount| {
         let keep = panels.get(*entity).is_ok_and(|(_, panel, live, _, _)| {
-            panel_source(panel, live, &mut server).as_ref() == Some(&mount.source)
+            panel_source(panel, live, &mut server, &assets, &states).as_ref() == Some(&mount.source)
         });
         if !keep && let Some(id) = mount.id {
             ui.unmount(id);
         }
         keep
     });
-    for (&entity, mount) in &mounts {
-        if panels
-            .get(entity)
-            .is_ok_and(|(_, _, _, disabled, _)| disabled)
-            && let Some(id) = mount.id
-            && let Some(mode) = ui.surface_mode(id)
-        {
-            ui.sync_world_surface(
-                id,
-                mode,
-                WorldSurfaceSettings {
-                    visible: false,
-                    interactive: false,
-                    layers: None,
-                },
-            );
-        }
-    }
 
     let primary = primary.map_or(WindowId::PRIMARY, |window| window.0);
     let camera = views.as_deref().and_then(|views| {
@@ -245,14 +237,22 @@ fn sync_world_ui(
     });
 
     for (entity, panel, live, disabled, spatial) in &panels {
-        if disabled {
-            continue;
-        }
-        let Some((global, inherited)) = spatial else {
-            continue;
-        };
-        let Some(resolution) = Extent2d::new(panel.resolution.width, panel.resolution.height)
+        let resolution = Extent2d::new(panel.resolution.width, panel.resolution.height);
+        let (false, Some((global, inherited)), Some(resolution)) = (disabled, spatial, resolution)
         else {
+            if let Some(id) = mounts.get(&entity).and_then(|mount| mount.id)
+                && let Some(mode) = ui.surface_mode(id)
+            {
+                ui.sync_world_surface(
+                    id,
+                    mode,
+                    WorldSurfaceSettings {
+                        visible: false,
+                        interactive: false,
+                        layers: Some(panel.render_layers),
+                    },
+                );
+            }
             continue;
         };
         let transform = billboard_transform(global, panel.billboard, camera);
@@ -266,7 +266,7 @@ fn sync_world_ui(
         let mount = match mounts.entry(entity) {
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::btree_map::Entry::Vacant(slot) => {
-                let Some(source) = panel_source(panel, live, &mut server) else {
+                let Some(source) = panel_source(panel, live, &mut server, &assets, &states) else {
                     continue;
                 };
                 slot.insert(MountedWorldSurface {

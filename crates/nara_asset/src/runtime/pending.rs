@@ -10,8 +10,8 @@ use nara_ecs::World;
 use nara_ecs::{Mut, Resource};
 
 use crate::{
-    Asset, AssetError, AssetHandleId, AssetPath, AssetProductRef, AssetServer, AssetStates, Handle,
-    LoadState,
+    Asset, AssetError, AssetHandleId, AssetPath, AssetProductRef, AssetServer, AssetStates, Assets,
+    Handle, LoadState,
 };
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 use crate::{AssetVersion, RuntimeAssetSource};
@@ -63,6 +63,26 @@ impl AssetServer {
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
         self.enqueue_product(reference, true)
+    }
+
+    /// Gets the product handle, requesting it when the handle is only reserved or was removed.
+    /// In-flight requests and completed load outcomes are reused.
+    pub fn get_or_load_product<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        assets: Option<&Assets<T>>,
+        states: Option<&AssetStates>,
+    ) -> Result<Handle<T>, AssetError> {
+        if let Some(handle) = self.get_product_handle(reference)
+            && (assets.is_some_and(|assets| assets.get(handle).is_some())
+                || self.runtime.requests.contains_key(&handle.id())
+                || states
+                    .and_then(|states| states.state(handle.id()))
+                    .is_some_and(|state| !matches!(state.load_state(), LoadState::Removed)))
+        {
+            return Ok(handle);
+        }
+        self.load_product(reference)
     }
 
     /// Queues an exact, typed link from an already decoded asset. The loader verifies the kind

@@ -119,12 +119,28 @@ fn unavailable_lods_keep_the_current_draw_and_resident_replacements_are_reversib
     app.update().unwrap();
     assert_eq!(mesh_size(app.world(), entity), 0.5);
 
+    move_camera(&mut app, camera, 15.0);
+    assert_eq!(mesh_size(app.world(), entity), 2.0);
+    move_camera(&mut app, camera, 25.0);
+    assert!(app.world().get::<LodCulled3d>(entity).is_some());
+    move_camera(&mut app, camera, 1.0);
+    assert!(app.world().get::<LodCulled3d>(entity).is_none());
+    assert_eq!(mesh_size(app.world(), entity), 2.0);
+    assert!(Arc::ptr_eq(
+        &app.world().get::<StandardMaterial>(entity).unwrap().0,
+        &authored.0
+    ));
+
     app.world_mut()
         .unwrap()
         .resource_mut::<Assets<MeshAsset>>()
         .insert(near, mesh(1.0));
     app.update().unwrap();
-    assert_eq!(mesh_size(app.world(), entity), 0.5);
+    assert_eq!(mesh_size(app.world(), entity), 2.0);
+    assert!(Arc::ptr_eq(
+        &app.world().get::<StandardMaterial>(entity).unwrap().0,
+        &authored.0
+    ));
     app.world_mut()
         .unwrap()
         .resource_mut::<Assets<StandardMaterial>>()

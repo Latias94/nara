@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 nara_core.workspace = true
+nara_reflect.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
@@ -30,7 +32,6 @@ nara_input = { workspace = true, optional = true, features = ["replay", "serde"]
 nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_reflect = { workspace = true, optional = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
 nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
@@ -38,7 +39,6 @@ nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { version = "3.27", optional = true }
-thiserror = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
@@ -79,11 +79,10 @@ workflow = [
     "dep:nara_audio",
     "dep:nara_physics2d",
     "dep:nara_physics3d",
-    "dep:nara_reflect",
+    "nara_reflect/serde",
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:serde_json",
-    "dep:thiserror",
     "dep:windows-sys",
     "nara_core/dev-channel",
     "nara_core/serde",

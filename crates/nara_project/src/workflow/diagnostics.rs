@@ -202,6 +202,9 @@ impl From<&SchemaCacheError> for Diagnostic {
             SchemaCacheError::Interrupted => "interrupted",
             SchemaCacheError::TooLarge { .. } => "catalog_too_large",
             SchemaCacheError::InvalidCatalog(_) => "invalid_catalog",
+            SchemaCacheError::Project(error) => return Self::from(error),
+            SchemaCacheError::Schema(_) => "schema",
+            SchemaCacheError::BitmaskLabels(_) => "bitmask_labels",
             SchemaCacheError::CacheIo(_) => "cache_io",
         };
         let mut diagnostic = Self::new(
@@ -210,6 +213,9 @@ impl From<&SchemaCacheError> for Diagnostic {
             "schema",
             error.to_string(),
         );
+        if matches!(error, SchemaCacheError::BitmaskLabels(_)) {
+            diagnostic.path = Some("nara.toml".into());
+        }
         if let SchemaCacheError::InvalidCatalog(nara_reflect::ComponentCatalogFileError::Json(
             source,
         )) = error

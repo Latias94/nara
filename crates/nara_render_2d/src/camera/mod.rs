@@ -252,10 +252,8 @@ struct CameraRigsEnabled;
 pub struct CameraTracking2d(Option<Tracking>);
 
 pub(super) fn register_rig_requirements(app: &mut App) -> Result<(), PluginError> {
-    let world = app.world_mut()?;
-    let _ = world.try_register_required_components::<CameraRig2d, CameraTracking2d>();
-    let _ = world.try_register_required_components::<CameraShake2d, CameraShake2dState>();
-    Ok(())
+    app.register_required_components::<CameraRig2d, CameraTracking2d>(CAMERA_2D_PLUGIN_ID)?;
+    crate::register_resetting_state::<CameraShake2d, CameraShake2dState>(app, CAMERA_2D_PLUGIN_ID)
 }
 
 pub(super) fn ensure_rig_state(
