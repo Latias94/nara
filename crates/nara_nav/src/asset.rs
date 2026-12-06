@@ -1,27 +1,49 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
+use nara_asset::AssetProductRef;
 use nara_core::Vec3;
 
-const MAGIC: &[u8; 4] = b"NNAV";
-const VERSION: u32 = 1;
-const HEADER_BYTES: usize = 16;
-const ROW_BYTES: usize = 12;
+use crate::query::{
+    AREA_COUNT, DEFAULT_AREA_COSTS, LinkDeclaration, NavAreaId, NavAreaMask, NavQueryError,
+    OffMeshLink3d, ResolvedLink, SurfaceIndex, valid_cost,
+};
+
+mod cooked;
+
 const MAX_ROWS: usize = 1 << 18;
 const MAX_COORDINATE: f32 = 1e8;
 
 /// A walkable triangle surface in scene units. Full XYZ vertex identity keeps overlapping
-/// floors separate. Triangles sharing an edge in XYZ share a navigation portal.
-#[derive(Clone, Debug, PartialEq)]
+/// floors separate. Triangles sharing an indexed edge share a navigation portal.
+#[derive(Clone, Debug)]
 pub struct NavMeshAsset {
     vertices: Arc<[Vec3]>,
     triangles: Arc<[[u32; 3]]>,
-    edges: Arc<[NavEdge]>,
+    topology: Arc<Topology>,
+    surfaces: Arc<OnceLock<SurfaceIndex>>,
+    triangle_areas: Arc<[NavAreaId]>,
+    area_costs: [f32; AREA_COUNT],
+    links: Arc<[ResolvedLink]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NavEdge {
-    vertices: [u32; 2],
-    portal: bool,
+impl PartialEq for NavMeshAsset {
+    fn eq(&self, other: &Self) -> bool {
+        self.vertices == other.vertices
+            && self.triangles == other.triangles
+            && self.triangle_areas == other.triangle_areas
+            && self.area_costs == other.area_costs
+            && self.links == other.links
+    }
+}
+
+#[derive(Debug)]
+struct Topology {
+    edges: Vec<([u32; 2], bool)>,
+    opposite: Vec<[Option<usize>; 3]>,
+    components: Vec<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +61,24 @@ pub enum NavMeshError {
     InvalidTriangle(usize),
     #[error("navigation edge {0:?} is used by overlapping or non-manifold faces")]
     InvalidEdge([u32; 2]),
+    #[error("navigation needs one area ID per triangle")]
+    InvalidAreaCount,
+    #[error("navigation triangle {triangle} has invalid area {area:?}")]
+    InvalidTriangleArea { triangle: usize, area: NavAreaId },
+    #[error("navigation area {0:?} needs a finite, positive cost")]
+    InvalidAreaCost(NavAreaId),
+    #[error("navigation supports at most {MAX_ROWS} off-mesh links")]
+    TooManyLinks,
+    #[error("navigation off-mesh link {index}: {source}")]
+    InvalidLink {
+        index: usize,
+        #[source]
+        source: NavQueryError,
+    },
+    #[error(transparent)]
+    Query(#[from] NavQueryError),
+    #[error("navigation product {0} has no resident mesh")]
+    NotResident(AssetProductRef),
 }
 
 impl NavMeshAsset {
@@ -55,7 +95,6 @@ impl NavMeshAsset {
             }
             *vertex = vertex.map(|v| if v == 0.0 { 0.0 } else { v });
         }
-        let mut edges = BTreeMap::new();
         for (index, triangle) in triangles.iter_mut().enumerate() {
             let [Some(&a), Some(&b), Some(&c)] = triangle.map(|i| vertices.get(i as usize)) else {
                 return Err(NavMeshError::InvalidTriangle(index));
@@ -69,28 +108,56 @@ impl NavMeshAsset {
             if area > 0.0 {
                 triangle.swap(1, 2);
             }
-            let [a, b, c] = *triangle;
-            for [a, b] in [[a, b], [b, c], [c, a]] {
-                let key = [a.min(b), a.max(b)];
-                let direction = if a < b { 1 } else { 2 };
-                let edge = edges.entry(key).or_insert(0);
-                if *edge & direction != 0 {
-                    return Err(NavMeshError::InvalidEdge(key));
-                }
-                *edge |= direction;
-            }
         }
+        let topology = Arc::new(Topology::new(&triangles)?);
+        let triangle_areas = vec![NavAreaId::default(); triangles.len()].into();
         Ok(Self {
             vertices: vertices.into(),
             triangles: triangles.into(),
-            edges: edges
-                .into_iter()
-                .map(|(vertices, use_bits)| NavEdge {
-                    vertices,
-                    portal: use_bits == 3,
-                })
-                .collect(),
+            topology,
+            surfaces: Arc::default(),
+            triangle_areas,
+            area_costs: DEFAULT_AREA_COSTS,
+            links: Arc::default(),
         })
+    }
+
+    pub(crate) fn with_navigation(
+        mut self,
+        triangle_areas: Vec<NavAreaId>,
+        area_costs: [f32; AREA_COUNT],
+        links: Vec<LinkDeclaration>,
+    ) -> Result<Self, NavMeshError> {
+        if triangle_areas.len() != self.triangles.len() {
+            return Err(NavMeshError::InvalidAreaCount);
+        }
+        for (triangle, &area) in triangle_areas.iter().enumerate() {
+            if !NavAreaMask::ALL.contains(area) {
+                return Err(NavMeshError::InvalidTriangleArea { triangle, area });
+            }
+        }
+        for (area, &cost) in area_costs.iter().enumerate() {
+            if !valid_cost(cost) {
+                return Err(NavMeshError::InvalidAreaCost(NavAreaId(area as u8)));
+            }
+        }
+        if links.len() > MAX_ROWS {
+            return Err(NavMeshError::TooManyLinks);
+        }
+        let links = links
+            .into_iter()
+            .enumerate()
+            .map(|(index, link)| {
+                link.link
+                    .validate()
+                    .and_then(|()| link.resolve(self.surface_index()))
+                    .map_err(|source| NavMeshError::InvalidLink { index, source })
+            })
+            .collect::<Result<Arc<_>, _>>()?;
+        self.triangle_areas = triangle_areas.into();
+        self.area_costs = area_costs;
+        self.links = links;
+        Ok(self)
     }
 
     #[must_use]
@@ -103,77 +170,114 @@ impl NavMeshAsset {
         &self.triangles
     }
 
-    /// Walkable edges for visualization. The flag identifies an edge shared by two polygons.
+    /// Cooked area IDs, in triangle order. Geometry-only products use area zero.
+    #[must_use]
+    pub fn triangle_areas(&self) -> &[NavAreaId] {
+        &self.triangle_areas
+    }
+
+    /// The cooked distance multiplier for an area. Undeclared areas cost one.
+    #[must_use]
+    pub fn area_cost(&self, area: NavAreaId) -> Option<f32> {
+        self.area_costs.get(usize::from(area.0)).copied()
+    }
+
+    /// Authored off-mesh links in declaration order, with their original unsnapped endpoints.
+    pub fn off_mesh_links(&self) -> impl ExactSizeIterator<Item = OffMeshLink3d> + '_ {
+        self.links.iter().map(|entry| entry.declaration.link)
+    }
+
+    /// Walkable edges for visualization. The flag identifies an edge shared by two triangles.
     pub fn edges(&self) -> impl ExactSizeIterator<Item = ([Vec3; 2], bool)> + '_ {
-        self.edges.iter().map(|edge| {
+        self.topology.edges.iter().map(|&(vertices, portal)| {
             (
-                edge.vertices.map(|vertex| self.vertices[vertex as usize]),
-                edge.portal,
+                vertices.map(|vertex| self.vertices[vertex as usize]),
+                portal,
             )
         })
     }
 
-    /// Encodes NNAV v1. The magic is followed by the version, vertex count and triangle count.
-    /// Each vertex is three f32 coordinates, and each triangle is three u32 vertex indices.
-    /// All scalar fields use little endian.
-    #[must_use]
-    pub fn encode_cooked(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            HEADER_BYTES + ROW_BYTES * (self.vertices.len() + self.triangles.len()),
-        );
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&(self.vertices.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(self.triangles.len() as u32).to_le_bytes());
-        for vertex in self.vertices.iter() {
-            for coordinate in vertex.to_array() {
-                bytes.extend_from_slice(&coordinate.to_le_bytes());
-            }
-        }
-        for triangle in self.triangles.iter() {
-            for index in triangle {
-                bytes.extend_from_slice(&index.to_le_bytes());
-            }
-        }
-        bytes
+    pub(crate) fn area_costs(&self) -> &[f32; AREA_COUNT] {
+        &self.area_costs
     }
 
-    /// Decodes one complete NNAV v1 product. Counts and payload length are checked before allocation.
-    pub fn from_cooked(bytes: &[u8]) -> Result<Self, NavMeshError> {
-        let (header, payload) = bytes
-            .split_at_checked(HEADER_BYTES)
-            .ok_or(NavMeshError::InvalidCooked)?;
-        if &header[..4] != MAGIC {
-            return Err(NavMeshError::InvalidCooked);
-        }
-        let (header, []) = header[4..].as_chunks::<4>() else {
-            return Err(NavMeshError::InvalidCooked);
-        };
-        let [version, vertices, triangles] =
-            [header[0], header[1], header[2]].map(u32::from_le_bytes);
-        if version != VERSION {
-            return Err(NavMeshError::UnsupportedVersion(version));
-        }
-        let (vertices, triangles) = (vertices as usize, triangles as usize);
-        validate_counts(vertices, triangles)?;
-        if payload.len() != (vertices + triangles) * ROW_BYTES {
-            return Err(NavMeshError::InvalidCooked);
-        }
-        let (rows, _) = payload.as_chunks::<4>();
-        let (vertices, triangles) = rows.split_at(vertices * 3);
-        let (vertices, _) = vertices.as_chunks::<3>();
-        let (triangles, _) = triangles.as_chunks::<3>();
-        Self::new(
-            vertices
-                .iter()
-                .map(|row| Vec3::from_array(row.map(f32::from_le_bytes)))
-                .collect(),
-            triangles
-                .iter()
-                .map(|row| row.map(u32::from_le_bytes))
-                .collect(),
-        )
+    pub(crate) fn resolved_links(&self) -> &[ResolvedLink] {
+        &self.links
     }
+
+    pub(crate) fn surface_index(&self) -> &SurfaceIndex {
+        self.surfaces.get_or_init(|| SurfaceIndex::new(self))
+    }
+
+    /// Each half-edge is `3 * triangle + side`. Its opposite is the neighbor's entry edge.
+    pub(crate) fn portals(&self, triangle: u32) -> &[Option<usize>; 3] {
+        &self.topology.opposite[triangle as usize]
+    }
+
+    pub(crate) fn same_component(&self, first: u32, second: u32) -> bool {
+        self.topology.components[first as usize] == self.topology.components[second as usize]
+    }
+
+    pub(crate) fn edge(&self, id: usize) -> [u32; 2] {
+        directed_edge(self.triangles[id / 3], id % 3)
+    }
+}
+
+impl Topology {
+    fn new(triangles: &[[u32; 3]]) -> Result<Self, NavMeshError> {
+        let mut edges = BTreeMap::new();
+        let mut opposite = vec![[None; 3]; triangles.len()];
+        for (triangle_index, &triangle) in triangles.iter().enumerate() {
+            for side in 0..3 {
+                let [start, end] = directed_edge(triangle, side);
+                let key = [start.min(end), start.max(end)];
+                let direction = usize::from(start > end);
+                let edge = edges.entry(key).or_insert([None; 2]);
+                let id = 3 * triangle_index + side;
+                if edge[direction].replace(id).is_some() {
+                    return Err(NavMeshError::InvalidEdge(key));
+                }
+                if let Some(other) = edge[1 - direction] {
+                    opposite[triangle_index][side] = Some(other);
+                    opposite[other / 3][other % 3] = Some(id);
+                }
+            }
+        }
+        let components = connected_components(&opposite);
+        Ok(Self {
+            edges: edges
+                .into_iter()
+                .map(|(vertices, uses)| (vertices, uses.iter().all(Option::is_some)))
+                .collect(),
+            opposite,
+            components,
+        })
+    }
+}
+
+fn directed_edge(triangle: [u32; 3], side: usize) -> [u32; 2] {
+    [triangle[side], triangle[(side + 1) % 3]]
+}
+
+fn connected_components(opposite: &[[Option<usize>; 3]]) -> Vec<usize> {
+    let mut components = vec![usize::MAX; opposite.len()];
+    let mut stack = Vec::new();
+    for root in 0..opposite.len() {
+        if components[root] != usize::MAX {
+            continue;
+        }
+        components[root] = root;
+        stack.push(root);
+        while let Some(triangle) = stack.pop() {
+            for other in opposite[triangle].iter().flatten().map(|id| id / 3) {
+                if components[other] == usize::MAX {
+                    components[other] = root;
+                    stack.push(other);
+                }
+            }
+        }
+    }
+    components
 }
 
 fn validate_counts(vertices: usize, triangles: usize) -> Result<(), NavMeshError> {
@@ -181,48 +285,4 @@ fn validate_counts(vertices: usize, triangles: usize) -> Result<(), NavMeshError
         return Err(NavMeshError::InvalidCount);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signed_zero_has_one_encoding_and_subnormal_xz_area_is_rejected() {
-        let make = |a, b| NavMeshAsset::new(vec![a, b, Vec3::Z], vec![[0, 1, 2]]);
-        assert_eq!(
-            make(-Vec3::ZERO, Vec3::X).unwrap().encode_cooked(),
-            make(Vec3::ZERO, Vec3::X).unwrap().encode_cooked()
-        );
-        for width in [f32::from_bits(1), f32::MIN_POSITIVE] {
-            assert!(matches!(
-                make(Vec3::ZERO, Vec3::X * width),
-                Err(NavMeshError::InvalidTriangle(0))
-            ));
-        }
-    }
-
-    #[test]
-    fn wire_roundtrip_and_rejects_bad_shape_before_query_construction() {
-        let mesh = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
-        let mut wire = mesh.encode_cooked();
-        assert_eq!(NavMeshAsset::from_cooked(&wire).unwrap(), mesh);
-        assert!(matches!(
-            NavMeshAsset::from_cooked(&wire[..wire.len() - 1]),
-            Err(NavMeshError::InvalidCooked)
-        ));
-        wire[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(
-            NavMeshAsset::from_cooked(&wire),
-            Err(NavMeshError::InvalidCount)
-        ));
-        assert!(matches!(
-            NavMeshAsset::new(mesh.vertices().into(), vec![[0, 1, 3]]),
-            Err(NavMeshError::InvalidTriangle(0))
-        ));
-        assert!(matches!(
-            NavMeshAsset::new(mesh.vertices().into(), vec![[0, 1, 2], [0, 2, 1]]),
-            Err(NavMeshError::InvalidEdge(_))
-        ));
-    }
 }

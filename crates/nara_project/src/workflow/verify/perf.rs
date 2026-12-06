@@ -1,0 +1,274 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    BuildEvent, Diagnostic, DiagnosticSeverity, OutputLine, ProjectInspection, ProjectTrust,
+    VerifyOptions, VerifyReport,
+};
+use crate::workflow::inspect::inspect_scene;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PerfBudgets {
+    pub max_entities: Option<u64>,
+    pub max_assets: Option<u64>,
+    pub max_source_bytes: Option<u64>,
+    pub max_archive_bytes: Option<u64>,
+    pub max_cooked_products: Option<u64>,
+    pub max_draw_calls: Option<u64>,
+    pub max_frame_ns: Option<u64>,
+    pub baseline_draw_calls: Option<u32>,
+}
+
+impl PerfBudgets {
+    pub(super) fn requires_capture(&self) -> bool {
+        self.max_draw_calls.is_some()
+            || self.max_frame_ns.is_some()
+            || self.baseline_draw_calls.is_some()
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PerfReport {
+    pub authored_assets: u64,
+    pub source_bytes: u64,
+    pub archive_bytes: Option<u64>,
+    pub cooked_products: Option<u64>,
+    pub max_scene_entities: Option<u64>,
+    pub max_draw_calls: Option<u64>,
+    pub max_frame_ns: Option<u64>,
+    pub budgets: PerfBudgets,
+}
+
+pub(super) fn run(
+    project: &Path,
+    options: &VerifyOptions,
+    inventory: &ProjectInspection,
+    scenes: &[String],
+    report: &mut VerifyReport,
+    (stop, build, output): (
+        &mut impl FnMut() -> bool,
+        &mut impl FnMut(BuildEvent),
+        &mut impl FnMut(OutputLine),
+    ),
+) {
+    let mut metrics = PerfReport {
+        authored_assets: inventory.assets.len() as u64,
+        source_bytes: inventory
+            .assets
+            .iter()
+            .fold(0_u64, |bytes, asset| bytes.saturating_add(asset.byte_size)),
+        budgets: options.budgets.clone(),
+        ..PerfReport::default()
+    };
+    #[cfg(feature = "delivery")]
+    match archive_metrics(project) {
+        Ok(archive) => {
+            if let Some((bytes, products)) = archive {
+                metrics.archive_bytes = Some(bytes);
+                metrics.cooked_products = Some(products);
+            }
+        }
+        Err(error) => report.error("nara.verify.archive_read", error),
+    }
+    let mut largest_scene = None;
+    for scene in scenes {
+        if stop() {
+            return;
+        }
+        match inspect_scene(project, scene) {
+            Ok(result) => {
+                report.extend(result.diagnostics);
+                if let Some(count) = result.prefab_expansion.expanded_entity_count {
+                    largest_scene = largest_scene.max(Some(count as u64));
+                } else {
+                    largest_scene = None;
+                    break;
+                }
+            }
+            Err(error) => {
+                report.extend(error.diagnostics().iter().cloned());
+                largest_scene = None;
+                break;
+            }
+        }
+    }
+    metrics.max_scene_entities = largest_scene;
+    if let Some(helper) = options.helper.as_deref() {
+        if options.trust != ProjectTrust::Trusted {
+            report.error(
+                "nara.verify.helper_untrusted",
+                "Performance capture was skipped. Pass --trusted to run --helper.",
+            );
+        } else {
+            capture_metrics(
+                project,
+                scenes,
+                helper,
+                &mut metrics,
+                report,
+                (stop, build, output),
+            );
+        }
+    }
+    check_budgets(&metrics, report);
+    if let (Some(draws), Some(baseline)) =
+        (metrics.max_draw_calls, metrics.budgets.baseline_draw_calls)
+    {
+        report.badges.draw_call_delta = i64::try_from(draws)
+            .ok()
+            .and_then(|draws| i32::try_from(draws - i64::from(baseline)).ok());
+    }
+    report.perf = Some(metrics);
+}
+
+#[cfg(feature = "delivery")]
+fn archive_metrics(project: &Path) -> Result<Option<(u64, u64)>, String> {
+    let file = match crate::workflow::delivery::open_project_archive(project) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+    let archive =
+        nara_asset::cooked::NpakArchive::from_file(file).map_err(|error| error.to_string())?;
+    Ok(Some((bytes, archive.entries().len() as u64)))
+}
+
+fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport) {
+    let budgets = &metrics.budgets;
+    for (name, value, maximum) in [
+        ("entities", metrics.max_scene_entities, budgets.max_entities),
+        ("assets", Some(metrics.authored_assets), budgets.max_assets),
+        (
+            "source_bytes",
+            Some(metrics.source_bytes),
+            budgets.max_source_bytes,
+        ),
+        (
+            "archive_bytes",
+            metrics.archive_bytes,
+            budgets.max_archive_bytes,
+        ),
+        (
+            "cooked_products",
+            metrics.cooked_products,
+            budgets.max_cooked_products,
+        ),
+        ("draw_calls", metrics.max_draw_calls, budgets.max_draw_calls),
+        ("frame_ns", metrics.max_frame_ns, budgets.max_frame_ns),
+    ] {
+        if let Some(maximum) = maximum {
+            match value {
+                Some(value) if value > maximum => {
+                    let mut diagnostic = Diagnostic::error(
+                        "nara.verify.budget_exceeded",
+                        "verify",
+                        format!("{name} is {value}, exceeding the budget of {maximum}"),
+                    );
+                    diagnostic.slot = Some(name.into());
+                    report.diagnostics.push(diagnostic);
+                }
+                Some(_) => {}
+                None => report.error(
+                    "nara.verify.metric_unavailable",
+                    format!("The {name} budget could not be evaluated without its metric"),
+                ),
+            }
+        }
+    }
+    if metrics.archive_bytes.is_none()
+        && budgets.max_archive_bytes.is_none()
+        && budgets.max_cooked_products.is_none()
+    {
+        report.diagnostics.push(Diagnostic::new("nara.verify.archive_unavailable", DiagnosticSeverity::Info,
+            "verify", "Cooked archive size and product count are unavailable. Run `nara cook` to measure delivery artifacts."));
+    }
+}
+
+#[cfg(feature = "delivery")]
+fn capture_metrics(
+    project: &Path,
+    scenes: &[String],
+    helper: &Path,
+    metrics: &mut PerfReport,
+    report: &mut VerifyReport,
+    (stop, build, output): (
+        &mut impl FnMut() -> bool,
+        &mut impl FnMut(BuildEvent),
+        &mut impl FnMut(OutputLine),
+    ),
+) {
+    use crate::workflow::shot::{ArchiveSelection, ShotOptions, capture_project};
+    use nara_core::visual_verification::CaptureSettings;
+
+    if scenes.is_empty() {
+        report.error(
+            "nara.verify.capture_scene_missing",
+            "Performance capture requires an authored scene",
+        );
+        return;
+    }
+    let directory = match tempfile::Builder::new().prefix("nara-verify-").tempdir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            report.error("nara.verify.capture_output", error.to_string());
+            return;
+        }
+    };
+    let mut settings = CaptureSettings::default();
+    (settings.width, settings.height, settings.frames) = (320, 180, 3);
+    let mut capture = ShotOptions {
+        scene: None,
+        out: directory.path().join("frame.png"),
+        archive: ArchiveSelection::Cook(ProjectTrust::Untrusted),
+        helper: Some(helper.to_path_buf()),
+        settings,
+        timeout: std::time::Duration::from_secs(120),
+    };
+    for scene in scenes {
+        if stop() {
+            return;
+        }
+        capture.scene = Some(scene.clone());
+        let shot = capture_project(project, &capture, &mut *stop, &mut *build, &mut *output);
+        if !shot.ok {
+            report.tool_error = true;
+            report.extend(shot.diagnostics);
+            metrics.max_draw_calls = None;
+            metrics.max_frame_ns = None;
+            return;
+        }
+        report.extend(shot.diagnostics);
+        for frame in shot
+            .evidence
+            .into_iter()
+            .flat_map(|evidence| evidence.frame_metrics)
+        {
+            metrics.max_draw_calls = metrics
+                .max_draw_calls
+                .max(frame.view_draw_calls.into_iter().max());
+            metrics.max_frame_ns = metrics.max_frame_ns.max(Some(frame.render_ns));
+        }
+    }
+}
+
+#[cfg(not(feature = "delivery"))]
+fn capture_metrics(
+    _: &Path,
+    _: &[String],
+    _: &Path,
+    _: &mut PerfReport,
+    report: &mut VerifyReport,
+    _: (
+        &mut impl FnMut() -> bool,
+        &mut impl FnMut(BuildEvent),
+        &mut impl FnMut(OutputLine),
+    ),
+) {
+    report.error(
+        "nara.verify.capture_unavailable",
+        "Performance capture requires nara built with the delivery feature",
+    );
+}

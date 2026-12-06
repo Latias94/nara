@@ -1,4 +1,4 @@
-//! Immutable Rapier2D collision queries and stateless top-down character movement.
+//! Immutable Rapier2D collision scenes, spatial queries, and stateless character movement.
 //!
 //! Callers own scene replacement, character poses, time, and application or ECS integration.
 //! Native Rapier types and queries remain available through [`rapier`].
@@ -42,13 +42,17 @@ mod scene;
 
 pub use crate::CharacterMovement;
 pub use character::TopDownCharacter;
-pub use geometry::affine_box_collider;
+pub use geometry::{affine_box_collider, shape_collider};
+pub use nara_physics::{
+    StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
+};
 pub use rapier2d as rapier;
 pub use scene::StaticCollisionScene;
 
+use crate::PhysicsError;
 use thiserror::Error;
 
-/// An input cannot be represented by the collision scene or character controller.
+/// A stateless collision operation could not build valid geometry or complete a query.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum CollisionError {
     /// Geometry is nonfinite, degenerate, or cannot retain its required native representation.
@@ -57,6 +61,15 @@ pub enum CollisionError {
     /// A supplied collider is still attached to a native rigid body.
     #[error("Static collision scenes require standalone colliders without a rigid-body parent")]
     AttachedCollider,
+    /// Two colliders were assigned the same ID.
+    #[error("Static collider ID {0} is duplicated")]
+    DuplicateId(StaticColliderId),
+    /// The requested clearance is negative, nonfinite, or expands the query beyond finite bounds.
+    #[error("Contact clearance must be finite and nonnegative with representable query bounds")]
+    InvalidClearance,
+    /// The native ray hit cannot supply a finite surface point and normal.
+    #[error("Ray hit on static collider {0} has unrepresentable surface geometry")]
+    InvalidRayHit(StaticColliderId),
     /// The character's separation margin is not finite and strictly positive.
     #[error("Character margin must be finite and strictly positive")]
     InvalidMargin,
@@ -66,6 +79,9 @@ pub enum CollisionError {
     /// The supplied character displacement or duration contains nonfinite values.
     #[error("Character displacement and duration must contain only finite values")]
     InvalidMovement,
+    /// A shared physics shape, pose, or ray validation failed.
+    #[error(transparent)]
+    Physics(#[from] PhysicsError),
 }
 
 fn pose_is_finite(pose: &rapier::math::Pose) -> bool {

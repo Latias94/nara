@@ -614,7 +614,8 @@ fn check_discovers_and_reuses_asset_sidecars() {
         )
         .unwrap()
     };
-    super::check_project(project).unwrap();
+    assert_eq!(super::check_project(project).unwrap().len(), sources.len());
+    super::check_project_with_options(project, super::CheckOptions { fix_sidecars: true }).unwrap();
     let admitted = scan();
     for (path, importer) in sources {
         let record = admitted

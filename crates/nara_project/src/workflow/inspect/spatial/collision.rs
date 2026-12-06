@@ -1,0 +1,489 @@
+use std::{collections::BTreeMap, ops::Range};
+
+use nara_core::{EntityUuid, Vec2, Vec3};
+use nara_physics2d::stateless::{StaticQueryFilter, StaticRayHit, StaticShapeContacts};
+use nara_reflect::{ComponentTypeId, Schema};
+use nara_scene::authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab};
+
+use super::{
+    Diagnostic, DiagnosticSeverity, InspectError, SpatialScene,
+    query::{SpatialContact, SpatialQueryResult, SpatialRayHit, SpatialUnknownReason},
+};
+
+mod mesh;
+mod planar;
+mod solid;
+
+pub(super) use mesh::MeshSources;
+pub(super) use planar::{frames_2d, gather_2d, has_2d_geometry};
+pub(super) use solid::{World3d, frames_3d, gather_3d, has_3d_geometry, model_frames};
+
+pub(super) const SUPPORT_GAP: f32 = 0.05;
+pub(super) const PENETRATION_EPSILON: f32 = 0.001;
+
+#[derive(Clone, Copy)]
+enum Motion {
+    Static,
+    Kinematic,
+    Dynamic { gravity: f32 },
+}
+
+pub(super) struct Geometry<C> {
+    pub(super) statics: BTreeMap<EntityUuid, Vec<C>>,
+    pub(super) moving: BTreeMap<EntityUuid, (C, f32)>,
+    pub(super) missing_static: bool,
+    pub(super) missing_moving: bool,
+}
+
+impl<C> Geometry<C> {
+    fn new(scene: &SpatialScene, components: &[&str]) -> Self {
+        let unresolved = scene.expanded.is_none() || scene.snapshot.unresolved_prefabs.iter().any(|issue| {
+            matches!(issue, SpatialUnresolvedPrefab::DeferredOverride { component, .. } if components.contains(&component.as_str()))
+        });
+        Self {
+            statics: BTreeMap::new(),
+            moving: BTreeMap::new(),
+            missing_static: unresolved,
+            missing_moving: unresolved,
+        }
+    }
+
+    fn record(
+        &mut self,
+        scene: &SpatialScene,
+        diagnostics: &mut Vec<Diagnostic>,
+        entity: EntityUuid,
+        motion: Motion,
+        collider: Result<C, GeometryProblem>,
+    ) {
+        match (motion, collider) {
+            (Motion::Static, Ok(collider)) => {
+                self.statics.entry(entity).or_default().push(collider)
+            }
+            (Motion::Kinematic, Ok(collider)) => {
+                self.moving.insert(entity, (collider, 0.0));
+            }
+            (Motion::Dynamic { gravity }, Ok(collider)) => {
+                self.moving.insert(entity, (collider, gravity));
+            }
+            (_, Err(problem)) => self.problem(scene, diagnostics, entity, motion, problem),
+        }
+    }
+
+    fn generated(
+        &mut self,
+        scene: &SpatialScene,
+        diagnostics: &mut Vec<Diagnostic>,
+        owner: EntityUuid,
+        colliders: Result<Vec<C>, GeometryProblem>,
+    ) {
+        match colliders {
+            Ok(colliders) if !colliders.is_empty() => {
+                self.statics.entry(owner).or_default().extend(colliders)
+            }
+            Ok(_) => {}
+            Err(problem) => self.problem(scene, diagnostics, owner, Motion::Static, problem),
+        }
+    }
+
+    fn problem(
+        &mut self,
+        scene: &SpatialScene,
+        diagnostics: &mut Vec<Diagnostic>,
+        entity: EntityUuid,
+        motion: Motion,
+        problem: GeometryProblem,
+    ) {
+        match motion {
+            Motion::Static => self.missing_static = true,
+            Motion::Kinematic | Motion::Dynamic { .. } => self.missing_moving = true,
+        }
+        diagnostics.push(problem.diagnostic(scene, entity, "nara.spatial.collider_unavailable"));
+    }
+
+    fn missing_motion(
+        &mut self,
+        scene: &SpatialScene,
+        diagnostics: &mut Vec<Diagnostic>,
+        entity: EntityUuid,
+        problem: GeometryProblem,
+    ) {
+        self.missing_static = true;
+        self.missing_moving = true;
+        diagnostics.push(problem.diagnostic(scene, entity, "nara.spatial.motion_unavailable"));
+    }
+
+    pub(super) fn static_parts(&self) -> StaticParts<'_, C> {
+        StaticParts(
+            self.statics
+                .iter()
+                .flat_map(|(&entity, parts)| parts.iter().map(move |part| (entity, part)))
+                .collect(),
+        )
+    }
+
+    fn entity_parts(&self, entity: EntityUuid) -> &[C] {
+        if let Some((collider, _)) = self.moving.get(&entity) {
+            return std::slice::from_ref(collider);
+        }
+        self.statics.get(&entity).map_or(&[], Vec::as_slice)
+    }
+
+    fn query_unavailable(&self) -> Option<SpatialUnknownReason> {
+        if self.missing_static {
+            Some(SpatialUnknownReason::IncompleteStaticGeometry)
+        } else if self.statics.is_empty() {
+            Some(SpatialUnknownReason::NoStaticGeometry)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) struct StaticParts<'a, C>(Vec<(EntityUuid, &'a C)>);
+
+impl<C: Clone> StaticParts<'_, C> {
+    pub(super) fn inputs(&self) -> impl Iterator<Item = (u128, C)> + '_ {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, collider))| (index as u128, collider.clone()))
+    }
+
+    fn owner(&self, id: u128) -> Option<EntityUuid> {
+        self.0.get(usize::try_from(id).ok()?).map(|&(id, _)| id)
+    }
+
+    fn exclusions(&self, entity: Option<EntityUuid>) -> Vec<u128> {
+        let range = entity.map_or(0..0, |id| self.range(id));
+        range.map(|index| index as u128).collect()
+    }
+
+    fn range(&self, entity: EntityUuid) -> Range<usize> {
+        self.0.partition_point(|&(id, _)| id < entity)
+            ..self.0.partition_point(|&(id, _)| id <= entity)
+    }
+}
+
+struct GeometryProblem {
+    failure: GeometryFailure,
+    component: ComponentTypeId,
+}
+
+enum GeometryFailure {
+    Invalid(String),
+    Unavailable(String),
+    Asset(Box<Diagnostic>),
+}
+
+impl GeometryProblem {
+    fn invalid<T: Schema>(error: impl ToString) -> Self {
+        Self {
+            failure: GeometryFailure::Invalid(error.to_string()),
+            component: ComponentTypeId::new(T::COMPONENT_ID),
+        }
+    }
+
+    fn unavailable<T: Schema>(error: impl ToString) -> Self {
+        Self {
+            failure: GeometryFailure::Unavailable(error.to_string()),
+            component: ComponentTypeId::new(T::COMPONENT_ID),
+        }
+    }
+
+    fn mesh_source<T: Schema>(error: mesh::MeshSourceError) -> Self {
+        match error {
+            mesh::MeshSourceError::Unavailable(message) => Self::unavailable::<T>(message),
+            mesh::MeshSourceError::Import(diagnostic) => Self::asset::<T>((*diagnostic).clone()),
+        }
+    }
+
+    fn asset<T: Schema>(diagnostic: Diagnostic) -> Self {
+        Self {
+            failure: GeometryFailure::Asset(Box::new(diagnostic)),
+            component: ComponentTypeId::new(T::COMPONENT_ID),
+        }
+    }
+
+    fn diagnostic(self, scene: &SpatialScene, entity: EntityUuid, code: &str) -> Diagnostic {
+        let mut diagnostic = match self.failure {
+            GeometryFailure::Invalid(message) => {
+                scene.diagnostic(code, DiagnosticSeverity::Error, message, Some(entity))
+            }
+            GeometryFailure::Unavailable(message) => {
+                scene.diagnostic(code, DiagnosticSeverity::Warning, message, Some(entity))
+            }
+            GeometryFailure::Asset(mut diagnostic) => {
+                diagnostic.document_id = Some(scene.snapshot.document_id);
+                diagnostic.entity_id = Some(entity);
+                diagnostic.owner_ref = Some(nara_asset::AssetProductRef::primary(scene.asset_id));
+                diagnostic.owner_path = Some(scene.path.clone());
+                *diagnostic
+            }
+        };
+        diagnostic.component_id = Some(self.component);
+        diagnostic
+    }
+}
+
+fn typed<T: Schema>(row: &SceneEntity) -> Result<Option<T>, GeometryProblem> {
+    row.typed().map_err(GeometryProblem::invalid::<T>)
+}
+
+fn has<T: Schema>(row: &SceneEntity) -> bool {
+    row.components
+        .contains_key(&ComponentTypeId::new(T::COMPONENT_ID))
+}
+
+// The canonical projection supplies the decoded local poses. Collider construction composes
+// full affine transforms so shape positions remain valid under a scaled ancestor.
+fn world_frames<T: Copy>(
+    scene: &SpatialScene,
+    identity: T,
+    compose: impl Fn(T, &SpatialSnapshotEntity) -> Option<T>,
+) -> BTreeMap<EntityUuid, Option<T>> {
+    let mut frames = BTreeMap::new();
+    let mut chain = Vec::new();
+    for row in &scene.snapshot.entities {
+        let mut next = Some(row);
+        let mut parent = Some(identity);
+        while let Some(row) = next {
+            if let Some(&known) = frames.get(&row.entity) {
+                parent = known;
+                break;
+            }
+            chain.push(row);
+            next = row.parent.and_then(|id| scene.snapshot.entity(id));
+        }
+        for row in chain.drain(..).rev() {
+            parent = parent.and_then(|parent| compose(parent, row));
+            frames.insert(row.entity, parent);
+        }
+    }
+    frames
+}
+
+fn unknown(reason: SpatialUnknownReason) -> SpatialQueryResult {
+    SpatialQueryResult::Unknown { reason }
+}
+
+fn query_failure(scene: &SpatialScene, error: impl ToString) -> InspectError {
+    scene
+        .diagnostic(
+            "nara.spatial.collision_query",
+            DiagnosticSeverity::Error,
+            error.to_string(),
+            None,
+        )
+        .into()
+}
+
+fn owner<C: Clone>(
+    scene: &SpatialScene,
+    parts: &StaticParts<C>,
+    id: u128,
+) -> Result<EntityUuid, InspectError> {
+    parts
+        .owner(id)
+        .ok_or_else(|| query_failure(scene, format!("Physics returned unknown collider {id}.")))
+}
+
+fn ray_hit<C: Clone, V, W>(
+    scene: &SpatialScene,
+    parts: &StaticParts<C>,
+    hit: StaticRayHit<V>,
+    vector: impl Fn(V) -> W,
+) -> Result<SpatialRayHit<W>, InspectError> {
+    Ok(SpatialRayHit {
+        entity: owner(scene, parts, hit.id)?,
+        distance: hit.distance,
+        point: vector(hit.point),
+        normal: vector(hit.normal),
+    })
+}
+
+fn contacts<C: Clone, V, W>(
+    scene: &SpatialScene,
+    parts: &StaticParts<C>,
+    results: impl IntoIterator<Item = Result<StaticShapeContacts<V>, InspectError>>,
+    vector: impl Fn(V) -> W,
+) -> Result<Option<Vec<SpatialContact<W>>>, InspectError> {
+    let mut contacts = BTreeMap::<EntityUuid, SpatialContact<W>>::new();
+    for result in results {
+        let result = result?;
+        if !result.unsupported_ids.is_empty() {
+            return Ok(None);
+        }
+        for contact in result.contacts {
+            let entity = owner(scene, parts, contact.id)?;
+            let entry = contacts.entry(entity);
+            if let std::collections::btree_map::Entry::Occupied(previous) = &entry
+                && previous.get().surface_clearance <= contact.surface_clearance
+            {
+                continue;
+            }
+            entry.insert_entry(SpatialContact {
+                entity,
+                point: vector(contact.point),
+                query_point: vector(contact.query_point),
+                normal: vector(contact.normal),
+                penetration_depth: contact.penetration_depth,
+                surface_clearance: contact.surface_clearance,
+            });
+        }
+    }
+    Ok(Some(contacts.into_values().collect()))
+}
+
+fn closest<V>(contacts: Vec<SpatialContact<V>>) -> Option<SpatialContact<V>> {
+    contacts.into_iter().min_by(|a, b| {
+        a.surface_clearance
+            .total_cmp(&b.surface_clearance)
+            .then_with(|| a.entity.cmp(&b.entity))
+    })
+}
+
+pub(super) fn raycast_2d(
+    scene: &SpatialScene,
+    diagnostics: &mut Vec<Diagnostic>,
+    origin: Vec2,
+    direction: Vec2,
+    max_distance: f32,
+    exclude: Option<EntityUuid>,
+) -> Result<SpatialQueryResult, InspectError> {
+    let geometry = gather_2d(scene, diagnostics);
+    if let Some(reason) = geometry.query_unavailable() {
+        return Ok(unknown(reason));
+    }
+    let parts = geometry.static_parts();
+    let static_scene = nara_physics2d::stateless::StaticCollisionScene::with_ids(parts.inputs())
+        .map_err(|error| query_failure(scene, error))?;
+    let hit = static_scene
+        .cast_ray(
+            origin,
+            direction,
+            max_distance,
+            query_filter(&parts.exclusions(exclude)),
+        )
+        .map_err(|error| query_failure(scene, error))?
+        .map(|hit| ray_hit(scene, &parts, hit, |point| point.to_array()))
+        .transpose()?;
+    Ok(SpatialQueryResult::Raycast2d { hit })
+}
+
+pub(super) fn raycast_3d(
+    scene: &SpatialScene,
+    meshes: &mut MeshSources<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    exclude: Option<EntityUuid>,
+) -> Result<SpatialQueryResult, InspectError> {
+    let geometry = gather_3d(scene, meshes, diagnostics);
+    if let Some(reason) = geometry.query_unavailable() {
+        return Ok(unknown(reason));
+    }
+    let parts = geometry.static_parts();
+    let static_scene = nara_physics3d::stateless::StaticCollisionScene::with_ids(parts.inputs())
+        .map_err(|error| query_failure(scene, error))?;
+    let hit = static_scene
+        .cast_ray(
+            origin,
+            direction,
+            max_distance,
+            query_filter(&parts.exclusions(exclude)),
+        )
+        .map_err(|error| query_failure(scene, error))?
+        .map(|hit| ray_hit(scene, &parts, hit, |point| point.to_array()))
+        .transpose()?;
+    Ok(SpatialQueryResult::Raycast3d { hit })
+}
+
+pub(super) fn contacts_2d(
+    scene: &SpatialScene,
+    diagnostics: &mut Vec<Diagnostic>,
+    entity: EntityUuid,
+    clearance: Option<f32>,
+) -> Result<SpatialQueryResult, InspectError> {
+    let geometry = gather_2d(scene, diagnostics);
+    let query = geometry.entity_parts(entity);
+    if query.is_empty() {
+        return Ok(unknown(SpatialUnknownReason::EntityColliderUnavailable));
+    }
+    if let Some(reason) = geometry.query_unavailable() {
+        return Ok(unknown(reason));
+    }
+    let parts = geometry.static_parts();
+    let static_scene = nara_physics2d::stateless::StaticCollisionScene::with_ids(parts.inputs())
+        .map_err(|error| query_failure(scene, error))?;
+    let exclude = parts.exclusions(Some(entity));
+    let hits = query.iter().map(|collider| {
+        static_scene
+            .shape_contacts(
+                collider.shape(),
+                *collider.position(),
+                clearance.unwrap_or_default(),
+                query_filter(&exclude),
+            )
+            .map_err(|error| query_failure(scene, error))
+    });
+    let Some(contacts) = contacts(scene, &parts, hits, |point| point.to_array())? else {
+        return Ok(unknown(SpatialUnknownReason::UnsupportedContact));
+    };
+    Ok(if clearance.is_some() {
+        SpatialQueryResult::Clearance2d {
+            contact: closest(contacts),
+        }
+    } else {
+        SpatialQueryResult::Overlap2d { contacts }
+    })
+}
+
+pub(super) fn contacts_3d(
+    scene: &SpatialScene,
+    meshes: &mut MeshSources<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+    entity: EntityUuid,
+    clearance: Option<f32>,
+) -> Result<SpatialQueryResult, InspectError> {
+    let geometry = gather_3d(scene, meshes, diagnostics);
+    let query = geometry.entity_parts(entity);
+    if query.is_empty() {
+        return Ok(unknown(SpatialUnknownReason::EntityColliderUnavailable));
+    }
+    if let Some(reason) = geometry.query_unavailable() {
+        return Ok(unknown(reason));
+    }
+    let parts = geometry.static_parts();
+    let static_scene = nara_physics3d::stateless::StaticCollisionScene::with_ids(parts.inputs())
+        .map_err(|error| query_failure(scene, error))?;
+    let exclude = parts.exclusions(Some(entity));
+    let hits = query.iter().map(|collider| {
+        static_scene
+            .shape_contacts(
+                collider.shape(),
+                *collider.position(),
+                clearance.unwrap_or_default(),
+                query_filter(&exclude),
+            )
+            .map_err(|error| query_failure(scene, error))
+    });
+    let Some(contacts) = contacts(scene, &parts, hits, |point| point.to_array())? else {
+        return Ok(unknown(SpatialUnknownReason::UnsupportedContact));
+    };
+    Ok(if clearance.is_some() {
+        SpatialQueryResult::Clearance3d {
+            contact: closest(contacts),
+        }
+    } else {
+        SpatialQueryResult::Overlap3d { contacts }
+    })
+}
+
+pub(super) fn query_filter(exclude: &[u128]) -> StaticQueryFilter<'_> {
+    StaticQueryFilter {
+        exclude,
+        include_sensors: false,
+    }
+}

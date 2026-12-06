@@ -1,14 +1,18 @@
 use std::time::Duration;
 
 use nara_core::Vec2;
-use nara_physics2d::stateless::{
-    CollisionError, StaticCollisionScene, TopDownCharacter,
-    rapier::{
-        math::{Pose, Vector},
-        prelude::{
-            Collider, ColliderBuilder, ColliderSet, QueryFilter, Ray, RigidBodyBuilder,
-            RigidBodySet, SharedShape,
+use nara_physics2d::{
+    Collider2d, PhysicsPose2d,
+    stateless::{
+        CollisionError, StaticCollisionScene, StaticQueryFilter, TopDownCharacter,
+        rapier::{
+            math::{IVector, Pose, Vector},
+            prelude::{
+                Collider, ColliderBuilder, ColliderSet, QueryFilter, Ray, RigidBodyBuilder,
+                RigidBodySet, SharedShape,
+            },
         },
+        shape_collider,
     },
 };
 
@@ -120,4 +124,158 @@ fn borrowed_native_scene_survives_movement_reuse_and_independent_scene_replaceme
     assert!(std::ptr::eq(queries.colliders, after.colliders));
     assert!(std::ptr::eq(queries.bodies, after.bodies));
     assert_eq!(scene.collider_count(), 1);
+}
+
+#[test]
+fn tagged_rays_use_distance_then_id_and_respect_exclusions_and_sensors() {
+    let id = 1 << 115;
+    let solid = ColliderBuilder::cuboid(1.0, 1.0)
+        .translation(Vector::X * 4.0)
+        .build();
+    let entries = [
+        (id, solid.clone()),
+        (2, solid),
+        (
+            3,
+            ColliderBuilder::ball(0.25)
+                .translation(Vector::X * 2.0)
+                .sensor(true)
+                .build(),
+        ),
+        (
+            4,
+            ColliderBuilder::ball(0.25)
+                .translation(Vector::X)
+                .enabled(false)
+                .build(),
+        ),
+    ];
+    let scene = StaticCollisionScene::with_ids(entries.clone()).unwrap();
+    let reversed = StaticCollisionScene::with_ids(entries.into_iter().rev()).unwrap();
+    let rays = |scene: &StaticCollisionScene, filter| {
+        scene
+            .cast_ray_all(Vec2::ZERO, Vec2::X * 10.0, 3.0, filter)
+            .unwrap()
+    };
+    let hits = rays(&scene, StaticQueryFilter::default());
+    assert_eq!(hits, rays(&reversed, StaticQueryFilter::default()));
+    assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [2, id]);
+    assert_eq!(hits[0].distance, 3.0);
+    assert_eq!(hits[0].normal, -Vec2::X);
+    let filtered = rays(
+        &scene,
+        StaticQueryFilter {
+            exclude: &[2],
+            include_sensors: true,
+        },
+    );
+    assert_eq!(
+        filtered.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        [3, id]
+    );
+}
+
+#[test]
+fn inside_surface_ray_returns_the_exit_with_an_outward_normal() {
+    let scene = StaticCollisionScene::with_ids([(1, ColliderBuilder::ball(1.0).build())]).unwrap();
+    let filter = StaticQueryFilter::default();
+    assert!(
+        scene
+            .cast_ray(Vec2::ZERO, Vec2::Y, 0.5, filter)
+            .unwrap()
+            .is_none()
+    );
+    let hit = scene
+        .cast_ray(Vec2::ZERO, Vec2::Y, 1.0, filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.point, Vec2::Y);
+    assert_eq!(hit.normal, Vec2::Y);
+}
+
+#[test]
+fn polyline_contacts_have_signed_world_space_witnesses_and_stable_ids() {
+    let line = shape_collider(
+        &Collider2d::polyline([
+            Vec2::new(-3.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(3.0, 3.0),
+        ]),
+        PhysicsPose2d::new(Vec2::new(0.0, 2.0), 0.0),
+    )
+    .unwrap();
+    let scene = StaticCollisionScene::with_ids([(9, line.clone()), (1, line)]).unwrap();
+    let ball = SharedShape::ball(0.5);
+    for (y, bound, clearance) in [(2.75, 0.25, 0.25), (2.5, 0.0, 0.0), (2.25, 0.0, -0.25)] {
+        let contacts = scene
+            .shape_contacts(
+                ball.as_ref(),
+                Pose::from_translation(Vector::new(0.0, y)),
+                bound,
+                StaticQueryFilter::default(),
+            )
+            .unwrap();
+        assert!(contacts.unsupported_ids.is_empty());
+        assert_eq!(
+            contacts
+                .contacts
+                .iter()
+                .map(|contact| contact.id)
+                .collect::<Vec<_>>(),
+            [1, 9]
+        );
+        let contact = contacts.contacts[0];
+        assert_eq!(contact.point, Vec2::new(0.0, 2.0));
+        assert_eq!(contact.query_point, Vec2::new(0.0, y - 0.5));
+        assert_eq!(contact.normal, Vec2::Y);
+        assert_eq!(contact.surface_clearance, clearance);
+        assert_eq!(contact.penetration_depth, (-clearance).max(0.0));
+    }
+}
+
+#[test]
+fn touching_circles_are_included_and_exclusion_removes_the_contact() {
+    let scene = StaticCollisionScene::with_ids([(17, ColliderBuilder::ball(1.0).build())]).unwrap();
+    let ball = SharedShape::ball(1.0);
+    let pose = Pose::from_translation(Vector::X * 2.0);
+    let contacts = scene
+        .shape_contacts(ball.as_ref(), pose, 0.0, StaticQueryFilter::default())
+        .unwrap();
+    assert!(contacts.unsupported_ids.is_empty());
+    assert_eq!(contacts.contacts[0].surface_clearance, 0.0);
+    let excluded = scene
+        .shape_contacts(
+            ball.as_ref(),
+            pose,
+            0.0,
+            StaticQueryFilter {
+                exclude: &[17],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(excluded.contacts.is_empty());
+    assert!(excluded.unsupported_ids.is_empty());
+}
+
+#[test]
+fn unknown_contacts_and_invalid_requests_are_distinguished() {
+    let voxel = ColliderBuilder::new(SharedShape::voxels(Vector::ONE, &[IVector::ZERO])).build();
+    let scene = StaticCollisionScene::with_ids([(42, voxel.clone())]).unwrap();
+    assert!(matches!(
+        StaticCollisionScene::with_ids([(42, voxel.clone()), (42, voxel)]),
+        Err(CollisionError::DuplicateId(42))
+    ));
+    let ball = SharedShape::ball(1.0);
+    let filter = StaticQueryFilter::default();
+    let contacts = scene
+        .shape_contacts(ball.as_ref(), Pose::IDENTITY, 0.0, filter)
+        .unwrap();
+    assert!(contacts.contacts.is_empty());
+    assert_eq!(contacts.unsupported_ids, [42]);
+    assert!(matches!(
+        scene.shape_contacts(ball.as_ref(), Pose::IDENTITY, f32::NAN, filter),
+        Err(CollisionError::InvalidClearance)
+    ));
+    assert!(scene.cast_ray(Vec2::ZERO, Vec2::ZERO, 1.0, filter).is_err());
 }

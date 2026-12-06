@@ -14,7 +14,7 @@ use nara_scene::{
 };
 
 use crate::{
-    NavMeshQuery,
+    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavQueryFilter, NavRaycastOutcome,
     bake::{NavBakeError, NavBakeGeometry, NavBakeSettings, bake_recipe_with_scene_overrides},
 };
 
@@ -292,6 +292,65 @@ fn recipe_meta() -> AssetMeta {
         r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000042", importer: "nara.nav-mesh", settings: ())"#,
     )
     .unwrap()
+}
+
+#[test]
+fn authored_regions_and_weighted_directed_links_survive_cook() {
+    let meta = recipe_meta();
+    let context = ImportContext::new(&meta, "test");
+    let recipe = br#"(
+        geometry: [
+            Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)),
+            Cuboid(center: (12.0, -0.15, 0.0), half_extents: (3.0, 0.15, 3.0)),
+        ],
+        area_costs: {4: 12.0, 63: 2.5},
+        regions: [(min: (-5.0, -0.4, -5.0), max: (1.0, 0.5, 5.0), area: 63)],
+        off_mesh_links: [
+            (start: (0.0, 0.0, 0.0), end: (12.0, 0.0, 0.0), area: 4,
+                bidirectional: true, cost_multiplier: 0.5, tag: 41),
+            (start: (0.0, 0.0, 0.0), end: (12.0, 0.0, 0.0), area: 5, tag: 42),
+        ],
+    )"#;
+    let bake = || {
+        bake_recipe_with_scene_overrides(recipe, &context, &[])
+            .unwrap()
+            .encode_cooked()
+    };
+    let bytes = bake();
+    assert_eq!(bake(), bytes);
+    let mesh = NavMeshAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(mesh.area_cost(NavAreaId(63)), Some(2.5));
+    assert!(mesh.triangle_areas().contains(&NavAreaId(63)));
+    assert!(mesh.triangle_areas().contains(&NavAreaId(0)));
+    assert_eq!(
+        mesh.off_mesh_links()
+            .map(|link| link.tag)
+            .collect::<Vec<_>>(),
+        [41, 42]
+    );
+
+    let query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let (start, goal) = (Vec3::ZERO, Vec3::X * 12.0);
+    assert_eq!(
+        query.raycast_outcome(start, Vec3::X * 2.5),
+        NavRaycastOutcome::Clear
+    );
+    let chosen = |from, to, filter| {
+        query
+            .find_path_with_options(from, to, 0.4, filter, false)
+            .unwrap()
+            .path
+            .links()[0]
+            .tag
+    };
+    assert_eq!(chosen(start, goal, query.filter()), 42);
+    assert_eq!(chosen(goal, start, query.filter()), 41);
+    let mut filter = NavQueryFilter::default();
+    filter.set_area_cost(NavAreaId(4), 0.25).unwrap();
+    assert_eq!(chosen(start, goal, &filter), 41);
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    assert!(query.project_with_filter(start, 0.4, &filter).is_none());
+    assert!(query.project_with_filter(goal, 0.4, &filter).is_some());
 }
 
 #[test]

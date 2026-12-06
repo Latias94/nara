@@ -13,11 +13,15 @@ use nara_core::{Affine3A, EntityUuid, UVec3, Vec3};
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d, RigidBody3d};
 use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
 use rerecast::{
-    Aabb3d, AreaType, Config, ConfigBuilder, HeightfieldBuilder, PolygonNavmesh, TriMesh,
+    Aabb3d, AreaType, Config, ConfigBuilder, ConvexVolume, HeightfieldBuilder, PolygonNavmesh,
+    TriMesh,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{NavMeshAsset, NavMeshError};
+use crate::{
+    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshError,
+    query::{AREA_COUNT, DEFAULT_AREA_COSTS, LinkDeclaration},
+};
 
 const MAX_SOURCE_ROWS: usize = 1 << 19;
 const MAX_COLUMNS: u32 = 1 << 20;
@@ -52,6 +56,46 @@ pub struct NavBakeGeometry {
     indices: Vec<UVec3>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NavRegion {
+    min: [f32; 3],
+    max: [f32; 3],
+    area: u8,
+}
+
+impl NavRegion {
+    fn volume(&self, index: usize) -> Result<ConvexVolume, NavBakeError> {
+        let min = Vec3::from_array(self.min);
+        let max = Vec3::from_array(self.max);
+        if !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
+            return Err(NavBakeError::InvalidRegionBounds(index));
+        }
+        if !NavAreaMask::ALL.contains(NavAreaId(self.area)) {
+            return Err(NavBakeError::InvalidRegionArea {
+                index,
+                area: self.area,
+            });
+        }
+        let area = if self.area == 0 {
+            AreaType::DEFAULT_WALKABLE
+        } else {
+            AreaType(self.area)
+        };
+        Ok(ConvexVolume {
+            vertices: vec![
+                [min.x, min.z].into(),
+                [max.x, min.z].into(),
+                [max.x, max.z].into(),
+                [min.x, max.z].into(),
+            ],
+            min_y: min.y,
+            max_y: max.y,
+            area,
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavBakeError {
@@ -63,6 +107,10 @@ pub enum NavBakeError {
     TooLarge,
     #[error("navigation baking found no walkable triangles")]
     Empty,
+    #[error("navigation region {0} needs finite, increasing XYZ bounds")]
+    InvalidRegionBounds(usize),
+    #[error("navigation region {index} has area {area}, outside 0..64")]
+    InvalidRegionArea { index: usize, area: u8 },
     #[error("invalid navigation scene: {0}")]
     Scene(#[source] Box<SceneDocumentError>),
     #[error("navigation scene entity {entity}: {source}")]
@@ -198,7 +246,22 @@ impl NavBakeGeometry {
 
     /// Generates an NNAV-ready walkable surface. Run this on a worker for large dynamic bakes.
     pub fn bake(self, settings: NavBakeSettings) -> Result<NavMeshAsset, NavBakeError> {
-        let polygons = self.build_polygons(settings)?;
+        self.bake_with_navigation(settings, &[], DEFAULT_AREA_COSTS, Vec::new())
+    }
+
+    fn bake_with_navigation(
+        self,
+        settings: NavBakeSettings,
+        regions: &[NavRegion],
+        area_costs: [f32; AREA_COUNT],
+        links: Vec<LinkDeclaration>,
+    ) -> Result<NavMeshAsset, NavBakeError> {
+        let volumes = regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| region.volume(index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let polygons = self.build_polygons(settings, &volumes)?;
         let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
         let origin = Vec3::from_array(polygons.aabb.min.to_array());
         let vertices = polygons
@@ -209,10 +272,14 @@ impl NavBakeGeometry {
         // Recast triangulates the contours with three vertices per polygon. Shared indices
         // already describe both sides of every portal, including edges between regions.
         let (faces, _) = polygons.polygons.as_chunks::<3>();
-        bake_faces(vertices, faces)
+        bake_faces(vertices, faces, &polygons.areas, area_costs, links)
     }
 
-    fn build_polygons(self, settings: NavBakeSettings) -> Result<PolygonNavmesh, NavBakeError> {
+    fn build_polygons(
+        self,
+        settings: NavBakeSettings,
+        regions: &[ConvexVolume],
+    ) -> Result<PolygonNavmesh, NavBakeError> {
         if self.indices.is_empty() {
             return Err(NavBakeError::Empty);
         }
@@ -245,6 +312,9 @@ impl NavBakeGeometry {
             .into_compact(config.walkable_height, config.walkable_climb)
             .map_err(recast("heightfield compaction"))?;
         compact.erode_walkable_area(config.walkable_radius);
+        for region in regions {
+            compact.mark_convex_poly_area(region);
+        }
         compact.build_distance_field();
         compact
             .build_regions(0, config.min_region_area, config.merge_region_area)
@@ -260,25 +330,44 @@ impl NavBakeGeometry {
     }
 }
 
-fn bake_faces(vertices: Vec<Vec3>, faces: &[[u16; 3]]) -> Result<NavMeshAsset, NavBakeError> {
+fn bake_faces(
+    vertices: Vec<Vec3>,
+    faces: &[[u16; 3]],
+    areas: &[AreaType],
+    area_costs: [f32; AREA_COUNT],
+    links: Vec<LinkDeclaration>,
+) -> Result<NavMeshAsset, NavBakeError> {
+    if faces.len() != areas.len() {
+        return Err(NavMeshError::InvalidAreaCount.into());
+    }
     let mut triangles = Vec::with_capacity(faces.len());
-    for (index, face) in faces.iter().enumerate() {
+    let mut triangle_areas = Vec::with_capacity(faces.len());
+    for (index, (face, &area)) in faces.iter().zip(areas).enumerate() {
         let [Some(a), Some(b), Some(c)] = face.map(|i| vertices.get(usize::from(i))) else {
             return Err(NavMeshError::InvalidTriangle(index).into());
         };
         // Recast's loose contour triangulation can leave a repeated or collinear corner.
-        let area = (b.as_dvec3() - a.as_dvec3())
+        let cross_y = (b.as_dvec3() - a.as_dvec3())
             .cross(c.as_dvec3() - a.as_dvec3())
             .y;
-        if area.abs() <= f64::from(f32::MIN_POSITIVE) {
+        if cross_y.abs() <= f64::from(f32::MIN_POSITIVE) {
             continue;
         }
         triangles.push(face.map(u32::from));
+        triangle_areas.push(if area == AreaType::DEFAULT_WALKABLE {
+            NavAreaId::default()
+        } else {
+            NavAreaId(area.0)
+        });
     }
     if triangles.is_empty() {
         return Err(NavBakeError::Empty);
     }
-    Ok(NavMeshAsset::new(vertices, triangles)?)
+    Ok(NavMeshAsset::new(vertices, triangles)?.with_navigation(
+        triangle_areas,
+        area_costs,
+        links,
+    )?)
 }
 
 impl NavBakeSettings {

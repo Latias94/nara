@@ -310,7 +310,7 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
         format!("{name} = {{ path = {path}{features} }}")
     });
     fs::write(root.join("Cargo.toml"), format!(
-        "[package]\nname = 'replay-fixture'\nversion = '0.1.0'\nedition = '2024'\n\n[workspace]\n\n[[bin]]\nname = 'replay-fixture'\npath = 'main.rs'\nrequired-features = ['probe']\n\n[features]\nprobe = []\n\n[dependencies]\nserde_json = '1'\n{}\n",
+        "[package]\nname = 'replay-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'replay-fixture'\n\n[workspace]\n\n[[bin]]\nname = 'replay-fixture'\npath = 'main.rs'\nrequired-features = ['probe']\n\n[features]\nprobe = []\n\n[dependencies]\nserde_json = '1'\n{}\n",
         dependencies.join("\n"),
     )).unwrap();
     fs::write(
@@ -444,6 +444,33 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     assert_eq!(mismatch["divergence"]["expected_tick"], 2);
     assert_eq!(mismatch["divergence"]["actual_tick"], 1);
     assert_eq!(mismatch["divergence"]["actual_delta_ns"], 16_000_000);
+
+    let verify = || {
+        cli(root)
+            .args([
+                "verify",
+                ".",
+                "--suite",
+                "gameplay",
+                "--trusted",
+                "--log",
+                "expected.json",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let failed = verify();
+    assert_eq!(failed.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["gameplay"]["divergence"]["expected_tick"], 2);
+    write_log(root, "expected.json", &log());
+    let passed = verify();
+    assert_eq!(passed.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&passed.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["gameplay"]["verified_ticks"], 4);
 }
 
 #[test]

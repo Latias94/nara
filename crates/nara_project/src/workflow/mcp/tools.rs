@@ -1,0 +1,405 @@
+#[cfg(feature = "delivery")]
+mod delivery;
+mod schema;
+
+use std::{
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::{McpOptions, editor};
+use crate::{
+    play::{BuildEvent, OutputLine, ProjectTrust},
+    workflow::{
+        check_project,
+        diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
+        inspect::{
+            InspectError, inspect_project, inspect_scene, inspect_schema_example,
+            inspect_spatial_digest, inspect_spatial_query,
+        },
+        verify::{PerfBudgets, VerifyOptions, VerifySuite, verify_project},
+    },
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Tool {
+    InspectProject,
+    InspectScene,
+    SpatialQuery,
+    SchemaExample,
+    Check,
+    Verify,
+    Shot,
+    Cook,
+    SubmitProposal,
+    ProposalStatus,
+    LiveSnapshot,
+}
+
+impl Tool {
+    pub(super) const ALL: [Self; 11] = [
+        Self::InspectProject,
+        Self::InspectScene,
+        Self::SpatialQuery,
+        Self::SchemaExample,
+        Self::Check,
+        Self::Verify,
+        Self::Shot,
+        Self::Cook,
+        Self::SubmitProposal,
+        Self::ProposalStatus,
+        Self::LiveSnapshot,
+    ];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::InspectProject => "nara_inspect_project",
+            Self::InspectScene => "nara_inspect_scene",
+            Self::SpatialQuery => "nara_spatial_query",
+            Self::SchemaExample => "nara_schema_example",
+            Self::Check => "nara_check",
+            Self::Verify => "nara_verify",
+            Self::Shot => "nara_shot",
+            Self::Cook => "nara_cook",
+            Self::SubmitProposal => "nara_editor_submit_proposal",
+            Self::ProposalStatus => "nara_editor_proposal_status",
+            Self::LiveSnapshot => "nara_editor_live_snapshot",
+        }
+    }
+
+    pub(super) const fn available(self) -> bool {
+        !matches!(self, Self::Shot | Self::Cook) || cfg!(feature = "delivery")
+    }
+
+    pub(super) fn definition(self, options: &McpOptions) -> Option<Value> {
+        self.available().then(|| schema::definition(self, options))
+    }
+
+    pub(super) const fn narrowing_hint(self) -> &'static str {
+        match self {
+            Self::InspectProject => {
+                "Specify an asset_prefix to narrow the inventory, or use `nara inspect --json` for the full report."
+            }
+            Self::InspectScene => {
+                "Select a scene or prefab by path or UUID, or use `nara inspect --json` for the full report."
+            }
+            Self::SpatialQuery => {
+                "Use `nara inspect <project> --spatial-query <spec> --json` for the full result and spatial revisions."
+            }
+            Self::Verify => {
+                "Choose one suite or scene, or use `nara verify --json` for the full report."
+            }
+            Self::Shot => {
+                "Select one camera or probe, or use `nara shot --json` for the full report."
+            }
+            Self::LiveSnapshot => {
+                "Request mode=status to retrieve the Play fence without the full snapshot."
+            }
+            Self::SchemaExample => {
+                "Use `nara inspect --schema-example --json` for the full schema and example."
+            }
+            Self::Check => "Use `nara check --json` for all diagnostics.",
+            Self::Cook => "Use `nara cook --json` for the full report.",
+            Self::SubmitProposal | Self::ProposalStatus => {
+                "Use nara_editor_proposal_status with the proposal ID to confirm its recorded state."
+            }
+        }
+    }
+
+    const fn is_editor(self) -> bool {
+        matches!(
+            self,
+            Self::SubmitProposal | Self::ProposalStatus | Self::LiveSnapshot
+        )
+    }
+
+    const fn requires_trust(self) -> bool {
+        self.is_editor() || matches!(self, Self::Verify | Self::Shot | Self::Cook)
+    }
+
+    pub(super) fn access_denial(self, options: &McpOptions) -> Option<ToolOutput> {
+        if self.requires_trust() && !options.trusted {
+            return Some(ToolOutput::failed(Diagnostic::error(
+                "nara.mcp.trust_required",
+                "mcp",
+                format!("{} requires a session started with --trusted.", self.name()),
+            )));
+        }
+        if self.is_editor() && !options.editor_ipc {
+            return Some(ToolOutput::failed(Diagnostic::error(
+                "nara.mcp.editor_ipc_disabled",
+                "mcp",
+                "Restart `nara mcp serve` with --trusted --editor-ipc to use editor tools.",
+            )));
+        }
+        None
+    }
+
+    pub(super) fn execute(self, project: &Path, args: Value) -> ToolOutput {
+        match self {
+            Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
+            Self::InspectScene => with_args(args, |args| inspect_selected_scene(project, args)),
+            Self::SpatialQuery => with_args(args, |args: QueryArgs| {
+                inspected(
+                    inspect_spatial_query(project, args.scene.as_deref(), &args.query),
+                    |report| &report.diagnostics,
+                )
+            }),
+            Self::SchemaExample => with_args(args, |args: SchemaArgs| {
+                inspected(
+                    inspect_schema_example(project, &args.component_type),
+                    |report| &report.diagnostics,
+                )
+            }),
+            Self::Check => with_args(args, |_: EmptyArgs| match check_project(project) {
+                Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
+                Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
+            }),
+            Self::Verify => with_args(args, |args| verify(project, args)),
+            #[cfg(feature = "delivery")]
+            Self::Shot => with_args(args, |args| delivery::shot(project, args)),
+            #[cfg(feature = "delivery")]
+            Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project)),
+            #[cfg(not(feature = "delivery"))]
+            Self::Shot | Self::Cook => ToolOutput::failed(Diagnostic::error(
+                "nara.mcp.feature_unavailable",
+                "mcp",
+                "This tool requires a Nara CLI built with the delivery feature.",
+            )),
+            Self::SubmitProposal => with_args(args, |args| editor::submit(project, args)),
+            Self::ProposalStatus => with_args(args, |args| editor::status(project, args)),
+            Self::LiveSnapshot => with_args(args, |args| editor::live(project, args)),
+        }
+    }
+}
+
+fn with_args<T: DeserializeOwned>(args: Value, run: impl FnOnce(T) -> ToolOutput) -> ToolOutput {
+    if !args.is_object() {
+        return ToolOutput::invalid("Tool arguments must be a JSON object");
+    }
+    match serde_json::from_value(args) {
+        Ok(args) => run(args),
+        Err(error) => ToolOutput::invalid(error.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectArgs {
+    asset_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneArgs {
+    scene: Option<String>,
+    #[serde(default)]
+    spatial_digest: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryArgs {
+    scene: Option<String>,
+    query: crate::workflow::inspect::SpatialQuerySpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaArgs {
+    component_type: String,
+}
+
+fn inspected<T: Serialize>(
+    report: Result<T, InspectError>,
+    diagnostics: impl FnOnce(&T) -> &[Diagnostic],
+) -> ToolOutput {
+    match report {
+        Ok(report) => ToolOutput::report(&report, diagnostics(&report)),
+        Err(error) => ToolOutput::from_diagnostics(error.diagnostics()),
+    }
+}
+
+fn inspect_inventory(project: &Path, args: ProjectArgs) -> ToolOutput {
+    let report = inspect_project(project).map(|mut report| {
+        if let Some(prefix) = args.asset_prefix {
+            report
+                .assets
+                .retain(|asset| asset.path.starts_with(&prefix));
+        }
+        report
+    });
+    inspected(report, |report| &report.diagnostics)
+}
+
+fn inspect_selected_scene(project: &Path, args: SceneArgs) -> ToolOutput {
+    if args.spatial_digest {
+        return inspected(
+            inspect_spatial_digest(project, args.scene.as_deref()),
+            |report| &report.diagnostics,
+        );
+    }
+    match args.scene {
+        Some(scene) => inspected(inspect_scene(project, &scene), |report| &report.diagnostics),
+        None => ToolOutput::invalid("Set scene to a scene path or UUID, or request spatial_digest"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyArgs {
+    #[serde(default)]
+    suite: VerifySuite,
+    scene: Option<String>,
+    replay_log: Option<PathBuf>,
+    helper: Option<PathBuf>,
+    #[serde(default)]
+    budgets: PerfBudgets,
+}
+
+fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
+    let report = verify_project(
+        project,
+        &VerifyOptions {
+            suite: args.suite,
+            scene: args.scene,
+            trust: ProjectTrust::Trusted,
+            replay_log: args.replay_log.map(|path| project.join(path)),
+            helper: args.helper.map(|path| project.join(path)),
+            budgets: args.budgets,
+            ..VerifyOptions::default()
+        },
+        || false,
+        log_build,
+        log_output,
+    );
+    let mut output = ToolOutput::report(&report, &report.diagnostics);
+    output.value["exit_code"] = json!(report.exit_code());
+    output
+}
+
+fn log_build(event: BuildEvent) {
+    match event {
+        BuildEvent::Output(line) => log_output(line),
+        BuildEvent::Diagnostic { diagnostic, .. } => {
+            let text = diagnostic
+                .rendered
+                .as_deref()
+                .unwrap_or(&diagnostic.message);
+            let _ = writeln!(io::stderr().lock(), "{}", text.trim_end());
+        }
+    }
+}
+
+fn log_output(line: OutputLine) {
+    let _ = writeln!(io::stderr().lock(), "{}", line.text);
+}
+
+pub(super) struct ToolOutput {
+    pub(super) ok: bool,
+    pub(super) value: Value,
+}
+
+impl ToolOutput {
+    pub(super) fn report(report: &impl Serialize, diagnostics: &[Diagnostic]) -> Self {
+        let Ok(Value::Object(mut fields)) = serde_json::to_value(report) else {
+            return Self::failed(Diagnostic::error(
+                "nara.mcp.encode_report",
+                "mcp",
+                "Could not encode the workflow report",
+            ));
+        };
+        let ok = diagnostics_ok(diagnostics);
+        fields
+            .entry("schema_version")
+            .or_insert(json!(DIAGNOSTICS_SCHEMA_VERSION));
+        fields.insert("ok".to_owned(), json!(ok));
+        fields
+            .entry("diagnostics")
+            .or_insert_with(|| json!(diagnostics));
+        Self {
+            ok,
+            value: Value::Object(fields),
+        }
+    }
+
+    fn from_diagnostics(diagnostics: &[Diagnostic]) -> Self {
+        Self::report(&json!({}), diagnostics)
+    }
+
+    pub(super) fn failed(diagnostic: Diagnostic) -> Self {
+        Self::from_diagnostics(&[diagnostic])
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::failed(Diagnostic::error(
+            "nara.mcp.invalid_arguments",
+            "mcp",
+            message,
+        ))
+    }
+
+    pub(super) fn truncated(&self, total_bytes: usize, hint: &'static str) -> Value {
+        let diagnostics = self.value["diagnostics"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let preview = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic["severity"] == "error")
+            .chain(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic["severity"] != "error"),
+            )
+            .take(3)
+            .map(diagnostic_preview)
+            .collect::<Vec<_>>();
+        let mut summary = json!({
+            "schema_version": self.value["schema_version"], "ok": self.ok,
+            "truncated": true, "total_bytes": total_bytes, "hint": hint,
+            "diagnostics": preview, "diagnostic_count": diagnostics.len(),
+        });
+        for key in [
+            "badges",
+            "exit_code",
+            "ipc_code",
+            "receipt",
+            "editor_boot_epoch",
+            "editor_owner_nonce",
+            "proposal_id",
+            "state",
+            "fence",
+            "type",
+            "circuit_open",
+            "reset_hint",
+        ] {
+            if let Some(value) = self.value.get(key) {
+                summary[key] = value.clone();
+            }
+        }
+        summary
+    }
+}
+
+fn diagnostic_preview(diagnostic: &Value) -> Value {
+    let shorten = |key| {
+        let text = diagnostic[key].as_str().unwrap_or_default();
+        let mut chars = text.chars();
+        let mut preview = chars.by_ref().take(160).collect::<String>();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        preview
+    };
+    json!({
+        "code": shorten("code"), "severity": diagnostic["severity"],
+        "stage": shorten("stage"), "message": shorten("message"),
+    })
+}

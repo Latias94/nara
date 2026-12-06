@@ -6,7 +6,7 @@ use nara_core::{Quat, Vec3};
 use nara_ecs::Entity;
 use nara_nav::{
     Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavObstacle3d,
-    NavQueryError, NavQueryFilter, OffMeshLink3d,
+    NavQueryError, NavQueryFilter, NavRaycastOutcome, NavReachability, OffMeshLink3d,
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
 
@@ -122,6 +122,7 @@ fn weighted_links_can_beat_a_short_direct_link_and_respect_masks_and_direction()
     let walk = NavAreaId(0);
     let jump = NavAreaId(4);
     assert!(nav.find_path(start, goal, 0.0).is_none());
+    assert_eq!(nav.first_unreachable_triangle(0), Ok(Some(2)));
     let direct = nav
         .add_off_mesh_link(
             OffMeshLink3d {
@@ -136,6 +137,7 @@ fn weighted_links_can_beat_a_short_direct_link_and_respect_masks_and_direction()
         .unwrap();
     nav.add_off_mesh_link(link(remote, goal, 0.02, jump, 43), 0.0)
         .unwrap();
+    assert_eq!(nav.first_unreachable_triangle(0), Ok(None));
 
     let route = nav.find_path(start, goal, 0.0).unwrap();
     assert_eq!(route.points(), &[start, remote, goal]);
@@ -169,6 +171,8 @@ fn weighted_links_can_beat_a_short_direct_link_and_respect_masks_and_direction()
     assert!(!nav.remove_off_mesh_link(direct));
     assert!(nav.find_path(goal, start, 0.0).is_none());
     assert!(nav.find_path(start, goal, 0.0).is_some());
+    assert_eq!(nav.first_unreachable_triangle(0), Ok(None));
+    assert_eq!(nav.first_unreachable_triangle(4), Ok(Some(0)));
     assert!(
         nav.find_path_with_options(start, goal, 0.0, &filter, false)
             .is_none()
@@ -287,6 +291,69 @@ fn partial_path_ends_at_the_closest_reachable_surface_for_disconnected_and_maske
         .unwrap();
     assert!(outside.is_partial);
     assert_eq!(outside.path.points().last(), Some(&ground(2.0, 0.5)));
+}
+
+#[test]
+fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
+    let start = ground(0.25, 0.25);
+    let across_portal = ground(0.75, 0.75);
+    let outside = ground(1.75, 0.25);
+    let empty = NavMeshQuery::default();
+    assert_eq!(
+        empty.raycast_outcome(start, across_portal),
+        NavRaycastOutcome::NoSurface
+    );
+    assert_eq!(
+        empty.reachability(start, across_portal, 0.0),
+        NavReachability::Unknown
+    );
+
+    let mesh = NavMeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::X + Vec3::Z],
+        vec![[0, 2, 1], [1, 3, 2]],
+    )
+    .unwrap();
+    assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), 1);
+    let nav = query(mesh);
+    assert_eq!(
+        nav.raycast_outcome(start, across_portal),
+        NavRaycastOutcome::Clear
+    );
+    assert!(nav.raycast(start, across_portal).is_none());
+    assert!(matches!(
+        nav.reachability(start, across_portal, 0.0),
+        NavReachability::Reachable(_)
+    ));
+    assert_eq!(
+        nav.raycast_outcome(outside, start),
+        NavRaycastOutcome::NoSurface
+    );
+    assert!(nav.raycast(outside, start).is_none());
+    assert_eq!(
+        nav.reachability(outside, start, 0.0),
+        NavReachability::Unreachable
+    );
+    assert!(matches!(
+        nav.reachability(start, outside, 0.0),
+        NavReachability::Partial(_)
+    ));
+    let hit = nav.raycast(start, outside).unwrap();
+    assert_eq!(
+        nav.raycast_outcome(start, outside),
+        NavRaycastOutcome::Hit(hit)
+    );
+    assert!(hit.point.abs_diff_eq(ground(1.0, 0.25), 1e-6));
+
+    let mut blocked = NavQueryFilter::default();
+    blocked.area_mask = NavAreaMask::NONE;
+    assert_eq!(
+        nav.raycast_outcome_with_filter(start, across_portal, &blocked),
+        NavRaycastOutcome::NoSurface
+    );
+    assert_eq!(
+        nav.reachability_with_filter(start, across_portal, 0.0, &blocked),
+        NavReachability::Unreachable
+    );
 }
 
 #[test]

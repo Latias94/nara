@@ -29,15 +29,18 @@ use nara_project::{
     },
     workflow::{
         CargoPackage, ProjectCheckError, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError,
-        check_project, create_project_with_template,
-        diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
-        inspect::{InspectError, inspect_asset, inspect_project, inspect_scene},
-        read_schema_cache, refresh_schema_interruptible,
+        check_project_with_options, create_project_with_template,
+        diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, diagnostics_ok},
+        inspect::{
+            InspectError, inspect_asset, inspect_project, inspect_scene, inspect_schema_example,
+            inspect_spatial_digest, inspect_spatial_query, load_spatial_query_spec,
+        },
+        mcp, read_schema_cache, refresh_schema_interruptible,
         replay::{ReplayOutcome, compare_logs, run_project},
+        verify::verify_project,
     },
 };
 
-#[path = "args.rs"]
 mod args;
 use args::{Command, InspectTarget, PlayOptions};
 
@@ -46,8 +49,15 @@ Nara project workflow
 
 Usage:
   nara new <destination> --package <name> --nara-checkout <path> [--template <2d|3d>]
-  nara check <project> [--json]
-  nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]
+  nara check <project> [--fix-sidecars] [--json]
+  nara inspect <project> [--scene <path|uuid> | --asset <path|uuid> | --schema-example <component_type>] [--json]
+  nara inspect <project> [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
+  nara verify <project> [--suite <static|gameplay|perf|all>] [--scene <path|uuid>] [--trusted] [--json]
+    --scene selects authored scenes for static and perf checks.
+    Gameplay uses --log <expected.json> or replay.json in the project directory.
+    Perf options: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
+    --max-cooked-products, --helper, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
+  nara mcp serve <project> [--trusted] [--editor-ipc]
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
   nara replay compare <expected.json> <actual.json> [replay options] [--json]
@@ -60,7 +70,7 @@ Usage:
     Wasm runs with Node.js on PATH and requires the nara_replay guest ABI.
 
 New creates a 2D starter by default.
-Check validates project manifests, discovers missing sidecars, and reports model remap diagnostics.
+Check validates project manifests and sidecars. Pass --fix-sidecars to create missing sidecars.
 Validating custom Baozi sidecar settings requires the baozi-importer feature.
 Inspect reads manifests, assets, and cached schemas without changing the project.
 Schema reads the last cache by default. With --trusted it builds and runs the exporter.
@@ -74,8 +84,10 @@ Delivery:
   nara cook <project> [--trusted] [--json]
   nara shot <project> --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
-    --camera-2d, --default-light, --color-conversion, --backend, --compare,
-    --channel-tolerance, --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
+    --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),
+    --aov <3d.depth|3d.normal|entity_id> and --probe <zfight|missing_mat|luma_hist> (repeatable),
+    --default-light, --color-conversion, --backend, --compare, --channel-tolerance,
+    --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
   nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
@@ -90,7 +102,7 @@ const DELIVERY_HELP: &str = "";
 pub(super) fn run() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let json = args::requests_json(&arguments);
-    match args::parse(arguments) {
+    match args::parse(arguments.iter().cloned()) {
         Ok(command) => match execute(command) {
             Ok(code) => code,
             Err(error) if json => {
@@ -114,15 +126,23 @@ pub(super) fn run() -> ExitCode {
                 "cli",
                 error,
             )],
-            ExitCode::from(2),
+            usage_exit(&arguments),
         ),
         Err(error) => {
             let _ = writeln!(
                 io::stderr().lock(),
                 "error: {error}\n\n{HELP}{DELIVERY_HELP}"
             );
-            ExitCode::from(2)
+            usage_exit(&arguments)
         }
+    }
+}
+
+fn usage_exit(arguments: &[OsString]) -> ExitCode {
+    if arguments.first().is_some_and(|command| command == "verify") {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::from(2)
     }
 }
 
@@ -139,13 +159,15 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             create_project_with_template(&destination, &package, &checkout, template)?;
             writeln!(io::stdout().lock(), "Created {}.", destination.display())?;
         }
-        Command::Check { project, json } => {
-            let diagnostics = check_project(&project)?;
-            let ok = !diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error);
+        Command::Check {
+            project,
+            options,
+            json,
+        } => {
+            let diagnostics = check_project_with_options(&project, options)?;
+            let ok = diagnostics_ok(&diagnostics);
             if json {
-                write_json(&OperationStatus::new(ok, &diagnostics))?;
+                write_json(&OperationStatus::new(&diagnostics))?;
             } else {
                 print_diagnostics(&diagnostics)?;
                 if ok {
@@ -163,7 +185,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             project,
             target,
             json,
-        } => show_inspection(&project, target, json)?,
+        } => return show_inspection(&project, target, json),
         Command::Schema { project, refresh } => {
             let catalog = if refresh {
                 let package = CargoPackage::read(&project)?;
@@ -233,6 +255,34 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             console.finish(&interrupted);
             return show_replay(&report, json);
         }
+        Command::Verify {
+            project,
+            options,
+            json,
+        } => {
+            let interrupted = watch_interrupt()?;
+            let console = WorkflowConsole::start()?;
+            let report = verify_project(
+                &project,
+                &options,
+                || interrupted.load(Ordering::Relaxed),
+                |event| console.build(event),
+                |line| console.stderr(line),
+            );
+            if json {
+                let result = write_json(&report);
+                console.finish_bounded(&interrupted);
+                result?;
+            } else {
+                console.finish(&interrupted);
+                print_diagnostics(&report.diagnostics)?;
+                if report.ok {
+                    writeln!(io::stdout().lock(), "Verification passed.")?;
+                }
+            }
+            return Ok(ExitCode::from(report.exit_code()));
+        }
+        Command::Mcp { project, options } => mcp::serve(&project, &options)?,
         #[cfg(feature = "delivery")]
         Command::Shot {
             project,
@@ -255,17 +305,16 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 console.finish(&interrupted);
                 print_diagnostics(&report.diagnostics)?;
-                if let Some(out) = report
-                    .metadata
-                    .get("out")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    writeln!(
-                        io::stdout().lock(),
-                        "Captured {} × {} to {out}.",
-                        report.metadata["width"],
-                        report.metadata["height"]
-                    )?;
+                if let Some(evidence) = report.evidence {
+                    for view in &evidence.views {
+                        writeln!(
+                            io::stdout().lock(),
+                            "Captured {} × {} to {}.",
+                            evidence.width,
+                            evidence.height,
+                            view.image.out
+                        )?;
+                    }
                 }
             }
             return Ok(operation_exit(report.ok, report.interrupted));
@@ -339,10 +388,10 @@ struct OperationStatus<'a> {
 }
 
 impl<'a> OperationStatus<'a> {
-    fn new(ok: bool, diagnostics: &'a [Diagnostic]) -> Self {
+    fn new(diagnostics: &'a [Diagnostic]) -> Self {
         Self {
             schema_version: DIAGNOSTICS_SCHEMA_VERSION,
-            ok,
+            ok: diagnostics_ok(diagnostics),
             diagnostics,
         }
     }
@@ -354,7 +403,7 @@ fn write_json(payload: &impl Serialize) -> io::Result<()> {
 }
 
 fn json_failure(diagnostics: &[Diagnostic], code: ExitCode) -> ExitCode {
-    if let Err(error) = write_json(&OperationStatus::new(false, diagnostics)) {
+    if let Err(error) = write_json(&OperationStatus::new(diagnostics)) {
         let _ = writeln!(io::stderr().lock(), "error: {error}");
     }
     code
@@ -364,8 +413,8 @@ fn show_inspection(
     project: &Path,
     target: InspectTarget,
     json: bool,
-) -> Result<(), Box<dyn Error>> {
-    match target {
+) -> Result<ExitCode, Box<dyn Error>> {
+    let ok = match target {
         InspectTarget::Project => {
             let report = inspect_project(project)?;
             print_inspection(&report, json, &report.diagnostics, || {
@@ -382,7 +431,7 @@ fn show_inspection(
                         "unavailable".into()
                     },
                 )
-            })?;
+            })?
         }
         InspectTarget::Scene(target) => {
             let report = inspect_scene(project, &target)?;
@@ -398,11 +447,11 @@ fn show_inspection(
                         .expanded_entity_count
                         .map_or_else(|| "unavailable".into(), |count| count.to_string()),
                 )
-            })?;
+            })?
         }
         InspectTarget::Asset(target) => {
             let report = inspect_asset(project, &target)?;
-            print_inspection(&report, json, &report.diagnostics, || {
+            let ok = print_inspection(&report, json, &report.diagnostics, || {
                 format!(
                     "{} ({}). {} bytes, importer {}. {} products.",
                     report.path,
@@ -423,9 +472,25 @@ fn show_inspection(
                     }
                 }
             }
+            ok
         }
-    }
-    Ok(())
+        InspectTarget::SchemaExample(component) => {
+            let report = inspect_schema_example(project, &component)?;
+            print_inspection(&report, json, &report.diagnostics, || {
+                report.example_ron.clone().unwrap_or_default()
+            })?
+        }
+        InspectTarget::SpatialDigest(scene) => {
+            let report = inspect_spatial_digest(project, scene.as_deref())?;
+            print_inspection(&report, true, &report.diagnostics, String::new)?
+        }
+        InspectTarget::SpatialQuery { scene, spec } => {
+            let spec = load_spatial_query_spec(project, &spec)?;
+            let report = inspect_spatial_query(project, scene.as_deref(), &spec)?;
+            print_inspection(&report, true, &report.diagnostics, String::new)?
+        }
+    };
+    Ok(operation_exit(ok, false))
 }
 
 fn print_inspection(
@@ -433,12 +498,14 @@ fn print_inspection(
     json: bool,
     diagnostics: &[Diagnostic],
     summary: impl FnOnce() -> String,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if json {
-        return write_json(report);
+        write_json(report)?;
+    } else {
+        writeln!(io::stdout().lock(), "{}", summary())?;
+        print_diagnostics(diagnostics)?;
     }
-    writeln!(io::stdout().lock(), "{}", summary())?;
-    print_diagnostics(diagnostics)
+    Ok(diagnostics_ok(diagnostics))
 }
 
 fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
@@ -470,7 +537,7 @@ fn deliver(
     let console = WorkflowConsole::start()?;
     let mut diagnostics = Vec::new();
     let result = run(&mut || interrupted.load(Ordering::Relaxed), &mut |event| {
-        if json && let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+        if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
             collect_build_diagnostics(diagnostic, &mut diagnostics);
         }
         console.build(event)
@@ -510,7 +577,7 @@ fn deliver(
         }
         let segmented = report.segmented.as_ref();
         write_json(&DeliveryOutput {
-            status: OperationStatus::new(true, &diagnostics),
+            status: OperationStatus::new(&diagnostics),
             archive: report
                 .archive
                 .ends_with("game.npak")
@@ -525,7 +592,10 @@ fn deliver(
             cache_hits: report.cache_hits,
             cache_misses: report.cache_misses,
         })?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(operation_exit(diagnostics_ok(&diagnostics), false));
+    }
+    if !diagnostics_ok(&diagnostics) {
+        return Ok(ExitCode::FAILURE);
     }
     let stdout = &mut io::stdout().lock();
     writeln!(

@@ -1,8 +1,12 @@
-//! Fixed-step contracts shared by the 2D and 3D physics plugins.
+//! Fixed-step and stateless query contracts shared by the 2D and 3D physics crates.
 
 mod provenance;
+mod static_query;
 
 pub use provenance::PhysicsProvenance;
+pub use static_query::{
+    StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
+};
 
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
 use nara_ecs::{

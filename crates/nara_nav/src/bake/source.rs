@@ -18,12 +18,16 @@ use nara_scene::{
 };
 use serde::Deserialize;
 
-use super::{NavBakeGeometry, NavBakeSettings};
-use crate::NavMeshAsset;
+use super::{NavBakeGeometry, NavBakeSettings, NavRegion};
+use crate::{
+    NavAreaId, NavMeshAsset, NavMeshError, NavQueryError, OffMeshLink3d,
+    query::{DEFAULT_AREA_COSTS, LinkDeclaration, valid_cost},
+};
 
 /// Maximum encoded size of a `.nav.ron` recipe.
 pub const MAX_NAV_RECIPE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECIPE_SCENES: usize = 256;
+const MAX_RECIPE_REGIONS: usize = 256;
 #[cfg(any(unix, windows))]
 const MAX_SCENE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -40,7 +44,7 @@ impl AssetImporter for NavImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.nav-mesh.nnav.v1.rerecast-1.0.0"
+        "nara.nav-mesh.nnav.v2.rerecast-1.0.0"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -75,6 +79,13 @@ impl AssetImporter for NavImporter {
 /// Scenes not overridden, and any remaining source prefab instances, use the import context's
 /// scoped dependency reader so Cook can invalidate cached output on source changes. Unsaved
 /// overrides prevent reuse of the result from the persistent import cache.
+///
+/// `area_costs` maps area IDs in `0..64` to positive, finite distance multipliers.
+/// `regions` contains up to 256 `(min: (x, y, z), max: (x, y, z), area: id)` boxes in world
+/// scene units. Later boxes take precedence where they overlap. Recast labels walkable voxels
+/// before building the triangle mesh so area boundaries can form portals.
+/// `off_mesh_links` contains `(start: (x, y, z), end: (x, y, z), ...)` records. Defaults are
+/// `bidirectional: false`, `max_snap_distance: 0.5`, `cost_multiplier: 1.0`, `area: 0`, `tag: 0`.
 pub fn bake_recipe_with_scene_overrides(
     bytes: &[u8],
     context: &ImportContext<'_>,
@@ -92,6 +103,24 @@ pub fn bake_recipe_with_scene_overrides(
             "navigation recipe lists {} scenes, exceeding the limit of {MAX_RECIPE_SCENES}",
             recipe.scenes.len()
         )));
+    }
+    if recipe.regions.len() > MAX_RECIPE_REGIONS {
+        return Err(ImportError::adapter(format!(
+            "navigation recipe lists {} regions, exceeding the limit of {MAX_RECIPE_REGIONS}",
+            recipe.regions.len()
+        )));
+    }
+    let mut area_costs = DEFAULT_AREA_COSTS;
+    for (area, cost) in recipe.area_costs {
+        let slot = area_costs
+            .get_mut(usize::from(area))
+            .ok_or_else(|| ImportError::adapter(NavQueryError::InvalidArea(NavAreaId(area))))?;
+        if !valid_cost(cost) {
+            return Err(ImportError::adapter(NavMeshError::InvalidAreaCost(
+                NavAreaId(area),
+            )));
+        }
+        *slot = cost;
     }
     let mut seen = BTreeSet::new();
     for path in &recipe.scenes {
@@ -156,9 +185,15 @@ pub fn bake_recipe_with_scene_overrides(
                     .map_err(ImportError::adapter)?,
                 ),
             };
-            let expanded =
-                expand_prefabs_for_editor(&scene, schemas, |id| read_prefab(context, id))
-                    .map_err(ImportError::adapter)?;
+            let mut load_failure = None;
+            let expanded = expand_prefabs_for_editor(&scene, schemas, |id| {
+                read_prefab(context, id).map_err(|error| {
+                    let message = error.to_string();
+                    load_failure = Some(error);
+                    message
+                })
+            })
+            .map_err(|error| load_failure.unwrap_or_else(|| ImportError::adapter(error)))?;
             if let Some(edit) = expanded.deferred_overrides.iter().find(|edit| {
                 matches!(
                     edit.component.as_str(),
@@ -179,12 +214,25 @@ pub fn bake_recipe_with_scene_overrides(
         }
         .map_err(ImportError::adapter)?;
     }
-    geometry.bake(recipe.settings).map_err(ImportError::adapter)
+    geometry
+        .bake_with_navigation(
+            recipe.settings,
+            &recipe.regions,
+            area_costs,
+            recipe
+                .off_mesh_links
+                .into_iter()
+                .map(LinkDeclaration::from)
+                .collect(),
+        )
+        .map_err(ImportError::adapter)
 }
 
 fn validate_scene_path(path: &str) -> Result<(), ImportError> {
     VfsAssetPath::new(path)
-        .and_then(|_| AssetPath::new(path).map_err(io::Error::other))
+        .and_then(|_| {
+            AssetPath::new(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        })
         .map(|_| ())
         .map_err(|source| ImportError::ResolveDependency {
             path: path.to_owned(),
@@ -240,6 +288,53 @@ struct Recipe {
     scenes: Vec<String>,
     #[serde(default)]
     geometry: Vec<Source>,
+    #[serde(default)]
+    area_costs: BTreeMap<u8, f32>,
+    #[serde(default)]
+    regions: Vec<NavRegion>,
+    #[serde(default)]
+    off_mesh_links: Vec<OffMeshLinkSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OffMeshLinkSource {
+    start: [f32; 3],
+    end: [f32; 3],
+    #[serde(default)]
+    bidirectional: bool,
+    #[serde(default = "default_link_cost")]
+    cost_multiplier: f32,
+    #[serde(default)]
+    area: u8,
+    #[serde(default)]
+    tag: u32,
+    #[serde(default = "default_link_snap_distance")]
+    max_snap_distance: f32,
+}
+
+impl From<OffMeshLinkSource> for LinkDeclaration {
+    fn from(source: OffMeshLinkSource) -> Self {
+        Self {
+            link: OffMeshLink3d {
+                start: Vec3::from_array(source.start),
+                end: Vec3::from_array(source.end),
+                bidirectional: source.bidirectional,
+                cost_multiplier: source.cost_multiplier,
+                area: NavAreaId(source.area),
+                tag: source.tag,
+            },
+            max_snap_distance: source.max_snap_distance,
+        }
+    }
+}
+
+fn default_link_cost() -> f32 {
+    1.0
+}
+
+fn default_link_snap_distance() -> f32 {
+    0.5
 }
 
 #[derive(Deserialize)]

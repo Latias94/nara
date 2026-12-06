@@ -1,0 +1,682 @@
+#![cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+
+use std::{fs, path::Path};
+
+use nara_core::{Vec2, Vec3, vfs::AssetPath};
+use nara_physics2d::{RigidBody2d, Sensor2d};
+#[cfg(feature = "delivery")]
+use nara_project::workflow::inspect::{SpatialNavRaycast, SpatialReachability};
+use nara_project::workflow::{
+    SCHEMA_CACHE_PATH, builtin_subsystem_schemas,
+    inspect::{
+        SpatialQueryResult, SpatialQuerySpec, SpatialUnknownReason, inspect_schema_example,
+        inspect_spatial_digest, inspect_spatial_query, load_spatial_query_spec,
+        verify_static_spatial,
+    },
+};
+use nara_reflect::{
+    ComponentFieldId, ComponentFieldPath, ComponentFieldPathSegment, ComponentFieldSchema,
+    ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
+    ComponentValueKind, PackedU16,
+};
+use nara_scene::{
+    authoring::{
+        AuthoringSpatialSnapshot, PrefabInstance, SceneAsset, SceneDocument, SceneEntity,
+        builtin_component_schemas, prefab::expand_prefabs_for_editor,
+    },
+    components::{Collider3dSource, ColliderSource, RigidBody3dSource, TilemapSource},
+    spatial::{Transform2d, Transform3d},
+};
+use serde_json::json;
+
+const SCENE: &str = "f2ccaa32-2020-7000-8000-000000000001";
+const DOCUMENT: &str = "f2ccaa32-2020-7000-8000-000000000002";
+const PREFAB: &str = "f2ccaa32-2020-7000-8000-000000000003";
+const AUX: &str = "f2ccaa32-2020-7000-8000-000000000004";
+const SCENE_FILE: &str = "room.scene.ron";
+
+fn project(root: &Path) {
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Spatial fixture'\nversion = '1.0.0'\n",
+    )
+    .unwrap();
+}
+
+fn asset(root: &Path, name: &str, id: &str, importer: &str, contents: &str) {
+    let files = root.join("assets");
+    fs::write(files.join(name), contents).unwrap();
+    fs::write(
+        files.join(format!("{name}.meta")),
+        format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#,),
+    )
+    .unwrap();
+}
+
+fn schemas() -> ComponentSchemaCatalog {
+    let mut schemas = builtin_component_schemas().unwrap();
+    schemas.extend(builtin_subsystem_schemas().unwrap());
+    ComponentSchemaCatalog::from_components(schemas).unwrap()
+}
+
+fn entity(number: u32, name: &str) -> SceneEntity {
+    SceneEntity::new(
+        format!("f2ccaa32-2020-7000-8000-{number:012x}")
+            .parse()
+            .unwrap(),
+        name,
+    )
+}
+
+fn query(root: &Path, spec: serde_json::Value) -> SpatialQueryResult {
+    let spec = serde_json::from_value(spec).unwrap();
+    let report = inspect_spatial_query(root, None, &spec).unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    report.result
+}
+
+#[test]
+fn digest_and_query_share_document_revisions_and_prefab_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let schemas = schemas();
+    let mut parent = entity(10, "Parent");
+    parent
+        .set(&Transform3d::from_translation(Vec3::X * 5.0))
+        .unwrap();
+    let mut mount = entity(11, "Mount");
+    mount.parent = Some(parent.id);
+    mount.prefab = Some(PrefabInstance::new(PREFAB.parse().unwrap()));
+    let mut distant = entity(12, "Distant collider");
+    distant
+        .set(&Transform3d::from_translation(Vec3::X * 50.0))
+        .unwrap();
+    distant.set(&Collider3dSource::default()).unwrap();
+    let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
+    source.assets.insert(
+        "mount".into(),
+        SceneAsset {
+            id: PREFAB.parse().unwrap(),
+            hint: AssetPath::new("mount.prefab.ron").unwrap(),
+        },
+    );
+    source.entities = vec![distant.clone(), mount.clone(), parent.clone()];
+    let source_text = source.to_ron_with(schemas.components()).unwrap();
+    asset(root, SCENE_FILE, SCENE, "nara.scene", &source_text);
+    let mut prefab_root = entity(20, "Prefab root");
+    prefab_root
+        .set(&Transform3d::from_translation(Vec3::X))
+        .unwrap();
+    let mut local_child = entity(21, "Prefab collider");
+    local_child.parent = Some(prefab_root.id);
+    local_child
+        .set(&Transform3d::from_translation(Vec3::X * 2.0))
+        .unwrap();
+    local_child.set(&Collider3dSource::default()).unwrap();
+    let mut prefab = SceneDocument::new(PREFAB.parse().unwrap());
+    prefab.entities = vec![local_child.clone(), prefab_root];
+    let prefab_text = prefab
+        .to_ron_for_path(Path::new("mount.prefab.ron"), schemas.components())
+        .unwrap();
+    asset(
+        root,
+        "mount.prefab.ron",
+        PREFAB,
+        "nara.prefab",
+        &prefab_text,
+    );
+    fs::write(root.join("assets/unrelated.bin"), b"no sidecar").unwrap();
+
+    let source = SceneDocument::parse_with(&source_text, schemas.components()).unwrap();
+    let prefab = SceneDocument::parse_with(&prefab_text, schemas.components()).unwrap();
+    let expansion =
+        expand_prefabs_for_editor(&source, &schemas, |_| Ok::<_, String>(prefab.clone())).unwrap();
+    let canonical = AuthoringSpatialSnapshot::from_expanded_with_source(
+        source.id, &expansion, &source, &schemas,
+    );
+    let child_id = expansion
+        .resolve_target(mount.id, &[local_child.id])
+        .unwrap()
+        .id;
+    let report = inspect_spatial_digest(root, None).unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    assert_eq!(report.document_id, source.id);
+    assert_eq!(report.scene_rev, canonical.base_scene_rev);
+    assert_eq!(
+        report.spatial_read_revs,
+        canonical.spatial_read_revs(canonical.entities.iter().map(|entity| entity.entity))
+    );
+    assert_eq!(report.entities.len(), canonical.entities.len());
+    for (row, expected) in report.entities.iter().zip(&canonical.entities) {
+        assert_eq!(&row.spatial, expected);
+    }
+    let digest = serde_json::to_value(&report).unwrap();
+    assert_eq!(digest["coord_system"], "right_handed_y_up");
+    assert_eq!(digest["unit_scale_meters"], 1.0);
+    let collider = report
+        .entities
+        .iter()
+        .find(|row| row.spatial.entity == child_id)
+        .unwrap();
+    assert_eq!(
+        collider.prefab_child_path.as_deref(),
+        Some(&[local_child.id][..])
+    );
+    assert_eq!(collider.spatial.prefab_asset.unwrap().to_string(), PREFAB);
+    assert_eq!(
+        collider.spatial.world_transform_3d.unwrap().translation,
+        Vec3::X * 8.0
+    );
+    assert_eq!(
+        collider.bounds_hint_3d.as_ref().unwrap().min,
+        [7.5, -0.5, -0.5]
+    );
+    assert_eq!(
+        digest,
+        serde_json::to_value(inspect_spatial_digest(root, Some(SCENE)).unwrap()).unwrap()
+    );
+
+    let spec = SpatialQuerySpec::Raycast3d {
+        origin: [8.0, 4.0, 0.0],
+        direction: [0.0, -4.0, 0.0],
+        max_distance: 10.0,
+        exclude_entity: None,
+    };
+    let query = inspect_spatial_query(root, Some(SCENE_FILE), &spec).unwrap();
+    assert!(query.ok, "{:?}", query.diagnostics);
+    assert_eq!(query.scene_rev, report.scene_rev);
+    assert_eq!(
+        query.spatial_read_revs,
+        canonical.spatial_read_revs([child_id, distant.id])
+    );
+    let SpatialQueryResult::Raycast3d { hit: Some(hit) } = query.result else {
+        panic!("expected a collider hit");
+    };
+    assert_eq!(hit.entity, child_id);
+    assert!((hit.distance - 3.5).abs() < 0.0001);
+    assert_eq!(hit.normal, [0.0, 1.0, 0.0]);
+    assert_eq!(
+        fs::read_to_string(root.join("assets").join(SCENE_FILE)).unwrap(),
+        source_text
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("assets/mount.prefab.ron")).unwrap(),
+        prefab_text
+    );
+    assert!(!root.join("assets/unrelated.bin.meta").exists());
+    assert!(!root.join(".nara").exists());
+
+    fs::remove_file(root.join("assets/mount.prefab.ron")).unwrap();
+    let digest = inspect_spatial_digest(root, Some(SCENE)).unwrap();
+    assert!(!digest.ok);
+    assert!(!digest.unresolved_prefabs.is_empty());
+    let query = inspect_spatial_query(root, Some(SCENE), &spec).unwrap();
+    assert!(!query.ok);
+    assert!(matches!(
+        query.result,
+        SpatialQueryResult::Unknown {
+            reason: SpatialUnknownReason::IncompleteStaticGeometry
+        }
+    ));
+    let verification = verify_static_spatial(root, Some(SCENE)).unwrap();
+    assert_eq!(verification.verified_scene_rev, None);
+    assert_eq!(verification.floating_count, None);
+    assert_eq!(verification.penetration_count, None);
+}
+
+#[test]
+fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let tileset = "floor.tileset.ron";
+    asset(
+        root,
+        tileset,
+        AUX,
+        "nara.tileset",
+        &format!(
+            r#"TileSet(image: "{PREFAB}", layout: (tile_size: (1.0, 1.0), columns: 1, rows: 1), tiles: [(solid: true)])"#,
+        ),
+    );
+    let mut map = entity(30, "Floor tiles");
+    map.set(&TilemapSource {
+        tileset: AUX.parse().unwrap(),
+        tile_size: Vec2::ONE,
+        width: 3,
+        height: 1,
+        origin_x: 0,
+        origin_y: -1,
+        layer: 0,
+        cells: PackedU16(vec![1, 0, 1]),
+    })
+    .unwrap();
+    let mut second_floor = entity(31, "Solid floor");
+    second_floor.set(&Transform2d::from_xy(0.5, -0.25)).unwrap();
+    second_floor
+        .set(&ColliderSource {
+            half_extents: Vec2::new(0.5, 0.25),
+            radius: None,
+        })
+        .unwrap();
+    let mut sensor = entity(32, "Sensor floor");
+    sensor.set(&Transform2d::from_xy(1.5, 1.5)).unwrap();
+    sensor
+        .set(&ColliderSource {
+            half_extents: Vec2::new(0.25, 0.25),
+            radius: None,
+        })
+        .unwrap();
+    sensor.set(&Sensor2d).unwrap();
+    let circle = ColliderSource {
+        radius: Some(0.25),
+        ..Default::default()
+    };
+    let mut intersecting = entity(33, "Intersecting body");
+    intersecting.set(&Transform2d::from_xy(0.5, 0.24)).unwrap();
+    intersecting.set(&RigidBody2d::Dynamic).unwrap();
+    intersecting.set(&circle).unwrap();
+    let mut floating = entity(34, "Floating body");
+    floating.set(&Transform2d::from_xy(1.5, 2.0)).unwrap();
+    floating.set(&RigidBody2d::Dynamic).unwrap();
+    floating.set(&circle).unwrap();
+    let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
+    source.entities = vec![
+        floating.clone(),
+        map.clone(),
+        second_floor.clone(),
+        sensor,
+        intersecting.clone(),
+    ];
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &source.to_ron_with(schemas().components()).unwrap(),
+    );
+
+    let result = query(
+        root,
+        json!({ "kind": "overlap_2d", "entity": intersecting.id }),
+    );
+    let SpatialQueryResult::Overlap2d { contacts } = result else {
+        panic!("expected known overlap");
+    };
+    assert_eq!(
+        contacts.iter().map(|hit| hit.entity).collect::<Vec<_>>(),
+        [map.id, second_floor.id]
+    );
+    for hit in contacts {
+        assert!((hit.penetration_depth - 0.01).abs() < 0.0001);
+        assert!((hit.surface_clearance + 0.01).abs() < 0.0001);
+        assert!(hit.normal[1] > 0.999);
+    }
+    let clear = query(
+        root,
+        json!({ "kind": "raycast_2d", "origin": [1.5, 4.0], "direction": [0.0, -1.0], "max_distance": 10.0 }),
+    );
+    assert!(matches!(clear, SpatialQueryResult::Raycast2d { hit: None }));
+    let report = verify_static_spatial(root, None).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.floating_count, Some(1));
+    assert_eq!(report.penetration_count, Some(1));
+    assert!(report.diagnostics.iter().any(|item| item.code == "nara.spatial.floating" && item.entity_id == Some(floating.id)));
+    let digest = inspect_spatial_digest(root, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(digest.coord_system).unwrap(),
+        "right_handed_xy"
+    );
+    assert_eq!(
+        report.verified_scene_rev.as_deref(),
+        Some(digest.scene_rev.as_str())
+    );
+
+    fs::remove_file(root.join("assets").join(tileset)).unwrap();
+    let result = query(
+        root,
+        json!({ "kind": "overlap_2d", "entity": intersecting.id }),
+    );
+    assert!(matches!(
+        result,
+        SpatialQueryResult::Unknown {
+            reason: SpatialUnknownReason::IncompleteStaticGeometry
+        }
+    ));
+    let report = verify_static_spatial(root, None).unwrap();
+    assert_eq!(report.floating_count, None);
+    assert_eq!(report.penetration_count, None);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "nara.spatial.placement_unknown")
+    );
+}
+
+#[test]
+fn solid_queries_report_surface_clearance_and_penetration_in_meters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let mut floor = entity(40, "Floor");
+    floor
+        .set(&Collider3dSource {
+            half_extents: Vec3::new(3.0, 0.5, 3.0),
+            ..Default::default()
+        })
+        .unwrap();
+    let body = |id, translation| {
+        let mut row = entity(id, "Sphere");
+        row.set(&Transform3d::from_translation(translation))
+            .unwrap();
+        row.set(&Collider3dSource {
+            shape: "sphere".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        row.set(&RigidBody3dSource {
+            mode: "dynamic".into(),
+        })
+        .unwrap();
+        row
+    };
+    let supported = body(41, Vec3::new(-1.0, 1.02, 0.0));
+    let intersecting = body(42, Vec3::new(1.0, 0.9, 0.0));
+    let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
+    let floor_id = floor.id;
+    let supported_id = supported.id;
+    let intersecting_id = intersecting.id;
+    source.entities = vec![supported, intersecting, floor];
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &source.to_ron_with(schemas().components()).unwrap(),
+    );
+
+    for (id, expected) in [(supported_id, 0.02), (intersecting_id, -0.1)] {
+        let result = query(
+            root,
+            json!({ "kind": "clearance_3d", "entity": id, "max_distance": 0.05 }),
+        );
+        let SpatialQueryResult::Clearance3d {
+            contact: Some(contact),
+        } = result
+        else {
+            panic!("expected the floor contact");
+        };
+        assert_eq!(contact.entity, floor_id);
+        assert!((contact.surface_clearance - expected).abs() < 0.0001);
+        assert!((contact.penetration_depth - (-expected).max(0.0)).abs() < 0.0001);
+        assert!(contact.normal[1] > 0.999);
+    }
+    let verification = verify_static_spatial(root, None).unwrap();
+    assert_eq!(verification.floating_count, Some(0));
+    assert_eq!(verification.penetration_count, Some(1));
+}
+
+#[test]
+fn schema_examples_are_canonical_for_builtin_and_cached_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let cached = ComponentSchema::new(
+        ComponentTypeId::new("fixture.Route"),
+        "Route",
+        ComponentSchemaVersion::ONE,
+    )
+    .with_fields([ComponentFieldSchema::required(
+        ComponentFieldId::new("mode"),
+        "Mode",
+        ComponentFieldPath::from_fields(["mode"]),
+        ComponentValueKind::String,
+    )
+    .with_choices(["walk", "fly"])]);
+    let tuple = ComponentSchema::new(
+        ComponentTypeId::new("fixture.Pair"),
+        "Pair",
+        ComponentSchemaVersion::ONE,
+    )
+    .with_fields([
+        ComponentFieldSchema::optional(
+            ComponentFieldId::new("first"),
+            "First",
+            ComponentFieldPath::new([ComponentFieldPathSegment::index(0)]),
+            ComponentValueKind::Bool,
+        ),
+        ComponentFieldSchema::required(
+            ComponentFieldId::new("second"),
+            "Second",
+            ComponentFieldPath::new([ComponentFieldPathSegment::index(1)]),
+            ComponentValueKind::U64,
+        ),
+    ]);
+    let cache = root.join(SCHEMA_CACHE_PATH);
+    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::write(
+        &cache,
+        ComponentSchemaCatalog::from_components([cached.clone(), tuple.clone()])
+            .unwrap()
+            .to_json_string()
+            .unwrap(),
+    )
+    .unwrap();
+
+    for schema in schemas().components().iter().chain([&cached, &tuple]) {
+        let stable_id = schema.id().as_str();
+        let report = inspect_schema_example(root, stable_id).unwrap();
+        assert!(report.ok, "{stable_id}: {:?}", report.diagnostics);
+        let ron = report.example_ron.unwrap();
+        let schema = std::slice::from_ref(schema);
+        let parsed = SceneDocument::parse_with(&ron, schema).unwrap();
+        assert_eq!(parsed.to_ron_with(schema).unwrap(), ron);
+        assert_eq!(
+            inspect_schema_example(root, stable_id)
+                .unwrap()
+                .example_ron
+                .as_deref(),
+            Some(ron.as_str())
+        );
+    }
+}
+
+#[test]
+fn query_loader_accepts_explicit_files_and_bounds_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let outside = dir.path().join("standalone.json");
+    let payload = r#"{"kind":"raycast_2d","origin":[0,1],"direction":[0,-1],"max_distance":10}"#;
+    fs::write(&outside, payload).unwrap();
+    fs::write(project.join("query.json"), payload).unwrap();
+    for input in [payload, "./query.json", outside.to_str().unwrap()] {
+        assert!(matches!(
+            load_spatial_query_spec(&project, input).unwrap(),
+            SpatialQuerySpec::Raycast2d { .. }
+        ));
+    }
+    assert!(load_spatial_query_spec(&project, "../standalone.json").is_err());
+    assert!(load_spatial_query_spec(&project, project.to_str().unwrap()).is_err());
+    fs::write(&outside, vec![b' '; 64 * 1024 + 1]).unwrap();
+    let large = load_spatial_query_spec(&project, outside.to_str().unwrap()).unwrap_err();
+    assert_eq!(large.diagnostics()[0].code, "nara.spatial.query_too_large");
+    let invalid =
+        load_spatial_query_spec(&project, &payload.replace("[0,-1]", "[0,0]")).unwrap_err();
+    assert_eq!(invalid.diagnostics()[0].code, "nara.spatial.invalid_query");
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &SceneDocument::new(DOCUMENT.parse().unwrap())
+            .to_ron()
+            .unwrap(),
+    );
+    let find = |start: [f32; 3], goal: [f32; 3]| {
+        query(
+            root,
+            json!({ "kind": "nav_reachability", "start": start, "goal": goal }),
+        )
+    };
+    assert!(matches!(
+        find([0.0; 3], [1.0, 0.0, 0.0]),
+        SpatialQueryResult::Unknown {
+            reason: SpatialUnknownReason::NavmeshUnavailable
+        }
+    ));
+    let connected =
+        "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0))])";
+    asset(root, "floor.nav.ron", AUX, "nara.nav-mesh", connected);
+    for (start, goal, expected) in [
+        ([0.0; 3], [1.0, 0.0, 0.0], SpatialReachability::Reachable),
+        ([0.0; 3], [40.0, 0.0, 0.0], SpatialReachability::Partial),
+        ([40.0, 0.0, 0.0], [0.0; 3], SpatialReachability::Unreachable),
+    ] {
+        let SpatialQueryResult::NavReachability { reachability, .. } = find(start, goal) else {
+            panic!("expected a navigation outcome");
+        };
+        assert_eq!(reachability, expected);
+    }
+    let ray = |start: [f32; 3], end: [f32; 3]| {
+        query(
+            root,
+            json!({ "kind": "nav_raycast", "start": start, "end": end }),
+        )
+    };
+    assert!(matches!(
+        ray([0.0; 3], [1.0, 0.0, 0.0]),
+        SpatialQueryResult::NavRaycast {
+            outcome: SpatialNavRaycast::Clear,
+            ..
+        }
+    ));
+    assert!(matches!(
+        ray([0.0; 3], [40.0, 0.0, 0.0]),
+        SpatialQueryResult::NavRaycast {
+            outcome: SpatialNavRaycast::Hit { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        ray([40.0, 0.0, 0.0], [0.0; 3]),
+        SpatialQueryResult::NavRaycast {
+            outcome: SpatialNavRaycast::NoSurface,
+            ..
+        }
+    ));
+    let spec = serde_json::from_value(json!({
+        "kind": "nav_reachability", "start": [0.0, 0.0, 0.0], "goal": [1.0, 0.0, 0.0]
+    }))
+    .unwrap();
+    let before = inspect_spatial_query(root, None, &spec).unwrap();
+    let verified = verify_static_spatial(root, None).unwrap();
+    let id = AUX.parse().unwrap();
+    assert_eq!(verified.navmesh_reachable, Some(true));
+    assert_eq!(
+        verified.external_asset_digests,
+        before.external_asset_digests
+    );
+    assert_eq!(
+        before.external_asset_digests[&id],
+        blake3::hash(connected.as_bytes()).to_hex().as_str()
+    );
+
+    let islands = "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])";
+    fs::write(root.join("assets/floor.nav.ron"), islands).unwrap();
+    let report = verify_static_spatial(root, None).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.navmesh_reachable, Some(false));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "nara.spatial.navmesh_unreachable")
+    );
+    let after = inspect_spatial_query(root, None, &spec).unwrap();
+    assert_eq!(before.scene_rev, after.scene_rev);
+    assert_eq!(before.spatial_read_revs, after.spatial_read_revs);
+    assert_eq!(verified.verified_scene_rev, report.verified_scene_rev);
+    assert_eq!(report.external_asset_digests, after.external_asset_digests);
+    assert_eq!(
+        after.external_asset_digests[&id],
+        blake3::hash(islands.as_bytes()).to_hex().as_str()
+    );
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
+    use nara_asset::AssetProductRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let id = AUX.parse().unwrap();
+    let mut collider = entity(50, "Collision mesh");
+    collider
+        .set(&Collider3dSource {
+            shape: "mesh_trimesh".into(),
+            mesh: AssetProductRef::named(id, "mesh:obj:0:0"),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    scene.entities.push(collider);
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &scene.to_ron().unwrap(),
+    );
+    let mesh = "v 0 0 0\nv 0 0 2\nv 2 0 0\nf 1 2 3\n";
+    asset(root, "floor.obj", AUX, "nara.baozi", mesh);
+    let spec = SpatialQuerySpec::Raycast3d {
+        origin: [0.5, 4.0, 0.5],
+        direction: [0.0, -1.0, 0.0],
+        max_distance: 10.0,
+        exclude_entity: None,
+    };
+    let inspect = |distance, source: &str| {
+        let query = inspect_spatial_query(root, None, &spec).unwrap();
+        assert!(query.ok, "{:?}", query.diagnostics);
+        let SpatialQueryResult::Raycast3d { hit: Some(hit) } = &query.result else {
+            panic!("expected a mesh hit: {:?}", query.result);
+        };
+        assert_eq!(hit.distance, distance);
+        assert_eq!(
+            query.external_asset_digests[&id],
+            blake3::hash(source.as_bytes()).to_hex().as_str()
+        );
+        let verify = verify_static_spatial(root, None).unwrap();
+        assert!(verify.ok, "{:?}", verify.diagnostics);
+        assert_eq!(query.external_asset_digests, verify.external_asset_digests);
+        assert_eq!(
+            verify.verified_scene_rev.as_deref(),
+            Some(query.scene_rev.as_str())
+        );
+        query
+    };
+    let before = inspect(4.0, mesh);
+    let edited = "v 0 1 0\nv 0 1 2\nv 2 1 0\nf 1 2 3\n";
+    fs::write(root.join("assets/floor.obj"), edited).unwrap();
+    let after = inspect(3.0, edited);
+    assert_eq!(before.scene_rev, after.scene_rev);
+    assert_eq!(before.spatial_read_revs, after.spatial_read_revs);
+    assert_ne!(before.external_asset_digests, after.external_asset_digests);
+}

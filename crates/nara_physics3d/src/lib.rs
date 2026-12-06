@@ -18,6 +18,7 @@ mod joint;
 mod motor;
 mod query;
 mod simulation;
+pub mod stateless;
 
 use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
 use nara_app::{

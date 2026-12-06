@@ -1,10 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
+
+#[cfg(feature = "cook")]
+use std::io::Write as _;
 
 use nara_core::{
     identity::try_uuid_v7,
@@ -16,6 +18,11 @@ use crate::{
     ProjectAssetDatabase, RAW_IMPORTER, StableAssetId, SuffixClassification,
     source::{ReadMetaError, read_meta},
 };
+
+#[cfg(feature = "cook")]
+use crate::source::SourceDirectory as RepairDirectory;
+#[cfg(not(feature = "cook"))]
+use repair_directory::RepairDirectory;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AssetScanMode {
@@ -105,6 +112,10 @@ impl ProjectAssetDatabase {
         let project_root = project_root.as_ref();
         let source = DirAssetSource::new(project_root)
             .map_err(|error| io_error("open project directory", project_root, error))?;
+        let mut repair_root = (mode == AssetScanMode::Discover)
+            .then(|| RepairDirectory::open_root(source.root()))
+            .transpose()
+            .map_err(|error| io_error("open project directory", project_root, error))?;
         let files = inventory(&source, roots, Err)?.files;
         let mut database = Self::default();
         let mut missing = Vec::new();
@@ -120,12 +131,12 @@ impl ProjectAssetDatabase {
             }
         }
 
-        if mode == AssetScanMode::ReadOnly {
+        let Some(ref mut repair_root) = repair_root else {
             return match missing.into_iter().next() {
                 Some((path, _)) => Err(AssetScanError::MissingSidecar { path }),
                 None => Ok(database),
             };
-        }
+        };
 
         let discoveries = missing
             .into_iter()
@@ -145,7 +156,14 @@ impl ProjectAssetDatabase {
             })
             .collect::<Result<Vec<_>, _>>()?;
         for (path, sidecar, importer) in discoveries {
-            discover_sidecar(&source, &mut database, path, &sidecar, importer)?;
+            discover_sidecar(
+                &source,
+                repair_root,
+                &mut database,
+                path,
+                &sidecar,
+                importer,
+            )?;
         }
         Ok(database)
     }
@@ -380,17 +398,31 @@ fn scan_root(source: &DirAssetSource, root: &AssetSourcePath) -> Result<bool, As
 
 fn discover_sidecar(
     source: &DirAssetSource,
+    repair_root: &mut RepairDirectory,
     database: &mut ProjectAssetDatabase,
     path: AssetSourcePath,
     sidecar: &VfsPath,
     importer: &str,
 ) -> Result<(), AssetScanError> {
     let asset = native_path(source, path.as_str());
-    let metadata = fs::symlink_metadata(&asset)
-        .map_err(|error| io_error("inspect asset before creating its sidecar", &asset, error))?;
-    if !is_regular_file(&metadata) {
-        return Err(invalid_entry(asset, "expected a regular asset file"));
+    let (directory, name) = path
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()));
+    let sidecar_name = sidecar.as_str().rsplit('/').next().unwrap_or_default();
+    let verify_error = |error| io_error("inspect asset before creating its sidecar", &asset, error);
+    let mut parent = None;
+    for component in directory.split_terminator('/') {
+        parent = Some(
+            parent
+                .as_ref()
+                .unwrap_or(&*repair_root)
+                .open_dir(component)
+                .map_err(verify_error)?,
+        );
     }
+    let parent = parent.as_mut().unwrap_or(repair_root);
+    parent.open_file(name).map_err(verify_error)?;
 
     let target = native_path(source, sidecar.as_str());
     let id = try_uuid_v7()
@@ -400,46 +432,441 @@ fn discover_sidecar(
         .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;
     let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
     database.validate_insert(&proposed)?;
-    if publish_sidecar(&target, meta.as_ron().as_bytes())? {
-        database.insert(proposed)?;
-    } else {
-        let exact = match (target.parent(), target.file_name()) {
-            (Some(parent), Some(name)) => find_exact_entry(parent, name)?.is_some(),
-            _ => false,
-        };
-        if !exact {
-            return Err(invalid_entry(
-                target,
-                "concurrent sidecar did not have the exact expected spelling",
-            ));
+    match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes()) {
+        Ok(()) => database.insert(proposed)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let winner = open_concurrent_sidecar(parent, sidecar_name)
+                .map_err(|error| io_error("open concurrent sidecar", &target, error))?
+                .ok_or_else(|| {
+                    invalid_entry(
+                        &target,
+                        "concurrent sidecar did not have the exact expected spelling",
+                    )
+                })?;
+            database.insert(AssetRecord::from_meta(
+                path,
+                read_sidecar_file(winner, sidecar, &target)?,
+            ))?;
         }
-        database.insert(AssetRecord::from_meta(path, read_sidecar(source, sidecar)?))?;
+        Err(error) => return Err(io_error("create asset sidecar", target, error)),
     }
     Ok(())
 }
 
-fn publish_sidecar(target: &Path, bytes: &[u8]) -> Result<bool, AssetScanError> {
-    fn publish(target: &Path, bytes: &[u8]) -> io::Result<bool> {
-        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        if fs::canonicalize(parent)? != parent {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "sidecar parent no longer matches the scanned directory",
-            ));
+#[cfg(feature = "cook")]
+fn publish_sidecar(parent: &RepairDirectory, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut staged = parent.stage_file(false)?;
+    staged.file().write_all(bytes)?;
+    staged.file().sync_all()?;
+    staged.publish(name, false)
+}
+
+#[cfg(feature = "cook")]
+fn open_concurrent_sidecar(
+    parent: &mut RepairDirectory,
+    name: &str,
+) -> io::Result<Option<fs::File>> {
+    parent
+        .read_dir()?
+        .iter()
+        .any(|entry| entry.name == name)
+        .then(|| parent.open_file(name))
+        .transpose()
+}
+
+#[cfg(not(feature = "cook"))]
+use repair_directory::{open_concurrent_sidecar, publish_sidecar};
+
+// Discovery is also available in authoring-only builds, where SourceDirectory's staging API
+// is feature-gated. Keep the same directory-relative, no-replace publication in those builds.
+#[cfg(all(not(feature = "cook"), unix))]
+mod repair_directory {
+    use std::{
+        fs::File,
+        io::{self, Write},
+        path::Path,
+    };
+
+    use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, linkat, open, openat, statat, unlinkat};
+
+    const READ: OFlags = OFlags::RDONLY
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK);
+
+    pub(super) struct RepairDirectory(File);
+
+    impl RepairDirectory {
+        pub(super) fn open_root(path: &Path) -> io::Result<Self> {
+            Ok(Self(
+                open(path, READ | OFlags::DIRECTORY, Mode::empty())?.into(),
+            ))
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".nara-meta-")
-            .tempfile_in(parent)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        match temporary.persist_noclobber(target) {
-            Ok(_) => Ok(true),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error.error),
+
+        pub(super) fn open_dir(&self, name: &str) -> io::Result<Self> {
+            Ok(Self(
+                openat(&self.0, name, READ | OFlags::DIRECTORY, Mode::empty())?.into(),
+            ))
+        }
+
+        pub(super) fn open_file(&self, name: &str) -> io::Result<File> {
+            let file = File::from(openat(&self.0, name, READ, Mode::empty())?);
+            if !file.metadata()?.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(file)
         }
     }
 
-    publish(target, bytes).map_err(|error| io_error("create asset sidecar", target, error))
+    pub(super) fn open_concurrent_sidecar(
+        parent: &mut RepairDirectory,
+        name: &str,
+    ) -> io::Result<Option<File>> {
+        for entry in Dir::read_from(&parent.0)? {
+            if entry?.file_name().to_bytes() == name.as_bytes() {
+                return parent.open_file(name).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    struct Stage<'a> {
+        parent: &'a File,
+        file: File,
+        name: String,
+    }
+
+    impl Stage<'_> {
+        fn verify_name(&self) -> io::Result<()> {
+            let opened = fstat(&self.file)?;
+            let named = statat(self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Stage<'_> {
+        fn drop(&mut self) {
+            if self.verify_name().is_ok() {
+                let _ = unlinkat(self.parent, self.name.as_str(), AtFlags::empty());
+            }
+        }
+    }
+
+    pub(super) fn publish_sidecar(
+        parent: &RepairDirectory,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let (file, staging) = super::create_sidecar_stage(|name| {
+            Ok(openat(
+                &parent.0,
+                name,
+                READ | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            )?
+            .into())
+        })?;
+        let mut stage = Stage {
+            parent: &parent.0,
+            file,
+            name: staging,
+        };
+        stage.file.write_all(bytes)?;
+        stage.file.sync_all()?;
+        stage.verify_name()?;
+        Ok(linkat(
+            stage.parent,
+            stage.name.as_str(),
+            stage.parent,
+            name,
+            AtFlags::empty(),
+        )?)
+    }
+}
+
+#[cfg(all(not(feature = "cook"), windows))]
+mod repair_directory {
+    use std::{
+        fs::{File, OpenOptions},
+        io::{self, Write},
+        mem::{offset_of, size_of},
+        os::windows::{
+            fs::OpenOptionsExt as _,
+            io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle},
+        },
+        path::Path,
+        ptr,
+    };
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+                FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+                FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfoEx, GetFileType,
+                GetFinalPathNameByHandleW, SetFileInformationByHandle, VOLUME_NAME_NONE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+
+    const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    enum Entry {
+        Directory,
+        File,
+        Stage,
+    }
+
+    pub(super) struct RepairDirectory(File);
+
+    impl RepairDirectory {
+        pub(super) fn open_root(path: &Path) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .access_mode(FILE_GENERIC_READ)
+                .share_mode(SHARE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            check_type(&file, true)?;
+            Ok(Self(file))
+        }
+
+        pub(super) fn open_dir(&self, name: &str) -> io::Result<Self> {
+            open_child(&self.0, name, Entry::Directory).map(Self)
+        }
+
+        pub(super) fn open_file(&self, name: &str) -> io::Result<File> {
+            open_child(&self.0, name, Entry::File)
+        }
+    }
+
+    fn open_child(parent: &File, name: &str, entry: Entry) -> io::Result<File> {
+        let (kind, access, disposition) = match entry {
+            Entry::Directory => (FILE_DIRECTORY_FILE, FILE_GENERIC_READ, FILE_OPEN),
+            Entry::File => (FILE_NON_DIRECTORY_FILE, FILE_GENERIC_READ, FILE_OPEN),
+            Entry::Stage => (
+                FILE_NON_DIRECTORY_FILE,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+                FILE_CREATE,
+            ),
+        };
+        let mut wide: Vec<_> = name.encode_utf16().collect();
+        let len = u16::try_from(wide.len() * size_of::<u16>())
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let name = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: OBJ_DONT_REPARSE,
+            ..OBJECT_ATTRIBUTES::default()
+        };
+        let mut handle = ptr::null_mut();
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: The parent is live and the synchronous call borrows the validated leaf name and writable outputs.
+        status(unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut result,
+                ptr::null(),
+                0,
+                SHARE,
+                disposition,
+                kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                ptr::null(),
+                0,
+            )
+        })?;
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: A successful open transferred ownership of a new handle to this function.
+        let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+        if !matches!(entry, Entry::Stage) {
+            check_type(&file, matches!(entry, Entry::Directory))?;
+        }
+        Ok(file)
+    }
+
+    fn check_type(file: &File, directory: bool) -> io::Result<()> {
+        let metadata = file.metadata()?;
+        // SAFETY: GetFileType only borrows the live handle.
+        let disk_file = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+        if !disk_file
+            || super::is_link(&metadata)
+            || !(if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            })
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_concurrent_sidecar(
+        parent: &mut RepairDirectory,
+        name: &str,
+    ) -> io::Result<Option<File>> {
+        let file = match parent.open_file(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // SAFETY: A null buffer with capacity zero requests the length. The file remains open.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), ptr::null_mut(), 0, VOLUME_NAME_NONE)
+        };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut path = vec![0; len as usize];
+        // SAFETY: path is writable for len UTF-16 code units and the handle remains live.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                len,
+                VOLUME_NAME_NONE,
+            )
+        };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written >= len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let leaf = path[..written as usize]
+            .rsplit(|&unit| unit == u16::from(b'\\'))
+            .next();
+        Ok(leaf
+            .is_some_and(|leaf| leaf.iter().copied().eq(name.encode_utf16()))
+            .then_some(file))
+    }
+
+    struct Stage {
+        file: File,
+        published: bool,
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if !self.published {
+                let info = FILE_DISPOSITION_INFO_EX {
+                    Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                };
+                // SAFETY: The live stage handle was opened for deletion and info matches its class.
+                unsafe {
+                    SetFileInformationByHandle(
+                        self.file.as_raw_handle(),
+                        FileDispositionInfoEx,
+                        (&raw const info).cast(),
+                        size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                    )
+                };
+            }
+        }
+    }
+
+    pub(super) fn publish_sidecar(
+        parent: &RepairDirectory,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let (file, _) =
+            super::create_sidecar_stage(|name| open_child(&parent.0, name, Entry::Stage))?;
+        let mut stage = Stage {
+            file,
+            published: false,
+        };
+        stage.file.write_all(bytes)?;
+        stage.file.sync_all()?;
+
+        #[repr(C)]
+        struct Rename {
+            flags: u32,
+            root: RawHandle,
+            length: u32,
+            name: [u16; 255],
+        }
+        const _: () =
+            assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
+        let mut rename = Rename {
+            flags: 0,
+            root: parent.0.as_raw_handle(),
+            length: 0,
+            name: [0; 255],
+        };
+        for (index, unit) in name.encode_utf16().enumerate() {
+            *rename
+                .name
+                .get_mut(index)
+                .ok_or(io::ErrorKind::InvalidInput)? = unit;
+            rename.length += size_of::<u16>() as u32;
+        }
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: Both handles and the aligned rename record live through the synchronous call.
+        status(unsafe {
+            NtSetInformationFile(
+                stage.file.as_raw_handle(),
+                &mut result,
+                (&raw const rename).cast(),
+                size_of::<Rename>() as u32,
+                FileRenameInformationEx,
+            )
+        })?;
+        stage.published = true;
+        Ok(())
+    }
+
+    fn status(status: i32) -> io::Result<()> {
+        if status >= 0 {
+            return Ok(());
+        }
+        // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS value.
+        Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ))
+    }
+}
+
+#[cfg(not(feature = "cook"))]
+fn create_sidecar_stage(
+    mut open: impl FnMut(&str) -> io::Result<fs::File>,
+) -> io::Result<(fs::File, String)> {
+    for _ in 0..8 {
+        let id = try_uuid_v7().map_err(io::Error::other)?;
+        let name = format!(".nara-meta-{id}");
+        match open(&name) {
+            Ok(file) => return Ok((file, name)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "could not reserve a unique sidecar staging name",
+    ))
 }
 
 fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, AssetScanError> {
@@ -449,7 +876,16 @@ fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, As
     if !is_regular_file(&metadata) {
         return Err(invalid_entry(native, "expected a regular asset sidecar"));
     }
-    let error = match read_meta(source.open(path).map_err(io)?) {
+    read_sidecar_file(source.open(path).map_err(io)?, path, &native)
+}
+
+fn read_sidecar_file(
+    file: fs::File,
+    path: &VfsPath,
+    native: &Path,
+) -> Result<AssetMeta, AssetScanError> {
+    let io = |error| io_error("read asset sidecar", native, error);
+    let error = match read_meta(file) {
         Ok(meta) => return Ok(meta),
         Err(ReadMetaError::Read(error)) if error.kind() == io::ErrorKind::FileTooLarge => {
             AssetMetaError::TooLarge
@@ -563,9 +999,11 @@ mod tests {
         fs::write(root.path().join(sidecar.as_str()), winner).unwrap();
 
         let source = DirAssetSource::new(root.path()).unwrap();
+        let mut repair_root = RepairDirectory::open_root(source.root()).unwrap();
         let mut database = ProjectAssetDatabase::default();
         discover_sidecar(
             &source,
+            &mut repair_root,
             &mut database,
             path.clone(),
             &sidecar,
@@ -579,5 +1017,28 @@ mod tests {
             winner
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn publication_uses_the_open_directory_after_a_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let scanned = project.join("assets");
+        let moved = root.path().join("original");
+        fs::create_dir_all(&scanned).unwrap();
+        let parent = RepairDirectory::open_root(&project)
+            .unwrap()
+            .open_dir("assets")
+            .unwrap();
+        fs::rename(&scanned, &moved).unwrap();
+        fs::create_dir(&scanned).unwrap();
+
+        publish_sidecar(&parent, "ship.png.meta", b"verified directory").unwrap();
+        assert_eq!(
+            fs::read(moved.join("ship.png.meta")).unwrap(),
+            b"verified directory"
+        );
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&scanned).unwrap().count(), 0);
     }
 }

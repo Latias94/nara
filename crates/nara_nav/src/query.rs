@@ -7,17 +7,21 @@ use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 use crate::{NavMeshAsset, NavMeshError};
 
+mod binding;
 mod corridor;
 mod filter;
 mod funnel;
 mod surface;
 
-use corridor::{ArrivalId, Corridor, TriangleGraph};
+use binding::AssetBinding;
+pub(crate) use binding::refresh_bound_mesh;
+use corridor::{ArrivalId, Corridor, OffMeshLinks};
+pub(crate) use filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost};
 pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
 };
 pub(crate) use surface::Carve;
-pub use surface::NavRaycastHit;
+pub use surface::{NavRaycastHit, NavRaycastOutcome};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +29,7 @@ pub struct NavPath3d {
     points: Vec<Vec3>,
     links: Vec<NavPathLink>,
     triangles: Vec<u32>,
+    surface_generation: Arc<()>,
 }
 
 impl NavPath3d {
@@ -56,12 +61,26 @@ pub struct NavPathResult {
     pub is_partial: bool,
 }
 
+/// Reachability on the selected navigation mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavReachability {
+    /// A complete path to the projected destination.
+    Reachable(NavPath3d),
+    /// The path to the closest reachable point to the requested destination.
+    Partial(NavPath3d),
+    /// A mesh is installed, but no walkable start or route is available for the input.
+    Unreachable,
+    /// No navigation mesh is installed.
+    Unknown,
+}
+
 /// Any-angle navigation over a cooked 3D mesh. Endpoint heights distinguish overlapping floors.
-/// Indexed portals and explicit links connect the surfaces. Runtime area assignments and obstacle
-/// carves belong to this query and leave the cooked asset unchanged.
+/// Indexed portals and explicit links connect the surfaces. The query starts with cooked areas
+/// and links. Runtime edits and obstacle carves belong to the query.
 #[derive(Debug, Default, Resource)]
 pub struct NavMeshQuery {
     surface: Option<SurfaceQuery>,
+    binding: Option<AssetBinding>,
     filter: NavQueryFilter,
     revision: Arc<()>,
     carve_revision: Arc<()>,
@@ -70,8 +89,8 @@ pub struct NavMeshQuery {
 #[derive(Debug)]
 struct SurfaceQuery {
     asset: Arc<NavMeshAsset>,
-    graph: TriangleGraph,
-    surfaces: RTree<SurfaceTriangle>,
+    links: OffMeshLinks,
+    generation: Arc<()>,
     areas: Vec<NavAreaId>,
     carved: Vec<bool>,
     carves: Vec<Carve>,
@@ -79,29 +98,15 @@ struct SurfaceQuery {
 
 impl NavMeshQuery {
     pub fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavMeshError> {
-        let graph = TriangleGraph::new(&asset);
-        let row_count = asset.triangles().len();
-        let surfaces = RTree::bulk_load(
-            (0..row_count as u32)
-                .map(|index| SurfaceTriangle::new(&asset, index))
-                .collect(),
-        );
         Ok(Self {
-            surface: Some(SurfaceQuery {
-                asset,
-                graph,
-                surfaces,
-                areas: vec![NavAreaId::default(); row_count],
-                carved: vec![false; row_count],
-                carves: Vec::new(),
-            }),
+            surface: Some(SurfaceQuery::new(asset)?),
             ..Self::default()
         })
     }
 
     #[must_use]
     pub fn mesh(&self) -> Option<&NavMeshAsset> {
-        self.asset().map(Arc::as_ref)
+        self.surface.as_ref().map(|surface| surface.asset.as_ref())
     }
 
     #[must_use]
@@ -145,19 +150,14 @@ impl NavMeshQuery {
         link: OffMeshLink3d,
         max_snap_distance: f32,
     ) -> Result<OffMeshLinkId, NavQueryError> {
-        if !NavAreaMask::ALL.contains(link.area) {
-            return Err(NavQueryError::InvalidArea(link.area));
-        }
-        if !link.cost_multiplier.is_finite() || link.cost_multiplier <= 0.0 {
-            return Err(NavQueryError::InvalidCost);
-        }
+        link.validate()?;
         let surface = self.surface.as_mut().ok_or(NavQueryError::NoMesh)?;
-        let start = surface.project(link.start, max_snap_distance, |_| Some(true));
-        let end = surface.project(link.end, max_snap_distance, |_| Some(true));
-        let (Some(start), Some(end)) = (start, end) else {
-            return Err(NavQueryError::InvalidLinkEndpoints);
-        };
-        let id = surface.graph.add_link(link, start, end)?;
+        let link = LinkDeclaration {
+            link,
+            max_snap_distance,
+        }
+        .resolve(surface.asset.surface_index())?;
+        let id = surface.links.add_link(link)?;
         self.revision = Arc::new(());
         Ok(id)
     }
@@ -167,7 +167,7 @@ impl NavMeshQuery {
         let removed = self
             .surface
             .as_mut()
-            .is_some_and(|surface| surface.graph.remove_link(id));
+            .is_some_and(|surface| surface.links.remove_link(id));
         if removed {
             self.revision = Arc::new(());
         }
@@ -189,6 +189,8 @@ impl NavMeshQuery {
     ) -> Option<Vec3> {
         let surface = self.surface.as_ref()?;
         surface
+            .asset
+            .surface_index()
             .project(point, max_distance, |id| {
                 surface.walkable(id, filter).then_some(true)
             })
@@ -200,6 +202,41 @@ impl NavMeshQuery {
     pub fn find_path(&self, start: Vec3, goal: Vec3, max_snap_distance: f32) -> Option<NavPath3d> {
         self.find_path_with_options(start, goal, max_snap_distance, &self.filter, false)
             .map(|result| result.path)
+    }
+
+    /// Distinguishes complete and partial paths, an unreachable start, and an absent mesh.
+    #[must_use]
+    pub fn reachability(&self, start: Vec3, goal: Vec3, max_snap_distance: f32) -> NavReachability {
+        self.reachability_with_filter(start, goal, max_snap_distance, &self.filter)
+    }
+
+    #[must_use]
+    pub fn reachability_with_filter(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        max_snap_distance: f32,
+        filter: &NavQueryFilter,
+    ) -> NavReachability {
+        if self.surface.is_none() {
+            return NavReachability::Unknown;
+        }
+        match self.find_path_with_options(start, goal, max_snap_distance, filter, true) {
+            Some(result) if result.is_partial => NavReachability::Partial(result.path),
+            Some(result) => NavReachability::Reachable(result.path),
+            None => NavReachability::Unreachable,
+        }
+    }
+
+    /// Returns the lowest-index walkable triangle inaccessible from `start` under the default
+    /// filter. Follows portals and directed links without building a separate path to each face.
+    /// An excluded or carved start reaches no triangles.
+    pub fn first_unreachable_triangle(&self, start: u32) -> Result<Option<u32>, NavQueryError> {
+        let surface = self.surface.as_ref().ok_or(NavQueryError::NoMesh)?;
+        if start as usize >= surface.areas.len() {
+            return Err(NavQueryError::InvalidTriangle(start));
+        }
+        Ok(surface.first_unreachable_triangle(start, &self.filter))
     }
 
     /// Searches portal midpoints and link anchors by weighted 3D distance, then pulls a
@@ -224,10 +261,11 @@ impl NavMeshQuery {
             return None;
         }
         let preference = |id| Some(surface.walkable(id, filter));
-        let start = surface
+        let index = surface.asset.surface_index();
+        let start = index
             .project(start, max_snap_distance, preference)
             .filter(|start| surface.walkable(start.triangle, filter))?;
-        let snapped_goal = surface
+        let snapped_goal = index
             .project(goal, max_snap_distance, preference)
             .filter(|goal| surface.walkable(goal.triangle, filter));
         let corridor =
@@ -243,8 +281,23 @@ impl NavMeshQuery {
         &self.carve_revision
     }
 
-    pub(crate) fn asset(&self) -> Option<&Arc<NavMeshAsset>> {
-        Some(&self.surface.as_ref()?.asset)
+    /// Checks whether a path belongs to this mesh generation and all its link handles still
+    /// exist. Area filters and carves can change walkability within a mesh generation.
+    #[must_use]
+    pub fn is_path_current(&self, path: &NavPath3d) -> bool {
+        self.surface.as_ref().is_some_and(|surface| {
+            surface.owns_path(path)
+                && path
+                    .links
+                    .iter()
+                    .all(|link| surface.links.link(link.id).is_some())
+        })
+    }
+
+    pub(crate) fn path_uses_current_surface(&self, path: &NavPath3d) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|surface| surface.owns_path(path))
     }
 
     pub(crate) fn route_is_open(
@@ -254,7 +307,11 @@ impl NavMeshQuery {
         position: Vec3,
         filter: &NavQueryFilter,
     ) -> bool {
-        let Some(surface) = self.surface.as_ref() else {
+        let Some(surface) = self
+            .surface
+            .as_ref()
+            .filter(|surface| surface.owns_path(path))
+        else {
             return false;
         };
         let current = surface.vertical_projection(position.as_dvec3(), filter);
@@ -273,60 +330,45 @@ impl NavMeshQuery {
                 .filter(|link| link.start_index + 1 >= next)
                 .all(|marker| {
                     surface
-                        .graph
+                        .links
                         .link(marker.id)
                         .is_some_and(|link| filter.area_mask.contains(link.area))
                 })
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Projection {
     position: DVec3,
     triangle: u32,
 }
 
 impl SurfaceQuery {
+    fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavQueryError> {
+        let mut links = OffMeshLinks::default();
+        for &link in asset.resolved_links() {
+            links.add_link(link)?;
+        }
+        Ok(Self {
+            areas: asset.triangle_areas().to_vec(),
+            carved: vec![false; asset.triangles().len()],
+            carves: Vec::new(),
+            generation: Arc::new(()),
+            asset,
+            links,
+        })
+    }
+
+    fn owns_path(&self, path: &NavPath3d) -> bool {
+        Arc::ptr_eq(&self.generation, &path.surface_generation)
+    }
+
     fn walkable(&self, index: u32, filter: &NavQueryFilter) -> bool {
         !self.carved[index as usize] && filter.area_mask.contains(self.areas[index as usize])
     }
 
     fn triangle(&self, index: u32) -> SurfaceTriangle {
         SurfaceTriangle::new(&self.asset, index)
-    }
-
-    // A preference returns None to skip a face, or a rank for equal-distance projections.
-    fn project(
-        &self,
-        point: Vec3,
-        max_distance: f32,
-        preference: impl Fn(u32) -> Option<bool>,
-    ) -> Option<Projection> {
-        if !point.is_finite() || !max_distance.is_finite() || max_distance < 0.0 {
-            return None;
-        }
-        let point = point.as_dvec3();
-        let mut limit = f64::from(max_distance).powi(2);
-        let mut best = None;
-        for (surface, distance) in self
-            .surfaces
-            .nearest_neighbor_iter_with_distance_2(point.to_array())
-        {
-            if distance > limit {
-                break;
-            }
-            if let Some(preferred) = preference(surface.index) {
-                let rank = (distance, !preferred, surface.index);
-                if best.as_ref().is_none_or(|(current, _)| rank < *current) {
-                    best = Some((rank, surface));
-                    limit = distance;
-                }
-            }
-        }
-        best.map(|(_, surface)| Projection {
-            position: surface.closest(point),
-            triangle: surface.index,
-        })
     }
 
     fn make_path(&self, start: Projection, corridor: Corridor) -> NavPathResult {
@@ -338,11 +380,11 @@ impl SurfaceQuery {
         for arrival in corridor.arrivals {
             match arrival {
                 ArrivalId::Portal(edge) => {
-                    portals.push(corridor::edge(&self.asset, edge));
+                    portals.push(self.asset.edge(edge));
                     triangles.push((edge / 3) as u32);
                 }
                 ArrivalId::Link(key) => {
-                    let (link, from, to) = self.graph.traverse(key);
+                    let (link, from, to) = self.links.traverse(key);
                     points.extend(
                         funnel::pull(&self.asset, &portals, section_start, from.position)
                             .into_iter()
@@ -371,9 +413,85 @@ impl SurfaceQuery {
                 points,
                 links,
                 triangles,
+                surface_generation: Arc::clone(&self.generation),
             },
             is_partial: corridor.is_partial,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkDeclaration {
+    pub(crate) link: OffMeshLink3d,
+    pub(crate) max_snap_distance: f32,
+}
+
+impl LinkDeclaration {
+    pub(crate) fn resolve(self, index: &SurfaceIndex) -> Result<ResolvedLink, NavQueryError> {
+        let snap = |point| {
+            index
+                .project(point, self.max_snap_distance, |_| Some(true))
+                .ok_or(NavQueryError::InvalidLinkEndpoints)
+        };
+        Ok(ResolvedLink {
+            declaration: self,
+            start: snap(self.link.start)?,
+            end: snap(self.link.end)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedLink {
+    pub(crate) declaration: LinkDeclaration,
+    start: Projection,
+    end: Projection,
+}
+
+#[derive(Debug)]
+pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>);
+
+impl SurfaceIndex {
+    pub(crate) fn new(asset: &NavMeshAsset) -> Self {
+        Self(RTree::bulk_load(
+            (0..asset.triangles().len() as u32)
+                .map(|index| SurfaceTriangle::new(asset, index))
+                .collect(),
+        ))
+    }
+
+    // A preference returns None to skip a face, or a rank for equal-distance projections.
+    fn project(
+        &self,
+        point: Vec3,
+        max_distance: f32,
+        preference: impl Fn(u32) -> Option<bool>,
+    ) -> Option<Projection> {
+        if !point.is_finite() || !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        let point = point.as_dvec3();
+        let mut limit = f64::from(max_distance).powi(2);
+        let mut best = None;
+        for (surface, distance) in self
+            .0
+            .nearest_neighbor_iter_with_distance_2(point.to_array())
+        {
+            if distance > limit {
+                break;
+            }
+            if let Some(preferred) = preference(surface.index) {
+                let rank = (distance, !preferred, surface.index);
+                if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                    best = Some((rank, surface));
+                    limit = distance;
+                }
+            }
+        }
+        best.map(|(_, surface)| Projection {
+            position: surface.closest(point),
+            triangle: surface.index,
+        })
     }
 }
 

@@ -1,6 +1,11 @@
-const AREA_COUNT: usize = u64::BITS as usize;
+pub(crate) const AREA_COUNT: usize = u64::BITS as usize;
+pub(crate) const DEFAULT_AREA_COSTS: [f32; AREA_COUNT] = [1.0; AREA_COUNT];
 
-/// A runtime area label in `0..64`. Cooked triangles start in area zero.
+pub(crate) fn valid_cost(cost: f32) -> bool {
+    cost.is_finite() && cost > 0.0
+}
+
+/// An authored or runtime area label in `0..64`. Unlabeled triangles use area zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NavAreaId(pub u8);
 
@@ -37,18 +42,18 @@ impl std::ops::BitOr for NavAreaMask {
     }
 }
 
-/// Traversable areas and positive, finite distance multipliers. All areas cost one by default.
+/// Traversable areas and overrides for the mesh's cooked distance multipliers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NavQueryFilter {
     pub area_mask: NavAreaMask,
-    area_costs: [f32; AREA_COUNT],
+    overrides: [Option<f32>; AREA_COUNT],
 }
 
 impl Default for NavQueryFilter {
     fn default() -> Self {
         Self {
             area_mask: NavAreaMask::ALL,
-            area_costs: [1.0; AREA_COUNT],
+            overrides: [None; AREA_COUNT],
         }
     }
 }
@@ -56,34 +61,36 @@ impl Default for NavQueryFilter {
 impl NavQueryFilter {
     pub fn set_area_cost(&mut self, area: NavAreaId, cost: f32) -> Result<(), NavQueryError> {
         let slot = self
-            .area_costs
+            .overrides
             .get_mut(usize::from(area.0))
             .ok_or(NavQueryError::InvalidArea(area))?;
-        if !cost.is_finite() || cost <= 0.0 {
+        if !valid_cost(cost) {
             return Err(NavQueryError::InvalidCost);
         }
-        *slot = cost;
+        *slot = Some(cost);
         Ok(())
     }
 
+    /// Returns the explicit override, or one for an area without an override. During a query,
+    /// areas without an override use the value from [`crate::NavMeshAsset::area_cost`].
     #[must_use]
     pub fn area_cost(&self, area: NavAreaId) -> Option<f32> {
-        self.area_costs.get(usize::from(area.0)).copied()
+        self.overrides
+            .get(usize::from(area.0))
+            .map(|cost| cost.unwrap_or(1.0))
     }
 
-    pub(super) fn cost(&self, area: NavAreaId) -> f64 {
-        f64::from(self.area_costs[usize::from(area.0)])
+    pub(super) fn cost(&self, area: NavAreaId, cooked: &[f32; AREA_COUNT]) -> f64 {
+        let index = usize::from(area.0);
+        f64::from(self.overrides[index].unwrap_or(cooked[index]))
     }
 
-    pub(super) fn minimum_cost(&self) -> f64 {
-        f64::from(
-            self.area_costs
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| self.area_mask.contains(NavAreaId(*index as u8)))
-                .map(|(_, &cost)| cost)
-                .fold(f32::INFINITY, f32::min),
-        )
+    pub(super) fn minimum_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
+        (0..AREA_COUNT)
+            .map(|index| NavAreaId(index as u8))
+            .filter(|&area| self.area_mask.contains(area))
+            .map(|area| self.cost(area, cooked))
+            .fold(f64::INFINITY, f64::min)
     }
 }
 
@@ -100,7 +107,20 @@ pub struct OffMeshLink3d {
     pub tag: u32,
 }
 
-/// Handle to a link registered on the current navigation query.
+impl OffMeshLink3d {
+    pub(crate) fn validate(self) -> Result<(), NavQueryError> {
+        if !NavAreaMask::ALL.contains(self.area) {
+            return Err(NavQueryError::InvalidArea(self.area));
+        }
+        if !valid_cost(self.cost_multiplier) {
+            return Err(NavQueryError::InvalidCost);
+        }
+        Ok(())
+    }
+}
+
+/// Process-local handle to a link. IDs are unique across queries and mesh replacements.
+/// Within a query they sort by registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OffMeshLinkId(pub(super) u64);
 

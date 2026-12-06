@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
 
-use crate::{NavAreaMask, NavMeshAsset, NavPath3d};
+use crate::{NavAreaMask, NavPath3d};
 
 mod orca;
 mod planner;
@@ -88,7 +88,7 @@ pub struct NavAgent3d {
 struct PlanStamp {
     revision: Arc<()>,
     carve_revision: Arc<()>,
-    asset: Option<Arc<NavMeshAsset>>,
+    has_mesh: bool,
     area_mask: NavAreaMask,
     max_snap_distance: f32,
     auto_repath: bool,

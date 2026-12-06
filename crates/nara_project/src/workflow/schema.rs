@@ -122,8 +122,25 @@ pub(super) fn refresh_at(
     trust: ProjectTrust,
     cache: &str,
     mut interrupted: impl FnMut() -> bool,
-    mut emit: impl FnMut(BuildEvent),
+    emit: impl FnMut(BuildEvent),
 ) -> Result<ComponentSchemaCatalog, SchemaCacheError> {
+    let produced = produce_schema(request, trust, &mut interrupted, emit)?;
+    publish_schema(&produced.project_dir, cache, &produced.bytes, interrupted)?;
+    Ok(produced.catalog)
+}
+
+pub(super) struct ProducedSchema {
+    project_dir: PathBuf,
+    bytes: Vec<u8>,
+    pub(super) catalog: ComponentSchemaCatalog,
+}
+
+pub(super) fn produce_schema(
+    request: &BuildRequest<'_>,
+    trust: ProjectTrust,
+    mut interrupted: impl FnMut() -> bool,
+    mut emit: impl FnMut(BuildEvent),
+) -> Result<ProducedSchema, SchemaCacheError> {
     if trust != ProjectTrust::Trusted {
         return Err(SchemaCacheError::UntrustedProject);
     }
@@ -163,8 +180,12 @@ pub(super) fn refresh_at(
             SchemaCacheError::ProducerIo(error)
         }
     })?;
-    finish_refresh_at(&project_dir, cache, status, &stdout, || {
-        cancelled || interrupted()
+    let catalog =
+        validate_produced_schema(&project_dir, status, &stdout, || cancelled || interrupted())?;
+    Ok(ProducedSchema {
+        project_dir,
+        bytes: stdout,
+        catalog,
     })
 }
 
@@ -202,14 +223,15 @@ pub(super) fn finish_refresh(
     project_dir: &Path,
     status: ExitStatus,
     stdout: &[u8],
-    interrupted: impl FnMut() -> bool,
+    mut interrupted: impl FnMut() -> bool,
 ) -> Result<ComponentSchemaCatalog, SchemaCacheError> {
-    finish_refresh_at(project_dir, SCHEMA_CACHE_PATH, status, stdout, interrupted)
+    let catalog = validate_produced_schema(project_dir, status, stdout, &mut interrupted)?;
+    publish_schema(project_dir, SCHEMA_CACHE_PATH, stdout, interrupted)?;
+    Ok(catalog)
 }
 
-fn finish_refresh_at(
+fn validate_produced_schema(
     project_dir: &Path,
-    cache: &str,
     status: ExitStatus,
     stdout: &[u8],
     mut interrupted: impl FnMut() -> bool,
@@ -230,12 +252,24 @@ fn finish_refresh_at(
         }
         Err(error) => return Err(error.into()),
     }
-    let path = cache_path(project_dir, cache, true)?;
     if interrupted() {
         return Err(SchemaCacheError::Interrupted);
     }
-    write_atomic(&path, stdout)?;
     Ok(catalog)
+}
+
+fn publish_schema(
+    project_dir: &Path,
+    cache: &str,
+    bytes: &[u8],
+    mut interrupted: impl FnMut() -> bool,
+) -> Result<(), SchemaCacheError> {
+    let path = cache_path(project_dir, cache)?;
+    if interrupted() {
+        return Err(SchemaCacheError::Interrupted);
+    }
+    write_atomic(&path, bytes)?;
+    Ok(())
 }
 
 fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
@@ -250,15 +284,13 @@ fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
         .open_file(filename)
 }
 
-fn cache_path(project_dir: &Path, cache: &str, create: bool) -> io::Result<PathBuf> {
+fn cache_path(project_dir: &Path, cache: &str) -> io::Result<PathBuf> {
     let root = project_dir.canonicalize()?;
     let directory = root.join(".nara");
-    if create {
-        match fs::create_dir(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
     if !fs::symlink_metadata(&directory)?.is_dir()
         || directory.canonicalize()?.parent() != Some(root.as_path())

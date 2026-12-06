@@ -6,6 +6,7 @@ use std::{
 use nara_asset::{
     AssetScanError, AssetScanMode, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory,
 };
+use nara_core::vfs::DirAssetSource;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -49,48 +50,68 @@ pub enum ProjectCheckError {
     },
 }
 
-/// Checks project manifests, discovers asset sidecars, and reports authored import diagnostics.
-/// The check does not run project code.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CheckOptions {
+    pub fix_sidecars: bool,
+}
+
+/// Checks project manifests and reports rejected asset entries without changing the project.
 pub fn check_project(project_dir: &Path) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    check_project_with_options(project_dir, CheckOptions::default())
+}
+
+/// Checks project data without running project code. Sidecar discovery requires explicit opt-in.
+pub fn check_project_with_options(
+    project_dir: &Path,
+    options: CheckOptions,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
     let manifest = read_project_manifest(project_dir)?;
     CargoPackage::read(project_dir)?;
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
-    #[cfg(feature = "baozi-importer")]
-    let database = ProjectAssetDatabase::scan_with_importers(
-        project_dir,
-        std::slice::from_ref(&root),
-        AssetScanMode::Discover,
-        &super::delivery::default_importers()?,
-    )?;
+    let roots = std::slice::from_ref(&root);
+    let (database, mut diagnostics) = if options.fix_sidecars {
+        #[cfg(feature = "baozi-importer")]
+        let database = ProjectAssetDatabase::scan_with_importers(
+            project_dir,
+            roots,
+            AssetScanMode::Discover,
+            &super::delivery::default_importers()?,
+        )?;
+        #[cfg(not(feature = "baozi-importer"))]
+        let database = ProjectAssetDatabase::scan(project_dir, roots, AssetScanMode::Discover)?;
+        (database, Vec::new())
+    } else {
+        let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
+            operation: "open project directory",
+            path: project_dir.to_owned(),
+            source,
+        })?;
+        let scan = ProjectAssetDatabase::scan_read_only(&source, roots)?;
+        let diagnostics = scan.errors.iter().map(Diagnostic::from).collect();
+        (scan.database, diagnostics)
+    };
     #[cfg(not(feature = "baozi-importer"))]
-    let database = ProjectAssetDatabase::scan(
-        project_dir,
-        std::slice::from_ref(&root),
-        AssetScanMode::Discover,
-    )?;
-    #[cfg(not(feature = "baozi-importer"))]
-    if let Some(record) = database.records().find(|record| {
+    for record in database.records().filter(|record| {
         record.meta().is_some_and(|meta| {
             // An empty tuple accepts whitespace and comments inside the parentheses.
             meta.importer() == nara_asset::MODEL_IMPORTER && meta.settings::<[(); 0]>().is_err()
         })
     }) {
-        return Err(ProjectCheckError::BaoziSettingsUnavailable {
-            path: record.path().clone(),
-            id: record.stable_id(),
-        });
+        diagnostics.push(Diagnostic::from(
+            &ProjectCheckError::BaoziSettingsUnavailable {
+                path: record.path().clone(),
+                id: record.stable_id(),
+            },
+        ));
     }
     #[cfg(feature = "baozi-importer")]
-    {
-        Ok(super::inspect::model::check_settings(
-            project_dir,
-            &root,
-            &database,
-        )?)
-    }
-    #[cfg(not(feature = "baozi-importer"))]
-    Ok(Vec::new())
+    diagnostics.extend(super::inspect::model::check_settings(
+        project_dir,
+        &root,
+        &database,
+    )?);
+    Ok(diagnostics)
 }
 
 /// Reads the tooling metadata in `nara.toml` without running project code.

@@ -1,9 +1,9 @@
 //! Cooked walkable surfaces, any-angle paths, and fixed-step crowd steering.
 //!
-//! Insert a [`NavMeshQuery`] built from a cooked mesh to enable navigation. Use
+//! Insert a [`NavMeshQuery`] built from a cooked mesh to enable navigation. Bind a resident
+//! product with [`NavMeshQuery::refresh_from_assets`] to follow asset reloads. Use
 //! [`NavAgent3d::autonomous`] to drive a transform, or control a waypoint cursor manually
-//! with [`NavAgent3d::set_path`] and [`NavAgent3d::advance`]. Area assignments, off-mesh
-//! links, and obstacle carves belong to the active query for that mesh.
+//! with [`NavAgent3d::set_path`] and [`NavAgent3d::advance`].
 
 mod asset;
 #[cfg(feature = "nav-bake")]
@@ -14,7 +14,8 @@ mod steering;
 pub use asset::{NavMeshAsset, NavMeshError};
 pub use query::{
     NavAreaId, NavAreaMask, NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavQueryError,
-    NavQueryFilter, NavRaycastHit, OffMeshLink3d, OffMeshLinkId,
+    NavQueryFilter, NavRaycastHit, NavRaycastOutcome, NavReachability, OffMeshLink3d,
+    OffMeshLinkId,
 };
 pub use steering::{NavAgent3d, NavObstacle3d, NavUpdateSet};
 
@@ -22,7 +23,7 @@ use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
 };
-use nara_asset::{AssetAppExt, AssetLoadContext, AssetLoader, NpakEntryKind};
+use nara_asset::{AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, NpakEntryKind};
 use nara_ecs::IntoScheduleConfigs;
 
 /// Registers the cooked asset loader, an initially empty query, and fixed-step navigation.
@@ -45,8 +46,14 @@ impl Plugin for Nav3dPlugin {
                 NavUpdateSet.in_set(FixedUpdateSet::Simulate),
             )?
             .add_systems(
+                CoreStage::TaskUpdate,
+                query::refresh_bound_mesh.after(AssetLoadSet::Publish),
+            )?
+            .add_systems(
                 CoreStage::FixedUpdate,
-                steering::update.in_set(NavUpdateSet),
+                (query::refresh_bound_mesh, steering::update)
+                    .chain()
+                    .in_set(NavUpdateSet),
             )?;
         Ok(())
     }

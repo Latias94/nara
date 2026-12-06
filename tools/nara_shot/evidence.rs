@@ -1,0 +1,247 @@
+use std::{collections::BTreeMap, path::Path};
+
+use image::{ExtendedColorType, RgbaImage};
+use nara::{
+    core::visual_verification::{
+        Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
+    },
+    ecs::World,
+    render_core::{ExtractedView, RenderFramePacket, ViewDimension},
+    render_wgpu::{Renderer, WgpuImageOutput},
+    render3d::Camera3d,
+};
+
+use crate::{
+    aov::{self, CapturePass},
+    args::Options,
+    camera::{self, CameraBinding},
+    capture::CaptureError,
+    diagnostic, pixels, probes, readback,
+    scene_meshes::{MaterialProbePass, SceneMeshes},
+    som,
+    wire::{
+        CaptureAovEncoding, CaptureAovEvidence, CaptureDiagnostic, CaptureImageEvidence,
+        CaptureMissingMatProbe, CaptureProbes, CaptureSeverity, CaptureSomMapping,
+        CaptureViewEvidence, CaptureZfightProbe,
+    },
+};
+
+pub struct SubmittedView<'a> {
+    pub packet: &'a RenderFramePacket,
+    pub binding: &'a CameraBinding,
+    pub image: &'a WgpuImageOutput,
+    pub draw_calls: u64,
+}
+
+pub struct ViewWriter<'a> {
+    pub options: &'a Options,
+    pub protected: &'a [&'a Path],
+    pub reference: Option<&'a RgbaImage>,
+    pub world: &'a World,
+    pub meshes: Option<&'a SceneMeshes>,
+    pub som_mapping: &'a [CaptureSomMapping],
+    pub diagnostics: &'a mut Vec<CaptureDiagnostic>,
+}
+
+impl ViewWriter<'_> {
+    pub fn write(
+        &mut self,
+        index: usize,
+        paths: &CaptureViewOutput,
+        renderer: &mut Renderer,
+        submitted: SubmittedView<'_>,
+    ) -> Result<CaptureViewEvidence, CaptureError> {
+        let view_index = index + 1;
+        let [view] = submitted.packet.views() else {
+            return Err(CaptureError::NoCamera(view_index));
+        };
+        let camera = camera::describe(self.world, view, submitted.binding.override_pose)
+            .ok_or(CaptureError::NoCamera(view_index))?;
+        let buffers = renderer
+            .passes_mut()
+            .post_process_mut::<CapturePass>(aov::PASS)
+            .and_then(|pass| pass.take(submitted.packet.target()))
+            .unwrap_or_default();
+        let gpu = renderer.context();
+        let texture = submitted
+            .image
+            .native_texture()
+            .ok_or(CaptureError::MissingOutput)?;
+        let mut rgba = readback::image(gpu, texture)?;
+        let raw_depth = buffers
+            .depth
+            .map(|readback| readback.read(gpu))
+            .transpose()?;
+        let depth = raw_depth.as_deref().map(probes::depth_values);
+        let normals = buffers
+            .normals
+            .map(|readback| readback.read(gpu))
+            .transpose()?;
+        let ids = buffers
+            .entity_ids
+            .map(|readback| readback.read(gpu))
+            .transpose()?;
+        renderer.check_errors()?;
+
+        pixels::convert(&mut rgba, self.options.conversion);
+        let comparison = (index == 0)
+            .then_some(self.reference.zip(self.options.compare.as_deref()))
+            .flatten()
+            .map(|(reference, path)| pixels::compare(&rgba, reference, path, self.options.budget));
+        if comparison.as_ref().is_some_and(|result| !result.passed) {
+            self.diagnostics.push(diagnostic(
+                "nara.shot.visual_mismatch",
+                CaptureSeverity::Error,
+                "The first view exceeds one or more configured visual tolerances.",
+            ));
+        }
+        let probes = CaptureProbes {
+            zfight: self
+                .options
+                .probes
+                .contains(&VisualProbe::Zfight)
+                .then(|| self.zfight(view, depth.as_deref())),
+            missing_mat: self
+                .options
+                .probes
+                .contains(&VisualProbe::MissingMat)
+                .then(|| {
+                    renderer
+                        .passes_mut()
+                        .view_pass_mut::<MaterialProbePass>(view.dimension())
+                        .and_then(|pass| pass.take(submitted.packet.target()))
+                        .unwrap_or_else(|| CaptureMissingMatProbe {
+                            unavailable_reason: Some(
+                                "material inspection requires a submitted 3D mesh view".into(),
+                            ),
+                            ..CaptureMissingMatProbe::default()
+                        })
+                }),
+            luma_hist: self
+                .options
+                .probes
+                .contains(&VisualProbe::LumaHist)
+                .then(|| probes::luminance(&rgba)),
+        };
+        let depth_png = paths
+            .aovs
+            .contains_key(&Aov::Depth)
+            .then(|| depth.as_deref().map(probes::depth_png))
+            .flatten();
+        let mut aovs = BTreeMap::new();
+        for (&aov, path) in &paths.aovs {
+            let (bytes, format, encoding) = match aov {
+                Aov::Depth => (
+                    depth_png.as_deref(),
+                    ExtendedColorType::L16,
+                    CaptureAovEncoding::ReverseZUnorm16,
+                ),
+                Aov::Normal => (
+                    normals.as_deref(),
+                    ExtendedColorType::Rgba8,
+                    CaptureAovEncoding::ViewNormalRgbAlpha,
+                ),
+                Aov::EntityId => (
+                    ids.as_deref(),
+                    ExtendedColorType::Rgba8,
+                    CaptureAovEncoding::EntityIdLeRgba8,
+                ),
+            };
+            let evidence = if let Some(bytes) = bytes {
+                let depth_summary = (aov == Aov::Depth)
+                    .then(|| {
+                        depth
+                            .as_deref()
+                            .zip(raw_depth.as_deref())
+                            .map(|(values, raw)| probes::depth_summary(values, raw))
+                    })
+                    .flatten();
+                let (out, image_blake3) = self.publish(path, bytes, format)?;
+                CaptureAovEvidence::Ready {
+                    out,
+                    image_blake3,
+                    encoding,
+                    depth: depth_summary,
+                }
+            } else {
+                let reason = if view.dimension() == ViewDimension::TwoD {
+                    "this AOV requires a 3D camera"
+                } else {
+                    "the submitted view did not publish the required 3D attachments"
+                };
+                self.diagnostics.push(diagnostic(
+                    "nara.shot.aov_unavailable",
+                    CaptureSeverity::Warning,
+                    &format!("View {view_index}, {}: {reason}.", aov.name()),
+                ));
+                CaptureAovEvidence::Unavailable {
+                    reason: reason.into(),
+                }
+            };
+            aovs.insert(aov.name().into(), evidence);
+        }
+        let som_index = ids.as_deref().map_or_else(Vec::new, |pixels| {
+            som::index(pixels, self.options.width, self.som_mapping)
+        });
+        let (out, image_blake3) = self.publish(&paths.out, &rgba, ExtendedColorType::Rgba8)?;
+        Ok(CaptureViewEvidence {
+            index: view_index as u32,
+            selector: self.options.cameras.get(index).map(CameraTarget::argument),
+            image: CaptureImageEvidence {
+                out,
+                image_blake3,
+                camera,
+                pixel_summary: pixels::summarize(&rgba),
+                comparison,
+            },
+            draw_calls: submitted.draw_calls,
+            aovs,
+            som: buffers.som,
+            som_index,
+            probes,
+        })
+    }
+
+    fn zfight(&self, view: &ExtractedView, depth: Option<&[f32]>) -> CaptureZfightProbe {
+        let camera = self
+            .world
+            .get::<Camera3d>(view.camera_entity)
+            .filter(|_| view.dimension() == ViewDimension::ThreeD);
+        let geometry = self
+            .meshes
+            .and_then(|meshes| probes::coplanar(meshes, self.world, view));
+        let depth = depth.zip(camera).map(|(values, camera)| {
+            probes::depth_edges(
+                values,
+                self.options.width as usize,
+                self.options.height as usize,
+                camera.msaa.count(),
+            )
+        });
+        let unavailable_reason = if camera.is_none() {
+            Some("z-fighting inspection requires a 3D camera".into())
+        } else if depth.is_none() {
+            Some("the submitted view did not publish reverse-Z depth".into())
+        } else {
+            None
+        };
+        CaptureZfightProbe {
+            geometry,
+            depth,
+            unavailable_reason,
+        }
+    }
+
+    fn publish(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        format: ExtendedColorType,
+    ) -> Result<(String, String), CaptureError> {
+        let out = validate_png_output(path, self.protected)
+            .map_err(|error| CaptureError::Output(error.into()))?;
+        let hash = pixels::write_png(&out, bytes, self.options.width, self.options.height, format)
+            .map_err(CaptureError::Output)?;
+        Ok((out.to_string_lossy().into_owned(), hash))
+    }
+}

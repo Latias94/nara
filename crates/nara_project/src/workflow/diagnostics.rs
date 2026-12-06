@@ -13,12 +13,49 @@ use crate::play::{BuildDiagnostic, BuildError};
 
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
+#[cfg(feature = "delivery")]
+pub(super) fn import_tool_error(error: &nara_asset::ImportError) -> bool {
+    use nara_asset::ImportError;
+    use std::{error::Error, io};
+
+    match error {
+        ImportError::UnknownImporter(_)
+        | ImportError::NoProjectSource
+        | ImportError::NoDependencySource(_)
+        | ImportError::ReadDependency { .. } => true,
+        ImportError::ResolveDependency { source, .. } => {
+            source.kind() != io::ErrorKind::InvalidInput
+        }
+        ImportError::Adapter(source) => {
+            let mut cause: &dyn Error = source.as_ref();
+            loop {
+                if cause.is::<io::Error>() {
+                    return true;
+                }
+                let Some(next) = cause.source() else {
+                    return false;
+                };
+                cause = next;
+            }
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
     Error,
     Warning,
     Info,
+}
+
+/// A report succeeds only when its complete diagnostic list contains no errors.
+#[must_use]
+pub fn diagnostics_ok(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .all(|entry| entry.severity != DiagnosticSeverity::Error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -180,6 +217,11 @@ impl From<&AssetScanError> for Diagnostic {
             "assets",
             error.to_string(),
         );
+        if matches!(error, AssetScanError::MissingSidecar { .. }) {
+            diagnostic.message.push_str(
+                ". Run `nara check <project> --fix-sidecars` to discover known formats, or add an explicit .meta for ambiguous formats.",
+            );
+        }
         diagnostic.path = path;
         diagnostic.asset_id = asset_id;
         diagnostic.owner_path = owner_path;

@@ -1,0 +1,455 @@
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
+
+use nara::{
+    asset::{
+        Assets, Handle,
+        model::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology, ModelAsset},
+    },
+    core::{Aabb3d, Affine3A, EntityUuid, Vec3},
+    ecs::{Entity, EntityRef, Or, With, World},
+    render_core::{
+        ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, ViewDimension,
+    },
+    render_wgpu::{
+        GraphPass, RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
+        WgpuRenderError, wgpu,
+    },
+    render3d::{
+        Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, Material3dResourceError,
+        Mesh3d, ModelInstance3d, ModelScene3d, RenderLayers, StandardMaterial,
+    },
+    scene::{
+        SceneManager,
+        spatial::{ChildOf, Children, Frustum, GlobalTransform3d, InheritedVisibility},
+    },
+};
+
+use crate::wire::{
+    CaptureMissingMatProbe, CaptureMissingMaterial, CaptureMissingMaterialReason, CaptureSomMapping,
+};
+
+const MAX_MATERIAL_FINDINGS: usize = 256;
+
+pub struct SceneMeshes {
+    meshes: Vec<SceneMesh>,
+}
+
+#[derive(Clone)]
+pub struct SceneMesh {
+    pub entity: Entity,
+    pub uuid: Option<EntityUuid>,
+    pub mesh: Option<Arc<MeshAsset>>,
+    pub transform: Affine3A,
+    bounds: Option<Aabb3d>,
+    layers: RenderLayers,
+    pub unsupported_geometry: bool,
+    pub alpha_mode: MaterialAlphaMode,
+    pub cull_back: bool,
+    unassigned_material: bool,
+    custom_material: bool,
+}
+
+impl SceneMeshes {
+    pub fn freeze(world: &mut World) -> Self {
+        let mut query = world.query_filtered::<EntityRef, Or<(With<Mesh3d>, With<LodGroup3d>)>>();
+        let unassigned = model_primitives_using_default(world);
+        let manager = world.resource::<SceneManager>();
+        let mut meshes: Vec<_> = query
+            .iter(world)
+            .filter_map(|entity| {
+                let transform = entity.get::<GlobalTransform3d>()?.affine();
+                if !transform.is_finite()
+                    || entity
+                        .get::<InheritedVisibility>()
+                        .is_some_and(|visibility| !visibility.get())
+                {
+                    return None;
+                }
+                let lod = entity.contains::<LodGroup3d>();
+                let mesh = (!lod)
+                    .then(|| entity.get::<Mesh3d>())
+                    .flatten()
+                    .map(|mesh| Arc::clone(&mesh.0));
+                let base = entity
+                    .get::<StandardMaterial>()
+                    .map(|material| material.0.descriptor());
+                let custom = entity.get::<Material3d>();
+                let uuid = std::iter::successors(Some(entity.id()), |&child| {
+                    world.get::<ChildOf>(child).map(ChildOf::parent)
+                })
+                .find_map(|ancestor| {
+                    manager
+                        .address_of(world, ancestor)
+                        .map(|address| address.entity)
+                });
+                let dynamic = lod
+                    || mesh.as_ref().is_some_and(|mesh| {
+                        mesh.attributes().skin.is_some() || !mesh.morph_targets().is_empty()
+                    });
+                let bounds = (!dynamic)
+                    .then(|| {
+                        let bounds = mesh.as_ref()?.bounds().transformed(transform)?;
+                        let padding = Vec3::splat(
+                            custom.map_or(0.0, |material| material.options().vertex_bounds_padding),
+                        );
+                        Aabb3d::new(bounds.min() - padding, bounds.max() + padding)
+                    })
+                    .flatten();
+                let unsupported_geometry = dynamic
+                    || custom.is_some()
+                    || mesh
+                        .as_ref()
+                        .is_some_and(|mesh| mesh.topology() != MeshTopology::TriangleList);
+                Some(SceneMesh {
+                    entity: entity.id(),
+                    uuid,
+                    mesh,
+                    transform,
+                    bounds,
+                    layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
+                    unsupported_geometry,
+                    alpha_mode: base
+                        .map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                    cull_back: base.is_none_or(|material| !material.double_sided),
+                    unassigned_material: custom.is_none()
+                        && (base.is_none() || unassigned.contains(&entity.id())),
+                    custom_material: custom.is_some(),
+                })
+            })
+            .collect();
+        meshes.sort_unstable_by_key(|mesh| (mesh.uuid, mesh.entity.to_bits()));
+        Self { meshes }
+    }
+
+    /// Mirrors the stock layer and rigid-mesh frustum filters. Dynamic geometry is kept for
+    /// coverage diagnostics without guessing its animated or per-view bounds.
+    pub fn visible<'a>(
+        &'a self,
+        world: &World,
+        view: &ExtractedView,
+    ) -> impl Iterator<Item = &'a SceneMesh> + use<'a> {
+        let layers = world
+            .get::<RenderLayers>(view.camera_entity)
+            .copied()
+            .unwrap_or_default();
+        let frustum = view
+            .mapping_3d()
+            .and_then(|mapping| Frustum::from_clip_matrix(mapping.world_to_clip_matrix()));
+        self.meshes.iter().filter(move |mesh| {
+            mesh.layers.intersects(layers)
+                && mesh
+                    .bounds
+                    .zip(frustum)
+                    .is_none_or(|(bounds, frustum)| frustum.intersects_aabb(bounds))
+        })
+    }
+
+    pub fn mapping(&self) -> Vec<CaptureSomMapping> {
+        let uuids: BTreeSet<_> = self.meshes.iter().filter_map(|mesh| mesh.uuid).collect();
+        uuids
+            .into_iter()
+            .enumerate()
+            .map(|(index, entity_uuid)| CaptureSomMapping {
+                id: (index + 1) as u32,
+                entity_uuid,
+            })
+            .collect()
+    }
+
+    fn missing_materials(
+        &self,
+        world: &World,
+        view: &ExtractedView,
+        rejection: impl Fn(Entity) -> Option<CaptureMissingMaterialReason>,
+    ) -> CaptureMissingMatProbe {
+        let mut report = CaptureMissingMatProbe::default();
+        for mesh in self.visible(world, view) {
+            report.checked_meshes += 1;
+            let reason = if mesh.mesh.is_none() {
+                CaptureMissingMaterialReason::LodUnobserved
+            } else if mesh.custom_material
+                && let Some(reason) = rejection(mesh.entity)
+            {
+                reason
+            } else if mesh.unassigned_material {
+                CaptureMissingMaterialReason::Unassigned
+            } else {
+                continue;
+            };
+            match reason {
+                CaptureMissingMaterialReason::Unassigned => report.unassigned_meshes += 1,
+                CaptureMissingMaterialReason::MissingResource => {
+                    report.missing_resource_meshes += 1
+                }
+                CaptureMissingMaterialReason::InvalidResource => {
+                    report.invalid_resource_meshes += 1
+                }
+                CaptureMissingMaterialReason::PipelineRejected => {
+                    report.rejected_pipeline_meshes += 1
+                }
+                CaptureMissingMaterialReason::OtherRejection
+                | CaptureMissingMaterialReason::LodUnobserved => report.unresolved_meshes += 1,
+            }
+            if report.findings.len() < MAX_MATERIAL_FINDINGS {
+                report.findings.push(CaptureMissingMaterial {
+                    entity_uuid: mesh.uuid.map(|uuid| uuid.to_string()),
+                    reason,
+                });
+            } else {
+                report.truncated = true;
+            }
+        }
+        report
+    }
+}
+
+/// Owns the stock view pass while recording material diagnostics for the capture frame.
+pub struct MaterialProbePass {
+    renderer: Box<Gpu3dPass>,
+    meshes: Arc<SceneMeshes>,
+    recorded: Option<(RenderFrameTarget, ExtractedView)>,
+    reports: Vec<(RenderFrameTarget, CaptureMissingMatProbe)>,
+}
+
+impl MaterialProbePass {
+    pub fn install(
+        renderer: &mut Renderer,
+        meshes: Arc<SceneMeshes>,
+    ) -> Result<(), WgpuRenderError> {
+        let passes = renderer.passes_mut();
+        let stock = passes.remove_view_pass(ViewDimension::ThreeD).ok_or(
+            WgpuRenderError::InvalidTarget("missing the 3D mesh renderer"),
+        )?;
+        let stock: Box<dyn std::any::Any> = stock;
+        let renderer = stock.downcast::<Gpu3dPass>().map_err(|_| {
+            WgpuRenderError::InvalidTarget(
+                "material inspection requires the stock 3D mesh renderer",
+            )
+        })?;
+        passes.register_view_pass(
+            ViewDimension::ThreeD,
+            Self {
+                renderer,
+                meshes,
+                recorded: None,
+                reports: Vec::new(),
+            },
+        )
+    }
+
+    pub fn finish(&mut self, world: &World) {
+        let Some((target, view)) = self.recorded.take() else {
+            return;
+        };
+        let report = self.meshes.missing_materials(world, &view, |entity| {
+            self.renderer
+                .material_pipeline_error(entity)
+                .map(material_rejection)
+        });
+        self.reports.push((target, report));
+    }
+
+    pub fn take(&mut self, target: RenderFrameTarget) -> Option<CaptureMissingMatProbe> {
+        let index = self
+            .reports
+            .iter()
+            .position(|(saved, _)| *saved == target)?;
+        Some(self.reports.swap_remove(index).1)
+    }
+}
+
+impl RenderViewPass for MaterialProbePass {
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.renderer
+            .begin_frame_extraction(world, frames, complete);
+    }
+
+    fn begin_frame(&mut self) {
+        self.recorded = None;
+        self.reports.clear();
+        self.renderer.begin_frame();
+    }
+
+    fn abort_frame(&mut self) {
+        self.recorded = None;
+        self.reports.clear();
+        self.renderer.abort_frame();
+    }
+
+    fn prepare_with_shared_transients(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(&'static str) -> bool,
+    ) {
+        // Recording advances one image target at a time, with one camera per target in shot.
+        // Snapshot the previous view before the stock renderer selects the next view's materials.
+        self.finish(world);
+        self.renderer
+            .prepare_with_shared_transients(world, frame, has_consumer);
+    }
+
+    fn frame_image_reads(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        device: &wgpu::Device,
+        has_consumer: &dyn Fn(&'static str) -> bool,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        self.renderer
+            .frame_image_reads(world, frame, device, has_consumer, read)
+    }
+
+    fn requires_linear_scene(&self) -> bool {
+        self.renderer.requires_linear_scene()
+    }
+
+    fn needs_hdr(&self) -> bool {
+        self.renderer.needs_hdr()
+    }
+
+    fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+        self.renderer.plan(graph, view)
+    }
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        step: u8,
+        pass: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.renderer.record(context, view, step, pass)?;
+        self.recorded = Some((context.frame.target(), *view));
+        Ok(())
+    }
+
+    fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+        self.renderer.presentation_hook()
+    }
+
+    fn clear_caches(&mut self) {
+        self.renderer.clear_caches();
+    }
+}
+
+fn material_rejection(error: &WgpuRenderError) -> CaptureMissingMaterialReason {
+    match error {
+        WgpuRenderError::Material3dResource(Material3dResourceError::Missing { .. }) => {
+            CaptureMissingMaterialReason::MissingResource
+        }
+        WgpuRenderError::Material3dResource(_) => CaptureMissingMaterialReason::InvalidResource,
+        WgpuRenderError::Validation(_) => CaptureMissingMaterialReason::PipelineRejected,
+        _ => CaptureMissingMaterialReason::OtherRejection,
+    }
+}
+
+fn model_primitives_using_default(world: &mut World) -> BTreeSet<Entity> {
+    let mut query = world.query::<(&ModelScene3d, &ModelInstance3d)>();
+    let models = world.resource::<Assets<ModelAsset>>();
+    let mut missing = BTreeSet::new();
+    for (model, instance) in query.iter(world) {
+        if model.overrides.material.is_some() {
+            continue;
+        }
+        let Some(asset) = models.get(model.model) else {
+            continue;
+        };
+        for node in asset.nodes() {
+            let Some(children) = instance
+                .node(node.id)
+                .and_then(|node| world.get::<Children>(node))
+            else {
+                continue;
+            };
+            // ModelScene3d publishes the node's primitives in source order among its children.
+            let draws = children
+                .iter()
+                .copied()
+                .filter(|&child| world.get::<Mesh3d>(child).is_some());
+            for (draw, primitive) in draws.zip(&node.primitives) {
+                if primitive.material.is_none() {
+                    missing.insert(draw);
+                }
+            }
+        }
+    }
+    missing
+}
+
+pub fn wireframe(world: &World, view: &ExtractedView) -> bool {
+    world
+        .get::<Camera3d>(view.camera_entity)
+        .is_some_and(|camera| camera.shading == CameraShading3d::Wireframe)
+}
+
+impl SceneMesh {
+    pub fn triangles(&self) -> impl Iterator<Item = (u32, [Vec3; 3])> + '_ {
+        self.mesh.iter().flat_map(move |mesh| {
+            let index_at = |index: usize| match mesh.indices() {
+                Indices::U16(indices) => usize::from(indices[index]),
+                Indices::U32(indices) => indices[index] as usize,
+            };
+            draw_ranges(mesh).flat_map(move |range| {
+                range.step_by(3).map(move |first| {
+                    let points = [first, first + 1, first + 2].map(|index| {
+                        self.transform
+                            .transform_point3(mesh.positions()[index_at(index as usize)])
+                    });
+                    (first / 3, points)
+                })
+            })
+        })
+    }
+}
+
+fn draw_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>> + '_ {
+    mesh.submeshes()
+        .is_empty()
+        .then_some(0..mesh.indices().len() as u32)
+        .into_iter()
+        .chain(
+            mesh.submeshes()
+                .iter()
+                .map(|range| range.first_index..range.first_index + range.index_count),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_missing_material_resources_from_rejected_pipelines() {
+        let missing = Material3dResourceError::Missing {
+            binding: 4,
+            kind: "texture",
+        }
+        .into();
+        assert!(matches!(
+            material_rejection(&missing),
+            CaptureMissingMaterialReason::MissingResource
+        ));
+        let too_large = Material3dResourceError::BufferLimit {
+            binding: 0,
+            size: 32,
+            limit: 16,
+        }
+        .into();
+        assert!(matches!(
+            material_rejection(&too_large),
+            CaptureMissingMaterialReason::InvalidResource
+        ));
+        let validation = WgpuRenderError::Validation("incompatible shader layout".into());
+        assert!(matches!(
+            material_rejection(&validation),
+            CaptureMissingMaterialReason::PipelineRejected
+        ));
+    }
+}

@@ -3,6 +3,10 @@
 #[cfg(feature = "baozi-importer")]
 pub(super) mod model;
 mod scene;
+mod schema_example;
+mod spatial;
+#[cfg(all(test, feature = "delivery"))]
+mod tests;
 
 use std::{
     collections::BTreeMap,
@@ -19,10 +23,9 @@ use nara_reflect::ComponentSchemaCatalog;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 
-#[cfg(not(feature = "baozi-importer"))]
-use super::diagnostics::DiagnosticSeverity;
 use super::{
-    CargoPackage, ProjectCheckError, SCHEMA_CACHE_PATH, diagnostics::Diagnostic,
+    CargoPackage, ProjectCheckError, SCHEMA_CACHE_PATH,
+    diagnostics::{Diagnostic, DiagnosticSeverity, diagnostics_ok},
     read_project_manifest, read_schema_cache,
 };
 use crate::{ProjectDelivery, ProjectEditor, ProjectManifest};
@@ -31,6 +34,9 @@ pub use scene::{
     ComponentInspection, DeclaredAssetInspection, EntityInspection, PrefabExpansion,
     SceneInspection, inspect_scene,
 };
+
+pub use schema_example::{SchemaExampleInspection, inspect_schema_example};
+pub use spatial::*;
 
 pub const INSPECT_SCHEMA_VERSION: u32 = 1;
 
@@ -43,6 +49,16 @@ pub struct InspectError {
 impl InspectError {
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    fn at_asset(self, asset: IndexedAsset<'_>) -> Self {
+        Self {
+            diagnostics: self
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| asset.locate(diagnostic))
+                .collect(),
+        }
     }
 
     pub(super) fn with_context(mut self, extra: Vec<Diagnostic>) -> Self {
@@ -62,6 +78,7 @@ impl From<Diagnostic> for InspectError {
 #[derive(Debug, Serialize)]
 pub struct ProjectInspection {
     pub schema_version: u32,
+    pub ok: bool,
     pub name: String,
     pub version: String,
     pub cargo_package: String,
@@ -128,6 +145,7 @@ pub struct AssetSummary {
 #[derive(Debug, Serialize)]
 pub struct AssetInspection {
     pub schema_version: u32,
+    pub ok: bool,
     pub asset_id: AssetId,
     pub path: String,
     pub sidecar_path: String,
@@ -198,6 +216,7 @@ pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectE
     let schema = cached_schema(project_dir, &mut diagnostics);
     Ok(ProjectInspection {
         schema_version: INSPECT_SCHEMA_VERSION,
+        ok: diagnostics_ok(&diagnostics),
         name: manifest.project.name,
         version: manifest.project.version,
         cargo_package: cargo.name().into(),
@@ -239,6 +258,7 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
     let asset = index.resolve(target)?;
     let mut report = AssetInspection {
         schema_version: INSPECT_SCHEMA_VERSION,
+        ok: false,
         asset_id: asset.id,
         path: asset.path().into(),
         sidecar_path: asset.record.path().meta_path(),
@@ -271,6 +291,7 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
             report.diagnostics.push(diagnostic);
         }
     }
+    report.ok = diagnostics_ok(&report.diagnostics);
     Ok(report)
 }
 
@@ -287,16 +308,23 @@ pub(super) fn resolve_shot_scene(
     selector: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<AssetId, InspectError> {
+    let Some(selector) = selector else {
+        return entry_scene(manifest).ok_or_else(|| {
+            Diagnostic::error(
+                "nara.shot.scene_selection",
+                "shot",
+                "No entry scene is configured in nara.toml. Provide --scene <path|uuid>",
+            )
+            .into()
+        });
+    };
+    if let Ok(id) = selector.parse() {
+        return Ok(id);
+    }
     let inspection = Inspection::scan(project_dir, manifest)?;
-    diagnostics.extend(inspection.diagnostics());
-    if let Some(selector) = selector {
-        if let Ok(id) = selector.parse() {
-            return Ok(id);
-        }
-        let asset = inspection.resolve(selector)?;
-        if asset.meta.importer() == "nara.scene" {
-            return Ok(asset.id);
-        }
+    let asset = inspection.resolve_scoped(selector)?;
+    diagnostics.extend(inspection.path_diagnostics(asset.record.path()));
+    if asset.meta.importer() != nara_asset::SCENE_IMPORTER {
         return Err(asset
             .locate(Diagnostic::error(
                 "nara.scene.wrong_importer",
@@ -305,19 +333,11 @@ pub(super) fn resolve_shot_scene(
             ))
             .into());
     }
-    manifest
-        .delivery
-        .as_ref()
-        .and_then(|profile| profile.scenes.first())
-        .copied()
-        .ok_or_else(|| {
-            Diagnostic::error(
-                "nara.shot.scene_selection",
-                "shot",
-                "No entry scene is configured in nara.toml. Provide --scene <path|uuid>",
-            )
-            .into()
-        })
+    Ok(asset.id)
+}
+
+fn entry_scene(manifest: &ProjectManifest) -> Option<AssetId> {
+    manifest.delivery.as_ref()?.scenes.first().copied()
 }
 
 impl Inspection {
@@ -362,42 +382,100 @@ impl Inspection {
     }
 
     fn resolve(&self, target: &str) -> Result<IndexedAsset<'_>, InspectError> {
-        let id = target.parse::<AssetId>().ok();
-        let record = if let Some(id) = id {
-            self.record_for_id(id)
-        } else {
-            let target_path = AssetSourcePath::new(target).map_err(|error| {
-                Diagnostic::error("nara.inspect.invalid_target", "assets", error.to_string())
-                    .at_path(target)
-            })?;
+        self.resolve_with_options(target, true)
+    }
+
+    fn resolve_scoped(&self, target: &str) -> Result<IndexedAsset<'_>, InspectError> {
+        self.resolve_with_options(target, false)
+    }
+
+    fn resolve_with_options(
+        &self,
+        target: &str,
+        include_unrelated: bool,
+    ) -> Result<IndexedAsset<'_>, InspectError> {
+        let mut missing = Diagnostic::error(
+            "nara.inspect.asset_not_found",
+            "assets",
+            format!("no unambiguous asset matches {target:?}"),
+        );
+        if let Ok(id) = target.parse() {
+            if let Some(asset) = self
+                .record_for_id(id)
+                .and_then(|row| self.indexed_asset(row))
+            {
+                return Ok(asset);
+            }
+            missing.asset_id = Some(id);
+            let context = if include_unrelated {
+                self.diagnostics()
+            } else {
+                self.diagnostics()
+                    .into_iter()
+                    .filter(|diagnostic| diagnostic.asset_id == Some(id))
+                    .collect()
+            };
+            return Err(InspectError::from(missing).with_context(context));
+        }
+        let path = AssetSourcePath::new(target).map_err(|error| {
+            Diagnostic::error("nara.inspect.invalid_target", "assets", error.to_string())
+                .at_path(target)
+        })?;
+        let relative = self.asset_root.joined(&path);
+        let paths = [&path, &relative];
+        if let Some(asset) = paths.iter().find_map(|path| {
             self.scan
                 .database
-                .record_for_path(&target_path)
-                .or_else(|| {
-                    let relative = self.asset_root.joined(&target_path);
-                    self.scan.database.record_for_path(&relative)
-                })
+                .record_for_path(path)
+                .and_then(|row| self.indexed_asset(row))
+        }) {
+            return Ok(asset);
+        }
+        let context = if include_unrelated {
+            self.diagnostics()
+        } else {
+            let mut matches: Vec<_> = paths
+                .into_iter()
+                .flat_map(|path| self.path_diagnostics(path))
+                .collect();
+            matches.sort_unstable();
+            matches.dedup();
+            matches
         };
-        record
-            .and_then(|record| self.indexed_asset(record))
-            .ok_or_else(|| {
-                let mut diagnostic = Diagnostic::error(
-                    "nara.inspect.asset_not_found",
-                    "assets",
-                    format!("no unambiguous asset matches {target:?}"),
-                );
-                diagnostic.asset_id = id;
-                if id.is_none() {
-                    diagnostic.path = Some(target.into());
-                }
-                let mut error = InspectError::from(diagnostic);
-                error.diagnostics.extend(self.diagnostics());
-                error
-            })
+        Err(InspectError::from(missing.at_path(target)).with_context(context))
     }
 
     fn diagnostics(&self) -> Vec<Diagnostic> {
         self.scan.errors.iter().map(Diagnostic::from).collect()
+    }
+
+    fn path_diagnostics(&self, path: &AssetSourcePath) -> Vec<Diagnostic> {
+        fn relevant(entry: &str, source: &str, sidecar: &str) -> bool {
+            entry == sidecar
+                || source == entry
+                || source
+                    .strip_prefix(entry)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        }
+
+        let sidecar = path.meta_path();
+        self.diagnostics()
+            .into_iter()
+            .filter(|diagnostic| {
+                [&diagnostic.path, &diagnostic.owner_path]
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        let relative = Path::new(entry)
+                            .strip_prefix(self.directory.root())
+                            .ok()
+                            .and_then(Path::to_str)
+                            .unwrap_or(entry)
+                            .replace('\\', "/");
+                        relevant(&relative, path.as_str(), &sidecar)
+                    })
+            })
+            .collect()
     }
 
     fn source(&self) -> ProjectAssetSource<'_> {

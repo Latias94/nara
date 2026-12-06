@@ -28,7 +28,7 @@ use nara_asset::{
 };
 use nara_core::{Color, Quat, Vec3};
 use nara_project::workflow::{
-    ProjectTrust, check_project,
+    CheckOptions, ProjectTrust, check_project, check_project_with_options,
     delivery::{DeliveryError, DeliveryReport, cook_project},
 };
 use nara_reflect::ComponentRegistryPlugin;
@@ -56,7 +56,7 @@ const EDITED_LIFT_Y: f32 = 1.25;
 const MIDPOINT: Duration = Duration::from_millis(500);
 
 #[test]
-fn check_discovers_all_baozi_extensions() {
+fn check_reports_missing_baozi_sidecars_and_fixes_them_on_request() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     fixture::write_project(root).unwrap();
@@ -70,7 +70,18 @@ fn check_discovers_all_baozi_extensions() {
     for (path, _) in fixture::MODELS {
         fs::remove_file(assets.join(format!("{path}.meta"))).unwrap();
     }
-    check_project(root).unwrap();
+    let diagnostics = check_project(root).unwrap();
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|entry| entry.code == "nara.assets.missing_sidecar")
+            .count(),
+        fixture::MODELS.len()
+    );
+    for (path, _) in fixture::MODELS {
+        assert!(!assets.join(format!("{path}.meta")).exists());
+    }
+    check_project_with_options(root, CheckOptions { fix_sidecars: true }).unwrap();
     for (path, _) in fixture::MODELS {
         let sidecar = fs::read_to_string(assets.join(format!("{path}.meta"))).unwrap();
         assert_eq!(

@@ -10,13 +10,14 @@ use std::{
     time::Duration,
 };
 
-use nara_core::visual_verification::{CaptureSettings, validate_png_output};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use nara_core::visual_verification::{
+    CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
+};
+use serde::Serialize;
 
 use super::{
-    delivery::{cook_project_read_only, project_archive},
-    diagnostics::{Diagnostic, collect_build_diagnostics},
+    delivery::{cook_capture_archive, open_project_archive, project_archive},
+    diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
     inspect::resolve_shot_scene,
     read_project_manifest,
 };
@@ -46,13 +47,13 @@ pub struct ShotOptions {
     pub timeout: Duration,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct ShotReport {
     pub schema_version: u32,
     pub ok: bool,
     pub diagnostics: Vec<Diagnostic>,
     #[serde(flatten)]
-    pub metadata: Map<String, Value>,
+    pub evidence: Option<CaptureEvidence>,
     #[serde(skip)]
     pub interrupted: bool,
 }
@@ -91,13 +92,13 @@ pub fn capture_project(
             &mut diagnostics,
         )
         .map_err(|error| error.diagnostics().to_vec())?;
+        if !diagnostics_ok(&diagnostics) {
+            return Err(Vec::new());
+        }
         let (archive, mut existing_archive) = match &options.archive {
             ArchiveSelection::Existing => {
                 let archive = project_archive(project);
-                let verified = nara_asset::source::SourceDirectory::open_root(project)
-                    .and_then(|root| root.open_dir(".nara"))
-                    .and_then(|state| state.open_file("game.npak"));
-                let file = match verified {
+                let file = match open_project_archive(project) {
                     Ok(file) => file,
                     Err(error) => {
                         let (code, message) = if error.kind() == io::ErrorKind::NotFound {
@@ -123,9 +124,17 @@ pub fn capture_project(
         let protected: Vec<_> = std::iter::once(archive.as_path())
             .chain(compare.as_deref())
             .collect();
-        let out = validate_png_output(&out, &protected).map_err(|error| {
-            vec![failure("output_failed", error.to_string()).at_path(out.to_string_lossy())]
-        })?;
+        let outputs = options
+            .settings
+            .output_plan(&out, &protected)
+            .and_then(|outputs| {
+                protect_project_packs(project, &outputs)?;
+                Ok(outputs)
+            })
+            .map_err(|error| {
+                vec![failure("output_failed", error.to_string()).at_path(out.to_string_lossy())]
+            })?;
+        let out = &outputs.views[0].out;
         if stop() {
             return Err(vec![cancelled()]);
         }
@@ -134,20 +143,18 @@ pub fn capture_project(
             .parent()
             .map_or_else(env::temp_dir, Path::to_path_buf);
         check_helper(&cwd, &helper, &mut stop, &mut helper_stderr).map_err(|error| vec![*error])?;
-        let _verified_snapshot: Option<tempfile::TempPath>;
-        let archive = if let ArchiveSelection::Cook(trust) = &options.archive {
-            _verified_snapshot = None;
-            let cooked = cook_project_read_only(project, *trust, &mut stop, |event| {
-                if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
-                    collect_build_diagnostics(diagnostic, &mut diagnostics);
-                }
-                build_output(event);
-            })
-            .map_err(|error| vec![Diagnostic::from(&error)])?;
-            cooked.archive
+        let temporary_archive = if let ArchiveSelection::Cook(trust) = &options.archive {
+            Some(
+                cook_capture_archive(project, manifest, scene, *trust, &mut stop, |event| {
+                    if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+                        collect_build_diagnostics(diagnostic, &mut diagnostics);
+                    }
+                    build_output(event);
+                })
+                .map_err(|error| vec![Diagnostic::from(&error)])?,
+            )
         } else if let Some(mut source) = existing_archive.take() {
-            // Copy from the already-opened verified handle into a private temp snapshot so the
-            // helper reads the exact verified file without a path-replacement TOCTOU window.
+            // Copy the verified handle so helper launch cannot race with path replacement.
             let mut snapshot = tempfile::Builder::new()
                 .prefix("nara-shot-")
                 .suffix(".npak")
@@ -164,18 +171,15 @@ pub fn capture_project(
                         .at_path(archive.to_string_lossy()),
                 ]
             })?;
-            let path = snapshot.into_temp_path();
-            let snapshot_path = path.to_path_buf();
-            _verified_snapshot = Some(path);
-            snapshot_path
+            Some(snapshot.into_temp_path())
         } else {
-            _verified_snapshot = None;
-            archive
+            None
         };
+        let archive = temporary_archive.as_deref().unwrap_or(&archive);
         let mut arguments: Vec<OsString> = vec![
             "--json".into(),
             "--archive".into(),
-            archive.into_os_string(),
+            archive.as_os_str().to_owned(),
             "--scene".into(),
             scene.to_string().into(),
             "--out".into(),
@@ -203,7 +207,7 @@ pub fn capture_project(
                 failure("helper_failed", error.to_string())
             }]
         })?;
-        let report: ShotReport = serde_json::from_slice(&report).map_err(|error| {
+        let report: CaptureReport = serde_json::from_slice(&report).map_err(|error| {
             vec![failure(
                 "invalid_helper_report",
                 format!("nara-shot exited with {status} and returned invalid JSON: {error}"),
@@ -211,7 +215,13 @@ pub fn capture_project(
         })?;
         if report.schema_version != SCHEMA_VERSION
             || report.ok != status.success()
-            || !evidence::valid(&report, &out, scene, compare.as_deref(), &options.settings)
+            || !evidence::valid(
+                &report,
+                &outputs,
+                scene,
+                compare.as_deref(),
+                &options.settings,
+            )
         {
             return Err(vec![failure(
                 "invalid_helper_report",
@@ -221,10 +231,24 @@ pub fn capture_project(
         Ok(report)
     })();
     match result {
-        Ok(mut report) => {
-            diagnostics.append(&mut report.diagnostics);
-            report.diagnostics = diagnostics;
-            report
+        Ok(report) => {
+            diagnostics.extend(report.diagnostics.into_iter().map(|entry| {
+                let severity = match entry.severity {
+                    CaptureSeverity::Error => DiagnosticSeverity::Error,
+                    CaptureSeverity::Warning => DiagnosticSeverity::Warning,
+                };
+                let mut diagnostic =
+                    Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
+                diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
+                diagnostic
+            }));
+            ShotReport {
+                schema_version: SCHEMA_VERSION,
+                ok: diagnostics_ok(&diagnostics),
+                diagnostics,
+                evidence: report.evidence,
+                interrupted: false,
+            }
         }
         Err(mut errors) => {
             let interrupted = stop();
@@ -244,13 +268,42 @@ pub fn capture_project(
             }
             ShotReport {
                 schema_version: SCHEMA_VERSION,
-                ok: false,
+                ok: diagnostics_ok(&unique),
                 diagnostics: unique,
-                metadata: Map::new(),
+                evidence: None,
                 interrupted,
             }
         }
     }
+}
+
+fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
+    let packs = match project.join(".nara/packs").canonicalize() {
+        Ok(packs) => packs,
+        // Every planned output already has an existing, canonical parent.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for path in outputs
+        .views
+        .iter()
+        .flat_map(|view| std::iter::once(&view.out).chain(view.aovs.values()))
+    {
+        if path.ancestors().any(|parent| {
+            parent == packs
+                || cfg!(windows)
+                    && parent
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(packs.as_os_str().as_encoded_bytes())
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capture outputs must be outside the project .nara/packs directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn absolute(path: &Path, code: &str) -> Result<PathBuf, Vec<Diagnostic>> {
@@ -354,7 +407,7 @@ fn cancelled() -> Diagnostic {
 fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(
         format!("nara.shot.{code}"),
-        super::diagnostics::DiagnosticSeverity::Error,
+        DiagnosticSeverity::Error,
         "shot",
         message,
     )
@@ -363,6 +416,37 @@ fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara_core::visual_verification::{Aov, CaptureViewOutput};
+
+    #[test]
+    fn pack_protection_checks_secondary_views_and_aovs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let packs = root.join(".nara/packs");
+        let neighbor = root.join(".nara/packs-preview");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::create_dir(&neighbor).unwrap();
+        let mut outputs = CaptureOutputPlan {
+            views: vec![
+                CaptureViewOutput {
+                    out: root.join("main.png"),
+                    aovs: Default::default(),
+                },
+                CaptureViewOutput {
+                    out: neighbor.join("detail.png"),
+                    aovs: Default::default(),
+                },
+            ],
+        };
+        assert!(protect_project_packs(&root, &outputs).is_ok());
+        outputs.views[1]
+            .aovs
+            .insert(Aov::Depth, packs.join("detail.depth.png"));
+        assert!(protect_project_packs(&root, &outputs).is_err());
+        outputs.views[1].aovs.clear();
+        outputs.views[1].out = packs.join("detail.png");
+        assert!(protect_project_packs(&root, &outputs).is_err());
+    }
 
     #[test]
     fn capture_keeps_a_one_shot_cancellation() {

@@ -1,22 +1,118 @@
+use std::collections::BTreeSet;
+
+use nara::core::visual_verification::{
+    CameraOverride, CameraTarget, CaptureSettings, viewport_height,
+};
 use nara::{
-    core::{Color, Vec3},
-    ecs::{Entity, World},
-    render_core::{ExtractedView, ExtractedViews, RenderTarget, ViewDimension},
+    core::{Color, Mat3, Mat4, Vec3},
+    ecs::{Entity, Or, With, World},
+    render_core::{ExtractedView, ExtractedViews, RenderImagePacket, RenderTarget, ViewDimension},
     render2d::Camera2d,
     render3d::{Camera3d, Projection3d},
     scene::{
-        SceneManager,
-        components::{AmbientLight, Camera2dSource, DirectionalLight, PointLight, SpotLight},
-        spatial::{
-            GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d, Transform3d,
+        Name, SceneManager,
+        components::{
+            AmbientLight, Camera2dSource, Camera3dSource, DirectionalLight, PointLight, SpotLight,
         },
+        spatial::{InheritedVisibility, Transform2d, Transform3d},
     },
 };
-use serde_json::{Value, json};
 
-use nara::core::visual_verification::{CameraOverride, viewport_height};
+use crate::wire::{
+    CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureProjection, CaptureViewport,
+};
 
-pub fn spawn_override(
+#[derive(Clone, Copy)]
+pub struct CameraBinding {
+    pub target: RenderTarget,
+    pub override_pose: Option<CameraOverride>,
+    explicit: Option<(Entity, ViewDimension)>,
+}
+
+pub fn bind(
+    world: &mut World,
+    images: &[RenderImagePacket],
+    settings: &CaptureSettings,
+) -> Result<Vec<CameraBinding>, String> {
+    let mut used = BTreeSet::new();
+    let mut bindings = Vec::with_capacity(images.len());
+    for (index, image) in images.iter().enumerate() {
+        let target = RenderTarget::Image(image.image());
+        let selector = settings.cameras.get(index);
+        let override_pose = match selector {
+            Some(CameraTarget::Override(pose)) => Some(*pose),
+            _ => settings.camera,
+        };
+        let explicit = if let Some(pose) = override_pose {
+            let entity = spawn_override(world, pose, target, settings.height)?;
+            let dimension = match pose {
+                CameraOverride::TwoD { .. } => ViewDimension::TwoD,
+                CameraOverride::ThreeD { .. } => ViewDimension::ThreeD,
+            };
+            Some((entity, dimension))
+        } else if let Some(selector) = selector {
+            let (entity, dimension) = find_authored(world, selector)?;
+            if !used.insert(entity) {
+                return Err("the same authored camera was selected more than once".into());
+            }
+            if dimension == ViewDimension::TwoD
+                && let Some(mut source) = world.get_mut::<Camera2dSource>(entity)
+            {
+                source.active = true;
+            }
+            Some((entity, dimension))
+        } else {
+            None
+        };
+        bindings.push(CameraBinding {
+            target,
+            override_pose,
+            explicit,
+        });
+    }
+    Ok(bindings)
+}
+
+fn find_authored(
+    world: &mut World,
+    selector: &CameraTarget,
+) -> Result<(Entity, ViewDimension), String> {
+    let mut cameras = world.query_filtered::<Entity, Or<(
+        With<Camera2dSource>,
+        With<Camera2d>,
+        With<Camera3dSource>,
+        With<Camera3d>,
+    )>>();
+    let manager = world.resource::<SceneManager>();
+    let mut matches = cameras.iter(world).filter(|&entity| match selector {
+        CameraTarget::Uuid(uuid) => manager
+            .address_of(world, entity)
+            .is_some_and(|address| address.entity == *uuid),
+        CameraTarget::Name(name) => world
+            .get::<Name>(entity)
+            .is_some_and(|value| value.0 == *name),
+        CameraTarget::Override(_) => false,
+    });
+    let selector = selector.argument();
+    let entity = matches
+        .next()
+        .ok_or_else(|| format!("no camera matches {selector:?}"))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "camera selector {selector:?} is ambiguous. Select by UUID"
+        ));
+    }
+    let dimension = if world.get::<Camera3d>(entity).is_some()
+        || world.get::<Camera3dSource>(entity).is_some()
+    {
+        ViewDimension::ThreeD
+    } else {
+        ViewDimension::TwoD
+    };
+    Ok((entity, dimension))
+}
+
+fn spawn_override(
     world: &mut World,
     camera: CameraOverride,
     target: RenderTarget,
@@ -56,7 +152,7 @@ pub fn spawn_override(
     })
 }
 
-pub fn route(world: &mut World, target: RenderTarget, explicit: Option<Entity>) {
+pub fn route(world: &mut World, bindings: &[CameraBinding]) {
     let mut cameras_2d = world.query::<(
         Entity,
         &mut Camera2d,
@@ -64,43 +160,74 @@ pub fn route(world: &mut World, target: RenderTarget, explicit: Option<Entity>) 
         &InheritedVisibility,
     )>();
     let mut cameras_3d = world.query::<(Entity, &mut Camera3d, &InheritedVisibility)>();
-    let mut candidates = Vec::new();
+    let automatic = bindings.iter().find(|binding| binding.explicit.is_none());
+    let mut first = None;
     for (entity, mut camera, source, visibility) in cameras_2d.iter_mut(world) {
-        if camera.target == target && Some(entity) != explicit {
+        if let Some(binding) = bindings
+            .iter()
+            .find(|binding| binding.explicit == Some((entity, ViewDimension::TwoD)))
+        {
+            camera.target = binding.target;
+            camera.enabled = true;
+        } else if bindings
+            .iter()
+            .any(|binding| binding.target == camera.target)
+        {
             camera.target = RenderTarget::PrimaryWindow;
         }
-        if explicit.is_none() && visibility.get() && source.is_none_or(|source| source.active) {
-            candidates.push((camera.order, entity, false));
+        if automatic.is_some()
+            && visibility.get()
+            && camera.enabled
+            && source.is_none_or(|source| source.active)
+        {
+            consider(&mut first, camera.order, entity, false);
         }
     }
     for (entity, mut camera, visibility) in cameras_3d.iter_mut(world) {
-        if camera.target == target && Some(entity) != explicit {
+        if let Some(binding) = bindings
+            .iter()
+            .find(|binding| binding.explicit == Some((entity, ViewDimension::ThreeD)))
+        {
+            camera.target = binding.target;
+            camera.enabled = true;
+        } else if bindings
+            .iter()
+            .any(|binding| binding.target == camera.target)
+        {
             camera.target = RenderTarget::PrimaryWindow;
         }
-        if explicit.is_none() && visibility.get() && camera.enabled {
-            candidates.push((camera.order, entity, true));
+        if automatic.is_some() && visibility.get() && camera.enabled {
+            consider(&mut first, camera.order, entity, true);
         }
     }
-    if let Some((_, entity, is_3d)) = candidates
-        .into_iter()
-        .min_by_key(|(order, entity, dimension)| (*order, *dimension, entity.index()))
-    {
+    if let Some((binding, (_, entity, is_3d))) = automatic.zip(first) {
         if is_3d {
             if let Some(mut camera) = world.get_mut::<Camera3d>(entity) {
-                camera.target = target;
+                camera.target = binding.target;
             }
         } else if let Some(mut camera) = world.get_mut::<Camera2d>(entity) {
-            camera.target = target;
+            camera.target = binding.target;
         }
     }
 }
 
-pub fn apply_default_light(world: &mut World, target: RenderTarget) -> bool {
+fn consider(first: &mut Option<(i32, Entity, bool)>, order: i32, entity: Entity, is_3d: bool) {
+    if first.is_none_or(|(old_order, old_entity, old_3d)| {
+        (order, is_3d, entity.index()) < (old_order, old_3d, old_entity.index())
+    }) {
+        *first = Some((order, entity, is_3d));
+    }
+}
+
+pub fn apply_default_light(world: &mut World, bindings: &[CameraBinding]) -> bool {
     let is_3d = world
         .resource::<ExtractedViews>()
         .as_slice()
         .iter()
-        .any(|view| view.target == target && view.dimension() == ViewDimension::ThreeD);
+        .any(|view| {
+            view.dimension() == ViewDimension::ThreeD
+                && bindings.iter().any(|binding| binding.target == view.target)
+        });
     if !is_3d || has_effective_light(world) {
         return false;
     }
@@ -154,58 +281,88 @@ pub fn describe(
     world: &World,
     view: &ExtractedView,
     explicit: Option<CameraOverride>,
-) -> Option<Value> {
+) -> Option<CaptureCamera> {
     let entity = view.camera_entity;
     let scene_entity = world.resource::<SceneManager>().address_of(world, entity);
     let extent = view.viewport.extent();
-    let mut report = if view.dimension() == ViewDimension::TwoD {
+    let pose = if let Some(mapping) = view.mapping_2d() {
         let camera = world.get::<Camera2d>(entity)?;
-        let pose = world.get::<GlobalTransform2d>(entity)?;
-        let zoom = match explicit {
-            Some(CameraOverride::TwoD { zoom, .. }) => zoom,
-            _ => extent.height as f32 / camera.viewport_height,
-        };
-        json!({
-            "dimension": "2d", "center": pose.translation().to_array(), "zoom": zoom,
-            "viewport_height": camera.viewport_height, "world_from_camera": pose.matrix().to_cols_array(),
-        })
+        let viewport_height = camera.viewport_height / camera.zoom;
+        let half =
+            nara::render_core::view::orthographic_half_extents(viewport_height, view.viewport)?;
+        let world_from_camera = mapping.clip_to_world_matrix() * Mat3::from_scale(half.recip());
+        CaptureCameraPose::TwoD {
+            center: mapping.clip_to_world(nara::core::Vec2::ZERO).to_array(),
+            zoom: extent.height as f32 / viewport_height,
+            viewport_height,
+            world_from_camera: [
+                world_from_camera.x_axis.x,
+                world_from_camera.x_axis.y,
+                world_from_camera.y_axis.x,
+                world_from_camera.y_axis.y,
+                world_from_camera.z_axis.x,
+                world_from_camera.z_axis.y,
+            ],
+            world_to_clip: mapping.world_to_clip_matrix().to_cols_array(),
+        }
     } else {
+        let mapping = view.mapping_3d()?;
         let camera = world.get::<Camera3d>(entity)?;
-        let pose = world.get::<GlobalTransform3d>(entity)?;
-        let transform = pose.matrix();
-        let position = pose.translation();
+        let position = mapping.camera_world_position()?;
+        let mut transform = Mat4::from_mat3(mapping.world_to_view_normal_matrix()?.transpose());
+        transform.w_axis = position.extend(1.0);
         let forward = -transform.z_axis.truncate().normalize_or_zero();
         let target = match explicit {
             Some(CameraOverride::ThreeD { target, .. }) => target,
             _ => position + forward,
         };
         let projection = match camera.projection {
-            Projection3d::Perspective { fov_y, near, far } => {
-                json!({"kind": "perspective", "fov_deg": fov_y.to_degrees(), "near": near, "far": far})
-            }
+            Projection3d::Perspective { fov_y, near, far } => CaptureProjection::Perspective {
+                fov_deg: fov_y.to_degrees(),
+                near,
+                far,
+            },
             Projection3d::Orthographic {
                 viewport_height,
                 near,
                 far,
-            } => {
-                json!({"kind": "orthographic", "viewport_height": viewport_height, "near": near, "far": far})
-            }
+            } => CaptureProjection::Orthographic {
+                viewport_height,
+                near,
+                far,
+            },
         };
-        json!({
-            "dimension": "3d", "eye": position.to_array(), "target": target.to_array(),
-            "forward": forward.to_array(), "world_from_camera": transform.to_cols_array(),
-            "projection": projection, "aspect_ratio": camera.aspect_ratio.unwrap_or(extent.width as f32 / extent.height as f32),
-            "msaa": format!("{:?}", camera.msaa),
-        })
+        let world_to_clip = mapping.world_to_clip_matrix();
+        CaptureCameraPose::ThreeD {
+            eye: position.to_array(),
+            target: target.to_array(),
+            forward: forward.to_array(),
+            world_from_camera: transform.to_cols_array(),
+            world_to_clip: world_to_clip.to_cols_array(),
+            clip_from_camera: (world_to_clip * transform).to_cols_array(),
+            projection,
+            aspect_ratio: camera
+                .aspect_ratio
+                .unwrap_or(extent.width as f32 / extent.height as f32),
+            msaa: format!("{:?}", camera.msaa),
+        }
     };
-    report["source"] = json!(if explicit.is_some() {
-        "override"
-    } else {
-        "authored"
-    });
-    report["entity_id"] = json!(scene_entity.map(|address| address.entity.to_string()));
-    report["order"] = json!(view.order);
-    Some(report)
+    Some(CaptureCamera {
+        source: if explicit.is_some() {
+            CaptureCameraSource::Override
+        } else {
+            CaptureCameraSource::Authored
+        },
+        entity_id: scene_entity.map(|address| address.entity.to_string()),
+        order: view.order,
+        viewport: CaptureViewport {
+            x: view.viewport.physical_x,
+            y: view.viewport.physical_y,
+            width: extent.width,
+            height: extent.height,
+        },
+        pose,
+    })
 }
 
 #[cfg(test)]
@@ -244,7 +401,10 @@ mod tests {
             0,
             None,
         );
-        assert_eq!(describe(&world, &view, None).unwrap()["dimension"], "3d");
+        assert!(matches!(
+            describe(&world, &view, None).unwrap().pose,
+            CaptureCameraPose::ThreeD { .. }
+        ));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::{
     path::Path,
 };
 
+use crate::wire::{CaptureComparison, CaptureComparisonBudgets, CapturePixelSummary};
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbaImage,
     codecs::png::{PngDecoder, PngEncoder},
@@ -11,7 +12,6 @@ use nara::core::{
     vfs::write_atomic,
     visual_verification::{Budget, ColorConversion, open_regular},
 };
-use serde_json::{Value, json};
 
 const MAX_REFERENCE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -63,14 +63,10 @@ pub fn write_png(
     pixels: &[u8],
     width: u32,
     height: u32,
+    color_type: image::ExtendedColorType,
 ) -> Result<String, PixelError> {
     let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(
-        pixels,
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-    )?;
+    PngEncoder::new(&mut png).write_image(pixels, width, height, color_type)?;
     write_atomic(path, &png)?;
     Ok(blake3::hash(&png).to_hex().to_string())
 }
@@ -111,7 +107,7 @@ pub fn convert(pixels: &mut [u8], conversion: ColorConversion) {
     }
 }
 
-pub fn summarize(pixels: &[u8]) -> Value {
+pub fn summarize(pixels: &[u8]) -> CapturePixelSummary {
     let (non_black, non_transparent) = pixels.as_chunks::<4>().0.iter().fold(
         (0, 0),
         |(non_black, non_transparent), [red, green, blue, alpha]| {
@@ -121,10 +117,18 @@ pub fn summarize(pixels: &[u8]) -> Value {
             )
         },
     );
-    json!({"non_black_pixels": non_black, "non_transparent_pixels": non_transparent})
+    CapturePixelSummary {
+        non_black_pixels: non_black as u64,
+        non_transparent_pixels: non_transparent as u64,
+    }
 }
 
-pub fn compare(pixels: &[u8], reference: &RgbaImage, path: &Path, budget: Budget) -> Value {
+pub fn compare(
+    pixels: &[u8],
+    reference: &RgbaImage,
+    path: &Path,
+    budget: Budget,
+) -> CaptureComparison {
     let (mut largest, mut total, mut outliers) = (0, 0_u64, 0);
     for (actual, expected) in pixels.as_chunks::<4>().0.iter().zip(reference.pixels()) {
         let diff =
@@ -138,23 +142,29 @@ pub fn compare(pixels: &[u8], reference: &RgbaImage, path: &Path, budget: Budget
     let ratio = outliers as f64 / (pixels.len() / 4) as f64;
     let mut exceeded = Vec::new();
     if budget.max_channel_diff.is_some_and(|limit| largest > limit) {
-        exceeded.push("max_channel_diff");
+        exceeded.push("max_channel_diff".into());
     }
     if budget.max_mean_abs_error.is_some_and(|limit| mean > limit) {
-        exceeded.push("max_mean_abs_error");
+        exceeded.push("max_mean_abs_error".into());
     }
     if budget.max_outlier_ratio.is_some_and(|limit| ratio > limit) {
-        exceeded.push("max_outlier_ratio");
+        exceeded.push("max_outlier_ratio".into());
     }
-    json!({
-        "reference": path.to_string_lossy(), "passed": exceeded.is_empty(), "exceeded_budgets": exceeded,
-        "channel_tolerance": budget.channel_tolerance, "max_channel_diff": largest,
-        "mean_abs_error": mean, "outlier_pixels": outliers, "outlier_ratio": ratio,
-        "budgets": {
-            "max_channel_diff": budget.max_channel_diff, "max_mean_abs_error": budget.max_mean_abs_error,
-            "max_outlier_ratio": budget.max_outlier_ratio,
+    CaptureComparison {
+        reference: path.to_string_lossy().into_owned(),
+        passed: exceeded.is_empty(),
+        exceeded_budgets: exceeded,
+        channel_tolerance: budget.channel_tolerance,
+        max_channel_diff: largest,
+        mean_abs_error: mean,
+        outlier_pixels: outliers as u64,
+        outlier_ratio: ratio,
+        budgets: CaptureComparisonBudgets {
+            max_channel_diff: budget.max_channel_diff,
+            max_mean_abs_error: budget.max_mean_abs_error,
+            max_outlier_ratio: budget.max_outlier_ratio,
         },
-    })
+    }
 }
 
 #[cfg(test)]
@@ -168,7 +178,10 @@ mod tests {
         assert_eq!(pixels, [255, 187, 0, 128, 0, 0, 0, 0, 9, 8, 7, 255]);
         assert_eq!(
             summarize(&pixels),
-            json!({"non_black_pixels": 2, "non_transparent_pixels": 2})
+            CapturePixelSummary {
+                non_black_pixels: 2,
+                non_transparent_pixels: 2
+            }
         );
     }
 
@@ -203,10 +216,10 @@ mod tests {
         };
         let path = Path::new("reference.png");
         let report = compare(&actual, &reference, path, budget);
-        assert_eq!(report["passed"], true);
-        assert_eq!(report["max_channel_diff"], 4);
-        assert_eq!(report["mean_abs_error"], 0.75);
-        assert_eq!(report["outlier_ratio"], 0.5);
+        assert!(report.passed);
+        assert_eq!(report.max_channel_diff, 4);
+        assert_eq!(report.mean_abs_error, 0.75);
+        assert_eq!(report.outlier_ratio, 0.5);
         let stricter = Budget {
             max_channel_diff: Some(3),
             max_mean_abs_error: Some(0.74),
@@ -214,12 +227,12 @@ mod tests {
             ..budget
         };
         assert_eq!(
-            compare(&actual, &reference, path, stricter)["exceeded_budgets"],
-            json!([
+            compare(&actual, &reference, path, stricter).exceeded_budgets,
+            [
                 "max_channel_diff",
                 "max_mean_abs_error",
                 "max_outlier_ratio"
-            ])
+            ]
         );
     }
 }
