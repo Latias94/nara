@@ -1,79 +1,160 @@
-style ".app-tooltip" {
-    flex-direction column
-    align-items start
-    gap $space.xs
-}
+@fret(1)
 
-style ".app-tooltip-trigger" {
-    min-height 28
-    padding $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    align-items center
-    gap $space.xs
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
-    rim-color $rim.highlight
-    radius $radius.sm
+import "button.fret"
+import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as icons
+style (.app-tooltip) {
+    align-items: "start"
+    pointer-filter: "ignore-self"
 }
-
-style ".app-tooltip-trigger:hover" { border-color $border.strong; }
-style ".app-tooltip-trigger:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-tooltip-label" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    pointer-events none
+style (.app-tooltip.custom-trigger) {
+    align-self: "start"
 }
-style ".app-tooltip-icon" { width 14; height 14; color $text.muted; pointer-events none; }
-
-style ".app-tooltip-panel" {
-    flex-direction column
-    max-width 240
-    padding $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.overlay
-    border-width 1
-    border-color $border.default
-    rim-color $rim.highlight
-    radius $radius.sm
-    pointer-events none
+style (.app-tooltip-panel) {
+    padding: $(space.sm)
+    gap: 0px
+    pointer-filter: "ignore-tree"
+    opacity: 0
 }
-
-style ".app-tooltip-message" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
+style (.app-tooltip-panel[data-state="closed"]) {
+    opacity: 0
 }
-
-template Tooltip {
-    param open #false
-    param presentation "tooltip"
-    param placement "above-center"
-    param trigger_label "Help"
-    param message ""
-    param on_show #null
-    param on_hide #null
-    box id=tooltip part=root class=app-tooltip ...rest {
-        box id=tooltip-anchor part=anchor on-pointer-enter="{on_show}" on-pointer-leave="{on_hide}" {
-            slot trigger id=slot-trigger {
-                box id=tooltip-trigger part=trigger class=app-tooltip-trigger focusable=#true \
-                    labelled-by="#tooltip-label" described-by="#tooltip-message" {
-                    icon "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 16v-4m0-4h.01" stroke-width=2 class=app-tooltip-icon
-                    text id=tooltip-label part=label class=app-tooltip-label value="{trigger_label}"
+style (.app-tooltip-panel[data-state="open"]) {
+    opacity: 1
+    @transition(opacity, 100ms, "ease-out")
+}
+style (.app-tooltip-panel[data-instant="group"]) {
+    @transition(opacity, 0ms, "linear")
+}
+style (.app-hover-card) {
+    min-width: 0px
+    align-items: "start"
+}
+style (.app-hover-card-panel) {
+    gap: $(space.sm)
+    padding: $(space.md)
+}
+// A trigger slot accepts the caller's focusable control without creating another tab stop.
+export template Tooltip {
+    param trigger_label: String = "Help"
+    param message: String = ""
+    param delay: Duration = 500ms
+    param attached: Bool = false
+    param warm_group: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box {
+        display: "contents"
+        if (message != "") {
+            tooltip &tooltip @part(root) @class(app-attached-overlay, attached) @class(custom-trigger, has_slot("trigger")) ...root {
+                key: "tooltip"
+                class: "app-tooltip"
+                delay: delay
+                warm-group: warm_group
+                trigger-wrapper: !attached && has_slot("trigger")
+                if (!attached) {
+                    box &tooltip_anchor @part(trigger) {
+                        key: "tooltip_trigger"
+                        focusable: !has_slot("trigger")
+                        class: has_slot("trigger") ? "" : "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        labelled-by: has_slot("trigger") ? null : "#tooltip_label"
+                        slot trigger(tooltip_text: message) {
+                            TooltipCaption(label: trigger_label)
+                        }
+                    }
+                }
+                text &tooltip_panel @part(content) {
+                    class: "app-overlay-surface app-overlay-description app-tooltip-panel"
+                    max-width: min(272, $(env.vw) - 2 * $(space.lg))
+                    value: message
+                }
+            }
+        } else {
+            box &tooltip @part(root) @class(app-attached-overlay, attached) @class(custom-trigger, has_slot("trigger")) ...root {
+                key: "tooltip"
+                class: "app-tooltip"
+                if (!attached) {
+                    slot trigger(tooltip_text: message) {
+                        TooltipTrigger(label: trigger_label)
+                    }
                 }
             }
         }
-        if "{presentation != 'embedded' || open}" id=tooltip-present {
-            box id=tooltip-panel part=panel class=app-tooltip-panel \
-                layer="{presentation == 'embedded' ? null : 'tooltip'}" open="{open}" \
-                anchor="{presentation == 'embedded' ? null : '#tooltip-anchor'}" placement="{placement}" {
-                slot body id=slot-body {
-                    text id=tooltip-message part=message class=app-tooltip-message value="{message}"
+    }
+}
+template TooltipTrigger {
+    param label: String
+    row &tooltip_trigger {
+        key: "tooltip_trigger"
+        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+        labelled-by: "#tooltip_label"
+        TooltipCaption(label: label)
+    }
+}
+template TooltipCaption {
+    param label: String
+    icons::Icon(path: $(icons::icon.info), size: 14, color: $(text.muted)) {
+        root {
+            pointer-filter: "ignore-tree"
+        }
+    }
+    text &tooltip_label {
+        key: "tooltip_label"
+        class: "app-button-text app-button-variant-outline app-button-size-sm"
+        value: label
+        pointer-filter: "ignore-tree"
+    }
+}
+export template HoverCard {
+    param trigger_label: String = "Preview"
+    param title: String = "Details"
+    param description: String = ""
+    param delay: Duration = 400ms
+    param attached: Bool = false
+    param warm_group: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box {
+        display: "contents"
+        hover_card &hover_card @class(app-attached-overlay, attached) ...root {
+            key: "hover_card"
+            class: "app-hover-card"
+            trigger-wrapper: !attached && has_slot("trigger")
+            delay: delay
+            warm-group: warm_group
+            side: "bottom"
+            align: "start"
+            placement-gap: 8px
+            placement-margin: 4px
+            if (!attached) {
+                if (has_slot("trigger")) {
+                    box &hover_card_anchor @part(trigger) {
+                        focusable: false
+                        slot trigger
+                    }
+                } else {
+                    button &hover_card_trigger @part(trigger) {
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        label: trigger_label
+                    }
                 }
+            }
+            box &hover_card_panel @part(content) {
+                class: "app-overlay-surface app-overlay-motion app-hover-card-panel"
+                width: min(272, $(env.vw) - 2 * $(space.lg))
+                labelled-by: "#hover_card_title"
+                described-by: "#hover_card_description"
+                text &hover_card_title {
+                    key: "hover_card_title"
+                    class: "app-overlay-title"
+                    value: title
+                }
+                if (description != "") {
+                    text &hover_card_description {
+                        key: "hover_card_description"
+                        class: "app-overlay-description"
+                        value: description
+                    }
+                }
+                slot default
             }
         }
     }

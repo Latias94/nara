@@ -795,11 +795,14 @@ fn cursor_options(world: &World, entity: Entity) -> CursorOptions {
         .get::<CursorOptions>(entity)
         .copied()
         .unwrap_or_default();
-    cursor.icon = match world.get::<WindowCursorHint>(entity) {
-        Some(WindowCursorHint::Override(icon)) => *icon,
-        Some(WindowCursorHint::Fallback(icon)) if cursor.icon == CursorIcon::Default => *icon,
-        _ => cursor.icon,
-    };
+    match world.get::<WindowCursorHint>(entity) {
+        Some(WindowCursorHint::Override(icon)) => cursor.icon = *icon,
+        Some(WindowCursorHint::Fallback(icon)) if cursor.icon == CursorIcon::Default => {
+            cursor.icon = *icon;
+        }
+        Some(WindowCursorHint::Hide) => cursor.visible = false,
+        _ => {}
+    }
     cursor
 }
 
@@ -1100,6 +1103,15 @@ mod tests {
         );
         assert_eq!(world.get::<CursorOptions>(entity), Some(&next));
 
+        world.entity_mut(entity).insert(WindowCursorHint::Hide);
+        assert_eq!(
+            cursor_options(&world, entity),
+            CursorOptions {
+                visible: false,
+                ..next
+            }
+        );
+        assert_eq!(world.get::<CursorOptions>(entity), Some(&next));
         world.entity_mut(entity).insert(WindowCursorHint::Inherit);
         assert_eq!(cursor_options(&world, entity), next);
 

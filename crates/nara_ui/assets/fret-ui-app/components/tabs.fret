@@ -1,56 +1,226 @@
-style ".app-tabs" { width "100%"; flex-direction column; gap $space.sm; }
+@fret(1)
 
-style ".app-tabs-list" {
-    flex-wrap wrap
-    gap $space.xs
-    padding $space.xs
-    bg $surface.input
-    border-width 1
-    border-color $border.subtle
-    radius $radius.md
+import "@fret-ui/icons/index.fret" as icons
+
+export struct TabItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    content: String = ""
+    closable: Bool = false
 }
 
-style ".app-tab" {
-    min-height 28
-    flex-grow 1
-    padding-start $space.md
-    padding-end $space.md
-    align-items center
-    justify-content center
-    radius $radius.sm
-    cursor pointer
+style (.app-tabs) {
+    width: 100%
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
 }
-
-style ".app-tab:hover" { bg $surface.raised; }
-style ".app-tab:active" { bg $surface.elevated; }
-style ".app-tab:selected" { bg $accent.subtle; rim-color $rim.highlight; }
-style ".app-tab:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-tab:disabled" { opacity 0.5; cursor auto; }
-
-style ".app-tab-label" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
-style ".app-tabs-panel" { flex-direction column; gap $space.xs; padding $space.sm; }
-style ".app-tabs-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
-
-template Tabs {
-    param items
-    param selected
-    param label "Tabs"
-    tabs id=tabs part=root class=app-tabs bind:value="{selected}" ...rest {
-        box id=tabs-list part=strip class=app-tabs-list aria-label="{label}" {
-            slot tabs id=slot-tabs {
-                for item=tab in="{items}" key=id id=tab-items {
-                    box id=tab part=tab class=app-tab item-key="{tab.id}" labelled-by="#tab-label" disabled="{tab.disabled == true}" {
-                        text id=tab-label part=label class=app-tab-label value="{tab.label}" pointer-events=none
+style (.app-tabs[data-orientation="vertical"]) {
+    flex-direction: "row"
+}
+style (.app-tabs-list) {
+    width: 100%
+    min-width: 0px
+    flex-direction: "row"
+    gap: $(space.xs)
+    padding: $(space.xs)
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.md)
+}
+style (.app-tabs-list[data-orientation="vertical"]) {
+    width: "auto"
+    flex-direction: "column"
+    flex-shrink: 0
+}
+style (.app-tab) {
+    min-width: 72px
+    min-height: $(control.height-sm)
+    flex-grow: 1
+    flex-shrink: 0
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    gap: $(space.xs)
+    align-items: "center"
+    justify-content: "center"
+    border-width: 1
+    border-color: alpha($(border.default), 0)
+    radius: $(radius.xs)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-tab:selected) {
+    bg: $(surface.raised)
+    border-color: $(border.default)
+    background-clip: $(surface.clip)
+    box-shadow: $(shadow.control)
+}
+style (.app-tab:hover:not(:disabled)) {
+    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.elevated), $(accent.primary), 0.055) : $(accent.subtle)
+}
+style (.app-tab:active:not(:disabled)) {
+    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.elevated), $(accent.primary), 0.085) : $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-tab:focus-visible) {
+    box-shadow: "none"
+    ring-color: $(border.focus)
+    ring-width: 2
+    ring-offset: 1
+}
+style (.app-tab:disabled) {
+    bg: alpha($(surface.raised), 0)
+    cursor: "auto"
+}
+style (.app-tab[data-orientation="vertical"]) {
+    flex-grow: 0
+}
+style (.app-tab-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+}
+style (.app-tab-label:disabled) {
+    color: $(text.disabled)
+}
+style (.app-tab-close) {
+    width: 20px
+    height: 20px
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    radius: $(radius.xs)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-tab-close:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-tab-close:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-tab-close:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-tab-close:disabled) {
+    cursor: "auto"
+}
+style (.app-tabs-indicator) {
+    position: "absolute"
+    inset-bottom: 0px
+    width: 0px
+    height: 2px
+    bg: $(accent.primary)
+    radius: $(radius.pill)
+    pointer-filter: "ignore-tree"
+}
+style (.app-tabs-indicator[data-orientation="vertical"]) {
+    inset-start: 0px
+    width: 2px
+    height: 0px
+}
+style (.app-tabs-panel) {
+    min-width: 0px
+    flex-grow: 1
+    flex-direction: "column"
+    gap: $(space.xs)
+    padding: $(space.sm)
+}
+style (.app-tabs-copy) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+}
+export template Tabs {
+    param items: List<TabItem>
+    param inout selected: RowKey?
+    param label: String = "Tabs"
+    param indicator_duration: Int = 160
+    param activation: String = "automatic"
+    param orientation: String = "horizontal"
+    event change(RowKey)
+    event close(RowKey)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    if (len(items) > 0 || has_slot("tabs")) {
+        tabs &tabs @part(root) ...root {
+            key: "tabs"
+            class: "app-tabs"
+            activation: activation
+            orientation: orientation
+            on change(key) => emit self::change(key)
+            on close(request) => emit self::close(request.key)
+            value <=>? selected
+            indicator-duration: $(env.reduced-motion) == true ? 0 : indicator_duration
+            scroll_view &tabs_list @part(strip) {
+                key: "tabs_list"
+                class: "app-tabs-list"
+                scroll-axis: orientation
+                focusable: false
+                aria-label: label
+                slot tabs {
+                    for tab in (items) key (tab.id) {
+                        box &tab @part(tab) {
+                            key: "tab"
+                            class: "app-tab"
+                            item-key: tab.id
+                            closable: tab.closable == true
+                            labelled-by: "#tab_label"
+                            disabled: tab.disabled == true
+                            text &tab_label {
+                                key: "tab_label"
+                                class: "app-tab-label"
+                                value: tab.label
+                                pointer-filter: "ignore-tree"
+                            }
+                            if (tab.closable == true) {
+                                button &tab_close @part(close) {
+                                    key: "tab_close"
+                                    class: "app-tab-close"
+                                    item-key: tab.id
+                                    aria-label: "Close"
+                                    icons::Icon(
+                                        path: $(icons::icon.close),
+                                        size: 14,
+                                        color: tab.disabled == true ? $(text.disabled) : $(text.secondary),
+                                    ) {
+                                        root { pointer-filter: "ignore-tree" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                box &tabs_indicator @part(indicator) {
+                    class: "app-tabs-indicator"
+                }
+            }
+            for tab in (items) key (tab.id) {
+                box &tabs_panel @part(panel) {
+                    class: "app-tabs-panel"
+                    item-key: tab.id
+                    aria-label: tab.label
+                    slot panel(tab: tab) {
+                        text &tabs_content {
+                            class: "app-tabs-copy"
+                            value: tab.content
+                            focusable: true
+                        }
                     }
                 }
             }
         }
-        for item=tab in="{items}" key=id id=tab-panels {
-            box id=tabs-panel part=panel class=app-tabs-panel item-key="{tab.id}" aria-label="{tab.label}" {
-                slot panel id=slot-panel tab="{tab}" {
-                    text id=tabs-content class=app-tabs-copy value="{tab.content}"
-                }
-            }
+    } else {
+        box ...root {
+            display: "none"
         }
     }
 }

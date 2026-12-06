@@ -94,6 +94,8 @@ pub(crate) fn mouse_button(button: MouseButton) -> PointerButton {
 #[derive(Default)]
 pub(crate) struct ModifierState {
     held: [bool; 8],
+    locks_held: [bool; 2],
+    locks_enabled: [bool; 2],
     alt_graph_keys: BTreeSet<KeyCode>,
 }
 
@@ -105,6 +107,17 @@ impl ModifierState {
         reported_alt_graph: bool,
         consumed: bool,
     ) -> bool {
+        if let Some(index) = match key {
+            KeyCode::CapsLock => Some(0),
+            KeyCode::NumLock => Some(1),
+            _ => None,
+        } {
+            let pressed = phase == Pressed;
+            if !std::mem::replace(&mut self.locks_held[index], pressed) && pressed {
+                self.locks_enabled[index] = !self.locks_enabled[index];
+            }
+            return true;
+        }
         let alt_graph = match phase {
             Pressed => {
                 if reported_alt_graph {
@@ -137,7 +150,16 @@ impl ModifierState {
             ctrl: ctrl_left || ctrl_right,
             alt: alt_left || alt_right,
             meta: meta_left || meta_right,
+            caps_lock: self.locks_enabled[0],
+            num_lock: self.locks_enabled[1],
         }
+    }
+
+    pub(super) fn clear_held(&mut self) {
+        *self = Self {
+            locks_enabled: self.locks_enabled,
+            ..Self::default()
+        };
     }
 }
 
@@ -244,9 +266,10 @@ pub(super) fn navigate(direction: NavDirection, seat: InputSeatId) -> InputEvent
 }
 
 pub(crate) fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
-    use WindowCursorHint::{Fallback, Inherit, Override};
+    use WindowCursorHint::{Fallback, Hide, Inherit, Override};
     match icon {
         FretCursor::Default => Inherit,
+        FretCursor::None => Hide,
         FretCursor::Pointer => Fallback(CursorIcon::Pointer),
         FretCursor::Text => Override(CursorIcon::Text),
         FretCursor::Crosshair => Override(CursorIcon::Crosshair),
@@ -259,6 +282,19 @@ pub(crate) fn cursor_hint(icon: FretCursor) -> WindowCursorHint {
         FretCursor::ColResize => Override(CursorIcon::ColResize),
         FretCursor::RowResize => Override(CursorIcon::RowResize),
         FretCursor::Move => Override(CursorIcon::Move),
+        FretCursor::NwResize => Override(CursorIcon::NwResize),
+        FretCursor::NeResize => Override(CursorIcon::NeResize),
+        FretCursor::SwResize => Override(CursorIcon::SwResize),
+        FretCursor::SeResize => Override(CursorIcon::SeResize),
+        FretCursor::NResize => Override(CursorIcon::NResize),
+        FretCursor::SResize => Override(CursorIcon::SResize),
+        FretCursor::EResize => Override(CursorIcon::EResize),
+        FretCursor::WResize => Override(CursorIcon::WResize),
+        FretCursor::Cell => Override(CursorIcon::Cell),
+        FretCursor::Alias => Override(CursorIcon::Alias),
+        FretCursor::NoDrop => Override(CursorIcon::NoDrop),
+        FretCursor::ContextMenu => Override(CursorIcon::ContextMenu),
+        FretCursor::AllScroll => Override(CursorIcon::AllScroll),
         FretCursor::NotAllowed => Override(CursorIcon::NotAllowed),
         FretCursor::Wait => Override(CursorIcon::Wait),
         FretCursor::Progress => Override(CursorIcon::Progress),

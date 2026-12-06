@@ -7,11 +7,13 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
+fret-a11y = { workspace = true, optional = true }
+fret-base = { workspace = true, optional = true }
 fret-core = { workspace = true, optional = true }
 fret-data = { workspace = true, optional = true }
+fret-devtools = { workspace = true, optional = true }
 fret-render = { workspace = true, optional = true }
 fret-wgpu = { workspace = true, optional = true }
-fret-widgets = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
@@ -35,12 +37,14 @@ tempfile = "3.27"
 
 [features]
 default = ["runtime"]
-debug-hud = ["wgpu", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
+a11y = ["runtime", "dep:fret-a11y"]
+debug-hud = ["wgpu", "dep:fret-devtools", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
 font = ["dep:swash", "dep:ttf-parser"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
 fret-authoring = [
     "fret-assets",
     "fret-data/atlas",
+    "dep:fret-base",
     "dep:fret-render",
     "dep:naga",
     "dep:nara_render_core",
@@ -52,9 +56,9 @@ fret-authoring = [
 runtime = [
     "font",
     "fret-assets",
+    "dep:fret-base",
     "dep:fret-core",
     "dep:fret-render",
-    "dep:fret-widgets",
     "dep:nara_app",
     "dep:nara_audio",
     "nara_asset/cooked",
@@ -71,6 +75,7 @@ runtime = [
 wgpu = [
     "runtime",
     "dep:fret-wgpu",
+    "nara_app/diagnostics",
     "nara_render_core/wgpu",
     "dep:wgpu",
 ]

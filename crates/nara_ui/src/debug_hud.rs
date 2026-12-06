@@ -2,12 +2,16 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use fret_core::{InputEvent, NodeKind, UiAction, UiValue};
+use fret_core::{
+    DirtyFlags, InputEvent, NodeId, NodeKind, RoutingTraceSubscription, UiAction, UiTree, UiValue,
+    observe::{CoreFrameStats, InvalidationCause, UiObserver},
+};
 use fret_data::{DataStore, parse_blueprint};
+use fret_devtools::{FrameCounters, LayoutBlame};
 use nara_app::{
     App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime,
@@ -15,7 +19,8 @@ use nara_app::{
 use nara_asset::{AssetEventKind, AssetEvents};
 use nara_core::Vec2;
 use nara_ecs::{
-    IntoScheduleConfigs, NonSend, NonSendMut, Res, ResMut, bevy_ecs::message::MessageReader,
+    Entity, IntoScheduleConfigs, NonSend, NonSendMut, Query, Res, ResMut,
+    bevy_ecs::message::MessageReader,
 };
 use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSet, InputWindowEvent, InputWindowId,
@@ -73,6 +78,7 @@ impl Plugin for UiDebugHudPlugin {
             inspector: Panel::new(inspector),
             held: [false; 2],
             pointer: None,
+            observed: None,
             durations: VecDeque::with_capacity(SAMPLE_COUNT),
             next_update: Duration::ZERO,
             reload_cursor: 0,
@@ -127,6 +133,7 @@ struct DebugHud {
     inspector: Panel,
     held: [bool; 2],
     pointer: Option<(WindowId, Vec2)>,
+    observed: Option<UiId>,
     durations: VecDeque<Duration>,
     next_update: Duration,
     reload_cursor: u64,
@@ -160,9 +167,7 @@ fn shortcuts(
                     | InputWindowEvent::SurfaceRetired
             ) {
                 hud.held = [false; 2];
-            }
-            if hud.pointer.is_some_and(|(owner, _)| owner == window) {
-                hud.pointer = None;
+                hud.clear_pointer(window);
             }
             continue;
         }
@@ -172,7 +177,7 @@ fn shortcuts(
         match edge.kind {
             InputEdgeKind::PointerMoved { position, .. } => hud.pointer = Some((window, position)),
             InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. } => {
-                hud.pointer = None
+                hud.clear_pointer(window);
             }
             InputEdgeKind::Key {
                 key: key @ (KeyCode::F3 | KeyCode::F12),
@@ -194,6 +199,9 @@ fn shortcuts(
                             hud.reload_until = Duration::ZERO;
                         } else {
                             hud.inspector.toggle(&mut ui);
+                            if hud.inspector.mounted.is_none() {
+                                hud.set_observed_surface(&mut ui, None);
+                            }
                         }
                     }
                     frame.consume(index);
@@ -233,6 +241,7 @@ fn update_overlays(
     diagnostics: Res<RenderDiagnostics>,
     layers: Res<DebugDrawLayers>,
     assets: Res<AssetEvents>,
+    entities: Query<Entity>,
 ) {
     if let Some(id) = hud.metrics.mounted {
         if !time.delta.is_zero() {
@@ -254,15 +263,16 @@ fn update_overlays(
             );
         }
     }
-    if let Some(id) = hud.inspector.mounted {
-        let hit = hud.inspect_pointer(&ui);
-        if let Some(mut document) = ui.document_mut(id) {
-            write_inspector(document.data_mut(), hit);
-        }
-    }
+    hud.update_inspector(&mut ui, &entities);
 }
 
 impl DebugHud {
+    fn clear_pointer(&mut self, window: WindowId) {
+        if self.pointer.is_some_and(|(owner, _)| owner == window) {
+            self.pointer = None;
+        }
+    }
+
     fn publish_metrics(
         &mut self,
         data: &mut DataStore,
@@ -378,64 +388,203 @@ impl DebugHud {
         set(data, "reload", text(toast));
     }
 
-    fn inspect_pointer(&self, ui: &Ui) -> Option<Inspection> {
+    fn update_inspector(&mut self, ui: &mut Ui, entities: &Query<Entity>) {
+        let Some(panel) = self.inspector.mounted else {
+            return;
+        };
+        let hit = self.inspect_pointer(ui);
+        self.set_observed_surface(ui, hit.map(|(id, _)| id));
+        let inspection = hit.and_then(|(id, node)| inspect(ui, id, node, entities.iter().len()));
+        if let Some(mut document) = ui.document_mut(panel) {
+            write_inspector(document.data_mut(), inspection);
+        }
+    }
+
+    fn set_observed_surface(&mut self, ui: &mut Ui, observed: Option<UiId>) {
+        if self.observed != observed
+            && let Some(id) = std::mem::replace(&mut self.observed, observed)
+            && let Some(mut document) = ui.document_mut(id)
+        {
+            document.clear_inspection();
+        }
+    }
+
+    fn inspect_pointer(&self, ui: &Ui) -> Option<(UiId, NodeId)> {
         let (window, point) = self.pointer?;
         let surfaces = ui.surfaces.borrow();
-        for (&id, surface) in surfaces.iter().rev() {
-            if Some(id) == self.inspector.mounted
-                || Some(id) == self.metrics.mounted
-                || !matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
-                || surface.presented.is_none_or(|frame| frame.window != window)
-            {
-                continue;
-            }
-            let tree = surface.document.tree();
-            let root = surface.document.root();
-            let Some(node) = tree
-                .inspect_hit_test(root, point.to_array())
-                .filter(|node| *node != root)
-            else {
-                continue;
-            };
-            let Some(bounds) = tree.visual_bounds(node) else {
-                continue;
-            };
-            let name = tree
-                .key(node)
-                .or_else(|| {
-                    Some(match tree.kind(node)? {
-                        NodeKind::Box => "Box",
-                        NodeKind::Text(_) => "Text",
-                        NodeKind::RichText(_) => "Rich text",
-                        NodeKind::Sprite { .. } => "Sprite",
-                        NodeKind::Viewport { .. } => "Viewport",
-                        NodeKind::Custom { .. } => "Custom quad",
-                        NodeKind::Icon(_) => "Icon",
-                    })
-                })
-                .unwrap_or("Node");
-            return Some(Inspection {
-                name: format!("{name}  |  {id:?}"),
-                bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
-            });
+        surfaces
+            .iter()
+            .filter_map(|(&id, surface)| {
+                if Some(id) == self.inspector.mounted
+                    || Some(id) == self.metrics.mounted
+                    || !matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                    || surface.presented.is_none_or(|frame| frame.window != window)
+                {
+                    return None;
+                }
+                let document = &surface.document;
+                let tree = document.tree();
+                let root = document.root();
+                let node = tree.inspect_hit_test(root, point.to_array())?;
+                (node != root).then_some((surface.overlay_order(id), (id, node)))
+            })
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, hit)| hit)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct InspectionObservation {
+    trace: RoutingTraceSubscription,
+    observer: Arc<InspectionObserver>,
+    latest_route: Option<String>,
+}
+
+struct InspectionObserver {
+    previous: Option<Arc<dyn UiObserver>>,
+    counters: Mutex<Option<FrameCounters>>,
+}
+
+impl std::fmt::Debug for InspectionObserver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InspectionObserver")
+            .finish_non_exhaustive()
+    }
+}
+
+impl UiObserver for InspectionObserver {
+    fn on_frame(&self, stats: CoreFrameStats) {
+        *self.counters.lock().unwrap_or_else(PoisonError::into_inner) = Some(stats.into());
+        if let Some(previous) = &self.previous {
+            previous.on_frame(stats);
         }
-        None
+    }
+
+    fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
+        if let Some(previous) = &self.previous {
+            previous.on_invalidation(node, flags, cause);
+        }
+    }
+
+    fn wants_semantics_fingerprint(&self) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|observer| observer.wants_semantics_fingerprint())
+    }
+}
+
+impl InspectionObservation {
+    pub(crate) fn attach(tree: &mut UiTree, root: NodeId) -> Self {
+        let observer = Arc::new(InspectionObserver {
+            previous: tree.observer().cloned(),
+            counters: Mutex::new(None),
+        });
+        tree.set_observer(Some(observer.clone()));
+        Self {
+            trace: tree.subscribe_routing_trace(root, root),
+            observer,
+            latest_route: None,
+        }
+    }
+
+    pub(crate) fn detach(self, tree: &mut UiTree) {
+        let installed: Arc<dyn UiObserver> = self.observer.clone();
+        if tree
+            .observer()
+            .is_some_and(|current| Arc::ptr_eq(current, &installed))
+        {
+            tree.set_observer(self.observer.previous.clone());
+        }
+    }
+
+    fn read(&mut self) -> (&str, Option<FrameCounters>) {
+        if let Some(route) = self.trace.drain().last() {
+            self.latest_route = Some(format!(
+                "Input {:?} / {:?} ({:?})",
+                route.event, route.outcome, route.reason
+            ));
+        }
+        let counters = *self
+            .observer
+            .counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            self.latest_route.as_deref().unwrap_or("Waiting for input"),
+            counters,
+        )
     }
 }
 
 struct Inspection {
     name: String,
     bounds: [f32; 4],
+    layout: &'static str,
+    routing: String,
+    fret_work: String,
+    host_work: String,
+}
+
+fn inspect(ui: &mut Ui, id: UiId, node: NodeId, entities: usize) -> Option<Inspection> {
+    let work = ui.work(id)?;
+    let mut document = ui.document_mut(id)?;
+    let tree = document.tree();
+    let bounds = tree.visual_bounds(node)?;
+    let layout = LayoutBlame::inspect(tree, node)
+        .and_then(|blame| blame.issues.first().map(|issue| issue.explanation()))
+        .unwrap_or("No layout issues");
+    let kind = match tree.kind(node)? {
+        NodeKind::Box => "Box",
+        NodeKind::Text(_) => "Text",
+        NodeKind::RichText(_) => "Rich text",
+        NodeKind::Sprite { .. } => "Sprite",
+        NodeKind::Viewport { .. } => "Viewport",
+        NodeKind::RenderSlot { .. } => "Render slot",
+        NodeKind::Custom { .. } => "Custom quad",
+        NodeKind::Icon(_) => "Icon",
+    };
+    let name = format!("{}  |  {id:?}", tree.key(node).unwrap_or(kind));
+    let (routing, counters) = document.inspection().read();
+    let fret_work = counters.map_or_else(
+        || "Waiting for a Fret frame".to_owned(),
+        |work| {
+            format!(
+                "Fret / {} nodes / {} layouts / {} inputs",
+                work.live_nodes, work.layout_passes, work.input_events
+            )
+        },
+    );
+    Some(Inspection {
+        name,
+        bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
+        layout,
+        routing: routing.to_owned(),
+        fret_work,
+        host_work: format!(
+            "GPU / {} draws / {:.1} KiB uploaded / ECS / {entities} entities",
+            work.draw_calls,
+            work.instance_upload_bytes
+                .saturating_add(work.atlas_upload_bytes) as f64
+                / 1024.0,
+        ),
+    })
 }
 
 fn write_inspector(data: &mut DataStore, inspection: Option<Inspection>) {
     set(data, "has_hit", UiValue::Bool(inspection.is_some()));
     let Some(inspection) = inspection else {
         set(data, "node", text("Point at a game UI element"));
-        set(data, "rect", text(""));
+        for key in ["rect", "layout", "routing", "fret_work", "host_work"] {
+            set(data, key, text(""));
+        }
         return;
     };
     set(data, "node", text(inspection.name));
+    set(data, "layout", text(inspection.layout));
+    set(data, "routing", text(inspection.routing));
+    set(data, "fret_work", text(inspection.fret_work));
+    set(data, "host_work", text(inspection.host_work));
     let [x, y, width, height] = inspection.bounds;
     set(
         data,

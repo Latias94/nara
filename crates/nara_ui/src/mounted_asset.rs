@@ -334,7 +334,10 @@ mod tests {
 
         let path = AssetSourcePath::new("panel.fret").unwrap();
         let asset = |text: &str| {
-            let source = format!(r#"template Terminal {{ button id=power label="{text}"; }}"#);
+            let source = format!(
+                r#"@fret(1)
+template Terminal {{ button {{ key: "power"; label: "{text}" }} }}"#
+            );
             UiDocumentAsset {
                 document: FretDocumentAsset::new(
                     path.clone(),
@@ -441,7 +444,8 @@ mod tests {
         let views = ExtractedViews::default();
         let bundle = |text: &str, resources| {
             let source = format!(
-                r##"template Hud {{ text value="{text}" color="#ffffff" width=112 height=32; }}"##
+                r#"@fret(1)
+template Hud {{ text("{text}") {{ color: #ffffff; width: 112px; height: 32px }} }}"#
             );
             let path = AssetSourcePath::new("hud.fret").unwrap();
             UiDocumentAsset {

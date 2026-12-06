@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use fret_core::{PointerButton, UiValue};
+use fret_core::{PointerButton, UiValue, layout::Length};
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_core::{
@@ -83,18 +83,27 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     world.insert_resource(image_targets);
     let mut document = UiDocument::new(
         crate::parse_blueprint(
-            r##"
+            r#"@fret(1)
+            extern readonly warm: Bool = "warm"
+            extern readonly button_width: Length = "button_width"
+            action orange() = "orange"
+            action blue() = "blue"
             template Panel {
-                box width=128 height=128 flex-direction="row" {
-                    box bg="{warm ? '#ec6f31' : '#34d05a'}" width=64 height=128 {
-                        button width="{button_width}" height=40 on-click="orange";
+                row {
+                    width: 128px; height: 128px
+                    box {
+                        bg: warm ? #ec6f31 : #34d05a
+                        width: 64px; height: 128px
+                        backdrop-blur: 6px
+                        button { width: button_width; height: 40px; on click => emit orange() }
                     }
-                    box bg="#249fd0" width=64 height=128 {
-                        button width=64 height=40 on-click="blue";
+                    box {
+                        bg: #249fd0; width: 64px; height: 128px
+                        button { width: 64px; height: 40px; on click => emit blue() }
                     }
                 }
             }
-        "##,
+        "#,
         )
         .unwrap(),
         "Panel",
@@ -103,7 +112,11 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     let warm = document.data_mut().path("warm");
     let button_width = document.data_mut().path("button_width");
     assert!(document.data_mut().set(warm, UiValue::Bool(true)));
-    assert!(document.data_mut().set(button_width, UiValue::I64(64)));
+    assert!(
+        document
+            .data_mut()
+            .set(button_width, UiValue::Length(Length::Px(64.0)))
+    );
     let id = world.non_send_mut::<Ui>().mount(
         document,
         UiSurfaceMode::ScreenOverlay {
@@ -456,7 +469,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
             ui.document_mut(id)
                 .unwrap()
                 .data_mut()
-                .set(button_width, UiValue::I64(32))
+                .set(button_width, UiValue::Length(Length::Px(32.0)))
         );
     }
     let resized = submit_image(&mut renderer, app.world(), 10);

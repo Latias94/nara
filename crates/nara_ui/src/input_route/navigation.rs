@@ -55,7 +55,8 @@ impl Stick {
     fn update(&mut self, axis: GamepadAxis, value: f32) -> bool {
         const ENGAGE: f32 = 0.55;
         const RELEASE: f32 = 0.40;
-        const SWITCH_MARGIN: f32 = 0.15;
+        const OCTANT_RATIO: f32 = 0.414_213_57; // tan(22.5°)
+        const SWITCH_MARGIN: f32 = 0.10;
         match axis {
             GamepadAxis::LeftStickX => self.axes.x = value,
             GamepadAxis::LeftStickY => self.axes.y = value,
@@ -71,21 +72,32 @@ impl Stick {
         let direction = if self.axes.length_squared() < threshold * threshold {
             None
         } else {
-            let horizontal = match self.direction {
-                Some(NavDirection::Left | NavDirection::Right) => x + SWITCH_MARGIN >= y && x > 0.0,
-                Some(NavDirection::Up | NavDirection::Down) => x > y + SWITCH_MARGIN || y == 0.0,
-                None => x >= y,
-            };
-            Some(if horizontal {
-                if self.axes.x > 0.0 {
-                    NavDirection::Right
+            use NavDirection::*;
+            let diagonal = matches!(
+                self.direction,
+                Some(UpLeft | UpRight | DownLeft | DownRight)
+            );
+            let ratio = OCTANT_RATIO
+                + if diagonal {
+                    -SWITCH_MARGIN
                 } else {
-                    NavDirection::Left
+                    SWITCH_MARGIN
+                };
+            let right = self.axes.x > 0.0;
+            let up = self.axes.y > 0.0;
+            Some(if x.min(y) >= x.max(y) * ratio {
+                match (up, right) {
+                    (true, true) => UpRight,
+                    (true, false) => UpLeft,
+                    (false, true) => DownRight,
+                    (false, false) => DownLeft,
                 }
-            } else if self.axes.y > 0.0 {
-                NavDirection::Up
+            } else if x > y {
+                if right { Right } else { Left }
+            } else if up {
+                Up
             } else {
-                NavDirection::Down
+                Down
             })
         };
         std::mem::replace(&mut self.direction, direction) != direction
@@ -134,15 +146,14 @@ impl NavigationRoute {
                 let control = RepeatControl::Stick(gamepad);
                 let stick = self.sticks.entry(gamepad).or_default();
                 let changed = stick.update(axis, value.get());
-                if consumed || stick.direction.is_none() {
+                let Some(direction) = stick.direction.filter(|_| !consumed) else {
                     self.held.remove(&control);
                     return false;
-                }
+                };
                 if !changed {
                     return self.held.contains_key(&control);
                 }
                 self.held.remove(&control);
-                let direction = stick.direction.unwrap_or(NavDirection::Up);
                 let (response, owner) = dispatch(navigate(direction, edge.seat), Some(gamepad));
                 self.start_repeat(control, owner, now, settings);
                 return response.consumed;
@@ -251,4 +262,27 @@ fn repeatable_key(key: KeyCode) -> bool {
         key,
         ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Backspace | NumpadBackspace
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GamepadAxis::{LeftStickX, LeftStickY};
+
+    #[test]
+    fn stick_enters_and_leaves_diagonals_with_hysteresis() {
+        let mut stick = Stick::default();
+        assert!(stick.update(LeftStickX, 0.8));
+        assert_eq!(stick.direction, Some(NavDirection::Right));
+        assert!(!stick.update(LeftStickY, 0.35));
+        assert!(stick.update(LeftStickY, 0.5));
+        assert_eq!(stick.direction, Some(NavDirection::UpRight));
+        assert!(!stick.update(LeftStickY, 0.3));
+        assert!(stick.update(LeftStickY, 0.2));
+        assert_eq!(stick.direction, Some(NavDirection::Right));
+        assert!(stick.update(LeftStickY, -0.6));
+        assert_eq!(stick.direction, Some(NavDirection::DownRight));
+        assert!(stick.update(LeftStickX, -0.8));
+        assert_eq!(stick.direction, Some(NavDirection::DownLeft));
+    }
 }

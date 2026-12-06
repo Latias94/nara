@@ -2,8 +2,13 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use fret_core::{EditMode, EditPhase, PathId, UiAction, layout::Length};
-use fret_data::{DataStore, PathOrigin, UiValue, ValueKey};
+use fret_core::{
+    EditMode, EditPhase, EditSession, NodeId, PathId, SeatId, SurfaceOrigin, UiAction,
+    layout::Length, value::VectorChannel,
+};
+use fret_data::{
+    DataStore, PathOrigin, UiValue, ValueKey, frame::PublishedBatch, patch::WriterAuthority,
+};
 use nara_app::{
     App, CoreStage, FrameCleanup, FrameCleanupSet, FrameExecutionStart, FrameIntent,
     FrameIntentSet, PluginError, RealTime,
@@ -14,13 +19,15 @@ use nara_ecs::{
     bevy_ecs::{
         self,
         component::Mutable,
-        message::{Message, MessageCursor, Messages},
+        message::{Message, MessageCursor, MessageId, Messages},
         system::ScheduleSystem,
     },
 };
 use nara_input::InputSet;
 
 use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiId};
+
+pub use fret_core::TransactionId;
 
 /// Opts gameplay fields into projection and committed UI edits.
 ///
@@ -64,7 +71,7 @@ pub struct UiRowHop {
 impl UiEditTarget {
     /// Captures a named field or a chain of keyed row projections before the mount retires them.
     pub fn resolve(store: &DataStore, path: PathId) -> Result<Self, UiCommitError> {
-        let mut source = path;
+        let (mut source, _) = canonical_edit_path(store, path, None);
         let mut hops = Vec::new();
         while let Some((list, key_field, row_key, field)) = store.row_projection(source) {
             hops.push(UiRowHop {
@@ -78,7 +85,10 @@ impl UiEditTarget {
             .resolve_path(source)
             .ok_or(UiCommitError::UnknownPath(path))?;
         hops.reverse();
-        if !store.is_host_source(path) {
+        if !matches!(
+            WriterAuthority::for_path(store, path, None),
+            WriterAuthority::HostPath(_) | WriterAuthority::ProjectedHostPath { .. }
+        ) {
             if !hops.is_empty() && store.is_host_source(source) {
                 // Detect deleted or ambiguous rows even while their projection is still live.
                 let mut value = store.get(source);
@@ -117,6 +127,8 @@ impl UiEditTarget {
 pub struct UiCommit {
     pub target: UiEditTarget,
     pub mode: EditMode,
+    /// A scalar write to one component of the addressed vector, when present.
+    pub channel: Option<VectorChannel>,
 }
 
 impl UiCommit {
@@ -125,6 +137,7 @@ impl UiCommit {
             path,
             mode,
             phase: EditPhase::Commit,
+            channel,
             ..
         } = action
         else {
@@ -134,29 +147,60 @@ impl UiCommit {
         Ok(Self {
             target: UiEditTarget::resolve(store, *path)?,
             mode: mode.clone(),
+            channel: canonical_edit_path(store, *path, *channel).1,
         })
     }
 
-    /// Resolves a value for the host to stage using the target's captured `Begin` value.
-    /// Relative edits require a numeric baseline and a finite result.
+    /// Stages the edit when the target still has its captured `Begin` value.
     pub fn apply_to(&self, baseline: &UiValue) -> Result<UiValue, UiCommitError> {
+        self.apply_to_latest(baseline, baseline)
+    }
+
+    /// Stages the edit against its `Begin` baseline and the latest whole value.
+    /// Vector channel writes preserve the other components of `latest`.
+    pub fn apply_to_latest(
+        &self,
+        baseline: &UiValue,
+        latest: &UiValue,
+    ) -> Result<UiValue, UiCommitError> {
         validate_mode(&self.mode)?;
+        self.apply_validated(baseline, latest)
+    }
+
+    fn apply_validated(
+        &self,
+        baseline: &UiValue,
+        latest: &UiValue,
+    ) -> Result<UiValue, UiCommitError> {
+        if let Some(channel) = self.channel {
+            let value = self
+                .mode
+                .apply_channel(channel, baseline, latest)
+                .ok_or(UiCommitError::InvalidVectorChannel)?;
+            return value_is_finite(&value)
+                .then_some(value)
+                .ok_or(UiCommitError::NonFiniteValue);
+        }
         if matches!(self.mode, EditMode::RelativeDelta(_))
             && !matches!(baseline, UiValue::I64(_) | UiValue::F64(_))
         {
             return Err(UiCommitError::RelativeDeltaTypeMismatch);
         }
-        // Fret's numeric application rejects a floating-point sum that overflows.
         self.mode
             .apply_to(baseline)
             .ok_or(UiCommitError::NonFiniteValue)
     }
 }
 
-/// Caller-assigned transaction identity. Scope it to the originating document and input seat.
-/// Fret 0.2.0 emits edit phases without a transaction ID on `SetPath`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TransactionId(pub u64);
+fn canonical_edit_path(
+    store: &DataStore,
+    path: PathId,
+    channel: Option<VectorChannel>,
+) -> (PathId, Option<VectorChannel>) {
+    store
+        .vector_projection(path)
+        .map_or((path, channel), |(base, channel)| (base, Some(channel)))
+}
 
 /// Complete edits for one host transaction, captured before any model mutation.
 #[derive(Debug)]
@@ -192,6 +236,26 @@ impl UiCommitBatch {
         Self::new(transaction, commits)
     }
 
+    /// Resolves the committed edits in one Fret transaction after frame publication.
+    /// A frame can publish actions from multiple independent input transactions.
+    pub fn from_publication(
+        transaction: TransactionId,
+        store: &DataStore,
+        publication: &PublishedBatch,
+    ) -> Result<Self, UiCommitError> {
+        Self::resolve(
+            transaction,
+            store,
+            publication.actions.iter().filter_map(|output| {
+                matches!(
+                    &output.action,
+                    UiAction::SetPath { phase: EditPhase::Commit, tx, .. } if *tx == transaction
+                )
+                .then_some(&output.action)
+            }),
+        )
+    }
+
     pub const fn transaction(&self) -> TransactionId {
         self.transaction
     }
@@ -203,8 +267,8 @@ impl UiCommitBatch {
     /// Validates and stages the complete batch against the current model. On success, `commit`
     /// publishes the staged changes and their one Undo record in a single infallible operation
     /// and consumes the batch. A rejection returns the original batch and its reason.
-    /// Keep preparation side-effect free. For relative edits, stage values using
-    /// [`UiCommit::apply_to`] with each target's captured `Begin` value, or return a rejection.
+    /// Keep preparation side-effect free, and stage values with [`UiCommit::apply_to_latest`]
+    /// using each target's captured `Begin` value for relative edits.
     pub fn apply<M, W, R, E>(
         self,
         model: &mut M,
@@ -255,10 +319,14 @@ pub enum UiCommitError {
     InvalidRowField,
     #[error("UI edits require finite numeric values")]
     NonFiniteValue,
-    #[error("relative UI edits require an integer or floating-point baseline")]
+    #[error("relative UI edits require a signed integer or floating-point baseline")]
     RelativeDeltaTypeMismatch,
-    #[error("gameplay bindings require absolute edits")]
+    #[error("gameplay bindings require absolute edits for whole values")]
     RelativeDeltaUnsupported,
+    #[error("a relative vector channel edit requires a matching Begin")]
+    MissingEditBaseline,
+    #[error("the edit cannot be applied to the selected vector channel")]
+    InvalidVectorChannel,
 }
 
 /// Outcome of an individual gameplay commit. `Ok(false)` follows [`UiBindable::set_ui_field`].
@@ -276,11 +344,12 @@ pub struct UiBindingSet;
 /// Installs bindings to a specific mounted UI during [`App`] configuration.
 ///
 /// Use an empty prefix for fields at the document root. Each host path in a document has one
-/// binding. Fret owns local paths, tokens, and other non-writable paths. A missing source
-/// suspends projection and edits until it is available again.
+/// binding. ECS projects to host paths, including read-only externs. Fret owns local paths and
+/// tokens. A missing source suspends projection and edits until it is available again.
 ///
-/// The built-in binding applies independent absolute commits to ECS in message order before
-/// simulation. Projected row writes replace the declared list field with its updated value.
+/// The built-in binding applies independent commits to ECS in message order before simulation.
+/// It accepts absolute values and vector channel deltas with a matching `Begin`. Projected row
+/// writes replace the declared list field with its updated value.
 /// Read [`UiBindingResult`] for commit outcomes and use [`UiCommitBatch`] for atomic host edits.
 /// All [`UiActionEvent`] messages remain available to gameplay readers.
 pub trait UiBindingAppExt {
@@ -311,15 +380,22 @@ impl UiBindingAppExt for App {
                 publish(host, ui, &projection_fields, &*source);
             }
         };
-        install(self, ui, fields, project, |world, _, field, commit| {
-            apply(
-                world
-                    .get_resource_mut::<R>()
-                    .ok_or(UiCommitError::MissingSource)?,
-                field,
-                commit,
-            )
-        })
+        install(
+            self,
+            ui,
+            fields,
+            project,
+            |world, _, field, commit, baseline| {
+                apply(
+                    world
+                        .get_resource_mut::<R>()
+                        .ok_or(UiCommitError::MissingSource)?,
+                    field,
+                    commit,
+                    baseline,
+                )
+            },
+        )
     }
 
     fn bind_ui_component<C: Component<Mutability = Mutable> + UiBindable>(
@@ -354,7 +430,7 @@ impl UiBindingAppExt for App {
             ui,
             fields,
             project,
-            move |world, target, field, commit| {
+            move |world, target, field, commit, baseline| {
                 let target = target
                     .unwrap_or(Some(entity))
                     .ok_or(UiCommitError::MissingSource)?;
@@ -371,6 +447,7 @@ impl UiBindingAppExt for App {
                         .ok_or(UiCommitError::MissingSource)?,
                     field,
                     commit,
+                    baseline,
                 )
             },
         )
@@ -382,7 +459,13 @@ struct Field {
     relative: &'static str,
 }
 
-type Edit = dyn Fn(&mut World, Option<Option<Entity>>, &str, &UiCommit) -> Result<bool, UiCommitError>
+type Edit = dyn Fn(
+        &mut World,
+        Option<Option<Entity>>,
+        &str,
+        &UiCommit,
+        Option<&UiValue>,
+    ) -> Result<bool, UiCommitError>
     + Send
     + Sync;
 
@@ -391,29 +474,33 @@ struct BoundEdit {
     edit: Arc<Edit>,
 }
 
+/// The binding generation at delivery, keyed by the exact ECS message.
 #[derive(Default, Resource)]
 pub(crate) struct CommitOrigins {
-    entries: std::collections::VecDeque<(UiId, PathId, u64)>,
+    entries: HashMap<MessageId<UiActionEvent>, u64>,
 }
 
 impl CommitOrigins {
     #[cfg(any(feature = "wgpu", test))]
-    pub(crate) fn record(&mut self, ui: UiId, path: PathId, generation: u64) {
-        if self.entries.len() >= 1024 {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((ui, path, generation));
+    pub(crate) fn record(&mut self, message: MessageId<UiActionEvent>, generation: u64) {
+        self.entries.insert(message, generation);
     }
+}
 
-    fn take(&mut self, ui: UiId, path: PathId) -> Option<u64> {
-        let position = self
-            .entries
-            .iter()
-            .position(|&(entry_ui, entry_path, _)| entry_ui == ui && entry_path == path)?;
-        self.entries
-            .remove(position)
-            .map(|(_, _, generation)| generation)
-    }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VectorBindingKey {
+    ui: UiId,
+    source: NodeId,
+    seat: SeatId,
+    surface: SurfaceOrigin,
+    path: PathId,
+    channel: VectorChannel,
+}
+
+struct VectorBaseline {
+    target: UiEditTarget,
+    generation: u64,
+    value: UiValue,
 }
 
 type ProjectedBindingKey = (UiId, std::any::TypeId, Arc<str>);
@@ -423,6 +510,7 @@ type ProjectedBindingState = (Option<Entity>, bool);
 struct Bindings {
     documents: HashMap<UiId, HashMap<Arc<str>, BoundEdit>>,
     projected: HashMap<ProjectedBindingKey, ProjectedBindingState>,
+    vectors: HashMap<VectorBindingKey, EditSession<VectorBaseline, ()>>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     cursor: MessageCursor<UiActionEvent>,
 }
@@ -463,7 +551,13 @@ fn install<M>(
     ui: UiId,
     fields: Arc<[Field]>,
     project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
-    edit: impl Fn(&mut World, Option<Option<Entity>>, &str, &UiCommit) -> Result<bool, UiCommitError>
+    edit: impl Fn(
+        &mut World,
+        Option<Option<Entity>>,
+        &str,
+        &UiCommit,
+        Option<&UiValue>,
+    ) -> Result<bool, UiCommitError>
     + Send
     + Sync
     + 'static,
@@ -540,7 +634,7 @@ fn publish<T: UiBindable>(host: Option<NonSendMut<Ui>>, ui: UiId, fields: &[Fiel
 fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: Option<&T>) {
     for field in fields {
         let path = store.path(&field.path);
-        if store.is_host_source(path) {
+        if store.origin(path) == Some(PathOrigin::Host) {
             let value = source.and_then(|source| source.ui_field(field.relative));
             let _ = store.set(path, value.unwrap_or_default());
         }
@@ -549,44 +643,99 @@ fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source
 
 fn apply_commits(
     mut bindings: ResMut<Bindings>,
-    mut origins: Option<ResMut<CommitOrigins>>,
+    mut origins: ResMut<CommitOrigins>,
     messages: Res<Messages<UiActionEvent>>,
     host: Option<NonSend<Ui>>,
     mut commands: Commands,
 ) {
     let Bindings {
-        documents, cursor, ..
+        documents,
+        vectors,
+        cursor,
+        ..
     } = &mut *bindings;
-    for event in cursor.read(&messages) {
+    for (event, message) in cursor.read_with_id(&messages) {
+        let origin_gen = origins.entries.remove(&message);
         let UiAction::SetPath {
+            source,
             path,
-            phase: EditPhase::Commit,
+            phase,
+            seat,
+            surface,
+            tx,
+            channel,
             ..
         } = &event.action
         else {
             continue;
         };
-        let origin_gen = origins
-            .as_deref_mut()
-            .and_then(|origins| origins.take(event.ui, *path));
+        if *phase == EditPhase::Live {
+            continue;
+        }
+        let Some(host) = host.as_deref() else {
+            continue;
+        };
         let Some(fields) = documents.get(&event.ui) else {
             continue;
         };
-        let Some(document) = host.as_ref().and_then(|host| host.document(event.ui)) else {
+        let Some(document) = host.document(event.ui) else {
             continue;
         };
         let store = document.data();
-        let list_or_field = store.row_source_path(*path);
+        let (base, channel) = canonical_edit_path(store, *path, *channel);
+        let key = channel.map(|channel| VectorBindingKey {
+            ui: event.ui,
+            source: *source,
+            seat: *seat,
+            surface: *surface,
+            path: base,
+            channel,
+        });
+        let current_gen = host.binding_generation(event.ui);
+        let stale = origin_gen.is_some_and(|recorded| recorded != current_gen);
+        let baseline = match phase {
+            EditPhase::Begin => {
+                if let Some(key) = key
+                    && let Ok(target) = UiEditTarget::resolve(store, *path)
+                    && fields.contains_key(target.path())
+                    && let Some(value) = store.get(base)
+                {
+                    vectors.entry(key).or_default().begin(
+                        *tx,
+                        VectorBaseline {
+                            target,
+                            generation: origin_gen.unwrap_or(current_gen),
+                            value: value.clone(),
+                        },
+                        (),
+                    );
+                }
+                continue;
+            }
+            EditPhase::Cancel => {
+                if let Some(session) = key.and_then(|key| vectors.get_mut(&key)) {
+                    session.cancel(*tx);
+                }
+                continue;
+            }
+            EditPhase::Commit => key
+                .and_then(|key| vectors.get_mut(&key))
+                .and_then(|session| session.commit(*tx))
+                .map(|(baseline, ())| baseline),
+            EditPhase::Live => continue,
+        };
+        let list_or_field = store.row_source_path(base);
         if store
             .origin(list_or_field)
             .is_some_and(|origin| origin != PathOrigin::Host)
         {
             continue;
         }
-        let current_gen = host
-            .as_ref()
-            .map_or(0, |host| host.binding_generation(event.ui));
-        let edit = if origin_gen.is_some_and(|recorded| recorded != current_gen) {
+        let edit = if stale
+            || baseline
+                .as_ref()
+                .is_some_and(|edit| edit.generation != current_gen)
+        {
             Err(UiCommitError::MissingSource)
         } else {
             match UiCommit::resolve(store, &event.action) {
@@ -594,7 +743,14 @@ fn apply_commits(
                     let Some(binding) = fields.get(commit.target.path()) else {
                         continue;
                     };
-                    Ok((Arc::clone(&binding.edit), binding.relative, commit))
+                    if baseline
+                        .as_ref()
+                        .is_some_and(|edit| edit.target != commit.target)
+                    {
+                        Err(UiCommitError::MissingSource)
+                    } else {
+                        Ok((Arc::clone(&binding.edit), binding.relative, commit))
+                    }
                 }
                 Err(error) => {
                     if store
@@ -608,34 +764,70 @@ fn apply_commits(
             }
         };
         let (ui, path) = (event.ui, *path);
-        let target = host.as_ref().and_then(|host| host.bound_entity(ui));
-        let expected_gen = origin_gen.unwrap_or(current_gen);
+        let target = host.bound_entity(ui);
         commands.queue(move |world: &mut World| {
-            let stale = world
-                .get_non_send::<Ui>()
-                .is_some_and(|host| host.binding_generation(ui) != expected_gen);
+            let stale = world.get_non_send::<Ui>().is_none_or(|host| {
+                host.binding_generation(ui) != current_gen || host.document(ui).is_none()
+            });
             let outcome = if stale {
                 Err(UiCommitError::MissingSource)
             } else {
-                edit.and_then(|(edit, relative, commit)| edit(world, target, relative, &commit))
+                edit.and_then(|(edit, relative, commit)| {
+                    edit(
+                        world,
+                        target,
+                        relative,
+                        &commit,
+                        baseline.as_ref().map(|edit| &edit.value),
+                    )
+                })
             };
             world.write_message(UiBindingResult { ui, path, outcome });
         });
     }
+    // Every retained message has been read, so only expired messages can still have stamps.
+    origins.entries.clear();
+    vectors.retain(|key, session| {
+        session.is_active()
+            && host
+                .as_deref()
+                .and_then(|host| host.document(key.ui))
+                .is_some_and(|document| {
+                    document.tree().id() == key.surface.tree
+                        && document.tree().kind(key.source).is_some()
+                        && document.data().origin(key.path).is_some()
+                })
+    });
 }
 
 fn apply<T: UiBindable>(
     mut source: Mut<T>,
     field: &str,
     commit: &UiCommit,
+    baseline: Option<&UiValue>,
 ) -> Result<bool, UiCommitError> {
     validate_mode(&commit.mode)?;
-    let EditMode::Absolute(value) = &commit.mode else {
-        return Err(UiCommitError::RelativeDeltaUnsupported);
-    };
+    if matches!(commit.mode, EditMode::RelativeDelta(_)) {
+        if commit.channel.is_none() {
+            return Err(UiCommitError::RelativeDeltaUnsupported);
+        }
+        if baseline.is_none() {
+            return Err(UiCommitError::MissingEditBaseline);
+        }
+    }
+    let stage = |latest: &UiValue| commit.apply_validated(baseline.unwrap_or(latest), latest);
     let model = source.bypass_change_detection();
     let changed = match &commit.target {
-        UiEditTarget::Field(_) => model.set_ui_field(field, value),
+        UiEditTarget::Field(_) => {
+            let latest = if commit.channel.is_some() {
+                model
+                    .ui_field(field)
+                    .ok_or(UiCommitError::InvalidVectorChannel)?
+            } else {
+                UiValue::Null
+            };
+            model.set_ui_field(field, &stage(&latest)?)
+        }
         UiEditTarget::Row { hops, .. } => {
             let mut list = model.ui_field(field).ok_or(UiCommitError::ExpectedList)?;
             let mut target = &mut list;
@@ -646,10 +838,11 @@ fn apply<T: UiBindable>(
                 let index = row_index(rows, hop)?;
                 target = row_field_mut(&mut Arc::make_mut(rows)[index], &hop.field)?;
             }
-            if *target == *value {
+            let value = stage(target)?;
+            if *target == value {
                 return Ok(false);
             }
-            *target = value.clone();
+            *target = value;
             model.set_ui_field(field, &list)
         }
     };
@@ -731,7 +924,7 @@ fn value_is_finite(value: &UiValue) -> bool {
             UiValue::Vec4(value) => value.iter().all(|value| value.is_finite()),
             UiValue::Color(value) => value.to_array().into_iter().all(f32::is_finite),
             UiValue::Length(length) => match length {
-                Length::Auto => true,
+                Length::Auto | Length::MinContent | Length::MaxContent | Length::Calc(_) => true,
                 Length::Px(value)
                 | Length::Percent(value)
                 | Length::Vw(value)
@@ -752,6 +945,7 @@ fn value_is_finite(value: &UiValue) -> bool {
             UiValue::Null
             | UiValue::Bool(_)
             | UiValue::I64(_)
+            | UiValue::U64(_)
             | UiValue::Str(_)
             | UiValue::Texture(_) => true,
         };

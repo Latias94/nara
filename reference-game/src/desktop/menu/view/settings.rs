@@ -1,4 +1,4 @@
-use nara::ui::{UiDocument, UiValue};
+use nara::ui::{UiValue, data::DataStore};
 
 use crate::desktop::settings::{BindDevice, BindingSlot, ControlAction, Settings};
 
@@ -17,19 +17,19 @@ pub(in crate::desktop) enum SettingControl {
 }
 
 impl SettingControl {
+    const ALL: [Self; 8] = [
+        Self::Master,
+        Self::Sfx,
+        Self::Muted,
+        Self::WindowMode,
+        Self::Bloom,
+        Self::Shake,
+        Self::Rumble,
+        Self::Callsign,
+    ];
+
     pub(super) fn from_path(name: &str) -> Option<Self> {
-        [
-            Self::Master,
-            Self::Sfx,
-            Self::Muted,
-            Self::WindowMode,
-            Self::Bloom,
-            Self::Shake,
-            Self::Rumble,
-            Self::Callsign,
-        ]
-        .into_iter()
-        .find(|control| control.path() == name)
+        Self::ALL.into_iter().find(|control| control.path() == name)
     }
 
     pub(super) const fn path(self) -> &'static str {
@@ -44,48 +44,48 @@ impl SettingControl {
             Self::Callsign => "settings.callsign",
         }
     }
+
+    fn value(self, settings: &Settings) -> UiValue {
+        match self {
+            Self::Master => UiValue::F64(settings.master.into()),
+            Self::Sfx => UiValue::F64(settings.sfx.into()),
+            Self::Muted => UiValue::Bool(settings.muted),
+            Self::WindowMode => UiValue::I64(i64::from(settings.borderless)),
+            Self::Bloom => UiValue::Bool(settings.bloom),
+            Self::Shake => UiValue::Bool(settings.shake),
+            Self::Rumble => UiValue::Bool(settings.rumble),
+            Self::Callsign => UiValue::Str(settings.callsign.as_str().into()),
+        }
+    }
+
+    pub(in crate::desktop::menu) fn apply(
+        self,
+        settings: &mut Settings,
+        value: &UiValue,
+    ) -> Option<UiValue> {
+        match (self, value) {
+            (Self::Master, UiValue::F64(value)) if value.is_finite() => {
+                settings.master = value.clamp(0.0, 1.0) as f32;
+            }
+            (Self::Sfx, UiValue::F64(value)) if value.is_finite() => {
+                settings.sfx = value.clamp(0.0, 1.0) as f32;
+            }
+            (Self::Muted, UiValue::Bool(value)) => settings.muted = *value,
+            (Self::WindowMode, UiValue::I64(value @ (0 | 1))) => settings.borderless = *value == 1,
+            (Self::Bloom, UiValue::Bool(value)) => settings.bloom = *value,
+            (Self::Shake, UiValue::Bool(value)) => settings.shake = *value,
+            (Self::Rumble, UiValue::Bool(value)) => settings.rumble = *value,
+            (Self::Callsign, UiValue::Str(value)) => settings.set_callsign(value),
+            _ => return None,
+        }
+        Some(self.value(settings))
+    }
 }
 
-pub(super) const CALLSIGN_PLACEHOLDER: &str = "menu.callsign_placeholder";
-
-pub(super) fn sync(document: &mut UiDocument, settings: &Settings, capture: Option<BindingSlot>) {
-    let callsign_focused = document.tree().focused().is_some_and(|node| {
-        document.tree().key(node) == Some("callsign") && document.tree().is_text_editing(node)
-    });
-    let data = document.data_mut();
-    for (control, value) in [
-        (SettingControl::Master, UiValue::F64(settings.master.into())),
-        (SettingControl::Sfx, UiValue::F64(settings.sfx.into())),
-        (SettingControl::Muted, UiValue::Bool(settings.muted)),
-        (
-            SettingControl::WindowMode,
-            UiValue::Bool(settings.borderless),
-        ),
-        (SettingControl::Bloom, UiValue::Bool(settings.bloom)),
-        (SettingControl::Shake, UiValue::Bool(settings.shake)),
-        (SettingControl::Rumble, UiValue::Bool(settings.rumble)),
-        (
-            SettingControl::Callsign,
-            UiValue::Str(settings.callsign.as_str().into()),
-        ),
-    ] {
-        set(data, control.path(), value);
+pub(super) fn sync(data: &mut DataStore, settings: &Settings, capture: Option<BindingSlot>) {
+    for control in SettingControl::ALL {
+        set(data, control.path(), control.value(settings));
     }
-    for (path, value) in [
-        ("settings.master_label", settings.master),
-        ("settings.sfx_label", settings.sfx),
-    ] {
-        set(
-            data,
-            path,
-            UiValue::Str(format!("{:.0}%", value * 100.0).into()),
-        );
-    }
-    set(
-        data,
-        CALLSIGN_PLACEHOLDER,
-        UiValue::Bool(settings.callsign.is_empty() && !callsign_focused),
-    );
     for action in ControlAction::ALL {
         for device in [BindDevice::Keyboard, BindDevice::Gamepad] {
             let slot = BindingSlot { action, device };

@@ -6,7 +6,7 @@ use std::{
 };
 
 use fret_core::layout::{Edges, ViewportMetrics};
-use fret_render::{ColorTransfer, UiSurface};
+use fret_render::{ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, UiSurface};
 use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
@@ -89,6 +89,7 @@ struct SurfaceGpu {
     prepared_targets: usize,
     frame: Option<RenderPresentationStamp>,
     resources: RenderResources,
+    backdrop_fallback: BackdropFallback,
 }
 
 impl SurfaceGpu {
@@ -101,7 +102,39 @@ impl SurfaceGpu {
             prepared_targets: 0,
             frame: None,
             resources: RenderResources::default(),
+            backdrop_fallback: BackdropFallback::default(),
         })
+    }
+}
+
+#[derive(Default)]
+struct BackdropFallback {
+    source: Option<DrawListCacheKey>,
+    without_blur: Option<DrawList>,
+}
+
+impl BackdropFallback {
+    fn draw_list<'a>(&'a mut self, source: &'a DrawList, allow_backdrop: bool) -> &'a DrawList {
+        if allow_backdrop {
+            return source;
+        }
+        let key = source.cache_key();
+        if self.source != Some(key) {
+            self.source = Some(key);
+            // Keep the source's side tables and draw order. A zero-opacity blur is skipped by Fret.
+            self.without_blur = source.commands().iter().any(|command| {
+                matches!(command, DrawCmd::BackdropBlur { opacity, .. } if *opacity > 0.0)
+            }).then(|| {
+                let mut list = source.clone();
+                for command in list.commands_mut() {
+                    if let DrawCmd::BackdropBlur { opacity, .. } = command {
+                        *opacity = 0.0;
+                    }
+                }
+                list
+            });
+        }
+        self.without_blur.as_ref().unwrap_or(source)
     }
 }
 
@@ -228,7 +261,8 @@ impl RenderPass for FretOverlay {
             if gpu.device != *context.device {
                 *gpu = SurfaceGpu::new(context.device, context.adapter)?;
             }
-            let elapsed = if gpu.frame != Some(stamp.extracted()) {
+            let new_frame = gpu.frame != Some(stamp.extracted());
+            let elapsed = if new_frame {
                 context
                     .frame
                     .captured_time()
@@ -247,50 +281,21 @@ impl RenderPass for FretOverlay {
                     .with_depth_format(depth_format)
                     .with_depth_compare(wgpu::CompareFunction::GreaterEqual);
             }
-            key = key
-                .with_sample_count(context.target.view.texture().sample_count())
+            let key = key
+                .with_sample_count(context.target.view.texture().sample_count(), &gpu.renderer)
                 .map_err(validation)?;
             let prepare_layout =
                 gpu.prepared_targets == 0 || matches!(self.kind, OverlayKind::Screen);
-            if prepare_layout && let Some(patch) = surface.pending_patch.take() {
-                match gpu
-                    .resources
-                    .stage(&gpu.renderer, context, key, &patch.resources)
-                {
-                    Ok(staged) => {
-                        surface.reload_error = match patch.apply(&mut surface.document) {
-                            Ok(()) => {
-                                if let Some(staged) = staged {
-                                    gpu.resources.apply(
-                                        &mut gpu.renderer,
-                                        &mut surface.document,
-                                        staged,
-                                    );
-                                }
-                                None
-                            }
-                            Err(error) => Some(error.to_string()),
-                        };
-                    }
-                    Err(WgpuRenderError::TargetsBusy) => {
-                        surface.pending_patch = Some(patch);
-                    }
-                    Err(error) => {
-                        surface.reload_error = Some(error.to_string());
-                    }
-                }
-            }
-            if let Some(staged) =
-                gpu.resources
-                    .stage(&gpu.renderer, context, key, surface.document.resources())?
-            {
-                gpu.resources
-                    .apply(&mut gpu.renderer, &mut surface.document, staged);
-            }
+            gpu.update_resources(context, key, surface, prepare_layout)?;
             if prepare_layout {
                 surface
                     .document
-                    .prepare_surface(draw.metrics(surface.safe_area_mode), draw.surface, elapsed)
+                    .prepare_render_frame(
+                        draw.metrics(surface.safe_area_mode),
+                        draw.surface,
+                        elapsed,
+                        new_frame,
+                    )
                     .map_err(validation)?;
             }
             gpu.frame = Some(stamp.extracted());
@@ -308,21 +313,41 @@ impl RenderPass for FretOverlay {
                 _ => ColorTransfer::Linear,
             });
             state.set_glyph_display_transfer(ColorTransfer::Srgb);
+            let attachment_size = [context.target.extent.width, context.target.extent.height];
+            let scissor = draw.view.map_or(
+                [0, 0, attachment_size[0], attachment_size[1]],
+                |(viewport, _)| {
+                    [
+                        viewport.physical_x,
+                        viewport.physical_y,
+                        viewport.physical_width,
+                        viewport.physical_height,
+                    ]
+                },
+            );
+            let [x, y, width, height] = scissor.map(|value| value as f32);
+            let viewport = [x, y, width, height, 0.0, 1.0];
+            let backdrop = gpu.renderer.backdrop_capabilities();
+            let allow_backdrop = backdrop.supports_pass(key, attachment_size, viewport)
+                && (draw.view.is_none() || backdrop.supports_custom_projection);
+            let list = gpu
+                .backdrop_fallback
+                .draw_list(surface.document.draw_list(), allow_backdrop);
             let stats = gpu
                 .renderer
                 .prepare_with_resolver(
                     state,
                     context.queue,
-                    surface.document.draw_list(),
+                    list,
                     key,
                     draw.surface,
                     &fret_render::font_resolver(|id| surface.document.font(id)),
                 )
                 .map_err(validation)?;
             if stats.draw_calls > 0 {
-                let attachment_size = [context.target.extent.width, context.target.extent.height];
                 let texture = context.target.view.texture();
-                let backdrop = if texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                let backdrop = if state.backdrop_count() > 0
+                    && texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
                     && texture.dimension() == wgpu::TextureDimension::D2
                     && texture.sample_count() == 1
                     && texture.size()
@@ -338,7 +363,14 @@ impl RenderPass for FretOverlay {
                     BackdropSource::Clear(wgpu::Color::TRANSPARENT)
                 };
                 gpu.renderer
-                    .prepare_layers(state, context.encoder, attachment_size, backdrop)
+                    .prepare_layers_with_viewport(
+                        state,
+                        context.encoder,
+                        attachment_size,
+                        viewport,
+                        scissor,
+                        backdrop,
+                    )
                     .map_err(validation)?;
                 let mut pass = if draw.depth {
                     context
@@ -349,29 +381,13 @@ impl RenderPass for FretOverlay {
                 } else {
                     context.begin_color_pass("fret.ui", wgpu::LoadOp::Load)
                 };
-                if let Some((viewport, projection)) = draw.view {
-                    pass.set_viewport(
-                        viewport.physical_x as f32,
-                        viewport.physical_y as f32,
-                        viewport.physical_width as f32,
-                        viewport.physical_height as f32,
-                        0.0,
-                        1.0,
-                    );
-                    pass.set_scissor_rect(
-                        viewport.physical_x,
-                        viewport.physical_y,
-                        viewport.physical_width,
-                        viewport.physical_height,
-                    );
-                    let scissor = [
-                        viewport.physical_x,
-                        viewport.physical_y,
-                        viewport.physical_width,
-                        viewport.physical_height,
-                    ];
-                    let mut pass =
-                        UiRenderPass::new(&mut pass, attachment_size).with_scissor(scissor);
+                if let Some((_, projection)) = draw.view {
+                    pass.set_viewport(x, y, width, height, 0.0, 1.0);
+                    let [left, top, width, height] = scissor;
+                    pass.set_scissor_rect(left, top, width, height);
+                    let mut pass = UiRenderPass::new(&mut pass, attachment_size)
+                        .with_viewport(viewport)
+                        .with_scissor(scissor);
                     gpu.renderer
                         .render_with_projection(state, &mut pass, projection)
                         .map_err(validation)?;

@@ -1,6 +1,14 @@
-# Fret application registry
+# Embedded Fret application registry
 
-The components, themes, and index are copied from the Fret `fret-ui-app` registry at
-[`36ed0d851f`](https://github.com/Latias94/fret/tree/36ed0d851f2885fd0140ea14a77a927b687c781b/registries/fret-ui-app).
-Nara exposes them under `@fret-ui/app/`. The KDL sources are available under the accompanying
-MIT and Apache-2.0 licenses.
+Nara exposes the App Kit index, hostless components, and themes under `@fret-ui/app/`.
+The shared `@fret-ui/icons/index.fret` module supplies vector paths used by these components.
+Import `@fret-ui/app/index.fret` and a palette such as `@fret-ui/app/themes/light.fret`.
+Themes use font-family names resolved by the game, and cue names are resolved by the host.
+
+The full upstream registry carries `DataTable` and `DataGrid`, which require the
+`fret-table` and `fret-grid` extensions. It also carries a gallery that uses the separate
+story registry. The embedded index exports the components supported by `fret-base`.
+
+The sources use Fret 1 and are available under the accompanying MIT and Apache-2.0 licenses.
+[Upstream App Kit](https://github.com/Latias94/fret/tree/d2d7503ca1740a76bacfd807146fcaea589625f4/registries/fret-ui-app)
+[Upstream icons](https://github.com/Latias94/fret/tree/d2d7503ca1740a76bacfd807146fcaea589625f4/registries/fret-ui-icons)

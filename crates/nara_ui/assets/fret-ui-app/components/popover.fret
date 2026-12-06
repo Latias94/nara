@@ -1,42 +1,96 @@
-import "dialog.fret"
+@fret(1)
 
-style ".app-popover" { width "100%"; flex-direction column; align-items start; }
-style ".app-popover-panel" {
-    width 252
-    flex-direction column
-    gap $space.sm
-    padding $space.md
-    bg $surface.overlay
-    border-width 1
-    border-color $border.default
-    rim-color $rim.highlight
-    radius $radius.md
-    shadow-color $shadow.overlay
-    shadow-blur 12
-    shadow-offset-y 5
+import "button.fret"
+import "overlay_motion.fret"
+style (.app-popover) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "start"
 }
-style ".app-popover-title" { color $text.primary; font-family $font.ui; font-size $font.size-md; font-weight 500; }
-style ".app-popover-description" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
-
-template Popover {
-    param open
-    param title "Details"
-    param description ""
-    param trigger_label "Show details"
-    param on_open #null
-    box id=popover class=app-popover ...rest {
-        box id=popover-anchor part=trigger {
-            slot trigger id=custom-trigger {
-                button id=popover-trigger class=app-dialog-button label="{trigger_label}" on-click="{on_open}"
+style (.app-popover-panel) {
+    padding: $(space.md)
+    radius: $(radius.md)
+}
+style (.app-popover-body) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+    overscroll-behavior: "contain"
+}
+style (.app-popover-title) {
+    font-size: $(font.size-md)
+}
+style (.app-popover-description) {
+    font-size: $(font.size-sm)
+}
+export template Popover {
+    param inout open: Bool
+    param title: String = "Details"
+    param description: String = ""
+    param trigger_label: String = "Show details"
+    param attached: Bool = false
+    param request_open: Bool = false
+    param request_dismiss: Bool = false
+    event open()
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box {
+        display: "contents"
+        popover &popover @class(app-attached-overlay, attached) ...root {
+            key: "popover"
+            class: "app-popover"
+            open <=>? open
+            delegate-open: request_open
+            delegate-dismiss: request_dismiss
+            trigger-wrapper: !attached && has_slot("trigger")
+            side: "bottom"
+            align: "start"
+            placement-gap: 8px
+            placement-margin: 4px
+            if (!attached) {
+                if (has_slot("trigger")) {
+                    box &popover_anchor @part(trigger) {
+                        focusable: false
+                        slot trigger
+                    }
+                } else {
+                    button &popover_trigger @part(trigger) {
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        label: trigger_label
+                        on click => {
+                            if (!open) { emit self::open() }
+                        }
+                    }
+                }
             }
-        }
-        box id=popover-panel part=panel class=app-popover-panel layer=popover anchor="#popover-anchor" placement=below-start bind:open="{open}" labelled-by="#popover-title" described-by="#popover-description" {
-            text id=popover-title part=title class=app-popover-title value="{title}"
-            if "{description != ''}" id=description-visible {
-                text id=popover-description part=description class=app-popover-description value="{description}"
+            box &popover_panel @part(content) {
+                key: "popover_panel"
+                class: "app-overlay-surface app-popover-panel app-overlay-motion"
+                width: min(272, max(0, $(env.vw) - 2 * $(space.lg)))
+                placement-size: "fit-available-main"
+                max-height: max(0, $(self.available-height) ?? ($(env.vh) - 8))
+                on dismiss => emit self::dismiss()
+                labelled-by: "#popover_title"
+                described-by: "#popover_description"
+                scroll_view &popover_body {
+                    class: "app-popover-body"
+                    scroll-axis: "vertical"
+                    text &popover_title {
+                        key: "popover_title"
+                        class: "app-overlay-title app-popover-title"
+                        value: title
+                    }
+                    if (description != "") {
+                        text &popover_description {
+                            key: "popover_description"
+                            class: "app-overlay-description app-popover-description"
+                            value: description
+                        }
+                    }
+                    slot body
+                    slot footer
+                }
             }
-            slot body id=body
-            slot footer id=footer
         }
     }
 }

@@ -9,17 +9,31 @@ use super::*;
 
 const CALLSIGN_FONT: &[u8] =
     include_bytes!("../../../../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
-const SOURCE: &str = r##"
-style "button:hover" { bg "#334455"; }
-extern "callsign" "string"
+const SOURCE: &str = r#"
+@fret(1)
+extern callsign: String?
+action pulse() = "hud.pulse"
+
+style (button:hover) { bg: #334455 }
+
 template Hud {
-    box id=panel width=200 height=120 flex-direction=column {
-        text id=title width=160 height=26 value="Relay"
-        text-input id=callsign width=140 height=34 bind:value="{callsign}"
-        button id=pulse width=120 height=34 label="Pulse" on-click="hud.pulse" cue-click="audio/click.wav" haptic=light
+    box {
+        key: "panel"
+        width: 200px
+        height: 120px
+        flex-direction: "column"
+        text("Relay") { key: "title"; width: 160px; height: 26px }
+        text_input { key: "callsign"; width: 140px; height: 34px; value <=> callsign }
+        button @cue(click, "audio/click.wav", haptic: "light") {
+            key: "pulse"
+            width: 120px
+            height: 34px
+            label: "Pulse"
+            on click => emit pulse()
+        }
     }
 }
-"##;
+"#;
 
 fn metrics() -> ViewportMetrics {
     ViewportMetrics::new([360.0, 240.0])
@@ -74,6 +88,64 @@ fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
             .pseudo_state(button)
             .contains(fret_core::PseudoState::HOVERED)
     );
+    Ok(())
+}
+
+#[test]
+fn concurrent_transfers_keep_ownership_until_each_pointer_releases() -> Result<(), BlueprintError> {
+    use fret_core::input::{DragKindId, DragPayload};
+
+    let source = r#"@fret(1)
+template Hud {
+    box {
+        gap: 16px
+        button { key: "first"; label: "First"; width: 100px; height: 44px }
+        button { key: "second"; label: "Second"; width: 100px; height: 44px }
+    }
+}"#;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let pointers = [PointerId::Mouse, PointerId::Touch(2)];
+    let mut points = [[0.0; 2]; 2];
+    for (index, (id, key)) in pointers.into_iter().zip(["first", "second"]).enumerate() {
+        let node = document.tree.find_by_key(document.root(), key).unwrap();
+        document
+            .tree
+            .set_drag_source(node, Some(DragPayload::new(DragKindId(1), index as u64)));
+        let point = center(&document, node);
+        document.dispatch(InputEvent::PointerDown {
+            id,
+            point,
+            button: PointerButton::Primary,
+        });
+        points[index] = [point[0] + 24.0, point[1]];
+        document.dispatch(InputEvent::PointerMove {
+            id,
+            point: points[index],
+            delta: [24.0, 0.0],
+        });
+    }
+    for id in pointers {
+        assert!(document.has_transfer(id), "{id:?} lost its transfer");
+        assert!(document.captures_pointer(id));
+    }
+    assert_eq!(
+        document.mouse_capture_button(),
+        Some(PointerButton::Primary)
+    );
+    document.dispatch(InputEvent::PointerUp {
+        id: pointers[0],
+        point: points[0],
+        button: PointerButton::Primary,
+    });
+    assert!(!document.captures_pointer(pointers[0]));
+    assert!(document.captures_pointer(pointers[1]));
+    document.dispatch(InputEvent::PointerUp {
+        id: pointers[1],
+        point: points[1],
+        button: PointerButton::Primary,
+    });
+    assert!(!document.captures_pointer(pointers[1]));
     Ok(())
 }
 
@@ -156,6 +228,111 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
     Ok(())
 }
 
+#[cfg(feature = "a11y")]
+#[test]
+fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError> {
+    use fret_a11y::{
+        Accessibility, GraftTarget,
+        accesskit::{Action, ActionRequest, NodeId, Role, TreeId},
+    };
+
+    let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let button = document.tree.find_by_key(document.root(), "pulse").unwrap();
+    let target = NodeId(document.tree.semantics_id(button));
+    let mut accessibility = Accessibility::default();
+    accessibility.set_active(true);
+    let updates = document.accessibility_updates(
+        &mut accessibility,
+        GraftTarget {
+            tree_id: TreeId::ROOT,
+            scale: 1.0,
+        },
+    );
+    assert!(
+        updates
+            .iter()
+            .flat_map(|update| &update.nodes)
+            .any(|(id, node)| *id == target && node.role() == Role::Button)
+    );
+    assert!(document.accessibility_action(
+        &accessibility,
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: target,
+            data: None,
+        }
+    ));
+    assert!(
+        matches!(document.drain_actions().as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == button && document.data.action_interner().resolve(*action) == Some("hud.pulse"))
+    );
+    Ok(())
+}
+
+#[test]
+fn patch_leaves_live_nodes_in_place_when_control_settlement_fails() -> Result<(), BlueprintError> {
+    let source = r#"@fret(1)
+template Hud { button { key: "previous"; label: "Previous" } }"#;
+    let candidate = parse_blueprint(
+        r#"@fret(1)
+template Hud {
+    box {
+        split_pane &divider {
+            box @part(first)
+            box @part(handle)
+            box @part(second)
+        }
+        box { key: "candidate" }
+        if (&divider.value == 0.5) {
+            for row in ([1, 1]) key (row.self) { text(f"{row}") }
+        }
+    }
+}"#,
+    )?;
+
+    let mut unguarded = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    let error = unguarded
+        .controls
+        .reload(
+            &mut unguarded.tree,
+            &mut unguarded.data,
+            &mut unguarded.mounted,
+            candidate.clone(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert!(
+        unguarded
+            .tree
+            .find_by_key(unguarded.root(), "candidate")
+            .is_some()
+    );
+
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let previous = document
+        .tree
+        .find_by_key(document.root(), "previous")
+        .unwrap();
+    document.set_focus(Some(previous));
+    let error = document.patch(candidate).unwrap_err();
+    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert_eq!(
+        document.tree.find_by_key(document.root(), "previous"),
+        Some(previous)
+    );
+    assert_eq!(document.tree.focused(), Some(previous));
+    assert!(
+        document
+            .tree
+            .find_by_key(document.root(), "candidate")
+            .is_none()
+    );
+    Ok(())
+}
+
 #[test]
 fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 -> Result<(), BlueprintError> {
@@ -208,7 +385,7 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 
     assert!(
         document
-            .patch(parse_blueprint("template Wrong { box; }")?)
+            .patch(parse_blueprint("@fret(1)\ntemplate Wrong { box }")?)
             .is_err()
     );
     document.prepare(metrics(), 1.0, 0.0)?;
@@ -224,16 +401,17 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
             .dispatch(InputEvent::TextCommit("航路".into()))
             .consumed
     );
-    assert_eq!(
-        document.drain_actions(),
+    assert!(matches!(
+        document.drain_actions().as_slice(),
         [UiAction::SetPath {
-            source: input,
-            path,
-            mode: EditMode::Absolute(UiValue::Str("Beaco航路n".into())),
+            source,
+            path: edited_path,
+            mode: EditMode::Absolute(UiValue::Str(value)),
             phase: EditPhase::Commit,
             source_kind: ChangeSource::Keyboard,
-        }]
-    );
+            ..
+        }] if *source == input && *edited_path == path && value.as_ref() == "Beaco航路n"
+    ));
     assert_eq!(
         document.data().get(path),
         Some(&UiValue::Str("Beacon".into()))
@@ -243,7 +421,12 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 
 #[test]
 fn registered_fallback_and_dpi_changes_refresh_existing_glyphs() -> Result<(), BlueprintError> {
-    let source = r#"template Hud { text value="航路" font-size=16; }"#;
+    let source = r#"
+@fret(1)
+template Hud {
+    text { value: "航路"; font-size: 16px }
+}
+"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let initial = document.draw_list().cache_key();
@@ -274,11 +457,15 @@ fn registered_fallback_and_dpi_changes_refresh_existing_glyphs() -> Result<(), B
 
 #[test]
 fn prepare_advances_running_motion_and_keeps_the_finished_list() -> Result<(), BlueprintError> {
-    let source = r##"
-style ".pulse" { animation pulse "1s" linear; }
-keyframes pulse { at 0.0 { opacity 0.25; }; at 1.0 { opacity 1; }; }
-template Hud { box class=pulse width=64 height=24 bg="#334455"; }
-"##;
+    let source = r#"
+@fret(1)
+style (.pulse) { @animation(track: "pulse", frames: "pulse", duration: 1s, curve: "linear") }
+keyframes pulse {
+    from { opacity: 0.25 }
+    to { opacity: 1 }
+}
+template Hud { box { class: "pulse"; width: 64px; height: 24px; bg: #334455 } }
+"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let initial = document.draw_list().cache_key();
@@ -296,14 +483,21 @@ template Hud { box class=pulse width=64 height=24 bg="#334455"; }
 #[cfg(feature = "wgpu")]
 #[test]
 fn atlas_sprite_binding_uses_the_page_region_and_slice_insets() -> Result<(), BlueprintError> {
-    let source = r#"template Hud {
-        nine_slice width=60 height=40 texture="hud.atlas.json/panel"
-    }"#;
+    let source = r#"
+@fret(1)
+template Hud {
+    nine_slice { width: 60px; height: 40px; atlas: "hud.atlas.json/panel" }
+}
+"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let sprite = TextureId(7);
     let page = TextureId(2);
-    let path = document.data_mut().path("$asset::hud.atlas.json/panel");
-    assert!(document.data_mut().set(path, UiValue::Texture(sprite)));
+    let uri = fret_data::asset::AssetUri::new("hud.atlas.json/panel").unwrap();
+    assert!(
+        document
+            .data_mut()
+            .set_texture_resolution(&uri, fret_core::TextureResolution::Ready(sprite),)
+    );
     document.set_atlas_regions(AtlasRegions::from([(
         sprite,
         (

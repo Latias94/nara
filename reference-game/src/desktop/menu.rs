@@ -29,7 +29,7 @@ use super::settings::{self, BindingSlot, Settings};
 
 mod view;
 
-use view::{Page, SettingControl, View};
+use view::{Page, SECTOR_PATH, View};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuOrigin {
@@ -224,22 +224,6 @@ impl MenuFlow {
         }
     }
 
-    fn apply_setting(&mut self, world: &mut World, control: SettingControl, value: UiValue) {
-        let mut settings = world.resource_mut::<Settings>();
-        match (control, value) {
-            (SettingControl::Master, UiValue::F64(value)) => settings.master = value as f32,
-            (SettingControl::Sfx, UiValue::F64(value)) => settings.sfx = value as f32,
-            (SettingControl::Muted, UiValue::Bool(value)) => settings.muted = value,
-            (SettingControl::WindowMode, UiValue::Bool(value)) => settings.borderless = value,
-            (SettingControl::Bloom, UiValue::Bool(value)) => settings.bloom = value,
-            (SettingControl::Shake, UiValue::Bool(value)) => settings.shake = value,
-            (SettingControl::Rumble, UiValue::Bool(value)) => settings.rumble = value,
-            (SettingControl::Callsign, UiValue::Str(value)) => settings.set_callsign(&value),
-            _ => return,
-        }
-        self.sync_view = true;
-    }
-
     fn action(&mut self, world: &mut World, event: UiActionEvent) -> SystemResult {
         let Some(view) = self.view.as_ref().filter(|view| view.id() == event.ui) else {
             return Ok(());
@@ -247,14 +231,25 @@ impl MenuFlow {
         let Some(action) = event.name.as_deref() else {
             return Ok(());
         };
-        match event.action {
+        match &event.action {
             FretAction::SetPath {
                 mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 ..
             } => {
-                if let Some(control) = view.setting(action) {
-                    self.apply_setting(world, control, value);
+                if action == SECTOR_PATH && self.screen == Screen::Title {
+                    let unlocked = world.resource::<Campaign>().latest_unlocked() == Sector::Two;
+                    let selected = i64::from(unlocked && *value == UiValue::I64(1));
+                    view.accept_write(world, &event.action, action, UiValue::I64(selected));
+                } else if let Some(control) = view.setting(action) {
+                    let canonical = {
+                        let mut settings = world.resource_mut::<Settings>();
+                        control.apply(&mut settings, value)
+                    };
+                    if let Some(canonical) = canonical {
+                        view.accept_write(world, &event.action, action, canonical);
+                        self.sync_view = true;
+                    }
                 }
                 return Ok(());
             }

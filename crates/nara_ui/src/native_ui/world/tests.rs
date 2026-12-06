@@ -101,7 +101,11 @@ impl Fixture {
 
     fn mount(&mut self, name: &str, mode: UiSurfaceMode, view: RenderViewId) -> UiId {
         let source = format!(
-            "template Hud {{ button width=100 height=100 label=\"Gate\" on-click=\"{name}\"; }}"
+            r#"@fret(1)
+action activate() = "{name}"
+template Hud {{
+    button {{ width: 100px; height: 100px; label: "Gate"; on click => emit activate() }}
+}}"#
         );
         self.mount_source(&source, mode, view)
     }
@@ -325,8 +329,16 @@ fn unpresented_world_panel_leaves_the_press_for_the_scene() {
     let mut fixture = Fixture::new();
     let mode = panel(0.5, true);
     let document = UiDocument::new(
-        parse_blueprint(r#"template Hud { button width=100 height=100 on-click="blind"; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"
+@fret(1)
+action blind() = "blind"
+template Hud {
+    button { width: 100px; height: 100px; on click => emit blind() }
+}
+"#,
+        )
+        .unwrap(),
         "Hud",
     )
     .unwrap();
@@ -580,7 +592,15 @@ fn captured_slider_commits_unclipped_release_after_a_hud_hover() {
         tree.dispatch_surface_pointer(root, event, Default::default())
     }
     let mut fixture = Fixture::new();
-    let slider = fixture.mount_source(r#"template Hud { button width=100 height=100 on-pointer-move="slider.preview" on-pointer-up="slider.commit" on-click="click"; }"#,
+    let slider = fixture.mount_source(r#"
+@fret(1)
+action slider_preview() = "slider.preview"
+action slider_commit() = "slider.commit"
+action click() = "click"
+template Hud {
+    button { width: 100px; height: 100px; on pointer-move => emit slider_preview(); on pointer-up => emit slider_commit(); on click => emit click() }
+}
+"#,
         panel_at(0.0, 1.0, 0.5, true), fixture.view);
     fixture
         .app
@@ -591,7 +611,13 @@ fn captured_slider_commits_unclipped_release_after_a_hud_hover() {
         .unwrap()
         .set_input_handler(slider_input);
     fixture.mount_source(
-        r#"template Hud { button width=20 height=100 on-click="hud"; }"#,
+        r#"
+@fret(1)
+action hud() = "hud"
+template Hud {
+    button { width: 20px; height: 100px; on click => emit hud() }
+}
+"#,
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
@@ -628,7 +654,13 @@ fn screen_hud_cancels_an_in_bounds_world_release() {
     let mut fixture = Fixture::new();
     let owner = fixture.mount("owner", panel(0.5, true), fixture.view);
     fixture.mount_source(
-        r#"template Hud { button width=20 height=100 on-pointer-up="hud.up"; }"#,
+        r#"
+@fret(1)
+action hud_up() = "hud.up"
+template Hud {
+    button { width: 20px; height: 100px; on pointer-up => emit hud_up() }
+}
+"#,
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
@@ -694,7 +726,13 @@ fn wheel_over_hud_or_without_a_position_leaves_the_drag_captured() {
     let mut fixture = Fixture::new();
     let owner = fixture.mount("owner", panel(0.5, true), fixture.view);
     fixture.mount_source(
-        r#"template Hud { button width=20 height=100 on-wheel="hud.scroll"; }"#,
+        r#"
+@fret(1)
+action hud_scroll() = "hud.scroll"
+template Hud {
+    button { width: 20px; height: 100px; on wheel => emit hud_scroll() }
+}
+"#,
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
@@ -794,14 +832,34 @@ fn move_past_an_oblique_panel_horizon_preserves_capture_until_pointer_left() {
 
 #[test]
 fn authored_slider_commits_in_world_space_and_clears_capture_on_pointer_leave() {
-    let source = r#"template Hud { box width=100 height=100 flex-direction="column" align-items="stretch" {
-            slider id=level-slider width=100 height=100 bind:value="{level}" min=0 max=100 step=1 {
-                box id=level-track part=track width=100 height=100 {
-                    box part=fill
-                    box part=thumb width=10 height=10
-                }
+    let source = r#"
+@fret(1)
+extern level: Number?
+template Hud {
+    box {
+        width: 100px
+        height: 100px
+        flex-direction: "column"
+        align-items: "stretch"
+        slider {
+            key: "level-slider"
+            width: 100px
+            height: 100px
+            value <=> level
+            min: 0
+            max: 100
+            step: 1
+            box @part(track) {
+                key: "level-track"
+                width: 100px
+                height: 100px
+                box @part(fill)
+                box @part(thumb) { width: 10px; height: 10px }
             }
-        } }"#;
+        }
+    }
+}
+"#;
     let mut document = UiDocument::new(parse_blueprint(source).unwrap(), "Hud").unwrap();
     let data = document.data_mut();
     let level = data.path("level");
@@ -910,7 +968,13 @@ fn hud_and_world_focus_changes_preserve_input_order_within_one_batch() {
     let mut fixture = Fixture::new();
     let world = fixture.mount("world", panel(0.5, true), fixture.view);
     let hud = fixture.mount_source(
-        r#"template Hud { button width=45 height=100 on-click="hud"; }"#,
+        r#"
+@fret(1)
+action hud() = "hud"
+template Hud {
+    button { width: 45px; height: 100px; on click => emit hud() }
+}
+"#,
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
@@ -945,14 +1009,20 @@ fn hud_and_world_focus_changes_preserve_input_order_within_one_batch() {
 fn text_before_a_second_hud_click_stays_in_the_first_field() {
     let mut fixture = Fixture::new();
     let hud = fixture.mount_source(
-        r#"extern "first" "string"
-        extern "second" "string"
-        template Hud {
-            box width=100 height=100 flex-direction=column {
-                text-input id=first width=100 height=35 bind:value="{first}";
-                text-input id=second width=100 height=35 bind:value="{second}";
-            }
-        }"#,
+        r#"
+@fret(1)
+state first: String = ""
+state second: String = ""
+template Hud {
+    box {
+        width: 100px
+        height: 100px
+        flex-direction: "column"
+        text_input { key: "first"; width: 100px; height: 35px; value <=> first }
+        text_input { key: "second"; width: 100px; height: 35px; value <=> second }
+    }
+}
+"#,
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
@@ -1016,8 +1086,13 @@ fn keyboard_and_gamepad_activate_the_focused_world_panel() {
 fn world_text_edit_receives_paired_text_preedit_commit_and_backspace_repeat() {
     let mut fixture = Fixture::new();
     let id = fixture.mount_source(
-        r#"extern "value" "string"
-        template Hud { text-input id=entry width=100 height=35 bind:value="{value}"; }"#,
+        r#"
+@fret(1)
+extern value: String?
+template Hud {
+    text_input { key: "entry"; width: 100px; height: 35px; value <=> value }
+}
+"#,
         panel(0.5, true),
         fixture.view,
     );
@@ -1125,12 +1200,20 @@ fn stick(axis: GamepadAxis, value: f32) -> InputEdgeKind {
 }
 
 const MENU: &str = r#"
+@fret(1)
+action one() = "one"
+action two() = "two"
+action three() = "three"
+action four() = "four"
 template Hud {
-    box width=100 height=100 flex-direction=column {
-        button id=one width=100 height=20 on-click="one"
-        button id=two width=100 height=20 on-click="two"
-        button id=three width=100 height=20 on-click="three"
-        button id=four width=100 height=20 on-click="four"
+    box {
+        width: 100px
+        height: 100px
+        flex-direction: "column"
+        button { key: "one"; width: 100px; height: 20px; on click => emit one() }
+        button { key: "two"; width: 100px; height: 20px; on click => emit two() }
+        button { key: "three"; width: 100px; height: 20px; on click => emit three() }
+        button { key: "four"; width: 100px; height: 20px; on click => emit four() }
     }
 }
 "#;
@@ -1358,13 +1441,22 @@ fn screen_modal_preempts_focused_world_panel_for_keyboard_and_gamepad() {
     fixture.assert_focus(world, true);
 
     // Mount an open screen-space modal overlay and focus its confirm button.
-    let modal_source = r#"template Hud {
-        modal open=#true width=100 height=100 {
-            box part=popup width=100 height=100 {
-                button id=confirm width=100 height=100 label="Modal" on-click="modal-ok";
-            }
+    let modal_source = r#"
+@fret(1)
+action modal_ok() = "modal-ok"
+template Hud {
+    dialog {
+        default-open: true
+        width: 100px
+        height: 100px
+        box @part(content) {
+            width: 100px
+            height: 100px
+            button { key: "confirm"; width: 100px; height: 100px; label: "Modal"; on click => emit modal_ok() }
         }
-    }"#;
+    }
+}
+"#;
     let modal = fixture.mount_source(
         modal_source,
         UiSurfaceMode::ScreenOverlay {

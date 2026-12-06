@@ -203,6 +203,8 @@ impl Ui {
                     .dispatch(fret_core::InputEvent::WindowFocus(false));
             }
             surface.invalidate_world_input();
+            #[cfg(feature = "debug-hud")]
+            surface.document.clear_inspection();
             surface
         };
         Some(surface.document)

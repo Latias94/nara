@@ -15,7 +15,8 @@
 
 ## Fret application kit
 
-`fret-ui-app/` mirrors the application registry from the pinned Fret repository. The registry's
-MIT and Apache licenses are provided alongside its components and themes.
+The components, themes, and icons in `fret-ui-app/` come from the pinned Fret repository.
+The embedded index exports the hostless closure described in the [registry README](fret-ui-app/README.md).
+The MIT and Apache-2.0 licenses accompany the sources.
 
-[Fret application registry at `5fc52c1ca0`](https://github.com/Latias94/fret/tree/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724/registries/fret-ui-app)
+[Fret application registry at `d2d7503ca1`](https://github.com/Latias94/fret/tree/d2d7503ca1740a76bacfd807146fcaea589625f4/registries/fret-ui-app)

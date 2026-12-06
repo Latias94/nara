@@ -54,14 +54,21 @@ const FALLBACK_FONT: &[u8] =
     include_bytes!("../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
 
 const ORDERED_HUD: &str = r##"
-extern "caption" "string"
+@fret(1)
+extern caption: String?
 template Hud {
-    box position=absolute inset-left=8 inset-top=8 width=24 height=24 overflow=clip {
-        box position=absolute inset-left=0 inset-top=0 width=32 height=32 bg="#ff000080"
-        box position=absolute inset-left=8 inset-top=8 width=32 height=32 bg="#00ff0080" radius=6
-        sprite position=absolute inset-left=2 inset-top=12 width=4 height=20 texture="atlas.png"
+    box {
+        position: "absolute"
+        inset-left: 8px
+        inset-top: 8px
+        width: 24px
+        height: 24px
+        overflow: "clip"
+        box { position: "absolute"; inset-left: 0px; inset-top: 0px; width: 32px; height: 32px; bg: #ff000080 }
+        box { position: "absolute"; inset-left: 8px; inset-top: 8px; width: 32px; height: 32px; bg: #00ff0080; radius: 6px }
+        sprite { position: "absolute"; inset-left: 2px; inset-top: 12px; width: 4px; height: 20px; texture: "atlas.png" }
     }
-    text position=absolute inset-left=6 inset-top=35 width=54 height=24 value="{caption}" font-size=16 color="#ffffff"
+    text { position: "absolute"; inset-left: 6px; inset-top: 35px; width: 54px; height: 24px; value: caption; font-size: 16px; color: #ffffff }
 }
 "##;
 
@@ -284,7 +291,14 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
         .with_scale_factor(2.0)
         .with_safe_area_insets(WindowSafeAreaInsets::new(12.0, 18.0, 4.0, 8.0).unwrap());
     let hud = world.non_send_mut::<Ui>().mount(
-        document(r##"template Hud { box id="marker" width=8 height=6 bg="#ffff00"; }"##),
+        document(
+            r##"
+@fret(1)
+template Hud {
+    box { key: "marker"; width: 8px; height: 6px; bg: #ffff00 }
+}
+"##,
+        ),
         screen(RenderTarget::PrimaryWindow),
     );
     let context = gpu();
@@ -346,12 +360,13 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
 }
 
 const SLICED_HUD: &str = r#"
-extern "region" "vec4"
-extern "borders" "vec4"
+@fret(1)
+extern region: Vec4?
+extern borders: Vec4?
 template Hud {
-    nine_slice position=absolute inset-left=4 inset-top=4 width=22 height=20 texture="atlas.png" uv="{region}" nine-slice="{borders}"
-    nine_slice position=absolute inset-left=31 inset-top=4 width=2 height=2 texture="atlas.png" uv="{region}" nine-slice="{borders}"
-    sprite position=absolute inset-left=-4 inset-top=32 width=6 height=6 texture="atlas.png" uv="{region}"
+    nine_slice { position: "absolute"; inset-left: 4px; inset-top: 4px; width: 22px; height: 20px; texture: "atlas.png"; uv: region; nine-slice: borders }
+    nine_slice { position: "absolute"; inset-left: 31px; inset-top: 4px; width: 2px; height: 2px; texture: "atlas.png"; uv: region; nine-slice: borders }
+    sprite { position: "absolute"; inset-left: -4px; inset-top: 32px; width: 6px; height: 6px; texture: "atlas.png"; uv: region }
 }
 "#;
 
@@ -470,13 +485,20 @@ fn post_process_leaves_hud_pixels_crisp() {
     let hud = ui.mount(
         document(
             r##"
+        @fret(1)
         template Hud {
-            box position=absolute inset-left=4 inset-top=4 width=2 height=1 bg="#ffff00"
-            box position=absolute inset-left=8 inset-top=8 width=52 height=24 bg="#000000" {
-                text value="HUD" font-size=16 color="#ffffff"
+            box { position: "absolute"; inset-left: 4px; inset-top: 4px; width: 2px; height: 1px; bg: #ffff00 }
+            box {
+                position: "absolute"
+                inset-left: 8px
+                inset-top: 8px
+                width: 52px
+                height: 24px
+                bg: #000000
+                text { value: "HUD"; font-size: 16px; color: #ffffff }
             }
         }
-    "##,
+        "##,
         ),
         UiSurfaceMode::Offscreen(image.image()),
     );
@@ -588,10 +610,11 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     ui.mount(
         document(
             r##"
+        @fret(1)
         template Hud {
-            box position=absolute inset-left=26 inset-top=30 width=4 height=4 bg="#ffff00"
+            box { position: "absolute"; inset-left: 26px; inset-top: 30px; width: 4px; height: 4px; bg: #ffff00 }
         }
-    "##,
+        "##,
         ),
         screen(RenderTarget::PrimaryWindow),
     );
@@ -622,10 +645,12 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     let panel = ui.mount(
         document(
             r##"
+        @fret(1)
+        action gate_inspect() = "gate.inspect"
         template Hud {
-            box position=absolute inset-left=0 inset-top=0 width=220 height=80 bg="#00ff00" on-click="gate.inspect"
+            box { position: "absolute"; inset-left: 0px; inset-top: 0px; width: 220px; height: 80px; bg: #00ff00; on click => emit gate_inspect() }
         }
-    "##,
+        "##,
         ),
         panel_surface(false, false),
     );

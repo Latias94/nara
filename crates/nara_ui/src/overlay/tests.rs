@@ -79,10 +79,58 @@ fn panel(transform: Mat4) -> UiSurfaceMode {
 
 fn document() -> UiDocument {
     UiDocument::new(
-        crate::parse_blueprint("template Panel { button width=100 height=100; }").unwrap(),
+        crate::parse_blueprint(
+            "@fret(1)\ntemplate Panel { button { width: 100px; height: 100px } }",
+        )
+        .unwrap(),
         "Panel",
     )
     .unwrap()
+}
+
+#[test]
+fn backdrop_fallback_preserves_paint_and_reuses_the_filtered_draw_list() {
+    let mut source = DrawList::new();
+    let bounds = fret_render::Rect::new(0.0, 0.0, 12.0, 12.0);
+    source.push(DrawCmd::BackdropBlur {
+        bounds,
+        corners: Default::default(),
+        radius: 4.0,
+        opacity: 0.8,
+        saturation: 1.0,
+    });
+    source.push_quad(
+        bounds,
+        fret_render::Color::WHITE,
+        Default::default(),
+        1.0,
+        Default::default(),
+    );
+    let mut fallback = BackdropFallback::default();
+    let filtered = fallback.draw_list(&source, false);
+    let key = filtered.cache_key();
+    assert!(matches!(
+        filtered.commands(),
+        [
+            DrawCmd::BackdropBlur { opacity: 0.0, .. },
+            DrawCmd::SdfQuad { .. }
+        ]
+    ));
+    assert_eq!(fallback.draw_list(&source, false).cache_key(), key);
+    assert_eq!(
+        fallback.draw_list(&source, true).cache_key(),
+        source.cache_key()
+    );
+    assert!(matches!(
+        source.commands()[0],
+        DrawCmd::BackdropBlur { opacity: 0.8, .. }
+    ));
+
+    source.clear();
+    assert_eq!(
+        fallback.draw_list(&source, false).cache_key(),
+        source.cache_key()
+    );
 }
 
 #[test]
@@ -149,7 +197,7 @@ fn safe_area_mode_changes_the_root_insets_in_logical_pixels() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn ui_gpu() -> nara_render_core::gpu::GpuContext {
+pub(super) fn ui_gpu() -> nara_render_core::gpu::GpuContext {
     use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements};
 
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -210,6 +258,7 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
 
     let gpu = ui_gpu();
@@ -243,11 +292,13 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     let panel = ui.mount(
         UiDocument::new(
             crate::parse_blueprint(
-                r##"template Hud {
-                    box bg="#38a889" width=224 height=96 padding=16 {
-                        text value="World UI" color="#ffffff" font-size=22 width=180 height=42;
+                r#"@fret(1)
+                template Hud {
+                    box {
+                        bg: #38a889; width: 224px; height: 96px; padding: 16px
+                        text { value: "World UI"; color: #ffffff; font-size: 22px; width: 180px; height: 42px }
                     }
-                }"##,
+                }"#,
             )
             .unwrap(),
             "Hud",
@@ -259,8 +310,10 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     );
     let background = ui.mount(
         UiDocument::new(
-            crate::parse_blueprint(r##"template Hud { box bg="#243759" width=320 height=160; }"##)
-                .unwrap(),
+            crate::parse_blueprint(
+                "@fret(1)\ntemplate Hud { box { bg: #243759; width: 320px; height: 160px } }",
+            )
+            .unwrap(),
             "Hud",
         )
         .unwrap(),
@@ -281,6 +334,19 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     });
 
     for index in 1..=3 {
+        if index == 2 {
+            let width = gpu.device().limits().max_texture_dimension_2d + 1;
+            let image = ImageAsset::new(
+                ImageExtent::new(width, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![255; width as usize * 4],
+            )
+            .unwrap();
+            ui.document_mut(panel)
+                .unwrap()
+                .set_image("oversized.png", image);
+        }
         let packet = build_render_frame_packet_for_source(
             generation,
             index,
@@ -318,6 +384,7 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
                 (0, 0)
             );
             assert_eq!((work.new_buffers, work.new_textures), (0, 0));
+            assert!(ui.reload_error(panel).unwrap().contains("exceeds capacity"));
         }
     }
     let pixels = readback(&gpu, &color, extent);
@@ -340,7 +407,7 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn readback(
+pub(super) fn readback(
     gpu: &nara_render_core::gpu::GpuContext,
     texture: &wgpu::Texture,
     extent: Extent2d,

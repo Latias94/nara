@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
 use fret_core::{ChangeSource, InputEvent, PointerId, SeatId, UiAction, input::UiCue};
-use nara_app::{App, CoreStage::First, FrameIntent, PluginError};
+use nara_app::{
+    App, CoreStage::First, FrameIntent, PluginError, diagnostics::emit_diagnostic_to_tracing,
+};
 use nara_audio::{AudioBusId, AudioClip, AudioMixer};
+use nara_core::{Diagnostic, DiagnosticSeverity};
 use nara_ecs::{
     IntoScheduleConfigs, NonSend, Query, Res, ResMut, Resource, SystemParam,
     bevy_ecs::{
@@ -329,16 +332,29 @@ impl Output<'_> {
         binding_generation: u64,
         gamepad: Option<u64>,
     ) {
-        for action in document.drain_actions() {
-            if let UiAction::SetPath {
-                path,
-                phase: fret_core::EditPhase::Commit,
-                ..
-            } = &action
-                && let Some(origins) = self.commit_origins.as_deref_mut()
-            {
-                origins.record(id, *path, binding_generation);
+        if !document.tree().has_input_output() {
+            return;
+        }
+        let batch = match document.publish_actions() {
+            Ok(batch) => batch,
+            Err(error) => {
+                emit_diagnostic_to_tracing(&Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: Some("ui.input_publication".into()),
+                    message: error.to_string(),
+                    location: None,
+                });
+                return;
             }
+        };
+        for action in batch.into_actions() {
+            let records_generation = matches!(
+                action,
+                UiAction::SetPath {
+                    phase: fret_core::EditPhase::Begin | fret_core::EditPhase::Commit,
+                    ..
+                }
+            );
             let name = match &action {
                 UiAction::Trigger { action, .. } => {
                     document.data().action_interner().resolve(*action)
@@ -349,11 +365,14 @@ impl Output<'_> {
                 _ => None,
             }
             .map(str::to_owned);
-            self.actions.write(UiActionEvent {
+            let message = self.actions.write(UiActionEvent {
                 ui: id,
                 action,
                 name,
             });
+            if records_generation && let Some(origins) = self.commit_origins.as_deref_mut() {
+                origins.record(message, binding_generation);
+            }
         }
         for cue in document.drain_cues() {
             let sound = document

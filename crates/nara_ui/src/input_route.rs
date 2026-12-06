@@ -114,7 +114,7 @@ impl RouteState {
                     self.focused = false;
                     self.clear_mouse();
                     self.touches.clear();
-                    self.modifiers = ModifierState::default();
+                    self.modifiers.clear_held();
                     dispatch(InputEvent::WindowFocus(false), None);
                 }
                 InputWindowEvent::Resized { .. } | InputWindowEvent::ScaleFactorChanged { .. } => {

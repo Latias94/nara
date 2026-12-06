@@ -1,40 +1,60 @@
-extern "menu.callsign" "string"
-extern "menu.pulses" "int"
+@fret(1)
 
-style ".menu" {
-    margin 16
-    padding 16
-    width 280
-    flex-direction "column"
-    gap 10
-    bg "#14222e"
-    border-width 1
-    border-color "#465e71"
-    radius 10
+extern callsign: String = "menu.callsign"
+extern readonly pulses: Int = "menu.pulses"
+action pulse() = "menu.pulse"
+
+style (.menu) {
+    margin: 16px
+    padding: 16px
+    width: 280px
+    flex-direction: "column"
+    gap: 10px
+    bg: #14222e
+    border-width: 1
+    border-color: #465e71
+    radius: 10
 }
 
-style ".field" {
-    padding 8
-    min-height 34
-    bg "#243f52"
-    border-width 1
-    border-color "#526d80"
-    radius 5
-    color "#ebf4fc"
+style (.field) {
+    padding: 8px
+    min-height: 34px
+    bg: #243f52
+    border-width: 1
+    border-color: #526d80
+    radius: 5
+    color: #ebf4fc
 }
 
-style ".field:hover" { bg "#2b4d64"; }
-style ".field:focus" { border-color "#8be9df"; }
+style (.field:hover) { bg: #2b4d64 }
+style (.field:focus) { border-color: #8be9df }
 
 template Menu {
-    box class="menu" {
-        text value="Beacon controls" color="#ebf4fc" font-size=22 font-weight=700
-        button id=pulse class="field" label="Pulse" on-click="menu.pulse" cue-click="audio/pickup.wav" haptic=light
-        box gap=6 {
-            text value="Pulses" color="#adc1d3"
-            text value="{menu.pulses}" color="#8be9df"
+    box {
+        class: "menu"
+        text("Beacon controls") {
+            color: #ebf4fc
+            font-size: 22px
+            font-weight: 700
         }
-        text value="Callsign" color="#adc1d3"
-        text-input id=callsign class="field" bind:value="{menu.callsign}" wrap=#false
+        button {
+            key: "pulse"
+            class: "field"
+            label: "Pulse"
+            on click => emit pulse()
+            @cue(click, "audio/pickup.wav", haptic: "light")
+        }
+        box {
+            gap: 6px
+            text("Pulses") { color: #adc1d3 }
+            text(f"{pulses}") { color: #8be9df }
+        }
+        text("Callsign") { color: #adc1d3 }
+        text_input {
+            key: "callsign"
+            class: "field"
+            value <=> callsign
+            wrap: false
+        }
     }
 }

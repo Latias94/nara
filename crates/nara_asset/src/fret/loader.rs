@@ -1,31 +1,6 @@
 use crate::{AssetError, AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 
-use super::{FretAssetError, FretAtlasAsset, FretDocumentAsset, FretShaderAsset};
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FretDocumentAssetLoader;
-
-impl AssetLoader for FretDocumentAssetLoader {
-    type Asset = FretDocumentAsset;
-    type Error = FretAssetLoaderError;
-
-    fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        Some(NpakEntryKind::FretBundle)
-    }
-
-    fn load(
-        &self,
-        bytes: &[u8],
-        context: &mut AssetLoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        require_cooked(context)?;
-        let bundle = FretDocumentAsset::from_cooked(bytes)?;
-        for (product, kind) in bundle.dependencies() {
-            context.depend_on_product(product, kind)?;
-        }
-        Ok(bundle)
-    }
-}
+use super::{FretAssetError, FretAtlasAsset, FretShaderAsset};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FretAtlasAssetLoader;

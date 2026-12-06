@@ -1,0 +1,63 @@
+@fret(1)
+
+import "pagination.fret"
+export struct CarouselSlide {
+    id: RowKey
+    label: String
+}
+
+style (.app-carousel) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+}
+style (.app-carousel-slide) {
+    min-width: 0px
+    flex-direction: "column"
+}
+style (.app-carousel-caption) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+}
+export template Carousel {
+    param slides: List<CarouselSlide> = []
+    param inout! page: Int
+    param label: String = "Carousel"
+    param previous_label: String = "Previous slide"
+    param next_label: String = "Next slide"
+    param disabled: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    computed page_count: Int = len(slides) ?? 0
+    computed current_page: Int = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
+    box &carousel export @part(root) ...root {
+        class: "app-carousel"
+        role: "group"
+        aria-label: label
+        for slide, index in (slides) key (slide.id) {
+            if (index + 1 == current_page) {
+                box &slide @part(slide) {
+                    key: "slide"
+                    class: "app-carousel-slide"
+                    role: "group"
+                    aria-label: slide.label
+                    slot content(slide: slide) {
+                        text &slide_label {
+                            class: "app-carousel-caption"
+                            value: slide.label
+                        }
+                    }
+                }
+            }
+        }
+        Pagination &carousel_pagination(
+            page <=> page,
+            normalized_page: current_page,
+            page_count: page_count,
+            label: label,
+            previous_label: previous_label,
+            next_label: next_label,
+            disabled: disabled,
+        )
+    }
+}

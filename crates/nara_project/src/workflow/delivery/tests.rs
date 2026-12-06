@@ -2265,7 +2265,12 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
             "hud.fret",
             FRET,
             "nara.fret",
-            br#"template Hud { box id=panel width=8 height=8; }"#,
+            br#"
+@fret(1)
+template Hud {
+    box { key: "panel"; width: 8px; height: 8px }
+}
+"#,
         );
         put(
             "stream.ogg",

@@ -1,94 +1,103 @@
-extern "mode" "string"
-extern "stats" "string"
-extern "toggles" "string"
+@fret(1)
 
-extern "core_status" "string"
-extern "light_count" "string"
-extern "rtt_status" "string"
+extern readonly mode: String
+extern readonly stats: String
+extern readonly toggles: String
 
-style ".overlay" {
-    position "absolute"
-    width "100vw"
-    height "100vh"
-    inset-start 0
-    inset-top 0
-    flex-direction "column"
-    justify-content "space-between"
-    align-items "start"
-    padding-start "safe-start+16"
-    padding-end "safe-end+16"
-    padding-top "safe-top+16"
-    padding-bottom "safe-bottom+14"
-    gap 8
-    pointer-events "box-none"
+extern readonly core_status: String
+extern readonly light_count: String
+extern readonly rtt_status: String
+
+style (.overlay) {
+    position: "absolute"
+    width: 100vw
+    height: 100vh
+    inset-start: 0px
+    inset-top: 0px
+    flex-direction: "column"
+    justify-content: "space-between"
+    align-items: "start"
+    padding-start: "safe-start+16"
+    padding-end: "safe-end+16"
+    padding-top: "safe-top+16"
+    padding-bottom: "safe-bottom+14"
+    gap: 8px
+    pointer-filter: "ignore-self"
 }
 
-style ".hud-card" {
-    padding 12
-    gap 4
-    flex-direction "column"
-    bg "#0c1622e6"
-    border-width 1
-    border-color "#356a85"
-    radius 8
-    pointer-events "none"
+style (.hud-card) {
+    padding: 12px
+    gap: 4px
+    flex-direction: "column"
+    bg: #0c1622e6
+    border-width: 1
+    border-color: #356a85
+    radius: 8
+    pointer-filter: "ignore-tree"
 }
 
-style ".hud-title" { font-size 15; font-weight 700; color "#7be6ff"; }
-style ".hud-line" { font-size 12; color "#d7eaf6"; }
-style ".hud-sub" { font-size 11; color "#95b7cc"; }
+style (.hud-title) { font-size: 15px; font-weight: 700; color: #7be6ff }
+style (.hud-line) { font-size: 12px; color: #d7eaf6 }
+style (.hud-sub) { font-size: 11px; color: #95b7cc }
 
-style ".hint-bar" {
-    padding 8
-    padding-left 12
-    padding-right 12
-    bg "#0c1622d9"
-    border-width 1
-    border-color "#2b4d63"
-    radius 6
-    pointer-events "none"
+style (.hint-bar) {
+    padding: 8px
+    padding-left: 12px
+    padding-right: 12px
+    bg: #0c1622d9
+    border-width: 1
+    border-color: #2b4d63
+    radius: 6
+    pointer-filter: "ignore-tree"
 }
 
-style ".terminal" {
-    position "absolute"
-    width "100vw"
-    height "100vh"
-    inset-start 0
-    inset-top 0
-    padding 18
-    gap 8
-    flex-direction "column"
-    justify-content "center"
-    bg "#08121cf2"
-    border-width 2
-    border-color "#49d6ff"
-    radius 10
+style (.terminal) {
+    position: "absolute"
+    width: 100vw
+    height: 100vh
+    inset-start: 0px
+    inset-top: 0px
+    padding: 18px
+    gap: 8px
+    flex-direction: "column"
+    justify-content: "center"
+    bg: #08121cf2
+    border-width: 2
+    border-color: #49d6ff
+    radius: 10
 }
 
-style ".term-header" { font-size 22; font-weight 700; color "#62e8ff"; }
-style ".term-row" { font-size 16; color "#e5f5ff"; }
-style ".term-accent" { font-size 16; font-weight 700; color "#ffbf5e"; }
+style (.term-header) { font-size: 22px; font-weight: 700; color: #62e8ff }
+style (.term-row) { font-size: 16px; color: #e5f5ff }
+style (.term-accent) { font-size: 16px; font-weight: 700; color: #ffbf5e }
 
 template FoundryHud {
-    box class="overlay" {
-        box class="hud-card" {
-            text class="hud-title" value="NARA RENDER FOUNDRY"
-            text class="hud-line" value="{mode}"
-            text class="hud-line" value="{stats}"
-            text class="hud-sub" value="{toggles}"
+    box {
+        class: "overlay"
+        box {
+            class: "hud-card"
+            text("NARA RENDER FOUNDRY") { class: "hud-title" }
+            text(mode) { class: "hud-line" }
+            text(stats) { class: "hud-line" }
+            text(toggles) { class: "hud-sub" }
         }
-        box class="hint-bar" {
-            text class="hud-sub" value="WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L 128-Lights   F3 GPU Pass HUD"
+        box {
+            class: "hint-bar"
+            text {
+                class: "hud-sub"
+                value: "WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L 128-Lights   F3 GPU Pass HUD"
+            }
         }
     }
 }
 
 template ReactorTelemetry {
-    box class="terminal" {
-        text class="term-header" value="REACTOR BAY 01"
-        text class="term-accent" value="{core_status}"
-        text class="term-row" value="{light_count}"
-        text class="term-row" value="{rtt_status}"
-        text class="term-row" value="PIPELINE DEPTH-TESTED 3D UI"
+    box {
+        class: "terminal"
+        text("REACTOR BAY 01") { class: "term-header" }
+        text(core_status) { class: "term-accent" }
+        text(light_count) { class: "term-row" }
+        text(rtt_status) { class: "term-row" }
+        text("PIPELINE DEPTH-TESTED 3D UI") { class: "term-row" }
     }
 }

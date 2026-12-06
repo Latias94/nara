@@ -183,12 +183,12 @@ fn republished_bundle_patches_both_surfaces_and_preserves_focus() {
         &file,
         original
             .replace(
-                "value=\"RELAY VAULT\"",
-                "id=\"hud-republished\" value=\"RELAY VAULT\"",
+                "value: \"RELAY VAULT\"",
+                "key: \"hud-republished\"; value: \"RELAY VAULT\"",
             )
             .replace(
-                "value=\"RELAY GATE\"",
-                "id=\"terminal-republished\" value=\"RELAY GATE\"",
+                "value: \"RELAY GATE\"",
+                "key: \"terminal-republished\"; value: \"RELAY GATE\"",
             ),
     )
     .unwrap();
