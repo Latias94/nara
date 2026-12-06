@@ -1,5 +1,6 @@
 import package::core::math::{PI, unit};
-import package::pbr::bindings::{sky_image, sky_sampler, view};
+import package::pbr::bindings::view;
+@if(!CUSTOM_MATERIAL) import package::pbr::bindings::{sky_image, sky_sampler};
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::pbr::reflections::{local_reflection, sample_camera_reflection};
 
@@ -65,6 +66,7 @@ fn procedural_environment(direction: vec3f) -> vec4f {
     return mix(view.sky_color, pole, abs(direction.y));
 }
 
+@if(!CUSTOM_MATERIAL)
 fn environment(direction: vec3<f32>) -> vec4<f32> {
     if view.counts.y == SKY_HDR {
         return vec4(ibl_sky(direction), 1.0);

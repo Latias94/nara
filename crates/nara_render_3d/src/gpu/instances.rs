@@ -23,9 +23,9 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{
-    BaseColorRenderImage, LodGroup3d, Material3d, Mesh3d, MeshSkin3d, NotShadowCaster,
-    NotShadowReceiver, SkinnedMesh, StandardMaterial, model_scene::ModelMorphWeights,
-    vfx::NotDecalReceiver,
+    BaseColorRenderImage, LodGroup3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
+    MeshSkin3d, NotShadowCaster, NotShadowReceiver, SkinnedMesh, StandardMaterial,
+    model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
 };
 
 use super::{
@@ -43,6 +43,7 @@ mod tests;
 const REFLECTED_TRANSFORM: u32 = 1 << 1;
 const REFLECTED_SKIN: u32 = 1 << 3;
 const NO_SHADOW_RECEIVER: u32 = 1 << 4;
+const USES_SCENE_COLOR: u32 = 1 << 5;
 
 type MeshQuery = (
     EntityRef<'static>,
@@ -107,11 +108,37 @@ pub(super) struct Draw {
     pub(super) center: Vec3,
     pub(super) reflected: bool,
     pub(super) double_sided: bool,
+    pub(super) route: MaterialRoute,
     pub(super) layers: RenderLayers,
     pub(super) no_shadow_caster: bool,
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
     uncertain_winding: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MaterialRoute {
+    pub(super) scene_color: bool,
+    pub(super) pbr: bool,
+    pub(super) unlit: bool,
+    padding: f32,
+}
+
+impl MaterialRoute {
+    fn new(requested: Option<&Material3d>, last_good: Option<Material3dOptions>) -> Self {
+        let requested = requested.map_or_else(Material3dOptions::default, Material3d::options);
+        let last_good = last_good.unwrap_or(requested);
+        Self {
+            scene_color: last_good.uses_scene_color,
+            pbr: requested.tier != MaterialLayoutTier::UnlitCustom
+                || last_good.tier != MaterialLayoutTier::UnlitCustom,
+            unlit: requested.tier == MaterialLayoutTier::UnlitCustom
+                || last_good.tier == MaterialLayoutTier::UnlitCustom,
+            padding: requested
+                .vertex_bounds_padding
+                .max(last_good.vertex_bounds_padding),
+        }
+    }
 }
 
 struct DrawSource<'a> {
@@ -137,6 +164,7 @@ pub(super) struct InstanceTable {
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
     pub(super) materials: MaterialTable,
+    pub(super) last_good: HashMap<Entity, Material3dOptions>,
     pub(super) joints: Vec<Matrix>,
     pub(super) morph: MorphFrame,
     material_edits: Vec<(usize, Option<StandardMaterial>)>,
@@ -313,11 +341,15 @@ impl InstanceTable {
         let geometry_changed = transform_changed || mesh_changed;
         let deformed = mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty();
         let material = MaterialInputs::get(entity, override_material);
+        // Scene capture follows the last admitted scene-color route. Its replacement can
+        // change that route only after the current submission has finished recording.
+        let route = MaterialRoute::new(material.shader, self.last_good.get(&entity.id()).copied());
         let material_changed =
             previous.is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
         self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         let order = self.order.len();
         if let Some(slot) = slot
+            && self.draws[slot].route == route
             && !geometry_changed
             && !deformed
             && !material_changed
@@ -354,16 +386,18 @@ impl InstanceTable {
         let mesh = MeshKey(Arc::clone(mesh));
         let (bounds, uncertain_winding) = if deformed {
             self.deform(world, entity, &mesh, transform.affine(), &mut data)?
-        } else if geometry_changed {
+        } else {
             data.skin_offset = 0;
             data.skin_count = 0;
             data.morph = [0; 4];
             data.flags &= REFLECTED_TRANSFORM;
             (mesh.0.bounds().transformed(transform.affine()), false)
-        } else {
-            let draw = &self.draws[slot.expect("retained geometry")];
-            (draw.bounds, draw.uncertain_winding)
         };
+        let center = bounds.map_or_else(|| transform.translation(), Aabb3d::center);
+        let bounds = bounds.and_then(|bounds| {
+            let padding = Vec3::splat(route.padding);
+            Aabb3d::new(bounds.min() - padding, bounds.max() + padding)
+        });
         let (material, double_sided) = if material_changed {
             if let Some(slot) = slot {
                 self.materials.release(self.draws[slot].material);
@@ -379,8 +413,9 @@ impl InstanceTable {
         data.morph[3] = request.fade.to_bits();
         let reflected =
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-        data.flags = (data.flags & !NO_SHADOW_RECEIVER)
-            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+        data.flags = (data.flags & !(NO_SHADOW_RECEIVER | USES_SCENE_COLOR))
+            | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER)
+            | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
             entity: entity.id(),
             variant: request.variant,
@@ -390,9 +425,10 @@ impl InstanceTable {
             mesh,
             material,
             bounds,
-            center: bounds.map_or_else(|| transform.translation(), Aabb3d::center),
+            center,
             reflected,
             double_sided: double_sided || uncertain_winding,
+            route,
             layers,
             no_shadow_caster,
             no_decal_receiver,
@@ -557,8 +593,10 @@ struct MaterialKey {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ShaderKey {
+    generation: u64,
     digest: [u8; 32],
     uniforms: Option<Arc<[u8]>>,
+    resources: [u8; 32],
 }
 
 struct MaterialInputs<'a> {
@@ -587,8 +625,10 @@ impl<'a> MaterialInputs<'a> {
             base: self.base_key(),
             image: self.image,
             shader: self.shader.map(|shader| ShaderKey {
+                generation: shader.material_gen(),
                 digest: shader.digest(),
                 uniforms: shader.uniform_data().cloned(),
+                resources: shader.resource_digest(),
             }),
         }
     }
@@ -599,7 +639,10 @@ impl<'a> MaterialInputs<'a> {
             && match (self.shader, &key.shader) {
                 (None, None) => true,
                 (Some(shader), Some(key)) => {
-                    shader.digest() == key.digest && shader.uniform_data() == key.uniforms.as_ref()
+                    shader.material_gen() == key.generation
+                        && shader.digest() == key.digest
+                        && shader.uniform_data() == key.uniforms.as_ref()
+                        && shader.resource_digest() == key.resources
                 }
                 _ => false,
             }
@@ -627,6 +670,18 @@ pub(super) struct MaterialTable {
 }
 
 impl Material {
+    pub(super) fn surface_binding(&self) -> (Option<usize>, Option<Handle<RenderImage2d>>) {
+        (self.key.base, self.key.image)
+    }
+
+    pub(super) fn tier(&self) -> MaterialLayoutTier {
+        self.custom
+            .as_ref()
+            .map_or(MaterialLayoutTier::FullPbr, |material| {
+                material.options().tier
+            })
+    }
+
     #[cfg(feature = "interaction")]
     pub(super) fn alpha_mode(&self) -> nara_asset::model::MaterialAlphaMode {
         self.source

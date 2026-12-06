@@ -18,7 +18,10 @@ use crate::{
     },
 };
 
-use super::{DeliveryError, GAME_ARCHIVE, check_export_stop, static_files::StaticFiles};
+use super::{
+    DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, check_export_stop,
+    static_files::StaticFiles,
+};
 
 mod wasm;
 
@@ -98,6 +101,8 @@ const RESERVED: &[&str] = &[
     wasm::GZIP_WASM,
     GAME_ARCHIVE,
     ASSET_BUILD_MANIFEST,
+    PSO_MANIFEST,
+    PSO_MANIFEST_COOKED,
     "packs",
     "package.json",
     "snippets",
@@ -497,13 +502,19 @@ mod tests {
     }
 
     #[test]
-    fn static_files_cannot_claim_asset_manifest_or_compressed_wasm_names() {
+    fn static_files_cannot_claim_manifest_or_compressed_wasm_names() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path();
         let staging = project.join("staging");
         fs::create_dir(&staging).unwrap();
         fs::create_dir(project.join("static")).unwrap();
-        for name in ["ASSETS.MANIFEST", "GAME_BG.WASM.BR", "GAME_BG.WASM.GZ"] {
+        for name in [
+            "ASSETS.MANIFEST",
+            "PSO_MANIFEST.JSON",
+            "PSO_MANIFEST.NPSO",
+            "GAME_BG.WASM.BR",
+            "GAME_BG.WASM.GZ",
+        ] {
             let source = project.join("static").join(name);
             fs::write(&source, b"static content").unwrap();
             let error =

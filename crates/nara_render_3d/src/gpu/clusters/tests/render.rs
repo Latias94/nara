@@ -88,7 +88,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
         .unwrap();
     let reference = Material3d::from_wgsl(
         r#"
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let n = input.world_normal;
     let v = unit(select(-view.forward.xyz, view.eye.xyz - input.world_position, view.eye.w != 0.0), n);
     let f0 = mix(vec3f(0.04), input.base_color, input.metallic);

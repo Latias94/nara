@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nara_asset::{
     Handle,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
@@ -6,7 +8,7 @@ use nara_asset::{
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket,
     gpu::{
-        GpuContext, GraphPass, GraphTexture, RenderTargetView, WgpuImageOutput,
+        GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, WgpuImageOutput,
         WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
     },
 };
@@ -16,6 +18,7 @@ use super::{GpuFrameResources, create_sampled_texture};
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
     gpu: &'a GpuContext,
+    pub epoch: GpuEpoch,
     pub adapter: &'a wgpu::Adapter,
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
@@ -45,6 +48,7 @@ impl<'a> RenderPassContext<'a> {
     ) -> Self {
         Self {
             gpu,
+            epoch: gpu.epoch(),
             adapter: gpu.adapter(),
             device: gpu.device(),
             queue: gpu.queue(),
@@ -62,6 +66,11 @@ impl<'a> RenderPassContext<'a> {
             view_depth: None,
             overlay: None,
         }
+    }
+
+    /// The device context shared by passes in this submission.
+    pub fn gpu_context(&self) -> &'a GpuContext {
+        self.gpu
     }
 
     /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`](super::RenderPass::scratch_textures).
@@ -114,6 +123,23 @@ impl<'a> RenderPassContext<'a> {
         self.resources
             .images
             .view(self.gpu, self.work, image, self.resources.frame)
+    }
+
+    /// Returns an immutable `D2Array` view, even for one layer. All layers must share the
+    /// same extent, format, color space, and mip count.
+    ///
+    /// [`WgpuRenderError::TargetsBusy`] means a BC fallback upload needs another frame. The array is only
+    /// available after every mip of every layer has been queued for upload. Like sampled
+    /// images, these writes survive a dropped pass encoder.
+    ///
+    /// WGPU's OpenGL backend cannot sample single-layer or cube-compatible textures as arrays.
+    pub fn sampled_image_array(
+        &mut self,
+        layers: &Arc<[ImageAsset]>,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.resources
+            .images
+            .array_view(self.gpu, self.work, layers, self.resources.frame)
     }
 
     #[cfg(feature = "render-prepare")]

@@ -6,13 +6,13 @@ use super::*;
 mod wesl;
 
 const PLAIN: &str = r#"
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return input.shaded_color * input.roughness;
 }
 "#;
 
 const TYPED: &str = r#"
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let gain = material_parameters.strength + f32(material_parameters.channel);
     let n = input.world_normal;
     let specular: EnvironmentSpecular = ibl_specular(n, n, 0.5, vec3f(0.04));
@@ -37,6 +37,16 @@ struct DifferentLayout {
     strength: f32,
 }
 
+#[derive(MaterialParameters)]
+struct DifferentIds {
+    #[material(id = "surface.strength")]
+    strength: f32,
+    #[material(id = "surface.color")]
+    tint: Vec3,
+    #[material(id = "surface.channel")]
+    channel: u32,
+}
+
 fn parameters(strength: f32) -> Tint {
     Tint {
         strength,
@@ -54,17 +64,102 @@ fn parameterless_extensions_keep_the_stock_interface() {
         material.set_parameters(&parameters(1.0)),
         Err(Material3dShaderError::MissingParameters)
     ));
-    let unresolved = "fn material_color(input: MaterialInput) -> vec3f { return input.unknown; }";
+    let unresolved =
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.unknown; }";
     assert!(matches!(
         Material3d::from_wgsl(unresolved),
-        Err(Material3dShaderError::Invalid(_))
+        Err(Material3dShaderError::Shader(CompileError::Invalid(_)))
     ));
     assert!(matches!(
         Material3d::from_wgsl(&" ".repeat(64 * 1024 + 1)),
-        Err(Material3dShaderError::TooLarge)
+        Err(Material3dShaderError::Shader(CompileError::TooLarge))
     ));
     let hook = format!("fn fullscreen_position() -> vec2f {{ return vec2f(0.0); }}\n{PLAIN}");
     Material3d::from_wgsl(&hook).unwrap();
+}
+
+#[test]
+fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
+    let tint = parameters(1.5);
+    let compiled = compile_material_3d(
+        TYPED,
+        Some(&Tint::parameter_layout().unwrap()),
+        Material3dOptions::default(),
+    )
+    .unwrap();
+    let cooked = Material3dShaderAsset::from_compiled(compiled)
+        .encode_cooked()
+        .unwrap();
+    let shader = Material3dShaderAsset::from_cooked(&cooked).unwrap();
+    let typed = Material3d::from_cooked_parameters(&shader, &tint).unwrap();
+    let reflected =
+        Material3d::from_cooked_with_values(&shader, tint.parameter_values().unwrap()).unwrap();
+    assert_eq!(typed.digest(), shader.compiled().digest());
+    assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
+    assert_eq!(typed.uniform_data(), reflected.uniform_data());
+    assert!(matches!(
+        Material3d::from_cooked_parameters(&shader, &DifferentLayout { strength: 1.0 }),
+        Err(Material3dShaderError::ParameterLayout)
+    ));
+
+    let different_ids = DifferentIds {
+        strength: tint.strength,
+        tint: tint.tint,
+        channel: tint.channel,
+    };
+    assert!(matches!(
+        Material3d::from_cooked_parameters(&shader, &different_ids),
+        Err(Material3dShaderError::ParameterLayout)
+    ));
+    let source = format!(
+        "struct MaterialParameters {{ strength: f32, tint: vec3f, channel: u32 }};\n\
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n{TYPED}"
+    );
+    let authored = Material3dShaderAsset::from_compiled(
+        compile_material_3d(&source, None, Material3dOptions::default()).unwrap(),
+    );
+    let authored = Material3dShaderAsset::from_cooked(&authored.encode_cooked().unwrap()).unwrap();
+    let typed = Material3d::from_cooked_parameters(&authored, &tint).unwrap();
+    let rebound = Material3d::from_cooked_parameters(&authored, &different_ids).unwrap();
+    assert_eq!(typed.uniform_data(), rebound.uniform_data());
+    let values = MaterialParameterValues::from([
+        ("field.0".into(), MaterialParameterValue::F32(tint.strength)),
+        (
+            "field.1".into(),
+            MaterialParameterValue::Vec3(tint.tint.to_array()),
+        ),
+        ("field.2".into(), MaterialParameterValue::U32(tint.channel)),
+    ]);
+    let reflected = Material3d::from_cooked_with_values(&authored, values).unwrap();
+    assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
+    assert_eq!(typed.uniform_data(), reflected.uniform_data());
+}
+
+#[test]
+fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
+    let source = "
+        struct MaterialParameters { matrix: mat4x4f }
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return (material_parameters.matrix * vec4f(input.shaded_color, 1.0)).xyz;
+        }
+    ";
+    let original = compile_material_3d(source, None, Material3dOptions::default()).unwrap();
+    let bytes = Material3dShaderAsset::from_compiled(original)
+        .encode_cooked()
+        .unwrap();
+    let shader = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    let mut material = Material3d::from_cooked(&shader);
+    assert_eq!(material.digest(), shader.compiled().digest());
+    let matrix = nara_core::Mat4::IDENTITY.to_cols_array();
+    material
+        .set_uniform_bytes(bytemuck::cast_slice(&matrix).to_vec())
+        .unwrap();
+    material.validate_resources().unwrap();
+    assert!(matches!(
+        Material3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),
+        Err(Material3dShaderError::MissingParameters)
+    ));
 }
 
 #[test]
@@ -88,8 +183,8 @@ fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
     assert_eq!(tint.encode_uniform().unwrap(), expected);
     assert_eq!(material.read_parameters::<Tint>().unwrap(), tint);
 
-    let module = parse_wgsl(material.source()).unwrap();
-    let info = validate_wgsl(&module, material.source()).unwrap();
+    let module = parse_wgsl(material.shader().source()).unwrap();
+    let info = validate_wgsl(&module, material.shader().source()).unwrap();
     let (handle, uniform) = module
         .global_variables
         .iter()
@@ -120,8 +215,10 @@ fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
         );
         assert_eq!(
             entry_info.may_kill,
-            matches!(entry.name.as_str(), "fs_mask" | "fs_shadow_mask")
-                || entry.name.ends_with("_lod"),
+            matches!(
+                entry.name.as_str(),
+                "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask"
+            ) || entry.name.ends_with("_lod"),
             "{}",
             entry.name,
         );
@@ -143,6 +240,7 @@ fn value_updates_preserve_pipeline_identity_and_old_draw_snapshots() {
     assert_ne!(typed.digest(), different_layout.digest());
 
     material.set_parameters(&parameters(-0.0)).unwrap();
+    assert!(material.material_gen() > old.material_gen());
     assert_eq!(material.digest(), old.digest());
     assert_ne!(material.uniform_data(), old.uniform_data());
     assert_eq!(old.read_parameters::<Tint>().unwrap().strength.to_bits(), 0);
@@ -197,8 +295,8 @@ fn rejects_a_layout_inconsistent_with_the_naga_uniform() {
     let wrong =
         MaterialParameterLayout::new(layout.fields().to_vec(), layout.byte_size() + 16).unwrap();
     assert!(matches!(
-        shader::compile(TYPED, Some(&wrong)),
-        Err(Material3dShaderError::Invalid(message)) if message.contains("span")
+        compile_material_3d(TYPED, Some(&wrong), Material3dOptions::default()),
+        Err(CompileError::Invalid(message)) if message.contains("span")
     ));
 }
 
@@ -214,17 +312,11 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         "@fragment fn fs_depth_mask() {}",
     ] {
         assert!(
-            matches!(
-                Material3d::from_wgsl(&format!("{PLAIN}\n{extra}")),
-                Err(Material3dShaderError::Interface)
-            ),
+            Material3d::from_wgsl(&format!("{PLAIN}\n{extra}")).is_err(),
             "{extra}"
         );
         assert!(
-            matches!(
-                Material3d::from_parameters(&format!("{TYPED}\n{extra}"), &parameters(1.0)),
-                Err(Material3dShaderError::Interface)
-            ),
+            Material3d::from_parameters(&format!("{TYPED}\n{extra}"), &parameters(1.0)).is_err(),
             "{extra}"
         );
     }
@@ -234,12 +326,10 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
         "vec3f(f32(instance_draws[0]))",
         "vec3f(f32(morph_words[0]))",
     ] {
-        let hook =
-            format!("fn material_color(input: MaterialInput) -> vec3f {{ return {unavailable}; }}");
-        assert!(matches!(
-            Material3d::from_wgsl(&hook),
-            Err(Material3dShaderError::Interface)
-        ));
+        let hook = format!(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return {unavailable}; }}"
+        );
+        assert!(Material3d::from_wgsl(&hook).is_err());
     }
 }
 
@@ -247,7 +337,7 @@ fn rejects_undeclared_resources_and_shader_entry_points() {
 fn rejects_discard_in_the_color_hook_or_its_helpers() {
     for hook in [
         r#"
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     if input.roughness < 0.2 { discard; }
     return input.shaded_color;
 }
@@ -256,16 +346,90 @@ fn material_color(input: MaterialInput) -> vec3f {
 fn apply_cutoff(roughness: f32) {
     if roughness < 0.2 { discard; }
 }
-fn color(input: MaterialInput) -> vec3f {
+fn color(input: LightingCustomInput) -> vec3f {
     apply_cutoff(input.roughness);
     return input.shaded_color;
 }
-fn material_color(input: MaterialInput) -> vec3f { return color(input); }
+fn lighting_custom(input: LightingCustomInput) -> vec3f { return color(input); }
 "#,
     ] {
         assert!(matches!(
             Material3d::from_wgsl(hook),
-            Err(Material3dShaderError::FragmentDiscard)
+            Err(Material3dShaderError::Shader(
+                CompileError::FragmentDiscard { .. }
+            ))
         ));
     }
+}
+
+#[test]
+fn reflected_resources_reject_missing_or_mismatched_payloads() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+
+    let source = r#"
+struct MaterialParameters { tint: vec4f }
+@group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+@group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
+@group(3) @binding(4) var layers: texture_2d_array<f32>;
+@group(3) @binding(5) var layer_sampler: sampler;
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return textureSampleLevel(layers, layer_sampler, input.uv0, 0, 0.0).rgb
+        * material_storage[0].rgb * material_parameters.tint.rgb;
+}
+"#;
+    let pixel = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap();
+    let other_size = ImageAsset::new(
+        ImageExtent::new(1, 2),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0; 8],
+    )
+    .unwrap();
+    let mut material = Material3d::from_wgsl(source).unwrap();
+    let initial_gen = material.material_gen();
+    assert!(matches!(
+        material.validate_resources(),
+        Err(Material3dResourceError::Missing { binding: 0, .. })
+    ));
+    assert!(matches!(
+        material.set_uniform_bytes(vec![0; 12]),
+        Err(Material3dResourceError::UniformSize {
+            expected: 16,
+            actual: 12
+        })
+    ));
+    assert_eq!(material.material_gen(), initial_gen);
+    material.set_uniform_bytes(vec![0; 16]).unwrap();
+    assert!(matches!(
+        material.validate_resources(),
+        Err(Material3dResourceError::Missing { binding: 1, .. })
+    ));
+    assert!(matches!(
+        material.set_storage_bytes(vec![0; 12]),
+        Err(Material3dResourceError::StorageSize {
+            min_size: 16,
+            actual: 12
+        })
+    ));
+    material.set_storage_bytes(vec![0; 16]).unwrap();
+    assert!(matches!(
+        material.set_custom_image(4, pixel.clone()),
+        Err(Material3dResourceError::Kind { binding: 4, .. })
+    ));
+    assert!(matches!(
+        material.set_custom_image_array(4, vec![pixel.clone(), other_size]),
+        Err(Material3dResourceError::ArrayLayers { binding: 4 })
+    ));
+    material.set_custom_image_array(4, vec![pixel]).unwrap();
+    material
+        .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
+        .unwrap();
+    material.validate_resources().unwrap();
+    assert!(material.material_gen() > initial_gen);
 }

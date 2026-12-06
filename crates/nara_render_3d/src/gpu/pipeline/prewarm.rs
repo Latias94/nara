@@ -1,0 +1,198 @@
+use std::{
+    collections::{HashMap, HashSet},
+    task::Poll,
+};
+
+use nara_asset::AssetProductRef;
+use nara_render_core::material::{
+    CompiledMaterial3d, Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry,
+    PsoPassMask, stock_shader_digest,
+};
+
+use super::{
+    Alpha, DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline,
+    PipelineKey, Pipelines,
+};
+
+/// Color attachments and MSAA modes the host plans to render.
+#[derive(Clone, Debug, Default)]
+pub struct PsoPrewarmTarget {
+    pub color_formats: Vec<wgpu::TextureFormat>,
+    pub sample_counts: Vec<MsaaSamples>,
+}
+
+/// Counts distinct pipeline variants in the expanded manifest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PsoPrewarmReport {
+    pub compiled: usize,
+    pub cache_hits: usize,
+    /// Variants with an unavailable shader or validation still in flight.
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+#[derive(Default)]
+struct WarmGroup<'a> {
+    shader: Option<&'a CompiledMaterial3d>,
+    passes: HashSet<PassPipeline>,
+}
+
+impl Pipelines {
+    pub(in crate::gpu) fn prewarm<'a>(
+        &mut self,
+        manifest: &PsoManifest,
+        target: &PsoPrewarmTarget,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+        frame: u64,
+    ) -> PsoPrewarmReport {
+        let mut groups = HashMap::<MaterialPipelineKey, WarmGroup<'_>>::new();
+        let mut report = PsoPrewarmReport::default();
+        if target.color_formats.is_empty() || target.sample_counts.is_empty() {
+            return report;
+        }
+        for entry in manifest.entries() {
+            let passes = expand(entry, target);
+            let fallback = MaterialPipelineKey {
+                tier: entry.tier,
+                custom: None,
+                fallback: entry.custom_shader.is_some(),
+            };
+            if let Some(reference) = entry.custom_shader {
+                // Fallbacks must be resident even when the custom shader is unavailable or
+                // its browser validation is still in flight.
+                groups
+                    .entry(fallback)
+                    .or_default()
+                    .passes
+                    .extend(passes.iter().copied());
+                let Some(asset) = resolve_shader(reference) else {
+                    report.skipped += passes.len();
+                    continue;
+                };
+                let shader = asset.compiled();
+                let options = shader.options();
+                if entry.shader_digest != Some(shader.digest())
+                    || options.tier != entry.tier
+                    || options.uses_scene_color != entry.uses_scene_color
+                {
+                    report.failed += passes.len();
+                    continue;
+                }
+                let group = groups
+                    .entry(MaterialPipelineKey::custom(shader))
+                    .or_default();
+                group.shader = Some(shader);
+                group
+                    .passes
+                    .extend(passes.into_iter().filter(|pass| pass.uses_hooks(shader)));
+            } else if entry.uses_scene_color
+                || entry
+                    .shader_digest
+                    .is_some_and(|digest| digest != stock_shader_digest(entry.tier))
+            {
+                report.failed += passes.len();
+            } else {
+                groups.entry(fallback).or_default().passes.extend(passes);
+            }
+        }
+        let mut depth = 0;
+        let mut color = 0;
+        for group in groups.values() {
+            for pass in &group.passes {
+                if matches!(pass, PassPipeline::Depth(..)) {
+                    depth += 1;
+                } else {
+                    color += 1;
+                }
+            }
+        }
+        self.depth_entries.ensure_capacity(depth);
+        self.entries.ensure_capacity(color);
+        for (key, group) in groups {
+            self.prewarm_group(key, group, frame, &mut report);
+        }
+        report
+    }
+
+    fn prewarm_group(
+        &mut self,
+        key: MaterialPipelineKey,
+        mut group: WarmGroup<'_>,
+        frame: u64,
+        report: &mut PsoPrewarmReport,
+    ) {
+        let count = group.passes.len();
+        group.passes.retain(|&pass| {
+            self.cache(pass)
+                .resident(&PipelineKey(pass, key.clone()), frame)
+                .is_none()
+        });
+        report.cache_hits += count - group.passes.len();
+        let (failed, pending) = self.tracked_prewarm_passes(&key, &mut group.passes, frame);
+        report.failed += failed;
+        report.skipped += pending;
+        let remaining = group.passes.len();
+        if remaining == 0 {
+            return;
+        }
+        match self.ensure_group(key, group.shader, group.passes, None, (frame, true)) {
+            Poll::Ready(Ok(_)) => report.compiled += remaining,
+            Poll::Ready(Err(_)) => report.failed += remaining,
+            Poll::Pending => report.skipped += remaining,
+        }
+    }
+}
+
+fn expand(entry: &PsoManifestEntry, target: &PsoPrewarmTarget) -> HashSet<PassPipeline> {
+    let mesh = MeshPipeline {
+        topology: MeshPipeline::topology(entry.topology),
+        alpha: match entry.alpha {
+            PsoAlphaMode::Opaque => Alpha::Opaque,
+            PsoAlphaMode::Mask => Alpha::Mask,
+            PsoAlphaMode::Blend => Alpha::Blend,
+        },
+        dithered: false,
+        reflected: false,
+        double_sided: entry.double_sided,
+    };
+    let mut variants = HashSet::new();
+    for reflected in [false, true] {
+        for dithered in [false, true] {
+            let mesh = MeshPipeline {
+                reflected,
+                dithered,
+                ..mesh
+            };
+            let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
+            let mut add = |pass, occluded| {
+                variants.insert(PassPipeline::new(pass, mesh, occluded, layer));
+            };
+            if entry.passes.contains(PsoPassMask::SHADOW) {
+                add(DrawPass::Shadow, false);
+            }
+            let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
+            for &samples in &target.sample_counts {
+                if entry.passes.contains(PsoPassMask::DEPTH) {
+                    add(DrawPass::Depth(samples, false), false);
+                }
+                if wireframe && mesh.alpha != Alpha::Blend {
+                    add(DrawPass::Depth(samples, true), false);
+                }
+                if entry.passes.contains(PsoPassMask::OUTLINE) {
+                    for occluded in [false, true] {
+                        add(DrawPass::Outline(samples), occluded);
+                    }
+                }
+                for &format in &target.color_formats {
+                    if entry.passes.contains(PsoPassMask::MESH) {
+                        add(DrawPass::Scene(format, samples), false);
+                    }
+                    if wireframe {
+                        add(DrawPass::Wireframe(format, samples), false);
+                    }
+                }
+            }
+        }
+    }
+    variants
+}

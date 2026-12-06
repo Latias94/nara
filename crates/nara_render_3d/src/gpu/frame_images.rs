@@ -15,7 +15,7 @@ pub(super) fn declare(
     for &id in &scene.view_order {
         let view = draws.view(id)?;
         let wireframe = view.shading == CameraShading3d::Wireframe;
-        for batch in view.opaque().iter().chain(view.transparent()) {
+        for batch in view.all() {
             let material = scene
                 .instances
                 .materials

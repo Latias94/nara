@@ -53,6 +53,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         },
     )?;
     nara_render_2d::material::register_wesl_importers(&mut importers)?;
+    nara_render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
     nara_ui::authoring::register_fret_importers(&mut importers)?;
     nara_nav::bake::register_nav_importers(&mut importers)?;
     register_audio_importer(&mut importers)?;

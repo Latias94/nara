@@ -1,0 +1,78 @@
+// Naga still parses and validates the complete assembled shader. Detect declaration names
+// before assembly, when WGSL's lexical shadowing cannot silently redirect stock references.
+pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, usize)> {
+    let mut remaining = source;
+    let mut braces = 0usize;
+    std::iter::from_fn(move || {
+        while let Some(token) = next_token(&mut remaining) {
+            match token {
+                "{" => braces += 1,
+                "}" => braces = braces.saturating_sub(1),
+                "fn" | "struct" | "alias" | "const" | "override" | "var" if braces == 0 => {
+                    let mut name = next_token(&mut remaining)?;
+                    if token == "var" && name == "<" {
+                        while next_token(&mut remaining)? != ">" {}
+                        name = next_token(&mut remaining)?;
+                    }
+                    let offset = source.len() - remaining.len() - name.len();
+                    return Some((token, name, offset));
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {
+    loop {
+        *source = source.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}')
+        });
+        if let Some(comment) = source.strip_prefix("//") {
+            let end = comment.find([
+                '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
+            ])?;
+            *source = &comment[end..];
+        } else if let Some(comment) = source.strip_prefix("/*") {
+            *source = after_block_comment(comment)?;
+        } else {
+            break;
+        }
+    }
+    let first = source.chars().next()?;
+    let end = if word_char(first) {
+        source.find(|c| !word_char(c)).unwrap_or(source.len())
+    } else {
+        first.len_utf8()
+    };
+    let (token, rest) = source.split_at(end);
+    *source = rest;
+    Some(token)
+}
+
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || c == '_'
+        || (!c.is_ascii() && !c.is_whitespace() && !matches!(c, '\u{200e}' | '\u{200f}'))
+}
+
+fn after_block_comment(mut text: &str) -> Option<&str> {
+    let mut depth = 1;
+    while let Some(start) = text.find(['/', '*']) {
+        text = &text[start..];
+        if let Some(rest) = text.strip_prefix("*/") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(rest);
+            }
+            text = rest;
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            depth += 1;
+            text = rest;
+        } else {
+            text = &text[1..];
+        }
+    }
+    None
+}

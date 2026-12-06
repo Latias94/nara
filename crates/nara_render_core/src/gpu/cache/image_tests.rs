@@ -73,6 +73,23 @@ fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
 }
 
 #[test]
+fn staging_contention_is_retryable_but_an_oversized_upload_is_not() {
+    let backend = staging_backend(8);
+    let source = RuntimeAssetSource::new(backend.clone());
+    let occupied = backend.reserve_gpu_staging(4).unwrap();
+    assert!(matches!(
+        reserve_upload(Some(&source), 8),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert!(matches!(
+        reserve_upload(Some(&source), 9),
+        Err(WgpuRenderError::Capacity("GPU image staging budget"))
+    ));
+    drop(occupied);
+    assert!(reserve_upload(Some(&source), 8).unwrap().is_some());
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
     let instance =
@@ -128,7 +145,7 @@ fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
         let occupied = exact.reserve_gpu_staging(1).unwrap();
         assert!(matches!(
             cache.view(&gpu, &mut work, &image, 2),
-            Err(WgpuRenderError::Capacity("GPU image staging budget"))
+            Err(WgpuRenderError::TargetsBusy)
         ));
         assert_eq!(work.issued_texture_write_calls, 0);
         assert_eq!(exact.budget_used(SegmentMemory::GpuStaging), 1);

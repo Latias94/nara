@@ -1,17 +1,11 @@
 import package::core::math::{unit};
 import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, base_image, base_sampler};
-import package::pbr::vertex::{Varyings};
-
-struct MaterialInput {
-    world_position: vec3f,
-    world_normal: vec3f,
-    uv0: vec2f,
-    uv1: vec2f,
-    base_color: vec3f,
-    shaded_color: vec3f,
-    roughness: f32,
-    metallic: f32,
+@if(PBR_LIT) import package::pbr::bindings::{
+    emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
+    normal_image, normal_sampler, occlusion_image, occlusion_sampler,
 };
+import package::pbr::hooks::{SurfaceOverrideInput, SurfaceOverrideOutput, surface_override};
+import package::pbr::vertex::{Varyings};
 
 fn transform_uv(uv: vec3f, rows: UvRows) -> vec2f {
     return vec2f(dot(rows.u.xyz, uv), dot(rows.v.xyz, uv));
@@ -100,6 +94,49 @@ fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, fr
     let bitangent = cross(n, tangent) * handedness;
     let mapped = vec3f(texture_normal.xy * normal_scale, texture_normal.z);
     return unit(tangent * mapped.x + bitangent * mapped.y + n * mapped.z, n);
+}
+
+fn geometric_normal(g: MaterialGradients) -> vec3f {
+    return unit(cross(g.dy, g.dx), vec3f(0.0, 1.0, 0.0));
+}
+
+fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
+    return unit(input.normal * select(-1.0, 1.0, front), geometric);
+}
+
+fn coverage_value(value: f32, fallback: f32) -> f32 {
+    // NaN and both infinities have an all-ones exponent. Check the bits before
+    // using floating-point comparison or clamp, which may assume finite operands.
+    if (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u {
+        return fallback;
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
+fn material_surface(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
+    let base = base_color(input, stock);
+    let geometric = geometric_normal(g);
+    let facing = facing_normal(input, front, geometric);
+    @if(PBR_LIT) let normal = mapped_normal(input, stock, g, front, facing, 2u, stock.surface.z, normal_image, normal_sampler);
+    @if(!PBR_LIT) let normal = facing;
+    @if(PBR_LIT) let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, stock, g, 1u)).bg;
+    @if(!PBR_LIT) let metal_rough = vec2f(1.0);
+    let metal = clamp(stock.surface.x * metal_rough.x, 0.0, 1.0);
+    let rough = clamp(stock.surface.y * metal_rough.y, 0.045, 1.0);
+    @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, stock, g, 3u)).r;
+    @if(!PBR_LIT) let occlusion = 1.0;
+    let ao = mix(1.0, occlusion, stock.surface.w);
+    @if(PBR_LIT) let emissive_sample = sample_material(emissive_image, emissive_sampler, material_coordinates(input, stock, g, 4u)).rgb;
+    @if(!PBR_LIT) let emissive_sample = vec3f(1.0);
+    let emissive = stock.emissive_cutoff.rgb * emissive_sample;
+    let cutoff = stock.emissive_cutoff.w;
+
+    var surface = surface_override(SurfaceOverrideInput(
+        input.world, normal, geometric, input.uv0, input.uv1, input.color, base, metal, rough, ao, emissive, cutoff, front,
+    ));
+    surface.base_color.a = coverage_value(surface.base_color.a, 0.0);
+    surface.alpha_cutoff = coverage_value(surface.alpha_cutoff, 1.0);
+    return surface;
 }
 
 fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {

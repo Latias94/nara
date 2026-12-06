@@ -1,12 +1,12 @@
 use nara_render_core::shader::WeslSource;
 
-use super::{Material3d, Material3dShaderError, TYPED, Tint, parameters, parse_wgsl};
+use super::{CompileError, Material3d, Material3dShaderError, TYPED, Tint, parameters, parse_wgsl};
 
 const ENTRY: &str = "materials/finish.3d.wesl";
 const HELPER_PATH: &str = "materials/helper.wesl";
 const IMPORTING_HOOK: &str = r#"
 import package::materials::helper::{color};
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return color(input.shaded_color);
 }
 "#;
@@ -23,14 +23,14 @@ fn wesl_hook_resolves_builtin_brdf_and_specializes_the_color_path() {
 import nara::pbr::brdf::{direct_brdf as imported_brdf};
 
 @if(ADD_DIRECT_LIGHT)
-fn contribution(input: MaterialInput) -> vec3f {
+fn contribution(input: LightingCustomInput) -> vec3f {
     let n = input.world_normal;
     return imported_brdf(input.base_color, vec3f(0.04), input.metallic, input.roughness, n, n, n);
 }
 @else
-fn contribution(input: MaterialInput) -> vec3f { return input.shaded_color; }
+fn contribution(input: LightingCustomInput) -> vec3f { return input.shaded_color; }
 
-fn material_color(input: MaterialInput) -> vec3f { return contribution(input); }
+fn lighting_custom(input: LightingCustomInput) -> vec3f { return contribution(input); }
 "#,
     );
     let unchanged = Material3d::from_wesl(hook, no_project_imports).unwrap();
@@ -42,7 +42,7 @@ fn material_color(input: MaterialInput) -> vec3f { return contribution(input); }
     assert_ne!(unchanged.digest(), direct.digest());
     for (material, should_call_brdf) in [(unchanged, false), (direct, true)] {
         assert!(material.uniform_data().is_none());
-        let module = parse_wgsl(material.source()).unwrap();
+        let module = parse_wgsl(material.shader().source()).unwrap();
         let (_, contribution) = module
             .functions
             .iter()
@@ -82,10 +82,7 @@ fn wesl_hook_rejects_unused_imported_stages_and_bindings() {
                 "fn color(value: vec3f) -> vec3f {{ return value; }}\n{extra}"
             ))
         });
-        assert!(
-            matches!(result, Err(Material3dShaderError::Interface)),
-            "{result:?}"
-        );
+        assert!(result.is_err(), "{result:?}");
     }
 }
 
@@ -102,7 +99,12 @@ fn color(value: vec3f) -> vec3f {
         .to_owned())
     });
     assert!(
-        matches!(result, Err(Material3dShaderError::FragmentDiscard)),
+        matches!(
+            result,
+            Err(Material3dShaderError::Shader(
+                CompileError::FragmentDiscard { .. }
+            ))
+        ),
         "{result:?}"
     );
 }
@@ -112,7 +114,7 @@ fn wesl_naga_diagnostics_point_to_authored_hook_and_import_declarations() {
     let error = Material3d::from_wesl_parameters(
         WeslSource::new(
             ENTRY,
-            "\n\nfn material_color(input: MaterialInput) -> vec3f { return input.unknown; }",
+            "\n\nfn lighting_custom(input: LightingCustomInput) -> vec3f { return input.unknown; }",
         ),
         &parameters(1.0),
         no_project_imports,

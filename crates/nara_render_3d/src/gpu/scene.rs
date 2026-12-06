@@ -8,7 +8,10 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{image::ImageAsset, model::VertexSkin};
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
-use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d};
+use nara_render_core::{
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d,
+    ViewportRect,
+};
 use nara_render_data::RenderLayers;
 use nara_scene::{
     components::EnvironmentMapSource,
@@ -58,6 +61,24 @@ pub(super) struct ViewData {
     // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     pub(super) reflection_view: [u32; 4],
     environment: [f32; 4],
+    scene_color_bounds: [f32; 4],
+    attachment_inverse_size: [f32; 4],
+}
+
+impl ViewData {
+    pub(super) fn set_scene_color_viewport(&mut self, viewport: ViewportRect, extent: Extent2d) {
+        let inverse = Vec2::new(extent.width as f32, extent.height as f32).recip();
+        let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+        let size = Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        );
+        // Bound bilinear filtering to the centers of the outermost viewport pixels.
+        let min = (origin + 0.5) * inverse;
+        let max = (origin + size - 0.5) * inverse;
+        self.scene_color_bounds = [min.x, min.y, max.x, max.y];
+        self.attachment_inverse_size = [inverse.x, inverse.y, 0.0, 0.0];
+    }
 }
 
 #[derive(Default)]

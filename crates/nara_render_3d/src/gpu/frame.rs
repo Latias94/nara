@@ -10,8 +10,6 @@ use nara_render_core::{
 };
 use nara_scene::spatial::Frustum;
 
-use crate::{Material3d, material::MATERIAL_UNIFORM_BINDING};
-
 use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
@@ -188,7 +186,6 @@ impl GeometryBindings {
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
-    parameters: Vec<Option<wgpu::BindGroup>>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) shadow_camera: Option<wgpu::BindGroup>,
     pub(super) geometry: wgpu::BindGroup,
@@ -265,6 +262,10 @@ impl FrameData {
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
 
+        let extent = context
+            .frame
+            .world_canvas()
+            .map_or(context.frame.target().extent(), |canvas| canvas.extent());
         let mut views = HashMap::new();
         views
             .try_reserve(
@@ -304,6 +305,7 @@ impl FrameData {
                 )?),
             };
             let mut data = scene.view_data(view, camera);
+            data.set_scene_color_viewport(view.viewport, extent);
             data.reflection_view[0] = view_index as u32;
             let probes = environments.probes(scene);
             let has_lights = !local_lights.is_empty();
@@ -359,26 +361,6 @@ impl FrameData {
             );
         }
 
-        let parameters = scene
-            .instances
-            .materials
-            .entries
-            .iter()
-            .map(|material| {
-                material
-                    .as_ref()
-                    .and_then(|material| material.custom.as_ref())
-                    .and_then(Material3d::uniform_data)
-                    .map(|data| {
-                        if data.len() as u64 > limits.max_uniform_buffer_binding_size {
-                            return Err(WgpuRenderError::Capacity("3D material uniform binding"));
-                        }
-                        append(bytes, data, uniform_alignment)
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
         let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
         let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
         let instances = storage(nonempty(&view_draws.instances, &0))?;
@@ -400,20 +382,6 @@ impl FrameData {
             (&buffer, residency),
             [joints, instances, surfaces, morph],
         );
-        let parameters = parameters
-            .into_iter()
-            .map(|binding| {
-                binding.map(|binding| {
-                    context
-                        .device
-                        .create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("nara_3d_material_parameters"),
-                            layout: &pipelines.parameter_layout,
-                            entries: &[binding.entry(MATERIAL_UNIFORM_BINDING, &buffer)],
-                        })
-                })
-            })
-            .collect();
         let shadow_camera = (!shadow_views.is_empty()).then(|| {
             context
                 .device
@@ -433,7 +401,6 @@ impl FrameData {
         Ok(Self {
             buffer,
             views,
-            parameters,
             shadow_views,
             shadow_camera,
             geometry,
@@ -527,15 +494,15 @@ impl FrameData {
             }))
     }
 
-    pub(super) fn depth_view(
+    pub(super) fn uniform_view(
         &self,
         device: &wgpu::Device,
-        pipelines: &Pipelines,
+        layout: &wgpu::BindGroupLayout,
         id: RenderViewId,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_depth_view"),
-            layout: &pipelines.depth_view_layout,
+            label: Some("nara_3d_view_uniform"),
+            layout,
             entries: &[self.view_bindings(id)?.main.entry(0, &self.buffer)],
         }))
     }
@@ -544,10 +511,6 @@ impl FrameData {
         self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
             "3D view is missing from the frame packet",
         ))
-    }
-
-    pub(super) fn parameters(&self, material: usize) -> Option<&wgpu::BindGroup> {
-        self.parameters[material].as_ref()
     }
 
     pub(super) fn cascades(&self, id: RenderViewId) -> &[ShadowCamera] {

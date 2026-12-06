@@ -13,7 +13,7 @@ use nara_asset::source::SourceDirectory;
 
 use crate::manifest::{extra_file_key, is_desktop_static_path, is_static_path};
 
-use super::{DeliveryError, GAME_ARCHIVE, check_export_stop};
+use super::{DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, check_export_stop};
 
 #[cfg(test)]
 mod tests;
@@ -47,7 +47,9 @@ pub(super) fn stage_extra_files(
     }
     check_export_stop(stop)?;
     let kind = StaticFiles::Desktop;
-    let mut reserved = vec![extra_file_key(GAME_ARCHIVE)];
+    let mut reserved = [GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED]
+        .map(extra_file_key)
+        .to_vec();
     reserved.extend(executable.to_str().map(extra_file_key));
     let mut root = SourceDirectory::open_root(project).map_err(|error| kind.io(project, error))?;
     let children = selected_children(

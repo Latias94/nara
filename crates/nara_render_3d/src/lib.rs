@@ -30,12 +30,19 @@ pub use camera_rig::{
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
-pub use gpu::{Gpu3dPass, Render3dShared};
+pub use gpu::{
+    Gpu3dPass, PsoPrewarmReport, PsoPrewarmTarget, Render3dShared, configure_pso_prewarm,
+};
+#[cfg(any(unix, windows))]
+pub use gpu::{open_archive_with_pso, read_pso_manifest};
 pub use lod::{
     LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
     ShadowLodPolicy,
 };
-pub use material::{Material3d, Material3dShaderError};
+pub use material::{
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceError,
+    Material3dResourceLayout, Material3dShaderAsset, Material3dShaderError, MaterialLayoutTier,
+};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
     ModelSceneFailure, ModelSceneOverrides,
@@ -54,7 +61,7 @@ pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3
 pub use skin::{MeshSkin3d, MeshSkinError};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::model::register_model_asset_loaders;
+use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
 
 /// Adds camera extraction and the native 3D view pass to the render host.
@@ -103,6 +110,11 @@ impl Plugin for Render3dPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        if let Some(server) = app.world().get_resource::<AssetServer>()
+            && !server.loader_registry().contains::<Material3dShaderAsset>()
+        {
+            app.register_asset_loader(nara_render_core::material::Material3dShaderLoader)?;
+        }
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
                 plugin: RENDER_3D_PLUGIN_ID,

@@ -22,6 +22,9 @@ struct ViewData {
     reflection_view: vec4u,
     // Environment intensity, sine and cosine of its Y rotation, reserved.
     environment: vec4f,
+    // Active viewport in normalized attachment coordinates, inset by half a texel.
+    scene_color_bounds: vec4f,
+    attachment_inverse_size: vec4f,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.
@@ -78,14 +81,22 @@ const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> view: ViewData;
+@if(PBR_LIT)
 @group(0) @binding(1) var<storage, read> lights: array<Light>;
+@if(!CUSTOM_MATERIAL)
 @group(0) @binding(2) var sky_image: texture_2d<f32>;
+@if(!CUSTOM_MATERIAL)
 @group(0) @binding(3) var sky_sampler: sampler;
+@if(PBR_LIT)
 @group(0) @binding(4) var shadow_map: texture_depth_2d_array;
+@if(PBR_LIT)
 @group(0) @binding(5) var shadow_sampler: sampler_comparison;
 @group(0) @binding(6) var<uniform> shadow_camera: mat4x4<f32>;
+@if(PBR_LIT)
 @group(0) @binding(7) var local_shadow_atlas: texture_depth_2d;
+@if(PBR_LIT)
 @group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
+@if(PBR_LIT)
 @group(0) @binding(13) var<storage, read> cluster_words: array<u32>;
 
 @group(1) @binding(0) var<storage, read> draws: array<DrawData>;
@@ -96,23 +107,41 @@ const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 
 @group(2) @binding(0) var base_image: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;
+@if(PBR_LIT)
 @group(2) @binding(2) var metal_rough_image: texture_2d<f32>;
+@if(PBR_LIT)
 @group(2) @binding(3) var metal_rough_sampler: sampler;
+@if(PBR_LIT)
 @group(2) @binding(4) var normal_image: texture_2d<f32>;
+@if(PBR_LIT)
 @group(2) @binding(5) var normal_sampler: sampler;
+@if(PBR_LIT)
 @group(2) @binding(6) var occlusion_image: texture_2d<f32>;
+@if(PBR_LIT)
 @group(2) @binding(7) var occlusion_sampler: sampler;
+@if(PBR_LIT)
 @group(2) @binding(8) var emissive_image: texture_2d<f32>;
+@if(PBR_LIT)
 @group(2) @binding(9) var emissive_sampler: sampler;
+@if(PBR_FULL)
 @group(2) @binding(10) var coat_image: texture_2d<f32>;
+@if(PBR_FULL)
 @group(2) @binding(11) var coat_sampler: sampler;
+@if(PBR_FULL)
 @group(2) @binding(12) var coat_rough_image: texture_2d<f32>;
+@if(PBR_FULL)
 @group(2) @binding(13) var coat_rough_sampler: sampler;
+@if(PBR_FULL)
 @group(2) @binding(14) var coat_normal_image: texture_2d<f32>;
+@if(PBR_FULL)
 @group(2) @binding(15) var coat_normal_sampler: sampler;
+@if(PBR_FULL)
 @group(2) @binding(16) var sheen_image: texture_2d<f32>;
+@if(PBR_FULL)
 @group(2) @binding(17) var sheen_sampler: sampler;
+@if(PBR_FULL)
 @group(2) @binding(18) var sheen_rough_image: texture_2d<f32>;
+@if(PBR_FULL)
 @group(2) @binding(19) var sheen_rough_sampler: sampler;
 
 const DIRECTIONAL: u32 = 0u;
@@ -120,6 +149,7 @@ const SPOT: u32 = 2u;
 const REFLECTED_TRANSFORM: u32 = 2u;
 const REFLECTED_SKIN: u32 = 8u;
 const NO_SHADOW_RECEIVER: u32 = 16u;
+const USES_SCENE_COLOR: u32 = 32u;
 
 struct Vertex {
     @location(0) position: vec3<f32>,

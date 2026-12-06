@@ -129,7 +129,7 @@ jobs:
           done
           starter="$RUNNER_TEMP/smoke-game-3d/Cargo.toml"
           python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
-          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --bin game
+          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
           cargo test --manifest-path "$starter" --locked --features desktop --bin game
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         if: runner.os == 'macOS'

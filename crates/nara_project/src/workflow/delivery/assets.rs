@@ -26,7 +26,10 @@ use nara_audio::{
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::shader::validate_post_process_wgsl;
+use nara_render_core::{
+    material::{Material3dShaderAsset, PSO_MANIFEST, PSO_MANIFEST_COOKED},
+    shader::validate_post_process_wgsl,
+};
 use nara_render_data::{
     LodGroup3d, ParticleEmitter2d, SpriteMaterialData, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
@@ -34,7 +37,10 @@ use nara_render_data::{
 use nara_scene::{
     animation::PropertyAnimationClip,
     authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
-    components::{AnimationSource, SpriteAnimatorSource},
+    components::{
+        AnimationSource, Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource,
+        StandardMaterialSource,
+    },
     cook::{CookSceneError, PrefabCook, cook_flattened_scene},
     cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
@@ -45,6 +51,7 @@ use crate::workflow::schema::scene_schemas;
 pub(super) use nara_asset::cook::host_import_target as host_platform;
 
 pub(super) mod importers;
+pub(super) mod pso;
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -82,6 +89,7 @@ struct AudioStreamReference {
 
 #[derive(Default)]
 struct ProductLinks {
+    pso: pso::PsoProducts,
     tilemaps: Vec<TilemapReference>,
     tile_counts: BTreeMap<AssetProductRef, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
@@ -350,7 +358,12 @@ impl Cooker {
         {
             let _ = cache.prune(ImportCacheGcPolicy::default());
         }
-        Ok(Pack(pack))
+        let pso = links.pso.manifest(&pack, stop)?;
+        Ok(Pack {
+            products: pack,
+            pso_manifest: pso::encode_pso_manifest_json(&pso)?,
+            pso_manifest_cooked: pso.encode_cooked(),
+        })
     }
 
     pub(super) fn report(
@@ -361,6 +374,8 @@ impl Cooker {
         assets: usize,
     ) -> DeliveryReport {
         DeliveryReport {
+            pso_manifest: archive.with_file_name(PSO_MANIFEST),
+            pso_manifest_cooked: archive.with_file_name(PSO_MANIFEST_COOKED),
             archive,
             segmented: None,
             executable,
@@ -545,6 +560,7 @@ impl Cooker {
             }
             NpakEntryKind::Mesh => {
                 let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.pso.meshes.insert(reference, mesh.topology());
                 let attributes = mesh.attributes();
                 links.mesh_uv_sets.insert(
                     reference,
@@ -566,6 +582,12 @@ impl Cooker {
                 let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 for node in model.nodes() {
                     for primitive in &node.primitives {
+                        links
+                            .pso
+                            .models
+                            .entry(reference)
+                            .or_default()
+                            .insert((primitive.mesh, primitive.material));
                         if let Some(material) = primitive.material {
                             links
                                 .primitive_materials
@@ -592,12 +614,23 @@ impl Cooker {
                 let material =
                     Material3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 links
+                    .pso
+                    .materials
+                    .insert(reference, material.descriptor().into());
+                links
                     .material_uv_sets
                     .insert(reference, material_uv_sets(&material));
                 linked.extend(material.dependencies());
             }
-            NpakEntryKind::Material3dShader
-            | NpakEntryKind::LocalizationCatalog
+            NpakEntryKind::Material3dShader => {
+                let shader = Material3dShaderAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                links
+                    .pso
+                    .shaders
+                    .insert(reference, shader.compiled().into());
+            }
+            NpakEntryKind::LocalizationCatalog
             | NpakEntryKind::DataTable
             | NpakEntryKind::Timeline
             | NpakEntryKind::Mesh2d
@@ -835,6 +868,17 @@ fn record_component_links(
         for (_, reference, expected) in row.asset_links_3d() {
             links.product_kinds.push((owner, reference, expected, true));
         }
+        let material = row
+            .get::<StandardMaterialSource>()
+            .map(|source| source.material);
+        if let Some(mesh) = row.get::<Mesh3dSource>() {
+            links.pso.draws.insert((mesh.mesh, material));
+        }
+        if let Some(model) = row.get::<ModelScene3dSource>()
+            && let Some(material) = model.material
+        {
+            links.pso.model_overrides.insert((model.model, material));
+        }
         if let Some(sprite) = row.get::<SpriteSource>() {
             if let Some(image) = sprite.image {
                 links.require_primary(owner, image, NpakEntryKind::Image);
@@ -859,6 +903,10 @@ fn record_component_links(
         }
         if let Some(lod) = row.get::<LodGroup3d>() {
             for level in &lod.levels {
+                links
+                    .pso
+                    .draws
+                    .insert((level.mesh, level.material.or(material)));
                 links
                     .product_kinds
                     .push((owner, level.mesh, NpakEntryKind::Mesh, true));
@@ -999,16 +1047,27 @@ impl Payload {
     }
 }
 
-pub(super) struct Pack(pub(super) BTreeMap<AssetProductRef, Payload>);
+pub(super) struct Pack {
+    pub(super) products: BTreeMap<AssetProductRef, Payload>,
+    pub(super) pso_manifest: Vec<u8>,
+    pub(super) pso_manifest_cooked: Vec<u8>,
+}
 
 impl Pack {
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.products.len()
+    }
+
+    pub(super) fn pso_files(&self) -> [(&'static str, &[u8]); 2] {
+        [
+            (PSO_MANIFEST, &self.pso_manifest),
+            (PSO_MANIFEST_COOKED, &self.pso_manifest_cooked),
+        ]
     }
 
     pub(super) fn write(&self, output: &mut (impl Seek + Write)) -> Result<(), NpakError> {
         let entries = self
-            .0
+            .products
             .iter()
             .map(|(&reference, payload)| {
                 NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)

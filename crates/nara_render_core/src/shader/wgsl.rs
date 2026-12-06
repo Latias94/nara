@@ -2,6 +2,8 @@ use std::{error::Error, fmt::Write as _};
 
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
+use super::uniformity;
+
 /// Maximum UTF-8 byte length of a shader compiler diagnostic.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
 const MAX_ANNOTATED_SOURCE_BYTES: usize = 65_536;
@@ -12,7 +14,7 @@ pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)
 }
 
-pub(super) fn parse(
+pub(crate) fn parse(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<naga::Module, String> {
@@ -36,17 +38,17 @@ pub(super) fn parse(
     })
 }
 
-/// Validates a parsed module with all checks and the baseline WebGPU capabilities.
+/// Validates a parsed module with Naga's baseline WebGPU capabilities and fragment uniformity.
 pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, String> {
     validate(module, source, |_| None)
 }
 
-pub(super) fn validate(
+pub(crate) fn validate(
     module: &naga::Module,
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<ModuleInfo, String> {
-    Validator::new(
+    let info = Validator::new(
         ValidationFlags::all(),
         Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
     )
@@ -65,12 +67,22 @@ pub(super) fn validate(
             .take(MAX_DIAGNOSTIC_SPANS)
             .find_map(|(span, _)| origin(span.to_range()?.start));
         diagnostic_at(message, mapped)
-    })
+    })?;
+    uniformity::validate(module, &info).map_err(|error| {
+        let span = error.span();
+        let offset = span
+            .to_range()
+            .map(|range| range.start)
+            .filter(|&offset| source.is_char_boundary(offset));
+        let location = offset.map(|_| span.location(source));
+        diagnostic_at(compiler_summary(&error, location), offset.and_then(origin))
+    })?;
+    Ok(info)
 }
 
 fn diagnostic_at(message: String, origin: Option<String>) -> String {
     let diagnostic = match origin {
-        Some(origin) => format!("WESL declaration at {origin}\n{message}"),
+        Some(origin) => format!("WESL source at {origin}\n{message}"),
         None => message,
     };
     bounded_diagnostic(diagnostic)
@@ -116,6 +128,36 @@ pub(super) fn bounded_diagnostic(mut diagnostic: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derivative_filters_follow_the_operation_site() {
+        const HELPER: &str = "fn slope(x: f32) -> f32 { return dpdx(x); }\n";
+        const ENTRY: &str = "@fragment fn shade(@location(0) x: f32) -> @location(0) f32 {
+            if x > 0.0 { return slope(x); }
+            return 0.0;
+        }";
+        let check = |source: String| validate_wgsl(&parse_wgsl(&source).unwrap(), &source);
+        for severity in ["off", "info", "warning"] {
+            for prefix in [
+                format!("diagnostic({severity}, derivative_uniformity);\n"),
+                format!("@diagnostic({severity}, derivative_uniformity) "),
+            ] {
+                check(format!("{prefix}{HELPER}{ENTRY}")).unwrap();
+            }
+        }
+        for source in [
+            format!("{HELPER}@diagnostic(off, derivative_uniformity) {ENTRY}"),
+            format!(
+                "diagnostic(off, derivative_uniformity);\n@diagnostic(error, derivative_uniformity) {HELPER}{ENTRY}"
+            ),
+        ] {
+            let error = match check(source) {
+                Ok(_) => panic!("expected an error at the derivative operation"),
+                Err(error) => error,
+            };
+            assert!(error.contains("dpdx requires uniform"), "{error}");
+        }
+    }
 
     #[test]
     fn diagnostic_truncation_preserves_utf8_boundaries() {

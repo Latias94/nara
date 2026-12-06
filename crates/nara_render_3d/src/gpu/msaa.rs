@@ -27,7 +27,7 @@ pub(super) const fn color_descriptor(
 
 pub(super) struct MsaaPipelines {
     shader: wgpu::ShaderModule,
-    seeds: RenderPipelineCache<wgpu::TextureFormat>,
+    color: RenderPipelineCache<(wgpu::TextureFormat, MsaaSamples)>,
     resolve_depth: Option<wgpu::RenderPipeline>,
     clear_depth: Option<wgpu::RenderPipeline>,
     clear_outline: Option<wgpu::RenderPipeline>,
@@ -40,39 +40,44 @@ impl MsaaPipelines {
                 label: Some("nara_3d_msaa"),
                 source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
             }),
-            seeds: RenderPipelineCache::new(device, 4),
+            color: RenderPipelineCache::new(device, 4),
             resolve_depth: None,
             clear_depth: None,
             clear_outline: None,
         }
     }
 
-    pub(super) fn seed(
+    pub(super) fn copy_color(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: RenderTargetView<'_>,
         color: RenderTargetView<'_>,
+        samples: MsaaSamples,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let (pipeline, ()) = self
-            .seeds
-            .get_or_try_create(color.format, frame, |device| {
-                Ok((
-                    create_pipeline(
-                        device,
-                        &self.shader,
-                        "fs_color",
-                        Some(color.format),
-                        MsaaSamples::X4,
-                    ),
-                    (),
-                ))
-            })?;
+        let (pipeline, ()) =
+            self.color
+                .get_or_try_create((color.format, samples), frame, |device| {
+                    Ok((
+                        create_pipeline(
+                            device,
+                            &self.shader,
+                            "fs_color",
+                            Some(color.format),
+                            samples,
+                        ),
+                        (),
+                    ))
+                })?;
         let binding = source_binding(context.device, &pipeline, 0, source.view);
         let mut pass = context
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nara_3d_msaa_seed"),
+                label: Some(if samples == MsaaSamples::X4 {
+                    "nara_3d_msaa_seed"
+                } else {
+                    "nara_3d_scene_color_copy"
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: color.view,
                     depth_slice: None,

@@ -87,7 +87,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     )?);
     let material = Arc::new(Material3dAsset::new(Material3dDescriptor::default())?);
     let custom = Material3d::from_parameters(
-        "fn material_color(input: MaterialInput) -> vec3f { return material_parameters.tint.rgb; }",
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return material_parameters.tint.rgb; }",
         &ProbeParameters { tint: Vec4::Y },
     )?;
     let [left, _, _] = [-0.46, 0.46, 5.0].map(|offset| {

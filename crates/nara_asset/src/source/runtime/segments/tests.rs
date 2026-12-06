@@ -488,9 +488,16 @@ fn product_overlay_forwards_gpu_staging_and_preserves_budget_errors() {
     assert_eq!(primary.budget_used(SegmentMemory::GpuStaging), 12);
     assert!(matches!(
         overlay.reserve_gpu_staging(1),
+        Err(AssetLoadError::GpuStagingBusy {
+            requested: 1,
+            limit: 12,
+        })
+    ));
+    assert!(matches!(
+        overlay.reserve_gpu_staging(13),
         Err(AssetLoadError::Segment(SegmentError::Budget {
             memory: SegmentMemory::GpuStaging,
-            requested: 1,
+            requested: 13,
             limit: 12,
         }))
     ));

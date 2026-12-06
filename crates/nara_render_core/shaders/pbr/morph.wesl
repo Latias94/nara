@@ -39,7 +39,7 @@ fn morph_delta(mesh: u32, header: u32, vertex: u32) -> vec3f {
     return vec3f(0.0);
 }
 
-fn morph_vertex(base: Vertex, index: u32, morph: vec4u, with_directions: bool) -> Vertex {
+fn morph_vertex(base: Vertex, index: u32, morph: vec4u) -> Vertex {
     var vertex = base;
     for (var morph_index = 0u; morph_index < morph.z; morph_index += 1u) {
         let weight = bitcast<f32>(morph_words[morph.y + morph_index]);
@@ -48,10 +48,8 @@ fn morph_vertex(base: Vertex, index: u32, morph: vec4u, with_directions: bool) -
         }
         let header = morph.x + morph_index * 6u;
         vertex.position += weight * morph_delta(morph.x, header, index);
-        if with_directions {
-            vertex.normal += weight * morph_delta(morph.x, header + 2u, index);
-            vertex.tangent = vec4f(vertex.tangent.xyz + weight * morph_delta(morph.x, header + 4u, index), vertex.tangent.w);
-        }
+        vertex.normal += weight * morph_delta(morph.x, header + 2u, index);
+        vertex.tangent = vec4f(vertex.tangent.xyz + weight * morph_delta(morph.x, header + 4u, index), vertex.tangent.w);
     }
     return vertex;
 }

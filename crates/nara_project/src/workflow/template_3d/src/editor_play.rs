@@ -45,7 +45,7 @@ pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
     let project = project_root(snapshot)?;
     let source = mount_snapshot(&project, snapshot)?;
     run_supervised_play(
-        build_app(source)?,
+        build_app(source, None)?,
         Box::new(DesktopPresentationDriver::default()),
         Presented,
     )
@@ -84,6 +84,7 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
     nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
+    nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
     register_raw_importer(&mut importers)?;
     let source = RuntimeAssetSource::from_project_dir_with_importers_and_cache(
         project, "assets", importers,
@@ -155,7 +156,7 @@ mod tests {
             .read_product(entry, Some(NpakEntryKind::Scene))?;
         assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
         assert!(payload.bytes.starts_with(b"NSCN"));
-        let mut app = build_app(source)?;
+        let mut app = build_app(source, None)?;
         let world = app.world_mut()?;
         let turntable = world.query::<&Turntable>().single(world)?;
         assert_eq!(turntable.radians_per_second, 0.75);

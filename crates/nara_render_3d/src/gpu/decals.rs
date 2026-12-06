@@ -191,6 +191,7 @@ pub(super) struct DecalTargets<'a> {
     pub(super) excluded: Option<RenderTargetView<'a>>,
     pub(super) color: RenderTargetView<'a>,
     pub(super) resolve: Option<RenderTargetView<'a>>,
+    pub(super) preserve_color: bool,
 }
 
 #[derive(Default)]
@@ -224,6 +225,7 @@ impl GpuDecals {
             excluded,
             color,
             resolve,
+            preserve_color,
         } = targets;
         let layout = self.prepare(
             scene,
@@ -235,7 +237,7 @@ impl GpuDecals {
         let Some(layout) = layout else {
             // A view can cull every projector and still be the final multisampled writer.
             if resolve.is_some() {
-                drop(begin_pass(context.encoder, color, resolve));
+                drop(begin_pass(context.encoder, color, resolve, preserve_color));
             }
             return Ok(());
         };
@@ -289,7 +291,7 @@ impl GpuDecals {
             groups.push(group);
         }
         {
-            let mut pass = begin_pass(context.encoder, color, resolve);
+            let mut pass = begin_pass(context.encoder, color, resolve, preserve_color);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);
             for group in &groups {
@@ -496,6 +498,7 @@ fn begin_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     color: RenderTargetView<'_>,
     resolve: Option<RenderTargetView<'_>>,
+    preserve_color: bool,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(LABEL),
@@ -505,7 +508,7 @@ fn begin_pass<'a>(
             resolve_target: resolve.map(|resolve| resolve.view),
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Load,
-                store: if resolve.is_some() {
+                store: if resolve.is_some() && !preserve_color {
                     wgpu::StoreOp::Discard
                 } else {
                     wgpu::StoreOp::Store

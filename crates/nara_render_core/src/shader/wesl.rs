@@ -11,10 +11,13 @@ use wesl::{
     Features, Resolver,
     error::{Diagnostic, ResolveError, ValidateError},
     mangler::EscapeMangler,
-    pass::{self, CompilerDriver, Module, UsedItems},
+    pass::{self, CompilerDriver, Module, UsedItems, Visit},
     resolver::VirtualResolver,
     sourcemap::{BasicSourceMap, SourceMap, SourceMapper},
-    syntax::{Attribute, ImportContent, ModulePath, PathOrigin, TranslationUnit, Visibility},
+    syntax::{
+        Attribute, Expression, ExpressionNode, GlobalDeclaration, ImportContent, ModulePath,
+        PathOrigin, Statement, TranslationUnit, Visibility,
+    },
 };
 
 use super::{MAX_SHADER_SOURCE_BYTES, lowering, wgsl};
@@ -85,6 +88,7 @@ struct DeclarationLocation {
     wgsl: Range<usize>,
     module: ModulePath,
     offset: usize,
+    operation_offsets: Vec<usize>,
 }
 
 impl LoweredWesl {
@@ -113,7 +117,7 @@ impl LoweredWesl {
         wgsl::parse(source, |offset| self.location(offset, hook_offset))
     }
 
-    /// Validates a complete assembled shader and maps diagnostics back to WESL declarations.
+    /// Validates a complete assembled shader and maps diagnostics back to WESL source locations.
     pub fn validate_assembled(
         &self,
         module: &naga::Module,
@@ -123,7 +127,7 @@ impl LoweredWesl {
         wgsl::validate(module, source, |offset| self.location(offset, hook_offset))
     }
 
-    fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
+    pub(crate) fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
         let offset = offset.checked_sub(hook_offset)?;
         let original = self
             .mappings
@@ -131,16 +135,79 @@ impl LoweredWesl {
             .find(|mapping| mapping.wgsl.contains(&offset))?;
         let source = self.source_map.source(&original.module)?;
         let path = self.source_map.display_name(&original.module)?;
-        if !source.is_char_boundary(original.offset) {
+        let original_offset = self
+            .operation_offset(original, offset)
+            .unwrap_or(original.offset);
+        if !source.is_char_boundary(original_offset) {
             return None;
         }
-        let start = u32::try_from(original.offset).ok()?;
+        let start = u32::try_from(original_offset).ok()?;
         let location = naga::Span::new(start, start).location(source);
         Some(format!(
             "{path}:{}:{}",
             location.line_number, location.line_position
         ))
     }
+
+    /// WESL's printer reformats declarations. Reparse the affected declaration on
+    /// demand and match its operations in source order to the same post-condcomp AST.
+    fn operation_offset(&self, original: &DeclarationLocation, offset: usize) -> Option<usize> {
+        if original.operation_offsets.is_empty() {
+            return None;
+        }
+        let declaration = self.wgsl[original.wgsl.clone()].parse().ok()?;
+        let calls = operation_spans(&declaration);
+        if calls.len() != original.operation_offsets.len() {
+            return None;
+        }
+        let offset = offset - original.wgsl.start;
+        calls
+            .iter()
+            .zip(&original.operation_offsets)
+            .filter(|(span, _)| span.contains(&offset))
+            .min_by_key(|(span, _)| span.len())
+            .map(|(_, &offset)| offset)
+    }
+}
+
+fn operation_spans(declaration: &GlobalDeclaration) -> Vec<Range<usize>> {
+    fn expression_calls(expression: &ExpressionNode, spans: &mut Vec<Range<usize>>) {
+        match expression.node() {
+            Expression::FunctionCall(call) => {
+                spans.push(expression.span().range());
+                for argument in &call.arguments {
+                    expression_calls(argument, spans);
+                }
+            }
+            Expression::Parenthesized(node) => expression_calls(&node.expression, spans),
+            Expression::NamedComponent(node) => expression_calls(&node.base, spans),
+            Expression::Indexing(node) => {
+                expression_calls(&node.base, spans);
+                expression_calls(&node.index, spans);
+            }
+            Expression::Unary(node) => expression_calls(&node.operand, spans),
+            Expression::Binary(node) => {
+                expression_calls(&node.left, spans);
+                expression_calls(&node.right, spans);
+            }
+            Expression::TypeOrIdentifier(_) | Expression::Literal(_) => {}
+        }
+    }
+
+    let mut spans = Vec::new();
+    for expression in Visit::<ExpressionNode>::visit(declaration) {
+        expression_calls(expression, &mut spans);
+    }
+    lowering::visit_statements(declaration, |statement| {
+        if matches!(
+            statement.node(),
+            Statement::FunctionCall(_) | Statement::Discard(_)
+        ) {
+            spans.push(statement.span().range());
+        }
+    });
+    spans.sort_unstable_by_key(|span| span.start);
+    spans
 }
 
 /// A shader failed source admission, WESL translation, or Naga validation.
@@ -322,16 +389,31 @@ fn lower<'reader>(
             message: wgsl::bounded_diagnostic(diagnostic.colored(false).to_string()),
         }
     })?;
+    let mut operation_offsets: HashMap<_, _> = lowered
+        .syntax
+        .global_declarations
+        .iter()
+        .filter_map(|declaration| {
+            let GlobalDeclaration::Function(function) = declaration.node() else {
+                return None;
+            };
+            let offsets = operation_spans(declaration)
+                .into_iter()
+                .map(|span| span.start)
+                .collect();
+            Some((function.ident.name().clone(), offsets))
+        })
+        .collect();
     let mut mappings = Vec::new();
     let wgsl = lowering::emit(&lowered.syntax, |ident, offset, wgsl| {
         if let Some(ident) = ident {
-            let module = source_map
-                .item(&ident.name())
-                .map_or(&root, |entry| &entry.path);
+            let name = ident.name();
+            let module = source_map.item(&name).map_or(&root, |entry| &entry.path);
             mappings.push(DeclarationLocation {
                 wgsl,
                 module: module.clone(),
                 offset,
+                operation_offsets: operation_offsets.remove(name.as_str()).unwrap_or_default(),
             });
         }
     });

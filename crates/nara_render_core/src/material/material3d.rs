@@ -1,0 +1,643 @@
+//! Versioned material hooks shared by the 3D renderer and headless shader authoring.
+
+use std::{fmt, sync::LazyLock};
+
+use naga::{
+    Block, Function, Handle, Module, Scalar, ShaderStage, Span, Statement, TypeInner, VectorSize,
+    diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
+};
+
+use crate::shader::builtin::{
+    PBR_FALLBACK_FULL, PBR_MATERIAL_DEFAULT_HOOKS, PBR_MATERIAL_FULL,
+    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
+    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+};
+use crate::shader::wgsl;
+#[cfg(feature = "shader-wesl")]
+use crate::shader::{LoweredWesl, WeslError, WeslSource, lower_wesl};
+
+use super::{
+    MaterialParameterLayout,
+    shader::{SourceByteCount, has_exact_entry_points, parse_wgsl, write_parameter_uniform},
+};
+
+mod bindings;
+mod cooked;
+mod tokens;
+
+pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
+#[cfg(feature = "runtime")]
+pub use cooked::Material3dShaderLoader;
+pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
+
+/// Version of the hook signatures, inputs, outputs, and binding conventions.
+pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
+
+pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
+const SCENE_COLOR_BINDINGS: &str = "\
+@group(3) @binding(2) var scene_color_image: texture_2d<f32>;
+@group(3) @binding(3) var scene_color_sampler: sampler;\n";
+
+type EntryPoints = Vec<(String, ShaderStage)>;
+static MATERIAL_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::new(|| {
+    Ok(parse_wgsl(PBR_FALLBACK_FULL)?
+        .entry_points
+        .into_iter()
+        .map(|entry| (entry.name, entry.stage))
+        .collect())
+});
+
+/// Selects the stock view and material texture layouts for a shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[repr(u8)]
+pub enum MaterialLayoutTier {
+    /// Lit, with all ten PBR maps including clearcoat and sheen.
+    #[default]
+    FullPbr = 0,
+    /// Lit, with base color, metallic-roughness, normal, occlusion, and emissive maps.
+    LeanPbr = 1,
+    /// Unlit, with the base color map and stock emissive factor.
+    UnlitCustom = 2,
+}
+
+impl MaterialLayoutTier {
+    /// Number of stock texture/sampler pairs in group 2.
+    #[must_use]
+    pub const fn material_texture_slots(self) -> usize {
+        match self {
+            Self::FullPbr => 10,
+            Self::LeanPbr => 5,
+            Self::UnlitCustom => 1,
+        }
+    }
+
+    const fn shader_base(self) -> &'static str {
+        match self {
+            Self::FullPbr => PBR_MATERIAL_FULL,
+            Self::LeanPbr => PBR_MATERIAL_LEAN,
+            Self::UnlitCustom => PBR_MATERIAL_UNLIT,
+        }
+    }
+
+    const fn reserved_names(self) -> &'static [&'static str] {
+        match self {
+            Self::FullPbr => PBR_MATERIAL_FULL_RESERVED_NAMES,
+            Self::LeanPbr => PBR_MATERIAL_LEAN_RESERVED_NAMES,
+            Self::UnlitCustom => PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+        }
+    }
+}
+
+#[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
+pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
+    let mut fingerprint = blake3::Hasher::new();
+    for base in [PBR_MATERIAL_FULL, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT] {
+        fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
+    }
+    for &(name, source) in PBR_MATERIAL_DEFAULT_HOOKS {
+        fingerprint.update(blake3::hash(name.as_bytes()).as_bytes());
+        fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
+    }
+    fingerprint.finalize()
+}
+
+/// Options compiled into the material identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Material3dOptions {
+    pub tier: MaterialLayoutTier,
+    /// Finite nonnegative world-space expansion of the mesh's culling bounds.
+    pub vertex_bounds_padding: f32,
+    /// Reserves group 3 bindings 2 and 3 for `lighting_custom` to sample the opaque scene.
+    pub uses_scene_color: bool,
+}
+
+/// The authored hooks in a material. Omitted hooks are supplied by the stock shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Material3dHooks {
+    pub vertex_displace: bool,
+    pub surface_override: bool,
+    pub lighting_custom: bool,
+}
+
+impl Material3dHooks {
+    fn record(&mut self, name: &str) {
+        match name {
+            "vertex_displace" => self.vertex_displace = true,
+            "surface_override" => self.surface_override = true,
+            "lighting_custom" => self.lighting_custom = true,
+            _ => {}
+        }
+    }
+
+    fn contains(self, hook: Hook) -> bool {
+        match hook {
+            Hook::Vertex => self.vertex_displace,
+            Hook::Surface => self.surface_override,
+            Hook::Lighting => self.lighting_custom,
+        }
+    }
+}
+
+/// Validated, assembled WGSL and the GPU-independent metadata needed to bind it.
+#[derive(Debug, Clone)]
+pub struct CompiledMaterial3d {
+    source: String,
+    authored_offset: usize,
+    digest: [u8; 32],
+    resource_layout: Material3dResourceLayout,
+    parameter_layout: Option<MaterialParameterLayout>,
+    generated_parameters: bool,
+    options: Material3dOptions,
+    hooks: Material3dHooks,
+}
+
+impl CompiledMaterial3d {
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    #[must_use]
+    pub const fn resource_layout(&self) -> &Material3dResourceLayout {
+        &self.resource_layout
+    }
+
+    /// Reflected scalar and vector parameters, or the layout supplied for a typed uniform.
+    /// A raw uniform can also be bound through its size in the resource layout.
+    #[must_use]
+    pub const fn parameter_layout(&self) -> Option<&MaterialParameterLayout> {
+        self.parameter_layout.as_ref()
+    }
+
+    /// Whether the shader declares stable semantic IDs from a supplied parameter layout.
+    #[must_use]
+    pub const fn generated_parameters(&self) -> bool {
+        self.generated_parameters
+    }
+
+    #[must_use]
+    pub const fn options(&self) -> Material3dOptions {
+        self.options
+    }
+
+    #[must_use]
+    pub const fn hooks(&self) -> Material3dHooks {
+        self.hooks
+    }
+}
+
+/// A material failed source, hook, or resource layout admission.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Material3dShaderError {
+    #[error("the material extension exceeds 64 KiB")]
+    TooLarge,
+    #[error(
+        "the material extension must keep the stock entry points, declare resources in group 3, and omit pipeline overrides"
+    )]
+    Interface,
+    #[error(
+        "material hooks and their helpers must preserve fragment coverage and cannot discard at {location}"
+    )]
+    FragmentDiscard { location: String },
+    #[error("'{name}' is reserved by the stock material shader at {location}")]
+    ReservedName { name: String, location: String },
+    #[error("{0}")]
+    Invalid(String),
+    #[error("vertex_bounds_padding must be finite and nonnegative")]
+    InvalidVertexBoundsPadding,
+    #[error("custom material resources must be in group 3, found group {group} binding {binding}")]
+    BindingGroup { group: u32, binding: u32 },
+    #[error("invalid material group 3 binding {binding}: {reason}")]
+    InvalidBinding { binding: u32, reason: &'static str },
+    #[error(
+        "{tier:?} allows {max} group 3 {resource} including any scene color bindings, found {count}"
+    )]
+    BindingBudget {
+        tier: MaterialLayoutTier,
+        resource: &'static str,
+        max: usize,
+        count: usize,
+    },
+    #[error("{hook} cannot access {name} at group {group} binding {binding} in all of its passes")]
+    HookResource {
+        hook: &'static str,
+        name: String,
+        group: u32,
+        binding: u32,
+    },
+    #[error(
+        "vertex_displace and its helpers must use textureSampleLevel or textureLoad to read images at {location}"
+    )]
+    VertexSampling { location: String },
+}
+
+/// Compiles an authored WGSL material against the stock mesh and coverage passes.
+///
+/// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
+/// shadow passes. Its `instance_index` identifies the same draw across those passes.
+/// It can read shared vertex geometry and custom group 3 bindings with vertex visibility.
+/// `surface_override` shares its inputs and alpha threshold across color and coverage passes
+/// and can read shared draw and surface buffers, stock material maps, and custom bindings.
+/// Finite alpha and cutoff values are clamped to `[0, 1]`. Non-finite values use alpha `0`
+/// and cutoff `1` in every pass.
+/// `lighting_custom` can also access the main pass's view and lighting resources, including
+/// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
+/// to the attachment. Use `clamp_scene_color_uv` after applying any UV offset.
+/// Hook shaders require error-level `derivative_uniformity` diagnostics.
+pub fn compile_material_3d(
+    source: &str,
+    layout: Option<&MaterialParameterLayout>,
+    options: Material3dOptions,
+) -> Result<CompiledMaterial3d, Material3dShaderError> {
+    compile(source, layout, options, |_| None)
+}
+
+/// Lowers WESL, resolves imports, and compiles the material with authored locations in diagnostics.
+#[cfg(feature = "shader-wesl")]
+pub fn compile_material_3d_wesl(
+    source: WeslSource<'_>,
+    layout: Option<&MaterialParameterLayout>,
+    options: Material3dOptions,
+    read_import: impl FnMut(&str, usize) -> Result<String, String>,
+) -> Result<CompiledMaterial3d, Material3dShaderError> {
+    let lowered = lower_wesl(source, read_import).map_err(|error| match error {
+        WeslError::SourceLimit => Material3dShaderError::TooLarge,
+        error => Material3dShaderError::Invalid(error.to_string()),
+    })?;
+    compile_material_3d_lowered(&lowered, layout, options)
+}
+
+/// Compiles a material after project-specific WESL resolution has identified its source files.
+#[cfg(feature = "shader-wesl")]
+pub fn compile_material_3d_lowered(
+    lowered: &LoweredWesl,
+    layout: Option<&MaterialParameterLayout>,
+    options: Material3dOptions,
+) -> Result<CompiledMaterial3d, Material3dShaderError> {
+    if lowered.has_module_directives() {
+        return Err(Material3dShaderError::Invalid(
+            "material hooks cannot add module-wide shader directives".to_owned(),
+        ));
+    }
+    compile(lowered.wgsl(), layout, options, |offset| {
+        lowered.location(offset, 0)
+    })
+}
+
+fn compile(
+    authored: &str,
+    layout: Option<&MaterialParameterLayout>,
+    options: Material3dOptions,
+    origin: impl Fn(usize) -> Option<String>,
+) -> Result<CompiledMaterial3d, Material3dShaderError> {
+    if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
+        return Err(Material3dShaderError::InvalidVertexBoundsPadding);
+    }
+    if authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES {
+        return Err(Material3dShaderError::TooLarge);
+    }
+    let authored_location = |offset: usize| {
+        origin(offset).unwrap_or_else(|| {
+            let offset = offset as u32;
+            wgsl_location(authored, Span::new(offset, offset))
+        })
+    };
+    let mut hooks = Material3dHooks::default();
+    for (declaration, name, offset) in tokens::declarations(authored) {
+        if options.tier.reserved_names().binary_search(&name).is_ok() {
+            return Err(Material3dShaderError::ReservedName {
+                name: name.to_owned(),
+                location: authored_location(offset),
+            });
+        }
+        if declaration == "fn" {
+            hooks.record(name);
+        }
+    }
+    let base = options.tier.shader_base();
+    let mut count =
+        SourceByteCount::new(base.len() + authored.len() + MAX_MATERIAL_3D_SOURCE_BYTES);
+    write_shader(
+        &mut count,
+        authored,
+        base,
+        layout,
+        options.uses_scene_color,
+        hooks,
+    )
+    .map_err(|_| Material3dShaderError::TooLarge)?;
+    let mut source = String::with_capacity(count.bytes());
+    write_shader(
+        &mut source,
+        authored,
+        base,
+        layout,
+        options.uses_scene_color,
+        hooks,
+    )
+    .map_err(|_| Material3dShaderError::TooLarge)?;
+
+    let offset = source.len() - authored.len();
+    let assembled_origin = |position: usize| origin(position.checked_sub(offset)?);
+    let location = |span: Span| {
+        span.to_range()
+            .and_then(|range| range.start.checked_sub(offset))
+            .map_or_else(|| wgsl_location(&source, span), &authored_location)
+    };
+    let module = wgsl::parse(&source, assembled_origin).map_err(Material3dShaderError::Invalid)?;
+    let expected = MATERIAL_ENTRY_POINTS
+        .as_ref()
+        .map_err(|error| Material3dShaderError::Invalid(error.clone()))?;
+    if !has_exact_entry_points(&module, expected) || !module.overrides.is_empty() {
+        return Err(Material3dShaderError::Interface);
+    }
+    let derivative_uniformity =
+        FilterableTriggeringRule::Standard(StandardFilterableTriggeringRule::DerivativeUniformity);
+    for (handle, filter) in module.diagnostic_filters.iter() {
+        if filter.inner.triggering_rule == derivative_uniformity
+            && filter.inner.new_severity != Severity::Error
+        {
+            return Err(Material3dShaderError::Invalid(format!(
+                "material hooks require error-level derivative_uniformity at {}",
+                location(module.diagnostic_filters.get_span(handle))
+            )));
+        }
+    }
+    let authored_functions = || {
+        module.functions.iter().filter(|(handle, _)| {
+            module
+                .functions
+                .get_span(*handle)
+                .to_range()
+                .is_some_and(|range| range.start >= offset)
+        })
+    };
+    let mut actual_hooks = Material3dHooks::default();
+    for name in authored_functions().filter_map(|(_, function)| function.name.as_deref()) {
+        actual_hooks.record(name);
+    }
+    if hooks != actual_hooks {
+        return Err(Material3dShaderError::Interface);
+    }
+    if hooks == Material3dHooks::default() {
+        return Err(Material3dShaderError::Invalid(
+            "material must define at least one of vertex_displace, surface_override, or lighting_custom"
+                .to_owned(),
+        ));
+    }
+    let (resource_layout, parameter_layout) =
+        bindings::reflect(&module, base.len(), options, layout)?;
+    // Diagnose discard in authored vertex and fragment helpers even if stage validation would
+    // fail first, or if a helper has no callers in this material.
+    for (_, function) in authored_functions() {
+        if let Some(span) = find_statement_span(&function.body, |statement| {
+            matches!(statement, Statement::Kill)
+        }) {
+            return Err(Material3dShaderError::FragmentDiscard {
+                location: location(span),
+            });
+        }
+    }
+    let mut checked_hooks = Vec::with_capacity(Hook::ALL.len());
+    for hook in Hook::ALL.into_iter().filter(|&hook| hooks.contains(hook)) {
+        let handle = hook.check_signature(&module)?;
+        if hook == Hook::Vertex
+            && let Some(span) = invalid_vertex_sample(&module, handle)
+        {
+            return Err(Material3dShaderError::VertexSampling {
+                location: location(span),
+            });
+        }
+        checked_hooks.push((hook, handle));
+    }
+    let info = wgsl::validate(&module, &source, assembled_origin)
+        .map_err(Material3dShaderError::Invalid)?;
+    if let Some((handle, function)) =
+        authored_functions().find(|(handle, _)| info[*handle].may_kill)
+    {
+        let span = find_statement_span(&function.body, |statement| {
+            matches!(statement, Statement::Call { function, .. } if info[*function].may_kill)
+        }).unwrap_or_else(|| module.functions.get_span(handle));
+        return Err(Material3dShaderError::FragmentDiscard {
+            location: location(span),
+        });
+    }
+    for (hook, handle) in checked_hooks {
+        hook.validate_resources(&module, &info[handle])?;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nara.material3d\0");
+    hasher.update(&MATERIAL_3D_HOOK_ABI_VERSION.to_le_bytes());
+    hasher.update(&[
+        options.tier as u8,
+        u8::from(options.uses_scene_color),
+        u8::from(hooks.vertex_displace),
+        u8::from(hooks.surface_override),
+        u8::from(hooks.lighting_custom),
+    ]);
+    hasher.update(&options.vertex_bounds_padding.to_le_bytes());
+    hasher.update(source.as_bytes());
+    Ok(CompiledMaterial3d {
+        source,
+        authored_offset: offset,
+        digest: *hasher.finalize().as_bytes(),
+        resource_layout,
+        parameter_layout,
+        generated_parameters: layout.is_some(),
+        options,
+        hooks,
+    })
+}
+
+fn wgsl_location(source: &str, span: Span) -> String {
+    let location = span.location(source);
+    format!(
+        "WGSL line {}, column {}",
+        location.line_number, location.line_position
+    )
+}
+
+fn write_shader(
+    writer: &mut impl fmt::Write,
+    authored: &str,
+    base: &str,
+    layout: Option<&MaterialParameterLayout>,
+    scene_color: bool,
+    hooks: Material3dHooks,
+) -> fmt::Result {
+    writer.write_str(base)?;
+    if let Some(layout) = layout {
+        write_parameter_uniform(writer, layout, 3, 0)?;
+    }
+    if scene_color {
+        writer.write_str(SCENE_COLOR_BINDINGS)?;
+    }
+    for &(_, default) in PBR_MATERIAL_DEFAULT_HOOKS.iter().filter(|(name, _)| {
+        !Hook::ALL
+            .into_iter()
+            .any(|hook| hooks.contains(hook) && hook.name() == *name)
+    }) {
+        writeln!(writer, "{default}")?;
+    }
+    writer.write_char('\n')?;
+    writer.write_str(authored)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    Vertex,
+    Surface,
+    Lighting,
+}
+
+impl Hook {
+    const ALL: [Self; 3] = [Self::Vertex, Self::Surface, Self::Lighting];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex_displace",
+            Self::Surface => "surface_override",
+            Self::Lighting => "lighting_custom",
+        }
+    }
+
+    fn check_signature(self, module: &Module) -> Result<Handle<Function>, Material3dShaderError> {
+        let (input_name, output_name) = match self {
+            Self::Vertex => ("VertexDisplaceInput", "VertexDisplaceOutput"),
+            Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
+            Self::Lighting => ("LightingCustomInput", "vec3f"),
+        };
+        if let Some((handle, function)) = module
+            .functions
+            .iter()
+            .find(|(_, function)| function.name.as_deref() == Some(self.name()))
+            && let [input] = function.arguments.as_slice()
+            && input.binding.is_none()
+            && module.types[input.ty].name.as_deref() == Some(input_name)
+            && function.result.as_ref().is_some_and(|result| {
+                result.binding.is_none()
+                    && match self {
+                        Self::Vertex | Self::Surface => {
+                            module.types[result.ty].name.as_deref() == Some(output_name)
+                        }
+                        Self::Lighting => matches!(
+                            module.types[result.ty].inner,
+                            TypeInner::Vector {
+                                size: VectorSize::Tri,
+                                scalar: Scalar::F32,
+                            }
+                        ),
+                    }
+            })
+        {
+            return Ok(handle);
+        }
+        Err(Material3dShaderError::Invalid(format!(
+            "expected fn {}(input: {input_name}) -> {output_name}",
+            self.name(),
+        )))
+    }
+
+    fn validate_resources(
+        self,
+        module: &Module,
+        info: &naga::valid::FunctionInfo,
+    ) -> Result<(), Material3dShaderError> {
+        for (handle, global) in module.global_variables.iter() {
+            if let Some(binding) = &global.binding
+                && !info[handle].is_empty()
+                && !self.allows_binding(binding.group, binding.binding)
+            {
+                return Err(Material3dShaderError::HookResource {
+                    hook: self.name(),
+                    name: global.name.clone().unwrap_or_default(),
+                    group: binding.group,
+                    binding: binding.binding,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    const fn allows_binding(self, group: u32, binding: u32) -> bool {
+        match self {
+            Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4) | (3, 0 | 1 | 4..)),
+            Self::Surface => matches!((group, binding), (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)),
+            Self::Lighting => match group {
+                0 => !matches!(binding, 2 | 3 | 6),
+                3 => true,
+                _ => Self::Surface.allows_binding(group, binding),
+            },
+        }
+    }
+}
+
+fn invalid_vertex_sample(module: &Module, hook: Handle<Function>) -> Option<Span> {
+    let mut visited = vec![false; module.functions.len()];
+    let mut pending = vec![hook];
+    while let Some(handle) = pending.pop() {
+        if std::mem::replace(&mut visited[handle.index()], true) {
+            continue;
+        }
+        let function = &module.functions[handle];
+        for (expression, expr) in function.expressions.iter() {
+            if let naga::Expression::ImageSample { level, gather, .. } = expr
+                && (gather.is_some() || !matches!(level, naga::SampleLevel::Exact(_)))
+            {
+                return Some(function.expressions.get_span(expression));
+            }
+        }
+        visit_statements(&function.body, &mut |statement, _| {
+            if let Statement::Call { function, .. } = statement {
+                pending.push(*function);
+            }
+        });
+    }
+    None
+}
+
+fn find_statement_span(block: &Block, mut matches: impl FnMut(&Statement) -> bool) -> Option<Span> {
+    let mut found = None;
+    visit_statements(block, &mut |statement, span| {
+        if found.is_none() && matches(statement) {
+            found = Some(span);
+        }
+    });
+    found
+}
+
+fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
+    for (statement, &span) in block.span_iter() {
+        visit(statement, span);
+        match statement {
+            Statement::Block(block) => visit_statements(block, visit),
+            Statement::If { accept, reject, .. } => {
+                visit_statements(accept, visit);
+                visit_statements(reject, visit);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    visit_statements(&case.body, visit);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                visit_statements(body, visit);
+                visit_statements(continuing, visit);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

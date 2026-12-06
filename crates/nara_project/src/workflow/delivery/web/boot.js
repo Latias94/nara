@@ -38,7 +38,7 @@ async function fetchFile(url) {
 const WINDOW = 64 * 1024;
 const MANIFEST_LIMIT = 16 * 1024 * 1024;
 
-function openStream(url, windowBytes, expectedLength = 0, preferRange = false) {
+function openStream(url, windowBytes, expectedLength = 0, preferRange = false, optional = false) {
   if (!Number.isSafeInteger(windowBytes) || windowBytes <= 0) {
     throw new Error(`Invalid transfer window for ${url}.`);
   }
@@ -87,6 +87,10 @@ function openStream(url, windowBytes, expectedLength = 0, preferRange = false) {
           throw new Error(`Invalid Content-Range for ${url}.`);
         }
         range = expectedLength;
+      } else if (response.status === 404 && optional) {
+        await response.body?.cancel();
+        ended = true;
+        return false;
       } else if (response.status !== 200) {
         throw new Error(`Could not load ${url} (HTTP ${response.status}).`);
       }
@@ -151,13 +155,14 @@ function openStream(url, windowBytes, expectedLength = 0, preferRange = false) {
   };
 }
 
-async function collectStream(url, limit) {
-  const stream = openStream(url, WINDOW);
+async function collectStream(url, limit, optional = false) {
+  const stream = openStream(url, WINDOW, 0, false, optional);
   const chunks = [];
   let length = 0;
   let block;
   let filled = 0;
   try {
+    if (await stream.ready === false) return null;
     for (let chunk; (chunk = await stream.next()) !== null;) {
       if (length + chunk.byteLength > limit) throw new Error(`Byte limit exceeded for ${url}.`);
       for (let offset = 0; offset < chunk.byteLength;) {
@@ -181,8 +186,10 @@ async function collectStream(url, limit) {
   }
 }
 
-async function readManifest(url) {
-  const { chunks, length } = await collectStream(url, MANIFEST_LIMIT);
+async function readManifest(url, limit = MANIFEST_LIMIT, optional = false) {
+  const collected = await collectStream(url, limit, optional);
+  if (collected === null) return null;
+  const { chunks, length } = collected;
   const bytes = new Uint8Array(length);
   let offset = 0;
   for (const chunk of chunks) {
@@ -207,6 +214,10 @@ try {
       manifest,
       canvasId: "nara-canvas",
       plugins: Object.create(null),
+      loadPsoManifest(limit) {
+        const url = new URL("pso_manifest.npso", new URL(manifestUrl, document.baseURI));
+        return readManifest(url, limit, true);
+      },
       openSegment(path, windowBytes, expectedLength) {
         const stream = openStream(`./${path}`, windowBytes, expectedLength, this.preferRange);
         const cancel = stream.cancel;

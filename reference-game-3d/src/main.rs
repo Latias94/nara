@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nara::prelude::*;
+use nara::{prelude::*, render_core::material::PsoManifest, render3d::configure_pso_prewarm};
 
 mod drone;
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
@@ -65,7 +65,14 @@ async fn start_segmented() -> GameResult<()> {
             .await?;
     }
     let source = RuntimeAssetSource::new(backend);
-    let mut app = window_app(&source)?;
+    let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+        .await
+        .map_err(|error| {
+            error
+                .as_string()
+                .unwrap_or_else(|| "could not load the web PSO manifest".into())
+        })?;
+    let mut app = window_app(&source, manifest)?;
     let status = install_web_save_backend(&mut app, PROJECT_ID.parse()?, "campaign").await?;
     if status.fallback_reason().is_some() {
         show_save_status("Save storage is session-only.");
@@ -122,7 +129,7 @@ fn main() -> GameResult<()> {
         let project = editor_play::project_root(&snapshot, archive.as_deref())?;
         let (source, document) =
             editor_play::mount_snapshot_with_identity(&project, &snapshot, archive.as_deref())?;
-        return editor_play::run(window_app(&source)?, document);
+        return editor_play::run(window_app(&source, None)?, document);
     }
     let replay_input = std::env::var_os(nara::input::replay::NARA_REPLAY_LOG_ENV);
     if record.is_some() && (mode.is_some() || replay_input.is_some()) {
@@ -147,7 +154,7 @@ fn main() -> GameResult<()> {
         }
         return simulation::replay::verify(&source, &metadata);
     }
-    let source = RuntimeAssetSource::from_npak(&archive).map_err(|error| {
+    let (source, manifest) = nara::render3d::open_archive_with_pso(&archive).map_err(|error| {
         format!(
             "{}: {error}. Cook Relay Vault or pass --archive <game.npak>",
             archive.display()
@@ -156,7 +163,7 @@ fn main() -> GameResult<()> {
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--verify-3d") => probe::verify_gpu(source),
         Some("--verify-audio") => presentation::verify_audio(source),
-        mode => run_window(source, mode == Some("--verify-window")),
+        mode => run_window(source, manifest, mode == Some("--verify-window")),
     }
 }
 
@@ -190,7 +197,7 @@ fn install_game(
     presentation::install(app, target, source, audio)
 }
 
-fn window_app(source: &RuntimeAssetSource) -> GameResult<App> {
+fn window_app(source: &RuntimeAssetSource, manifest: Option<PsoManifest>) -> GameResult<App> {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins::new(TITLE)
@@ -199,12 +206,17 @@ fn window_app(source: &RuntimeAssetSource) -> GameResult<App> {
     )?
     .add_plugin(nara::ui::UiDebugHudPlugin)?;
     install_game(&mut app, RenderTarget::PrimaryWindow, source, true)?;
+    configure_pso_prewarm(app.world_mut()?, manifest, source)?;
     Ok(app)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_window(source: RuntimeAssetSource, verify: bool) -> GameResult<()> {
-    let mut app = window_app(&source)?;
+fn run_window(
+    source: RuntimeAssetSource,
+    manifest: Option<PsoManifest>,
+    verify: bool,
+) -> GameResult<()> {
+    let mut app = window_app(&source, manifest)?;
     if verify {
         probe::install_window(&mut app)?;
     }

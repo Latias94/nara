@@ -12,7 +12,7 @@ fn stage(project: &Path, staging: &Path, entry: &str) -> Result<(), DeliveryErro
 }
 
 #[test]
-fn desktop_static_files_reserve_archive_and_executable_at_the_bundle_root() {
+fn desktop_static_files_reserve_archive_manifests_and_executable_at_the_bundle_root() {
     let root = tempfile::tempdir().unwrap();
     let staging = root.path().join("staging");
     fs::create_dir(&staging).unwrap();
@@ -21,6 +21,8 @@ fn desktop_static_files_reserve_archive_and_executable_at_the_bundle_root() {
         "RUNNER.EXE",
         "runner.exe/child.bin",
         "GAME.NPAK/runtime.bin",
+        "PSO_MANIFEST.JSON",
+        "PSO_MANIFEST.NPSO/runtime.bin",
     ] {
         let error = stage(root.path(), &staging, entry).unwrap_err();
         assert!(

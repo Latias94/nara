@@ -80,6 +80,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
             asset::POST_PROCESS_SHADER_IMPORTER,
             asset::POST_PROCESS_SHADER_EXTENSIONS,
         ),
+        (asset::SHADER_3D_IMPORTER, asset::SHADER_3D_EXTENSIONS),
         (
             asset::FRET_DOCUMENT_IMPORTER,
             asset::FRET_DOCUMENT_EXTENSIONS,
@@ -111,7 +112,6 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
         (asset::TIMELINE_IMPORTER, asset::TIMELINE_EXTENSIONS),
         (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
         (asset::DATA_TABLE_IMPORTER, asset::DATA_TABLE_EXTENSIONS),
-        (asset::SHADER_3D_IMPORTER, asset::SHADER_3D_EXTENSIONS),
         (asset::SHADER_LIB_IMPORTER, asset::SHADER_LIB_EXTENSIONS),
     ]) {
         for &suffix in suffixes {

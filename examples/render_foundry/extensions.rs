@@ -69,7 +69,7 @@ import nara::core::math::unit;
 import nara::pbr::brdf::fresnel;
 import super::palette::plasma_ramp;
 
-fn material_color(input: MaterialInput) -> vec3f {
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let n = unit(input.world_normal, vec3f(0.0, 1.0, 0.0));
     let phase = input.world_position.y * material_parameters.scan_density
         - material_parameters.time * 2.4;

@@ -80,6 +80,8 @@ pub enum AssetLoadError {
     NotFound { reference: AssetProductRef },
     #[error("asset product '{reference}' is not resident; request it before loading")]
     NotResident { reference: AssetProductRef },
+    #[error("active GPU staging leases leave fewer than {requested} of {limit} bytes available")]
+    GpuStagingBusy { requested: usize, limit: usize },
     #[cfg(feature = "cooked")]
     #[error(transparent)]
     Segment(#[from] crate::SegmentError),

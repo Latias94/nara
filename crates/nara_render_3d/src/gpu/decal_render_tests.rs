@@ -36,7 +36,7 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
     world.insert_resource(HdrSettings::default());
     let color = |rgb: &str| {
         Material3d::from_wgsl(&format!(
-            "fn material_color(input: MaterialInput) -> vec3f {{ return vec3f({rgb}); }}"
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({rgb}); }}"
         ))
         .unwrap()
     };

@@ -38,6 +38,8 @@ const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::load_web_pso_manifest;
 
 /// Facts published after the rendered surface texture is handed to WGPU for presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +182,9 @@ impl DesktopPresentationDriver {
         }
         self.sync_surfaces(world, handles)?;
         if let Some(renderer) = &mut self.renderer {
+            if renderer.context().callbacks().take_redraw_request() {
+                self.last_frame = None;
+            }
             match renderer.poll_gpu() {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
                 Err(error) => return Err(desktop_error(error)),

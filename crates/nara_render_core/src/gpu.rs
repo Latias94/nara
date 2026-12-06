@@ -28,6 +28,7 @@ mod frame_buffer;
 mod frame_graph;
 mod output;
 mod pass;
+mod pipeline_cache;
 pub mod post_process;
 mod renderer;
 #[cfg(all(
@@ -63,6 +64,7 @@ pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
     RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
+pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
     Bloom2d, ColorGrading, CustomPostProcess, Fxaa, LutDomain, PostProcess2d, PostProcessPass,
     PostProcessStage, ScreenFade2d, SelectionOutline, Vignette, Vignette2d,

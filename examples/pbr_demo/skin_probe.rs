@@ -139,7 +139,7 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
     mesh.validate_skin(&skeleton)?;
     blended_mesh.validate_skin(&skeleton)?;
     let visualize = Material3d::from_wgsl(
-        "fn material_color(input: MaterialInput) -> vec3f { return input.world_normal * 0.5 + vec3f(0.5); }",
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.world_normal * 0.5 + vec3f(0.5); }",
     )?;
     let sample = world
         .spawn((Mesh3d(mesh), materials[0].clone(), visualize))
