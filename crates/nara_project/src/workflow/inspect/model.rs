@@ -20,7 +20,7 @@ pub(super) fn inspect(
     report: &mut AssetInspection,
 ) -> Result<(), InspectError> {
     let source = index.source();
-    let imported = import(&source, &index.asset_root, asset)?;
+    let imported = import(&source, &index.asset_root, asset, |_| {})?;
     let model = ModelAsset::from_cooked(&imported.bundle.primary().bytes).map_err(|error| {
         asset.locate(Diagnostic::error(
             "nara.import.decode_model",
@@ -124,7 +124,7 @@ pub(in crate::workflow) fn check_settings(
                 continue;
             }
         }
-        match import(&source, asset_root, asset) {
+        match import(&source, asset_root, asset, |_| {}) {
             Ok(report) => diagnostics.extend(
                 report
                     .warnings
@@ -142,6 +142,7 @@ pub(super) fn import(
     source: &ProjectAssetSource<'_>,
     asset_root: &AssetSourcePath,
     asset: IndexedAsset<'_>,
+    observe_source: impl FnOnce(&[u8]),
 ) -> Result<ModelImportReport, InspectError> {
     let bytes = asset
         .read(source, ImportDependencyIo::MAX_FILE_BYTES as u64)
@@ -152,6 +153,7 @@ pub(super) fn import(
                 error.to_string(),
             ))
         })?;
+    observe_source(&bytes);
     let platform = ExportTarget::Host.platform();
     let context = ImportContext::new(asset.meta, &platform)
         .with_project_source(source, AssetPathScope::under(asset_root.clone()));

@@ -274,6 +274,7 @@ fn solid_render_bounds(
     if let Some(source) = row.typed::<Mesh3dSource>().ok().flatten() {
         match meshes
             .mesh(source.mesh)
+            .map_err(|error| error.to_string())
             .and_then(|mesh| transformed_bounds(mesh.bounds(), frame))
         {
             Ok(mesh) => include(&mut bounds, mesh.min().to_array(), mesh.max().to_array()),
@@ -281,18 +282,23 @@ fn solid_render_bounds(
         }
     }
     if let Some(source) = row.typed::<ModelScene3dSource>().ok().flatten() {
-        let parts = meshes.model(source.model).and_then(|model| {
-            let frames = model_frames(&model, frame)
-                .ok_or_else(|| "Cannot resolve model bounds transforms.".to_owned())?;
-            for (node, frame) in model.nodes().iter().zip(frames) {
-                for primitive in &node.primitives {
-                    let mesh = meshes.mesh(primitive.mesh)?;
-                    let mesh = transformed_bounds(mesh.bounds(), frame)?;
-                    include(&mut bounds, mesh.min().to_array(), mesh.max().to_array());
+        let parts = meshes
+            .model(source.model)
+            .map_err(|error| error.to_string())
+            .and_then(|model| {
+                let frames = model_frames(&model, frame)
+                    .ok_or_else(|| "Cannot resolve model bounds transforms.".to_owned())?;
+                for (node, frame) in model.nodes().iter().zip(frames) {
+                    for primitive in &node.primitives {
+                        let mesh = meshes
+                            .mesh(primitive.mesh)
+                            .map_err(|error| error.to_string())?;
+                        let mesh = transformed_bounds(mesh.bounds(), frame)?;
+                        include(&mut bounds, mesh.min().to_array(), mesh.max().to_array());
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         if let Err(error) = parts {
             bounds_diagnostic::<ModelScene3dSource>(scene, row.id, diagnostics, error);
         }

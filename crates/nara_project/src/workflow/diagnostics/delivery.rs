@@ -108,8 +108,15 @@ impl From<&ImportError> for Diagnostic {
         let code = match error {
             ImportError::UnknownImporter(_) => "unknown_importer",
             ImportError::SourceTooLarge { .. } => "source_too_large",
+            ImportError::ResolveDependency { .. } if super::import_tool_error(error) => {
+                "dependency_io"
+            }
             ImportError::ResolveDependency { .. } => "resolve_dependency",
             ImportError::ReadDependency { .. } => "read_dependency",
+            ImportError::NoProjectSource | ImportError::NoDependencySource(_) => {
+                "dependency_unavailable"
+            }
+            ImportError::Adapter(_) if super::import_tool_error(error) => "dependency_io",
             _ => "failed",
         };
         let mut diagnostic = Self::new(

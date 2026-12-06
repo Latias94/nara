@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use nara_core::{
     AssetId, EntityUuid,
@@ -6,7 +9,7 @@ use nara_core::{
         Aov, Backend, Budget, CameraOverride, CameraTarget, CaptureAovEncoding, CaptureAovEvidence,
         CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureComparison,
         CaptureComparisonBudgets, CaptureOutputPlan, CaptureProjection, CaptureReport,
-        CaptureSettings, CaptureSeverity, CaptureViewOutput, VisualProbe,
+        CaptureSettings, CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe,
     },
 };
 
@@ -70,6 +73,16 @@ pub(super) fn valid(
         return false;
     }
     let pixels = u64::from(evidence.width) * u64::from(evidence.height);
+    let mut mapping = BTreeMap::new();
+    let mut uuids = BTreeSet::new();
+    if evidence.som_mapping.iter().any(|entry| {
+        entry.id == 0
+            || mapping.insert(entry.id, entry.entity_uuid).is_some()
+            || !uuids.insert(entry.entity_uuid)
+    }) || (!mapping.is_empty() && !evidence.views.iter().any(entity_id_ready))
+    {
+        return false;
+    }
     let (mut checks, mut passed) = (true, true);
     for (index, (view, output)) in evidence.views.iter().zip(&outputs.views).enumerate() {
         let selector = settings.cameras.get(index);
@@ -81,11 +94,15 @@ pub(super) fn valid(
             && valid_camera(&image.camera, settings, selector)
             && image.pixel_summary.non_black_pixels <= pixels
             && image.pixel_summary.non_transparent_pixels <= pixels
-            && valid_aovs(&view.aovs, output, pixels)
+            && valid_aovs(view, output, pixels)
+            && valid_som(view, &mapping, settings.width, settings.height, pixels)
             && view.probes.zfight.is_some() == settings.probes.contains(&VisualProbe::Zfight)
             && view.probes.missing_mat.is_some()
                 == settings.probes.contains(&VisualProbe::MissingMat)
-            && view.probes.luma_hist.is_some() == settings.probes.contains(&VisualProbe::LumaHist);
+            && view.probes.luma_hist.is_some() == settings.probes.contains(&VisualProbe::LumaHist)
+            && view.probes.luma_hist.as_ref().is_none_or(|histogram| {
+                histogram.bins.into_iter().try_fold(0, u64::checked_add) == Some(pixels)
+            });
         let reference = compare.filter(|_| index == 0);
         match (image.comparison.as_ref(), reference) {
             (None, None) => {}
@@ -99,16 +116,12 @@ pub(super) fn valid(
     checks && report.ok == passed && visual_mismatch != passed
 }
 
-fn valid_aovs(
-    aovs: &std::collections::BTreeMap<String, CaptureAovEvidence>,
-    output: &CaptureViewOutput,
-    pixels: u64,
-) -> bool {
-    aovs.len() == output.aovs.len()
+fn valid_aovs(view: &CaptureViewEvidence, output: &CaptureViewOutput, pixels: u64) -> bool {
+    view.aovs.len() == output.aovs.len()
         && output
             .aovs
             .iter()
-            .all(|(&aov, path)| match aovs.get(aov.name()) {
+            .all(|(&aov, path)| match view.aovs.get(aov.name()) {
                 Some(CaptureAovEvidence::Unavailable { reason }) => !reason.is_empty(),
                 Some(CaptureAovEvidence::Ready {
                     out,
@@ -121,7 +134,8 @@ fn valid_aovs(
                         Aov::Normal => CaptureAovEncoding::ViewNormalRgbAlpha,
                         Aov::EntityId => CaptureAovEncoding::EntityIdLeRgba8,
                     };
-                    out == &path.to_string_lossy()
+                    matches!(view.image.camera.pose, CaptureCameraPose::ThreeD { .. })
+                        && out == &path.to_string_lossy()
                         && is_hash(image_blake3)
                         && *encoding == encoded
                         && match (aov, depth) {
@@ -136,6 +150,61 @@ fn valid_aovs(
                 }
                 None => false,
             })
+}
+
+fn entity_id_ready(view: &CaptureViewEvidence) -> bool {
+    matches!(
+        view.aovs.get(Aov::EntityId.name()),
+        Some(CaptureAovEvidence::Ready { .. })
+    )
+}
+
+fn valid_som(
+    view: &CaptureViewEvidence,
+    mapping: &BTreeMap<u32, EntityUuid>,
+    width: u32,
+    height: u32,
+    pixels: u64,
+) -> bool {
+    if !entity_id_ready(view) {
+        return view.som.is_none() && view.som_index.is_empty();
+    }
+    if view
+        .som
+        .as_ref()
+        .is_none_or(|coverage| coverage.raster.is_empty())
+    {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    let mut total = 0_u64;
+    for entry in &view.som_index {
+        let [x, y, box_width, box_height] = entry.bbox;
+        let (Some(right), Some(bottom)) = (x.checked_add(box_width), y.checked_add(box_height))
+        else {
+            return false;
+        };
+        let Some(next_total) = total.checked_add(entry.visible_pixels) else {
+            return false;
+        };
+        total = next_total;
+        let coverage = entry.visible_pixels as f64 / pixels as f64;
+        if mapping.get(&entry.id) != Some(&entry.entity_uuid)
+            || !seen.insert(entry.id)
+            || entry.visible_pixels == 0
+            || entry.visible_pixels > u64::from(box_width) * u64::from(box_height)
+            || total > pixels
+            || right > width
+            || bottom > height
+            || !(f64::from(x) + 0.5..=f64::from(right) - 0.5).contains(&entry.centroid[0])
+            || !(f64::from(y) + 0.5..=f64::from(bottom) - 0.5).contains(&entry.centroid[1])
+            || !(0.0..=1.0).contains(&entry.coverage_ratio)
+            || (entry.coverage_ratio - coverage).abs() > 4.0 * f64::EPSILON * coverage
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn valid_comparison(
@@ -285,6 +354,109 @@ fn positive(value: f32) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rejects_inconsistent_entity_ids_and_histograms() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shot.png");
+        let scene: AssetId = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+        let first = "0193f300-657f-7000-8000-000000000102";
+        let second = "0193f300-657f-7000-8000-000000000103";
+        let mut settings = CaptureSettings::default();
+        (settings.width, settings.height) = (4, 4);
+        settings.cameras = vec![
+            CameraTarget::Name("Main".into()),
+            CameraTarget::Name("Detail".into()),
+        ];
+        settings.aovs.insert(Aov::EntityId);
+        settings.probes.insert(VisualProbe::LumaHist);
+        let outputs = settings.output_plan(&path, &[]).unwrap();
+        let mut views = Vec::new();
+        let matrix = [0; 16];
+        for (index, output) in outputs.views.iter().enumerate() {
+            views.push(json!({
+                "index":index + 1,"selector":settings.cameras[index].argument(),"draw_calls":1,
+                "out":output.out.to_string_lossy(),"image_blake3":"1".repeat(64),
+                "camera":{"source":"authored","order":0,"viewport":{"x":0,"y":0,"width":4,"height":4},
+                    "dimension":"3d","eye":[0,0,4],"target":[0,0,0],"forward":[0,0,-1],
+                    "world_from_camera":matrix,"world_to_clip":matrix,"clip_from_camera":matrix,
+                    "projection":{"kind":"perspective","fov_deg":60,"near":0.1},"aspect_ratio":1,"msaa":"Off"},
+                "pixel_summary":{"non_black_pixels":12,"non_transparent_pixels":12},
+                "aovs":{"entity_id":{"status":"ready","out":output.aovs[&Aov::EntityId].to_string_lossy(),
+                    "image_blake3":"2".repeat(64),"encoding":"entity_id_le_rgba8"}},
+                "som":{"raster":"opaque_rigid_3d_meshes","unmapped_meshes":0,"approximate_meshes":0,"truncated":false},
+                "som_index":[{"id":1,"entity_uuid":first,"bbox":[0,0,4,4],"centroid":[2.0,2.0],
+                    "visible_pixels":12,"coverage_ratio":0.75}],
+                "probes":{"luma_hist":{"bins":[16,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                    "min":0,"mean":0,"p50":0,"p95":0,"max":0,"clipped_white_ratio":0,"crushed_black_ratio":1}}
+            }));
+        }
+        let mut wire = json!({
+            "schema_version":1,"ok":true,"diagnostics":[],
+            "scene_id":scene,"scene_path":"fixture.scene.ron","archive_blake3":"0".repeat(64),
+            "width":4,"height":4,"steps":1,"frames":1,"fixed_dt_ns":16666667,
+            "color_conversion":"srgb-straight","default_light_applied":false,
+            "adapter":{"name":"Fixture","backend":"vulkan","device_type":"integrated_gpu","vendor_id":0,"device_id":0,"driver":"","driver_info":""},
+            "skipped_components":[],"views":views,
+            "frame_metrics":[{"frame_index":0,"draw_calls":2,"view_draw_calls":[1,1],"world_instances":2,"graph_passes":1,"render_ns":100}],
+            "som_mapping":[{"id":1,"entity_uuid":first},{"id":2,"entity_uuid":second}]
+        });
+        for field in ["out", "camera", "image_blake3", "pixel_summary"] {
+            wire[field] = wire["views"][0][field].clone();
+        }
+        let check = |wire| {
+            serde_json::from_value::<CaptureReport>(wire)
+                .is_ok_and(|report| valid(&report, &outputs, scene, None, &settings))
+        };
+        assert!(check(wire.clone()));
+        for (pointer, malformed) in [
+            ("/som_mapping/1/id", json!(1)),
+            ("/som_mapping/1/id", json!(0)),
+            ("/som_mapping/1/entity_uuid", json!(first)),
+            ("/views/1/som_index/0/entity_uuid", json!(second)),
+            ("/views/1/som_index/0/id", json!(3)),
+            ("/views/1/som_index/0/bbox", json!([3, 0, 4, 4])),
+            ("/views/1/som_index/0/bbox", json!([u32::MAX, 0, 4, 4])),
+            ("/views/1/som_index/0/coverage_ratio", json!(0.8)),
+            ("/views/1/som_index/0/coverage_ratio", json!(1.1)),
+            ("/views/1/som_index/0/visible_pixels", json!(0)),
+            ("/views/1/som", serde_json::Value::Null),
+            ("/views/1/probes/luma_hist/bins/0", json!(15)),
+            ("/views/1/probes/luma_hist/bins/1", json!(u64::MAX)),
+            ("/views/1/probes/luma_hist/bins", json!([16])),
+            (
+                "/views/1/aovs/entity_id",
+                json!({"status":"unavailable","reason":"no attachment"}),
+            ),
+        ] {
+            let mut invalid = wire.clone();
+            *invalid.pointer_mut(pointer).unwrap() = malformed;
+            assert!(!check(invalid), "accepted malformed evidence at {pointer}");
+        }
+
+        let mut too_many_pixels = wire.clone();
+        let mut extra = too_many_pixels["views"][1]["som_index"][0].clone();
+        too_many_pixels["views"][1]["som_index"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra.clone());
+        assert!(
+            !check(too_many_pixels.clone()),
+            "accepted a repeated view index entry"
+        );
+        extra["id"] = json!(2);
+        extra["entity_uuid"] = json!(second);
+        too_many_pixels["views"][1]["som_index"][1] = extra;
+        assert!(
+            !check(too_many_pixels),
+            "accepted more indexed pixels than the image contains"
+        );
+
+        let mut unavailable = wire["views"][1]["aovs"]["entity_id"].clone();
+        unavailable["status"] = json!("unavailable");
+        unavailable["reason"] = json!("no attachment");
+        assert!(serde_json::from_value::<CaptureAovEvidence>(unavailable).is_err());
+    }
 
     #[test]
     fn requires_submitted_frame_metadata_and_valid_comparison_budget() {

@@ -32,7 +32,7 @@ use self::assets::Cooker;
 use super::{
     CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_project_manifest,
     read_schema_cache,
-    schema::{read_at, refresh_at, scene_schemas},
+    schema::{produce_schema, read_at, refresh_at, scene_schemas},
 };
 use crate::{
     BitmaskLabelError, ProjectDelivery, ProjectManifest,
@@ -57,7 +57,7 @@ pub(crate) fn open_project_archive(project: &Path) -> std::io::Result<std::fs::F
 struct CookPolicy {
     trust: ProjectTrust,
     scan: AssetScanMode,
-    cache_imports: bool,
+    publish_caches: bool,
 }
 
 impl From<ProjectTrust> for CookPolicy {
@@ -69,7 +69,7 @@ impl From<ProjectTrust> for CookPolicy {
         Self {
             trust,
             scan,
-            cache_imports: true,
+            publish_caches: true,
         }
     }
 }
@@ -338,7 +338,7 @@ pub fn cook_project_with_importers(
     cook_with_policy(project, trust.into(), importers, stop, emit)
 }
 
-/// Builds one capture archive without publishing delivery products or import cache entries.
+/// Builds one capture archive without publishing delivery products or caches.
 pub(super) fn cook_capture_archive(
     project: &Path,
     mut manifest: ProjectManifest,
@@ -359,7 +359,7 @@ pub(super) fn cook_capture_archive(
         CookPolicy {
             trust,
             scan: AssetScanMode::ReadOnly,
-            cache_imports: false,
+            publish_caches: false,
         },
         default_importers()?,
         &mut stop,
@@ -605,7 +605,7 @@ fn prepare(
     let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
         ComponentSchemaCatalog::default()
     } else {
-        load_schemas(project, profile, target, policy.trust, stop, emit)?
+        load_schemas(project, profile, target, policy, stop, emit)?
     };
     if !manifest.bitmasks.is_empty() {
         manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
@@ -624,11 +624,11 @@ fn load_schemas(
     project: &Path,
     profile: &ProjectDelivery,
     target: ExportTarget,
-    trust: ProjectTrust,
+    policy: CookPolicy,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<ComponentSchemaCatalog, DeliveryError> {
-    let trusted = trust == ProjectTrust::Trusted;
+    let trusted = policy.trust == ProjectTrust::Trusted;
     let fallback = || match target {
         ExportTarget::Host => Ok(read_schema_cache(project)?.unwrap_or_default()),
         ExportTarget::Web => Ok(ComponentSchemaCatalog::default()),
@@ -647,7 +647,7 @@ fn load_schemas(
     );
     features.sort_unstable();
     features.dedup();
-    let cache = schema_cache_path(target, package.name(), game, &features);
+    let cache = || schema_cache_path(target, package.name(), game, &features);
     if trusted && package.has_binary(project, SCHEMA_BINARY) {
         let artifacts = tempfile::tempdir()?;
         // Run nara_schema on the host with the delivery target's features.
@@ -658,10 +658,14 @@ fn load_schemas(
             artifact_directory: Some(artifacts.path()),
             ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
         };
-        return Ok(refresh_at(&request, trust, &cache, stop, emit)?);
+        return if policy.publish_caches {
+            Ok(refresh_at(&request, policy.trust, &cache(), stop, emit)?)
+        } else {
+            Ok(produce_schema(&request, policy.trust, stop, emit)?.catalog)
+        };
     }
     // The release catalog describes this delivery profile even after an authoring refresh.
-    if let Some(catalog) = read_at(project, &cache)? {
+    if let Some(catalog) = read_at(project, &cache())? {
         return Ok(catalog);
     }
     fallback()

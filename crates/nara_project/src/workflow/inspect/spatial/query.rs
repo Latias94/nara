@@ -86,6 +86,8 @@ pub struct SpatialQueryInspection {
     pub document_id: DocumentId,
     pub scene_rev: String,
     pub spatial_read_revs: BTreeMap<EntityUuid, String>,
+    /// BLAKE3 of each external navigation recipe or collision mesh source read by this query.
+    pub external_asset_digests: BTreeMap<AssetId, String>,
     pub result: SpatialQueryResult,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -383,6 +385,8 @@ pub fn inspect_spatial_query(
     spec.validate(None)?;
     let mut scene = SpatialScene::required(project_dir, scene)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
+    let mut meshes = collision::MeshSources::new(&scene.index);
+    let mut external_asset_digests = BTreeMap::new();
     let result = match spec {
         SpatialQuerySpec::Raycast2d {
             origin,
@@ -404,6 +408,7 @@ pub fn inspect_spatial_query(
             exclude_entity,
         } => collision::raycast_3d(
             &scene,
+            &mut meshes,
             &mut diagnostics,
             Vec3::from_array(*origin),
             Vec3::from_array(*direction),
@@ -414,7 +419,7 @@ pub fn inspect_spatial_query(
             collision::contacts_2d(&scene, &mut diagnostics, *entity, None)
         }
         SpatialQuerySpec::Overlap3d { entity } => {
-            collision::contacts_3d(&scene, &mut diagnostics, *entity, None)
+            collision::contacts_3d(&scene, &mut meshes, &mut diagnostics, *entity, None)
         }
         SpatialQuerySpec::Clearance2d {
             entity,
@@ -423,12 +428,21 @@ pub fn inspect_spatial_query(
         SpatialQuerySpec::Clearance3d {
             entity,
             max_distance,
-        } => collision::contacts_3d(&scene, &mut diagnostics, *entity, Some(*max_distance)),
+        } => collision::contacts_3d(
+            &scene,
+            &mut meshes,
+            &mut diagnostics,
+            *entity,
+            Some(*max_distance),
+        ),
         SpatialQuerySpec::NavPath { .. }
         | SpatialQuerySpec::NavReachability { .. }
-        | SpatialQuerySpec::NavRaycast { .. } => {
-            Ok(navigation::query(&scene, spec, &mut diagnostics))
-        }
+        | SpatialQuerySpec::NavRaycast { .. } => Ok(navigation::query(
+            &scene,
+            spec,
+            &mut external_asset_digests,
+            &mut diagnostics,
+        )),
     }
     .map_err(|error| error.with_context(std::mem::take(&mut diagnostics)))?;
     if let SpatialQueryResult::Unknown { reason } = result {
@@ -446,6 +460,7 @@ pub fn inspect_spatial_query(
         .filter(|row| spec.reads_entity(row))
         .map(|row| row.id);
     let spatial_read_revs = scene.snapshot.spatial_read_revs(owners);
+    external_asset_digests.extend(meshes.into_digests());
     diagnostics.sort_unstable();
     diagnostics.dedup();
     Ok(SpatialQueryInspection {
@@ -455,6 +470,7 @@ pub fn inspect_spatial_query(
         document_id: scene.snapshot.document_id,
         scene_rev: scene.snapshot.base_scene_rev,
         spatial_read_revs,
+        external_asset_digests,
         result,
         diagnostics,
     })

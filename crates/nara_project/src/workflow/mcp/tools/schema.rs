@@ -48,7 +48,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             true,
         ),
         Tool::Verify => (
-            "Run deterministic static, performance, or gameplay verification. Replay and an optional capture helper require --trusted.",
+            "Run deterministic static, performance, or gameplay verification. Requires --trusted.",
             verify(scene),
             false,
         ),
@@ -94,13 +94,8 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             true,
         ),
     };
-    let enabled = match tool {
-        Tool::Shot | Tool::Cook => options.trusted,
-        Tool::SubmitProposal | Tool::ProposalStatus | Tool::LiveSnapshot => {
-            options.trusted && options.editor_ipc
-        }
-        _ => true,
-    };
+    let enabled =
+        (!tool.requires_trust() || options.trusted) && (!tool.is_editor() || options.editor_ipc);
     json!({
         "name": tool.name(), "description": description, "inputSchema": input,
         "_meta": { "nara.dev/enabled": enabled },

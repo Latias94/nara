@@ -169,14 +169,15 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
                 .any(|tool| tool["name"] == name && tool["annotations"]["readOnlyHint"] == true)
         );
     }
-    assert!(
+    assert_eq!(
         tools
             .iter()
-            .filter(|tool| tool["name"].as_str().unwrap().starts_with("nara_editor_"))
-            .all(|tool| tool["_meta"]["nara.dev/enabled"] == false)
+            .filter(|tool| tool["_meta"]["nara.dev/enabled"] == true)
+            .count(),
+        5
     );
     assert_eq!(replies[3]["result"], json!({}));
-    for reply in &replies[4..7] {
+    for reply in &replies[4..6] {
         assert_eq!(structured(reply)["ok"], false);
         assert!(
             structured(reply)["diagnostics"]
@@ -186,8 +187,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
                 .any(|note| note["code"] == "nara.assets.missing_sidecar")
         );
     }
-    assert!(structured(&replies[6])["badges"].is_object());
-    for reply in &replies[7..] {
+    for reply in &replies[6..] {
         assert_eq!(
             structured(reply)["diagnostics"][0]["code"],
             "nara.mcp.trust_required"
@@ -205,12 +205,48 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
             initialize(),
             initialized(),
             call(2, "nara_editor_live_snapshot", json!({})),
+            call(3, "nara_verify", json!({ "suite": "static" })),
         ],
     );
     assert_eq!(
         structured(&replies[1])["diagnostics"][0]["code"],
         "nara.mcp.editor_ipc_disabled"
     );
+    assert!(structured(&replies[2])["badges"].is_object());
+    assert_eq!(structured(&replies[2])["exit_code"], 2);
+}
+
+#[test]
+fn json_rpc_accepts_only_structured_explicit_params() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let mut requests = vec![
+        initialize(),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": null }),
+        request(2, "tools/list", json!({})),
+        initialized(),
+        json!({ "jsonrpc": "2.0", "method": "ping", "params": [] }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+        request(4, "ping", json!([])),
+        request(5, "tools/list", json!({})),
+    ];
+    for (id, invalid) in (6..).zip([Value::Null, json!("text"), json!(7), json!(true)]) {
+        requests.push(request(id, "ping", invalid.clone()));
+        requests.push(request(id + 4, "tools/list", invalid));
+    }
+    let replies = run(root, &[], &requests);
+    assert_eq!(replies.len(), 14);
+    assert_eq!(replies[1]["id"], Value::Null);
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(replies[2]["error"]["code"], -32002);
+    assert_eq!(replies[3]["result"], json!({}));
+    assert_eq!(replies[4]["result"], json!({}));
+    assert!(replies[5]["result"]["tools"].is_array());
+    for (reply, request) in replies[6..].iter().zip(&requests[8..]) {
+        assert_eq!(reply["id"], request["id"]);
+        assert_eq!(reply["error"]["code"], -32602);
+    }
 }
 
 #[test]

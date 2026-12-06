@@ -118,7 +118,15 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         let trust = ProjectTrust::Untrusted;
         let mut emit = |_| panic!("cached delivery must not run Cargo");
         assert_eq!(
-            load_schemas(project, profile, target, trust, &mut || false, &mut emit).unwrap(),
+            load_schemas(
+                project,
+                profile,
+                target,
+                trust.into(),
+                &mut || false,
+                &mut emit
+            )
+            .unwrap(),
             *expected_catalog
         );
         let mut cooker = prepare(
@@ -172,7 +180,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             project,
             profile,
             ExportTarget::Web,
-            ProjectTrust::Untrusted,
+            ProjectTrust::Untrusted.into(),
             &mut || false,
             &mut |_| {}
         )

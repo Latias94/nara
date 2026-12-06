@@ -69,8 +69,16 @@ impl CapturePass {
         Some(self.outputs.swap_remove(index).1)
     }
 
-    pub fn mapping(&self) -> &[crate::wire::CaptureSomMapping] {
-        self.som.as_ref().map_or(&[], |som| &som.mapping)
+    pub fn take_mapping(&mut self) -> Vec<crate::wire::CaptureSomMapping> {
+        if self
+            .outputs
+            .iter()
+            .any(|(_, view)| view.entity_ids.is_some())
+            && let Some(som) = &mut self.som
+        {
+            return std::mem::take(&mut som.mapping);
+        }
+        Vec::new()
     }
 }
 

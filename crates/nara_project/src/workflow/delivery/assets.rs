@@ -143,7 +143,7 @@ impl Cooker {
         )?;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = policy
-            .cache_imports
+            .publish_caches
             .then(|| ImportCache::new(source.root()).ok())
             .flatten()
             .map(ImportCache::best_effort);

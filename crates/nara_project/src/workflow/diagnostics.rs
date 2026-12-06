@@ -13,6 +13,35 @@ use crate::play::{BuildDiagnostic, BuildError};
 
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
+#[cfg(feature = "delivery")]
+pub(super) fn import_tool_error(error: &nara_asset::ImportError) -> bool {
+    use nara_asset::ImportError;
+    use std::{error::Error, io};
+
+    match error {
+        ImportError::UnknownImporter(_)
+        | ImportError::NoProjectSource
+        | ImportError::NoDependencySource(_)
+        | ImportError::ReadDependency { .. } => true,
+        ImportError::ResolveDependency { source, .. } => {
+            source.kind() != io::ErrorKind::InvalidInput
+        }
+        ImportError::Adapter(source) => {
+            let mut cause: &dyn Error = source.as_ref();
+            loop {
+                if cause.is::<io::Error>() {
+                    return true;
+                }
+                let Some(next) = cause.source() else {
+                    return false;
+                };
+                cause = next;
+            }
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {

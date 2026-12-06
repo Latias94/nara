@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use nara::{
+    asset::model::MaterialAlphaMode,
     ecs::World,
     render_core::ExtractedView,
     render_wgpu::{RenderPassContext, begin_color_pass, wgpu},
@@ -43,7 +44,7 @@ impl SomCapture {
 
     pub fn prepare(&mut self, world: &World, view: ExtractedView) {
         let mut coverage = CaptureSomCoverage {
-            raster: "opaque_and_masked_rigid_3d_meshes".into(),
+            raster: "opaque_rigid_3d_meshes".into(),
             unmapped_meshes: 0,
             approximate_meshes: 0,
             truncated: false,
@@ -51,7 +52,10 @@ impl SomCapture {
         let wireframe = scene_meshes::wireframe(world, &view);
         let mut meshes = Vec::new();
         for mesh in self.scene.visible(world, &view) {
-            if mesh.unsupported_geometry || mesh.blended || wireframe {
+            if mesh.unsupported_geometry
+                || mesh.alpha_mode != MaterialAlphaMode::Opaque
+                || wireframe
+            {
                 coverage.approximate_meshes += 1;
             } else if mesh.uuid.is_some() {
                 meshes.push(mesh.clone());

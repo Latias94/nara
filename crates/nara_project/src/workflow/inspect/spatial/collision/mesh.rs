@@ -6,17 +6,25 @@ use nara_asset::{
 };
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{ImportedBundle, NpakEntryKind};
-#[cfg(feature = "baozi-importer")]
 use nara_core::AssetId;
 
-use crate::workflow::inspect::Inspection;
+use crate::workflow::inspect::{Diagnostic, Inspection};
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub(in super::super) enum MeshSourceError {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{}", .0.message)]
+    Import(Arc<Diagnostic>),
+}
 
 pub(in super::super) struct MeshSources<'a> {
     index: &'a Inspection,
-    meshes: BTreeMap<AssetProductRef, Result<Arc<MeshAsset>, String>>,
-    models: BTreeMap<AssetProductRef, Result<Arc<ModelAsset>, String>>,
+    meshes: BTreeMap<AssetProductRef, Result<Arc<MeshAsset>, MeshSourceError>>,
+    models: BTreeMap<AssetProductRef, Result<Arc<ModelAsset>, MeshSourceError>>,
+    digests: BTreeMap<AssetId, String>,
     #[cfg(feature = "baozi-importer")]
-    bundles: BTreeMap<AssetId, Result<ImportedBundle, String>>,
+    bundles: BTreeMap<AssetId, Result<ImportedBundle, MeshSourceError>>,
 }
 
 impl<'a> MeshSources<'a> {
@@ -25,22 +33,30 @@ impl<'a> MeshSources<'a> {
             index,
             meshes: BTreeMap::new(),
             models: BTreeMap::new(),
+            digests: BTreeMap::new(),
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
         }
     }
 
+    pub(in super::super) fn into_digests(self) -> BTreeMap<AssetId, String> {
+        self.digests
+    }
+
     pub(in super::super) fn mesh(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<Arc<MeshAsset>, String> {
+    ) -> Result<Arc<MeshAsset>, MeshSourceError> {
         if let Some(mesh) = self.meshes.get(&reference) {
             return mesh.clone();
         }
         #[cfg(feature = "baozi-importer")]
         let asset = self
             .bytes(reference, NpakEntryKind::Mesh)
-            .and_then(|bytes| MeshAsset::from_cooked(bytes).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                MeshAsset::from_cooked(bytes)
+                    .map_err(|error| MeshSourceError::Unavailable(error.to_string()))
+            })
             .map(Arc::new);
         #[cfg(not(feature = "baozi-importer"))]
         let asset = self.missing_importer(reference);
@@ -51,14 +67,17 @@ impl<'a> MeshSources<'a> {
     pub(in super::super) fn model(
         &mut self,
         reference: AssetProductRef,
-    ) -> Result<Arc<ModelAsset>, String> {
+    ) -> Result<Arc<ModelAsset>, MeshSourceError> {
         if let Some(model) = self.models.get(&reference) {
             return model.clone();
         }
         #[cfg(feature = "baozi-importer")]
         let asset = self
             .bytes(reference, NpakEntryKind::Model)
-            .and_then(|bytes| ModelAsset::from_cooked(bytes).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                ModelAsset::from_cooked(bytes)
+                    .map_err(|error| MeshSourceError::Unavailable(error.to_string()))
+            })
             .map(Arc::new);
         #[cfg(not(feature = "baozi-importer"))]
         let asset = self.missing_importer(reference);
@@ -67,45 +86,73 @@ impl<'a> MeshSources<'a> {
     }
 
     #[cfg(not(feature = "baozi-importer"))]
-    fn missing_importer<T>(&self, reference: AssetProductRef) -> Result<T, String> {
+    fn missing_importer<T>(&self, reference: AssetProductRef) -> Result<T, MeshSourceError> {
         let id = reference.source_id();
-        let reason = self.index.record_for_id(id).map_or_else(
-            || format!("Source asset {id} is unavailable."),
-            |asset| {
-                format!(
-                    "Source {} requires the baozi-importer feature to resolve model products.",
-                    asset.path()
-                )
-            },
-        );
-        Err(reason)
+        let asset = self
+            .index
+            .record_for_id(id)
+            .and_then(|record| self.index.indexed_asset(record))
+            .ok_or_else(|| {
+                MeshSourceError::Unavailable(format!("Source asset {id} is unavailable."))
+            })?;
+        if asset.meta.importer() != nara_asset::MODEL_IMPORTER {
+            return Err(MeshSourceError::Unavailable(format!(
+                "Source {} does not expose model products to inspection.",
+                asset.path(),
+            )));
+        }
+        Err(MeshSourceError::Import(Arc::new(asset.locate(
+            Diagnostic::error(
+                "nara.import.baozi_unavailable",
+                "import",
+                "Build nara with --features baozi-importer to read collision mesh products.",
+            ),
+        ))))
     }
 
     #[cfg(feature = "baozi-importer")]
-    fn bytes(&mut self, reference: AssetProductRef, kind: NpakEntryKind) -> Result<&[u8], String> {
+    fn bytes(
+        &mut self,
+        reference: AssetProductRef,
+        kind: NpakEntryKind,
+    ) -> Result<&[u8], MeshSourceError> {
         let id = reference.source_id();
         let index = self.index;
+        let digests = &mut self.digests;
         let bundle = self.bundles.entry(id).or_insert_with(|| {
             let asset = index
                 .record_for_id(id)
                 .and_then(|record| index.indexed_asset(record))
-                .ok_or_else(|| format!("Source asset {id} is unavailable."))?;
+                .ok_or_else(|| {
+                    MeshSourceError::Unavailable(format!("Source asset {id} is unavailable."))
+                })?;
             if asset.meta.importer() != nara_asset::MODEL_IMPORTER {
-                return Err(format!(
+                return Err(MeshSourceError::Unavailable(format!(
                     "Source {} does not expose model products to inspection.",
                     asset.path()
-                ));
+                )));
             }
-            crate::workflow::inspect::model::import(&index.source(), &index.asset_root, asset)
-                .map(|report| report.bundle)
-                .map_err(|error| error.to_string())
+            crate::workflow::inspect::model::import(
+                &index.source(),
+                &index.asset_root,
+                asset,
+                |bytes| {
+                    digests.insert(id, blake3::hash(bytes).to_hex().to_string());
+                },
+            )
+            .map(|report| report.bundle)
+            .map_err(|error| MeshSourceError::Import(Arc::new(error.diagnostics()[0].clone())))
         });
         let product = bundle
             .as_ref()
-            .map_err(|error| error.to_owned())?
+            .map_err(Clone::clone)?
             .get(reference)
             .filter(|product| product.kind == kind)
-            .ok_or_else(|| format!("Source asset {id} has no {kind:?} product {reference}."))?;
+            .ok_or_else(|| {
+                MeshSourceError::Unavailable(format!(
+                    "Source asset {id} has no {kind:?} product {reference}."
+                ))
+            })?;
         Ok(&product.bytes)
     }
 }

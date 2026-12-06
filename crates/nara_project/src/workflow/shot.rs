@@ -11,7 +11,7 @@ use std::{
 };
 
 use nara_core::visual_verification::{
-    CaptureEvidence, CaptureReport, CaptureSettings, CaptureSeverity,
+    CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
 };
 use serde::Serialize;
 
@@ -127,6 +127,10 @@ pub fn capture_project(
         let outputs = options
             .settings
             .output_plan(&out, &protected)
+            .and_then(|outputs| {
+                protect_project_packs(project, &outputs)?;
+                Ok(outputs)
+            })
             .map_err(|error| {
                 vec![failure("output_failed", error.to_string()).at_path(out.to_string_lossy())]
             })?;
@@ -273,6 +277,35 @@ pub fn capture_project(
     }
 }
 
+fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
+    let packs = match project.join(".nara/packs").canonicalize() {
+        Ok(packs) => packs,
+        // Every planned output already has an existing, canonical parent.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for path in outputs
+        .views
+        .iter()
+        .flat_map(|view| std::iter::once(&view.out).chain(view.aovs.values()))
+    {
+        if path.ancestors().any(|parent| {
+            parent == packs
+                || cfg!(windows)
+                    && parent
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(packs.as_os_str().as_encoded_bytes())
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capture outputs must be outside the project .nara/packs directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn absolute(path: &Path, code: &str) -> Result<PathBuf, Vec<Diagnostic>> {
     std::path::absolute(path)
         .map_err(|error| vec![failure(code, error.to_string()).at_path(path.to_string_lossy())])
@@ -383,6 +416,37 @@ fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara_core::visual_verification::{Aov, CaptureViewOutput};
+
+    #[test]
+    fn pack_protection_checks_secondary_views_and_aovs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let packs = root.join(".nara/packs");
+        let neighbor = root.join(".nara/packs-preview");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::create_dir(&neighbor).unwrap();
+        let mut outputs = CaptureOutputPlan {
+            views: vec![
+                CaptureViewOutput {
+                    out: root.join("main.png"),
+                    aovs: Default::default(),
+                },
+                CaptureViewOutput {
+                    out: neighbor.join("detail.png"),
+                    aovs: Default::default(),
+                },
+            ],
+        };
+        assert!(protect_project_packs(&root, &outputs).is_ok());
+        outputs.views[1]
+            .aovs
+            .insert(Aov::Depth, packs.join("detail.depth.png"));
+        assert!(protect_project_packs(&root, &outputs).is_err());
+        outputs.views[1].aovs.clear();
+        outputs.views[1].out = packs.join("detail.png");
+        assert!(protect_project_packs(&root, &outputs).is_err());
+    }
 
     #[test]
     fn capture_keeps_a_one_shot_cancellation() {

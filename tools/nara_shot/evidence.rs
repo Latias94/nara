@@ -8,7 +8,7 @@ use nara::{
     ecs::World,
     render_core::{ExtractedView, RenderFramePacket, ViewDimension},
     render_wgpu::{Renderer, WgpuImageOutput},
-    render3d::{Camera3d, Gpu3dPass},
+    render3d::Camera3d,
 };
 
 use crate::{
@@ -17,12 +17,12 @@ use crate::{
     camera::{self, CameraBinding},
     capture::CaptureError,
     diagnostic, pixels, probes, readback,
-    scene_meshes::SceneMeshes,
+    scene_meshes::{MaterialProbePass, SceneMeshes},
     som,
     wire::{
         CaptureAovEncoding, CaptureAovEvidence, CaptureDiagnostic, CaptureImageEvidence,
-        CaptureMissingMatProbe, CaptureProbes, CaptureSeverity, CaptureViewEvidence,
-        CaptureZfightProbe,
+        CaptureMissingMatProbe, CaptureProbes, CaptureSeverity, CaptureSomMapping,
+        CaptureViewEvidence, CaptureZfightProbe,
     },
 };
 
@@ -39,6 +39,7 @@ pub struct ViewWriter<'a> {
     pub reference: Option<&'a RgbaImage>,
     pub world: &'a World,
     pub meshes: Option<&'a SceneMeshes>,
+    pub som_mapping: &'a [CaptureSomMapping],
     pub diagnostics: &'a mut Vec<CaptureDiagnostic>,
 }
 
@@ -56,13 +57,10 @@ impl ViewWriter<'_> {
         };
         let camera = camera::describe(self.world, view, submitted.binding.override_pose)
             .ok_or(CaptureError::NoCamera(view_index))?;
-        let (buffers, som_mapping) = renderer
+        let buffers = renderer
             .passes_mut()
             .post_process_mut::<CapturePass>(aov::PASS)
-            .and_then(|pass| {
-                let buffers = pass.take(submitted.packet.target())?;
-                Some((buffers, pass.mapping().to_vec()))
-            })
+            .and_then(|pass| pass.take(submitted.packet.target()))
             .unwrap_or_default();
         let gpu = renderer.context();
         let texture = submitted
@@ -107,7 +105,18 @@ impl ViewWriter<'_> {
                 .options
                 .probes
                 .contains(&VisualProbe::MissingMat)
-                .then(|| self.missing_materials(renderer, view)),
+                .then(|| {
+                    renderer
+                        .passes_mut()
+                        .view_pass_mut::<MaterialProbePass>(view.dimension())
+                        .and_then(|pass| pass.take(submitted.packet.target()))
+                        .unwrap_or_else(|| CaptureMissingMatProbe {
+                            unavailable_reason: Some(
+                                "material inspection requires a submitted 3D mesh view".into(),
+                            ),
+                            ..CaptureMissingMatProbe::default()
+                        })
+                }),
             luma_hist: self
                 .options
                 .probes
@@ -172,7 +181,7 @@ impl ViewWriter<'_> {
             aovs.insert(aov.name().into(), evidence);
         }
         let som_index = ids.as_deref().map_or_else(Vec::new, |pixels| {
-            som::index(pixels, self.options.width, &som_mapping)
+            som::index(pixels, self.options.width, self.som_mapping)
         });
         let (out, image_blake3) = self.publish(&paths.out, &rgba, ExtendedColorType::Rgba8)?;
         Ok(CaptureViewEvidence {
@@ -188,7 +197,6 @@ impl ViewWriter<'_> {
             draw_calls: submitted.draw_calls,
             aovs,
             som: buffers.som,
-            som_mapping,
             som_index,
             probes,
         })
@@ -221,25 +229,6 @@ impl ViewWriter<'_> {
             geometry,
             depth,
             unavailable_reason,
-        }
-    }
-
-    fn missing_materials(
-        &self,
-        renderer: &mut Renderer,
-        view: &ExtractedView,
-    ) -> CaptureMissingMatProbe {
-        let pass = renderer
-            .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(view.dimension());
-        match (self.meshes, pass) {
-            (Some(meshes), Some(pass)) => meshes.missing_materials(self.world, view, pass),
-            _ => CaptureMissingMatProbe {
-                unavailable_reason: Some(
-                    "material inspection requires the 3D mesh renderer".into(),
-                ),
-                ..CaptureMissingMatProbe::default()
-            },
         }
     }
 

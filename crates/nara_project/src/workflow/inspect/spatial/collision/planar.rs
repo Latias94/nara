@@ -179,7 +179,13 @@ fn tile_colliders(
         })?;
     let bytes = asset
         .read(&scene.index.source(), MAX_TILESET_SOURCE_BYTES as u64)
-        .map_err(GeometryProblem::unavailable::<TilemapSource>)?;
+        .map_err(|error| {
+            GeometryProblem::asset::<TilemapSource>(asset.locate(Diagnostic::error(
+                "nara.spatial.collision_asset_read",
+                "spatial",
+                error.to_string(),
+            )))
+        })?;
     let text = std::str::from_utf8(&bytes).map_err(GeometryProblem::invalid::<TilemapSource>)?;
     let tiles = TileSetAsset::from_ron(text).map_err(GeometryProblem::invalid::<TilemapSource>)?;
     map.validate_tile_indices(tiles.tiles.len())

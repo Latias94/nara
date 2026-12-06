@@ -196,7 +196,7 @@ fn build_collider(
         }
         let mesh = meshes
             .mesh(reference)
-            .map_err(GeometryProblem::unavailable::<Collider3dSource>)?;
+            .map_err(GeometryProblem::mesh_source::<Collider3dSource>)?;
         return mesh_collider(&MeshCollider3d { mesh, mode }, frame.affine, frame.rotation)
             .map_err(GeometryProblem::invalid::<Collider3dSource>);
     }
@@ -227,7 +227,7 @@ fn model_colliders(
     };
     let model = meshes
         .model(source.model)
-        .map_err(GeometryProblem::unavailable::<ModelScene3dSource>)?;
+        .map_err(GeometryProblem::mesh_source::<ModelScene3dSource>)?;
     let frames = frame
         .and_then(|frame| model_frames(&model, frame))
         .ok_or_else(|| {
@@ -247,7 +247,7 @@ fn model_colliders(
         .map(|(reference, frame)| {
             let mesh = meshes
                 .mesh(reference)
-                .map_err(GeometryProblem::unavailable::<ModelScene3dSource>)?;
+                .map_err(GeometryProblem::mesh_source::<ModelScene3dSource>)?;
             mesh_collider(&MeshCollider3d { mesh, mode }, frame.affine, frame.rotation)
                 .map_err(GeometryProblem::invalid::<ModelScene3dSource>)
         })

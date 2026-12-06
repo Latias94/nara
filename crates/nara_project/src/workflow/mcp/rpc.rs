@@ -37,7 +37,7 @@ pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Res
 pub(super) struct Call {
     pub(super) id: Option<Value>,
     pub(super) method: String,
-    pub(super) params: Value,
+    pub(super) params: Option<Value>,
 }
 
 impl Call {
@@ -63,7 +63,7 @@ impl Call {
         Ok(Self {
             id,
             method,
-            params: message.remove("params").unwrap_or(Value::Null),
+            params: message.remove("params"),
         })
     }
 }

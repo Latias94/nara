@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use nara_core::{AssetId, DocumentId};
 use nara_physics2d::stateless::StaticShapeContacts;
@@ -26,8 +26,12 @@ pub struct StaticSpatialVerification {
     /// Number of authored moving bodies penetrating a solid static by more than 0.001 m.
     /// Absent when the placement check could not cover the scene's collision geometry.
     pub penetration_count: Option<u32>,
-    /// Whether triangle zero reaches every walkable triangle via portals and directed links.
+    /// Whether all associated recipes were verified and every mesh is fully reachable.
     pub navmesh_reachable: Option<bool>,
+    /// Per recipe, whether triangle zero reaches every walkable triangle. Null means unknown.
+    pub navmesh_reachability: BTreeMap<AssetId, Option<bool>>,
+    /// BLAKE3 of the external recipe and collision mesh source bytes read for this scene.
+    pub external_asset_digests: BTreeMap<AssetId, String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -48,6 +52,8 @@ pub fn verify_static_spatial(
             floating_count: None,
             penetration_count: None,
             navmesh_reachable: None,
+            navmesh_reachability: BTreeMap::new(),
+            external_asset_digests: BTreeMap::new(),
             diagnostics: vec![no_scene(DiagnosticSeverity::Info)],
         });
     };
@@ -108,7 +114,23 @@ pub fn verify_static_spatial(
             None,
         ));
     }
-    let navmesh_reachable = navigation::verify(&scene, &mut diagnostics);
+    let mut external_asset_digests = meshes.into_digests();
+    let navmesh_reachability =
+        navigation::verify(&scene, &mut external_asset_digests, &mut diagnostics);
+    let navmesh_reachable = if navmesh_reachability
+        .values()
+        .any(|result| *result == Some(false))
+    {
+        Some(false)
+    } else if !navmesh_reachability.is_empty()
+        && navmesh_reachability
+            .values()
+            .all(|result| *result == Some(true))
+    {
+        Some(true)
+    } else {
+        None
+    };
     diagnostics.sort_unstable();
     diagnostics.dedup();
     Ok(StaticSpatialVerification {
@@ -123,6 +145,8 @@ pub fn verify_static_spatial(
         floating_count,
         penetration_count,
         navmesh_reachable,
+        navmesh_reachability,
+        external_asset_digests,
         diagnostics,
     })
 }

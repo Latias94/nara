@@ -109,21 +109,36 @@ impl Tool {
         }
     }
 
-    pub(super) fn execute(self, project: &Path, options: &McpOptions, args: Value) -> ToolOutput {
-        let is_editor = matches!(
+    const fn is_editor(self) -> bool {
+        matches!(
             self,
             Self::SubmitProposal | Self::ProposalStatus | Self::LiveSnapshot
-        );
-        if (is_editor || matches!(self, Self::Shot | Self::Cook)) && !options.trusted {
-            return trust_required(self.name());
+        )
+    }
+
+    const fn requires_trust(self) -> bool {
+        self.is_editor() || matches!(self, Self::Verify | Self::Shot | Self::Cook)
+    }
+
+    pub(super) fn access_denial(self, options: &McpOptions) -> Option<ToolOutput> {
+        if self.requires_trust() && !options.trusted {
+            return Some(ToolOutput::failed(Diagnostic::error(
+                "nara.mcp.trust_required",
+                "mcp",
+                format!("{} requires a session started with --trusted.", self.name()),
+            )));
         }
-        if is_editor && !options.editor_ipc {
-            return ToolOutput::failed(Diagnostic::error(
+        if self.is_editor() && !options.editor_ipc {
+            return Some(ToolOutput::failed(Diagnostic::error(
                 "nara.mcp.editor_ipc_disabled",
                 "mcp",
                 "Restart `nara mcp serve` with --trusted --editor-ipc to use editor tools.",
-            ));
+            )));
         }
+        None
+    }
+
+    pub(super) fn execute(self, project: &Path, args: Value) -> ToolOutput {
         match self {
             Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
             Self::InspectScene => with_args(args, |args| inspect_selected_scene(project, args)),
@@ -143,7 +158,7 @@ impl Tool {
                 Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
                 Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
             }),
-            Self::Verify => with_args(args, |args| verify(project, options, args)),
+            Self::Verify => with_args(args, |args| verify(project, args)),
             #[cfg(feature = "delivery")]
             Self::Shot => with_args(args, |args| delivery::shot(project, args)),
             #[cfg(feature = "delivery")]
@@ -169,14 +184,6 @@ fn with_args<T: DeserializeOwned>(args: Value, run: impl FnOnce(T) -> ToolOutput
         Ok(args) => run(args),
         Err(error) => ToolOutput::invalid(error.to_string()),
     }
-}
-
-fn trust_required(tool: &str) -> ToolOutput {
-    ToolOutput::failed(Diagnostic::error(
-        "nara.mcp.trust_required",
-        "mcp",
-        format!("{tool} requires a session started with --trusted for this operation."),
-    ))
 }
 
 #[derive(Deserialize)]
@@ -257,22 +264,13 @@ struct VerifyArgs {
     budgets: PerfBudgets,
 }
 
-fn verify(project: &Path, session: &McpOptions, args: VerifyArgs) -> ToolOutput {
-    if !session.trusted
-        && (matches!(args.suite, VerifySuite::Gameplay | VerifySuite::All) || args.helper.is_some())
-    {
-        return trust_required(Tool::Verify.name());
-    }
+fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
     let report = verify_project(
         project,
         &VerifyOptions {
             suite: args.suite,
             scene: args.scene,
-            trust: if session.trusted {
-                ProjectTrust::Trusted
-            } else {
-                ProjectTrust::Untrusted
-            },
+            trust: ProjectTrust::Trusted,
             replay_log: args.replay_log.map(|path| project.join(path)),
             helper: args.helper.map(|path| project.join(path)),
             budgets: args.budgets,

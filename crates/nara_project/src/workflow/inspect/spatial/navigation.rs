@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use nara_core::AssetId;
+
 use super::{
     Diagnostic, DiagnosticSeverity, SpatialScene,
     query::{SpatialQueryResult, SpatialQuerySpec, SpatialUnknownReason},
@@ -20,6 +24,7 @@ fn feature_diagnostic(scene: &SpatialScene) -> Diagnostic {
 pub(super) fn query(
     scene: &SpatialScene,
     _spec: &SpatialQuerySpec,
+    _digests: &mut BTreeMap<AssetId, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SpatialQueryResult {
     diagnostics.push(feature_diagnostic(scene));
@@ -29,17 +34,21 @@ pub(super) fn query(
 }
 
 #[cfg(not(feature = "delivery"))]
-pub(super) fn verify(scene: &SpatialScene, diagnostics: &mut Vec<Diagnostic>) -> Option<bool> {
+pub(super) fn verify(
+    scene: &SpatialScene,
+    _digests: &mut BTreeMap<AssetId, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> BTreeMap<AssetId, Option<bool>> {
     diagnostics.push(feature_diagnostic(scene));
-    None
+    BTreeMap::new()
 }
 
 #[cfg(feature = "delivery")]
 mod available {
-    use std::{collections::BTreeSet, sync::Arc};
+    use std::sync::Arc;
 
     use nara_asset::{AssetPathScope, ImportContext, NAV_MESH_IMPORTER};
-    use nara_core::{AssetId, Vec3};
+    use nara_core::Vec3;
     use nara_nav::{
         NavMeshQuery, NavRaycastOutcome, NavReachability,
         bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
@@ -51,13 +60,15 @@ mod available {
             query::{SpatialNavLink, SpatialNavRaycast, SpatialReachability},
             unique_scene,
         },
-        Diagnostic, DiagnosticSeverity, SpatialQueryResult, SpatialQuerySpec, SpatialScene,
-        SpatialUnknownReason,
+        AssetId, BTreeMap, Diagnostic, DiagnosticSeverity, SpatialQueryResult, SpatialQuerySpec,
+        SpatialScene, SpatialUnknownReason,
     };
+    use crate::workflow::diagnostics::import_tool_error;
 
     pub(in super::super) fn query(
         scene: &SpatialScene,
         spec: &SpatialQuerySpec,
+        digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> SpatialQueryResult {
         let selector = match spec {
@@ -66,10 +77,39 @@ mod available {
             | SpatialQuerySpec::NavRaycast { navmesh, .. } => navmesh.as_deref(),
             _ => None,
         };
-        let Some((navmesh, query)) = load(scene, selector, diagnostics) else {
-            return SpatialQueryResult::Unknown {
-                reason: SpatialUnknownReason::NavmeshUnavailable,
-            };
+        let selected = if let Some(selector) = selector {
+            scene.index.resolve_scoped(selector).map(Some)
+        } else {
+            let mut assets = associated_assets(scene, false).into_iter();
+            let first = assets.next();
+            if assets.next().is_some() {
+                Err(scene.diagnostic(
+                    "nara.spatial.navmesh_ambiguous",
+                    DiagnosticSeverity::Warning,
+                    "Multiple navigation recipes match this scene. Supply a navmesh path or UUID in the query.",
+                    None,
+                ).into())
+            } else {
+                Ok(first)
+            }
+        };
+        let unknown = SpatialQueryResult::Unknown {
+            reason: SpatialUnknownReason::NavmeshUnavailable,
+        };
+        let asset = match selected {
+            Ok(Some(asset)) => asset,
+            Ok(None) => {
+                diagnostics.push(no_recipe(scene));
+                return unknown;
+            }
+            Err(error) => {
+                diagnostics.extend_from_slice(error.diagnostics());
+                return unknown;
+            }
+        };
+        let navmesh = asset.id;
+        let Some(query) = load(scene, &asset, digests, diagnostics) else {
+            return unknown;
         };
         match spec {
             SpatialQuerySpec::NavPath {
@@ -134,90 +174,84 @@ mod available {
                     };
                 SpatialQueryResult::NavRaycast { navmesh, outcome }
             }
-            _ => SpatialQueryResult::Unknown {
-                reason: SpatialUnknownReason::NavmeshUnavailable,
-            },
+            _ => unknown,
         }
     }
 
     pub(in super::super) fn verify(
         scene: &SpatialScene,
+        digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<bool> {
-        let (asset_id, query) = load(scene, None, diagnostics)?;
-        match query.first_unreachable_triangle(0) {
-            Ok(None) => Some(true),
-            Ok(Some(triangle)) => {
-                let mut diagnostic = scene.diagnostic(
-                    "nara.spatial.navmesh_unreachable",
-                    DiagnosticSeverity::Error,
-                    format!(
-                        "Navmesh {asset_id} has no route from triangle 0 to triangle {triangle}."
-                    ),
-                    None,
-                );
-                diagnostic.product_ref = Some(nara_asset::AssetProductRef::primary(asset_id));
-                diagnostics.push(diagnostic);
-                Some(false)
-            }
-            Err(error) => {
-                diagnostics.push(scene.diagnostic(
-                    "nara.spatial.navmesh_invalid",
-                    DiagnosticSeverity::Error,
-                    error.to_string(),
-                    None,
-                ));
-                None
-            }
+    ) -> BTreeMap<AssetId, Option<bool>> {
+        let assets = associated_assets(scene, true);
+        if assets.is_empty() {
+            diagnostics.push(no_recipe(scene));
         }
+        let mut results = BTreeMap::new();
+        for asset in assets {
+            let reachability = load(scene, &asset, digests, diagnostics)
+                .map(|query| query.first_unreachable_triangle(0));
+            let reachable = match reachability {
+                Some(Ok(None)) => Some(true),
+                Some(Ok(Some(triangle))) => {
+                    let mut diagnostic = recipe_error(
+                        scene,
+                        &asset,
+                        "nara.spatial.navmesh_unreachable",
+                        format!(
+                            "Navmesh {} has no route from triangle 0 to triangle {triangle}.",
+                            asset.id
+                        ),
+                    );
+                    diagnostic.product_ref = Some(nara_asset::AssetProductRef::primary(asset.id));
+                    diagnostics.push(diagnostic);
+                    Some(false)
+                }
+                Some(Err(error)) => {
+                    diagnostics.push(recipe_error(
+                        scene,
+                        &asset,
+                        "nara.spatial.navmesh_invalid",
+                        error.to_string(),
+                    ));
+                    None
+                }
+                None => None,
+            };
+            results.insert(asset.id, reachable);
+        }
+        results
     }
 
     fn load(
         scene: &SpatialScene,
-        selector: Option<&str>,
+        asset: &IndexedAsset<'_>,
+        digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<(AssetId, NavMeshQuery)> {
-        let result = if let Some(selector) = selector {
-            scene.index.resolve_scoped(selector).map(Some)
-        } else {
-            pick_asset(scene)
-        };
-        let asset = match result {
-            Ok(Some(asset)) => asset,
-            Ok(None) => {
-                diagnostics.push(scene.diagnostic(
-                    "nara.spatial.navmesh_unavailable",
-                    DiagnosticSeverity::Info,
-                    "No navigation recipe is associated with this scene.",
-                    None,
-                ));
-                return None;
-            }
-            Err(error) => {
-                diagnostics.extend_from_slice(error.diagnostics());
-                return None;
-            }
-        };
+    ) -> Option<NavMeshQuery> {
         if asset.meta.importer() != NAV_MESH_IMPORTER {
-            diagnostics.push(asset.locate(Diagnostic::error(
+            diagnostics.push(recipe_error(
+                scene,
+                asset,
                 "nara.spatial.navmesh_wrong_importer",
-                "spatial",
                 "Select an asset with the navigation mesh importer.",
-            )));
+            ));
             return None;
         }
         let source = scene.index.source();
         let bytes = match asset.read(&source, MAX_NAV_RECIPE_SOURCE_BYTES as u64) {
             Ok(bytes) => bytes,
             Err(error) => {
-                diagnostics.push(asset.locate(Diagnostic::error(
+                diagnostics.push(recipe_error(
+                    scene,
+                    asset,
                     "nara.spatial.navmesh_read",
-                    "spatial",
                     error.to_string(),
-                )));
+                ));
                 return None;
             }
         };
+        digests.insert(asset.id, blake3::hash(&bytes).to_hex().to_string());
         let scope = AssetPathScope::under(scene.index.asset_root.clone());
         let context =
             ImportContext::new(asset.meta, "host").with_project_source(&source, scope.clone());
@@ -231,24 +265,31 @@ mod available {
             &context,
             overrides.as_ref().map_or(&[][..], |items| &items[..]),
         )
-        .map_err(|error| error.to_string())
-        .and_then(|asset| NavMeshQuery::new(Arc::new(asset)).map_err(|error| error.to_string()));
+        .map_err(|error| {
+            let code = if import_tool_error(&error) {
+                "nara.spatial.navmesh_dependency_read"
+            } else {
+                "nara.spatial.navmesh_invalid"
+            };
+            (code, error.to_string())
+        })
+        .and_then(|asset| {
+            NavMeshQuery::new(Arc::new(asset))
+                .map_err(|error| ("nara.spatial.navmesh_invalid", error.to_string()))
+        });
         match result {
-            Ok(query) => Some((asset.id, query)),
-            Err(error) => {
-                diagnostics.push(asset.locate(Diagnostic::error(
-                    "nara.spatial.navmesh_invalid",
-                    "spatial",
-                    error,
-                )));
+            Ok(query) => Some(query),
+            Err((code, error)) => {
+                diagnostics.push(recipe_error(scene, asset, code, error));
                 None
             }
         }
     }
 
-    fn pick_asset(
+    fn associated_assets(
         scene: &SpatialScene,
-    ) -> Result<Option<IndexedAsset<'_>>, super::super::super::InspectError> {
+        include_delivery_with_scene_hints: bool,
+    ) -> Vec<IndexedAsset<'_>> {
         let nav_at = |id| {
             scene
                 .index
@@ -256,26 +297,19 @@ mod available {
                 .and_then(|row| scene.index.indexed_asset(row))
                 .filter(|asset| asset.meta.importer() == NAV_MESH_IMPORTER)
         };
-        let declared: BTreeSet<_> = scene
+        let mut assets: Vec<_> = scene
             .asset_hints()
             .map(|(id, _)| id)
-            .filter(|&id| nav_at(id).is_some())
+            .filter_map(nav_at)
             .collect();
-        if !declared.is_empty() {
-            return unique(scene, declared.into_iter().filter_map(nav_at));
-        }
-        if let Some(delivery) = &scene.manifest.delivery
+        if (include_delivery_with_scene_hints || assets.is_empty())
+            && let Some(delivery) = &scene.manifest.delivery
             && delivery.scenes.as_slice() == [scene.asset_id]
         {
-            let ids: BTreeSet<_> = delivery.assets.iter().copied().collect();
-            let mut entries = ids.into_iter().filter_map(nav_at).peekable();
-            if entries.peek().is_some() {
-                return unique(scene, entries);
-            }
+            assets.extend(delivery.assets.iter().copied().filter_map(nav_at));
         }
-        if unique_scene(&scene.index) == Some(scene.asset_id) {
-            return unique(
-                scene,
+        if assets.is_empty() && unique_scene(&scene.index) == Some(scene.asset_id) {
+            assets.extend(
                 scene
                     .index
                     .scan
@@ -285,18 +319,30 @@ mod available {
                     .filter(|asset| asset.meta.importer() == NAV_MESH_IMPORTER),
             );
         }
-        Ok(None)
+        assets.sort_unstable_by_key(|asset| asset.id);
+        assets.dedup_by_key(|asset| asset.id);
+        assets
     }
 
-    fn unique<'a>(
+    fn no_recipe(scene: &SpatialScene) -> Diagnostic {
+        scene.diagnostic(
+            "nara.spatial.navmesh_unavailable",
+            DiagnosticSeverity::Info,
+            "No navigation recipe is associated with this scene.",
+            None,
+        )
+    }
+
+    fn recipe_error(
         scene: &SpatialScene,
-        mut assets: impl Iterator<Item = IndexedAsset<'a>>,
-    ) -> Result<Option<IndexedAsset<'a>>, super::super::super::InspectError> {
-        let first = assets.next();
-        if assets.next().is_some() {
-            return Err(scene.diagnostic("nara.spatial.navmesh_ambiguous", DiagnosticSeverity::Warning,
-                "Multiple navigation recipes match this scene. Supply a navmesh path or UUID in the query.", None).into());
-        }
-        Ok(first)
+        asset: &IndexedAsset<'_>,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        let mut diagnostic = asset.locate(Diagnostic::error(code, "spatial", message));
+        diagnostic.document_id = Some(scene.snapshot.document_id);
+        diagnostic.owner_ref = Some(nara_asset::AssetProductRef::primary(scene.asset_id));
+        diagnostic.owner_path = Some(scene.path.clone());
+        diagnostic
     }
 }

@@ -625,6 +625,9 @@ macro_rules! __nara_capture_report_types {
             pub frame_metrics: Vec<CaptureFrameMetrics>,
             #[serde(flatten)]
             pub primary: CaptureImageEvidence,
+            /// Stable entity IDs shared by every entity-ID raster in this capture.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub som_mapping: Vec<CaptureSomMapping>,
             pub views: Vec<CaptureViewEvidence>,
         }
 
@@ -660,8 +663,6 @@ macro_rules! __nara_capture_report_types {
             pub aovs: std::collections::BTreeMap<String, CaptureAovEvidence>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub som: Option<CaptureSomCoverage>,
-            #[serde(default, skip_serializing_if = "Vec::is_empty")]
-            pub som_mapping: Vec<CaptureSomMapping>,
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             pub som_index: Vec<CaptureSomIndexEntry>,
             #[serde(default, skip_serializing_if = "CaptureProbes::is_empty")]
@@ -797,7 +798,12 @@ macro_rules! __nara_capture_report_types {
         }
 
         #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde", tag = "status", rename_all = "snake_case")]
+        #[serde(
+            crate = "serde",
+            tag = "status",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
         pub enum CaptureAovEvidence {
             Ready {
                 out: String,
@@ -836,6 +842,7 @@ macro_rules! __nara_capture_report_types {
         pub struct CaptureSomCoverage {
             pub raster: String,
             pub unmapped_meshes: u64,
+            /// Mesh candidates outside the exact raster's coverage, including alpha masks.
             pub approximate_meshes: u64,
             pub truncated: bool,
         }
@@ -925,7 +932,10 @@ macro_rules! __nara_capture_report_types {
         pub struct CaptureMissingMatProbe {
             pub checked_meshes: u64,
             pub unassigned_meshes: u64,
-            pub fallback_pipeline_meshes: u64,
+            pub missing_resource_meshes: u64,
+            pub invalid_resource_meshes: u64,
+            /// Meshes whose requested custom material failed pipeline validation for this view.
+            pub rejected_pipeline_meshes: u64,
             pub unresolved_meshes: u64,
             pub truncated: bool,
             pub findings: Vec<CaptureMissingMaterial>,
@@ -943,7 +953,10 @@ macro_rules! __nara_capture_report_types {
         #[serde(crate = "serde", rename_all = "snake_case")]
         pub enum CaptureMissingMaterialReason {
             Unassigned,
-            FallbackPipeline,
+            MissingResource,
+            InvalidResource,
+            PipelineRejected,
+            OtherRejection,
             LodUnobserved,
         }
 

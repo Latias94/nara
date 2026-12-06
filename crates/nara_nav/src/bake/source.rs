@@ -185,9 +185,15 @@ pub fn bake_recipe_with_scene_overrides(
                     .map_err(ImportError::adapter)?,
                 ),
             };
-            let expanded =
-                expand_prefabs_for_editor(&scene, schemas, |id| read_prefab(context, id))
-                    .map_err(ImportError::adapter)?;
+            let mut load_failure = None;
+            let expanded = expand_prefabs_for_editor(&scene, schemas, |id| {
+                read_prefab(context, id).map_err(|error| {
+                    let message = error.to_string();
+                    load_failure = Some(error);
+                    message
+                })
+            })
+            .map_err(|error| load_failure.unwrap_or_else(|| ImportError::adapter(error)))?;
             if let Some(edit) = expanded.deferred_overrides.iter().find(|edit| {
                 matches!(
                     edit.component.as_str(),
@@ -224,7 +230,9 @@ pub fn bake_recipe_with_scene_overrides(
 
 fn validate_scene_path(path: &str) -> Result<(), ImportError> {
     VfsAssetPath::new(path)
-        .and_then(|_| AssetPath::new(path).map_err(io::Error::other))
+        .and_then(|_| {
+            AssetPath::new(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        })
         .map(|_| ())
         .map_err(|source| ImportError::ResolveDependency {
             path: path.to_owned(),

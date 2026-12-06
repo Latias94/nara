@@ -84,9 +84,49 @@ struct Session<'a> {
 const ERROR_LIMIT: u8 = 3;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
+#[cfg(test)]
+#[test]
+fn untrusted_calls_are_rejected_before_tool_execution() {
+    let options = McpOptions::default();
+    let mut session = Session {
+        project: Path::new("unopened-project"),
+        options: &options,
+        lifecycle: Lifecycle::Ready,
+        consecutive_errors: [0; Tool::ALL.len()],
+    };
+    for tool in [
+        Tool::Verify,
+        Tool::Shot,
+        Tool::Cook,
+        Tool::SubmitProposal,
+        Tool::ProposalStatus,
+        Tool::LiveSnapshot,
+    ] {
+        for _ in 0..=ERROR_LIMIT {
+            let result = session.call_tool(tool, json!({}));
+            assert!(!result.ok);
+            assert_eq!(
+                result.value["diagnostics"][0]["code"],
+                "nara.mcp.trust_required"
+            );
+        }
+    }
+    assert_eq!(session.consecutive_errors, [0; Tool::ALL.len()]);
+}
+
 impl Session<'_> {
     fn handle(&mut self, call: Call, output: &mut impl Write) -> io::Result<()> {
         let Call { id, method, params } = call;
+        if params
+            .as_ref()
+            .is_some_and(|params| !(params.is_object() || params.is_array()))
+        {
+            return rpc::send_error(
+                output,
+                id.as_ref().unwrap_or(&Value::Null),
+                RpcError::new(-32602, "Invalid params"),
+            );
+        }
         let Some(id) = id else {
             if method == "notifications/initialized" && self.lifecycle == Lifecycle::Initializing {
                 self.lifecycle = Lifecycle::Ready;
@@ -94,6 +134,7 @@ impl Session<'_> {
             return Ok(());
         };
 
+        let params = params.unwrap_or(Value::Null);
         let result = match method.as_str() {
             "initialize" => self.initialize(params),
             "ping" => Ok(json!({})),
@@ -141,6 +182,9 @@ impl Session<'_> {
     }
 
     fn call_tool(&mut self, tool: Tool, arguments: Value) -> ToolOutput {
+        if let Some(denial) = tool.access_denial(self.options) {
+            return denial;
+        }
         let errors = &mut self.consecutive_errors[tool as usize];
         let recovery =
             "Resolve the previous diagnostic and restart `nara mcp serve` to reset this tool.";
@@ -157,7 +201,7 @@ impl Session<'_> {
             blocked.value["reset_hint"] = json!(recovery);
             return blocked;
         }
-        let mut result = tool.execute(self.project, self.options, arguments);
+        let mut result = tool.execute(self.project, arguments);
         *errors = if result.ok { 0 } else { *errors + 1 };
         if *errors == ERROR_LIMIT {
             result.value["circuit_open"] = json!(true);

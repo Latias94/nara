@@ -166,29 +166,61 @@ impl<C: Clone> StaticParts<'_, C> {
 }
 
 struct GeometryProblem {
-    severity: DiagnosticSeverity,
-    message: String,
+    failure: GeometryFailure,
     component: ComponentTypeId,
+}
+
+enum GeometryFailure {
+    Invalid(String),
+    Unavailable(String),
+    Asset(Box<Diagnostic>),
 }
 
 impl GeometryProblem {
     fn invalid<T: Schema>(error: impl ToString) -> Self {
         Self {
-            severity: DiagnosticSeverity::Error,
-            message: error.to_string(),
+            failure: GeometryFailure::Invalid(error.to_string()),
             component: ComponentTypeId::new(T::COMPONENT_ID),
         }
     }
 
     fn unavailable<T: Schema>(error: impl ToString) -> Self {
         Self {
-            severity: DiagnosticSeverity::Warning,
-            ..Self::invalid::<T>(error)
+            failure: GeometryFailure::Unavailable(error.to_string()),
+            component: ComponentTypeId::new(T::COMPONENT_ID),
+        }
+    }
+
+    fn mesh_source<T: Schema>(error: mesh::MeshSourceError) -> Self {
+        match error {
+            mesh::MeshSourceError::Unavailable(message) => Self::unavailable::<T>(message),
+            mesh::MeshSourceError::Import(diagnostic) => Self::asset::<T>((*diagnostic).clone()),
+        }
+    }
+
+    fn asset<T: Schema>(diagnostic: Diagnostic) -> Self {
+        Self {
+            failure: GeometryFailure::Asset(Box::new(diagnostic)),
+            component: ComponentTypeId::new(T::COMPONENT_ID),
         }
     }
 
     fn diagnostic(self, scene: &SpatialScene, entity: EntityUuid, code: &str) -> Diagnostic {
-        let mut diagnostic = scene.diagnostic(code, self.severity, self.message, Some(entity));
+        let mut diagnostic = match self.failure {
+            GeometryFailure::Invalid(message) => {
+                scene.diagnostic(code, DiagnosticSeverity::Error, message, Some(entity))
+            }
+            GeometryFailure::Unavailable(message) => {
+                scene.diagnostic(code, DiagnosticSeverity::Warning, message, Some(entity))
+            }
+            GeometryFailure::Asset(mut diagnostic) => {
+                diagnostic.document_id = Some(scene.snapshot.document_id);
+                diagnostic.entity_id = Some(entity);
+                diagnostic.owner_ref = Some(nara_asset::AssetProductRef::primary(scene.asset_id));
+                diagnostic.owner_path = Some(scene.path.clone());
+                *diagnostic
+            }
+        };
         diagnostic.component_id = Some(self.component);
         diagnostic
     }
@@ -341,14 +373,14 @@ pub(super) fn raycast_2d(
 
 pub(super) fn raycast_3d(
     scene: &SpatialScene,
+    meshes: &mut MeshSources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
     exclude: Option<EntityUuid>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let mut meshes = MeshSources::new(&scene.index);
-    let geometry = gather_3d(scene, &mut meshes, diagnostics);
+    let geometry = gather_3d(scene, meshes, diagnostics);
     if let Some(reason) = geometry.query_unavailable() {
         return Ok(unknown(reason));
     }
@@ -410,12 +442,12 @@ pub(super) fn contacts_2d(
 
 pub(super) fn contacts_3d(
     scene: &SpatialScene,
+    meshes: &mut MeshSources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     entity: EntityUuid,
     clearance: Option<f32>,
 ) -> Result<SpatialQueryResult, InspectError> {
-    let mut meshes = MeshSources::new(&scene.index);
-    let geometry = gather_3d(scene, &mut meshes, diagnostics);
+    let geometry = gather_3d(scene, meshes, diagnostics);
     let query = geometry.entity_parts(entity);
     if query.is_empty() {
         return Ok(unknown(SpatialUnknownReason::EntityColliderUnavailable));

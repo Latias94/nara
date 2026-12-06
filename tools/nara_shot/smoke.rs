@@ -4,13 +4,14 @@ use nara::{
     asset::{
         AssetProductRef, NpakEntryKind,
         cooked::{NpakCompression, NpakInput, encode_npak},
+        model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
     },
     core::{AssetId, Vec2, Vec3},
-    reflect::ComponentSchemaCatalog,
-    render3d::geometry,
+    reflect::{ComponentSchemaCatalog, Schema},
+    render3d::{RenderLayers, geometry},
     scene::{
         authoring::{SceneDocument, SceneEntity},
-        components::{Camera3dSource, Mesh3dSource},
+        components::{Camera3dSource, Mesh3dSource, StandardMaterialSource},
         cook::cook_flattened_scene,
         spatial::Transform3d,
     },
@@ -28,6 +29,9 @@ const DETAIL_CAMERA: &str = "0193f300-657f-7000-8000-000000000003";
 const MESH_ID: &str = "0193f300-657f-7000-8000-000000000004";
 const FIRST_QUAD: &str = "0193f300-657f-7000-8000-000000000005";
 const SECOND_QUAD: &str = "0193f300-657f-7000-8000-000000000006";
+const DETAIL_QUAD: &str = "0193f300-657f-7000-8000-000000000007";
+const MASKED_QUAD: &str = "0193f300-657f-7000-8000-000000000008";
+const MASKED_MATERIAL: &str = "0193f300-657f-7000-8000-000000000009";
 
 fn write_archive(path: &Path) {
     let mesh_id: AssetId = MESH_ID.parse().unwrap();
@@ -35,6 +39,13 @@ fn write_archive(path: &Path) {
         .unwrap()
         .encode_cooked()
         .unwrap();
+    let mask = Material3dAsset::new(Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        ..Default::default()
+    })
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
     let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
     for (id, name, eye, msaa_4x) in [
         (MAIN_CAMERA, "Main", Vec3::new(0.0, 0.0, 4.0), true),
@@ -48,11 +59,16 @@ fn write_archive(path: &Path) {
         .unwrap();
         row.set(&Transform3d::looking_at(eye, Vec3::ZERO, Vec3::Y).unwrap())
             .unwrap();
+        if id == DETAIL_CAMERA {
+            row.set(&RenderLayers::DEFAULT.with(1)).unwrap();
+        }
         scene.entities.push(row);
     }
     for (id, translation) in [
         (FIRST_QUAD, Vec3::ZERO),
         (SECOND_QUAD, Vec3::new(0.75, 0.0, 0.0001)),
+        (DETAIL_QUAD, Vec3::new(0.0, 1.5, 0.2)),
+        (MASKED_QUAD, Vec3::new(0.0, -1.5, 0.2)),
     ] {
         let mut row = SceneEntity::new(id.parse().unwrap(), "Quad");
         row.set(&Transform3d::from_translation(translation))
@@ -61,9 +77,19 @@ fn write_archive(path: &Path) {
             mesh: AssetProductRef::primary(mesh_id),
         })
         .unwrap();
+        if id == DETAIL_QUAD {
+            row.set(&RenderLayers::layer(1)).unwrap();
+        } else if id == MASKED_QUAD {
+            row.set(&StandardMaterialSource {
+                material: AssetProductRef::primary(MASKED_MATERIAL.parse().unwrap()),
+            })
+            .unwrap();
+        }
         scene.entities.push(row);
     }
-    let scene = cook_flattened_scene(&scene, &ComponentSchemaCatalog::default()).unwrap();
+    let schemas =
+        ComponentSchemaCatalog::from_components([RenderLayers::type_schema().unwrap()]).unwrap();
+    let scene = cook_flattened_scene(&scene, &schemas).unwrap();
     let bytes = encode_npak(&[
         NpakInput::new(
             SCENE_ID.parse().unwrap(),
@@ -72,6 +98,12 @@ fn write_archive(path: &Path) {
             NpakCompression::None,
         ),
         NpakInput::new(mesh_id, NpakEntryKind::Mesh, &mesh, NpakCompression::None),
+        NpakInput::new(
+            MASKED_MATERIAL.parse().unwrap(),
+            NpakEntryKind::Material3d,
+            &mask,
+            NpakCompression::None,
+        ),
     ])
     .unwrap();
     fs::write(path, bytes).unwrap();
@@ -152,6 +184,10 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     assert_eq!(json["scene_id"], SCENE_ID);
     assert_eq!(json["camera"]["entity_id"], MAIN_CAMERA);
     assert_eq!(json["views"][1]["selector"], "name:Detail");
+    assert_eq!(json["som_mapping"].as_array().unwrap().len(), 4);
+    for view in json["views"].as_array().unwrap() {
+        assert!(view.get("som_mapping").is_none());
+    }
     let report: CaptureReport = serde_json::from_value(json).unwrap();
     let evidence = report.evidence.unwrap();
     assert_eq!(evidence.steps, 3);
@@ -199,8 +235,15 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
                 .any(|pixel| pixel[3] == 255)
         );
         let (ids, _) = output("entity_id");
-        assert_eq!(view.som_mapping.len(), 2);
-        assert_eq!(view.som_index.len(), 2);
+        assert_eq!(view.som.as_ref().unwrap().approximate_meshes, 1);
+        assert_eq!(view.som_index.len(), [2, 3][index]);
+        for entry in &view.som_index {
+            assert_ne!(entry.entity_uuid.to_string(), MASKED_QUAD);
+            assert_eq!(
+                entry.entity_uuid,
+                evidence.som_mapping[(entry.id - 1) as usize].entity_uuid
+            );
+        }
         let indexed: u64 = view
             .som_index
             .iter()
@@ -218,7 +261,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         assert!(!zfight.geometry.as_ref().unwrap().candidates.is_empty());
         assert_eq!(
             view.probes.missing_mat.as_ref().unwrap().unassigned_meshes,
-            2
+            [2, 3][index]
         );
         assert_eq!(
             view.probes
@@ -244,4 +287,52 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
             .all(|aov| matches!(aov, CaptureAovEvidence::Unavailable { .. }))
     );
     assert!(flat_view.som_index.is_empty());
+
+    // A second capture at the same output reports only artifacts produced by that capture.
+    let args = [
+        OsString::from("--archive"),
+        options.archive.as_os_str().to_owned(),
+        "--out".into(),
+        options.out.as_os_str().to_owned(),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "--camera",
+            "2d:0,0",
+            "--width",
+            "96",
+            "--height",
+            "64",
+            "--aov",
+            "3d.depth",
+            "--aov",
+            "3d.normal",
+            "--aov",
+            "entity_id",
+        ]
+        .map(OsString::from),
+    )
+    .collect();
+    let Command::Capture(flat) = args::parse(args).unwrap() else {
+        panic!("expected capture");
+    };
+    let flat = capture::run(&flat).unwrap();
+    assert!(flat.ok);
+    let flat = serde_json::to_value(flat).unwrap();
+    assert_eq!(flat["out"], evidence.primary.out);
+    assert!(flat.get("som_mapping").is_none());
+    assert!(flat["views"][0].get("som_index").is_none());
+    let manifest = flat.to_string();
+    for (name, previous) in &evidence.views[0].aovs {
+        let CaptureAovEvidence::Ready {
+            out, image_blake3, ..
+        } = previous
+        else {
+            panic!("expected ready {name}");
+        };
+        assert_eq!(flat["views"][0]["aovs"][name]["status"], "unavailable");
+        assert!(!manifest.contains(&serde_json::to_string(out).unwrap()));
+        assert!(!manifest.contains(image_blake3));
+    }
 }

@@ -12,7 +12,7 @@ use crate::{
     evidence::{SubmittedView, ViewWriter},
     pixels::{self, PixelError},
     readback,
-    scene_meshes::SceneMeshes,
+    scene_meshes::{MaterialProbePass, SceneMeshes},
     wire::{
         CaptureAdapter, CaptureEvidence, CaptureFrameMetrics, CaptureReport, CaptureSeverity,
         CaptureSkippedComponent,
@@ -38,7 +38,7 @@ use nara::{
     render_core::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFramePacketError,
         RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
-        RenderImageTargets, RenderPlugin,
+        RenderImageTargets, RenderPlugin, ViewDimension,
         image::{ImagePlugin, ImagePreparePlugin},
         runtime_integration::RenderExtractSet,
     },
@@ -278,12 +278,24 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
         diagnostics.push(warning);
     }
 
+    let som_mapping = renderer
+        .passes_mut()
+        .post_process_mut::<CapturePass>(aov::PASS)
+        .map(CapturePass::take_mapping)
+        .unwrap_or_default();
+    if let Some(pass) = renderer
+        .passes_mut()
+        .view_pass_mut::<MaterialProbePass>(ViewDimension::ThreeD)
+    {
+        pass.finish(app.world());
+    }
     let mut writer = ViewWriter {
         options,
         protected: &protected,
         reference: reference.as_ref(),
         world: app.world(),
         meshes: meshes.as_deref(),
+        som_mapping: &som_mapping,
         diagnostics: &mut diagnostics,
     };
     let mut views = Vec::with_capacity(images.len());
@@ -351,6 +363,7 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
             skipped_components,
             frame_metrics: metrics,
             primary,
+            som_mapping,
             views,
         }),
     })
@@ -384,6 +397,11 @@ fn render_frames(
         } else {
             None
         };
+        if options.probes.contains(&VisualProbe::MissingMat)
+            && let Some(meshes) = &meshes
+        {
+            MaterialProbePass::install(renderer, Arc::clone(meshes))?;
+        }
         if final_frame && let Some(pass) = CapturePass::new(options, meshes.clone()) {
             renderer
                 .passes_mut()

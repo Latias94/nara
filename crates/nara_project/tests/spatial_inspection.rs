@@ -539,13 +539,9 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
             reason: SpatialUnknownReason::NavmeshUnavailable
         }
     ));
-    asset(
-        root,
-        "floor.nav.ron",
-        AUX,
-        "nara.nav-mesh",
-        "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0))])",
-    );
+    let connected =
+        "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0))])";
+    asset(root, "floor.nav.ron", AUX, "nara.nav-mesh", connected);
     for (start, goal, expected) in [
         ([0.0; 3], [1.0, 0.0, 0.0], SpatialReachability::Reachable),
         ([0.0; 3], [40.0, 0.0, 0.0], SpatialReachability::Partial),
@@ -583,15 +579,25 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
             ..
         }
     ));
-    assert_eq!(
-        verify_static_spatial(root, None).unwrap().navmesh_reachable,
-        Some(true)
-    );
-    fs::write(
-        root.join("assets/floor.nav.ron"),
-        "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])",
-    )
+    let spec = serde_json::from_value(json!({
+        "kind": "nav_reachability", "start": [0.0, 0.0, 0.0], "goal": [1.0, 0.0, 0.0]
+    }))
     .unwrap();
+    let before = inspect_spatial_query(root, None, &spec).unwrap();
+    let verified = verify_static_spatial(root, None).unwrap();
+    let id = AUX.parse().unwrap();
+    assert_eq!(verified.navmesh_reachable, Some(true));
+    assert_eq!(
+        verified.external_asset_digests,
+        before.external_asset_digests
+    );
+    assert_eq!(
+        before.external_asset_digests[&id],
+        blake3::hash(connected.as_bytes()).to_hex().as_str()
+    );
+
+    let islands = "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])";
+    fs::write(root.join("assets/floor.nav.ron"), islands).unwrap();
     let report = verify_static_spatial(root, None).unwrap();
     assert!(!report.ok);
     assert_eq!(report.navmesh_reachable, Some(false));
@@ -601,4 +607,76 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
             .iter()
             .any(|item| item.code == "nara.spatial.navmesh_unreachable")
     );
+    let after = inspect_spatial_query(root, None, &spec).unwrap();
+    assert_eq!(before.scene_rev, after.scene_rev);
+    assert_eq!(before.spatial_read_revs, after.spatial_read_revs);
+    assert_eq!(verified.verified_scene_rev, report.verified_scene_rev);
+    assert_eq!(report.external_asset_digests, after.external_asset_digests);
+    assert_eq!(
+        after.external_asset_digests[&id],
+        blake3::hash(islands.as_bytes()).to_hex().as_str()
+    );
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
+    use nara_asset::AssetProductRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let id = AUX.parse().unwrap();
+    let mut collider = entity(50, "Collision mesh");
+    collider
+        .set(&Collider3dSource {
+            shape: "mesh_trimesh".into(),
+            mesh: AssetProductRef::named(id, "mesh:obj:0:0"),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    scene.entities.push(collider);
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &scene.to_ron().unwrap(),
+    );
+    let mesh = "v 0 0 0\nv 0 0 2\nv 2 0 0\nf 1 2 3\n";
+    asset(root, "floor.obj", AUX, "nara.baozi", mesh);
+    let spec = SpatialQuerySpec::Raycast3d {
+        origin: [0.5, 4.0, 0.5],
+        direction: [0.0, -1.0, 0.0],
+        max_distance: 10.0,
+        exclude_entity: None,
+    };
+    let inspect = |distance, source: &str| {
+        let query = inspect_spatial_query(root, None, &spec).unwrap();
+        assert!(query.ok, "{:?}", query.diagnostics);
+        let SpatialQueryResult::Raycast3d { hit: Some(hit) } = &query.result else {
+            panic!("expected a mesh hit: {:?}", query.result);
+        };
+        assert_eq!(hit.distance, distance);
+        assert_eq!(
+            query.external_asset_digests[&id],
+            blake3::hash(source.as_bytes()).to_hex().as_str()
+        );
+        let verify = verify_static_spatial(root, None).unwrap();
+        assert!(verify.ok, "{:?}", verify.diagnostics);
+        assert_eq!(query.external_asset_digests, verify.external_asset_digests);
+        assert_eq!(
+            verify.verified_scene_rev.as_deref(),
+            Some(query.scene_rev.as_str())
+        );
+        query
+    };
+    let before = inspect(4.0, mesh);
+    let edited = "v 0 1 0\nv 0 1 2\nv 2 1 0\nf 1 2 3\n";
+    fs::write(root.join("assets/floor.obj"), edited).unwrap();
+    let after = inspect(3.0, edited);
+    assert_eq!(before.scene_rev, after.scene_rev);
+    assert_eq!(before.spatial_read_revs, after.spatial_read_revs);
+    assert_ne!(before.external_asset_digests, after.external_asset_digests);
 }
