@@ -22,14 +22,18 @@ use super::{
 };
 
 mod bindings;
+mod cooked;
 mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
+#[cfg(feature = "runtime")]
+pub use cooked::Material3dShaderLoader;
+pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
 /// Version of the hook signatures, inputs, outputs, and binding conventions.
 pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
 
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
 const SCENE_COLOR_BINDINGS: &str = "\
 @group(3) @binding(2) var scene_color_image: texture_2d<f32>;
 @group(3) @binding(3) var scene_color_sampler: sampler;\n";
@@ -45,6 +49,7 @@ static MATERIAL_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::
 
 /// Selects the stock view and material texture layouts for a shader.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 #[repr(u8)]
 pub enum MaterialLayoutTier {
     /// Lit, with all ten PBR maps including clearcoat and sheen.
@@ -74,6 +79,19 @@ impl MaterialLayoutTier {
             Self::UnlitCustom => PBR_MATERIAL_UNLIT,
         }
     }
+}
+
+#[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
+pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
+    let mut fingerprint = blake3::Hasher::new();
+    for base in [PBR_MATERIAL_FULL, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT] {
+        fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
+    }
+    for &(name, source) in PBR_MATERIAL_DEFAULT_HOOKS {
+        fingerprint.update(blake3::hash(name.as_bytes()).as_bytes());
+        fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
+    }
+    fingerprint.finalize()
 }
 
 /// Options compiled into the material identity.
@@ -119,8 +137,11 @@ impl Material3dHooks {
 #[derive(Debug, Clone)]
 pub struct CompiledMaterial3d {
     source: String,
+    authored_offset: usize,
     digest: [u8; 32],
     resource_layout: Material3dResourceLayout,
+    parameter_layout: Option<MaterialParameterLayout>,
+    generated_parameters: bool,
     options: Material3dOptions,
     hooks: Material3dHooks,
 }
@@ -139,6 +160,13 @@ impl CompiledMaterial3d {
     #[must_use]
     pub const fn resource_layout(&self) -> &Material3dResourceLayout {
         &self.resource_layout
+    }
+
+    /// Reflected scalar and vector parameters, or the layout supplied for a typed uniform.
+    /// A raw uniform can also be bound through its size in the resource layout.
+    #[must_use]
+    pub const fn parameter_layout(&self) -> Option<&MaterialParameterLayout> {
+        self.parameter_layout.as_ref()
     }
 
     #[must_use]
@@ -264,12 +292,13 @@ fn compile(
     if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
         return Err(Material3dShaderError::InvalidVertexBoundsPadding);
     }
-    if authored.len() > MAX_SOURCE_BYTES {
+    if authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES {
         return Err(Material3dShaderError::TooLarge);
     }
     let hooks = tokens::authored_hooks(authored);
     let base = options.tier.shader_base();
-    let mut count = SourceByteCount::new(base.len() + authored.len() + MAX_SOURCE_BYTES);
+    let mut count =
+        SourceByteCount::new(base.len() + authored.len() + MAX_MATERIAL_3D_SOURCE_BYTES);
     write_shader(
         &mut count,
         authored,
@@ -320,7 +349,8 @@ fn compile(
                 .to_owned(),
         ));
     }
-    let resource_layout = bindings::reflect(&module, base.len(), options, layout)?;
+    let (resource_layout, parameter_layout) =
+        bindings::reflect(&module, base.len(), options, layout)?;
     // Diagnose discard in authored vertex and fragment helpers even if stage validation would
     // fail first, or if a helper has no callers in this material.
     for (_, function) in authored_functions() {
@@ -362,8 +392,11 @@ fn compile(
     hasher.update(source.as_bytes());
     Ok(CompiledMaterial3d {
         source,
+        authored_offset: offset,
         digest: *hasher.finalize().as_bytes(),
         resource_layout,
+        parameter_layout,
+        generated_parameters: layout.is_some(),
         options,
         hooks,
     })

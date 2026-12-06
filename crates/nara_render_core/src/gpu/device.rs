@@ -214,6 +214,7 @@ impl GpuContext {
             supported_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
         #[cfg(not(target_family = "wasm"))]
         {
+            requirements.required_features |= supported_features & wgpu::Features::PIPELINE_CACHE;
             let optional_immediate_size = requirements.optional_immediate_size;
             if optional_immediate_size > requirements.required_limits.max_immediate_size
                 && supported_features.contains(wgpu::Features::IMMEDIATES)

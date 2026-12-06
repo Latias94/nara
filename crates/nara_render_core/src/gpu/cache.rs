@@ -701,9 +701,14 @@ impl<K: Clone + Eq + Hash, T: Clone> RenderPipelineCache<K, T> {
             .retain(|_, used| frame.saturating_sub(used) <= grace_frames);
     }
 
-    #[cfg(target_family = "wasm")]
-    pub(crate) fn resident(&mut self, key: &K, frame: u64) -> Option<(wgpu::RenderPipeline, T)> {
+    /// Looks up an admitted pipeline and keeps it resident for this frame.
+    pub fn resident(&mut self, key: &K, frame: u64) -> Option<(wgpu::RenderPipeline, T)> {
         self.pipelines.resident(key, frame)
+    }
+
+    /// Raises the retention capacity to admit a host-requested prewarm inventory.
+    pub fn ensure_capacity(&mut self, minimum: usize) {
+        self.pipelines.capacity = self.pipelines.capacity.max(minimum);
     }
 
     /// Runs `create` on a miss. The closure must use the supplied device for the pipeline and

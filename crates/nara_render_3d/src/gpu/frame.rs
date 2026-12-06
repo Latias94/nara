@@ -194,14 +194,15 @@ impl GeometryBindings {
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
-    uniforms: Vec<Option<Binding>>,
+    uniforms: HashMap<u64, Binding>,
     custom_groups: RefCell<CustomGroups>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) shadow_camera: Option<wgpu::BindGroup>,
     pub(super) geometry: wgpu::BindGroup,
 }
 
-type CustomGroups = HashMap<(usize, Option<wgpu::TextureView>), wgpu::BindGroup>;
+type CustomGroups =
+    HashMap<(u64, wgpu::BindGroupLayout, Option<wgpu::TextureView>), wgpu::BindGroup>;
 
 struct ViewBindings {
     main: Binding,
@@ -373,32 +374,28 @@ impl FrameData {
             );
         }
 
-        let uniforms = scene
-            .instances
-            .materials
-            .entries
-            .iter()
-            .map(|material| {
-                material
-                    .as_ref()
-                    .and_then(|material| material.custom.as_ref())
-                    .and_then(Material3d::uniform_data)
-                    .map(|data| {
-                        let size = data.len() as u64;
-                        let limit = limits.max_uniform_buffer_binding_size;
-                        if size > limit {
-                            return Err(Material3dResourceError::BufferLimit {
-                                binding: 0,
-                                size,
-                                limit,
-                            }
-                            .into());
-                        }
-                        append(bytes, data, uniform_alignment)
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut uniforms = HashMap::new();
+        for draw in &scene.instances.draws {
+            let Some(material) = pipelines.selected_material(draw.entity) else {
+                continue;
+            };
+            if let Some(data) = material.uniform_data()
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    uniforms.entry(material.material_gen())
+            {
+                let size = data.len() as u64;
+                let limit = limits.max_uniform_buffer_binding_size;
+                if size > limit {
+                    return Err(Material3dResourceError::BufferLimit {
+                        binding: 0,
+                        size,
+                        limit,
+                    }
+                    .into());
+                }
+                entry.insert(append(bytes, data, uniform_alignment)?);
+            }
+        }
 
         let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
         let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
@@ -558,12 +555,13 @@ impl FrameData {
         &self,
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
-        (slot, material): (usize, &Material3d),
+        material: &Material3d,
         (layout, scene_color): (&wgpu::BindGroupLayout, Option<&wgpu::TextureView>),
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let scene_color = scene_color.filter(|_| material.options().uses_scene_color);
-        let key = (slot, scene_color.cloned());
+        let generation = material.material_gen();
+        let key = (generation, layout.clone(), scene_color.cloned());
         if let Some(group) = self.custom_groups.borrow().get(&key) {
             return Ok(group.clone());
         }
@@ -579,9 +577,12 @@ impl FrameData {
                     kind: binding_kind_name(entry.kind),
                 };
                 let resource = match entry.kind {
-                    Material3dBindingKind::Uniform { .. } => {
-                        BoundResource::Uniform(self.uniforms[slot].ok_or_else(missing)?)
-                    }
+                    Material3dBindingKind::Uniform { .. } => BoundResource::Uniform(
+                        self.uniforms
+                            .get(&generation)
+                            .copied()
+                            .ok_or_else(missing)?,
+                    ),
                     Material3dBindingKind::SceneColorImage => {
                         BoundResource::Texture(match scene_color {
                             Some(view) => view.clone(),
@@ -598,14 +599,19 @@ impl FrameData {
                             images.custom_storage(context, (bytes, *digest), frame)?,
                         ),
                         CustomResource::Image(image) => {
-                            check_texture_extent(context, binding, image, 1)?;
+                            check_texture_extent(&context.device.limits(), binding, image, 1)?;
                             BoundResource::Texture(images.view(context, Some(image))?)
                         }
                         CustomResource::ImageArray(layers) => {
                             let first = layers
                                 .first()
                                 .ok_or(Material3dResourceError::ArrayLayers { binding })?;
-                            check_texture_extent(context, binding, first, layers.len())?;
+                            check_texture_extent(
+                                &context.device.limits(),
+                                binding,
+                                first,
+                                layers.len(),
+                            )?;
                             BoundResource::Texture(context.sampled_image_array(layers)?)
                         }
                         CustomResource::Sampler(sampler) => {
@@ -670,13 +676,59 @@ impl BoundResource {
     }
 }
 
+pub(super) fn validate_material_resources(
+    material: &Material3d,
+    limits: &wgpu::Limits,
+) -> Result<(), Material3dResourceError> {
+    material.validate_resources()?;
+    if let Some(bytes) = material.uniform_data() {
+        let size = bytes.len() as u64;
+        let limit = limits
+            .max_uniform_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if size > limit {
+            return Err(Material3dResourceError::BufferLimit {
+                binding: 0,
+                size,
+                limit,
+            });
+        }
+    }
+    for entry in material.resource_layout().bindings() {
+        let binding = entry.binding;
+        match material.resource(binding) {
+            Some(CustomResource::Storage { bytes, .. }) => {
+                let size = bytes.len() as u64;
+                let limit = limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size);
+                if size > limit {
+                    return Err(Material3dResourceError::BufferLimit {
+                        binding,
+                        size,
+                        limit,
+                    });
+                }
+            }
+            Some(CustomResource::Image(image)) => check_texture_extent(limits, binding, image, 1)?,
+            Some(CustomResource::ImageArray(layers)) => {
+                let first = layers
+                    .first()
+                    .ok_or(Material3dResourceError::ArrayLayers { binding })?;
+                check_texture_extent(limits, binding, first, layers.len())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_texture_extent(
-    context: &RenderPassContext<'_>,
+    limits: &wgpu::Limits,
     binding: u32,
     image: &nara_asset::image::ImageAsset,
     layers: usize,
 ) -> Result<(), Material3dResourceError> {
-    let limits = context.device.limits();
     let extent = image.extent();
     if extent.width.max(extent.height) > limits.max_texture_dimension_2d
         || layers > limits.max_texture_array_layers as usize

@@ -1,16 +1,18 @@
-use std::{borrow::Cow, collections::HashMap, mem::size_of};
+use std::{borrow::Cow, collections::HashMap, mem::size_of, sync::Arc};
 
 use nara_asset::model::MeshTopology;
+use nara_ecs::Entity;
 use nara_render_core::gpu::{
-    RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
-    validate_custom_pipeline,
+    GpuEpoch, RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
 use nara_render_core::{
-    material::{Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier},
-    shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT},
+    material::{
+        CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
+    },
+    shader::builtin::{PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT},
 };
 
-use crate::{Material3d, MsaaSamples};
+use crate::MsaaSamples;
 
 use super::{
     DrawPass,
@@ -37,6 +39,16 @@ pub(super) struct MeshPipeline {
 }
 
 impl MeshPipeline {
+    pub(super) fn for_draw(draw: &super::instances::Draw, alpha: Alpha) -> Self {
+        Self {
+            alpha,
+            dithered: draw.dithered,
+            double_sided: draw.double_sided,
+            reflected: draw.reflected,
+            topology: Self::topology(draw.mesh.0.topology()),
+        }
+    }
+
     pub(super) fn topology(topology: MeshTopology) -> wgpu::PrimitiveTopology {
         match topology {
             MeshTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
@@ -72,31 +84,80 @@ struct CustomPipelineKey {
 struct MaterialPipelineKey {
     tier: MaterialLayoutTier,
     custom: Option<CustomPipelineKey>,
+    fallback: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum PipelineKind {
-    Mesh(
-        MeshPipeline,
-        wgpu::TextureFormat,
-        MsaaSamples,
-        MaterialPipelineKey,
-    ),
-    Wireframe(
-        MeshPipeline,
-        wgpu::TextureFormat,
-        MsaaSamples,
-        MaterialPipelineKey,
-    ),
+struct PipelineKey(PassPipeline, MaterialPipelineKey);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PassPipeline {
+    Mesh(MeshPipeline, wgpu::TextureFormat, MsaaSamples, bool),
+    Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Sky(wgpu::TextureFormat, MsaaSamples),
-    Depth(MeshPipeline, MsaaSamples, bool, MaterialPipelineKey),
-    Outline(MeshPipeline, MsaaSamples, bool, MaterialPipelineKey),
-    Shadow(MeshPipeline, MaterialPipelineKey),
+    Depth(MeshPipeline, MsaaSamples, bool),
+    Outline(MeshPipeline, MsaaSamples, bool),
+    Shadow(MeshPipeline),
 }
 
+impl PassPipeline {
+    pub(super) fn new(
+        pass: DrawPass,
+        key: MeshPipeline,
+        occluded: bool,
+        after_opaque: bool,
+    ) -> Self {
+        match pass {
+            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, after_opaque),
+            DrawPass::Wireframe(format, samples) => Self::Wireframe(
+                MeshPipeline {
+                    topology: match key.topology {
+                        wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
+                        other => other,
+                    },
+                    alpha: Alpha::Opaque,
+                    dithered: key.dithered,
+                    double_sided: true,
+                    reflected: false,
+                },
+                format,
+                samples,
+            ),
+            DrawPass::Depth(samples, biased) => Self::Depth(key, samples, biased),
+            DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
+            DrawPass::Shadow => Self::Shadow(key),
+        }
+    }
+
+    fn uses_hooks(self, material: &CompiledMaterial3d) -> bool {
+        let hooks = material.hooks();
+        matches!(self, Self::Mesh(..))
+            || hooks.vertex_displace
+            || hooks.surface_override
+                && match self {
+                    Self::Depth(key, ..) | Self::Shadow(key) => key.alpha == Alpha::Mask,
+                    Self::Outline(key, ..) => key.alpha != Alpha::Opaque,
+                    _ => false,
+                }
+    }
+}
+
+type PreparedPipeline = (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>);
+type PipelineCache = RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>;
+
+mod groups;
+mod prewarm;
+mod promotion;
+
+pub(super) use groups::MaterialRequests;
+use groups::{MaterialState, ValidatedMaterial};
+pub use prewarm::{PsoPrewarmReport, PsoPrewarmTarget};
+
 pub(super) struct Pipelines {
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     shader: wgpu::ShaderModule,
-    tier_shaders: [Option<wgpu::ShaderModule>; 2],
+    fallback_shaders: [Option<wgpu::ShaderModule>; 3],
     pub(super) view_layout: wgpu::BindGroupLayout,
     pub(super) unlit_view_layout: wgpu::BindGroupLayout,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
@@ -108,12 +169,17 @@ pub(super) struct Pipelines {
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
     pub(super) shadow_camera_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
-    entries: RenderPipelineCache<PipelineKind>,
-    depth_entries: RenderPipelineCache<PipelineKind>,
+    entries: PipelineCache,
+    depth_entries: PipelineCache,
+    epoch: Option<GpuEpoch>,
+    promotions: HashMap<Entity, MaterialState>,
+    material_selection: HashMap<Entity, Arc<ValidatedMaterial>>,
+    #[cfg(target_family = "wasm")]
+    prewarming: groups::PrewarmValidation,
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
         const BOTH: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX_FRAGMENT;
         const VERTEX: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX;
         const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
@@ -216,8 +282,10 @@ impl Pipelines {
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR)),
         });
         Self {
+            device: device.clone(),
+            pipeline_cache,
             shader,
-            tier_shaders: Default::default(),
+            fallback_shaders: Default::default(),
             view_layout,
             unlit_view_layout,
             sky_view_layout,
@@ -231,10 +299,20 @@ impl Pipelines {
             shadow_sampler,
             entries: RenderPipelineCache::new(device, 128),
             depth_entries: RenderPipelineCache::new(device, 48),
+            epoch: None,
+            promotions: HashMap::new(),
+            material_selection: HashMap::new(),
+            #[cfg(target_family = "wasm")]
+            prewarming: groups::PrewarmValidation::default(),
         }
     }
 
+    pub(super) fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.pipeline_cache = cache;
+    }
+
     pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.material_selection.clear();
         self.custom_layouts
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
     }
@@ -247,9 +325,8 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn custom_layout(
+    fn custom_layout(
         &mut self,
-        device: &wgpu::Device,
         layout: &Material3dResourceLayout,
         frame: u64,
     ) -> Result<Option<wgpu::BindGroupLayout>, WgpuRenderError> {
@@ -260,7 +337,7 @@ impl Pipelines {
             *used = frame;
             return Ok(Some(cached.clone()));
         }
-        let limits = device.limits();
+        let limits = self.device.limits();
         if limits.max_bind_groups < 4
             || layout
                 .bindings()
@@ -276,16 +353,12 @@ impl Pipelines {
             .iter()
             .map(|entry| custom_entry(entry.binding, entry.kind))
             .collect::<Vec<_>>();
-        let group = validate_custom_pipeline(device, || {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let group = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("nara_3d_material_custom"),
                 entries: &entries,
-            })
-        })?;
-        if self.custom_layouts.len() < 1024 {
-            self.custom_layouts
-                .insert(layout.clone(), (group.clone(), frame));
-        }
+            });
         Ok(Some(group))
     }
 
@@ -295,292 +368,272 @@ impl Pipelines {
         samples: MsaaSamples,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        self.get(PipelineKind::Sky(format, samples), frame, None)
+        Ok(self
+            .fallback(
+                PassPipeline::Sky(format, samples),
+                MaterialLayoutTier::FullPbr,
+                false,
+                frame,
+            )?
+            .0)
     }
 
-    pub(super) fn draw(
-        &mut self,
-        pass: DrawPass,
-        (key, occluded): (MeshPipeline, bool),
-        (tier, custom): (MaterialLayoutTier, Option<&Material3d>),
-        frame: u64,
-        group: Option<&wgpu::BindGroupLayout>,
-    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        let material = MaterialPipelineKey {
-            tier,
-            custom: custom.map(|custom| CustomPipelineKey {
-                digest: custom.digest(),
-                tier,
-                layout: custom.resource_layout().clone(),
-            }),
-        };
-        let kind = match pass {
-            DrawPass::Scene(format, samples) => PipelineKind::Mesh(key, format, samples, material),
-            DrawPass::Wireframe(format, samples) => PipelineKind::Wireframe(
-                MeshPipeline {
-                    topology: match key.topology {
-                        wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
-                        other => other,
-                    },
-                    alpha: Alpha::Opaque,
-                    dithered: key.dithered,
-                    double_sided: true,
-                    reflected: false,
-                },
-                format,
-                samples,
-                material,
-            ),
-            DrawPass::Depth(samples, biased) => PipelineKind::Depth(key, samples, biased, material),
-            DrawPass::Outline(samples) => PipelineKind::Outline(key, samples, occluded, material),
-            DrawPass::Shadow => PipelineKind::Shadow(key, material),
-        };
-        self.get(kind, frame, custom.map(|material| (material, group)))
-    }
-
-    fn get(
-        &mut self,
-        kind: PipelineKind,
-        frame: u64,
-        custom: Option<(&Material3d, Option<&wgpu::BindGroupLayout>)>,
-    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
-        let tier = match &kind {
-            PipelineKind::Mesh(_, _, _, material)
-            | PipelineKind::Wireframe(_, _, _, material)
-            | PipelineKind::Depth(_, _, _, material)
-            | PipelineKind::Outline(_, _, _, material)
-            | PipelineKind::Shadow(_, material) => material.tier,
-            PipelineKind::Sky(..) => MaterialLayoutTier::FullPbr,
-        };
-        let material_layout = self.material_layout(tier).clone();
-        let entries = if matches!(kind, PipelineKind::Depth(..)) {
+    fn cache(&mut self, kind: PassPipeline) -> &mut PipelineCache {
+        if matches!(kind, PassPipeline::Depth(..)) {
             &mut self.depth_entries
         } else {
             &mut self.entries
+        }
+    }
+
+    fn fallback(
+        &mut self,
+        kind: PassPipeline,
+        tier: MaterialLayoutTier,
+        fallback: bool,
+        frame: u64,
+    ) -> Result<PreparedPipeline, WgpuRenderError> {
+        let key = PipelineKey(
+            kind,
+            MaterialPipelineKey {
+                tier,
+                custom: None,
+                fallback,
+            },
+        );
+        if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
+            return Ok(pipeline);
+        }
+        let shader = self.stock_shader(tier, fallback);
+        let pipeline = self.create_pipeline(kind, tier, &shader, None);
+        self.cache(kind)
+            .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
+    }
+
+    fn stock_shader(&mut self, tier: MaterialLayoutTier, fallback: bool) -> wgpu::ShaderModule {
+        if !fallback && tier == MaterialLayoutTier::FullPbr {
+            &self.shader
+        } else {
+            tier_shader(
+                &self.device,
+                &mut self.fallback_shaders[tier as usize],
+                fallback_source(tier),
+            )
+        }
+        .clone()
+    }
+
+    fn create_pipeline(
+        &self,
+        kind: PassPipeline,
+        tier: MaterialLayoutTier,
+        shader: &wgpu::ShaderModule,
+        group: Option<&wgpu::BindGroupLayout>,
+    ) -> wgpu::RenderPipeline {
+        let device = &self.device;
+        let material_layout = self.material_layout(tier);
+        let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
+        {
+            PassPipeline::Mesh(key, format, _, after_opaque) => (
+                if tier == MaterialLayoutTier::UnlitCustom {
+                    &self.unlit_view_layout
+                } else {
+                    &self.view_layout
+                },
+                true,
+                "vs_mesh",
+                Some(match (key.alpha, key.dithered) {
+                    (Alpha::Opaque, false) => "fs_opaque",
+                    (Alpha::Mask, false) => "fs_mask",
+                    (Alpha::Blend, false) => "fs_blend",
+                    (Alpha::Opaque, true) => "fs_opaque_lod",
+                    (Alpha::Mask, true) => "fs_mask_lod",
+                    (Alpha::Blend, true) => "fs_blend_lod",
+                }),
+                key.primitive(),
+                false,
+                if after_opaque {
+                    wgpu::CompareFunction::GreaterEqual
+                } else {
+                    wgpu::CompareFunction::Equal
+                },
+                Some(color_target(format, key.alpha == Alpha::Blend)),
+            ),
+            PassPipeline::Wireframe(key, format, _) => (
+                &self.depth_view_layout,
+                false,
+                "vs_mesh",
+                Some(if key.dithered {
+                    "fs_wireframe_lod"
+                } else {
+                    "fs_wireframe"
+                }),
+                key.primitive(),
+                false,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(color_target(format, false)),
+            ),
+            PassPipeline::Sky(format, _) => (
+                &self.sky_view_layout,
+                false,
+                "vs_sky",
+                Some("fs_sky"),
+                wgpu::PrimitiveState::default(),
+                false,
+                wgpu::CompareFunction::Always,
+                Some(color_target(format, true)),
+            ),
+            PassPipeline::Depth(key, _, _) => (
+                &self.depth_view_layout,
+                key.alpha == Alpha::Mask,
+                "vs_mesh",
+                match (key.alpha == Alpha::Mask, key.dithered) {
+                    (false, false) => None,
+                    (true, false) => Some("fs_depth_mask"),
+                    (false, true) => Some("fs_depth_lod"),
+                    (true, true) => Some("fs_depth_mask_lod"),
+                },
+                key.primitive(),
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                None,
+            ),
+            PassPipeline::Outline(key, _, occluded) => (
+                &self.depth_view_layout,
+                key.alpha != Alpha::Opaque,
+                "vs_mesh",
+                Some(match (key.alpha, key.dithered) {
+                    (Alpha::Opaque, false) => "fs_outline",
+                    (Alpha::Mask, false) => "fs_outline_mask",
+                    (Alpha::Blend, false) => "fs_outline_blend",
+                    (Alpha::Opaque, true) => "fs_outline_lod",
+                    (Alpha::Mask, true) => "fs_outline_mask_lod",
+                    (Alpha::Blend, true) => "fs_outline_blend_lod",
+                }),
+                key.primitive(),
+                false,
+                if occluded {
+                    wgpu::CompareFunction::Always
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
+                },
+                Some(wgpu::ColorTargetState {
+                    format: OUTLINE_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                    write_mask: wgpu::ColorWrites::RED,
+                }),
+            ),
+            PassPipeline::Shadow(key) => (
+                &self.shadow_camera_layout,
+                key.alpha == Alpha::Mask,
+                "vs_shadow",
+                (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
+                key.primitive(),
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                None,
+            ),
         };
-        let (pipeline, ()) = entries.get_or_try_create(kind.clone(), frame, |device| {
-            let (view, uses_material, vertex, fragment, primitive, write, compare, target) =
-                match kind {
-                    PipelineKind::Mesh(key, format, _, _) => (
-                        if tier == MaterialLayoutTier::UnlitCustom {
-                            &self.unlit_view_layout
-                        } else {
-                            &self.view_layout
-                        },
-                        true,
-                        "vs_mesh",
-                        Some(match (key.alpha, key.dithered) {
-                            (Alpha::Opaque, false) => "fs_opaque",
-                            (Alpha::Mask, false) => "fs_mask",
-                            (Alpha::Blend, false) => "fs_blend",
-                            (Alpha::Opaque, true) => "fs_opaque_lod",
-                            (Alpha::Mask, true) => "fs_mask_lod",
-                            (Alpha::Blend, true) => "fs_blend_lod",
-                        }),
-                        key.primitive(),
-                        false,
-                        if key.alpha == Alpha::Blend
-                            || custom.is_some_and(|(custom, _)| custom.options().uses_scene_color)
-                        {
-                            wgpu::CompareFunction::GreaterEqual
-                        } else {
-                            wgpu::CompareFunction::Equal
-                        },
-                        Some(color_target(format, key.alpha == Alpha::Blend)),
-                    ),
-                    PipelineKind::Wireframe(key, format, _, _) => (
-                        &self.depth_view_layout,
-                        false,
-                        "vs_mesh",
-                        Some(if key.dithered {
-                            "fs_wireframe_lod"
-                        } else {
-                            "fs_wireframe"
-                        }),
-                        key.primitive(),
-                        false,
-                        wgpu::CompareFunction::GreaterEqual,
-                        Some(color_target(format, false)),
-                    ),
-                    PipelineKind::Sky(format, _) => (
-                        &self.sky_view_layout,
-                        false,
-                        "vs_sky",
-                        Some("fs_sky"),
-                        wgpu::PrimitiveState::default(),
-                        false,
-                        wgpu::CompareFunction::Always,
-                        Some(color_target(format, true)),
-                    ),
-                    PipelineKind::Depth(key, _, _, _) => (
-                        &self.depth_view_layout,
-                        key.alpha == Alpha::Mask,
-                        "vs_mesh",
-                        match (key.alpha == Alpha::Mask, key.dithered) {
-                            (false, false) => None,
-                            (true, false) => Some("fs_depth_mask"),
-                            (false, true) => Some("fs_depth_lod"),
-                            (true, true) => Some("fs_depth_mask_lod"),
-                        },
-                        key.primitive(),
-                        true,
-                        wgpu::CompareFunction::GreaterEqual,
-                        None,
-                    ),
-                    PipelineKind::Outline(key, _, occluded, _) => (
-                        &self.depth_view_layout,
-                        key.alpha != Alpha::Opaque,
-                        "vs_mesh",
-                        Some(match (key.alpha, key.dithered) {
-                            (Alpha::Opaque, false) => "fs_outline",
-                            (Alpha::Mask, false) => "fs_outline_mask",
-                            (Alpha::Blend, false) => "fs_outline_blend",
-                            (Alpha::Opaque, true) => "fs_outline_lod",
-                            (Alpha::Mask, true) => "fs_outline_mask_lod",
-                            (Alpha::Blend, true) => "fs_outline_blend_lod",
-                        }),
-                        key.primitive(),
-                        false,
-                        if occluded {
-                            wgpu::CompareFunction::Always
-                        } else {
-                            wgpu::CompareFunction::GreaterEqual
-                        },
-                        Some(wgpu::ColorTargetState {
-                            format: OUTLINE_FORMAT,
-                            blend: Some(wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: wgpu::BlendFactor::One,
-                                    dst_factor: wgpu::BlendFactor::One,
-                                    operation: wgpu::BlendOperation::Max,
-                                },
-                                alpha: wgpu::BlendComponent::REPLACE,
-                            }),
-                            write_mask: wgpu::ColorWrites::RED,
-                        }),
-                    ),
-                    PipelineKind::Shadow(key, _) => (
-                        &self.shadow_camera_layout,
-                        key.alpha == Alpha::Mask,
-                        "vs_shadow",
-                        (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
-                        key.primitive(),
-                        true,
-                        wgpu::CompareFunction::GreaterEqual,
-                        None,
-                    ),
-                };
-            let mesh_buffers = [Some(Vertex::LAYOUT)];
-            let has_color = target.is_some();
-            let targets = [target];
-            let samples = match kind {
-                PipelineKind::Mesh(_, _, samples, _)
-                | PipelineKind::Wireframe(_, _, samples, _)
-                | PipelineKind::Sky(_, samples)
-                | PipelineKind::Depth(_, samples, _, _)
-                | PipelineKind::Outline(_, samples, _, _) => samples,
-                PipelineKind::Shadow(..) => MsaaSamples::Off,
-            };
-            let sky = matches!(kind, PipelineKind::Sky(..));
-            let group = custom.and_then(|(_, layout)| layout);
-            let bind_groups = [
-                Some(view),
-                (!sky).then_some(&self.geometry_layout),
-                uses_material.then_some(&material_layout),
-                group,
-            ];
-            let group_count = if group.is_some() {
-                4
-            } else if uses_material {
-                3
-            } else if sky {
-                1
-            } else {
-                2
-            };
-            let create = |shader: &wgpu::ShaderModule| {
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("nara_3d_pbr"),
-                    bind_group_layouts: &bind_groups[..group_count],
-                    immediate_size: 0,
-                });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("nara_3d_pbr"),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: Some(vertex),
-                        compilation_options: Default::default(),
-                        buffers: if sky { &[] } else { &mesh_buffers },
-                    },
-                    primitive,
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(write),
-                        depth_compare: Some(compare),
-                        stencil: Default::default(),
-                        bias: match kind {
-                            PipelineKind::Shadow(key, _)
-                                if key.topology == wgpu::PrimitiveTopology::TriangleList =>
-                            {
-                                wgpu::DepthBiasState {
-                                    constant: -1,
-                                    slope_scale: -1.5,
-                                    clamp: 0.0,
-                                }
-                            }
-                            // Push wireframe prepass triangles slightly away in reverse-Z so
-                            // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
-                            // WebGPU forbids non-zero depth bias on non-triangle topologies.
-                            PipelineKind::Depth(key, _, true, _)
-                                if key.topology == wgpu::PrimitiveTopology::TriangleList =>
-                            {
-                                wgpu::DepthBiasState {
-                                    constant: -2,
-                                    slope_scale: -1.5,
-                                    clamp: 0.0,
-                                }
-                            }
-                            _ => Default::default(),
-                        },
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: samples.count(),
-                        ..Default::default()
-                    },
-                    fragment: fragment.map(|entry_point| wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some(entry_point),
-                        compilation_options: Default::default(),
-                        targets: if has_color { &targets } else { &[] },
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-            let pipeline = if let Some((custom, _)) = custom {
-                validate_custom_pipeline(device, || {
-                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("nara_custom_material_3d"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(custom.shader().source())),
-                    });
-                    create(&shader)
-                })?
-            } else {
-                let shader = match tier {
-                    MaterialLayoutTier::FullPbr => &self.shader,
-                    MaterialLayoutTier::LeanPbr => {
-                        tier_shader(device, &mut self.tier_shaders[0], PBR_FALLBACK_LEAN)
+        let mesh_buffers = [Some(Vertex::LAYOUT)];
+        let has_color = target.is_some();
+        let targets = [target];
+        let samples = match kind {
+            PassPipeline::Mesh(_, _, samples, _)
+            | PassPipeline::Wireframe(_, _, samples)
+            | PassPipeline::Sky(_, samples)
+            | PassPipeline::Depth(_, samples, _)
+            | PassPipeline::Outline(_, samples, _) => samples,
+            PassPipeline::Shadow(..) => MsaaSamples::Off,
+        };
+        let sky = matches!(kind, PassPipeline::Sky(..));
+        let bind_groups = [
+            Some(view),
+            (!sky).then_some(&self.geometry_layout),
+            uses_material.then_some(material_layout),
+            group,
+        ];
+        let group_count = if group.is_some() {
+            4
+        } else if uses_material {
+            3
+        } else if sky {
+            1
+        } else {
+            2
+        };
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_3d_pbr"),
+            bind_group_layouts: &bind_groups[..group_count],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nara_3d_pbr"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex),
+                compilation_options: Default::default(),
+                buffers: if sky { &[] } else { &mesh_buffers },
+            },
+            primitive,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: match kind {
+                    PassPipeline::Shadow(key)
+                        if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                    {
+                        wgpu::DepthBiasState {
+                            constant: -1,
+                            slope_scale: -1.5,
+                            clamp: 0.0,
+                        }
                     }
-                    MaterialLayoutTier::UnlitCustom => {
-                        tier_shader(device, &mut self.tier_shaders[1], PBR_FALLBACK_UNLIT)
+                    // Push wireframe prepass triangles slightly away in reverse-Z so
+                    // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
+                    // WebGPU forbids non-zero depth bias on non-triangle topologies.
+                    PassPipeline::Depth(key, _, true)
+                        if key.topology == wgpu::PrimitiveTopology::TriangleList =>
+                    {
+                        wgpu::DepthBiasState {
+                            constant: -2,
+                            slope_scale: -1.5,
+                            clamp: 0.0,
+                        }
                     }
-                };
-                create(shader)
-            };
-            Ok((pipeline, ()))
-        })?;
-        Ok(pipeline)
+                    _ => Default::default(),
+                },
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples.count(),
+                ..Default::default()
+            },
+            fragment: fragment.map(|entry_point| wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                targets: if has_color { &targets } else { &[] },
+            }),
+            multiview_mask: None,
+            cache: self.pipeline_cache.as_ref(),
+        })
+    }
+}
+
+fn fallback_source(tier: MaterialLayoutTier) -> &'static str {
+    match tier {
+        MaterialLayoutTier::FullPbr => PBR_FALLBACK_FULL,
+        MaterialLayoutTier::LeanPbr => PBR_FALLBACK_LEAN,
+        MaterialLayoutTier::UnlitCustom => PBR_FALLBACK_UNLIT,
     }
 }
 
@@ -692,6 +745,7 @@ mod tests {
     use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
     use super::*;
+    use crate::Material3d;
     use crate::gpu::{clusters::ClusterView, fog::ViewFog, reflections::ProbeData};
 
     #[test]

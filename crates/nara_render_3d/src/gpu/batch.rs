@@ -2,10 +2,11 @@ use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError};
 
+use nara_ecs::Entity;
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::{CameraShading3d, MaterialLayoutTier};
+use crate::CameraShading3d;
 
 use super::{
     local_shadows::LocalShadows,
@@ -97,26 +98,17 @@ impl ViewDraws {
                 )?;
             }
             batches.transparent = batches.batches.partition_point(|batch| {
-                !scene
-                    .instances
-                    .materials
-                    .get(scene.instances.draws[batch.draw].material)
-                    .after_opaque()
+                let draw = &scene.instances.draws[batch.draw];
+                !draw.after_opaque(scene.instances.materials.get(draw.material).alpha)
             });
             batches.uses_scene_color = false;
             batches.has_pbr = false;
             batches.has_unlit = false;
             for batch in &batches.batches {
-                let material = scene
-                    .instances
-                    .materials
-                    .get(scene.instances.draws[batch.draw].material);
-                batches.uses_scene_color |= material.uses_scene_color();
-                if material.tier() == MaterialLayoutTier::UnlitCustom {
-                    batches.has_unlit = true;
-                } else {
-                    batches.has_pbr = true;
-                }
+                let route = scene.instances.draws[batch.draw].route;
+                batches.uses_scene_color |= route.scene_color;
+                batches.has_unlit |= route.unlit;
+                batches.has_pbr |= route.pbr;
             }
             self.views
                 .try_reserve(1)
@@ -287,6 +279,7 @@ fn outline_batches(
 struct BatchKey {
     mesh: usize,
     material: usize,
+    custom_entity: Option<Entity>,
     reflected: bool,
     dithered: bool,
 }
@@ -330,7 +323,8 @@ impl BatchScratch {
             self.visible
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
-            let after_opaque = scene.instances.materials.get(draw.material).after_opaque();
+            let after_opaque =
+                draw.after_opaque(scene.instances.materials.get(draw.material).alpha);
             decal_exclusions |= !after_opaque && draw.no_decal_receiver;
             self.visible
                 .push((index, after_opaque, camera.distance(draw.center)));
@@ -359,6 +353,14 @@ impl BatchScratch {
                 let key = (!blend && draw.mesh.0.attributes().skin.is_none()).then_some(BatchKey {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                     material: draw.material,
+                    // Equal requested materials can have different last-good generations.
+                    custom_entity: scene
+                        .instances
+                        .materials
+                        .get(draw.material)
+                        .custom
+                        .as_ref()
+                        .map(|_| draw.entity),
                     reflected: draw.reflected,
                     dithered: draw.dithered,
                 });
@@ -447,6 +449,7 @@ mod tests {
             Some(BatchKey {
                 mesh,
                 material: 0,
+                custom_entity: None,
                 reflected: false,
                 dithered: false,
             })

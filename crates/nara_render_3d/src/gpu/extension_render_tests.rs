@@ -29,7 +29,10 @@ use crate::{
 use super::readback::{ImageReadback, wait_for_submission};
 
 mod audit;
+mod binding_limits;
+mod hook_coverage;
 mod lod_render_tests;
+mod pso;
 mod scale;
 mod scene_color;
 
@@ -597,6 +600,7 @@ fn assert_srgb(actual: [u8; 4], linear: Vec3, tolerance: u8) {
 struct SharedProbe {
     pipeline: Option<wgpu::RenderPipeline>,
     only_target: Option<RenderTarget>,
+    outline_mask: bool,
 }
 
 fn register_probe(renderer: &mut Renderer) {
@@ -612,7 +616,11 @@ fn register_probe(renderer: &mut Renderer) {
 
 impl PostProcessPass for SharedProbe {
     fn required_view_transients(&self) -> &[&'static str] {
-        &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
+        if self.outline_mask {
+            &[Render3dShared::DEPTH_LABEL, Outline3d::MASK_LABEL]
+        } else {
+            &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
+        }
     }
 
     fn plan(
@@ -634,10 +642,18 @@ impl PostProcessPass for SharedProbe {
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let depth = graph.read(1)?.target;
-        let normals = graph.read(2)?.target;
+        let auxiliary = graph.read(2)?.target;
+        let (format, source) = if self.outline_mask {
+            (
+                wgpu::TextureFormat::R8Unorm,
+                hook_coverage::DEPTH_AND_OUTLINE_PROBE,
+            )
+        } else {
+            (wgpu::TextureFormat::Rgba16Float, SHARED_PROBE)
+        };
         assert_eq!(depth.format, wgpu::TextureFormat::Depth32Float);
-        assert_eq!(normals.format, wgpu::TextureFormat::Rgba16Float);
-        for texture in [depth.view.texture(), normals.view.texture()] {
+        assert_eq!(auxiliary.format, format);
+        for texture in [depth.view.texture(), auxiliary.view.texture()] {
             assert_eq!(texture.sample_count(), 1);
             assert!(
                 texture
@@ -646,14 +662,7 @@ impl PostProcessPass for SharedProbe {
             );
         }
         let pipeline = self.pipeline.get_or_insert_with(|| {
-            pipeline(
-                context.device,
-                SHARED_PROBE,
-                context.target.format,
-                1,
-                None,
-                &[],
-            )
+            pipeline(context.device, source, context.target.format, 1, None, &[])
         });
         let bind_group = context
             .device
@@ -667,7 +676,7 @@ impl PostProcessPass for SharedProbe {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(normals.view),
+                        resource: wgpu::BindingResource::TextureView(auxiliary.view),
                     },
                 ],
             });

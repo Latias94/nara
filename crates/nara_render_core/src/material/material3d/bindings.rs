@@ -7,12 +7,15 @@ use naga::{
 
 use super::{Material3dOptions, Material3dShaderError, MaterialLayoutTier};
 use crate::material::{
-    MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout, shader::validate_parameter_uniform,
+    MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout,
+    MaterialUniformField,
+    shader::{parameter_kind, validate_parameter_uniform},
 };
 
 // WebGPU default limits. Group 3 is shared by the mesh vertex and fragment stages.
 const MAX_SAMPLED_TEXTURES: usize = 16;
 const MAX_SAMPLERS: usize = 16;
+pub(super) const MAX_CUSTOM_BINDINGS: usize = 2 + MAX_SAMPLED_TEXTURES + MAX_SAMPLERS;
 const MAX_BINDINGS_PER_GROUP: u32 = 1000;
 const MAX_STORAGE_BINDING_SIZE: u64 = 128 << 20;
 
@@ -53,8 +56,9 @@ pub(super) fn reflect(
     base_len: usize,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<Material3dResourceLayout, Material3dShaderError> {
+) -> Result<(Material3dResourceLayout, Option<MaterialParameterLayout>), Material3dShaderError> {
     let mut bindings = BTreeMap::new();
+    let mut parameters = None;
     for (handle, global) in module.global_variables.iter() {
         if module
             .global_variables
@@ -90,11 +94,14 @@ pub(super) fn reflect(
                 "binding index is declared more than once",
             ));
         }
-        if slot == 0
-            && let Some(layout) = layout
-        {
-            validate_parameter_uniform(layout, module, global.ty)
-                .map_err(Material3dShaderError::Invalid)?;
+        if slot == 0 {
+            if let Some(layout) = layout {
+                validate_parameter_uniform(layout, module, global.ty)
+                    .map_err(Material3dShaderError::Invalid)?;
+                parameters = Some(layout.clone());
+            } else {
+                parameters = reflect_parameters(module, global);
+            }
         }
     }
     if layout.is_some() && !bindings.contains_key(&0) {
@@ -111,12 +118,32 @@ pub(super) fn reflect(
     }
 
     check_texture_sampler_budgets(options.tier, bindings.values().copied())?;
-    Ok(Material3dResourceLayout {
+    let resources = Material3dResourceLayout {
         bindings: bindings
             .into_iter()
             .map(|(binding, kind)| Material3dBinding { binding, kind })
             .collect(),
-    })
+    };
+    Ok((resources, parameters))
+}
+
+fn reflect_parameters(module: &Module, global: &GlobalVariable) -> Option<MaterialParameterLayout> {
+    let TypeInner::Struct { members, span } = &module.types[global.ty].inner else {
+        return None;
+    };
+    if members.len() > MAX_MATERIAL_PARAMETERS {
+        return None;
+    }
+    let fields = members
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            let name = member.name.as_deref()?;
+            let kind = parameter_kind(&module.types[member.ty].inner)?;
+            MaterialUniformField::new(format!("field.{index}"), name, kind, member.offset).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    MaterialParameterLayout::new(fields, *span).ok()
 }
 
 fn binding_kind(

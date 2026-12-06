@@ -69,6 +69,52 @@ fn parameterless_extensions_keep_the_stock_interface() {
 }
 
 #[test]
+fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
+    let tint = parameters(1.5);
+    let compiled = compile_material_3d(
+        TYPED,
+        Some(&Tint::parameter_layout().unwrap()),
+        Material3dOptions::default(),
+    )
+    .unwrap();
+    let cooked = Material3dShaderAsset::from_compiled(compiled)
+        .encode_cooked()
+        .unwrap();
+    let shader = Material3dShaderAsset::from_cooked(&cooked).unwrap();
+    let typed = Material3d::from_cooked_parameters(&shader, &tint).unwrap();
+    let reflected =
+        Material3d::from_cooked_with_values(&shader, tint.parameter_values().unwrap()).unwrap();
+    assert_eq!(typed.digest(), shader.compiled().digest());
+    assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
+    assert_eq!(typed.uniform_data(), reflected.uniform_data());
+    assert!(matches!(
+        Material3d::from_cooked_parameters(&shader, &DifferentLayout { strength: 1.0 }),
+        Err(Material3dShaderError::ParameterLayout)
+    ));
+
+    let source = format!(
+        "struct MaterialParameters {{ strength: f32, tint: vec3f, channel: u32 }};\n\
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n{TYPED}"
+    );
+    let authored = Material3dShaderAsset::from_compiled(
+        compile_material_3d(&source, None, Material3dOptions::default()).unwrap(),
+    );
+    let authored = Material3dShaderAsset::from_cooked(&authored.encode_cooked().unwrap()).unwrap();
+    let typed = Material3d::from_cooked_parameters(&authored, &tint).unwrap();
+    let values = MaterialParameterValues::from([
+        ("field.0".into(), MaterialParameterValue::F32(tint.strength)),
+        (
+            "field.1".into(),
+            MaterialParameterValue::Vec3(tint.tint.to_array()),
+        ),
+        ("field.2".into(), MaterialParameterValue::U32(tint.channel)),
+    ]);
+    let reflected = Material3d::from_cooked_with_values(&authored, values).unwrap();
+    assert_eq!(typed.read_parameters::<Tint>().unwrap(), tint);
+    assert_eq!(typed.uniform_data(), reflected.uniform_data());
+}
+
+#[test]
 fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
     let tint = parameters(1.5);
     let material = Material3d::from_parameters(TYPED, &tint).unwrap();

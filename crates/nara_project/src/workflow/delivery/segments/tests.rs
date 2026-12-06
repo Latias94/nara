@@ -1,4 +1,10 @@
-use nara_asset::cooked::{NpakArchive, NpakCompression};
+use nara_asset::{
+    cooked::{NpakArchive, NpakCompression},
+    model::MeshTopology,
+};
+use nara_render_core::material::{
+    MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+};
 
 use super::*;
 use crate::workflow::delivery::assets::Payload;
@@ -18,6 +24,21 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
     }
 }
 
+fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
+    Pack {
+        products: products.into_iter().collect(),
+        pso_manifest: super::super::assets::pso::encode_pso_manifest_json(&PsoManifest::default())
+            .unwrap(),
+        pso_manifest_cooked: PsoManifest::default().encode_cooked(),
+    }
+}
+
+fn assert_pso_files(root: &Path, pack: &Pack) {
+    for (name, bytes) in pack.pso_files() {
+        assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let first = key(1);
@@ -33,29 +54,26 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
         nara_asset::ImportedProductId::parse_subproduct("00000000-0000-0000-0000-000000000009")
             .unwrap(),
     );
-    let pack = Pack(
-        [
-            (first, payload(NpakEntryKind::Scene, vec![], b"first")),
-            (
-                second,
-                payload(NpakEntryKind::Scene, vec![shared, later_atlas], b"second"),
-            ),
-            (third, payload(NpakEntryKind::Scene, vec![shared], b"third")),
-            (shared, payload(NpakEntryKind::Raw, vec![], b"shared")),
-            (ui, payload(NpakEntryKind::FretBundle, vec![atlas], b"NUID")),
-            (
-                atlas,
-                payload(NpakEntryKind::FretAtlas, vec![texture], b"atlas"),
-            ),
-            (texture, payload(NpakEntryKind::Image, vec![], b"image")),
-            (sibling, payload(NpakEntryKind::Raw, vec![], b"sibling")),
-            (
-                later_atlas,
-                payload(NpakEntryKind::FretAtlas, vec![], b"later atlas"),
-            ),
-        ]
-        .into(),
-    );
+    let pack = pack([
+        (first, payload(NpakEntryKind::Scene, vec![], b"first")),
+        (
+            second,
+            payload(NpakEntryKind::Scene, vec![shared, later_atlas], b"second"),
+        ),
+        (third, payload(NpakEntryKind::Scene, vec![shared], b"third")),
+        (shared, payload(NpakEntryKind::Raw, vec![], b"shared")),
+        (ui, payload(NpakEntryKind::FretBundle, vec![atlas], b"NUID")),
+        (
+            atlas,
+            payload(NpakEntryKind::FretAtlas, vec![texture], b"atlas"),
+        ),
+        (texture, payload(NpakEntryKind::Image, vec![], b"image")),
+        (sibling, payload(NpakEntryKind::Raw, vec![], b"sibling")),
+        (
+            later_atlas,
+            payload(NpakEntryKind::FretAtlas, vec![], b"later atlas"),
+        ),
+    ]);
     let scenes = [first.source_id(), second.source_id(), third.source_id()];
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -118,7 +136,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     assert_eq!(again.manifest.encode(), published);
 
     let mut changed = pack;
-    changed.0.get_mut(&third).unwrap().bytes = b"third changed".to_vec();
+    changed.products.get_mut(&third).unwrap().bytes = b"third changed".to_vec();
     let mut writes = 0;
     let error = publish_packs(&changed, &scenes, &declared, &packs, false, &mut || {
         writes += 1;
@@ -140,16 +158,27 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
 }
 
 fn two_scene_pack(first: &[u8]) -> Pack {
-    Pack(
-        [
-            (key(1), payload(NpakEntryKind::Scene, Vec::new(), first)),
-            (
-                key(2),
-                payload(NpakEntryKind::Scene, Vec::new(), b"second scene"),
-            ),
-        ]
-        .into(),
-    )
+    let mut pack = pack([
+        (key(1), payload(NpakEntryKind::Scene, Vec::new(), first)),
+        (
+            key(2),
+            payload(NpakEntryKind::Scene, Vec::new(), b"second scene"),
+        ),
+    ]);
+    let pso = PsoManifest::new([PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: Some(*blake3::hash(first).as_bytes()),
+        passes: PsoPassMask::MESH,
+    }])
+    .unwrap();
+    pack.pso_manifest = super::super::assets::pso::encode_pso_manifest_json(&pso).unwrap();
+    pack.pso_manifest_cooked = pso.encode_cooked();
+    pack
 }
 
 fn scene_ids() -> [AssetId; 2] {
@@ -196,10 +225,12 @@ fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"untouched");
     assert!(!project.join(".nara/game.npak").exists());
     assert!(!project.join(".nara/assets.manifest").exists());
+    assert!(!project.join(".nara").join(PSO_MANIFEST).exists());
+    assert!(!project.join(".nara").join(PSO_MANIFEST_COOKED).exists());
 }
 
 #[test]
-fn cook_rolls_back_archive_on_manifest_failure_and_serializes_publications() {
+fn cook_rolls_back_archive_and_pso_on_manifest_failure_and_serializes_publications() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let workspace = root.join(".nara");
@@ -208,21 +239,32 @@ fn cook_rolls_back_archive_on_manifest_failure_and_serializes_publications() {
     cook(&old, &scenes, &[], root, &mut || false).unwrap();
     let old_archive = fs::read(workspace.join(GAME_ARCHIVE)).unwrap();
     let old_manifest = fs::read(workspace.join(ASSET_BUILD_MANIFEST)).unwrap();
+    assert_pso_files(&workspace, &old);
     let state = SourceDirectory::open_root(&workspace).unwrap();
     let lock = state.lock_file("cook.lock").unwrap();
     lock.lock().unwrap();
+    let failed = two_scene_pack(b"failed publish");
     let mut archive = state.stage_file(false).unwrap();
-    write_archive(&two_scene_pack(b"failed publish"), archive.file()).unwrap();
-    let error = commit(&state, archive, blake3::hash(b"new manifest"), || {
-        assert_ne!(fs::read(workspace.join(GAME_ARCHIVE)).unwrap(), old_archive);
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "injected manifest replacement failure",
-        ))
-    })
+    write_archive(&failed, archive.file()).unwrap();
+    let [pso_json, pso_cooked] = stage_pso(&state, &failed, false).unwrap();
+    let error = commit(
+        &state,
+        [archive, pso_json, pso_cooked],
+        blake3::hash(b"new manifest"),
+        failed.pso_files().map(|(_, bytes)| blake3::hash(bytes)),
+        || {
+            assert_ne!(fs::read(workspace.join(GAME_ARCHIVE)).unwrap(), old_archive);
+            assert_pso_files(&workspace, &failed);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected manifest replacement failure",
+            ))
+        },
+    )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(fs::read(workspace.join(GAME_ARCHIVE)).unwrap(), old_archive);
+    assert_pso_files(&workspace, &old);
     assert_eq!(
         fs::read(workspace.join(ASSET_BUILD_MANIFEST)).unwrap(),
         old_manifest
@@ -250,6 +292,7 @@ fn cook_rolls_back_archive_on_manifest_failure_and_serializes_publications() {
     let scene = archive.read(key(1).source_id()).unwrap();
     assert!(scene == b"left" || scene == b"right");
     assert_eq!(boot.read(key(1).source_id()).unwrap(), scene);
+    assert_pso_files(&workspace, &two_scene_pack(&scene));
     assert!(!workspace.join(PENDING_COOK).exists());
 }
 
@@ -268,6 +311,8 @@ fn failed_first_manifest_rename_leaves_no_desktop_archive() {
     assert!(result.is_err());
     assert!(state.join(ASSET_BUILD_MANIFEST).is_dir());
     assert!(!state.join(GAME_ARCHIVE).exists());
+    assert!(!state.join(PSO_MANIFEST).exists());
+    assert!(!state.join(PSO_MANIFEST_COOKED).exists());
     assert!(!state.join(PENDING_COOK).exists());
 }
 
@@ -281,17 +326,34 @@ fn pending_cook_recovers_after_interruption_during_rollback() {
     let archive = fs::read(state_path.join(GAME_ARCHIVE)).unwrap();
     let manifest = fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap();
     let state = SourceDirectory::open_root(&state_path).unwrap();
-    let mut journal = state.stage_file(false).unwrap();
-    let replacement = blake3::hash(b"new build");
-    let previous = blake3::hash(&archive);
-    journal.file().write_all(replacement.as_bytes()).unwrap();
-    journal.file().write_all(&[1]).unwrap();
-    journal.file().write_all(previous.as_bytes()).unwrap();
-    journal.publish(PENDING_COOK, false).unwrap();
-    // Rollback already replaced the archive and consumed the backup before interruption.
-    drop(journal);
+    let replacement = two_scene_pack(b"new build");
+    let mut previous = [Some(blake3::hash(&archive)), None, None];
+    for ((name, backup), old) in ROLLBACK_FILES[1..].iter().zip(&mut previous[1..]) {
+        *old = backup_file(&state, name, backup).unwrap();
+    }
+    {
+        let mut journal = state.stage_file(false).unwrap();
+        write_journal(
+            journal.file(),
+            blake3::hash(b"new build"),
+            replacement
+                .pso_files()
+                .map(|(_, bytes)| blake3::hash(bytes)),
+            previous,
+        )
+        .unwrap();
+        journal.publish(PENDING_COOK, false).unwrap();
+    }
+    for (name, bytes) in replacement.pso_files() {
+        stage_bytes(&state, bytes, false)
+            .unwrap()
+            .publish(name, true)
+            .unwrap();
+    }
+    // Recovery already moved the archive back into place and must still restore the PSO files.
     recover(&state).unwrap();
     assert_eq!(fs::read(state_path.join(GAME_ARCHIVE)).unwrap(), archive);
+    assert_pso_files(&state_path, &old);
     assert_eq!(
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
         manifest
@@ -313,6 +375,9 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     let packs = export_web(&pack, &scene_ids(), &[], path, &mut || false).unwrap();
     let report = packs.report(path);
     assert_eq!(mode(&report.manifest), static_mode);
+    for (name, _) in pack.pso_files() {
+        assert_eq!(mode(&path.join(name)), static_mode);
+    }
     assert_eq!(
         mode(&path.join(packs.manifest.boot().relative_url())),
         static_mode
@@ -325,6 +390,9 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     let (cooked, _) = cook(&pack, &scene_ids(), &[], project.path(), &mut || false).unwrap();
     let state = project.path().join(".nara");
     assert_eq!(mode(&state.join(ASSET_BUILD_MANIFEST)) & 0o077, 0);
+    for (name, _) in pack.pso_files() {
+        assert_eq!(mode(&state.join(name)) & 0o077, 0);
+    }
     assert_eq!(
         mode(&state.join(cooked.manifest.boot().relative_url())) & 0o077,
         0
@@ -377,18 +445,13 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
-    let packs = export_web(
-        &two_scene_pack(b"first scene"),
-        &scene_ids(),
-        &[],
-        output.path(),
-        &mut || false,
-    )
-    .unwrap();
+    let pack = two_scene_pack(b"first scene");
+    let packs = export_web(&pack, &scene_ids(), &[], output.path(), &mut || false).unwrap();
     let report = packs.report(output.path());
     assert_eq!(report.manifest, output.path().join("assets.manifest"));
     let manifest_bytes = fs::read(&report.manifest).unwrap();
     assert_eq!(hex(&manifest_bytes), fixture["manifest"].as_str().unwrap());
+    assert_pso_files(output.path(), &pack);
     assert_eq!(report.packs, output.path().join("packs"));
     assert_eq!(report.bytes, manifest_bytes.len() as u64 + packs.bytes);
     assert!(!output.path().join(GAME_ARCHIVE).exists());

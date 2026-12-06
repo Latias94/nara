@@ -362,6 +362,12 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
+    renderer.material_requests.borrow_mut().capture(
+        &renderer.scene,
+        batches,
+        (graph.format(), samples),
+        csm.is_some() || atlas.is_some(),
+    );
     Ok(())
 }
 

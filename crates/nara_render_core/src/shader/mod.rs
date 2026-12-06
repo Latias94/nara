@@ -32,7 +32,9 @@ const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
     feature = "shader-wesl",
     any(unix, windows)
 ))]
-pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
+pub use self::import::{
+    lower_project_wesl, register_material_3d_wesl_importer, register_post_process_wesl_importer,
+};
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
 #[cfg(feature = "material")]

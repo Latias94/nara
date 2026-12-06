@@ -22,6 +22,7 @@ use nara_asset::{
 };
 use nara_core::AssetId;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
+use nara_render_core::material::{PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoManifestError};
 use nara_scene::authoring::prefab::PrefabError;
 use thiserror::Error;
 
@@ -90,6 +91,10 @@ impl ExportTarget {
 pub struct DeliveryReport {
     /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.manifest`.
     pub archive: PathBuf,
+    /// JSON description of logical render pipelines for the delivered products.
+    pub pso_manifest: PathBuf,
+    /// Cooked logical render pipelines for runtime prewarming.
+    pub pso_manifest_cooked: PathBuf,
     /// Segmented asset artifacts, present for Cook and Web export.
     pub segmented: Option<SegmentedDeliveryReport>,
     /// The native executable for a host export or `game_bg.wasm` for a web export.
@@ -130,6 +135,8 @@ pub struct PrecompressedWasm {
 pub enum DeliveryError {
     #[error(transparent)]
     AssetBuildManifest(#[from] AssetBuildManifestError),
+    #[error(transparent)]
+    PsoManifest(#[from] PsoManifestError),
     #[error("declare the stable entry scene IDs in [delivery] in nara.toml")]
     MissingDeliveryProfile,
     #[error(
@@ -149,7 +156,9 @@ pub enum DeliveryError {
     ExportInterrupted,
     #[error("the export directory already exists: {}", .0.display())]
     DestinationExists(PathBuf),
-    #[error("the exported game must have a filename distinct from {GAME_ARCHIVE}")]
+    #[error(
+        "the exported game must have a filename distinct from {GAME_ARCHIVE}, {PSO_MANIFEST}, and {PSO_MANIFEST_COOKED}"
+    )]
     InvalidExecutableName,
     #[error(
         "the active Rust toolchain is missing {target}. Run `rustup target add {target}` in the project directory",
@@ -293,7 +302,8 @@ impl DeliveryError {
     }
 }
 
-/// Bakes entry scenes and dependencies into `.nara/game.npak` and `.nara/assets.manifest` plus packs.
+/// Bakes entry scenes and dependencies into `.nara/game.npak`, `.nara/assets.manifest`, packs,
+/// `.nara/pso_manifest.json`, and `.nara/pso_manifest.npso`.
 /// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
 pub fn cook_project(
     project: &Path,
@@ -465,9 +475,13 @@ pub fn export_project_for_target_with_importers(
             let name = executable
                 .file_name()
                 .filter(|name| {
-                    !name
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(GAME_ARCHIVE.as_bytes())
+                    [GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED]
+                        .into_iter()
+                        .all(|reserved| {
+                            !name
+                                .as_encoded_bytes()
+                                .eq_ignore_ascii_case(reserved.as_bytes())
+                        })
                 })
                 .ok_or(DeliveryError::InvalidExecutableName)?;
             fs::copy(&executable, temporary.path().join(name))?;
@@ -495,6 +509,11 @@ pub fn export_project_for_target_with_importers(
     let (asset_file, bytes, segmented) = match target {
         ExportTarget::Host => {
             let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
+            for (name, bytes) in pack.pso_files() {
+                let mut file = fs::File::create_new(temporary.path().join(name))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
             (GAME_ARCHIVE, write_archive(&pack, &archive)?, None)
         }
         ExportTarget::Web => {

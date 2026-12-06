@@ -8,7 +8,7 @@ use nara_asset::{
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket,
     gpu::{
-        GpuContext, GraphPass, GraphTexture, RenderTargetView, WgpuImageOutput,
+        GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, WgpuImageOutput,
         WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
     },
 };
@@ -18,6 +18,7 @@ use super::{GpuFrameResources, create_sampled_texture};
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
     gpu: &'a GpuContext,
+    pub epoch: GpuEpoch,
     pub adapter: &'a wgpu::Adapter,
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
@@ -47,6 +48,7 @@ impl<'a> RenderPassContext<'a> {
     ) -> Self {
         Self {
             gpu,
+            epoch: gpu.epoch(),
             adapter: gpu.adapter(),
             device: gpu.device(),
             queue: gpu.queue(),

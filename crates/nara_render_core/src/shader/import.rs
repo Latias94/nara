@@ -2,7 +2,14 @@ use std::{collections::BTreeMap, io, str, sync::LazyLock};
 
 use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_LIB_EXTENSIONS,
+    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_3D_EXTENSIONS,
+    SHADER_3D_IMPORTER, SHADER_LIB_EXTENSIONS,
+};
+
+use crate::material::{
+    MATERIAL_3D_HOOK_ABI_VERSION, MAX_MATERIAL_3D_SOURCE_BYTES, Material3dOptions,
+    Material3dShaderAsset, MaterialLayoutTier, compile_material_3d, compile_material_3d_lowered,
+    material_3d_bases_fingerprint,
 };
 
 use super::{
@@ -44,11 +51,7 @@ impl AssetImporter for PostProcessWeslImporter {
         bytes: &[u8],
         context: &ImportContext<'_>,
     ) -> Result<ImportedBundle, ImportError> {
-        let wgsl = if context
-            .source_path()
-            .and_then(|path| path.as_str().rsplit_once('.'))
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wgsl"))
-        {
+        let wgsl = if is_wgsl(context) {
             let text = str::from_utf8(bytes).map_err(ImportError::adapter)?;
             context
                 .meta()
@@ -69,6 +72,89 @@ impl AssetImporter for PostProcessWeslImporter {
             Vec::new(),
         ))
     }
+}
+
+/// Registers the project importer for `.3d.wesl` and `.3d.wgsl` material hook products.
+pub fn register_material_3d_wesl_importer(
+    importers: &mut ImporterRegistry,
+) -> Result<(), ImportError> {
+    importers.register(Material3dShaderImporter)
+}
+
+struct Material3dShaderImporter;
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Material3dSettings {
+    features: BTreeMap<String, bool>,
+    tier: MaterialLayoutTier,
+    vertex_bounds_padding: f32,
+    uses_scene_color: bool,
+}
+
+impl AssetImporter for Material3dShaderImporter {
+    fn id(&self) -> &str {
+        SHADER_3D_IMPORTER
+    }
+
+    fn version(&self) -> &str {
+        static VERSION: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.{}.{}",
+                wesl_library_fingerprint(),
+                material_3d_bases_fingerprint(),
+            )
+        });
+        &VERSION
+    }
+
+    fn extensions(&self) -> &[&str] {
+        SHADER_3D_EXTENSIONS
+    }
+
+    fn source_limit(&self) -> usize {
+        MAX_MATERIAL_3D_SOURCE_BYTES
+    }
+
+    fn import(
+        &self,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+    ) -> Result<ImportedBundle, ImportError> {
+        let settings: Material3dSettings = settings_or_default(context)?;
+        let options = Material3dOptions {
+            tier: settings.tier,
+            vertex_bounds_padding: settings.vertex_bounds_padding,
+            uses_scene_color: settings.uses_scene_color,
+        };
+        let compiled = if is_wgsl(context) {
+            let text = str::from_utf8(bytes).map_err(ImportError::adapter)?;
+            compile_material_3d(text, None, options)
+        } else {
+            let lowered =
+                compile_with_features(bytes, context, &settings.features, |source, read| {
+                    lower_wesl_modules(source, read)
+                })?;
+            compile_material_3d_lowered(&lowered, None, options)
+        }
+        .map_err(ImportError::adapter)?;
+        let cooked = Material3dShaderAsset::from_compiled(compiled)
+            .encode_cooked()
+            .map_err(ImportError::adapter)?;
+        Ok(ImportedBundle::primary_only(
+            context.source_id(),
+            NpakEntryKind::Material3dShader,
+            cooked,
+            Vec::new(),
+        ))
+    }
+}
+
+fn is_wgsl(context: &ImportContext<'_>) -> bool {
+    context
+        .source_path()
+        .and_then(|path| path.as_str().rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wgsl"))
 }
 
 /// Lowers a project shader hook using its registered companion files and sidecar features.
@@ -95,20 +181,31 @@ fn compile_project_wesl<T>(
     context: &ImportContext<'_>,
     compile: impl FnOnce(WeslSource<'_>, &mut ReadModule<'_>) -> Result<T, WeslError>,
 ) -> Result<T, ImportError> {
+    let settings: WeslSettings = settings_or_default(context)?;
+    compile_with_features(bytes, context, &settings.features, compile)
+}
+
+fn settings_or_default<'a, T: Default + serde::Deserialize<'a>>(
+    context: &ImportContext<'a>,
+) -> Result<T, ImportError> {
+    if context.meta().settings::<()>().is_ok() {
+        Ok(T::default())
+    } else {
+        context.settings()
+    }
+}
+
+fn compile_with_features<T>(
+    bytes: &[u8],
+    context: &ImportContext<'_>,
+    features: &BTreeMap<String, bool>,
+    compile: impl FnOnce(WeslSource<'_>, &mut ReadModule<'_>) -> Result<T, WeslError>,
+) -> Result<T, ImportError> {
     let project = context
         .dependency_io()
         .ok_or(ImportError::NoProjectSource)?;
     let text = str::from_utf8(bytes).map_err(ImportError::adapter)?;
-    let settings = if context.meta().settings::<()>().is_ok() {
-        WeslSettings::default()
-    } else {
-        context
-            .meta()
-            .settings::<WeslSettings>()
-            .map_err(ImportError::adapter)?
-    };
-    let features: Vec<_> = settings
-        .features
+    let features: Vec<_> = features
         .iter()
         .map(|(name, &enabled)| (name.as_str(), enabled))
         .collect();

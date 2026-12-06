@@ -1,14 +1,14 @@
-use std::{ops::Range, sync::Arc};
+use std::{cell::RefCell, ops::Range, sync::Arc};
 
 use crate::{
-    BaseColorRenderImage, LodGroup3d, Material3d, MaterialLayoutTier, Mesh3d, MsaaSamples,
-    RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
+    BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, RenderFeature3d,
+    RenderFeature3dStage, RenderFeature3dView,
     material::MATERIAL_BIND_GROUP,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
-use nara_asset::Handle;
+use nara_asset::{AssetProductRef, Handle};
 use nara_ecs::{
-    EntityRef, World,
+    Entity, EntityRef, World,
     bevy_ecs::{
         change_detection::Tick,
         query::{QueryState, ReadOnlyQueryData},
@@ -18,9 +18,10 @@ use nara_ecs::{
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, ViewLoadOp, ViewportRect,
     gpu::{
-        GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderViewPass, ViewGraph,
-        WgpuRenderError, begin_color_pass, premultiplied_clear_color,
+        GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache, RenderPassContext,
+        RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
+    material::{Material3dShaderAsset, PsoManifest},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::GlobalTransform3d;
@@ -74,7 +75,8 @@ use lod::LodViews;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
-use pipeline::{DEPTH_FORMAT, MeshPipeline, Pipelines};
+use pipeline::{DEPTH_FORMAT, MaterialRequests, MeshPipeline, PassPipeline, Pipelines};
+pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
 use raster::{ColorBindings, ShadowFallback};
 use reflections::ReflectionBuffer;
 use scene::{Background, CapturedScene, Scene};
@@ -157,6 +159,8 @@ pub struct Gpu3dPass {
     upload_bytes: Vec<u8>,
     uploaded: Option<FrameData>,
     gpu: Option<DeviceData>,
+    pipeline_cache: Option<PersistentPipelineCache>,
+    material_requests: RefCell<MaterialRequests>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
     after_transparent: Vec<Box<dyn RenderFeature3d>>,
 }
@@ -236,6 +240,80 @@ impl TargetCaptures {
 }
 
 impl Gpu3dPass {
+    /// Supplies the persistent driver cache used by subsequent pipeline creation on its device.
+    pub fn set_pipeline_cache(&mut self, cache: Option<PersistentPipelineCache>) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines.set_pipeline_cache(
+                cache
+                    .as_ref()
+                    .and_then(|cache| cache.pipeline_cache_for(&gpu.device))
+                    .cloned(),
+            );
+        }
+        self.pipeline_cache = cache;
+    }
+
+    /// Warms the same pipeline cache used to draw a view. Browser callers can poll pending
+    /// validation by calling again with the same manifest and target on later frames.
+    pub fn prewarm_pso_manifest<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        manifest: &PsoManifest,
+        target: &PsoPrewarmTarget,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+        let frame = self.frame;
+        let gpu = self.device_data(device);
+        Ok(gpu
+            .pipelines
+            .prewarm(manifest, target, resolve_shader, frame))
+    }
+
+    /// Derives a driver-cache fingerprint from the stock shaders and a cooked shader inventory.
+    #[must_use]
+    pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
+        use nara_render_core::shader::builtin::{
+            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
+        };
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(b"nara.pso.3d.v1");
+        for source in [
+            PBR,
+            PBR_FALLBACK_FULL,
+            PBR_FALLBACK_LEAN,
+            PBR_FALLBACK_UNLIT,
+        ] {
+            fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
+        }
+        for digest in manifest
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.shader_digest)
+        {
+            fingerprint.update(&digest);
+        }
+        fingerprint.finalize()
+    }
+
+    /// Returns the validation rejection for the latest requested material generation of an entity.
+    #[must_use]
+    pub fn material_pipeline_error(&self, entity: Entity) -> Option<&WgpuRenderError> {
+        self.gpu.as_ref()?.pipelines.rejection(entity)
+    }
+
+    fn device_data(&mut self, device: &wgpu::Device) -> &mut DeviceData {
+        if self.gpu.as_ref().is_some_and(|gpu| gpu.device != *device) {
+            self.clear_caches();
+        }
+        let cache = self
+            .pipeline_cache
+            .as_ref()
+            .and_then(|cache| cache.pipeline_cache_for(device))
+            .cloned();
+        self.gpu
+            .get_or_insert_with(|| DeviceData::new(device, cache))
+    }
+
     /// Adds a feature in registration order within its stage, for every 3D view.
     /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
     /// after `Render3dPlugin` registers it. A custom host can configure its pass before registration.
@@ -323,6 +401,7 @@ impl RenderViewPass for Gpu3dPass {
     ) {
         #[cfg(feature = "interaction")]
         self.mesh_presentation.set_enabled(world);
+        *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
         self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
@@ -350,7 +429,13 @@ impl RenderViewPass for Gpu3dPass {
             if let Some(gpu) = &mut self.gpu {
                 gpu.instances = InstanceBuffer::default();
                 gpu.clear_instance_bindings();
+                gpu.pipelines.clear_material_groups();
             }
+        }
+        self.scene.instances.last_good.clear();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.pipelines
+                .capture_last_good(world, &mut self.scene.instances.last_good);
         }
         self.scene.instances.begin_extraction();
     }
@@ -380,6 +465,7 @@ impl RenderViewPass for Gpu3dPass {
         #[cfg(feature = "interaction")]
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
+        *self.material_requests.get_mut() = MaterialRequests::default();
         self.uploaded = None;
         self.vfx.abort_frame();
         if let Some(gpu) = &mut self.gpu {
@@ -461,11 +547,9 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.device != *context.device)
-        {
+        if self.gpu.as_ref().is_some_and(|gpu| {
+            gpu.device != *context.device || gpu.epoch.is_some_and(|epoch| epoch != context.epoch)
+        }) {
             self.gpu = None;
             self.uploaded = None;
             self.clear_feature_caches();
@@ -532,9 +616,15 @@ impl RenderViewPass for Gpu3dPass {
             );
         }
         let decals = schedule::has_decals(self, batches);
+        let cache = self
+            .pipeline_cache
+            .as_ref()
+            .and_then(|cache| cache.pipeline_cache_for(context.device))
+            .cloned();
         let gpu = self
             .gpu
-            .get_or_insert_with(|| DeviceData::new(context.device));
+            .get_or_insert_with(|| DeviceData::new(context.device, cache));
+        gpu.epoch = Some(context.epoch);
 
         match step {
             schedule::GTAO | schedule::GTAO_BLUR => {
@@ -634,6 +724,9 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         if self.uploaded.is_none() {
+            let requests = std::mem::take(self.material_requests.get_mut());
+            gpu.pipelines
+                .select_groups(requests, context.epoch, self.frame);
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
                 context,
@@ -712,6 +805,8 @@ impl RenderViewPass for Gpu3dPass {
             self.mesh_presentation = presentation::MeshPresentation::default();
         }
         self.target_captures.clear();
+        *self.material_requests.get_mut() = MaterialRequests::default();
+        self.scene.instances.last_good.clear();
         self.gpu = None;
         self.uploaded = None;
         self.vfx.clear_caches();
@@ -792,6 +887,7 @@ fn validate_viewport(viewport: ViewportRect, extent: Extent2d) -> Result<(), Wgp
 }
 
 struct DeviceData {
+    epoch: Option<GpuEpoch>,
     device: wgpu::Device,
     pipelines: Pipelines,
     meshes: GpuMeshCache<MeshKey>,
@@ -811,10 +907,11 @@ struct DeviceData {
 }
 
 impl DeviceData {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
         Self {
+            epoch: None,
             device: device.clone(),
-            pipelines: Pipelines::new(device),
+            pipelines: Pipelines::new(device, pipeline_cache),
             meshes: GpuMeshCache::new(device, 1024),
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),
@@ -853,50 +950,30 @@ impl DeviceData {
         let frame = record.frame;
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
-        let key = MeshPipeline {
-            alpha: material.alpha,
-            dithered: draw.dithered,
-            double_sided: draw.double_sided,
-            reflected: draw.reflected,
-            topology: MeshPipeline::topology(draw.mesh.0.topology()),
-        };
-        let occluded = if matches!(pass, DrawPass::Outline(_)) {
-            scene.outline(index).ok_or(WgpuRenderError::InvalidTarget(
-                "3D outline draw requires a marker",
-            ))?
-        } else {
-            false
-        };
-        let tier = material.tier();
-        let custom = material
-            .custom
-            .as_ref()
-            .filter(|material| pass.uses_hooks(material, key.alpha));
-        let custom_layout = if let Some(material) = custom {
-            self.pipelines
-                .custom_layout(context.device, material.resource_layout(), frame)?
-        } else {
-            None
-        };
-        let custom_group = custom
-            .zip(custom_layout.as_ref())
+        let key = MeshPipeline::for_draw(draw, material.alpha);
+        let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
+        let kind = PassPipeline::new(pass, key, occluded, draw.after_opaque(key.alpha));
+        let prepared = self.pipelines.draw(
+            kind,
+            draw.entity,
+            (material.tier(), material.custom.is_some()),
+            frame,
+        )?;
+        let tier = prepared.tier;
+        let custom_group = self
+            .pipelines
+            .selected_material(draw.entity)
+            .zip(prepared.layout.as_ref())
             .map(|(material, layout)| {
                 record.data.custom_group(
                     context,
                     &mut self.images,
-                    (draw.material, material),
+                    material,
                     (layout, scene_color),
                     frame,
                 )
             })
             .transpose()?;
-        let pipeline = self.pipelines.draw(
-            pass,
-            (key, occluded),
-            (tier, custom),
-            frame,
-            custom_layout.as_ref(),
-        )?;
         let textures = pass
             .uses_surface(key.alpha)
             .then(|| {
@@ -929,7 +1006,7 @@ impl DeviceData {
         Ok(DrawCommand {
             index,
             mesh,
-            pipeline,
+            pipeline: prepared.pipeline,
             textures,
             custom_group,
             unlit_view: matches!(pass, DrawPass::Scene(..))
@@ -1042,13 +1119,6 @@ impl DrawPass {
             Self::Depth(..) | Self::Shadow => alpha == Alpha::Mask,
             Self::Outline(..) => alpha != Alpha::Opaque,
         }
-    }
-
-    fn uses_hooks(self, material: &Material3d, alpha: Alpha) -> bool {
-        let hooks = material.shader().hooks();
-        matches!(self, Self::Scene(..))
-            || hooks.vertex_displace
-            || hooks.surface_override && self.uses_surface(alpha)
     }
 }
 

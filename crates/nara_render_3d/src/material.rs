@@ -19,9 +19,10 @@ pub(crate) use resources::{CustomResource, binding_kind_name};
 pub use nara_render_core::material::__macro_support;
 pub use nara_render_core::material::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
-    Material3dResourceError, Material3dResourceLayout, MaterialDeclarationError,
-    MaterialLayoutTier, MaterialParameterKind, MaterialParameterLayout, MaterialParameterValue,
-    MaterialParameterValues, MaterialParameters, MaterialUniformField, Vec2, Vec3, Vec4,
+    Material3dResourceError, Material3dResourceLayout, Material3dShaderAsset,
+    MaterialDeclarationError, MaterialLayoutTier, MaterialParameterKind, MaterialParameterLayout,
+    MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
+    Vec2, Vec3, Vec4,
 };
 
 pub(crate) const MATERIAL_BIND_GROUP: u32 = 3;
@@ -122,6 +123,55 @@ impl Material3d {
         Self::from_parameters_with(parameters, |layout| {
             compile_material_3d_wesl(source, Some(layout), options, read_import)
         })
+    }
+
+    /// Instantiates an admitted NM3S shader. Supply any declared custom bindings before drawing.
+    #[must_use]
+    pub fn from_cooked(asset: &Material3dShaderAsset) -> Self {
+        Self::new(asset.compiled().clone(), None)
+    }
+
+    /// Instantiates a cooked shader using a Rust parameter layout matching its reflected uniform.
+    pub fn from_cooked_parameters<T: MaterialParameters>(
+        asset: &Material3dShaderAsset,
+        parameters: &T,
+    ) -> Result<Self, Material3dShaderError> {
+        let reflected = Self::cooked_layout(asset)?;
+        let layout = Arc::new(T::parameter_layout()?);
+        // Authored WGSL has no Rust semantic IDs. Its actual binding interface must still
+        // match every name, type and byte offset of the typed layout.
+        if reflected.byte_size() != layout.byte_size()
+            || reflected.fields().len() != layout.fields().len()
+            || !reflected
+                .fields()
+                .iter()
+                .zip(layout.fields())
+                .all(|(a, b)| (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset()))
+        {
+            return Err(Material3dShaderError::ParameterLayout);
+        }
+        let uniform = MaterialUniform::from_typed(layout, parameters)?;
+        Ok(Self::new(asset.compiled().clone(), Some(Arc::new(uniform))))
+    }
+
+    /// Instantiates a cooked shader with parameter values keyed by its reflected field IDs.
+    pub fn from_cooked_with_values(
+        asset: &Material3dShaderAsset,
+        values: MaterialParameterValues,
+    ) -> Result<Self, Material3dShaderError> {
+        let uniform = MaterialUniform::new(Self::cooked_layout(asset)?, values)?;
+        Ok(Self::new(asset.compiled().clone(), Some(Arc::new(uniform))))
+    }
+
+    fn cooked_layout(
+        asset: &Material3dShaderAsset,
+    ) -> Result<Arc<MaterialParameterLayout>, Material3dShaderError> {
+        asset
+            .compiled()
+            .parameter_layout()
+            .cloned()
+            .map(Arc::new)
+            .ok_or(Material3dShaderError::MissingParameters)
     }
 
     fn from_parameters_with<T: MaterialParameters>(
