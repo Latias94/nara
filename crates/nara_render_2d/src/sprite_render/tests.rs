@@ -25,6 +25,7 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 
 mod gameplay;
 mod material;
+mod parallax;
 mod visibility;
 mod visual;
 
@@ -143,6 +144,10 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             world_z: 0.0,
             sort_key: 0,
             world_sort_y: 0.0,
+            tracks_world_sort_y: false,
+            center_from_entity: None,
+            sort_y_from_entity: None,
+            pickable: false,
             trail_end: None,
         });
     app.world_mut()
@@ -1090,6 +1095,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             image: None,
             material_extension: None,
             tile_chunk: None,
+            pickable: false,
         },
         QueuedSpriteItem {
             entity: Entity::from_raw_u32(2).unwrap(),
@@ -1108,6 +1114,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             image: None,
             material_extension: None,
             tile_chunk: None,
+            pickable: false,
         },
         QueuedSpriteItem {
             entity: Entity::from_raw_u32(3).unwrap(),
@@ -1126,6 +1133,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             image: None,
             material_extension: None,
             tile_chunk: None,
+            pickable: false,
         },
         QueuedSpriteItem {
             entity: Entity::from_raw_u32(4).unwrap(),
@@ -1144,6 +1152,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             image: None,
             material_extension: None,
             tile_chunk: None,
+            pickable: false,
         },
     ];
 
@@ -1674,6 +1683,12 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                     world_z: 0.0,
                     sort_key: map_index as i32 - 2,
                     world_sort_y: affine.transform_point2(center + Vec2::new(1.0, -2.0)).y,
+                    tracks_world_sort_y: true,
+                    center_from_entity: Some(affine.transform_vector2(center)),
+                    sort_y_from_entity: Some(
+                        affine.transform_vector2(center + Vec2::new(1.0, -2.0)).y,
+                    ),
+                    pickable: false,
                     trail_end: None,
                 });
             }
@@ -1786,6 +1801,10 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         world_z: 0.0,
         sort_key: 0,
         world_sort_y: 0.0,
+        tracks_world_sort_y: false,
+        center_from_entity: None,
+        sort_y_from_entity: None,
+        pickable: false,
         trail_end: None,
     }
 }
@@ -1808,6 +1827,7 @@ fn queued_item(entity_index: u32) -> QueuedSpriteItem {
         image: None,
         material_extension: None,
         tile_chunk: None,
+        pickable: false,
     }
 }
 

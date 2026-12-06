@@ -5,12 +5,12 @@ use nara_app::{
 };
 use nara_core::Mat3;
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, IntoSystem, Local, Query, Res, ResMut, Resource, SystemParam,
+    Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, SystemParam,
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
     ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewMapping2d, WorldCanvas,
-    runtime_integration::RenderExtractSet,
+    runtime_integration::{RenderExtractSet, ViewEntityTransform2d},
     view::{AdditionalViews, resolve_viewport},
 };
 use nara_render_data::RenderLayers;
@@ -19,7 +19,7 @@ use nara_scene::spatial::{
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera2d, CameraIdentity, CameraRigExtraction, parallax};
+use super::{Camera2d, CameraIdentity, CameraRigExtraction};
 
 pub const CAMERA_2D_PLUGIN_ID: PluginId = PluginId::new("nara.camera-2d");
 
@@ -43,17 +43,14 @@ impl Plugin for Camera2dPlugin {
             }
         })?;
         super::register_rig_requirements(app)?;
+        app.insert_resource(ViewEntityTransform2d(super::parallax::entity_transform))?;
         app.init_resource::<AdditionalViews>()?
             .init_resource::<CameraLayers2d>()?
             .add_systems(
                 CoreStage::Extract,
                 (
                     propagate_spatial.before(RenderExtractSet::AdditionalViews),
-                    (
-                        super::ensure_rig_state,
-                        extract_views,
-                        parallax::apply.pipe(parallax::publish),
-                    )
+                    (super::ensure_rig_state, extract_views)
                         .chain()
                         .in_set(RenderExtractSet::AdditionalViews)
                         .after(RenderExtractSet::Camera3d),
@@ -75,7 +72,6 @@ impl Plugin for Camera2dPlugin {
 #[derive(Default, Resource)]
 pub(crate) struct CameraLayers2d(HashMap<RenderViewId, RenderLayers>);
 
-#[cfg(feature = "sprites")]
 impl CameraLayers2d {
     pub(crate) fn for_view(
         captured: Option<&Self>,

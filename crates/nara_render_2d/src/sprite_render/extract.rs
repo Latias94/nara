@@ -19,7 +19,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
-use nara_render_data::RenderLayers;
+use nara_render_data::{Pickable2d, RenderLayers};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use crate::sprite_render::{
@@ -47,6 +47,7 @@ pub(crate) struct SpriteSource {
     visibility: Option<&'static InheritedVisibility>,
     layers: Option<&'static RenderLayers>,
     unlit: Has<Unlit2d>,
+    pickable: Has<Pickable2d>,
 }
 
 type SpriteSources<'w, 's> = Query<
@@ -161,6 +162,7 @@ pub(crate) fn extract_sprites(
             visibility,
             layers,
             unlit,
+            pickable,
             ..
         }) = sources.get(entity)
         else {
@@ -193,6 +195,7 @@ pub(crate) fn extract_sprites(
         if let Some(sprite) = sprite {
             let source_order = scratch.sprites.len() as u64;
             let mut extracted = extract_sprite(entity, sprite, global, style, source_order);
+            extracted.pickable = pickable;
             extracted.material_extension = material.clone();
             if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
                 && let Some(image) = sprite
@@ -307,6 +310,10 @@ fn extract_particles(
             world_z: particle.world_z,
             sort_key: particle.sort_key,
             world_sort_y: 0.0,
+            tracks_world_sort_y: false,
+            center_from_entity: None,
+            sort_y_from_entity: None,
+            pickable: false,
             trail_end: None,
         });
     }
@@ -341,6 +348,10 @@ fn extract_trail(
             world_z: global.z(),
             sort_key: 0,
             world_sort_y: 0.0,
+            tracks_world_sort_y: false,
+            center_from_entity: None,
+            sort_y_from_entity: None,
+            pickable: false,
             trail_end: Some(end),
         });
         scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
@@ -385,6 +396,12 @@ fn extract_sprite(
         world_z: global.z(),
         sort_key: sprite.sort_key,
         world_sort_y: sprite.world_sort_y(global),
+        tracks_world_sort_y: sprite.y_sort_anchor.is_some(),
+        center_from_entity: Some(affine.transform_vector2(local_center)),
+        sort_y_from_entity: sprite
+            .y_sort_anchor
+            .map(|anchor| affine.transform_vector2(anchor).y),
+        pickable: false,
         trail_end: None,
     }
 }
@@ -435,7 +452,11 @@ fn extract_slices(
             let mut quad = sprite.clone();
             quad.source_order = extracted.len() as u64;
             quad.texture_region = TextureUvRect::new(start, end - start);
-            quad.world_center = row_center + sprite.world_x_axis * ((left + right) * 0.5);
+            let column_offset = sprite.world_x_axis * ((left + right) * 0.5);
+            quad.world_center = row_center + column_offset;
+            quad.center_from_entity = sprite.center_from_entity.map(|center| {
+                center - sprite.world_y_axis * ((top + bottom) * 0.5) + column_offset
+            });
             quad.world_x_axis *= (right - left) * 0.5;
             quad.world_y_axis = world_y_axis;
             extracted.push(quad);
@@ -589,6 +610,13 @@ impl<'a> TilemapExtractionContext<'a> {
             world_sort_y: self.tilemap.y_sort_anchor.map_or(0.0, |anchor| {
                 self.affine.transform_point2(local_center + anchor).y
             }),
+            tracks_world_sort_y: self.tilemap.y_sort_anchor.is_some(),
+            center_from_entity: Some(self.affine.transform_vector2(local_center)),
+            sort_y_from_entity: self
+                .tilemap
+                .y_sort_anchor
+                .map(|anchor| self.affine.transform_vector2(local_center + anchor).y),
+            pickable: false,
             trail_end: None,
         })
     }

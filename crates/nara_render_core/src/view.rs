@@ -1,8 +1,8 @@
 use std::marker::PhantomData;
 
-use nara_core::{Color, Mat3, Mat4, Ray3d, Vec2, Vec3};
+use nara_core::{Affine2, Color, Mat3, Mat4, Ray3d, Vec2, Vec3};
 use nara_ecs::{
-    Component, Entity, Mut, Resource, SystemSet,
+    Component, Entity, Mut, Resource, SystemSet, World,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_window::{Window, WindowId};
@@ -11,6 +11,11 @@ use crate::{
     CapturedRenderTime, Extent2d, RenderImageTargets, RenderTarget, RenderViewId, ViewportRect,
     WorldCanvas,
 };
+
+/// Resolves entity-local geometry into the world coordinates presented by a 2D view.
+/// The 2D renderer provides this hook for passes that draw entity-attached geometry.
+#[derive(Resource)]
+pub struct ViewEntityTransform2d(pub fn(&World, Entity, &ExtractedView) -> Option<Affine2>);
 
 /// Schedule order for renderers that contribute views and systems that consume completed views.
 /// Write shared view inputs before [`Self::AdditionalViews`] so producers and the frame host
@@ -232,6 +237,7 @@ pub struct ViewMapping3d {
     world_to_clip: Mat4,
     clip_to_world: Mat4,
     world_to_view_normal: Option<Mat3>,
+    camera_world_position: Option<Vec3>,
 }
 
 impl ViewMapping3d {
@@ -246,6 +252,7 @@ impl ViewMapping3d {
             world_to_clip,
             clip_to_world,
             world_to_view_normal: None,
+            camera_world_position: None,
         })
     }
 
@@ -258,7 +265,14 @@ impl ViewMapping3d {
         }
         let mut mapping = Self::new(projection * world_from_camera.inverse())?;
         mapping.world_to_view_normal = Some(Mat3::from_mat4(world_from_camera).transpose());
+        mapping.camera_world_position = Some(world_from_camera.w_axis.truncate());
         Some(mapping)
+    }
+
+    /// The world-space origin of the captured camera affine, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn camera_world_position(self) -> Option<Vec3> {
+        self.camera_world_position
     }
 
     /// The inverse transpose of the world-to-view linear transform, when the mapping

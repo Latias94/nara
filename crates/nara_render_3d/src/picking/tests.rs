@@ -6,8 +6,8 @@ use nara_core::{Mat4, Vec3};
 use nara_ecs::bevy_ecs::message::Messages;
 use nara_input::{InputEdge, InputPlugin, InputWindowId};
 use nara_render_core::{
-    Color, ExtractedView, ExtractedViews, RenderTarget, ViewLoadOp, ViewMapping3d, ViewportRect,
-    WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
+    Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, ViewLoadOp,
+    ViewMapping3d, ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
@@ -22,6 +22,7 @@ struct Fixture {
     mesh: Entity,
     camera: Entity,
     view: RenderViewId,
+    presentation: RenderPresentationStamp,
 }
 
 impl Fixture {
@@ -92,6 +93,7 @@ impl Fixture {
             mesh,
             camera,
             view,
+            presentation: packet.presentation_stamp(),
         }
     }
 
@@ -99,7 +101,7 @@ impl Fixture {
         PresentedDepthPanels::publish(
             self.app.world_mut().unwrap(),
             WindowId::PRIMARY,
-            1,
+            self.presentation,
             [self.view],
         );
     }
@@ -339,17 +341,33 @@ fn panel_registrations_are_scoped_to_a_presented_window_frame_and_view() {
     let primary = WindowId::PRIMARY;
     let other = WindowId::new(7);
     let view = fixture.view;
+    let stamp = fixture.presentation;
     let world = fixture.app.world_mut().unwrap();
-    PresentedDepthPanels::publish(world, other, 1, [view]);
-    for (frame, registered, expected) in [
-        (1, view.subview(2), None),
-        (2, view, None),
-        (1, view, Some(0.25)),
+    PresentedDepthPanels::publish(world, other, stamp, [view]);
+    for (presentation, registered, expected) in [
+        (stamp, view.subview(2), None),
+        (
+            RenderPresentationStamp {
+                frame_index: 2,
+                ..stamp
+            },
+            view,
+            None,
+        ),
+        (
+            RenderPresentationStamp {
+                source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                ..stamp
+            },
+            view,
+            None,
+        ),
+        (stamp, view, Some(0.25)),
     ] {
         PresentedDepthPanels::publish(
             fixture.app.world_mut().unwrap(),
             primary,
-            frame,
+            presentation,
             [registered],
         );
         fixture.send(true, [pointer_move(CENTER)]);
@@ -360,17 +378,17 @@ fn panel_registrations_are_scoped_to_a_presented_window_frame_and_view() {
         assert_eq!(fixture.hits().occluder_distance(0), expected);
     }
     let world = fixture.app.world_mut().unwrap();
-    PresentedDepthPanels::publish(world, primary, 1, []);
+    PresentedDepthPanels::publish(world, primary, stamp, []);
     assert!(
         world
             .resource::<PresentedDepthPanels>()
-            .contains(other, 1, view)
+            .contains(other, stamp, view)
     );
     PresentedDepthPanels::clear(world, other);
     assert!(
         !world
             .resource::<PresentedDepthPanels>()
-            .contains(other, 1, view)
+            .contains(other, stamp, view)
     );
     fixture.send(true, [pointer_move(CENTER)]);
     assert_eq!(fixture.hits().occluder_distance(0), None);
@@ -474,8 +492,7 @@ fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
 }
 
 #[test]
-fn picking_and_panel_occlusion_respect_camera_render_layers_and_lod_culling() {
-    use crate::lod::LodCulled3d;
+fn picking_and_panel_occlusion_respect_camera_render_layers() {
     use nara_render_data::RenderLayers;
 
     let mut fixture = Fixture::new();
@@ -492,13 +509,40 @@ fn picking_and_panel_occlusion_respect_camera_render_layers_and_lod_culling() {
     assert_eq!(fixture.hits().get(0).unwrap().1, None);
     assert_eq!(fixture.hits().occluder_distance(0), None);
 
-    // Put mesh back on layer 0 but mark it LodCulled3d: still neither picked nor occluding.
     fixture
         .app
         .world_mut()
         .unwrap()
         .entity_mut(fixture.mesh)
-        .insert((RenderLayers::layer(0), LodCulled3d));
+        .insert(RenderLayers::layer(0));
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(
+        fixture.hits().get(0).unwrap().1.unwrap().entity,
+        fixture.mesh
+    );
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.25));
+}
+
+#[test]
+fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(
+        fixture.hits().get(0).unwrap().1.unwrap().entity,
+        fixture.mesh
+    );
+    let world = fixture.app.world_mut().unwrap();
+    world.entity_mut(fixture.mesh).insert(crate::LodGroup3d {
+        levels: vec![crate::LodLevel3d {
+            max_distance: Some(0.1),
+            mesh: nara_asset::AssetProductRef::primary(
+                "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
+            ),
+            material: None,
+        }],
+        ..Default::default()
+    });
     fixture.send(true, [pointer_move(CENTER)]);
     assert_eq!(fixture.hits().get(0).unwrap().1, None);
     assert_eq!(fixture.hits().occluder_distance(0), None);

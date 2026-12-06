@@ -57,8 +57,11 @@ fn clip_culling_retains_f32_vertex_cancellation_inside_an_exactly_offscreen_boun
         Vec2::new(6.0, 0.5),
         Vec2::new(67_108_856.0, 0.0),
     );
-    let projected =
-        crate::sprite_render::queue::project_sprite(clip_view().mapping_2d().unwrap(), &sprite);
+    let projected = crate::sprite_render::queue::project_sprite(
+        clip_view().mapping_2d().unwrap(),
+        &sprite,
+        None,
+    );
     let exact_left = f64::from(projected.center.x)
         - f64::from(projected.x_axis.x).abs()
         - f64::from(projected.y_axis.x).abs();

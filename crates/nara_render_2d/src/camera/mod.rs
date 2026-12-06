@@ -3,10 +3,9 @@
 #[cfg(feature = "camera-scene")]
 mod authored;
 mod extract;
-mod parallax;
+pub(crate) mod parallax;
 #[cfg(feature = "camera-scene")]
 pub use authored::CameraSourceHydrationSet;
-#[cfg(feature = "sprites")]
 pub(crate) use extract::CameraLayers2d;
 pub use extract::{CAMERA_2D_PLUGIN_ID, Camera2dPlugin};
 pub use nara_render_data::{CameraBounds2d, CameraRig2d, CameraShake2d, ParallaxLayer2d};

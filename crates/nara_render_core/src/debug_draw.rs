@@ -12,7 +12,7 @@ mod projection;
 mod tests;
 
 use nara_core::{Aabb3d, Color, Ray3d, Vec2, Vec3};
-use nara_ecs::Resource;
+use nara_ecs::{Entity, Resource};
 
 use crate::ViewMapping3d;
 
@@ -39,6 +39,7 @@ const BOX_EDGES: [[usize; 2]; 12] = [
 struct Line<Point> {
     points: [Point; 2],
     color: [f32; 4],
+    entity: Option<Entity>,
 }
 
 /// World-space outlines for 2D views. Colors are linear sRGB with straight alpha.
@@ -77,6 +78,16 @@ impl DebugDraw2d {
     }
 
     pub fn line(&mut self, from: Vec2, to: Vec2, color: Color) {
+        self.line_in_space(None, from, to, color);
+    }
+
+    /// Draws a line in an entity's local space using its per-view presentation transform.
+    /// Requires the 2D renderer's entity transform hook.
+    pub fn line_attached(&mut self, entity: Entity, from: Vec2, to: Vec2, color: Color) {
+        self.line_in_space(Some(entity), from, to, color);
+    }
+
+    fn line_in_space(&mut self, entity: Option<Entity>, from: Vec2, to: Vec2, color: Color) {
         if from.is_finite() && to.is_finite() {
             append_lines(
                 &mut self.lines,
@@ -84,6 +95,7 @@ impl DebugDraw2d {
                 &[from, to],
                 &[[0, 1]],
                 color,
+                entity,
             );
         }
     }
@@ -117,6 +129,7 @@ impl DebugDraw2d {
                 &corners,
                 &RECT_EDGES,
                 color,
+                None,
             );
         }
     }
@@ -165,6 +178,7 @@ impl DebugDraw3d {
                 &[from, to],
                 &[[0, 1]],
                 color,
+                None,
             );
         }
     }
@@ -197,7 +211,14 @@ impl DebugDraw3d {
     /// Connects two loops of four perimeter corners and joins corresponding corners.
     pub fn box_outline(&mut self, corners: [Vec3; 8], color: Color) {
         if corners.into_iter().all(Vec3::is_finite) {
-            append_lines(&mut self.lines, self.max_lines, &corners, &BOX_EDGES, color);
+            append_lines(
+                &mut self.lines,
+                self.max_lines,
+                &corners,
+                &BOX_EDGES,
+                color,
+                None,
+            );
         }
     }
 
@@ -244,6 +265,7 @@ fn append_lines<Point: Copy + PartialEq>(
     corners: &[Point],
     edges: &[[usize; 2]],
     color: Color,
+    entity: Option<Entity>,
 ) {
     let remaining = max_lines.saturating_sub(lines.len());
     if remaining == 0
@@ -263,7 +285,11 @@ fn append_lines<Point: Copy + PartialEq>(
     ];
     let segments = edges.iter().filter_map(|&[from, to]| {
         let points = [corners[from], corners[to]];
-        (points[0] != points[1]).then_some(Line { points, color })
+        (points[0] != points[1]).then_some(Line {
+            points,
+            color,
+            entity,
+        })
     });
     lines.extend(segments.take(remaining));
 }

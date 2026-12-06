@@ -19,6 +19,7 @@ use nara_render_core::{
 
 use super::*;
 
+mod parallax;
 mod visual;
 
 const RED: [u8; 4] = [255, 0, 0, 255];

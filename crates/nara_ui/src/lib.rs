@@ -62,4 +62,5 @@ pub use {
         SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSounds,
         WORLD_UI_PASS,
     },
+    surface::WorldUiPresentation,
 };

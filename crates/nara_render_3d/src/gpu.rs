@@ -1,7 +1,7 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    BaseColorRenderImage, Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage,
+    BaseColorRenderImage, LodGroup3d, Mesh3d, MsaaSamples, RenderFeature3d, RenderFeature3dStage,
     RenderFeature3dView,
     material::MATERIAL_BIND_GROUP,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
@@ -42,6 +42,7 @@ mod ibl;
 mod instances;
 mod lighting;
 mod local_shadows;
+mod lod;
 mod material;
 mod mesh;
 mod morph;
@@ -49,6 +50,8 @@ mod msaa;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod outline_render_tests;
 mod pipeline;
+#[cfg(feature = "interaction")]
+pub(crate) mod presentation;
 mod raster;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod readback;
@@ -67,6 +70,7 @@ use decals::{DecalScene, DecalTargets, GpuDecals};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
 use gtao::GtaoPipelines;
 use ibl::IblCache;
+use lod::LodViews;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
 use msaa::MsaaPipelines;
@@ -137,7 +141,10 @@ impl Render3dShared {
 pub struct Gpu3dPass {
     frame: u64,
     extraction_started: bool,
-    frame_images: CachedQuery<(&'static Mesh3d, &'static BaseColorRenderImage)>,
+    frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
+    lod_views: LodViews,
+    #[cfg(feature = "interaction")]
+    lod_presentation: presentation::LodPresentation,
     target_captures: TargetCaptures,
     scene: Scene,
     vfx_scene: VfxScene,
@@ -263,7 +270,7 @@ impl Gpu3dPass {
                 return;
             }
         }
-        self.scene.capture(world, frame, outlines);
+        self.scene.capture(world, frame, outlines, &self.lod_views);
         if self.scene.instances.draws.is_empty()
             && let Some(gpu) = &mut self.gpu
             && gpu.instances.release_resident()
@@ -308,7 +315,17 @@ impl Gpu3dPass {
 }
 
 impl RenderViewPass for Gpu3dPass {
-    fn begin_frame_extraction(&mut self, world: &World, has_views: bool) {
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.set_enabled(world);
+        self.lod_views.capture(world, frames, complete);
+        self.scene.instances.lods.prune(world, &self.lod_views);
+        let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
         self.target_captures.clear();
         if self
@@ -317,7 +334,13 @@ impl RenderViewPass for Gpu3dPass {
             .world()
             .is_some_and(|previous| !has_views || previous != world.id())
         {
+            let instances = if self.scene.instances.world() == Some(world.id()) {
+                self.scene.instances.take_history()
+            } else {
+                Default::default()
+            };
             self.scene = Scene::default();
+            self.scene.instances = instances;
             self.draws = ViewDraws::default();
             self.target_captures = TargetCaptures::default();
             self.vfx_scene = VfxScene::default();
@@ -335,9 +358,12 @@ impl RenderViewPass for Gpu3dPass {
     fn begin_frame(&mut self) {
         if !std::mem::take(&mut self.extraction_started) {
             self.target_captures.clear();
+            self.lod_views.clear();
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.abort_recording();
         self.uploaded = None;
         self.vfx.begin_frame(self.frame);
         if let Some(gpu) = &mut self.gpu {
@@ -350,6 +376,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn abort_frame(&mut self) {
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.abort_recording();
         self.target_captures.clear();
         self.uploaded = None;
         self.vfx.abort_frame();
@@ -390,7 +418,11 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(&'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        if self.frame_images.iter(world).next().is_none() {
+        if !self
+            .frame_images
+            .iter(world)
+            .any(|(entity, _)| entity.contains::<Mesh3d>() || entity.contains::<LodGroup3d>())
+        {
             return Ok(());
         }
         let stamp = (world.id(), world.read_change_tick());
@@ -633,7 +665,15 @@ impl RenderViewPass for Gpu3dPass {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
             }
             schedule::OPAQUE => {
-                gpu.record_opaque(context, record, pass, feature_view, &mut self.after_opaque)
+                gpu.record_opaque(context, record, pass, feature_view, &mut self.after_opaque)?;
+                #[cfg(feature = "interaction")]
+                self.lod_presentation.record(
+                    context.frame,
+                    view.id,
+                    &self.scene.instances,
+                    batches.mesh_slots(&self.draws.instances),
+                );
+                Ok(())
             }
             schedule::TRANSPARENT => {
                 let vfx = self.vfx.prepare(
@@ -650,13 +690,58 @@ impl RenderViewPass for Gpu3dPass {
         }
     }
 
+    fn presentation_hook(
+        &mut self,
+    ) -> Option<&mut dyn nara_render_core::gpu::RenderPresentationHook> {
+        Some(self)
+    }
+
     fn clear_caches(&mut self) {
+        #[cfg(feature = "interaction")]
+        {
+            self.lod_presentation = presentation::LodPresentation::default();
+        }
         self.target_captures.clear();
         self.gpu = None;
         self.uploaded = None;
         self.vfx.clear_caches();
         self.decals.clear_caches();
         self.clear_feature_caches();
+    }
+}
+
+impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
+    fn on_window_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.window_submitted(_world, _frame);
+    }
+
+    fn on_presented(
+        &mut self,
+        _world: &mut World,
+        _frame: &RenderFramePacket,
+    ) -> Result<(), WgpuRenderError> {
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.present_window(_world, _frame);
+        Ok(())
+    }
+
+    fn on_image_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.submit_image(_world, _frame);
+    }
+
+    fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
+        let target = nara_render_core::RenderTarget::Window(window);
+        self.scene.instances.lods.retire_target(target);
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.invalidate(_world, target);
+    }
+
+    fn on_surface_detached(&mut self, _world: &mut World) {
+        self.scene.instances.lods.clear_history();
+        #[cfg(feature = "interaction")]
+        self.lod_presentation.detach(_world);
     }
 }
 
@@ -736,6 +821,7 @@ impl DeviceData {
         let material = scene.instances.materials.get(draw.material);
         let key = MeshPipeline {
             alpha: material.alpha,
+            dithered: draw.dithered,
             double_sided: draw.double_sided,
             reflected: draw.reflected,
             topology: MeshPipeline::topology(draw.mesh.0.topology()),
@@ -746,8 +832,7 @@ impl DeviceData {
                     .mesh(key, format, samples, frame, material.custom.as_ref())?
             }
             DrawPass::Wireframe(format, samples) => {
-                self.pipelines
-                    .wireframe(key.topology, format, samples, frame)?
+                self.pipelines.wireframe(key, format, samples, frame)?
             }
             DrawPass::Depth(samples, biased) => {
                 self.pipelines.depth(key, samples, biased, frame)?
@@ -1025,7 +1110,7 @@ mod tests {
         let world = World::new();
         for frame in [&consumer, &producer] {
             assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
-            scene.capture(&world, frame, false);
+            scene.capture(&world, frame, false, &LodViews::default());
             draws.prepare(&scene, frame);
         }
         for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {

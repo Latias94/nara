@@ -164,7 +164,7 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
 }
 
 #[test]
-fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
+fn parallax_preserves_authored_transforms_when_the_active_camera_changes() {
     let mut app = app(true);
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform2d::from_xy(10.0, 20.0)).id();
@@ -175,19 +175,26 @@ fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
             CameraTarget2d(target),
         ))
         .id();
-    world.spawn((
-        Camera2d::default().with_order(10),
-        Transform2d::from_xy(40.0, 50.0),
-    ));
+    let second = world
+        .spawn((
+            Camera2d::default().with_order(10),
+            Transform2d::from_xy(40.0, 50.0),
+        ))
+        .id();
     world.spawn((
         image_camera(100.0).with_order(-1),
         Transform2d::from_xy(1000.0, 1000.0),
     ));
+    let root_transform = Transform2d::from_xy(4.0, 6.0);
+    let child_transform = Transform2d::from_xy(3.0, 4.0);
     let root = world
-        .spawn(ParallaxLayer2d {
-            factor: Vec2::new(0.5, 0.0),
-            offset: Vec2::new(2.0, -3.0),
-        })
+        .spawn((
+            root_transform,
+            ParallaxLayer2d {
+                factor: Vec2::new(0.5, 0.0),
+                offset: Vec2::new(2.0, -3.0),
+            },
+        ))
         .id();
     let parent = world
         .spawn(Transform2d::from_xy(8.0, 1.0).with_scale(Vec2::new(2.0, -2.0)))
@@ -195,27 +202,29 @@ fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
     let child = world
         .spawn((
             ChildOf(parent),
+            child_transform,
             ParallaxLayer2d {
                 factor: Vec2::ONE,
                 offset: Vec2::new(1.0, 3.0),
             },
         ))
         .id();
+    let assert_authored = |app: &App| {
+        let world = app.world();
+        assert_eq!(world.get::<Transform2d>(root), Some(&root_transform));
+        assert_eq!(world.get::<Transform2d>(child), Some(&child_transform));
+        assert_eq!(
+            world.get::<GlobalTransform2d>(root).unwrap().translation(),
+            root_transform.translation,
+        );
+        assert_eq!(
+            world.get::<GlobalTransform2d>(child).unwrap().translation(),
+            Vec2::new(14.0, -7.0),
+        );
+    };
     advance(&mut app, 16);
-    assert_eq!(
-        app.world()
-            .get::<GlobalTransform2d>(root)
-            .unwrap()
-            .translation(),
-        Vec2::new(7.0, -3.0)
-    );
-    assert_eq!(
-        app.world()
-            .get::<GlobalTransform2d>(child)
-            .unwrap()
-            .translation(),
-        Vec2::new(20.0, 15.0)
-    );
+    assert_eq!(center(&app, primary), Vec2::new(10.0, 20.0));
+    assert_authored(&app);
 
     app.world_mut()
         .unwrap()
@@ -223,17 +232,8 @@ fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
         .unwrap()
         .enabled = false;
     advance(&mut app, 16);
-    assert_eq!(
-        app.world().get::<Transform2d>(root).unwrap().translation,
-        Vec2::new(22.0, -3.0)
-    );
-    assert_eq!(
-        app.world()
-            .get::<GlobalTransform2d>(child)
-            .unwrap()
-            .translation(),
-        Vec2::new(50.0, 45.0)
-    );
+    assert_eq!(center(&app, second), Vec2::new(40.0, 50.0));
+    assert_authored(&app);
 }
 
 #[test]

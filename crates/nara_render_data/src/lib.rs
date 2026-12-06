@@ -20,8 +20,9 @@ pub use components2d::{
     CameraBounds2d, CameraRig2d, CameraShake2d, ParallaxLayer2d, Pickable2d, Trail2d,
 };
 pub use components3d::{
-    EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, NotShadowCaster,
-    NotShadowReceiver, OrbitCamera3d, Outline3d, ProceduralSky, SpringArm3d, SpringArmSweep3d,
+    EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d, NotShadowCaster,
+    NotShadowReceiver, OrbitCamera3d, Outline3d, ProceduralSky, ShadowLodPolicy, SpringArm3d,
+    SpringArmSweep3d,
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
@@ -54,6 +55,7 @@ macro_rules! render_components {
             CameraShake2d,
             ParticleEmitter2d,
             LodGroup3d,
+            LodSettings3d,
             Outline3d,
             ProceduralSky,
             GtaoSettings,

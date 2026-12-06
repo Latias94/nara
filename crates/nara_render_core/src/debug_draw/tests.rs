@@ -1,4 +1,4 @@
-use nara_core::{Mat3, Mat4, Vec4, camera::rh::proj::directx};
+use nara_core::{Affine2, Mat3, Mat4, Vec4, camera::rh::proj::directx};
 use nara_ecs::{Entity, World};
 use nara_window::WindowResolution;
 
@@ -7,6 +7,7 @@ use crate::{
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping,
     ViewMapping2d, ViewportRect, WorldCanvas, WorldCanvasFrame, build_image_render_frame_packet,
     gpu::{RenderPass, RenderPassRegistry},
+    runtime_integration::ViewEntityTransform2d,
     viewport_clip_to_physical,
 };
 
@@ -266,6 +267,44 @@ fn prepare_keeps_view_and_primitive_order_across_destinations() {
     );
     pass.prepare(&World::new(), &frame);
     assert!(pass.vertices.is_empty() && pass.draws.is_empty());
+}
+
+#[test]
+fn attached_lines_use_each_views_entity_transform() {
+    let mut world = World::new();
+    let entity = world.spawn_empty().id();
+    let mut draw = DebugDraw2d::default();
+    draw.line_attached(entity, Vec2::ZERO, Vec2::Y, Color::WHITE);
+    world.insert_resource(draw);
+    world.insert_resource(ViewEntityTransform2d(|world, entity, view| {
+        world.get_entity(entity).ok()?;
+        let x = if view.order == 0 { -0.5 } else { 0.5 };
+        Some(Affine2::from_scale_angle_translation(
+            Vec2::splat(0.5),
+            0.0,
+            Vec2::X * x,
+        ))
+    }));
+
+    let left = ViewportRect::new(0, 0, 64, 64).unwrap();
+    let right = ViewportRect::new(64, 0, 64, 64).unwrap();
+    let mapping = ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, left)
+        .unwrap()
+        .into();
+    let frame = image_frame([
+        (left, mapping, ViewLoadOp::Clear(Color::BLACK)),
+        (right, mapping, ViewLoadOp::Load),
+    ]);
+    let mut pass = DebugDrawPass::default();
+    pass.prepare(&world, &frame);
+    let pixels: Vec<_> = pass.vertices.iter().map(|vertex| vertex.position).collect();
+    assert_eq!(
+        pixels,
+        [[-0.75, 0.0], [-0.75, 0.5], [0.75, 0.0], [0.75, 0.5]]
+    );
+    world.despawn(entity);
+    pass.prepare(&world, &frame);
+    assert!(pass.vertices.is_empty());
 }
 
 fn image_frame(

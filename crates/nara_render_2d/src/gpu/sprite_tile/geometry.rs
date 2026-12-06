@@ -110,6 +110,7 @@ pub(super) struct BatchGeometry<'a> {
     pub(super) batch: &'a SpriteBatch,
     pub(super) instances: Range<u32>,
     pub(super) uniform_offset: Option<u64>,
+    pub(super) shifted_view_offset: Option<u64>,
 }
 
 impl<'a> FrameGeometry<'a> {
@@ -177,6 +178,7 @@ impl<'a> FrameGeometry<'a> {
                 batch,
                 instances: start..end,
                 uniform_offset: None,
+                shifted_view_offset: None,
             });
         }
         Ok(frame)

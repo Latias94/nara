@@ -134,7 +134,24 @@ pub struct LodLevel3d {
     pub material: Option<AssetProductRef>,
 }
 
-/// Selects a mesh and optional material by distance to the primary 3D camera.
+/// Determines one caster mesh for all shadow views in a submission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, SchemaValue)]
+pub enum ShadowLodPolicy {
+    #[default]
+    #[schema(discriminant = 0)]
+    HighestDetail,
+    #[schema(discriminant = 1)]
+    Coarsest,
+    /// Uses the selection of the first active primary-window view, falling back to another view.
+    #[schema(discriminant = 2)]
+    PrimaryView,
+    /// Uses an index in the authored level list. A missing level uses the authored draw.
+    #[schema(discriminant = 3)]
+    FixedLevel { index: u8 },
+}
+
+/// Selects a mesh and optional material independently for each 3D view.
+/// Add [`LodSettings3d`] to configure dithering and shadow caster selection.
 #[derive(Debug, Default, Clone, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.LodGroup3d",
@@ -164,6 +181,37 @@ impl LodGroup3d {
                     "a finite nonnegative distance or None for an unbounded band",
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+/// Presentation settings for the [`LodGroup3d`] on the same entity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.LodSettings3d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial,
+    validate = Self::validate_schema
+)]
+pub struct LodSettings3d {
+    /// Uses a complementary screen-space dither over this many world units at a cutoff.
+    /// Zero selects one draw without dithering.
+    #[schema(default)]
+    pub transition_width: f32,
+    #[schema(default)]
+    pub shadow_lod: ShadowLodPolicy,
+}
+
+impl LodSettings3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.transition_width.is_finite() || self.transition_width < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "transition_width",
+                "a finite nonnegative distance",
+            ));
         }
         Ok(())
     }
@@ -412,6 +460,38 @@ mod lod_tests {
             assert_eq!(
                 LodGroup3d::decode_component((&encoded).into()).unwrap(),
                 authored
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_policy_and_dither_width_round_trip_through_schema_and_postcard() {
+        for shadow_lod in [
+            ShadowLodPolicy::HighestDetail,
+            ShadowLodPolicy::Coarsest,
+            ShadowLodPolicy::PrimaryView,
+            ShadowLodPolicy::FixedLevel { index: 7 },
+        ] {
+            let settings = LodSettings3d {
+                shadow_lod,
+                transition_width: 3.0,
+            };
+            let value = settings.encode_component().unwrap();
+            assert_eq!(
+                LodSettings3d::decode_component((&value).into()).unwrap(),
+                settings
+            );
+            let bytes = settings.encode_postcard().unwrap();
+            assert_eq!(LodSettings3d::decode_postcard(&bytes).unwrap(), settings);
+        }
+        for transition_width in [-1.0, f32::INFINITY, f32::NAN] {
+            assert!(
+                LodSettings3d {
+                    transition_width,
+                    ..Default::default()
+                }
+                .encode_component()
+                .is_err()
             );
         }
     }

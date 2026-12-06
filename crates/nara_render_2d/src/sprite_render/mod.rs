@@ -5,6 +5,8 @@
 //! root and entity index across roots.
 
 mod extract;
+#[cfg(feature = "wgpu")]
+pub(crate) mod presentation;
 mod queue;
 mod types;
 
@@ -83,6 +85,8 @@ impl Plugin for SpriteRenderPlugin {
         #[cfg(feature = "wgpu")]
         {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
+            app.init_resource::<crate::sprite_render::presentation::PresentedSpritePicks2d>()?;
+            app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;
             let world = app.world_mut()?;
             let mut requirements = world.get_resource_or_init::<GpuDeviceRequirements>();
             requirements.optional_immediate_size = requirements

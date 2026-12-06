@@ -132,7 +132,10 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     };
     renderer
         .passes_mut()
-        .on_presented(world, frame.packet())
+        .on_presented(
+            world,
+            cold.presented_packet(frame.packet().target()).unwrap(),
+        )
         .unwrap();
     assert_eq!(
         world.non_send::<Ui>().presentation(hud),
@@ -195,6 +198,13 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     {
         let mut ui = world.non_send_mut::<Ui>();
         let mut document = ui.document_mut(hud).unwrap();
+        // Fret omits pending textures (ID zero). Reference an unregistered GPU
+        // texture to exercise the rejected submission path.
+        set_value(
+            &mut document,
+            "$asset::missing.png",
+            UiValue::Texture(nara::ui::render::TextureId(2)),
+        );
         document
             .patch(parse_blueprint(&ORDERED_HUD.replace(ATLAS, "missing.png")).unwrap())
             .unwrap();
@@ -299,10 +309,13 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
     };
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let frame = RenderInput::capture(world, window_packet(source, 1, &window));
-    renderer.render_to_view(world, &frame, view).unwrap();
+    let report = renderer.render_to_view(world, &frame, view).unwrap();
     renderer
         .passes_mut()
-        .on_presented(world, frame.packet())
+        .on_presented(
+            world,
+            report.presented_packet(frame.packet().target()).unwrap(),
+        )
         .unwrap();
 
     let ui = world.non_send::<Ui>();

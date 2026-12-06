@@ -29,6 +29,7 @@ use crate::{
 use super::readback::{ImageReadback, wait_for_submission};
 
 mod audit;
+mod lod_render_tests;
 mod scale;
 
 const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];

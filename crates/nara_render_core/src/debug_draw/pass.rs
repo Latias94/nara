@@ -12,6 +12,7 @@ use crate::{
     },
     graph::{GraphError, PassId},
     shader::builtin::DEBUG_LINES,
+    view::ViewEntityTransform2d,
 };
 
 use super::{
@@ -65,9 +66,14 @@ impl RenderPass for DebugDrawPass {
         let lines_3d = world
             .get_resource::<DebugDraw3d>()
             .map_or(&[][..], |draw| draw.lines.as_slice());
-        self.project(frame, lines_2d, lines_3d);
+        self.project(Some(world), frame, lines_2d, lines_3d);
         if let Some(generated) = world.get_resource::<DeveloperDebugGeometry>() {
-            self.project(frame, &generated.two_d.lines, &generated.three_d.lines);
+            self.project(
+                Some(world),
+                frame,
+                &generated.two_d.lines,
+                &generated.three_d.lines,
+            );
         }
         if !self.draws.is_empty() {
             self.prepared_for = Some(frame.clone());
@@ -80,7 +86,7 @@ impl RenderPass for DebugDrawPass {
             self.draws.clear();
         }
         if let Some(draw) = context.shadow_debug.as_ref() {
-            self.project(context.frame, &[], &draw.lines);
+            self.project(None, context.frame, &[], &draw.lines);
         }
         if self.draws.is_empty() {
             return Ok(());
@@ -127,6 +133,7 @@ impl RenderPass for DebugDrawPass {
 impl DebugDrawPass {
     fn project(
         &mut self,
+        world: Option<&World>,
         frame: &RenderFramePacket,
         lines_2d: &[Line<nara_core::Vec2>],
         lines_3d: &[Line<nara_core::Vec3>],
@@ -134,6 +141,8 @@ impl DebugDrawPass {
         if lines_2d.is_empty() && lines_3d.is_empty() {
             return;
         }
+        let attachments =
+            world.and_then(|world| Some((world, world.get_resource::<ViewEntityTransform2d>()?)));
         let views = frame.views();
         let first = views
             .iter()
@@ -148,14 +157,23 @@ impl DebugDrawPass {
             let start = self.vertices.len();
             match view.mapping {
                 ViewMapping::TwoD(mapping) => {
-                    project_lines(lines_2d, &viewport, &mut self.vertices, |point| {
-                        mapping.world_to_clip(point).extend(0.0).extend(1.0)
+                    project_lines(lines_2d, &viewport, &mut self.vertices, |line| {
+                        let mut points = line.points;
+                        if let Some(entity) = line.entity {
+                            let (world, resolver) = attachments?;
+                            let transform = resolver.0(world, entity, view)?;
+                            points = points.map(|point| transform.transform_point2(point));
+                        }
+                        Some(
+                            points
+                                .map(|point| mapping.world_to_clip(point).extend(0.0).extend(1.0)),
+                        )
                     })
                 }
                 ViewMapping::ThreeD(mapping) => {
                     let matrix = mapping.world_to_clip_matrix();
-                    project_lines(lines_3d, &viewport, &mut self.vertices, |point| {
-                        matrix * point.extend(1.0)
+                    project_lines(lines_3d, &viewport, &mut self.vertices, |line| {
+                        Some(line.points.map(|point| matrix * point.extend(1.0)))
                     });
                 }
             }
@@ -174,10 +192,10 @@ fn project_lines<Point: Copy>(
     lines: &[Line<Point>],
     viewport: &OverlayViewport,
     vertices: &mut Vec<Vertex>,
-    project: impl Fn(Point) -> Vec4,
+    project: impl Fn(&Line<Point>) -> Option<[Vec4; 2]>,
 ) {
     for line in lines {
-        if let Some(positions) = clip_line(line.points.map(&project)) {
+        if let Some(positions) = project(line).and_then(clip_line) {
             vertices.extend(positions.map(|position| Vertex {
                 position: viewport.to_target_clip(position).to_array(),
                 color: line.color,

@@ -9,7 +9,8 @@ use nara_input::{
     InputWindowEvent, TouchPhase,
 };
 use nara_render_core::{
-    PresentedRay3d, RenderViewId, WorldPointer, runtime_integration::WorldPointerHits3d,
+    PresentedRay3d, RenderFrameSourceGeneration, RenderPresentationStamp, RenderTarget,
+    RenderViewId, WorldPointer, runtime_integration::WorldPointerHits3d,
 };
 use nara_window::{Window, WindowCursorHint, WindowId, WindowImeClient, WindowImeState};
 
@@ -31,7 +32,7 @@ use keyboard::KeyboardBatch;
 pub(super) struct WorldUiRoutes {
     seats: (InputSeatId, UiInputSeats),
     active: BTreeMap<(WindowId, InputSeatId, Pointer), Route>,
-    stale: BTreeMap<WindowId, u64>,
+    stale: BTreeMap<WindowId, RenderPresentationStamp>,
     dirty_cursors: BTreeSet<WindowId>,
     navigation: BTreeMap<(WindowId, InputSeatId), NavigationRoute>,
     ime_windows: BTreeSet<WindowId>,
@@ -81,6 +82,7 @@ impl Pointer {
 struct Route {
     ui: UiId,
     view: RenderViewId,
+    source_generation: RenderFrameSourceGeneration,
     point: Vec2,
     captured: bool,
     cursor: WindowCursorHint,
@@ -171,15 +173,21 @@ pub(super) fn route_world_ui(
     for route in navigation.values_mut() {
         route.begin_batch();
     }
-    stale.retain(|window, frame| projection.pointer.frame_index(*window) == Some(*frame));
+    stale.retain(|window, stamp| projection.pointer.presentation_stamp(*window) == Some(*stamp));
     active.retain(|&(window, _, pointer), route| {
         let valid = !seat_changed
             && projection.pointer.is_3d_view_presented(window, route.view)
-            && projection.pointer.frame_index(window).is_some_and(|frame| {
-                surfaces.get(&route.ui).is_some_and(|surface| {
-                    surface.world_mode_for(window, frame, route.view).is_some()
-                })
-            });
+            && projection
+                .pointer
+                .presentation_stamp(window)
+                .is_some_and(|stamp| {
+                    stamp.source_generation == route.source_generation
+                        && surfaces.get(&route.ui).is_some_and(|surface| {
+                            surface
+                                .world_presentation(RenderTarget::Window(window), route.view, stamp)
+                                .is_some()
+                        })
+                });
         if !valid {
             if !seat_changed {
                 exit(&mut surfaces, &mut output, pointer, *route);
@@ -216,8 +224,8 @@ pub(super) fn route_world_ui(
         if let InputEdgeKind::Window(event) = edge.kind {
             if let InputWindowEvent::Focused(focused) = event {
                 focus.insert(window, focused);
-            } else if let Some(frame) = projection.pointer.frame_index(window) {
-                stale.insert(window, frame);
+            } else if let Some(stamp) = projection.pointer.presentation_stamp(window) {
+                stale.insert(window, stamp);
             }
             let lost = matches!(
                 event,
@@ -258,9 +266,9 @@ pub(super) fn route_world_ui(
                 .iter()
                 .any(|(candidate, ..)| candidate.id == window && candidate.focused)
         });
-        let world_frame = projection
+        let world_stamp = projection
             .pointer
-            .frame_index(window)
+            .presentation_stamp(window)
             .filter(|_| !stale.contains_key(&window));
         let claimed = input.is_consumed(index);
         if navigation_edge(&edge.kind) {
@@ -269,7 +277,7 @@ pub(super) fn route_world_ui(
                     .entry((window, seat))
                     .or_insert_with(|| NavigationRoute::new(window, seat));
                 let keyboard =
-                    KeyboardBatch::new(window, seat, world_frame, seats, &projection.screen.order);
+                    KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
                 let gamepad = matches!(edge.kind, InputEdgeKind::Gamepad { .. });
                 keyboard.find_targets(&surfaces, gamepad, keyboard_targets);
                 if route.route_edge(
@@ -300,7 +308,7 @@ pub(super) fn route_world_ui(
         };
         let key = (window, seat, pointer);
         let old = active.remove(&key);
-        let available = focused && world_frame.is_some() && !matches!(intent, Intent::Cancel);
+        let available = focused && world_stamp.is_some() && !matches!(intent, Intent::Cancel);
         let captured = old.filter(|route| route.captured);
         let continues = captured.is_some() && screen_continues;
         let position = position.filter(|_| available && (!claimed || continues));
@@ -316,7 +324,8 @@ pub(super) fn route_world_ui(
             })
             .filter(|(ray, _)| {
                 ray.window == window
-                    && projection.pointer.frame_index(window) == Some(ray.frame_index)
+                    && ray.target == RenderTarget::Window(window)
+                    && world_stamp == Some(ray.presentation)
                     && projection.pointer.is_3d_view_presented(window, ray.view)
             });
         let mut batch = Batch {
@@ -357,7 +366,7 @@ pub(super) fn route_world_ui(
                         .tree()
                         .focused()
                         .map(|_| (window, route.view));
-                } else if surface.world_focus_view(window).is_some()
+                } else if surface.routes_world_window(window)
                     || owner.is_some()
                         && surface
                             .route_owner
@@ -388,12 +397,12 @@ pub(super) fn route_world_ui(
         }) {
             return false;
         }
-        let world_frame = projection
+        let world_stamp = projection
             .pointer
-            .frame_index(window)
+            .presentation_stamp(window)
             .filter(|_| !stale.contains_key(&window));
         let keyboard =
-            KeyboardBatch::new(window, seat, world_frame, seats, &projection.screen.order);
+            KeyboardBatch::new(window, seat, world_stamp, seats, &projection.screen.order);
         keyboard.find_targets(&surfaces, true, keyboard_targets);
         route.repeat(settings.time.elapsed, *settings.repeat, |owner, event| {
             if keyboard_targets.first() != Some(&owner) {
@@ -412,6 +421,10 @@ pub(super) fn route_world_ui(
     for (window, mut hint, mut ime, mut client) in &mut windows {
         let window_id = window.id;
         let focused = focus.get(&window_id).copied().unwrap_or(window.focused);
+        let world_stamp = projection
+            .pointer
+            .presentation_stamp(window_id)
+            .filter(|_| !stale.contains_key(&window_id));
         let mut screen_cursor = None;
         let mut cursor_changed =
             detached.contains(&window_id) || dirty_cursors.contains(&window_id);
@@ -455,14 +468,11 @@ pub(super) fn route_world_ui(
                 state.pointer_capture |= route.captured;
             }
         }
-        if focused
-            && projection.pointer.frame_index(window_id).is_some()
-            && !stale.contains_key(&window_id)
-        {
+        if focused && let Some(stamp) = world_stamp {
             for (&id, surface) in surfaces
                 .iter()
                 .rev()
-                .filter(|(_, surface)| surface.world_focus_view(window_id).is_some())
+                .filter(|(_, surface)| surface.world_focus_presentation(window_id, stamp).is_some())
             {
                 record_keyboard_state(&mut state, id, surface, seats);
             }
@@ -479,6 +489,7 @@ pub(super) fn route_world_ui(
             window_ime(
                 &mut surfaces,
                 window_id,
+                world_stamp,
                 window.resolution.scale_factor as f32,
             )
         } else {
@@ -523,7 +534,7 @@ fn record_keyboard_state(
 fn blur_presented(surfaces: &mut Surfaces, output: &mut Output, window: Option<WindowId>) {
     for (&id, surface) in surfaces.iter_mut() {
         if !surface.world_presented.is_empty()
-            && window.is_none_or(|window| surface.world_focus_view(window).is_some())
+            && window.is_none_or(|window| surface.routes_world_window(window))
         {
             surface.world_focus = None;
             surface.document.blur_world_input();
@@ -597,7 +608,7 @@ impl Batch<'_, '_> {
                 return (None, true);
             }
         }
-        let next = self.dispatch(route.ui, route.view, hit.point, Some(route));
+        let next = self.dispatch(route.ui, capture_ray, hit.point, Some(route));
         (
             next.filter(|next| !self.touch_ended() && (next.captured || !released_outside)),
             true,
@@ -622,7 +633,7 @@ impl Batch<'_, '_> {
             for &candidate in candidates.iter() {
                 let ui = candidate.order.ui;
                 let previous = old.filter(|old| old.ui == ui && old.view == ray.view);
-                if let Some(route) = self.dispatch(ui, ray.view, candidate.point, previous) {
+                if let Some(route) = self.dispatch(ui, ray, candidate.point, previous) {
                     if let Some(old) = old.filter(|old| old.ui != route.ui) {
                         exit(self.surfaces, self.output, self.pointer, old);
                     }
@@ -639,7 +650,7 @@ impl Batch<'_, '_> {
     fn dispatch(
         &mut self,
         ui: UiId,
-        view: RenderViewId,
+        ray: PresentedRay3d,
         point: Vec2,
         previous: Option<Route>,
     ) -> Option<Route> {
@@ -670,7 +681,8 @@ impl Batch<'_, '_> {
         }
         Some(Route {
             ui,
-            view,
+            view: ray.view,
+            source_generation: ray.presentation.source_generation,
             point,
             captured,
             cursor: cursor_hint(surface.document.tree().cursor_icon(id)),

@@ -27,6 +27,7 @@ pub(super) const OUTLINE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Un
 pub(super) struct MeshPipeline {
     pub(super) topology: wgpu::PrimitiveTopology,
     pub(super) alpha: Alpha,
+    pub(super) dithered: bool,
     pub(super) double_sided: bool,
     pub(super) reflected: bool,
 }
@@ -290,17 +291,18 @@ impl Pipelines {
 
     pub(super) fn wireframe(
         &mut self,
-        topology: wgpu::PrimitiveTopology,
+        mesh: MeshPipeline,
         format: wgpu::TextureFormat,
         samples: MsaaSamples,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         let key = MeshPipeline {
-            topology: match topology {
+            topology: match mesh.topology {
                 wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
                 other => other,
             },
             alpha: Alpha::Opaque,
+            dithered: mesh.dithered,
             double_sided: true,
             reflected: false,
         };
@@ -355,10 +357,13 @@ impl Pipelines {
                         &self.mesh_pipeline_layout
                     },
                     "vs_mesh",
-                    Some(match key.alpha {
-                        Alpha::Opaque => "fs_opaque",
-                        Alpha::Mask => "fs_mask",
-                        Alpha::Blend => "fs_blend",
+                    Some(match (key.alpha, key.dithered) {
+                        (Alpha::Opaque, false) => "fs_opaque",
+                        (Alpha::Mask, false) => "fs_mask",
+                        (Alpha::Blend, false) => "fs_blend",
+                        (Alpha::Opaque, true) => "fs_opaque_lod",
+                        (Alpha::Mask, true) => "fs_mask_lod",
+                        (Alpha::Blend, true) => "fs_blend_lod",
                     }),
                     key.primitive(),
                     false,
@@ -372,7 +377,11 @@ impl Pipelines {
                 PipelineKind::Wireframe(key, format, _) => (
                     &self.depth_pipeline_layout,
                     "vs_mesh",
-                    Some("fs_wireframe"),
+                    Some(if key.dithered {
+                        "fs_wireframe_lod"
+                    } else {
+                        "fs_wireframe"
+                    }),
                     key.primitive(),
                     false,
                     wgpu::CompareFunction::GreaterEqual,
@@ -394,7 +403,12 @@ impl Pipelines {
                         &self.depth_pipeline_layout
                     },
                     "vs_mesh",
-                    (key.alpha == Alpha::Mask).then_some("fs_depth_mask"),
+                    match (key.alpha == Alpha::Mask, key.dithered) {
+                        (false, false) => None,
+                        (true, false) => Some("fs_depth_mask"),
+                        (false, true) => Some("fs_depth_lod"),
+                        (true, true) => Some("fs_depth_mask_lod"),
+                    },
                     key.primitive(),
                     true,
                     wgpu::CompareFunction::GreaterEqual,
@@ -407,10 +421,13 @@ impl Pipelines {
                         &self.masked_depth_pipeline_layout
                     },
                     "vs_mesh",
-                    Some(match key.alpha {
-                        Alpha::Opaque => "fs_outline",
-                        Alpha::Mask => "fs_outline_mask",
-                        Alpha::Blend => "fs_outline_blend",
+                    Some(match (key.alpha, key.dithered) {
+                        (Alpha::Opaque, false) => "fs_outline",
+                        (Alpha::Mask, false) => "fs_outline_mask",
+                        (Alpha::Blend, false) => "fs_outline_blend",
+                        (Alpha::Opaque, true) => "fs_outline_lod",
+                        (Alpha::Mask, true) => "fs_outline_mask_lod",
+                        (Alpha::Blend, true) => "fs_outline_blend_lod",
                     }),
                     key.primitive(),
                     false,
@@ -605,6 +622,15 @@ mod tests {
             ("fs_blend", ShaderStage::Fragment),
             ("fs_shadow_mask", ShaderStage::Fragment),
             ("fs_sky", ShaderStage::Fragment),
+            ("fs_opaque_lod", ShaderStage::Fragment),
+            ("fs_mask_lod", ShaderStage::Fragment),
+            ("fs_blend_lod", ShaderStage::Fragment),
+            ("fs_depth_lod", ShaderStage::Fragment),
+            ("fs_depth_mask_lod", ShaderStage::Fragment),
+            ("fs_wireframe_lod", ShaderStage::Fragment),
+            ("fs_outline_lod", ShaderStage::Fragment),
+            ("fs_outline_mask_lod", ShaderStage::Fragment),
+            ("fs_outline_blend_lod", ShaderStage::Fragment),
         ];
         for (source, stock) in [(material.source(), false), (PBR, true)] {
             if stock {
@@ -626,7 +652,7 @@ mod tests {
                     matches!(
                         entry.name.as_str(),
                         "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask"
-                    ),
+                    ) || entry.name.ends_with("_lod"),
                     "{}",
                     entry.name,
                 );

@@ -1,9 +1,16 @@
 use nara_core::{Mat3, Vec2};
 use nara_ecs::{Schedule, World};
 use nara_render_core::shader::builtin::TRAIL_VERTEX_2D;
-use nara_scene::spatial::{Transform2d, propagate_spatial, register_spatial};
+use nara_scene::spatial::{Transform2d, Visibility, propagate_spatial, register_spatial};
 
-use crate::lighting::{LightOccluder2d, PointLight2d, capture_lighting_2d};
+use crate::{
+    RenderLayers,
+    lighting::{
+        LightOccluder2d, LightingBudgetCount2d, LightingDiagnostics2d, LightingStats2d,
+        PointLight2d, SpotLight2d, ViewLightingStats2d, capture_lighting_2d,
+        capture_view_lighting_2d,
+    },
+};
 
 use super::*;
 
@@ -34,6 +41,165 @@ fn captured_masks_use_the_circle_of_each_light() {
             u32::from(light.position != Vec2::ZERO.to_array())
         );
     }
+}
+
+#[test]
+fn per_view_budget_counts_match_packed_lights_and_recover() {
+    let mut world = World::new();
+    world.init_resource::<LightingDiagnostics2d>();
+    let diagnostics = world.resource::<LightingDiagnostics2d>().clone();
+    let spot_center = Vec2::new(20.0, 0.0);
+    let point = PointLight2d {
+        radius: 2.0,
+        ..Default::default()
+    };
+    let spot = SpotLight2d {
+        radius: 2.0,
+        ..Default::default()
+    };
+    for _ in 0..10 {
+        world.spawn(point);
+    }
+    let spots: Vec<_> = (0..10)
+        .map(|_| {
+            world
+                .spawn((spot, Transform2d::from_translation(spot_center)))
+                .id()
+        })
+        .collect();
+    world.spawn((point, RenderLayers::layer(1)));
+    world.spawn((point, Visibility::Hidden));
+    world.spawn(SpotLight2d {
+        enabled: false,
+        ..spot
+    });
+
+    let camera = world.spawn_empty().id();
+    let viewport = ViewportRect::new(0, 0, 8, 8).unwrap();
+    let target = RenderTarget::PrimaryWindow;
+    let views = [Vec2::ZERO, spot_center].map(|center| {
+        ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            target,
+            viewport,
+            ViewMapping2d::orthographic(Mat3::from_translation(center), 2.0, viewport).unwrap(),
+            0,
+            None,
+        )
+    });
+    register_spatial(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial);
+    schedule.run(&mut world);
+
+    let record =
+        |pass: &mut LightPass2d, world: &World, submitted_spots, applied: [(usize, usize); 2]| {
+            pass.begin_frame();
+            assert!(diagnostics.views().is_empty());
+            let expected: Vec<_> = views
+                .into_iter()
+                .zip(applied)
+                .map(|(view, (points, spots))| {
+                    let lighting = capture_view_lighting_2d(world, &view).unwrap();
+                    let data =
+                        LightingUniform::capture(viewport, view.mapping_2d().unwrap(), &lighting);
+                    let light_count = data.light_count as usize;
+                    assert_eq!(light_count, points + spots);
+                    assert_eq!(
+                        data.lights[..light_count]
+                            .iter()
+                            .filter(|light| light.cone[0] == 1.0)
+                            .count(),
+                        spots
+                    );
+                    pass.record_budget(view.id, target, &lighting);
+                    ViewLightingStats2d {
+                        view: view.id,
+                        target,
+                        counts: LightingStats2d {
+                            point_lights: LightingBudgetCount2d {
+                                submitted: 10,
+                                applied: points,
+                            },
+                            spot_lights: LightingBudgetCount2d {
+                                submitted: submitted_spots,
+                                applied: spots,
+                            },
+                            ..Default::default()
+                        },
+                    }
+                })
+                .collect();
+            assert_eq!(diagnostics.views(), expected);
+        };
+
+    let mut pass = LightPass2d::default();
+    record(&mut pass, &world, 10, [(10, 6), (6, 10)]);
+    let overflow = diagnostics.views();
+    assert_eq!(overflow[0].counts.spot_lights.dropped(), 4);
+    assert_eq!(overflow[1].counts.point_lights.dropped(), 4);
+
+    for entity in spots.into_iter().take(7) {
+        assert!(world.despawn(entity));
+    }
+    schedule.run(&mut world);
+    record(&mut pass, &world, 3, [(10, 3), (10, 3)]);
+    assert!(
+        diagnostics
+            .views()
+            .iter()
+            .all(|view| !view.counts.has_overflow())
+    );
+    pass.abort_frame();
+    assert!(diagnostics.views().is_empty());
+}
+
+#[test]
+fn overflow_warns_once_per_view_until_recovery_or_absence() {
+    let mut pass = LightPass2d::default();
+    let view = RenderViewId::try_acquire().unwrap();
+    let overflow = ViewLightingStats2d {
+        view,
+        target: RenderTarget::PrimaryWindow,
+        counts: LightingStats2d {
+            point_lights: LightingBudgetCount2d {
+                submitted: 17,
+                applied: 16,
+            },
+            ..Default::default()
+        },
+    };
+    let other_view = ViewLightingStats2d {
+        view: view.subview(0),
+        ..overflow
+    };
+    let both_budgets = ViewLightingStats2d {
+        counts: LightingStats2d {
+            occluders: LightingBudgetCount2d {
+                submitted: 33,
+                applied: 32,
+            },
+            ..overflow.counts
+        },
+        ..overflow
+    };
+
+    pass.begin_frame();
+    assert!(pass.should_warn(overflow));
+    assert!(!pass.should_warn(overflow));
+    assert!(pass.should_warn(other_view));
+    pass.begin_frame();
+    assert!(!pass.should_warn(overflow));
+    assert!(pass.should_warn(both_budgets));
+    assert!(!pass.should_warn(both_budgets));
+    assert!(!pass.should_warn(ViewLightingStats2d {
+        counts: LightingStats2d::default(),
+        ..overflow
+    }));
+    pass.begin_frame();
+    assert!(pass.should_warn(overflow));
+    assert!(pass.should_warn(other_view));
 }
 
 #[test]
@@ -88,12 +254,230 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn lighting_budget_boundaries_match_gpu_pixel_contributions() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let adapter = gpu.adapter().get_info();
+        println!(
+            "2D budget pixels on {} ({:?}, {:?})",
+            adapter.name, adapter.backend, adapter.device_type
+        );
+        let device = gpu.device();
+        let extent = Extent2d::new(1, 1).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let target = RenderTarget::Image(image.image());
+        let views = std::array::from_fn::<_, 4, _>(|index| {
+            ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                Entity::PLACEHOLDER,
+                target,
+                viewport,
+                ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport).unwrap(),
+                index as i32,
+                Some(Color::BLACK),
+            )
+        });
+        let mut extracted = ExtractedViews::default();
+        for view in views {
+            extracted.push(view);
+        }
+        let packet = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &extracted,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut world = World::new();
+        world.init_resource::<LightingDiagnostics2d>();
+        world.insert_resource(LightingDefaults2d(Lighting2d {
+            ambient: Color::BLACK,
+        }));
+        register_spatial(&mut world);
+        let mut propagate = Schedule::default();
+        propagate.add_systems(propagate_spatial);
+        let mut lights = (0..17)
+            .map(|_| {
+                world
+                    .spawn((
+                        PointLight2d {
+                            color: Color::rgb(0.0, 0.0, 1.0),
+                            radius: 4.0,
+                            intensity: 0.01,
+                        },
+                        Transform2d::from_xy(2.0, 0.0),
+                    ))
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        lights.sort_by_key(|entity| entity.to_bits());
+        world.get_mut::<PointLight2d>(lights[15]).unwrap().color = Color::rgb(1.0, 0.0, 0.0);
+        world.get_mut::<PointLight2d>(lights[15]).unwrap().intensity = 2.0;
+        world.get_mut::<PointLight2d>(lights[16]).unwrap().color = Color::rgb(0.0, 1.0, 0.0);
+        world.get_mut::<PointLight2d>(lights[16]).unwrap().intensity = 2.0;
+        let mut blockers = (0..33)
+            .map(|_| {
+                world
+                    .spawn((
+                        LightOccluder2d {
+                            half_extents: Vec2::splat(0.1),
+                        },
+                        Transform2d::from_xy(1.0, 1.0),
+                    ))
+                    .id()
+            })
+            .collect::<Vec<_>>();
+        blockers.sort_by_key(|entity| entity.to_bits());
+        let blocked = Transform2d::from_xy(1.0, 0.0);
+        world.entity_mut(blockers[32]).insert(blocked);
+        propagate.run(&mut world);
+
+        let overflow = capture_view_lighting_2d(&world, &views[0]).unwrap();
+        world.entity_mut(blockers[31]).insert(blocked);
+        propagate.run(&mut world);
+        let blocked_at_capacity = capture_view_lighting_2d(&world, &views[1]).unwrap();
+        world.despawn(blockers[31]);
+        world.despawn(blockers[32]);
+        world.despawn(lights[16]);
+        propagate.run(&mut world);
+        let exactly_full = capture_view_lighting_2d(&world, &views[2]).unwrap();
+        world.despawn(lights[15]);
+        propagate.run(&mut world);
+        let under = capture_view_lighting_2d(&world, &views[3]).unwrap();
+
+        let texture = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("2D lighting budget probe"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                view_formats: &[],
+            })
+        };
+        let targets = std::array::from_fn(|_| {
+            texture(
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::COPY_SRC,
+            )
+        });
+        let source = texture(SOURCE_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
+        let source_view = source.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        begin_color_pass(
+            &mut encoder,
+            &source_view,
+            LABEL,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+        );
+        let mut resources = GpuFrameResources::new(&gpu);
+        let mut lighting = LightPass2d::default();
+        lighting.begin_frame();
+        for ((view, texture), capture) in
+            views
+                .iter()
+                .zip(&targets)
+                .zip([overflow, blocked_at_capacity, exactly_full, under])
+        {
+            let attachment = texture.create_view(&Default::default());
+            let mut work = WgpuNativeWorkStats::default();
+            let mut context = RenderPassContext::new(
+                &gpu,
+                &mut encoder,
+                RenderTargetView {
+                    view: &attachment,
+                    extent,
+                    format: texture.format(),
+                },
+                &packet,
+                &mut work,
+                &mut resources,
+            );
+            lighting
+                .execute(
+                    &mut context,
+                    view,
+                    RenderTargetView {
+                        view: &source_view,
+                        extent,
+                        format: SOURCE_FORMAT,
+                    },
+                    &capture,
+                )
+                .unwrap();
+        }
+        let stats = world.resource::<LightingDiagnostics2d>().views();
+        for (index, (submitted_lights, applied_lights, submitted_blockers, applied_blockers)) in [
+            (17, 16, 33, 32),
+            (17, 16, 33, 32),
+            (16, 16, 31, 31),
+            (15, 15, 31, 31),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = stats[index];
+            assert_eq!((entry.target, entry.view), (target, views[index].id));
+            assert_eq!(
+                entry.counts.point_lights,
+                LightingBudgetCount2d {
+                    submitted: submitted_lights,
+                    applied: applied_lights
+                }
+            );
+            assert_eq!(
+                entry.counts.occluders,
+                LightingBudgetCount2d {
+                    submitted: submitted_blockers,
+                    applied: applied_blockers
+                }
+            );
+            assert_eq!(
+                entry.counts.point_lights.dropped(),
+                submitted_lights - applied_lights
+            );
+            assert_eq!(
+                entry.counts.occluders.dropped(),
+                submitted_blockers - applied_blockers
+            );
+        }
+        let pixels = pixels(&gpu, encoder, &targets);
+        let [overflow, blocked, full, under] = pixels.as_chunks::<4>().0 else {
+            panic!("four readback pixels")
+        };
+        assert!(
+            overflow[0] >= 125 && overflow[2] > 5 && overflow[1] == 0,
+            "{overflow:?}"
+        );
+        assert_eq!(blocked, &[0, 0, 0, 255]);
+        assert_eq!(overflow, full);
+        assert_eq!(under[0..2], [0, 0]);
+        assert_eq!(under[2..4], full[2..4]);
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn lighting_bindings_reuse_views_and_isolate_captures_and_layouts() {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
         )
         .unwrap();
+        let adapter = gpu.adapter().get_info();
+        println!("2D lighting on {:?} ({})", adapter.backend, adapter.name);
         let device = gpu.device();
         let extent = Extent2d::new(1, 1).unwrap();
         let viewport = ViewportRect::from_extent(extent).unwrap();
@@ -150,6 +534,8 @@ mod native {
             .each_ref()
             .map(|texture| texture.create_view(&Default::default()));
         let mut world = World::new();
+        world.init_resource::<LightingDiagnostics2d>();
+        let diagnostics = world.resource::<LightingDiagnostics2d>().clone();
         world.insert_resource(LightingDefaults2d(Lighting2d {
             ambient: Color::rgb(1.0, 0.25, 1.0),
         }));
@@ -248,6 +634,14 @@ mod native {
         assert_eq!(update_work.issued_buffer_write_calls, 1);
         assert_ne!(other_view, updated);
         assert_eq!(view_work.created_buffer_calls, 1);
+        assert_eq!(
+            diagnostics.views(),
+            [view, other_camera].map(|view| ViewLightingStats2d {
+                view: view.id,
+                target: view.target,
+                counts: LightingStats2d::default(),
+            })
+        );
 
         assert_eq!(
             pixels(&gpu, encoder, &targets),
@@ -314,6 +708,7 @@ mod native {
         assert_eq!(alias_work, WgpuNativeWorkStats::default());
         drop(rejected);
         lighting.abort_frame();
+        assert!(diagnostics.views().is_empty());
         assert_eq!(lighting.bindings.groups.len(), 1);
         assert_eq!(lighting.bindings.groups[0].group, first);
         assert_eq!(lighting.bindings.uniforms.len(), 2);

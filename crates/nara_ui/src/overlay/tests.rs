@@ -1,13 +1,17 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::{
-    Extent2d, ExtractedViews, ViewLoadOp, ViewMapping3d,
-    frame::build_render_frame_packet_for_source,
+    Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+    ViewLoadOp, ViewMapping3d, frame::build_render_frame_packet_for_source,
+    runtime_integration::PresentedDepthPanels,
 };
 use nara_window::{CursorIcon, WindowResolution};
 
 use super::*;
 use crate::UiDocument;
+
+#[cfg(not(target_family = "wasm"))]
+mod multiview;
 
 #[test]
 fn single_sided_panel_faces_the_camera_even_when_its_center_is_behind_the_eye() {
@@ -438,6 +442,7 @@ fn world_draw_order_respects_visibility_and_camera_layers() {
                 visible,
                 interactive: true,
                 layers: Some(layers),
+                ..Default::default()
             },
         );
     }
@@ -472,17 +477,41 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
         node
     };
     let windows = [WindowId::new(1), WindowId::new(2)];
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let image = RenderImage2d::allocate_handle().unwrap();
     for window in windows {
         let mut surfaces = ui.surfaces.borrow_mut();
         let surface = surfaces.get_mut(&id).unwrap();
-        surface.world_presented.insert(
-            window,
+        surface.publish_world_view(
+            RenderTarget::Window(window),
+            stamp,
             WorldUiPresentation {
-                frame_index: 1,
                 layout_revision: surface.document.prepared_revision(),
                 mode,
-                views: vec![view(Mat4::IDENTITY)],
+                work: UiFrameWork::default(),
+                view: view(Mat4::IDENTITY),
             },
+            None,
+        );
+    }
+    let image_view = view(Mat4::IDENTITY);
+    {
+        let mut surfaces = ui.surfaces.borrow_mut();
+        let surface = surfaces.get_mut(&id).unwrap();
+        surface.publish_world_view(
+            RenderTarget::Image(image),
+            stamp,
+            WorldUiPresentation {
+                layout_revision: surface.document.prepared_revision(),
+                mode,
+                work: UiFrameWork::default(),
+                view: image_view,
+            },
+            None,
         );
     }
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
@@ -490,6 +519,15 @@ fn invalidating_one_window_preserves_focus_until_the_last_presentation_is_gone()
     assert_eq!(ui.document(id).unwrap().tree().focused(), Some(node));
     overlay.on_surface_invalidated(&mut world, windows[1]);
     assert_eq!(ui.document(id).unwrap().tree().focused(), None);
+    assert!(
+        ui.world_presentation(id, RenderTarget::Image(image), image_view.id, stamp)
+            .is_some()
+    );
+    ui.retire_world_image(image);
+    assert!(
+        ui.world_presentation(id, RenderTarget::Image(image), image_view.id, stamp)
+            .is_none()
+    );
 }
 
 #[test]
@@ -508,7 +546,7 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
     let always = at(Vec3::Z * 0.4, false);
     let tested_id = ui.mount(document(), tested);
     let always_id = ui.mount(document(), always);
-    let mut passes = nara_render_core::gpu::RenderPassRegistry::default();
+    let mut screen_overlay = FretOverlay::new(&ui, OverlayKind::Screen);
     let depth_view = view(Mat4::IDENTITY);
     let overlay_view = ExtractedView {
         order: 1,
@@ -532,55 +570,52 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
         .unwrap()
         .unwrap()
     };
-    let presented = UiPresentation {
-        window: window.id,
-        frame_index: 1,
-        work: UiFrameWork::default(),
-    };
     let mut world_overlay = FretOverlay::new(&ui, OverlayKind::World);
     for (id, mode, view) in [
-        (tested_id, tested, depth_view.id),
-        (always_id, always, overlay_view.id),
+        (tested_id, tested, depth_view),
+        (always_id, always, overlay_view),
     ] {
         world_overlay.recorded.push(RecordedSurface {
             id,
-            presented,
-            world: Some((view, mode, ui.document(id).unwrap().prepared_revision())),
+            target: RenderTarget::Window(window.id),
+            stamp: frame(1).presentation_stamp(),
+            work: UiFrameWork::default(),
+            world: Some(WorldUiPresentation {
+                view,
+                mode,
+                work: UiFrameWork::default(),
+                layout_revision: ui.document(id).unwrap().prepared_revision(),
+            }),
+            world_input_revision: 0,
         });
     }
-    passes
-        .register_overlay(
-            crate::SCREEN_UI_PASS,
-            FretOverlay::new(&ui, OverlayKind::Screen),
-        )
-        .unwrap();
-    passes
-        .register_view_overlay(
-            nara_render_core::ViewDimension::ThreeD,
-            crate::WORLD_UI_PASS,
-            world_overlay,
-        )
-        .unwrap();
-    passes.on_presented(&mut world, &frame(1)).unwrap();
+    let packet = frame(1);
+    screen_overlay.on_presented(&mut world, &packet).unwrap();
+    world_overlay.on_window_submitted(&world, &packet);
+    world_overlay.on_presented(&mut world, &packet).unwrap();
     assert_eq!(world.get::<WindowCursorHint>(entity), Some(&hint));
+    let stamp = frame(1).presentation_stamp();
     let panels = world.resource::<PresentedDepthPanels>();
-    assert!(panels.contains(window.id, 1, depth_view.id));
-    assert!(!panels.contains(window.id, 1, overlay_view.id));
+    assert!(panels.contains(window.id, stamp, depth_view.id));
+    assert!(!panels.contains(window.id, stamp, overlay_view.id));
 
     let other = WindowId::new(2);
-    PresentedDepthPanels::publish(&mut world, other, 9, [depth_view.id]);
-    passes.on_surface_invalidated(&mut world, window.id);
+    let other_stamp = frame(9).presentation_stamp();
+    PresentedDepthPanels::publish(&mut world, other, other_stamp, [depth_view.id]);
+    screen_overlay.on_surface_invalidated(&mut world, window.id);
+    world_overlay.on_surface_invalidated(&mut world, window.id);
     assert_eq!(
         world.get::<WindowCursorHint>(entity),
         Some(&WindowCursorHint::Inherit)
     );
     let panels = world.resource::<PresentedDepthPanels>();
-    assert!(!panels.contains(window.id, 1, depth_view.id));
-    assert!(panels.contains(other, 9, depth_view.id));
+    assert!(!panels.contains(window.id, stamp, depth_view.id));
+    assert!(panels.contains(other, other_stamp, depth_view.id));
 
     world.entity_mut(entity).insert(hint);
-    PresentedDepthPanels::publish(&mut world, window.id, 1, [depth_view.id]);
-    passes.on_presented(&mut world, &frame(2)).unwrap();
+    PresentedDepthPanels::publish(&mut world, window.id, stamp, [depth_view.id]);
+    screen_overlay.on_presented(&mut world, &frame(2)).unwrap();
+    world_overlay.on_presented(&mut world, &frame(2)).unwrap();
     assert_eq!(
         world.get::<WindowCursorHint>(entity),
         Some(&WindowCursorHint::Inherit)
@@ -588,6 +623,102 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
     assert!(
         !world
             .resource::<PresentedDepthPanels>()
-            .contains(window.id, 1, depth_view.id)
+            .contains(window.id, stamp, depth_view.id)
+    );
+}
+
+#[test]
+fn adapted_image_publication_uses_the_physical_target_and_exact_source_generation() {
+    let window = Window {
+        resolution: WindowResolution::new(100, 100),
+        ..Default::default()
+    };
+    let extent = Extent2d::new(100, 100).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let first_view = view(Mat4::IDENTITY);
+    let last_view = ExtractedView {
+        order: 1,
+        ..view(Mat4::IDENTITY)
+    };
+    let mut views = ExtractedViews::default();
+    views.push(first_view);
+    views.push(last_view);
+    let packet = || {
+        build_render_frame_packet_for_source(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .with_image_target(image)
+        .unwrap()
+    };
+    let recorded = packet();
+    let other = packet();
+    let target = recorded.target().logical_id();
+    let mode = panel(Mat4::IDENTITY);
+    let mut ui = Ui::default();
+    let id = ui.mount(document(), mode);
+    let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
+    for view in [first_view, last_view] {
+        overlay.recorded.push(RecordedSurface {
+            id,
+            target,
+            stamp: recorded.presentation_stamp(),
+            work: UiFrameWork::default(),
+            world: Some(WorldUiPresentation {
+                view,
+                mode,
+                work: UiFrameWork::default(),
+                layout_revision: ui.document(id).unwrap().prepared_revision(),
+            }),
+            world_input_revision: 0,
+        });
+    }
+    let world = World::new();
+    overlay.on_image_submitted(&world, &other);
+    assert!(
+        ui.world_presentation(id, target, last_view.id, other.presentation_stamp())
+            .is_none()
+    );
+    overlay.on_image_submitted(&world, &recorded);
+    assert!(
+        ui.world_presentation(id, target, last_view.id, recorded.presentation_stamp())
+            .is_some()
+    );
+    assert!(
+        ui.world_presentation(id, target, first_view.id, recorded.presentation_stamp())
+            .is_none()
+    );
+    assert!(
+        ui.world_presentation(
+            id,
+            recorded.logical_target(),
+            last_view.id,
+            recorded.presentation_stamp()
+        )
+        .is_none()
+    );
+    assert!(
+        ui.world_presentation(id, target, last_view.id, other.presentation_stamp())
+            .is_none()
+    );
+
+    let mut doc = ui.document_mut(id).unwrap();
+    doc.prepare_surface(
+        ViewportMetrics::new([100.0, 100.0]),
+        mode.world_surface().unwrap().0,
+        0.0,
+    )
+    .unwrap();
+    drop(doc);
+    assert!(
+        ui.world_presentation(id, target, last_view.id, recorded.presentation_stamp())
+            .is_none()
     );
 }

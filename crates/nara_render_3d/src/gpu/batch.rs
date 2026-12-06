@@ -75,7 +75,7 @@ impl ViewDraws {
             batches.local_shadows.take();
             (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
                 scene,
-                (camera, frustum, layers),
+                (view.id, camera, frustum, layers),
                 &mut self.instances,
                 &mut batches.batches,
             )?;
@@ -171,6 +171,17 @@ impl ViewBatches {
         self.shading == CameraShading3d::Lit && (!self.opaque().is_empty() || after_opaque)
     }
 
+    pub(super) fn mesh_slots<'a>(
+        &'a self,
+        instances: &'a [u32],
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.batches.iter().flat_map(|batch| {
+            instances[batch.instances.start as usize..batch.instances.end as usize]
+                .iter()
+                .map(|&index| index as usize)
+        })
+    }
+
     pub(super) fn opaque(&self) -> &[DrawBatch] {
         &self.batches[..self.transparent]
     }
@@ -245,6 +256,7 @@ struct BatchKey {
     mesh: usize,
     material: usize,
     reflected: bool,
+    dithered: bool,
 }
 
 #[derive(Default)]
@@ -258,7 +270,7 @@ impl BatchScratch {
     fn append_view(
         &mut self,
         scene: &Scene,
-        (camera, frustum, layers): (Camera, Frustum, RenderLayers),
+        (view, camera, frustum, layers): (RenderViewId, Camera, Frustum, RenderLayers),
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
@@ -270,9 +282,10 @@ impl BatchScratch {
                 continue;
             }
             shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
-            if draw
-                .bounds
-                .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
+            if !scene.instances.shows(view, draw)
+                || draw
+                    .bounds
+                    .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
             {
                 continue;
             }
@@ -309,6 +322,7 @@ impl BatchScratch {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                     material: draw.material,
                     reflected: draw.reflected,
+                    dithered: draw.dithered,
                 });
                 (index, key)
             }),
@@ -396,6 +410,7 @@ mod tests {
                 mesh,
                 material: 0,
                 reflected: false,
+                dithered: false,
             })
         };
         let mut allocation = None;
@@ -485,7 +500,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut scene = Scene::default();
-        scene.capture(&world, &frame, false);
+        scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
         let mut draws = ViewDraws::default();
         draws.prepare(&scene, &frame);
         for (id, entities) in expected {

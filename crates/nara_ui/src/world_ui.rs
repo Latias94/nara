@@ -1,6 +1,6 @@
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
-use nara_core::{Mat4, Vec2, Vec3};
+use nara_core::Vec2;
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, ResMut, Resource,
     With, Without,
@@ -12,16 +12,21 @@ use nara_ecs::{
         world::DeferredWorld,
     },
 };
-use nara_render_core::{
-    Extent2d, ExtractedViews, RenderTarget, runtime_integration::RenderExtractSet,
-};
+use nara_render_core::Extent2d;
+#[cfg(feature = "wgpu")]
+use nara_render_core::RenderImageTargets;
+#[cfg(feature = "wgpu")]
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
-use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{Ui, UiAssetError, UiDocumentAsset, UiId, UiSurfaceMode, mounted_asset};
 
 pub use nara_render_data::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
+
+#[cfg(feature = "wgpu")]
+mod billboard;
+#[cfg(feature = "wgpu")]
+pub(crate) use billboard::{BillboardCamera, billboard_transform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LiveSource {
@@ -116,32 +121,37 @@ fn discard_mount(mut world: DeferredWorld<'_>, context: HookContext) {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct WorldSurfaceSettings {
     pub(crate) visible: bool,
+    #[cfg(feature = "wgpu")]
     pub(crate) interactive: bool,
+    #[cfg(feature = "wgpu")]
     pub(crate) layers: Option<RenderLayers>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) billboard: WorldUiBillboard,
 }
 
 impl Default for WorldSurfaceSettings {
     fn default() -> Self {
         Self {
             visible: true,
+            #[cfg(feature = "wgpu")]
             interactive: true,
+            #[cfg(feature = "wgpu")]
             layers: None,
+            #[cfg(feature = "wgpu")]
+            billboard: WorldUiBillboard::None,
         }
     }
 }
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.register_required_components::<WorldUi3d, WorldUiMount>(crate::UI_PLUGIN_ID)?;
-    // Extract runs after PostUpdate spatial propagation and reads this frame's camera views.
+    // Extract runs after PostUpdate spatial propagation.
     app.init_resource::<DiscardedMounts>()?.add_systems(
         CoreStage::Extract,
         (maintain_mounts, sync_world_ui)
             .chain()
-            .after(RenderExtractSet::AdditionalViews)
-            .after(RenderExtractSet::Views)
             .before(mounted_asset::patch_bundles)
             .before(crate::binding::UiBindingSet),
     )
@@ -197,11 +207,11 @@ fn sync_world_ui(
     panels: Query<WorldUiPanelItem<'_>, Allow<Disabled>>,
     assets: (Res<Assets<UiDocumentAsset>>, Res<AssetStates>),
     mut server: ResMut<AssetServer>,
-    view_state: (Option<Res<ExtractedViews>>, Option<Res<PrimaryWindowId>>),
-    transforms: Query<&GlobalTransform3d>,
+    #[cfg(feature = "wgpu")] registered_images: Option<Res<RenderImageTargets>>,
     mut discarded: ResMut<DiscardedMounts>,
 ) {
-    let (views, primary) = view_state;
+    #[cfg(feature = "wgpu")]
+    ui.retire_unregistered_world_images(registered_images.as_deref());
     let (assets, states) = assets;
     let mut mounts = std::mem::take(&mut ui.world_mounts);
     mounts.retain(|entity, mount| {
@@ -212,30 +222,6 @@ fn sync_world_ui(
             ui.unmount(id);
         }
         keep
-    });
-
-    let primary = primary.map_or(WindowId::PRIMARY, |window| window.0);
-    let camera = views.as_deref().and_then(|views| {
-        let view = views
-            .as_slice()
-            .iter()
-            .filter(|view| view.mapping_3d().is_some())
-            .min_by_key(|view| {
-                let primary_view = matches!(view.target, RenderTarget::PrimaryWindow)
-                    || view.target == RenderTarget::Window(primary);
-                (!primary_view, view.order, view.id)
-            })?;
-        let pose = transforms.get(view.camera_entity).ok()?;
-        let mapping = view.mapping_3d()?;
-        let orthographic = mapping.world_to_clip_matrix().row(3).truncate() == Vec3::ZERO;
-        Some(CameraPose {
-            eye: pose.translation(),
-            up: pose.up(),
-            parallel_back: orthographic
-                .then(|| mapping.ray(Vec2::ZERO))
-                .flatten()
-                .map(|ray| -ray.direction()),
-        })
     });
 
     for (entity, panel, live, disabled, spatial) in &panels {
@@ -250,16 +236,19 @@ fn sync_world_ui(
                     mode,
                     WorldSurfaceSettings {
                         visible: false,
+                        #[cfg(feature = "wgpu")]
                         interactive: false,
+                        #[cfg(feature = "wgpu")]
                         layers: Some(panel.render_layers),
+                        #[cfg(feature = "wgpu")]
+                        billboard: panel.billboard,
                     },
                 );
             }
             continue;
         };
-        let transform = billboard_transform(global, panel.billboard, camera);
         let mode = UiSurfaceMode::WorldSpace3d {
-            transform,
+            transform: global.matrix(),
             size_meters: panel.size_meters,
             resolution,
             double_sided: panel.double_sided,
@@ -314,8 +303,12 @@ fn sync_world_ui(
                 mode,
                 WorldSurfaceSettings {
                     visible: panel.visible && inherited.get(),
+                    #[cfg(feature = "wgpu")]
                     interactive: panel.interactive,
+                    #[cfg(feature = "wgpu")]
                     layers: Some(panel.render_layers),
+                    #[cfg(feature = "wgpu")]
+                    billboard: panel.billboard,
                 },
             );
         }
@@ -324,44 +317,6 @@ fn sync_world_ui(
         ui.unmount_if_unclaimed(id);
     }
     ui.world_mounts = mounts;
-}
-
-#[derive(Clone, Copy)]
-struct CameraPose {
-    eye: Vec3,
-    up: Vec3,
-    parallel_back: Option<Vec3>,
-}
-
-fn billboard_transform(
-    global: &GlobalTransform3d,
-    billboard: WorldUiBillboard,
-    camera: Option<CameraPose>,
-) -> Mat4 {
-    let Some(camera) = camera.filter(|_| billboard != WorldUiBillboard::None) else {
-        return global.matrix();
-    };
-    let position = global.translation();
-    let mut back = camera.parallel_back.unwrap_or(camera.eye - position);
-    let mut up = camera.up;
-    if billboard == WorldUiBillboard::CylindricalY {
-        back.y = 0.0;
-        up = Vec3::Y;
-    }
-    let Some(back) = back.try_normalize() else {
-        return global.matrix();
-    };
-    let (right, up) = up.cross(back).try_normalize().map_or_else(
-        || back.any_orthonormal_pair(),
-        |right| (right, back.cross(right)),
-    );
-    let scale = global.scale().abs();
-    Mat4::from_cols(
-        (right * scale.x).extend(0.0),
-        (up * scale.y).extend(0.0),
-        (back * scale.z).extend(0.0),
-        position.extend(1.0),
-    )
 }
 
 #[cfg(test)]

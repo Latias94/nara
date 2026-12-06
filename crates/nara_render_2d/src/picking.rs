@@ -9,8 +9,10 @@ use nara_render_core::{ExtractedView, RenderViewId};
 use nara_render_data::{Pickable2d, RenderLayers};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
+#[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+use crate::sprite_render::presentation::PresentedSpritePicks2d;
 use crate::{
-    camera::CameraLayers2d,
+    camera::{CameraLayers2d, parallax},
     sprite::{PainterOrder, Sprite},
 };
 
@@ -35,23 +37,15 @@ impl RayPick2d {
         view: &ExtractedView,
         screen_position: Vec2,
     ) -> Option<PointerPickEvent2d> {
-        let viewport = view.viewport;
-        let x = f64::from(screen_position.x) - f64::from(viewport.physical_x);
-        let y = f64::from(screen_position.y) - f64::from(viewport.physical_y);
-        if !(0.0..f64::from(viewport.physical_width)).contains(&x)
-            || !(0.0..f64::from(viewport.physical_height)).contains(&y)
-        {
-            return None;
-        }
+        let mapping = view.mapping_2d()?;
+        in_viewport(view, screen_position)?;
         let world_position = view.viewport_to_world(screen_position)?;
         let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
             world.get::<RenderLayers>(entity).copied()
         });
-        let entity = Self {
-            world_position,
-            layers,
-        }
-        .cast(world)?;
+        let entity = pick_with_translation(world, world_position, layers, |entity| {
+            parallax::world_placement(world, entity, mapping)
+        })?;
         Some(PointerPickEvent2d {
             entity,
             camera: view.camera_entity,
@@ -60,6 +54,32 @@ impl RayPick2d {
             world_position,
         })
     }
+
+    /// Picks a quad from a successfully rendered 2D view, including an offscreen image.
+    /// Use the physical target and stamp from the render report or image lease, and pass
+    /// pixels in the final output, including any canvas scale and letterboxing.
+    #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+    #[must_use]
+    pub fn pick_presented_pointer(
+        world: &World,
+        target: nara_render_core::RenderTarget,
+        stamp: nara_render_core::RenderPresentationStamp,
+        view: RenderViewId,
+        screen_position: Vec2,
+    ) -> Option<PointerPickEvent2d> {
+        world
+            .get_resource::<PresentedSpritePicks2d>()?
+            .pick_target_pixel(target, stamp, view, screen_position, world.entities())
+    }
+}
+
+pub(crate) fn in_viewport(view: &ExtractedView, screen_position: Vec2) -> Option<()> {
+    let viewport = view.viewport;
+    let x = f64::from(screen_position.x) - f64::from(viewport.physical_x);
+    let y = f64::from(screen_position.y) - f64::from(viewport.physical_y);
+    ((0.0..f64::from(viewport.physical_width)).contains(&x)
+        && (0.0..f64::from(viewport.physical_height)).contains(&y))
+    .then_some(())
 }
 
 /// Result of a successful pointer pick. [`RayPick2dPlugin`] publishes it automatically for
@@ -81,9 +101,8 @@ mod plugin {
         App, CoreStage::First, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
         PluginId,
     };
-    use nara_core::Vec2;
     use nara_ecs::{
-        Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
+        Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, SystemParam, With,
         bevy_ecs::{
             entity::Entities, entity_disabling::Disabled, message::MessageWriter, query::Allow,
         },
@@ -92,17 +111,19 @@ mod plugin {
         ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet,
         InputWindowEvent, TouchPhase,
     };
-    use nara_render_core::WorldPointer;
+    use nara_render_core::{PresentedPoint2d, RenderPresentationStamp, WorldPointer};
     use nara_render_data::RenderLayers;
     use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
     use nara_window::{Window, WindowId};
 
     use crate::{
-        camera::CameraLayers2d,
-        sprite::{PainterOrder, Sprite},
+        camera::{CameraLayers2d, parallax::ParallaxScene},
+        sprite::Sprite,
     };
 
-    use super::{Pickable2d, PointerPickEvent2d, contains};
+    #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+    use super::PresentedSpritePicks2d;
+    use super::{Pickable2d, PointerPickEvent2d, hit_order};
 
     pub const RAY_PICK_2D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-2d");
 
@@ -129,7 +150,7 @@ mod plugin {
     }
 
     #[derive(Default, Resource)]
-    struct StaleWindows2d(BTreeMap<WindowId, u64>);
+    struct StaleWindows2d(BTreeMap<WindowId, RenderPresentationStamp>);
 
     type PickableSpriteQuery<'w, 's> = Query<
         'w,
@@ -144,17 +165,24 @@ mod plugin {
         With<Pickable2d>,
     >;
 
-    #[allow(clippy::too_many_arguments)]
+    #[derive(SystemParam)]
+    struct PickSources<'w, 's> {
+        camera_layers: Option<Res<'w, CameraLayers2d>>,
+        render_layers: Query<'w, 's, &'static RenderLayers>,
+        sprites: PickableSpriteQuery<'w, 's>,
+        parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
+        children: Query<'w, 's, &'static Children, Allow<Disabled>>,
+        entities: &'w Entities,
+        parallax: ParallaxScene<'w, 's>,
+        #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+        presented: Option<Res<'w, PresentedSpritePicks2d>>,
+    }
+
     fn dispatch_2d_picks(
         input: Res<InputFrame>,
         pointer: WorldPointer<'_, '_>,
         windows: Query<&Window>,
-        camera_layers: Option<Res<CameraLayers2d>>,
-        render_layers: Query<&RenderLayers>,
-        sprites: PickableSpriteQuery<'_, '_>,
-        parents: Query<&ChildOf, Allow<Disabled>>,
-        children: Query<&Children, Allow<Disabled>>,
-        entities: &Entities,
+        sources: PickSources,
         mut focus: Local<HashMap<WindowId, bool>>,
         mut stale: ResMut<StaleWindows2d>,
         mut events: MessageWriter<PointerPickEvent2d>,
@@ -164,15 +192,15 @@ mod plugin {
         }
         stale
             .0
-            .retain(|window, frame| pointer.frame_index(*window) == Some(*frame));
+            .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
         focus.clear();
         for (index, edge) in input.edges().iter().enumerate() {
             let window = WindowId::new(edge.window.get());
             if let InputEdgeKind::Window(event) = edge.kind {
                 if geometry_retired(event)
-                    && let Some(frame) = pointer.frame_index(window)
+                    && let Some(stamp) = pointer.presentation_stamp(window)
                 {
-                    stale.0.insert(window, frame);
+                    stale.0.insert(window, stamp);
                 }
                 if let InputWindowEvent::Focused(value) = event {
                     focus.insert(window, value);
@@ -205,20 +233,7 @@ mod plugin {
             let Some(projected) = pointer.point_2d(window, logical_position) else {
                 continue;
             };
-            let layers = CameraLayers2d::for_view_id(
-                camera_layers.as_deref(),
-                projected.view,
-                projected.camera,
-                |entity| render_layers.get(entity).ok().copied(),
-            );
-            if let Some(entity) = pick_2d_queries(
-                &sprites,
-                &parents,
-                &children,
-                entities.len() as usize,
-                projected.world_position,
-                layers,
-            ) {
+            if let Some(entity) = sources.pick(projected) {
                 events.write(PointerPickEvent2d {
                     entity,
                     camera: projected.camera,
@@ -230,47 +245,58 @@ mod plugin {
         }
     }
 
-    fn pick_2d_queries(
-        sprites: &PickableSpriteQuery<'_, '_>,
-        parents: &Query<&ChildOf, Allow<Disabled>>,
-        children: &Query<&Children, Allow<Disabled>>,
-        max_depth: usize,
-        world_position: Vec2,
-        layers: RenderLayers,
-    ) -> Option<Entity> {
-        if !world_position.is_finite() || layers.is_empty() {
-            return None;
-        }
-        sprites
-            .iter()
-            .filter_map(|(entity, sprite, global, visibility, sprite_layers)| {
-                if visibility.is_some_and(|visibility| !visibility.get())
-                    || !layers.intersects(sprite_layers.copied().unwrap_or_default())
-                    || !global.z().is_finite()
-                    || !contains(sprite, global, world_position)
-                {
-                    return None;
-                }
-                Some((
-                    entity,
-                    PainterOrder {
-                        layer: sprite.layer,
-                        z: global.z(),
-                        sort_key: sprite.sort_key,
-                        sort_y: sprite.world_sort_y(global),
-                    },
-                ))
-            })
-            .max_by(|(left, left_order), (right, right_order)| {
-                left_order.cmp(right_order).then_with(|| {
-                    hierarchy_order_queries(parents, children, max_depth, *left)
-                        .cmp(&hierarchy_order_queries(
-                            parents, children, max_depth, *right,
-                        ))
-                        .then_with(|| left.index_u32().cmp(&right.index_u32()))
+    impl PickSources<'_, '_> {
+        fn pick(&self, projected: PresentedPoint2d) -> Option<Entity> {
+            #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+            if let Some(presented) = self.presented.as_deref() {
+                return Some(
+                    presented
+                        .pick_raster(
+                            projected.target,
+                            projected.presentation,
+                            projected.view,
+                            projected.screen_position,
+                            self.entities,
+                        )?
+                        .entity,
+                );
+            }
+            let layers = CameraLayers2d::for_view_id(
+                self.camera_layers.as_deref(),
+                projected.view,
+                projected.camera,
+                |entity| self.render_layers.get(entity).ok().copied(),
+            );
+            if !projected.world_position.is_finite() || layers.is_empty() {
+                return None;
+            }
+            let has_parallax = !self.parallax.is_empty();
+            let max_depth = self.entities.len() as usize;
+            let hierarchy =
+                |entity| hierarchy_order_queries(&self.parents, &self.children, max_depth, entity);
+            self.sprites
+                .iter()
+                .filter_map(|(entity, sprite, global, visibility, sprite_layers)| {
+                    if visibility.is_some_and(|visibility| !visibility.get())
+                        || !layers.intersects(sprite_layers.copied().unwrap_or_default())
+                    {
+                        return None;
+                    }
+                    let pose = has_parallax
+                        .then(|| self.parallax.placement(entity, projected.mapping))
+                        .flatten();
+                    let order = hit_order(sprite, global, projected.world_position, pose)?;
+                    Some((entity, order))
                 })
-            })
-            .map(|(entity, _)| entity)
+                .max_by(|(left, left_order), (right, right_order)| {
+                    left_order.cmp(right_order).then_with(|| {
+                        hierarchy(*left)
+                            .cmp(&hierarchy(*right))
+                            .then_with(|| left.index_u32().cmp(&right.index_u32()))
+                    })
+                })
+                .map(|(entity, _)| entity)
+        }
     }
 
     fn hierarchy_order_queries(
@@ -581,6 +607,15 @@ mod tests {
 /// Use after spatial propagation to query the completed transforms and inherited visibility.
 #[must_use]
 pub fn pick_2d(world: &World, world_position: Vec2, layers: RenderLayers) -> Option<Entity> {
+    pick_with_translation(world, world_position, layers, |_| None)
+}
+
+fn pick_with_translation(
+    world: &World,
+    world_position: Vec2,
+    layers: RenderLayers,
+    placement: impl Fn(Entity) -> Option<parallax::ParallaxPlacement>,
+) -> Option<Entity> {
     if !world_position.is_finite() || layers.is_empty() {
         return None;
     }
@@ -600,20 +635,11 @@ pub fn pick_2d(world: &World, world_position: Vec2, layers: RenderLayers) -> Opt
                         .copied()
                         .unwrap_or_default(),
                 )
-                || !global.z().is_finite()
-                || !contains(sprite, global, world_position)
             {
                 return None;
             }
-            Some((
-                entity,
-                PainterOrder {
-                    layer: sprite.layer,
-                    z: global.z(),
-                    sort_key: sprite.sort_key,
-                    sort_y: sprite.world_sort_y(global),
-                },
-            ))
+            let order = hit_order(sprite, global, world_position, placement(entity))?;
+            Some((entity, order))
         })
         .max_by(|(left, left_order), (right, right_order)| {
             left_order.cmp(right_order).then_with(|| {
@@ -625,7 +651,12 @@ pub fn pick_2d(world: &World, world_position: Vec2, layers: RenderLayers) -> Opt
         .map(|(entity, _)| entity)
 }
 
-fn contains(sprite: &Sprite, global: &GlobalTransform2d, world_position: Vec2) -> bool {
+fn hit_order(
+    sprite: &Sprite,
+    global: &GlobalTransform2d,
+    world_position: Vec2,
+    placement: Option<parallax::ParallaxPlacement>,
+) -> Option<PainterOrder> {
     let affine = global.affine();
     let determinant = affine.matrix2.determinant();
     let half_size = sprite.size.abs() * 0.5;
@@ -633,12 +664,20 @@ fn contains(sprite: &Sprite, global: &GlobalTransform2d, world_position: Vec2) -
         || half_size.min_element() <= 0.0
         || !determinant.is_finite()
         || determinant == 0.0
+        || !global.z().is_finite()
     {
-        return false;
+        return None;
     }
-    let relative =
-        affine.matrix2.inverse() * (world_position - affine.translation) - sprite.local_center();
-    relative.abs().cmple(half_size).all()
+    let origin = placement.map_or(affine.translation, |pose| pose.presented);
+    let relative = affine.matrix2.inverse() * (world_position - origin) - sprite.local_center();
+    relative.abs().cmple(half_size).all().then(|| PainterOrder {
+        layer: sprite.layer,
+        z: global.z(),
+        sort_key: sprite.sort_key,
+        sort_y: sprite
+            .y_sort_anchor
+            .map_or(0.0, |anchor| (affine.matrix2 * anchor).y + origin.y),
+    })
 }
 
 fn hierarchy_order(world: &World, mut entity: Entity) -> (u32, Vec<usize>) {

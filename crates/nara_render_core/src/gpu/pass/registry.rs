@@ -5,7 +5,8 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    ExtractedView, RenderFramePacket, RenderImage2d, ViewDimension,
+    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderPresentationStamp,
+    ViewDimension,
     gpu::{GraphPass, PostProcessPass, PostProcessStage, WgpuRenderError},
     graph::{GraphError, PassId},
 };
@@ -23,6 +24,7 @@ pub struct RenderPassRegistry {
     views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
+    windows: HashMap<WindowId, RenderPresentationStamp>,
 }
 
 impl RenderPassRegistry {
@@ -292,19 +294,14 @@ impl RenderPassRegistry {
         }
     }
 
-    pub(in crate::gpu) fn begin_frame_extraction<'a>(
+    pub(in crate::gpu) fn begin_frame_extraction(
         &mut self,
         world: &World,
-        frames: impl Iterator<Item = &'a RenderFramePacket> + Clone,
+        frames: &[&RenderFramePacket],
+        complete: bool,
     ) {
-        for (dimension, pass) in &mut self.views {
-            let has_views = frames.clone().any(|frame| {
-                frame
-                    .views()
-                    .iter()
-                    .any(|view| view.dimension() == *dimension)
-            });
-            pass.begin_frame_extraction(world, has_views);
+        for pass in self.views.values_mut() {
+            pass.begin_frame_extraction(world, frames, complete);
         }
     }
 
@@ -378,6 +375,7 @@ impl RenderPassRegistry {
     }
 
     pub fn clear_caches(&mut self) {
+        self.windows.clear();
         for pass in self.views.values_mut() {
             pass.clear_caches();
         }
@@ -392,24 +390,50 @@ impl RenderPassRegistry {
         }
     }
 
+    /// Publishes a successfully displayed window using its packet from the render report.
     pub fn on_presented(
         &mut self,
         world: &mut World,
         frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
+        let RenderFrameTarget::Window(window) = frame.target() else {
+            return Ok(());
+        };
+        if self.windows.get(&window.id) != Some(&frame.presentation_stamp()) {
+            return Ok(());
+        }
+        self.windows.remove(&window.id);
         for hook in self.hooks() {
             hook.on_presented(world, frame)?;
         }
         Ok(())
     }
 
+    pub(in crate::gpu) fn on_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        match frame.target() {
+            RenderFrameTarget::Window(window) => {
+                self.windows.insert(window.id, frame.presentation_stamp());
+                for hook in self.hooks() {
+                    hook.on_window_submitted(world, frame);
+                }
+            }
+            RenderFrameTarget::Image(_) => {
+                for hook in self.hooks() {
+                    hook.on_image_submitted(world, frame);
+                }
+            }
+        }
+    }
+
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        self.windows.remove(&window);
         for hook in self.hooks() {
             hook.on_surface_invalidated(world, window);
         }
     }
 
     pub fn on_surface_detached(&mut self, world: &mut World) {
+        self.windows.clear();
         for hook in self.hooks() {
             hook.on_surface_detached(world);
         }
@@ -427,6 +451,11 @@ impl RenderPassRegistry {
             .map(|(_, pass)| pass)
             .chain(self.view_overlays.iter_mut().map(|(_, _, pass)| pass))
             .filter_map(|pass| pass.presentation_hook())
+            .chain(
+                self.views
+                    .values_mut()
+                    .filter_map(|pass| pass.presentation_hook()),
+            )
     }
 }
 

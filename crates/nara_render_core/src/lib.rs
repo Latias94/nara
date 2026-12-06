@@ -33,7 +33,7 @@ mod world_pointer;
 #[cfg(feature = "runtime")]
 pub mod runtime_integration {
     pub use crate::frame::build_window_overlay_frame_packet;
-    pub use crate::view::RenderExtractSet;
+    pub use crate::view::{RenderExtractSet, ViewEntityTransform2d};
     pub use crate::world_pointer::{
         PresentedDepthPanels, WorldPointerHits3d, clear_presented_window_frame,
         clear_presented_world_frame, publish_presented_world_frame,
@@ -47,8 +47,8 @@ pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{
     MAX_VIEWS_PER_TARGET, RenderFrame, RenderFrameBuilder, RenderFramePacket,
-    RenderFrameSourceGeneration, RenderImageTargets, RenderTargetDependency,
-    build_image_render_frame_packet, build_render_frame_packet,
+    RenderFrameSourceGeneration, RenderImageTargets, RenderPresentationStamp,
+    RenderTargetDependency, build_image_render_frame_packet, build_render_frame_packet,
     build_render_frame_packet_with_world_canvas,
 };
 pub use nara_core::{Color, RenderLayerMask};
