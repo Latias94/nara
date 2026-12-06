@@ -5,10 +5,56 @@ use uuid::Uuid;
 #[cfg(feature = "cooked")]
 use bevy_ecs::component::Component;
 #[cfg(feature = "cooked")]
+use nara_core::AssetId;
+#[cfg(feature = "cooked")]
 use nara_reflect::{Schema, SchemaValue};
 
 pub const MAX_PREFAB_DEPTH: usize = 32;
 pub const MAX_EXPANDED_ENTITIES: usize = 65_536;
+
+#[cfg(feature = "cooked")]
+pub(crate) const PREFAB_LINEAGE_COMPONENTS: [&str; 2] =
+    [PrefabOrigin::COMPONENT_ID, PrefabMember::COMPONENT_ID];
+
+/// Durable lineage of a prefab root. `SceneMember` stores its world-scoped instance.
+#[cfg(feature = "cooked")]
+#[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.PrefabOrigin",
+    version = 1,
+    component_capabilities(inspect),
+    field_capabilities(inspect)
+)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PrefabOrigin {
+    pub prefab: AssetId,
+    pub instance_uuid: EntityUuid,
+}
+
+/// Durable lineage of a non-root entity. The path lists the authored UUID segments of its mounts.
+#[cfg(feature = "cooked")]
+#[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
+#[schema(
+    crate = "nara_reflect",
+    id = "nara.PrefabMember",
+    version = 1,
+    component_capabilities(inspect),
+    field_capabilities(inspect)
+)]
+#[cfg_attr(
+    any(feature = "serde", feature = "postcard"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct PrefabMember {
+    pub root: EntityUuid,
+    pub prefab: AssetId,
+    pub slot: u32,
+    pub child_path: Vec<EntityUuid>,
+}
 
 /// Records where the outer scene's mount UUID takes precedence over a nested fallback.
 /// This column is consumed by NPRF preparation and never inserted into ECS.

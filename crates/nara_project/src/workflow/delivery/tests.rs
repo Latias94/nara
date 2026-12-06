@@ -1383,6 +1383,96 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000005",
 }
 
 #[test]
+fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product() {
+    use nara_asset::{ImportContext, ImportedBundle, ImportedProduct};
+    use nara_scene::{authoring::SceneEntity, components::SpriteSource, cook::cook_prefab};
+
+    const SOURCE: &str = "0193a100-1111-7000-8000-000000000008";
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    fixture(project);
+    fs::write(project.join("nara.toml"), format!(
+        "[project]\nname = 'Auxiliary prefab fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{SOURCE}']\n",
+    )).unwrap();
+    let assets = project.join("assets");
+    let source_file = assets.join("bundle.fixture");
+    let meta = format!(r#"AssetMeta(id: "{SOURCE}", importer: "fixture.bundle", settings: ())"#);
+    fs::write(assets.join("bundle.fixture.meta"), &meta).unwrap();
+    let meta = nara_asset::AssetMeta::from_ron(&meta).unwrap();
+    let owner = ImportContext::new(&meta, "test")
+        .named_subproduct("prefab")
+        .unwrap();
+    let source_id = owner.source_id();
+    let mut importers = default_importers().unwrap();
+    importers
+        .register_adapter("fixture.bundle", "1", |bytes, context| {
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    AssetProductRef::primary(context.source_id()),
+                    NpakEntryKind::Raw,
+                    b"fixture bundle".to_vec(),
+                    Vec::new(),
+                ),
+                vec![ImportedProduct::new(
+                    context.named_subproduct("prefab")?,
+                    NpakEntryKind::Prefab,
+                    bytes.to_vec(),
+                    Vec::new(),
+                )],
+            )
+        })
+        .unwrap();
+    let cook = || {
+        cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            importers.clone(),
+            || false,
+            |_| {},
+        )
+    };
+
+    let mut document = SceneDocument::new("0513a100-1111-7000-8000-000000000001".parse().unwrap());
+    let mut root = SceneEntity::new(
+        "0513a100-1111-7000-8000-000000000002".parse().unwrap(),
+        "Root",
+    );
+    root.set(&SpriteSource {
+        image: Some(MATERIAL.parse().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    for id in [
+        "0513a100-1111-7000-8000-000000000003",
+        "0513a100-1111-7000-8000-000000000004",
+    ] {
+        let mut child = SceneEntity::new(id.parse().unwrap(), "Child");
+        child.parent = Some(root.id);
+        document.entities.push(child);
+    }
+    document.entities.push(root);
+    let cooked = cook_prefab(
+        source_id,
+        &document,
+        &ComponentSchemaCatalog::default(),
+        |_| Err("unexpected prefab"),
+    )
+    .unwrap();
+    let slots = 40 + 32 * cooked.asset_dependencies.len();
+    let mut collision = cooked.bytes.clone();
+    collision.copy_within(slots + 64..slots + 80, slots + 104);
+    fs::write(&source_file, collision).unwrap();
+    assert!(
+        matches!(cook(), Err(DeliveryError::Asset { id, message, .. }) if id == source_id && message.contains("repeats segment"))
+    );
+
+    fs::write(source_file, cooked.bytes).unwrap();
+    assert!(matches!(cook(), Err(DeliveryError::WrongProductKind {
+        owner: actual_owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
+    }) if actual_owner == owner && reference == AssetProductRef::primary(MATERIAL.parse().unwrap())));
+}
+
+#[test]
 fn cook_requires_the_prefab_importer_for_instance_sources() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();

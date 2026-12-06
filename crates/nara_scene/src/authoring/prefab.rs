@@ -292,6 +292,8 @@ pub enum PrefabError {
     DepthLimit { asset: AssetId, limit: usize },
     #[error("prefab expansion exceeds the entity limit of {limit}")]
     EntityLimit { limit: usize },
+    #[error("prefab expansion exceeds the mount binding path budget of {limit} bytes")]
+    BindingPathByteLimit { limit: usize },
     #[error("prefab expansion produced duplicate entity UUID {entity}")]
     EntityCollision { entity: EntityUuid },
     #[error("could not derive an entity UUID for prefab instance {instance}, child {child}")]

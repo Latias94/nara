@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     rc::Rc,
 };
 
@@ -23,9 +23,11 @@ use super::{
     },
     DeferredPrefabOverride, EntityIds, ExpandedScene, InstanceEntityIds, MAX_EXPANDED_ENTITIES,
     MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError, PrefabOverridePath, PrefabProvenance,
-    address::{find_schema, nested_shape, split_target},
+    address::{find_schema, is_entity_set, nested_shape, split_target},
     child_id, decode_override_value, derive_path,
 };
+
+const MAX_BINDING_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn expand(
     source: &SceneDocument,
@@ -73,6 +75,9 @@ pub(super) fn expand(
         expansion.entity(entity, entity.id, entity.parent, &outer, None)?;
     }
     expansion.entities.sort_unstable_by_key(|entity| entity.id);
+    if let Some(bindings) = &mut expansion.mount_bindings {
+        bindings.canonicalize_sets(source.id, &expansion.entities, schemas)?;
+    }
     Ok((
         ExpandedScene {
             document: SceneDocument {
@@ -102,16 +107,141 @@ pub(crate) enum TemplateEntityBinding {
 pub(crate) struct TemplateMountBindings {
     pub(crate) fields: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, FieldBindings>>,
     pub(crate) animation: BTreeSet<EntityUuid>,
+    path_bytes: usize,
 }
 
 impl TemplateMountBindings {
-    fn fields(&mut self, entity: EntityUuid, component: &ComponentTypeId) -> &mut FieldBindings {
-        self.fields
+    fn trace(&mut self, entity: EntityUuid, component: &ComponentTypeId) -> BindingTrace<'_> {
+        let fields = self
+            .fields
             .entry(entity)
             .or_default()
             .entry(component.clone())
-            .or_default()
+            .or_default();
+        BindingTrace {
+            fields,
+            path_bytes: &mut self.path_bytes,
+        }
     }
+
+    fn canonicalize_sets(
+        &mut self,
+        document: DocumentId,
+        entities: &[SceneEntity],
+        schemas: &ComponentSchemaCatalog,
+    ) -> Result<(), PrefabError> {
+        for entity in entities {
+            let Some(components) = self.fields.get_mut(&entity.id) else {
+                continue;
+            };
+            for (id, fields) in components
+                .iter_mut()
+                .filter(|(_, fields)| !fields.is_empty())
+            {
+                if let Some(schema) = find_schema(schemas, id)
+                    && let Some(value) = entity.components.get(id).and_then(SceneComponent::value)
+                {
+                    canonicalize_set_paths(fields, schema, value).map_err(|source| {
+                        PrefabError::invalid_document(
+                            document,
+                            SceneDocumentError::InvalidComponentValue {
+                                entity: entity.id,
+                                component: id.clone(),
+                                source: source.into(),
+                            },
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct BindingTrace<'a> {
+    fields: &'a mut FieldBindings,
+    path_bytes: &'a mut usize,
+}
+
+impl BindingTrace<'_> {
+    fn record(
+        &mut self,
+        segments: &[ComponentFieldPathSegment],
+        binding: TemplateEntityBinding,
+    ) -> Result<(), PrefabError> {
+        let path = ComponentFieldPath::new(segments.iter().cloned());
+        // A set's canonical wire index can have more digits than its authored index.
+        let index_growth = 10
+            * usize::from(matches!(
+                segments.last(),
+                Some(ComponentFieldPathSegment::Index(_))
+            ));
+        let bytes = path.to_string().len() + index_growth;
+        if bytes > MAX_BINDING_PATH_BYTES - *self.path_bytes {
+            return Err(PrefabError::BindingPathByteLimit {
+                limit: MAX_BINDING_PATH_BYTES,
+            });
+        }
+        *self.path_bytes += bytes;
+        self.fields.insert(path, binding);
+        Ok(())
+    }
+}
+
+fn canonicalize_set_paths(
+    fields: &mut FieldBindings,
+    schema: &ComponentSchema,
+    value: &ComponentValue,
+) -> Result<(), ComponentCodecError> {
+    let mut set_indices = BTreeMap::new();
+    for (mut path, binding) in std::mem::take(fields) {
+        if let Some((ComponentFieldPathSegment::Index(index), parent)) =
+            path.segments().split_last()
+            && is_entity_set(schema, parent)
+        {
+            let parent = ComponentFieldPath::new(parent.iter().cloned());
+            let indices = match set_indices.entry(parent) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let list = value.get_path(entry.key())?;
+                    entry.insert(entity_set_wire_indices(list)?)
+                }
+            };
+            let &wire_index = indices.get(*index as usize).ok_or_else(|| {
+                ComponentCodecError::invalid_field(path.to_string(), "an existing set member")
+            })?;
+            let mut segments = path.into_segments();
+            segments.pop();
+            segments.push(ComponentFieldPathSegment::index(wire_index));
+            path = ComponentFieldPath::new(segments);
+        }
+        fields.insert(path, binding);
+    }
+    Ok(())
+}
+
+fn entity_set_wire_indices(list: &ComponentValue) -> Result<Vec<u32>, ComponentCodecError> {
+    let invalid = || ComponentCodecError::invalid_field("NPRF binding", "a set of entity UUIDs");
+    let ComponentValue::List(items) = list else {
+        return Err(invalid());
+    };
+    let mut sorted = items
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let ComponentValue::EntityReference(id) = value else {
+                return Err(invalid());
+            };
+            Ok((*id, index))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Entity sets use UUID ordering in both the native BTreeSet and dynamic Postcard codec.
+    sorted.sort_unstable_by_key(|&(uuid, _)| uuid);
+    let mut positions = vec![0; sorted.len()];
+    for (wire_index, (_, original_index)) in (0..).zip(sorted) {
+        positions[original_index] = wire_index;
+    }
+    Ok(positions)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,9 +275,9 @@ impl Scope<'_> {
         &self,
         value: &mut ComponentValue,
         fallback: Option<&Scope<'_>>,
-        trace: Option<(&mut FieldBindings, &ComponentFieldPath)>,
-    ) {
-        if let Some((fields, prefix)) = trace {
+        trace: Option<(BindingTrace<'_>, &ComponentFieldPath)>,
+    ) -> Result<(), PrefabError> {
+        if let Some((mut trace, prefix)) = trace {
             // Enum variants are one-key maps in ComponentValue. Use the concrete key so
             // a sparse variant edit can replace bindings recorded for that subtree.
             let mut path: Vec<_> = prefix
@@ -160,24 +290,20 @@ impl Scope<'_> {
                     segment => segment.clone(),
                 })
                 .collect();
-            fields.retain(|key, _| !key.segments().starts_with(&path));
-            remap_with_paths(value, &mut path, &mut |id, path| {
+            trace
+                .fields
+                .retain(|key, _| !key.segments().starts_with(&path));
+            return remap_with_paths(value, &mut path, &mut |id, path| {
                 if let Some(target) = self.resolve(*id) {
                     *id = target;
                 } else if let Some(&target) = fallback.and_then(|scope| scope.ids.get(id)) {
-                    fields.insert(
-                        path.iter().cloned().collect(),
-                        TemplateEntityBinding::MountFallback(*id),
-                    );
+                    trace.record(path, TemplateEntityBinding::MountFallback(*id))?;
                     *id = target;
                 } else {
-                    fields.insert(
-                        path.iter().cloned().collect(),
-                        TemplateEntityBinding::Unresolved(*id),
-                    );
+                    trace.record(path, TemplateEntityBinding::Unresolved(*id))?;
                 }
+                Ok(())
             });
-            return;
         }
         visit_entity_references_mut(value, |id| {
             if let Some(final_id) = self
@@ -187,6 +313,7 @@ impl Scope<'_> {
                 *id = final_id;
             }
         });
+        Ok(())
     }
 
     fn component(
@@ -195,7 +322,7 @@ impl Scope<'_> {
         id: &ComponentTypeId,
         source: &SceneComponent,
         fallback: Option<&Scope<'_>>,
-        fields: Option<&mut FieldBindings>,
+        trace: Option<BindingTrace<'_>>,
     ) -> Result<SceneComponent, PrefabError> {
         let SceneComponent::Known { version, value } = source else {
             return Ok(source.clone());
@@ -216,7 +343,7 @@ impl Scope<'_> {
             })?;
         }
         let root = ComponentFieldPath::empty();
-        self.remap(&mut value, fallback, fields.map(|fields| (fields, &root)));
+        self.remap(&mut value, fallback, trace.map(|trace| (trace, &root)))?;
         Ok(SceneComponent::known(*version, value))
     }
 
@@ -252,26 +379,27 @@ impl Scope<'_> {
 fn remap_with_paths(
     value: &mut ComponentValue,
     path: &mut Vec<ComponentFieldPathSegment>,
-    remap: &mut impl FnMut(&mut EntityUuid, &[ComponentFieldPathSegment]),
-) {
+    remap: &mut impl FnMut(&mut EntityUuid, &[ComponentFieldPathSegment]) -> Result<(), PrefabError>,
+) -> Result<(), PrefabError> {
     match value {
-        ComponentValue::EntityReference(id) => remap(id, path),
+        ComponentValue::EntityReference(id) => remap(id, path)?,
         ComponentValue::List(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 path.push(ComponentFieldPathSegment::index(index as u32));
-                remap_with_paths(item, path, remap);
+                remap_with_paths(item, path, remap)?;
                 path.pop();
             }
         }
         ComponentValue::Map(fields) => {
             for (key, value) in fields {
                 path.push(ComponentFieldPathSegment::field(key));
-                remap_with_paths(value, path, remap);
+                remap_with_paths(value, path, remap)?;
                 path.pop();
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 struct Mount {
@@ -391,12 +519,19 @@ where
             .iter()
             .map(|(component, record)| {
                 let mut fields = FieldBindings::new();
-                let trace = self.mount_bindings.as_ref().map(|_| &mut fields);
+                let trace = self.mount_bindings.as_mut().map(|bindings| BindingTrace {
+                    fields: &mut fields,
+                    path_bytes: &mut bindings.path_bytes,
+                });
                 let record = scope.component(entity.id, component, record, None, trace)?;
                 if let Some(bindings) = &mut self.mount_bindings
                     && !fields.is_empty()
                 {
-                    *bindings.fields(id, component) = fields;
+                    bindings
+                        .fields
+                        .entry(id)
+                        .or_default()
+                        .insert(component.clone(), fields);
                 }
                 Ok((component.clone(), record))
             })
@@ -500,17 +635,11 @@ where
                     component: component.clone(),
                 });
             };
-            let fields = self
+            let trace = self
                 .mount_bindings
                 .as_mut()
-                .map(|bindings| bindings.fields(mount.id, component));
-            entry.insert(enclosing.component(
-                entity.id,
-                component,
-                record,
-                Some(&scope),
-                fields,
-            )?);
+                .map(|bindings| bindings.trace(mount.id, component));
+            entry.insert(enclosing.component(entity.id, component, record, Some(&scope), trace)?);
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
                 if let Some(bindings) = &mut self.mount_bindings {
@@ -625,8 +754,8 @@ where
                 let trace = self
                     .mount_bindings
                     .as_mut()
-                    .map(|bindings| (bindings.fields(target_id, &component), edit.path.field()));
-                enclosing.remap(&mut replacement, Some(prefab), trace);
+                    .map(|bindings| (bindings.trace(target_id, &component), edit.path.field()));
+                enclosing.remap(&mut replacement, Some(prefab), trace)?;
                 edit.previous = value
                     .set_path(edit.path.field(), replacement)
                     .map_err(|error| invalid(error.into()))?;

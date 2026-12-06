@@ -25,9 +25,9 @@ use nara_asset::{
 use nara_core::AssetId;
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    Name, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-    SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
+    LiveEntityAddress, Name, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent,
+    SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin,
+    ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedSceneError, UnknownComponentPolicy},
@@ -536,13 +536,13 @@ fn switch_commits_after_preload_and_keeps_original_roots_and_independent_scenes(
     assert_eq!(
         events,
         [
-            SceneEvent::Unloaded {
-                instance: original,
-                scene_id: FIRST.parse().unwrap()
-            },
             SceneEvent::Ready {
                 instance: next,
                 scene_id: SECOND.parse().unwrap()
+            },
+            SceneEvent::Unloaded {
+                instance: original,
+                scene_id: FIRST.parse().unwrap()
             },
         ]
     );
@@ -1119,10 +1119,16 @@ fn a_reentrant_sync_switch_keeps_the_newest_main_scene() {
             ..Default::default()
         });
         let second = SECOND.parse().unwrap();
-        assert!(matches!(
-            switch_scene_sync(world, second),
-            Err(SceneError::ActivationCancelled { scene_id }) if scene_id == second
-        ));
+        let result = switch_scene_sync(world, second);
+        if on_remove {
+            // Retirement hooks run after the second scene has committed.
+            let committed = result.unwrap();
+            assert_eq!(world.resource::<SceneManager>().state(committed), None);
+        } else {
+            assert!(
+                matches!(result, Err(SceneError::ActivationCancelled { scene_id }) if scene_id == second)
+            );
+        }
 
         let newest = world.resource::<Reenter>().activated.unwrap();
         let manager = world.resource::<SceneManager>();
@@ -1161,6 +1167,7 @@ fn an_on_add_hook_can_cancel_its_own_sync_activation_and_keep_the_main_scene() {
         .entities(original)
         .unwrap()
         .clone();
+    let revision = world.resource::<SceneManager>().revision();
     world.insert_resource(CancelActivation);
     let id = SECOND.parse().unwrap();
     let mut events = world
@@ -1182,6 +1189,7 @@ fn an_on_add_hook_can_cancel_its_own_sync_activation_and_keep_the_main_scene() {
     assert_eq!(manager.main_instance(), Some(original));
     assert_eq!(manager.entities(original), Some(&original_entities));
     assert_eq!(manager.state(*instance), None);
+    assert_eq!(manager.revision(), revision);
     assert_eq!(
         world
             .query::<&SceneMember>()
@@ -1195,68 +1203,141 @@ fn an_on_add_hook_can_cancel_its_own_sync_activation_and_keep_the_main_scene() {
 #[test]
 fn an_unload_hook_sees_the_new_main_scene_and_can_request_its_unload() {
     #[derive(Resource)]
-    struct Cancel(Option<SceneInstanceId>);
+    struct UnloadIncoming;
+
+    let mut app = app(pack(true));
+    let world = app.world_mut().unwrap();
+    world
+        .register_component_hooks::<Sector>()
+        .on_remove(|mut world, context| {
+            if world.contains_resource::<UnloadIncoming>() {
+                let old = world.get::<SceneMember>(context.entity).unwrap().0;
+                let mut manager = world.resource_mut::<SceneManager>();
+                if let Some(instance) = manager.main_instance() {
+                    assert_ne!(instance, old);
+                    assert_eq!(manager.state(instance), Some(&SceneLoadState::Ready));
+                    manager.despawn_scene(instance);
+                }
+            }
+        });
+    let first = FIRST.parse().unwrap();
+    let second = SECOND.parse().unwrap();
+    let original = switch_scene_sync(world, first).unwrap();
+    world.insert_resource(UnloadIncoming);
+    let mut cursor = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+
+    let incoming = switch_scene_sync(world, second).unwrap();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), None);
+    assert_eq!(manager.state(incoming), None);
+    assert_eq!(manager.state(original), None);
+    assert_eq!(world.query::<&SceneMember>().iter(world).count(), 0);
+    assert_eq!(
+        cursor
+            .read(world.resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            SceneEvent::Ready {
+                instance: incoming,
+                scene_id: second
+            },
+            SceneEvent::Unloaded {
+                instance: original,
+                scene_id: first
+            },
+            SceneEvent::Unloaded {
+                instance: incoming,
+                scene_id: second
+            },
+        ]
+    );
+}
+
+#[test]
+fn retirement_hook_can_despawn_an_incoming_member_after_commit() {
+    #[derive(Default, Resource)]
+    struct Removed(Option<LiveEntityAddress>);
 
     let mut app = app(pack(true));
     let world = app.world_mut().unwrap();
     world
         .register_component_hooks::<Sector>()
         .on_remove(|mut world, _| {
-            if let Some(instance) = world
-                .get_resource_mut::<Cancel>()
-                .and_then(|mut cancel| cancel.0.take())
-            {
-                let mut manager = world.resource_mut::<SceneManager>();
-                assert_eq!(manager.main_instance(), Some(instance));
-                assert_eq!(manager.state(instance), Some(&SceneLoadState::Ready));
-                manager.despawn_scene(instance);
-            }
+            world.commands().queue(|world: &mut World| {
+                let manager = world.resource::<SceneManager>();
+                let Some(instance) = manager.main_instance() else {
+                    return;
+                };
+                let (&uuid, &child) = manager
+                    .entities(instance)
+                    .unwrap()
+                    .last_key_value()
+                    .unwrap();
+                assert!(world.get::<ChildOf>(child).is_some());
+                assert!(world.despawn(child));
+                world.resource_mut::<Removed>().0 = Some(LiveEntityAddress {
+                    instance,
+                    entity: uuid,
+                });
+            });
         });
+    world.init_resource::<Removed>();
     let first = FIRST.parse().unwrap();
     let second = SECOND.parse().unwrap();
     let original = switch_scene_sync(world, first).unwrap();
-    let incoming = world.resource_mut::<SceneManager>().switch_scene(second);
-    world.insert_resource(Cancel(Some(incoming)));
     let mut cursor = world
         .resource::<Messages<SceneEvent>>()
         .get_cursor_current();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update_with_delta(Duration::ZERO).unwrap();
-        let world = app.world();
-        let events = cursor
+    let incoming = switch_scene_sync(world, second).unwrap();
+    let removed = world.resource::<Removed>().0.unwrap();
+    assert_eq!(removed.instance, incoming);
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), Some(incoming));
+    assert_eq!(manager.resolve_live_entity(world, removed), None);
+    assert_eq!(
+        world
+            .query::<&SceneMember>()
+            .iter(world)
+            .copied()
+            .collect::<Vec<_>>(),
+        [SceneMember(incoming)]
+    );
+    assert_eq!(
+        cursor
             .read(world.resource::<Messages<SceneEvent>>())
             .cloned()
-            .collect::<Vec<_>>();
-        if events.contains(&SceneEvent::Unloaded {
-            instance: original,
-            scene_id: first,
-        }) {
-            assert_eq!(
-                events,
-                [
-                    SceneEvent::Unloaded {
-                        instance: original,
-                        scene_id: first
-                    },
-                    SceneEvent::Unloaded {
-                        instance: incoming,
-                        scene_id: second
-                    },
-                ]
-            );
-            let manager = world.resource::<SceneManager>();
-            assert_eq!(manager.main_instance(), None);
-            assert_eq!(manager.state(incoming), None);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "incoming scene never reached activation"
-        );
-        std::thread::yield_now();
-    }
+            .collect::<Vec<_>>(),
+        [
+            SceneEvent::Ready {
+                instance: incoming,
+                scene_id: second
+            },
+            SceneEvent::Unloaded {
+                instance: original,
+                scene_id: first
+            },
+        ]
+    );
+    world.resource_mut::<SceneManager>().despawn_scene(incoming);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world.resource::<SceneManager>().ready_instances().count(),
+        0
+    );
+    assert_eq!(
+        cursor
+            .read(world.resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [SceneEvent::Unloaded {
+            instance: incoming,
+            scene_id: second
+        }]
+    );
 }
 
 #[test]
@@ -1349,6 +1430,9 @@ fn switch_commits_the_same_scene_revision_whose_dependencies_it_requested() {
 fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
     use bevy_ecs::entity_disabling::Disabled;
 
+    #[derive(Component)]
+    struct CustomDisabled;
+
     let mut app = app(pack(true));
     let world = app.world_mut().unwrap();
     let first = FIRST.parse().unwrap();
@@ -1357,10 +1441,18 @@ fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
     assert_eq!(settle(&mut app, separate), SceneLoadState::Ready);
     let world = app.world_mut().unwrap();
     let manager = world.resource::<SceneManager>();
-    let parent = *manager.entities(main).unwrap().values().next().unwrap();
+    let mut own = manager.entities(main).unwrap().values().copied();
+    let parent = own.next().unwrap();
+    let hidden = own.next().unwrap();
     let other_root = *manager.entities(separate).unwrap().values().next().unwrap();
     let decoration = world.spawn(ChildOf(parent)).id();
     let disabled = world.spawn((SceneMember(main), Disabled)).id();
+    world.register_disabling_component::<CustomDisabled>();
+    world
+        .entity_mut(hidden)
+        .remove::<(ChildOf, SceneMember)>()
+        .insert(CustomDisabled);
+    let custom_dynamic = world.spawn((SceneMember(main), CustomDisabled)).id();
     world.entity_mut(other_root).insert(ChildOf(decoration));
     world.resource_mut::<SceneManager>().despawn_scene(main);
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -1369,6 +1461,8 @@ fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
     assert!(world.get_entity(parent).is_err());
     assert!(world.get_entity(decoration).is_err());
     assert!(world.get_entity(disabled).is_err());
+    assert!(world.get_entity(hidden).is_err());
+    assert!(world.get_entity(custom_dynamic).is_err());
     assert_eq!(
         world.get::<SceneMember>(other_root),
         Some(&SceneMember(separate))

@@ -439,6 +439,7 @@ impl<'a> PreparedSceneRow<'a> {
     }
 
     /// Exact 3D product references and their expected kinds.
+    #[cfg(any(feature = "cook", feature = "runtime"))]
     pub fn asset_links_3d(
         &self,
     ) -> impl Iterator<Item = (&'static str, AssetProductRef, nara_asset::NpakEntryKind)> + use<>
@@ -572,6 +573,13 @@ pub enum CookedSceneError {
     InvalidNamespaceParent { entity: EntityUuid, parent: i32 },
     #[error("NPRF namespace chain cycles through entity {0}")]
     NamespaceCycle(EntityUuid),
+    #[error("NPRF repeats segment {segment} under namespace slot {parent_slot}")]
+    DuplicateNamespaceSegment {
+        parent_slot: usize,
+        segment: EntityUuid,
+    },
+    #[error("NPRF reserves component '{0}' for prefab lineage")]
+    ReservedPrefabComponent(&'static str),
     #[error("NPRF cannot derive a UUID for namespace {namespace} and segment {segment}")]
     InvalidPrefabUuid {
         namespace: EntityUuid,

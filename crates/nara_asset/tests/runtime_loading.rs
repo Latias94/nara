@@ -744,7 +744,6 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
     let root = directory.path().join("assets");
     fs::create_dir(&root).unwrap();
     let unmapped = [
-        (MAIN, "example.prefab.ron", "nara.prefab"),
         (DEPENDENCY, "example.txt", "custom.example"),
         (
             "0193a100-1111-7000-8000-000000000041",

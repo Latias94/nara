@@ -29,7 +29,7 @@ use crate::{
         ReflectionProbe3dSource, SpatialAudio3d, SpotLight, TilemapSourceError,
     },
     cooked::wire,
-    prefab_identity::{PrefabRootBindings, PrefabRootField},
+    prefab_identity::{PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings, PrefabRootField},
 };
 
 /// A cooked scene and its stable dependency inventory.
@@ -269,7 +269,9 @@ fn encode_flattened(
         }
         for (id, component) in &entity.components {
             if id == names.id()
-                || prefab.is_some() && id.as_str() == PrefabRootBindings::COMPONENT_ID
+                || prefab.is_some()
+                    && (id.as_str() == PrefabRootBindings::COMPONENT_ID
+                        || PREFAB_LINEAGE_COMPONENTS.contains(&id.as_str()))
             {
                 return Err(CookSceneError::ReservedComponent(id.clone()));
             }

@@ -6,7 +6,10 @@ use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
 use crate::{
     animation::AnimationTargetBindings,
-    prefab_identity::{MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PrefabRootBindings, child_id},
+    prefab_identity::{
+        MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings,
+        child_id,
+    },
 };
 
 use super::{
@@ -90,11 +93,10 @@ impl MountBindings {
                     .authored
                     .parse()
                     .map_err(|_| CookedSceneError::Format("invalid NPRF mount lookup UUID"))?;
-                if path.is_empty()
-                    || rows
-                        .columns
-                        .binary_search_by_key(&ty, |column| column.type_hash)
-                        .is_err()
+                if rows
+                    .columns
+                    .binary_search_by_key(&ty, |column| column.type_hash)
+                    .is_err()
                     || result
                         .fields
                         .entry(ty)
@@ -203,6 +205,7 @@ impl<'a> CookedPrefab<'a> {
         reader.expect_minimum(count, SLOT_BYTES)?;
         let mut entities = Vec::<EntityRow>::with_capacity(count);
         let mut slots = Vec::with_capacity(count);
+        let mut segments = BTreeSet::new();
         for slot in 0..count {
             let id = reader.read_uuid()?;
             if entities.last().is_some_and(|previous| previous.id >= id) {
@@ -221,10 +224,19 @@ impl<'a> CookedPrefab<'a> {
                     parent: namespace,
                 },
             )?;
+            let segment = reader.read_uuid()?;
+            if let Some(parent_slot) = namespace
+                && !segments.insert((parent_slot, segment))
+            {
+                return Err(CookedSceneError::DuplicateNamespaceSegment {
+                    parent_slot,
+                    segment,
+                });
+            }
             entities.push(EntityRow { id, parent });
             slots.push(NamespaceSlot {
                 parent: namespace,
-                segment: reader.read_uuid()?,
+                segment,
             });
         }
 
@@ -244,6 +256,15 @@ impl<'a> CookedPrefab<'a> {
             }
         }
         let mut rows = CookedRows::parse_tail(reader, column_count, digest, assets, entities)?;
+        for component in PREFAB_LINEAGE_COMPONENTS {
+            if rows
+                .columns
+                .binary_search_by_key(&wire::type_hash(component), |column| column.type_hash)
+                .is_ok()
+            {
+                return Err(CookedSceneError::ReservedPrefabComponent(component));
+            }
+        }
         if !rows
             .animation_targets
             .scopes

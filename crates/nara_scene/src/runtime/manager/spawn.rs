@@ -1,4 +1,7 @@
-use bevy_ecs::prelude::{Entity, Messages, World};
+use bevy_ecs::{
+    entity::EntityHashSet,
+    prelude::{ChildOf, Entity, Messages, World},
+};
 use nara_asset::{
     AssetError, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
     is_runtime_asset_resident, load_asset_sync, load_product_dependency_sync,
@@ -132,10 +135,24 @@ pub(super) fn validate_parent(
     scene_id: AssetId,
     parent: Option<Entity>,
 ) -> Result<(), SceneError> {
-    if let Some(parent) = parent
-        && world.get_entity(parent).is_err()
-    {
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    if world.get_entity(parent).is_err() {
         return Err(SceneError::MissingParent { scene_id, parent });
+    }
+    let retiring = &world.resource::<SceneManager>().retiring_entities;
+    if !retiring.is_empty() {
+        let mut visited = EntityHashSet::default();
+        let ancestors = std::iter::successors(Some(parent), |&entity| {
+            world.get::<ChildOf>(entity).map(ChildOf::parent)
+        });
+        if ancestors
+            .take_while(|&entity| visited.insert(entity))
+            .any(|entity| retiring.contains(&entity))
+        {
+            return Err(SceneError::RetiringParent { scene_id, parent });
+        }
     }
     Ok(())
 }

@@ -328,8 +328,30 @@ fn split_component<'a, 'ids>(
 }
 
 pub(super) fn nested_shape<'a>(
+    shape: &'a ComponentValueShape,
+    tail: &[ComponentFieldPathSegment],
+) -> Option<ValueShape<'a>> {
+    shape_at_path(shape, tail, false)
+}
+
+pub(super) fn is_entity_set(schema: &ComponentSchema, path: &[ComponentFieldPathSegment]) -> bool {
+    let Some(ValueShape::Declared(shape)) = schema.fields().iter().find_map(|field| {
+        let tail = path.strip_prefix(field.path().segments())?;
+        shape_at_path(field.shape(), tail, true)
+    }) else {
+        return false;
+    };
+    let mut shape = shape.as_ref();
+    while let ComponentValueShape::Optional { value } = shape {
+        shape = value;
+    }
+    matches!(shape, ComponentValueShape::Set { item } if matches!(**item, ComponentValueShape::EntityRef))
+}
+
+fn shape_at_path<'a>(
     mut shape: &'a ComponentValueShape,
     tail: &[ComponentFieldPathSegment],
+    concrete: bool,
 ) -> Option<ValueShape<'a>> {
     for (index, segment) in tail.iter().enumerate() {
         while let ComponentValueShape::Optional { value } = shape {
@@ -340,7 +362,12 @@ pub(super) fn nested_shape<'a>(
                 &members.iter().find(|member| &member.name == name)?.shape
             }
             (ComponentValueShape::Map { value }, ComponentFieldPathSegment::Field(_)) => value,
-            (ComponentValueShape::Enum { variants }, ComponentFieldPathSegment::Variant(name)) => {
+            (ComponentValueShape::Enum { variants }, segment) => {
+                let name = match segment {
+                    ComponentFieldPathSegment::Variant(name) => name,
+                    ComponentFieldPathSegment::Field(name) if concrete => name,
+                    _ => return None,
+                };
                 match variants
                     .iter()
                     .find(|variant| variant.name == *name)?

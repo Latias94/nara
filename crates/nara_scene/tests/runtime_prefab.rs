@@ -1,6 +1,9 @@
 #![cfg(all(feature = "runtime", feature = "cook"))]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use bevy_ecs::{
     prelude::{
@@ -24,13 +27,18 @@ use nara_reflect::{
 use nara_scene::{
     LiveEntityAddress, Name, PrefabAsset, PrefabCommandsExt, PrefabInstantiateOptions,
     PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, RegisterSceneComponent,
-    SceneAsset, SceneError, SceneEvent, SceneInstanceId, SceneManager, SceneMember, ScenePlugin,
+    SceneAsset, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager,
+    SceneMember, ScenePlugin,
     animation::{AnimationPlayer, AnimationPlugin, PropertyAnimationClip},
-    authoring::{PrefabInstance, RawRon, SceneDocument, SceneEntity, prefab::expand_prefabs},
+    authoring::{
+        PrefabInstance, RawRon, SceneDocument, SceneEntity,
+        prefab::{PrefabError, expand_prefabs},
+    },
     components::AnimationSource,
     cook::{CookSceneError, CookedPrefabOutput, cook_flattened_scene, cook_prefab},
     cooked::{CookedPrefab, CookedRegistry, CookedScene, CookedSceneError},
-    instantiate_prefab_asset_sync, instantiate_prefab_sync, register_scene_dependency_validator,
+    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+    register_scene_dependency_validator,
     spatial::{Transform2d, Transform3d, Visibility},
     switch_scene_asset_sync,
 };
@@ -70,6 +78,16 @@ struct Links {
     choice: LinkChoice,
     dynamic: BTreeMap<String, ComponentValue>,
 }
+
+#[derive(Component, Debug, PartialEq, Schema)]
+#[schema(id = "fixture.TargetSet", version = 1)]
+struct TargetSet {
+    targets: BTreeSet<EntityUuid>,
+}
+
+#[derive(Component, Debug, PartialEq, Schema)]
+#[schema(id = "fixture.Target", version = 1, transparent)]
+struct Target(EntityUuid);
 
 impl Links {
     fn new(target: EntityUuid, parent: EntityUuid) -> Self {
@@ -133,7 +151,11 @@ fn mount(number: u128, parent: Option<u128>, prefab: u128) -> SceneEntity {
 
 fn catalog() -> ComponentSchemaCatalog {
     let mut schemas = nara_scene::authoring::builtin_component_schemas().unwrap();
-    schemas.push(Links::type_schema().unwrap());
+    schemas.extend([
+        Links::type_schema().unwrap(),
+        TargetSet::type_schema().unwrap(),
+        Target::type_schema().unwrap(),
+    ]);
     ComponentSchemaCatalog::from_components(schemas).unwrap()
 }
 
@@ -143,6 +165,10 @@ fn registry() -> CookedRegistry {
         .register_builtins()
         .unwrap()
         .register::<Links>()
+        .unwrap()
+        .register::<TargetSet>()
+        .unwrap()
+        .register::<Target>()
         .unwrap();
     registry
 }
@@ -256,6 +282,8 @@ fn app(source: RuntimeAssetSource) -> App {
     .unwrap();
     app.set_asset_source(source).unwrap();
     app.register_scene_component::<Links>().unwrap();
+    app.register_scene_component::<TargetSet>().unwrap();
+    app.register_scene_component::<Target>().unwrap();
     app
 }
 
@@ -279,7 +307,19 @@ fn assert_component<T: Component + std::fmt::Debug + PartialEq>(
 
 #[test]
 fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
-    let prefabs = nested_prefabs();
+    let mut prefabs = nested_prefabs();
+    prefabs
+        .get_mut(&asset(DELEGATE))
+        .unwrap()
+        .entities
+        .iter_mut()
+        .find(|row| row.id == entity(MOUNT))
+        .unwrap()
+        .set(&TargetSet {
+            targets: BTreeSet::from([entity(ATTACHMENT), entity(TARGET)]),
+        })
+        .unwrap();
+    assert!(child(child(entity(ROOT), MOUNT), TARGET) < child(entity(ROOT), ATTACHMENT));
     let cooked = cook_nested(&prefabs);
     assert_eq!(cooked.prefab_dependencies, [asset(DELEGATE), asset(INNER)]);
     assert_eq!(
@@ -380,6 +420,7 @@ fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
             let actual = (prefab_world, runtime_entity);
             assert_component::<Name>(expected, actual);
             assert_component::<Links>(expected, actual);
+            assert_component::<TargetSet>(expected, actual);
             assert_component::<AnimationSource>(expected, actual);
             assert_component::<Transform2d>(expected, actual);
             assert_component::<Transform3d>(expected, actual);
@@ -401,6 +442,12 @@ fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
         assert_eq!(
             prefab_world.get::<Links>(runtime.entities[&mounted]),
             Some(&Links::new(fallback, attachment))
+        );
+        assert_eq!(
+            prefab_world.get::<TargetSet>(runtime.entities[&mounted]),
+            Some(&TargetSet {
+                targets: BTreeSet::from([attachment, fallback]),
+            })
         );
         let mut expected_links = Links::new(player, mounted);
         expected_links.record.peer = fallback;
@@ -537,6 +584,108 @@ fn prefab_source_loader_shares_the_live_scene_schema_catalog() {
     let handle = load_asset_sync::<PrefabAsset>(world, asset(PREFAB)).unwrap();
     let prefab = world.resource::<Assets<PrefabAsset>>().get(handle).unwrap();
     assert_eq!(prefab.bytes(), cook_nested(&prefabs).bytes);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn project_directory_loads_authored_prefabs_and_their_nested_sources() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let mut root = mount(ROOT, None, INNER);
+    root.name = "Project prefab".into();
+    let mut nested = row(TARGET, "Nested target", Some(30));
+    nested.set(&Links::new(entity(TARGET), entity(30))).unwrap();
+    let catalog = catalog();
+    for (name, id, document) in [
+        ("project", PREFAB, document(PREFAB, vec![root])),
+        (
+            "nested",
+            INNER,
+            document(INNER, vec![row(30, "Nested root", None), nested]),
+        ),
+    ] {
+        document
+            .write_with(
+                assets.join(format!("{name}.prefab.ron")),
+                catalog.components(),
+            )
+            .unwrap();
+        fs::write(
+            assets.join(format!("{name}.prefab.ron.meta")),
+            format!(
+                r#"AssetMeta(id: "{}", importer: "nara.prefab", settings: ())"#,
+                asset(id),
+            ),
+        )
+        .unwrap();
+    }
+    let mut app = app(RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap());
+    let world = app.world_mut().unwrap();
+    let root_uuid = entity(200);
+    let spawned = instantiate_prefab_sync(
+        world,
+        asset(PREFAB),
+        PrefabInstantiateOptions::default().with_instance_uuid(root_uuid),
+    )
+    .unwrap();
+    let nested = child(root_uuid, TARGET);
+    assert_eq!(spawned.entities.len(), 2);
+    assert_eq!(
+        world.get::<Name>(spawned.root).unwrap().as_str(),
+        "Project prefab"
+    );
+    assert_eq!(
+        world.get::<Links>(spawned.entities[&nested]),
+        Some(&Links::new(nested, root_uuid))
+    );
+    assert_eq!(
+        world
+            .get::<ChildOf>(spawned.entities[&nested])
+            .unwrap()
+            .parent(),
+        spawned.root,
+    );
+}
+
+#[test]
+fn a_transparent_entity_reference_can_use_a_root_mount_binding() {
+    let mut outer = mount(ROOT, None, INNER);
+    outer.set(&Target(entity(TARGET))).unwrap();
+    let inner = document(
+        800,
+        vec![
+            row(30, "Nested root", None),
+            row(TARGET, "Target", Some(30)),
+        ],
+    );
+    let cooked = cook_prefab(
+        asset(PREFAB),
+        &document(700, vec![outer]),
+        &catalog(),
+        |_| Ok::<_, &str>(inner.clone()),
+    )
+    .unwrap();
+    let mut app = app(cooked_source([(
+        asset(PREFAB),
+        NpakEntryKind::Prefab,
+        cooked.bytes,
+    )]));
+    let world = app.world_mut().unwrap();
+    for (root, target) in [
+        (entity(200), child(entity(200), TARGET)),
+        (entity(TARGET), entity(TARGET)),
+    ] {
+        let spawned = instantiate_prefab_sync(
+            world,
+            asset(PREFAB),
+            PrefabInstantiateOptions::default().with_instance_uuid(root),
+        )
+        .unwrap();
+        assert_eq!(world.get::<Target>(spawned.root), Some(&Target(target)));
+    }
 }
 
 fn main_scene(world: &mut World) -> (SceneInstanceId, Entity) {
@@ -796,6 +945,175 @@ fn a_cancelled_prefab_reclaims_its_slots_even_if_a_hook_removed_membership() {
 }
 
 #[test]
+fn hooks_that_strip_lineage_or_parentage_roll_back_before_prefab_ready() {
+    #[derive(Resource, Clone, Copy)]
+    enum Strip {
+        Origin,
+        Member,
+        Parent,
+    }
+
+    for strip in [Strip::Origin, Strip::Member, Strip::Parent] {
+        let mut app = app(nested_source(cook_nested(&nested_prefabs())));
+        let world = app.world_mut().unwrap();
+        world.init_resource::<ReadyEvents>();
+        world.add_observer(|ready: On<PrefabReady>, mut events: ResMut<ReadyEvents>| {
+            events.0.push(*ready.event());
+        });
+        world
+            .register_component_hooks::<PrefabOrigin>()
+            .on_add(|mut world, context| {
+                let Some(&strip) = world.get_resource::<Strip>() else {
+                    return;
+                };
+                world.commands().queue(move |world: &mut World| {
+                    let root = context.entity;
+                    match strip {
+                        Strip::Origin => {
+                            world.entity_mut(root).remove::<PrefabOrigin>();
+                        }
+                        Strip::Member => {
+                            let member = world.get::<Children>(root).unwrap()[0];
+                            world.entity_mut(member).remove::<PrefabMember>();
+                        }
+                        Strip::Parent => {
+                            world.entity_mut(root).remove::<ChildOf>();
+                        }
+                    }
+                });
+            });
+        world.insert_resource(strip);
+        let parent = world.spawn_empty().id();
+        world.flush();
+        let count = world.iter_entities().count();
+        let revision = world.resource::<SceneManager>().revision();
+        let mut events = world
+            .resource::<Messages<SceneEvent>>()
+            .get_cursor_current();
+        let options = PrefabInstantiateOptions::default()
+            .with_parent(parent)
+            .with_instance_uuid(entity(200));
+        assert!(matches!(
+            instantiate_prefab_sync(world, asset(PREFAB), options),
+            Err(SceneError::ActivationCancelled { scene_id }) if scene_id == asset(PREFAB)
+        ));
+        assert_eq!(world.resource::<SceneManager>().revision(), revision);
+        assert_eq!(
+            world.resource::<SceneManager>().ready_instances().count(),
+            0
+        );
+        assert_eq!(world.iter_entities().count(), count);
+        assert!(world.get::<Children>(parent).is_none());
+        assert!(world.resource::<ReadyEvents>().0.is_empty());
+        assert!(matches!(
+            events
+                .read(world.resource::<Messages<SceneEvent>>())
+                .collect::<Vec<_>>()[..],
+            [SceneEvent::Unloaded { .. }]
+        ));
+
+        world.remove_resource::<Strip>();
+        let spawned = instantiate_prefab_sync(world, asset(PREFAB), options).unwrap();
+        assert_eq!(world.resource::<ReadyEvents>().0[0].entity, spawned.root);
+    }
+}
+
+#[test]
+fn prefab_uuid_index_includes_staged_instances_and_checks_each_live_candidate() {
+    #[derive(Default, Resource)]
+    struct StagedCollision(bool);
+
+    let prefab = PrefabAsset::from_cooked(
+        cook_single(document(800, vec![row(ROOT, "Prefab", None)]), &catalog()).bytes,
+    )
+    .unwrap();
+    let mut app = app(cooked_source([(
+        asset(PREFAB),
+        NpakEntryKind::Prefab,
+        prefab.bytes().to_vec(),
+    )]));
+    let world = app.world_mut().unwrap();
+    let shared = entity(700);
+    let options = PrefabInstantiateOptions::default().with_instance_uuid(shared);
+    let scene = SceneAsset::from_cooked(
+        cook_flattened_scene(&document(700, vec![row(700, "Scene", None)]), &catalog())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    let mut add_scene = || {
+        let outcome = instantiate_scene_asset_sync(
+            world,
+            asset(700),
+            &scene,
+            SceneInstantiateOptions::default(),
+        )
+        .unwrap();
+        (
+            outcome.instance,
+            world
+                .resource::<SceneManager>()
+                .entities(outcome.instance)
+                .unwrap()[&shared],
+        )
+    };
+    let (first, left) = add_scene();
+    let (second, right) = add_scene();
+    assert_ne!(left, right);
+    let check_collision = |world: &mut World| {
+        assert!(
+            matches!(instantiate_prefab_sync(world, asset(PREFAB), options), Err(SceneError::PrefabUuidInUse(id)) if id == shared)
+        );
+    };
+    check_collision(world);
+    assert!(world.despawn(left));
+    check_collision(world);
+    assert!(world.despawn(right));
+
+    world.init_resource::<StagedCollision>();
+    world
+        .register_component_hooks::<PrefabOrigin>()
+        .on_add(|mut world, context| {
+            let uuid = world
+                .get::<PrefabOrigin>(context.entity)
+                .unwrap()
+                .instance_uuid;
+            world.commands().queue(move |world: &mut World| {
+                let result = instantiate_prefab_sync(
+                    world,
+                    asset(PREFAB),
+                    PrefabInstantiateOptions::default().with_instance_uuid(uuid),
+                );
+                assert!(matches!(result, Err(SceneError::PrefabUuidInUse(id)) if id == uuid));
+                world.resource_mut::<StagedCollision>().0 = true;
+            });
+        });
+    let spawn = instantiate_prefab_sync(world, asset(PREFAB), options).unwrap();
+    assert!(world.resource::<StagedCollision>().0);
+    let mut manager = world.resource_mut::<SceneManager>();
+    manager.despawn_scene(first);
+    manager.despawn_scene(second);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    check_collision(world);
+    assert_eq!(
+        world
+            .resource::<SceneManager>()
+            .ready_instances()
+            .collect::<Vec<_>>(),
+        [(spawn.instance, asset(PREFAB))]
+    );
+    world
+        .resource_mut::<SceneManager>()
+        .despawn_scene(spawn.instance);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        instantiate_prefab_asset_sync(app.world_mut().unwrap(), asset(PREFAB), &prefab, options)
+            .is_ok()
+    );
+}
+
+#[test]
 fn unloading_a_parent_scene_applies_prefab_policies_across_unmarked_ancestors() {
     let mut app = app(nested_source(cook_nested(&nested_prefabs())));
     let world = app.world_mut().unwrap();
@@ -872,6 +1190,138 @@ fn unloading_a_parent_scene_applies_prefab_policies_across_unmarked_ancestors() 
 }
 
 #[test]
+fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
+    #[derive(Resource)]
+    struct Retirement {
+        first: Entity,
+        second: Entity,
+        scene: SceneAsset,
+        tested: bool,
+    }
+
+    let mut app = app(nested_source(cook_nested(&nested_prefabs())));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<ReadyEvents>();
+    world.add_observer(|ready: On<PrefabReady>, mut events: ResMut<ReadyEvents>| {
+        events.0.push(*ready.event());
+    });
+    world.register_component_hooks::<Name>().on_remove(|mut world, context| {
+        if !world.get_resource::<Retirement>().is_some_and(|retirement| retirement.first == context.entity) {
+            return;
+        }
+        let retirement = world.resource::<Retirement>();
+        let (second, scene) = (retirement.second, retirement.scene.clone());
+        world.commands().queue(move |world: &mut World| {
+            assert!(world.get_entity(second).is_ok());
+            let intermediate = world.spawn(ChildOf(second)).id();
+            for (parent, policy) in [
+                (second, PrefabParentUnloadPolicy::DespawnWithParent),
+                (intermediate, PrefabParentUnloadPolicy::DetachAndSurvive),
+            ] {
+                let options = PrefabInstantiateOptions::default().with_parent(parent).with_parent_unload_policy(policy);
+                assert!(matches!(instantiate_prefab_sync(world, asset(PREFAB), options), Err(SceneError::RetiringParent { parent: rejected, .. }) if rejected == parent));
+            }
+            assert!(matches!(instantiate_scene_asset_sync(world, asset(700), &scene, SceneInstantiateOptions::default().with_parent(intermediate)), Err(SceneError::RetiringParent { parent, .. }) if parent == intermediate));
+            world.resource_mut::<Retirement>().tested = true;
+        });
+    });
+    let doc = document(700, vec![row(701, "First", None), row(702, "Second", None)]);
+    let scene =
+        SceneAsset::from_cooked(cook_flattened_scene(&doc, &catalog()).unwrap().bytes).unwrap();
+    let instance = switch_scene_asset_sync(world, asset(700), &scene).unwrap();
+    let mut roots = world
+        .resource::<SceneManager>()
+        .entities(instance)
+        .unwrap()
+        .values()
+        .copied()
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    let [first, second] = roots.try_into().unwrap();
+    world.insert_resource(Retirement {
+        first,
+        second,
+        scene,
+        tested: false,
+    });
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    world.resource_mut::<SceneManager>().despawn_scene(instance);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert!(world.resource::<Retirement>().tested);
+    assert!(world.resource::<ReadyEvents>().0.is_empty());
+    assert_eq!(
+        world.resource::<SceneManager>().ready_instances().count(),
+        0
+    );
+    assert!(
+        [first, second]
+            .into_iter()
+            .all(|entity| world.get_entity(entity).is_err())
+    );
+    assert_eq!(
+        events
+            .read(world.resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [SceneEvent::Unloaded {
+            instance,
+            scene_id: asset(700)
+        }]
+    );
+}
+
+#[test]
+fn a_deep_prefab_hierarchy_unloads_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            const DEPTH: u128 = 4096;
+            let entities = (1..=DEPTH)
+                .map(|id| row(id, "", (id > 1).then_some(id - 1)))
+                .collect();
+            let cooked = cook_single(document(700, entities), &catalog());
+            let mut app = app(cooked_source([(
+                asset(PREFAB),
+                NpakEntryKind::Prefab,
+                cooked.bytes,
+            )]));
+            let world = app.world_mut().unwrap();
+            let spawned =
+                instantiate_prefab_sync(world, asset(PREFAB), PrefabInstantiateOptions::default())
+                    .unwrap();
+            assert_eq!(spawned.entities.len() as u128, DEPTH);
+            assert_eq!(
+                world
+                    .get::<PrefabMember>(spawned.entities[&child(spawned.root_uuid, DEPTH)])
+                    .unwrap()
+                    .child_path,
+                [entity(DEPTH)]
+            );
+            world
+                .resource_mut::<SceneManager>()
+                .despawn_scene(spawned.instance);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let world = app.world();
+            assert!(
+                spawned
+                    .entities
+                    .values()
+                    .all(|&entity| world.get_entity(entity).is_err())
+            );
+            assert_eq!(
+                world.resource::<SceneManager>().state(spawned.instance),
+                None
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn nprf_rejects_malformed_records_and_invalid_references_before_spawning() {
     const HEADER: usize = 40;
     const SLOT: usize = 40;
@@ -920,10 +1370,12 @@ fn nprf_rejects_malformed_records_and_invalid_references_before_spawning() {
     let mut collision = bytes.clone();
     collision.copy_within(HEADER + 24..HEADER + SLOT, HEADER + SLOT + 24);
     assert!(matches!(
-        CookedPrefab::parse(&collision)
-            .unwrap()
-            .prepare(&registry(), entity(999)),
-        Err(CookedSceneError::PrefabUuidCollision(_))
+        CookedPrefab::parse(&collision),
+        Err(CookedSceneError::DuplicateNamespaceSegment { parent_slot: 2, segment }) if segment == entity(1)
+    ));
+    assert!(matches!(
+        PrefabAsset::from_cooked(collision),
+        Err(CookedSceneError::DuplicateNamespaceSegment { .. })
     ));
 
     let mut root = row(ROOT, "Root", None);
@@ -981,4 +1433,67 @@ fn nprf_rejects_malformed_records_and_invalid_references_before_spawning() {
         matches!(cook_prefab(asset(PREFAB), &source, &catalog(), |_| Err("unexpected prefab")),
         Err(CookSceneError::MissingEntityReference { target, .. }) if target == coincidental)
     );
+}
+
+#[test]
+fn prefab_lineage_is_reserved_in_cook_and_decode() {
+    fn reject<T: Schema + PartialEq + std::fmt::Debug>(component: T) {
+        let mut root = row(ROOT, "Root", None);
+        root.set(&component).unwrap();
+        assert_eq!(root.typed::<T>().unwrap(), Some(component));
+        let catalog = ComponentSchemaCatalog::from_components([T::type_schema().unwrap()]).unwrap();
+        let document = document(700, vec![root]);
+        assert!(
+            matches!(cook_prefab(asset(PREFAB), &document, &catalog, |_| Err("unexpected prefab")), Err(CookSceneError::ReservedComponent(id)) if id.as_str() == T::COMPONENT_ID)
+        );
+
+        // Reframe a valid NSCN column so NPRF encounters the reserved type with a valid digest.
+        let scene = cook_flattened_scene(&document, &catalog).unwrap().bytes;
+        let dependencies = u32::from_le_bytes(scene[32..36].try_into().unwrap()) as usize;
+        let row_end = 36 + dependencies * 32 + 20;
+        let mut prefab = b"NPRF".to_vec();
+        prefab.extend_from_slice(&scene[4..12]);
+        prefab.extend_from_slice(&0_u32.to_le_bytes());
+        prefab.extend_from_slice(&scene[12..row_end]);
+        prefab.extend_from_slice(&(-1_i32).to_le_bytes());
+        prefab.extend_from_slice(entity(ROOT).as_uuid().as_bytes());
+        prefab.extend_from_slice(&scene[row_end..]);
+        assert!(
+            matches!(CookedPrefab::parse(&prefab), Err(CookedSceneError::ReservedPrefabComponent(id)) if id == T::COMPONENT_ID)
+        );
+    }
+    reject(PrefabOrigin {
+        prefab: asset(PREFAB),
+        instance_uuid: entity(ROOT),
+    });
+    reject(PrefabMember {
+        root: entity(ROOT),
+        prefab: asset(PREFAB),
+        slot: 1,
+        child_path: vec![entity(ROOT)],
+    });
+}
+
+#[test]
+fn prefab_cook_bounds_cumulative_mount_binding_paths() {
+    let mut outer = mount(ROOT, None, INNER);
+    let mut links = Links::new(entity(TARGET), entity(TARGET));
+    links.dynamic.insert(
+        "x".repeat(16_384),
+        ComponentValue::List(vec![ComponentValue::EntityReference(entity(TARGET)); 600]),
+    );
+    outer.set(&links).unwrap();
+    let inner = document(800, vec![row(TARGET, "Nested root", None)]);
+    let result = cook_prefab(
+        asset(PREFAB),
+        &document(700, vec![outer]),
+        &catalog(),
+        |_| Ok::<_, &str>(inner.clone()),
+    );
+    assert!(matches!(
+        result,
+        Err(CookSceneError::Prefab(
+            PrefabError::BindingPathByteLimit { .. }
+        ))
+    ));
 }

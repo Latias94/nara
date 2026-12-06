@@ -86,12 +86,9 @@ struct ProductLinks {
 }
 
 impl ProductLinks {
-    fn require_primary(&mut self, owner: AssetId, target: AssetId, kind: NpakEntryKind) {
-        self.product_kinds.push((
-            AssetProductRef::primary(owner),
-            AssetProductRef::primary(target),
-            kind,
-        ));
+    fn require_primary(&mut self, owner: AssetProductRef, target: AssetId, kind: NpakEntryKind) {
+        self.product_kinds
+            .push((owner, AssetProductRef::primary(target), kind));
     }
 }
 
@@ -146,7 +143,7 @@ impl Cooker {
         let mut pack = BTreeMap::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
-            links.require_primary(id, id, NpakEntryKind::Scene);
+            links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
         }
         while let Some((reference, owner)) = pending.pop_first() {
             check_stop(stop)?;
@@ -400,7 +397,7 @@ impl Cooker {
                 let prepared = prefab
                     .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
-                record_component_links(asset, &prepared, links)?;
+                record_component_links(asset, reference, &prepared, links)?;
             }
             NpakEntryKind::Image => {
                 let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
@@ -586,7 +583,7 @@ impl Cooker {
         let prepared = scene
             .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
             .map_err(|error| asset.error(error))?;
-        record_component_links(asset, &prepared, links)?;
+        record_component_links(asset, AssetProductRef::primary(asset.id), &prepared, links)?;
         Ok((bytes, hit))
     }
 
@@ -598,7 +595,7 @@ impl Cooker {
             self.read_prefab(id, &mut prefab_inputs)
         })
         .map_err(|error| asset.cook_error(error))?;
-        let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
+        let version = self.document_cache_version("nara.prefab.nprf.v1.1", prefab_inputs);
         self.cached(asset, source, &version, NpakEntryKind::Prefab, |_| {
             prepared
                 .encode()
@@ -765,28 +762,28 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
 
 fn record_component_links(
     asset: Source<'_>,
+    owner: AssetProductRef,
     prepared: &PreparedScene<'_>,
     links: &mut ProductLinks,
 ) -> Result<(), DeliveryError> {
-    let owner = AssetProductRef::primary(asset.id);
     for row in prepared.rows() {
         for (_, reference, expected) in row.asset_links_3d() {
             links.product_kinds.push((owner, reference, expected));
         }
         if let Some(sprite) = row.get::<SpriteSource>() {
             if let Some(image) = sprite.image {
-                links.require_primary(asset.id, image, NpakEntryKind::Image);
+                links.require_primary(owner, image, NpakEntryKind::Image);
             }
             if let Some(material) = sprite.material {
-                links.require_primary(asset.id, material, NpakEntryKind::Material);
+                links.require_primary(owner, material, NpakEntryKind::Material);
             }
         }
         if let Some(audio) = row.get::<AudioClipSource>() {
-            links.require_primary(asset.id, audio.clip, NpakEntryKind::Audio);
+            links.require_primary(owner, audio.clip, NpakEntryKind::Audio);
         }
         if let Some(map) = row.get::<TilemapSource>() {
             map.validate().map_err(|error| asset.error(error))?;
-            links.require_primary(asset.id, map.tileset, NpakEntryKind::TileSet);
+            links.require_primary(owner, map.tileset, NpakEntryKind::TileSet);
             links.tilemaps.push(TilemapReference {
                 scene: asset.id,
                 entity: row.id(),
@@ -795,7 +792,7 @@ fn record_component_links(
             });
         }
         if let Some(animation) = row.get::<SpriteAnimatorSource>() {
-            links.require_primary(asset.id, animation.set, NpakEntryKind::SpriteAnimation);
+            links.require_primary(owner, animation.set, NpakEntryKind::SpriteAnimation);
             links
                 .sprite_animations
                 .entry(animation.set)
@@ -807,7 +804,7 @@ fn record_component_links(
                 });
         }
         if let Some(animation) = row.get::<AnimationSource>() {
-            links.require_primary(asset.id, animation.clip, NpakEntryKind::PropertyAnimation);
+            links.require_primary(owner, animation.clip, NpakEntryKind::PropertyAnimation);
         }
     }
     Ok(())
