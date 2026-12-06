@@ -36,6 +36,8 @@ pub enum ReplayDivergenceKind {
     CausalEvent,
     Quantity,
     MissingSample,
+    InsufficientObservation,
+    Input,
     Tick,
     Delta,
     Length,
@@ -49,9 +51,12 @@ impl ReplayDivergenceKind {
     #[must_use]
     pub const fn status(self) -> ReplayVerificationStatus {
         match self {
-            Self::Digest | Self::CausalEvent | Self::Quantity | Self::MissingSample => {
-                ReplayVerificationStatus::Diverged
-            }
+            Self::Digest
+            | Self::CausalEvent
+            | Self::Quantity
+            | Self::MissingSample
+            | Self::InsufficientObservation
+            | Self::Input => ReplayVerificationStatus::Diverged,
             Self::Tick | Self::Delta => ReplayVerificationStatus::TimeMismatch,
             Self::Length => ReplayVerificationStatus::LengthMismatch,
             Self::Exhausted => ReplayVerificationStatus::Exhausted,
@@ -323,6 +328,25 @@ impl ReplayLog {
         actual: &Self,
         verification: &ReplayVerification,
     ) -> ReplayVerificationReport {
+        self.compare_journals(actual, verification, false)
+    }
+
+    /// Verifies an execution journal, including the resolved inputs reported by the driver.
+    #[must_use]
+    pub fn compare_execution(
+        &self,
+        actual: &Self,
+        verification: &ReplayVerification,
+    ) -> ReplayVerificationReport {
+        self.compare_journals(actual, verification, true)
+    }
+
+    fn compare_journals(
+        &self,
+        actual: &Self,
+        verification: &ReplayVerification,
+        compare_inputs: bool,
+    ) -> ReplayVerificationReport {
         let report = |verified_ticks, divergence| {
             ReplayVerificationReport::new(
                 verification.tier(),
@@ -350,41 +374,94 @@ impl ReplayLog {
                 policy.required_quantities().collect(),
             ),
         };
-        let mut causal = (window > 0)
-            .then(|| windowed_causal_difference(&self.ticks, &actual.ticks, window))
-            .flatten();
+        let mut causal = if window > 0 {
+            let available = self
+                .ticks
+                .iter()
+                .zip(&actual.ticks)
+                .position(|(expected, observed)| {
+                    expected.sample.is_none() || observed.sample.is_none()
+                })
+                .unwrap_or(actual.ticks.len());
+            windowed_causal_difference(
+                &self.ticks,
+                &actual.ticks[..available],
+                window,
+                self.ticks.get(available).map(|entry| entry.tick),
+            )
+        } else {
+            None
+        };
+        let mut compared_quantities = 0;
+        let mut compared_events = 0;
+        let mut first_digest_difference = None;
         for (index, (expected, observed)) in self.ticks.iter().zip(&actual.ticks).enumerate() {
-            let difference = time_difference(expected, observed).or_else(|| match verification {
-                ReplayVerification::BitExact => bit_exact_difference(expected, observed),
-                ReplayVerification::CrossIsaTolerance(policy) => {
-                    if causal.as_ref().is_some_and(|(at, _)| *at == index) {
-                        return causal.take().map(|(_, difference)| difference);
+            let difference = time_difference(expected, observed)
+                .or_else(|| {
+                    (compare_inputs && !expected.actions.matches(&observed.actions)).then(|| {
+                        ReplayDivergence::at(
+                            ReplayDivergenceKind::Input,
+                            Some(expected),
+                            Some(observed),
+                        )
+                    })
+                })
+                .or_else(|| match verification {
+                    ReplayVerification::BitExact => bit_exact_difference(expected, observed),
+                    ReplayVerification::CrossIsaTolerance(policy) => {
+                        if causal.as_ref().is_some_and(|(at, _)| *at == index) {
+                            return causal.take().map(|(_, difference)| difference);
+                        }
+                        tolerance_difference(expected, observed, policy, &mut missing_rules)
                     }
-                    tolerance_difference(expected, observed, policy, &mut missing_rules)
-                }
-            });
+                });
             if difference.is_some() {
                 return report(index, difference);
             }
+            if let ReplayVerification::CrossIsaTolerance(_) = verification
+                && let Some(sample) = &expected.sample
+            {
+                compared_quantities += sample.quantities.len();
+                compared_events += sample.events.len();
+                if expected.digest != observed.digest && first_digest_difference.is_none() {
+                    first_digest_difference = Some((index, expected, observed));
+                }
+            }
         }
-        let divergence = if self.ticks.len() != actual.ticks.len() {
-            Some(ReplayDivergence::at(
-                ReplayDivergenceKind::Length,
-                self.ticks.get(common),
-                actual.ticks.get(common),
-            ))
-        } else {
-            missing_rules.first_key_value().map(|(&name, &unit)| {
-                let mut difference =
-                    ReplayDivergence::at(ReplayDivergenceKind::Quantity, None, None);
-                difference.detail = Some(ReplayDivergenceDetail::RequiredQuantity {
-                    name: name.to_owned(),
-                    unit: unit.map(str::to_owned),
-                });
-                difference
-            })
-        };
-        report(common, divergence)
+        if self.ticks.len() != actual.ticks.len() {
+            return report(
+                common,
+                Some(ReplayDivergence::at(
+                    ReplayDivergenceKind::Length,
+                    self.ticks.get(common),
+                    actual.ticks.get(common),
+                )),
+            );
+        }
+        if let Some((&name, &unit)) = missing_rules.first_key_value() {
+            let mut difference = ReplayDivergence::at(ReplayDivergenceKind::Quantity, None, None);
+            difference.detail = Some(ReplayDivergenceDetail::RequiredQuantity {
+                name: name.to_owned(),
+                unit: unit.map(str::to_owned),
+            });
+            return report(common, Some(difference));
+        }
+        if let ReplayVerification::CrossIsaTolerance(policy) = verification
+            && !policy.allows_empty_observations()
+            && compared_quantities == 0
+            && compared_events == 0
+            && let Some((index, expected, observed)) = first_digest_difference
+        {
+            return report(
+                index,
+                Some(ReplayDivergence::at(
+                    ReplayDivergenceKind::InsufficientObservation,
+                    Some(expected),
+                    Some(observed),
+                )),
+            );
+        }
+        report(common, None)
     }
 }
 
@@ -410,6 +487,7 @@ pub(super) fn bit_exact_difference(
             Some(actual),
         ));
     }
+    expected.sample.as_ref()?;
     tick_causal_difference(expected, actual)
 }
 
@@ -569,12 +647,20 @@ fn windowed_causal_difference(
     expected: &[RecordedTick],
     actual: &[RecordedTick],
     window: u32,
+    unavailable_tick: Option<u64>,
 ) -> Option<(usize, ReplayDivergence)> {
     let (mut expected, mut actual) = (events(expected), events(actual));
     loop {
         let (first, second) = (expected.next(), actual.next());
         match (first, second) {
             (None, None) => return None,
+            (Some((_, tick, _, _)), None)
+                if unavailable_tick.is_some_and(|unavailable| {
+                    unavailable <= tick.tick.saturating_add(u64::from(window))
+                }) =>
+            {
+                return None;
+            }
             (Some((_, tick, _, event)), Some((_, other_tick, _, other_event)))
                 if event == other_event
                     && tick.tick.abs_diff(other_tick.tick) <= u64::from(window) =>

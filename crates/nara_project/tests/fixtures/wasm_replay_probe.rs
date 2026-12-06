@@ -1,12 +1,12 @@
 use std::error::Error;
 
-use nara_app::App;
+use nara_app::{App, FixedTime};
 use nara_core::{Vec2, Vec3};
 use nara_input::{
     ActionState,
     replay::{
-        CanonicalDigest, ReplayCausalEvent, ReplayLog, ReplayMetadata, ReplayObservation,
-        ReplayQuantity, ReplaySample, run_headless_replay,
+        CanonicalDigest, HeadlessReplayStep, RecordedActions, ReplayCausalEvent, ReplayLog,
+        ReplayMetadata, ReplayObservation, ReplayQuantity, ReplaySample, run_headless_replay,
     },
 };
 use nara_physics2d::{Collider2d, ExternalImpulse2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
@@ -56,6 +56,10 @@ fn run(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         run_headless_replay(&log, metadata, |entry| -> Result<_, Box<dyn Error>> {
             let mut events = Vec::new();
             entry.load_input(&mut input);
+            // Exercise a guest that silently discards an edge unused by its simulation.
+            if cfg!(target_arch = "wasm32") && input.just_pressed("drop-in-guest") {
+                input = ActionState::default();
+            }
             if input.button("push") {
                 let world = app.world_mut()?;
                 world.entity_mut(body_2d).insert(ExternalImpulse2d {
@@ -87,10 +91,16 @@ fn run(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
                 ReplayQuantity::new("position.2d", "m", position_2d),
                 ReplayQuantity::new("position.3d", "m", position_3d),
             ];
-            Ok(ReplayObservation::new(
-                digest.finish(),
-                ReplaySample { events, quantities },
-            ))
+            let time = world.resource::<FixedTime>();
+            Ok(HeadlessReplayStep {
+                tick: time.tick(),
+                delta: time.delta(),
+                actions: RecordedActions::from_state(&input),
+                observation: ReplayObservation::new(
+                    digest.finish(),
+                    ReplaySample { events, quantities },
+                ),
+            })
         })?;
     Ok(serde_json::to_vec(&actual)?)
 }

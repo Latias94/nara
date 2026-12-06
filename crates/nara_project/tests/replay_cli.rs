@@ -208,6 +208,36 @@ fn compare_rejects_malformed_and_oversized_logs() {
     );
 }
 
+#[cfg(feature = "delivery")]
+#[test]
+fn replay_metadata_round_trips_through_postcard_with_bounded_fields() {
+    use nara_input::replay::ReplayMetadata;
+    use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+
+    let metadata = ReplayMetadata {
+        seed: Some(u64::MAX),
+        scene_fingerprint: Some("scene".into()),
+        cook_fingerprint: Some("cook".into()),
+        physics_engine: Some("rapier".into()),
+        physics_version: Some("0.36.1".into()),
+        physics_features: vec!["enhanced-determinism".into()],
+        physics_math: Some("scalar".into()),
+        physics_solver_lanes: Some(1),
+        target_triple: Some("wasm32-unknown-unknown".into()),
+        build_profile: Some("release".into()),
+        asset_fingerprints: [("asset".into(), "hash".into())].into(),
+    };
+    let bytes = encode_postcard(&metadata).unwrap();
+    let (decoded, rest) = decode_postcard_prefix::<ReplayMetadata>(&bytes).unwrap();
+    assert_eq!(decoded, metadata);
+    assert!(rest.is_empty());
+
+    let mut oversized = metadata;
+    oversized.target_triple = Some("x".repeat(ReplayMetadata::MAX_STRING_BYTES + 1));
+    let bytes = encode_postcard(&oversized).unwrap();
+    assert!(decode_postcard_prefix::<ReplayMetadata>(&bytes).is_err());
+}
+
 #[test]
 fn execution_requires_trust_and_validates_the_log_before_building() {
     let fixture = tempfile::tempdir().unwrap();
@@ -581,6 +611,44 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
     let mut baseline: Value =
         serde_json::from_slice(&fs::read(root.join("expected.json")).unwrap()).unwrap();
     assert_eq!(baseline["ticks"][39]["sample"]["events"][0]["kind"], "push");
+    let mut shifted = baseline.clone();
+    for entry in shifted["ticks"].as_array_mut().unwrap() {
+        entry["tick"] = json!(entry["tick"].as_u64().unwrap() + 1);
+    }
+    let mut dropped_edge = baseline.clone();
+    dropped_edge["ticks"][5]["actions"]["edges"] = json!([{
+        "seat": 0, "action": "drop-in-guest", "context": "gameplay",
+        "phase": "Started", "value": {"Button": true}, "binding": null,
+    }]);
+    for args in [
+        &["--trusted", "--tier", "bit-exact"][..],
+        &[
+            "--trusted",
+            "--tier",
+            "tolerance",
+            "--default-tolerance",
+            "0.00001",
+        ][..],
+    ] {
+        write_log(root, "expected.json", &dropped_edge);
+        let mismatch = payload(&run(args), false);
+        assert_eq!(mismatch["divergence"]["kind"], "input");
+        assert_eq!(mismatch["divergence"]["tick"], 6);
+        assert_eq!(mismatch["verified_ticks"], 5);
+
+        write_log(root, "expected.json", &shifted);
+        let output = run(args);
+        let mismatch = payload(&output, false);
+        assert_eq!(
+            mismatch["diagnostics"][0]["code"],
+            "nara.replay.wasm_runner_failed"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("expected tick 2") && stderr.contains("got 1"),
+            "{stderr}"
+        );
+    }
     baseline["ticks"][39]["digest"][0] =
         json!(u8::try_from(baseline["ticks"][39]["digest"][0].as_u64().unwrap()).unwrap() ^ 1);
     write_log(root, "expected.json", &baseline);
