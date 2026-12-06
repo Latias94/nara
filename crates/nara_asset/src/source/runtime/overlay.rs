@@ -121,6 +121,14 @@ impl RuntimeAssetBackend for ProductOverlay {
                 .is_some_and(|fallback| fallback.backend().has_verified_product_kinds())
     }
 
+    fn has_product_kind_index(&self) -> bool {
+        self.primary.backend().has_product_kind_index()
+            && self
+                .fallback
+                .as_ref()
+                .is_none_or(|fallback| fallback.backend().has_product_kind_index())
+    }
+
     fn read_asset(
         &self,
         id: AssetId,

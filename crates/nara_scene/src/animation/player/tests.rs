@@ -233,8 +233,8 @@ fn indexed_morph_staging_produces_one_commit_per_target_and_rejects_nonfinite_sa
         .unwrap();
     assert_eq!(writes.len(), 2);
     assert_eq!(world.get::<MorphWeights3d>(a).unwrap().weights, [0.0; 256]);
-    for write in writes {
-        write.commit(&mut world);
+    for mut write in writes {
+        assert!(write.commit(&mut world));
     }
     for entity in [a, b] {
         assert_eq!(

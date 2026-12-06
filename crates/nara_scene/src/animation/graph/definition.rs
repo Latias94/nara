@@ -1,16 +1,26 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nara_asset::{Handle, model::ModelAsset};
 use nara_core::{EntityUuid, Vec2};
 
-use super::{AnimationGraphError, blend_space::BlendSpace2d};
+use super::AnimationGraphError;
 use crate::animation::{PropertyAnimationClip, PropertyPlaybackMode};
 
-const MAX_NODES: usize = 1024;
+pub(super) const MAX_NODES: usize = 1024;
+pub(super) const MAX_PARAMETERS: usize = 1024;
+pub(super) const MAX_TRANSITIONS: usize = 4096;
+pub(super) const MAX_CONDITIONS: usize = 128;
+pub(super) const MAX_MASK_JOINTS: usize = 4096;
+pub(super) const MAX_STATE_EVENTS: usize = 128;
+pub(super) const MAX_NAME_BYTES: usize = 256;
 pub(super) const MAX_DEPTH: usize = 32;
 
 /// A named runtime parameter. A trigger starts clear and stays set until a transition uses it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum AnimParam {
     Bool(bool),
     Float(f32),
@@ -29,6 +39,11 @@ impl AnimParam {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct AnimParameter {
     pub name: String,
     pub default: AnimParam,
@@ -44,6 +59,7 @@ impl AnimParameter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum AnimComparison {
     Equal,
     NotEqual,
@@ -54,6 +70,7 @@ pub enum AnimComparison {
 }
 
 impl AnimComparison {
+    #[cfg(feature = "runtime")]
     pub(super) fn test<T: PartialOrd>(self, left: T, right: T) -> bool {
         match self {
             Self::Equal => left == right,
@@ -67,6 +84,11 @@ impl AnimComparison {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum AnimCondition {
     Bool {
         parameter: String,
@@ -89,17 +111,25 @@ pub enum AnimCondition {
 
 /// One immutable clip reference with a per-node playback policy.
 #[derive(Clone, Copy, Debug)]
-pub struct ClipNode {
-    pub clip: Handle<PropertyAnimationClip>,
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct ClipNode<C = Handle<PropertyAnimationClip>> {
+    pub clip: C,
     /// `None` plays the clip's authored mode.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub mode: Option<PropertyPlaybackMode>,
+    #[cfg_attr(feature = "authoring", serde(default = "default_clip_speed"))]
     pub speed: f32,
     /// Reflect local translations and rotations across the rig's X plane.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub mirror: bool,
 }
 
-impl ClipNode {
-    pub const fn new(clip: Handle<PropertyAnimationClip>) -> Self {
+impl<C> ClipNode<C> {
+    pub const fn new(clip: C) -> Self {
         Self {
             clip,
             mode: None,
@@ -116,24 +146,37 @@ impl ClipNode {
 }
 
 #[derive(Clone, Debug)]
-pub struct Blend1DNode {
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct Blend1DNode<C = Handle<PropertyAnimationClip>> {
     pub parameter: String,
     /// Finite, distinct coordinates in ascending order.
-    pub samples: Vec<(f32, AnimationNode)>,
+    pub samples: Vec<(f32, AnimationNode<C>)>,
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub time_sync: BlendTimeSync,
 }
 
 #[derive(Clone, Debug)]
-pub struct Blend2DNode {
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct Blend2DNode<C = Handle<PropertyAnimationClip>> {
     pub x_parameter: String,
     pub y_parameter: String,
     /// Finite, distinct points. Outside the hull, sampling projects onto its nearest edge.
-    pub samples: Vec<(Vec2, AnimationNode)>,
+    pub samples: Vec<(Vec2, AnimationNode<C>)>,
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub time_sync: BlendTimeSync,
 }
 
 /// Clock policy for a blend space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum BlendTimeSync {
     /// Each child advances at its own speed while it contributes to the blend.
     #[default]
@@ -145,9 +188,53 @@ pub enum BlendTimeSync {
 
 /// Selects the authored joints affected by a layer, including their indexed morph fields.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct BoneMask {
-    joints: BTreeMap<EntityUuid, f32>,
-    owner: f32,
+    #[cfg_attr(
+        feature = "authoring",
+        serde(default, deserialize_with = "deserialize_mask_joints")
+    )]
+    pub(super) joints: BTreeMap<EntityUuid, f32>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub(super) owner: f32,
+}
+
+#[cfg(feature = "authoring")]
+fn deserialize_mask_joints<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<EntityUuid, f32>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Joints;
+
+    impl<'de> Visitor<'de> for Joints {
+        type Value = BTreeMap<EntityUuid, f32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique joint UUIDs to bone weights")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut joints = BTreeMap::new();
+            while let Some((joint, weight)) = map.next_entry()? {
+                if joints.insert(joint, weight).is_some() {
+                    return Err(A::Error::custom(format_args!(
+                        "duplicate bone mask joint {joint}"
+                    )));
+                }
+                if joints.len() > MAX_MASK_JOINTS {
+                    return Err(A::Error::custom("too many bone mask joints"));
+                }
+            }
+            Ok(joints)
+        }
+    }
+
+    deserializer.deserialize_map(Joints)
 }
 
 impl BoneMask {
@@ -206,6 +293,7 @@ impl BoneMask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum LayerMode {
     /// Adds the layer's change relative to its time-zero sample.
     /// `Transform3d` scale multiplies by the blended change in magnitude.
@@ -214,6 +302,7 @@ pub enum LayerMode {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum LayerWeight {
     Constant(f32),
     /// A float parameter clamped to `0..=1`.
@@ -221,120 +310,161 @@ pub enum LayerWeight {
 }
 
 #[derive(Clone, Debug)]
-pub struct AddLayerNode {
-    pub base: Box<AnimationNode>,
-    pub layer: Box<AnimationNode>,
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct AddLayerNode<C = Handle<PropertyAnimationClip>> {
+    pub base: Box<AnimationNode<C>>,
+    pub layer: Box<AnimationNode<C>>,
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub mask: Option<BoneMask>,
     pub mode: LayerMode,
     pub weight: LayerWeight,
 }
 
 #[derive(Clone, Debug)]
-pub struct AnimationState {
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct AnimationState<C = Handle<PropertyAnimationClip>> {
     pub name: String,
-    pub node: AnimationNode,
+    pub node: AnimationNode<C>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub on_enter: Vec<String>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub on_exit: Vec<String>,
+}
+
+impl<C> AnimationState<C> {
+    pub fn new(name: impl Into<String>, node: AnimationNode<C>) -> Self {
+        Self {
+            name: name.into(),
+            node,
+            on_enter: Vec::new(),
+            on_exit: Vec::new(),
+        }
+    }
+}
+
+/// Named, nonempty set of state indices local to one machine.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct StateAlias {
+    pub name: String,
+    pub states: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+pub enum TransitionSource {
+    /// Any state other than the destination.
+    #[default]
+    Any,
+    State(usize),
+    Alias(usize),
+}
+
+#[cfg(feature = "authoring")]
+fn default_clip_speed() -> f32 {
+    1.0
+}
+
+#[cfg(feature = "authoring")]
+fn duration_ns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Duration::from_nanos)
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct StateTransition {
-    /// `None` allows the transition from any other state. An explicit transition from a state
-    /// to itself restarts that state with a zero-duration crossfade.
-    pub from: Option<usize>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub from: TransitionSource,
     pub to: usize,
     /// All conditions must match, in addition to the optional exit time.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub conditions: Vec<AnimCondition>,
     /// Minimum state age in clip lengths, including values above one for looping states.
     /// An independent blend uses its longest contributing child. A phase-synchronized blend
     /// accumulates cycles using its weighted period during each state activation. Resuming an
     /// outgoing state's clip phase starts a new exit clock. A layer uses its base.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub exit_time: Option<f32>,
     /// A zero-duration cut starts the destination from the beginning. A crossfade can
     /// resume a destination that still contributes to the current mixture.
+    #[cfg_attr(
+        feature = "authoring",
+        serde(default, rename = "crossfade_ns", deserialize_with = "duration_ns")
+    )]
     pub crossfade: Duration,
 }
 
 #[derive(Clone, Debug)]
-pub struct StateMachineNode {
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct StateMachineNode<C = Handle<PropertyAnimationClip>> {
     pub initial: usize,
-    pub states: Vec<AnimationState>,
+    pub states: Vec<AnimationState<C>>,
+    #[cfg_attr(feature = "authoring", serde(default))]
+    pub aliases: Vec<StateAlias>,
     /// Takes the earliest eligible transition, with ties ordered by declaration. Rules without
     /// a positive exit time are considered on the first visit in each update. Timed exits can
     /// advance multiple states. An interruption starts from the current mixture of states.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub transitions: Vec<StateTransition>,
 }
 
 /// Each placement owns its playback state. Several placements can share the same clip handle.
 #[derive(Clone, Debug)]
-pub enum AnimationNode {
-    Clip(ClipNode),
-    Blend1D(Blend1DNode),
-    Blend2D(Blend2DNode),
-    AddLayer(AddLayerNode),
-    StateMachine(StateMachineNode),
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub enum AnimationNode<C = Handle<PropertyAnimationClip>> {
+    Clip(ClipNode<C>),
+    Blend1D(Blend1DNode<C>),
+    Blend2D(Blend2DNode<C>),
+    AddLayer(AddLayerNode<C>),
+    StateMachine(StateMachineNode<C>),
 }
 
-impl From<ClipNode> for AnimationNode {
-    fn from(node: ClipNode) -> Self {
+impl<C> From<ClipNode<C>> for AnimationNode<C> {
+    fn from(node: ClipNode<C>) -> Self {
         Self::Clip(node)
     }
 }
 
-/// A validated, shareable runtime asset. Add it with `nara_asset::add_asset`.
-#[derive(Clone, Debug)]
-pub struct AnimationGraph(pub(super) Arc<GraphData>);
-
-impl AnimationGraph {
-    /// Builds a graph with at most 1,024 nodes and 32 nested levels.
-    pub fn new(
-        root: AnimationNode,
-        parameters: impl IntoIterator<Item = AnimParameter>,
-    ) -> Result<Self, AnimationGraphError> {
-        let mut parameters: Vec<_> = parameters.into_iter().collect();
-        parameters.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        if parameters.iter().any(|parameter| parameter.name.is_empty())
-            || parameters
-                .windows(2)
-                .any(|pair| pair[0].name == pair[1].name)
-        {
-            return Err(AnimationGraphError::InvalidGraph(
-                "parameter names must be nonempty and unique",
-            ));
-        }
-        for parameter in &parameters {
-            if !parameter.default.is_finite() {
-                return Err(AnimationGraphError::ParameterValue(parameter.name.clone()));
-            }
-        }
-        let mut data = GraphData {
-            parameters,
-            nodes: Vec::new(),
-        };
-        data.compile(root, 1)?;
-        Ok(Self(Arc::new(data)))
-    }
-
-    #[must_use]
-    pub fn parameters(&self) -> &[AnimParameter] {
-        &self.0.parameters
-    }
-}
-
 #[derive(Debug)]
-pub(super) struct GraphData {
+pub(super) struct GraphData<C, S> {
     pub(super) parameters: Vec<AnimParameter>,
-    pub(super) nodes: Vec<NodeEntry>,
+    pub(super) nodes: Vec<NodeEntry<C, S>>,
 }
 
 #[derive(Debug)]
-pub(super) struct NodeEntry {
-    pub(super) kind: Node,
-    /// The first index in the subtree. The node itself follows all its children.
+pub(super) struct NodeEntry<C, S> {
+    pub(super) kind: Node<C, S>,
+    /// The first slot in this subtree. The node itself follows its children.
     pub(super) start: usize,
 }
 
 #[derive(Debug)]
-pub(super) enum Node {
-    Clip(ClipNode),
+pub(super) enum Node<C, S> {
+    Clip(ClipNode<C>),
     Blend1D {
         parameter: usize,
         positions: Vec<f32>,
@@ -344,7 +474,7 @@ pub(super) enum Node {
     Blend2D {
         x: usize,
         y: usize,
-        space: BlendSpace2d,
+        space: S,
         children: Vec<usize>,
         time_sync: BlendTimeSync,
     },
@@ -365,15 +495,24 @@ pub(super) enum Weight {
 }
 
 #[derive(Debug)]
+pub(super) struct State {
+    pub(super) name: String,
+    pub(super) node: usize,
+    pub(super) on_enter: Vec<String>,
+    pub(super) on_exit: Vec<String>,
+}
+
+#[derive(Debug)]
 pub(super) struct Machine {
     pub(super) initial: usize,
-    pub(super) states: Vec<(String, usize)>,
+    pub(super) states: Vec<State>,
+    pub(super) aliases: Vec<StateAlias>,
     pub(super) transitions: Vec<Transition>,
 }
 
 #[derive(Debug)]
 pub(super) struct Transition {
-    pub(super) from: Option<usize>,
+    pub(super) from: TransitionSource,
     pub(super) to: usize,
     pub(super) conditions: Vec<Condition>,
     pub(super) exit_time: Option<f32>,
@@ -387,11 +526,14 @@ pub(super) struct Condition {
     pub(super) value: AnimParam,
 }
 
-impl GraphData {
+use AnimationGraphError::InvalidGraph;
+
+impl<C, S> GraphData<C, S> {
     pub(super) fn root(&self) -> usize {
         self.nodes.len() - 1
     }
 
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
     pub(super) fn parameter(
         &self,
         name: &str,
@@ -404,24 +546,104 @@ impl GraphData {
             .ok_or_else(|| AnimationGraphError::Parameter(name.to_owned()))
     }
 
-    fn compile(&mut self, spec: AnimationNode, depth: usize) -> Result<usize, AnimationGraphError> {
-        use AnimationGraphError::InvalidGraph;
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
+    pub(super) fn compile<I>(
+        root: AnimationNode<I>,
+        mut parameters: Vec<AnimParameter>,
+        clip: impl Fn(I) -> C,
+        space: impl Fn(Vec<Vec2>) -> Result<S, AnimationGraphError>,
+        point_count: impl Fn(&S) -> usize,
+    ) -> Result<Self, AnimationGraphError> {
+        parameters.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut data = Self {
+            parameters,
+            nodes: Vec::new(),
+        };
+        data.compile_node(root, 1, &clip, &space)?;
+        data.validate(point_count)?;
+        Ok(data)
+    }
 
-        if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH {
-            return Err(InvalidGraph("node count or nesting depth exceeded"));
+    #[cfg(feature = "cooked")]
+    pub(super) fn from_nodes(
+        parameters: Vec<AnimParameter>,
+        nodes: Vec<Node<C, S>>,
+        point_count: impl Fn(&S) -> usize,
+    ) -> Result<Self, AnimationGraphError> {
+        let mut data = Self {
+            parameters,
+            nodes: nodes
+                .into_iter()
+                .map(|kind| NodeEntry { kind, start: 0 })
+                .collect(),
+        };
+        data.validate(point_count)?;
+        Ok(data)
+    }
+
+    fn validate(&mut self, point_count: impl Fn(&S) -> usize) -> Result<(), AnimationGraphError> {
+        if self.parameters.len() > MAX_PARAMETERS
+            || self.parameters.iter().any(|p| !valid_name(&p.name))
+            || self.parameters.windows(2).any(|p| p[0].name >= p[1].name)
+        {
+            return Err(InvalidGraph(
+                "parameter names must be bounded, nonempty and unique",
+            ));
         }
-        let start = self.nodes.len();
-        let kind = match spec {
-            AnimationNode::Clip(node) => {
-                if !node.speed.is_finite() || node.speed < 0.0 {
-                    return Err(InvalidGraph("clip speed must be finite and nonnegative"));
-                }
-                Node::Clip(node)
+        for parameter in &self.parameters {
+            if !parameter.default.is_finite() {
+                return Err(AnimationGraphError::ParameterValue(parameter.name.clone()));
             }
-            AnimationNode::Blend1D(node) => {
-                let parameter = self.parameter(&node.parameter, AnimParam::Float(0.0))?;
-                let (positions, children): (Vec<_>, Vec<_>) = node.samples.into_iter().unzip();
-                if positions.is_empty()
+        }
+        if self.nodes.is_empty() || self.nodes.len() > MAX_NODES {
+            return Err(InvalidGraph("invalid node count"));
+        }
+        let mut depths = Vec::with_capacity(self.nodes.len());
+        for index in 0..self.nodes.len() {
+            let node = &self.nodes[index].kind;
+            let (mut start, mut depth) = (index, 1);
+            for child in node.children().rev() {
+                if start.checked_sub(1) != Some(child) {
+                    return Err(InvalidGraph(
+                        "children must be contiguous postorder subtrees",
+                    ));
+                }
+                start = self.nodes[child].start;
+                depth = depth.max(depths[child] + 1);
+            }
+            if depth > MAX_DEPTH {
+                return Err(InvalidGraph("node nesting depth exceeded"));
+            }
+            self.validate_node(node, &point_count)?;
+            depths.push(depth);
+            self.nodes[index].start = start;
+        }
+        if self.nodes[self.root()].start != 0 {
+            return Err(InvalidGraph("unreachable nodes"));
+        }
+        Ok(())
+    }
+
+    fn validate_node(
+        &self,
+        node: &Node<C, S>,
+        point_count: &impl Fn(&S) -> usize,
+    ) -> Result<(), AnimationGraphError> {
+        let float = |index| self.parameter_kind(index, AnimParam::Float(0.0));
+        match node {
+            Node::Clip(clip) if !clip.speed.is_finite() || clip.speed < 0.0 => {
+                Err(InvalidGraph("clip speed must be finite and nonnegative"))
+            }
+            Node::Clip(_) => Ok(()),
+            Node::Blend1D {
+                parameter,
+                positions,
+                children,
+                time_sync,
+            } => {
+                float(*parameter)?;
+                if positions.len() != children.len()
+                    || positions.is_empty()
                     || positions.iter().any(|p| !p.is_finite())
                     || positions.windows(2).any(|p| p[0] >= p[1])
                 {
@@ -429,10 +651,176 @@ impl GraphData {
                         "1D samples must be finite and strictly increasing",
                     ));
                 }
+                self.validate_sync(children, *time_sync)
+            }
+            Node::Blend2D {
+                x,
+                y,
+                space,
+                children,
+                time_sync,
+            } => {
+                float(*x)?;
+                float(*y)?;
+                if point_count(space) != children.len() || children.is_empty() {
+                    return Err(InvalidGraph("2D samples and child counts differ"));
+                }
+                self.validate_sync(children, *time_sync)
+            }
+            Node::Layer { mask, weight, .. } => {
+                if let Some(mask) = mask
+                    && (mask.joints.len() > MAX_MASK_JOINTS
+                        || !(0.0..=1.0).contains(&mask.owner)
+                        || mask
+                            .joints
+                            .values()
+                            .any(|weight| !(0.0..=1.0).contains(weight)))
+                {
+                    return Err(AnimationGraphError::InvalidBoneWeight);
+                }
+                match *weight {
+                    Weight::Constant(value) if (0.0..=1.0).contains(&value) => Ok(()),
+                    Weight::Constant(_) => Err(InvalidGraph("layer weight must be in 0..=1")),
+                    Weight::Parameter(index) => float(index),
+                }
+            }
+            Node::Machine(machine) => self.validate_machine(machine),
+        }
+    }
+
+    fn validate_sync(
+        &self,
+        children: &[usize],
+        time_sync: BlendTimeSync,
+    ) -> Result<(), AnimationGraphError> {
+        if time_sync == BlendTimeSync::Phase
+            && children
+                .iter()
+                .any(|&index| !matches!(self.nodes[index].kind, Node::Clip(_)))
+        {
+            return Err(InvalidGraph(
+                "phase synchronization requires direct clip children",
+            ));
+        }
+        Ok(())
+    }
+
+    fn parameter_kind(&self, index: usize, kind: AnimParam) -> Result<(), AnimationGraphError> {
+        if self
+            .parameters
+            .get(index)
+            .is_none_or(|parameter| !parameter.default.same_kind(kind))
+        {
+            return Err(InvalidGraph("invalid parameter index or kind"));
+        }
+        Ok(())
+    }
+
+    fn validate_machine(&self, machine: &Machine) -> Result<(), AnimationGraphError> {
+        let count = machine.states.len();
+        if machine.initial >= count
+            || machine.aliases.len() > MAX_NODES
+            || machine.transitions.len() > MAX_TRANSITIONS
+        {
+            return Err(InvalidGraph(
+                "invalid state machine initial state or table size",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for state in &machine.states {
+            if !valid_name(&state.name) || !names.insert(&state.name) {
+                return Err(InvalidGraph(
+                    "state names must be bounded, nonempty and unique",
+                ));
+            }
+            for events in [&state.on_enter, &state.on_exit] {
+                if events.len() > MAX_STATE_EVENTS || events.iter().any(|name| !valid_name(name)) {
+                    return Err(InvalidGraph("invalid state event list"));
+                }
+            }
+        }
+        for alias in &machine.aliases {
+            if !valid_name(&alias.name) || !names.insert(&alias.name) {
+                return Err(InvalidGraph(
+                    "state alias names must be bounded, nonempty and unique",
+                ));
+            }
+            let mut members = BTreeSet::new();
+            if alias.states.is_empty()
+                || alias
+                    .states
+                    .iter()
+                    .any(|&state| state >= count || !members.insert(state))
+            {
+                return Err(InvalidGraph(
+                    "state alias members must be nonempty, distinct and valid",
+                ));
+            }
+        }
+        for rule in &machine.transitions {
+            let includes_destination = match rule.from {
+                TransitionSource::Any => false,
+                TransitionSource::State(index) if index < count => index == rule.to,
+                TransitionSource::Alias(index) if index < machine.aliases.len() => {
+                    machine.aliases[index].states.contains(&rule.to)
+                }
+                _ => return Err(InvalidGraph("invalid transition source")),
+            };
+            if rule.to >= count || rule.conditions.len() > MAX_CONDITIONS {
+                return Err(InvalidGraph(
+                    "invalid transition destination or condition count",
+                ));
+            }
+            if includes_destination && !rule.crossfade.is_zero() {
+                return Err(InvalidGraph(
+                    "a self-transition must have a zero-duration crossfade",
+                ));
+            }
+            if rule
+                .exit_time
+                .is_some_and(|time| !time.is_finite() || time < 0.0)
+            {
+                return Err(InvalidGraph(
+                    "transition exit time must be finite and nonnegative",
+                ));
+            }
+            for condition in &rule.conditions {
+                self.parameter_kind(condition.parameter, condition.value)?;
+                if !condition.value.is_finite()
+                    || (matches!(condition.value, AnimParam::Bool(_) | AnimParam::Trigger)
+                        && condition.comparison != AnimComparison::Equal)
+                {
+                    return Err(InvalidGraph("invalid transition condition"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
+    fn compile_node<I>(
+        &mut self,
+        spec: AnimationNode<I>,
+        depth: usize,
+        clip: &impl Fn(I) -> C,
+        space: &impl Fn(Vec<Vec2>) -> Result<S, AnimationGraphError>,
+    ) -> Result<usize, AnimationGraphError> {
+        if self.nodes.len() >= MAX_NODES || depth > MAX_DEPTH {
+            return Err(InvalidGraph("node count or nesting depth exceeded"));
+        }
+        let child = |this: &mut Self, child| this.compile_node(child, depth + 1, clip, space);
+        let kind = match spec {
+            AnimationNode::Clip(node) => Node::Clip(node.map(clip)),
+            AnimationNode::Blend1D(node) => {
+                let parameter = self.parameter(&node.parameter, AnimParam::Float(0.0))?;
+                let (positions, children): (Vec<_>, Vec<_>) = node.samples.into_iter().unzip();
                 Node::Blend1D {
                     parameter,
                     positions,
-                    children: self.blend_children(children, depth, node.time_sync)?,
+                    children: children
+                        .into_iter()
+                        .map(|node| child(self, node))
+                        .collect::<Result<_, _>>()?,
                     time_sync: node.time_sync,
                 }
             }
@@ -440,127 +828,80 @@ impl GraphData {
                 let x = self.parameter(&node.x_parameter, AnimParam::Float(0.0))?;
                 let y = self.parameter(&node.y_parameter, AnimParam::Float(0.0))?;
                 let (positions, children): (Vec<_>, Vec<_>) = node.samples.into_iter().unzip();
-                let space = BlendSpace2d::new(&positions).ok_or(InvalidGraph(
-                    "2D samples must be finite, nonempty and distinct",
-                ))?;
                 Node::Blend2D {
                     x,
                     y,
-                    space,
-                    children: self.blend_children(children, depth, node.time_sync)?,
+                    space: space(positions)?,
+                    children: children
+                        .into_iter()
+                        .map(|node| child(self, node))
+                        .collect::<Result<_, _>>()?,
                     time_sync: node.time_sync,
                 }
             }
             AnimationNode::AddLayer(node) => {
                 let weight = match node.weight {
-                    LayerWeight::Constant(value) if (0.0..=1.0).contains(&value) => {
-                        Weight::Constant(value)
-                    }
-                    LayerWeight::Constant(_) => {
-                        return Err(InvalidGraph("layer weight must be in 0..=1"));
-                    }
+                    LayerWeight::Constant(value) => Weight::Constant(value),
                     LayerWeight::Parameter(name) => {
                         Weight::Parameter(self.parameter(&name, AnimParam::Float(0.0))?)
                     }
                 };
                 Node::Layer {
-                    base: self.compile(*node.base, depth + 1)?,
-                    layer: self.compile(*node.layer, depth + 1)?,
+                    base: child(self, *node.base)?,
+                    layer: child(self, *node.layer)?,
                     mask: node.mask,
                     mode: node.mode,
                     weight,
                 }
             }
-            AnimationNode::StateMachine(node) => Node::Machine(self.compile_machine(node, depth)?),
+            AnimationNode::StateMachine(node) => {
+                let transitions = node
+                    .transitions
+                    .into_iter()
+                    .map(|rule| {
+                        let conditions = rule
+                            .conditions
+                            .into_iter()
+                            .map(|condition| self.compile_condition(condition))
+                            .collect::<Result<_, _>>()?;
+                        Ok(Transition {
+                            from: rule.from,
+                            to: rule.to,
+                            conditions,
+                            exit_time: rule.exit_time,
+                            crossfade: rule.crossfade,
+                        })
+                    })
+                    .collect::<Result<_, AnimationGraphError>>()?;
+                let states = node
+                    .states
+                    .into_iter()
+                    .map(|state| {
+                        Ok(State {
+                            name: state.name,
+                            node: child(self, state.node)?,
+                            on_enter: state.on_enter,
+                            on_exit: state.on_exit,
+                        })
+                    })
+                    .collect::<Result<_, AnimationGraphError>>()?;
+                Node::Machine(Machine {
+                    initial: node.initial,
+                    states,
+                    aliases: node.aliases,
+                    transitions,
+                })
+            }
         };
         let index = self.nodes.len();
         if index >= MAX_NODES {
             return Err(InvalidGraph("node count exceeded"));
         }
-        self.nodes.push(NodeEntry { kind, start });
+        self.nodes.push(NodeEntry { kind, start: 0 });
         Ok(index)
     }
 
-    fn blend_children(
-        &mut self,
-        children: Vec<AnimationNode>,
-        depth: usize,
-        time_sync: BlendTimeSync,
-    ) -> Result<Vec<usize>, AnimationGraphError> {
-        if time_sync == BlendTimeSync::Phase
-            && children
-                .iter()
-                .any(|child| !matches!(child, AnimationNode::Clip(_)))
-        {
-            return Err(AnimationGraphError::InvalidGraph(
-                "phase synchronization requires direct clip children",
-            ));
-        }
-        children
-            .into_iter()
-            .map(|node| self.compile(node, depth + 1))
-            .collect()
-    }
-
-    fn compile_machine(
-        &mut self,
-        node: StateMachineNode,
-        depth: usize,
-    ) -> Result<Machine, AnimationGraphError> {
-        use AnimationGraphError::InvalidGraph;
-
-        let count = node.states.len();
-        if node.initial >= count {
-            return Err(InvalidGraph("state machine initial state is absent"));
-        }
-        let transitions = node
-            .transitions
-            .into_iter()
-            .map(|rule| {
-                if rule.from.is_some_and(|from| from >= count) || rule.to >= count {
-                    return Err(InvalidGraph("transition has an invalid endpoint"));
-                }
-                if rule.from == Some(rule.to) && !rule.crossfade.is_zero() {
-                    return Err(InvalidGraph(
-                        "a self-transition must have a zero-duration crossfade",
-                    ));
-                }
-                if rule
-                    .exit_time
-                    .is_some_and(|time| !time.is_finite() || time < 0.0)
-                {
-                    return Err(InvalidGraph(
-                        "transition exit time must be finite and nonnegative",
-                    ));
-                }
-                let conditions = rule
-                    .conditions
-                    .into_iter()
-                    .map(|condition| self.compile_condition(condition))
-                    .collect::<Result<_, _>>()?;
-                Ok(Transition {
-                    from: rule.from,
-                    to: rule.to,
-                    conditions,
-                    exit_time: rule.exit_time,
-                    crossfade: rule.crossfade,
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let mut states = Vec::with_capacity(count);
-        for state in node.states {
-            if state.name.is_empty() || states.iter().any(|(name, _)| name == &state.name) {
-                return Err(InvalidGraph("state names must be nonempty and unique"));
-            }
-            states.push((state.name, self.compile(state.node, depth + 1)?));
-        }
-        Ok(Machine {
-            initial: node.initial,
-            states,
-            transitions,
-        })
-    }
-
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
     fn compile_condition(
         &self,
         condition: AnimCondition,
@@ -592,4 +933,101 @@ impl GraphData {
             value,
         })
     }
+
+    #[cfg(any(feature = "cook", feature = "runtime"))]
+    pub(super) fn map<D, T, E>(
+        self,
+        clip: impl Fn(C) -> D,
+        space: impl Fn(S) -> Result<T, E>,
+    ) -> Result<GraphData<D, T>, E> {
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|entry| {
+                let kind = match entry.kind {
+                    Node::Clip(node) => Node::Clip(node.map(&clip)),
+                    Node::Blend1D {
+                        parameter,
+                        positions,
+                        children,
+                        time_sync,
+                    } => Node::Blend1D {
+                        parameter,
+                        positions,
+                        children,
+                        time_sync,
+                    },
+                    Node::Blend2D {
+                        x,
+                        y,
+                        space: points,
+                        children,
+                        time_sync,
+                    } => Node::Blend2D {
+                        x,
+                        y,
+                        space: space(points)?,
+                        children,
+                        time_sync,
+                    },
+                    Node::Layer {
+                        base,
+                        layer,
+                        mask,
+                        mode,
+                        weight,
+                    } => Node::Layer {
+                        base,
+                        layer,
+                        mask,
+                        mode,
+                        weight,
+                    },
+                    Node::Machine(machine) => Node::Machine(machine),
+                };
+                Ok(NodeEntry {
+                    kind,
+                    start: entry.start,
+                })
+            })
+            .collect::<Result<_, E>>()?;
+        Ok(GraphData {
+            parameters: self.parameters,
+            nodes,
+        })
+    }
+}
+
+impl<C> ClipNode<C> {
+    #[cfg(any(feature = "authoring", feature = "runtime"))]
+    fn map<D>(self, convert: &impl Fn(C) -> D) -> ClipNode<D> {
+        ClipNode {
+            clip: convert(self.clip),
+            mode: self.mode,
+            speed: self.speed,
+            mirror: self.mirror,
+        }
+    }
+}
+
+impl<C, S> Node<C, S> {
+    fn children(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let (samples, states, layer): (&[usize], &[State], _) = match self {
+            Self::Blend1D { children, .. } | Self::Blend2D { children, .. } => {
+                (children, &[], [None; 2])
+            }
+            Self::Machine(machine) => (&[], &machine.states, [None; 2]),
+            Self::Layer { base, layer, .. } => (&[], &[], [Some(*base), Some(*layer)]),
+            Self::Clip(_) => (&[], &[], [None; 2]),
+        };
+        samples
+            .iter()
+            .copied()
+            .chain(states.iter().map(|state| state.node))
+            .chain(layer.into_iter().flatten())
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_BYTES
 }

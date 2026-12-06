@@ -59,7 +59,7 @@ impl Field {
         })
     }
 
-    pub(super) fn missing_rest(&self) -> AnimationGraphError {
+    pub(in crate::animation::graph) fn missing_rest(&self) -> AnimationGraphError {
         AnimationGraphError::MissingRestPose {
             component: self.component.clone(),
             path: self.path.clone(),
@@ -71,7 +71,7 @@ impl Field {
             && self.path.top_level_field() == Some("rotation")
     }
 
-    pub(super) fn vector_path(&self) -> Option<VectorPath> {
+    pub(in crate::animation::graph) fn vector_path(&self) -> Option<VectorPath> {
         use ComponentFieldPathSegment::Field;
 
         let [Field(field), suffix @ ..] = self.path.segments() else {
@@ -93,7 +93,7 @@ impl Field {
     }
 }
 
-pub(super) enum VectorPath {
+pub(in crate::animation::graph) enum VectorPath {
     Whole,
     Axis(usize),
 }
@@ -117,7 +117,7 @@ pub(in crate::animation::graph) struct BindingFields<'a> {
 }
 
 impl<'a> BindingFields<'a> {
-    pub(super) fn field(self, index: usize) -> &'a Field {
+    pub(in crate::animation::graph) fn field(self, index: usize) -> &'a Field {
         self.bound.field(self.pending, index)
     }
 
@@ -127,7 +127,7 @@ impl<'a> BindingFields<'a> {
         self
     }
 
-    pub(super) fn can_fold_axes(self, field: &Field) -> bool {
+    pub(in crate::animation::graph) fn can_fold_axes(self, field: &Field) -> bool {
         self.appliers
             .is_none_or(|appliers| !appliers.has_transform_override(&field.component))
     }
@@ -136,7 +136,11 @@ impl<'a> BindingFields<'a> {
         self.planar_owner == Some(field.target) && field.is_whole_rotation()
     }
 
-    pub(super) fn find(self, field: &Field, path: &[ComponentFieldPathSegment]) -> Option<usize> {
+    pub(in crate::animation::graph) fn find(
+        self,
+        field: &Field,
+        path: &[ComponentFieldPathSegment],
+    ) -> Option<usize> {
         self.bound
             .find(field.target, &field.component, path)
             .or_else(|| {
@@ -146,7 +150,7 @@ impl<'a> BindingFields<'a> {
             })
     }
 
-    pub(super) fn vector_axes(self, field: &Field) -> [Option<usize>; 4] {
+    pub(in crate::animation::graph) fn vector_axes(self, field: &Field) -> [Option<usize>; 4] {
         let mut axes = [None; 4];
         let prefix = field.path.segments();
         for (bindings, offset) in [(self.bound, 0), (self.pending, self.bound.fields.len())] {
@@ -246,7 +250,7 @@ impl Bindings {
                         registered_rest().and_then(|rest| {
                             rest.or_else(|| {
                                 // Restoration writes the original channels, including nonunit rotations.
-                                let authored = if track.path.top_level_field() == Some("rotation") {
+                                let authored = if matches!(track.path.segments(), [ComponentFieldPathSegment::Field(field)] if field == "rotation") {
                                     &KeyframeValue::Vec4(Vec4::ZERO)
                                 } else {
                                     authored

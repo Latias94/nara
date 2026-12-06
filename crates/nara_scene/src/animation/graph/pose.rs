@@ -21,10 +21,8 @@ mod motion;
 #[cfg(test)]
 mod tests;
 
-pub(super) use bindings::{BindingFields, Bindings, Field};
+pub(super) use bindings::{BindingFields, Bindings, Field, VectorPath};
 pub(super) use motion::{Motion, MotionBlend, MotionScratch};
-
-use bindings::VectorPath;
 
 type Fields = HashMap<usize, Sample>;
 
@@ -122,7 +120,7 @@ impl Sample {
     }
 }
 
-fn vector_channel(value: &KeyframeValue, axis: usize) -> Option<f32> {
+pub(super) fn vector_channel(value: &KeyframeValue, axis: usize) -> Option<f32> {
     let channels: &[f32] = match value {
         KeyframeValue::Vec2(value) => value.as_ref(),
         KeyframeValue::Vec3(value) => value.as_ref(),
@@ -133,7 +131,7 @@ fn vector_channel(value: &KeyframeValue, axis: usize) -> Option<f32> {
     channels.get(axis).copied()
 }
 
-fn merge_vector_channel(
+pub(super) fn merge_vector_channel(
     value: &mut KeyframeValue,
     upper: &KeyframeValue,
     axis: usize,

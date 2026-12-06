@@ -86,8 +86,8 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
-        for write in writes {
-            write.commit(&mut self.world);
+        for mut write in writes {
+            assert!(write.commit(&mut self.world));
         }
         *self.world.get::<Transform3d>(self.entity).unwrap()
     }

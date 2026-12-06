@@ -23,7 +23,7 @@ use nara_asset::{
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId,
-    ComponentValue, ComponentValueKind, Schema, SchemaValue,
+    ComponentValue, ComponentValueKind, Schema, SchemaValue, TypeSchema,
 };
 
 use crate::{
@@ -36,7 +36,9 @@ use crate::{
 use super::{
     AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
     PropertyAnimationLoader, PropertyMarker, PropertyPlaybackMode,
-    graph::{self, AnimationEvent, AnimationGraph, AnimationGraphPlayer},
+    graph::{
+        self, AnimationEvent, AnimationGraphAssetLoader, AnimationGraphPlayer, AnimationStateEvent,
+    },
 };
 
 mod blend;
@@ -49,13 +51,15 @@ mod tests;
 
 pub(super) use blend::BlendValue;
 use playback::Playback;
-use property3d::{TransformField3d, morph_weight_index, prepare_morph_weight};
+pub(super) use property3d::TransformField3d;
+use property3d::{morph_weight_index, prepare_morph_weight};
 pub(crate) use rest::{ReadSchemaProperty, read_schema_field};
 pub(super) use rest::{
     read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,
 };
-pub(super) use staging::CommitProperty;
-use staging::{CommitCallback, PropertyBatch};
+pub(crate) use staging::CommitProperty;
+pub(super) use staging::commit_properties;
+use staging::{CheckedCallback, CommitCallback, PropertyBatch, restore_component};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
@@ -296,11 +300,12 @@ impl Plugin for AnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        PropertyAnimationLoader::register(app)?
+        PropertyAnimationLoader::register(app)?;
+        AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<Messages<PropertyAnimationEvent>>()?
-            .init_resource::<Assets<AnimationGraph>>()?
             .init_resource::<Messages<AnimationEvent>>()?
+            .init_resource::<Messages<AnimationStateEvent>>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
@@ -338,6 +343,9 @@ impl Plugin for AnimationPlugin {
                     .resource_mut::<Messages<PropertyAnimationEvent>>()
                     .update();
                 world.resource_mut::<Messages<AnimationEvent>>().update();
+                world
+                    .resource_mut::<Messages<AnimationStateEvent>>()
+                    .update();
             })?;
         Ok(())
     }
@@ -487,14 +495,29 @@ fn resident_clip(
 
 /// The result of preparing a typed property write against an immutable world.
 pub enum PreparedPropertyWrite {
-    /// A validated write that only updates the addressed property.
+    /// A write that updates the addressed property. A rest reader or Schema lets batching capture
+    /// its previous value for rollback. Use [`Self::Reversible`] to provide a custom restore.
+    /// The preparer is checked again against the live world immediately before the write.
     Ready(CommitCallback),
+    /// A fallible write with an explicit undo for properties that need custom restoration.
+    Reversible(CheckedCallback, CommitCallback),
     /// The addressed property already has the requested value.
     Unchanged,
     /// The target component has yet to hydrate. Playback can retry the sample before committing it.
     Waiting,
     /// The field is left to the scene Schema.
     Unhandled,
+}
+
+impl PreparedPropertyWrite {
+    /// Creates a write paired with a restore operation captured against the pre-commit world.
+    /// Return `false` if the write cannot apply. The restore must also handle that case.
+    pub fn reversible(
+        write: impl FnOnce(&mut World) -> bool + 'static,
+        restore: impl FnOnce(&mut World) + 'static,
+    ) -> Self {
+        Self::Reversible(Box::new(write), Box::new(restore))
+    }
 }
 
 type PrepareProperty = fn(
@@ -722,10 +745,7 @@ fn apply_properties<'a, T: Copy>(
     let Some(writes) = stage_properties(world, samples, resolve_target, |_| false)? else {
         return Ok(false);
     };
-    for write in writes {
-        write.commit(world);
-    }
-    Ok(true)
+    Ok(commit_properties(world, writes, |_| true))
 }
 
 pub(super) fn stage_properties<'a, T: Copy>(
@@ -756,7 +776,7 @@ fn prepare_schema_property<T>(
     entity: Entity,
     sample: &PropertySample<'_, T>,
     staged: &mut Option<ComponentValue>,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+) -> Result<CommitProperty, PropertyAnimationError> {
     let prepare = world
         .get_resource::<SceneRegistry>()
         .and_then(|registry| registry.property_applier(sample.component))
@@ -775,8 +795,7 @@ pub(crate) type PrepareSchemaProperty = fn(
     &ComponentFieldPath,
     &KeyframeValue,
     &mut Option<ComponentValue>,
-)
-    -> Result<PreparedPropertyWrite, PropertyAnimationError>;
+) -> Result<CommitProperty, PropertyAnimationError>;
 
 pub(crate) fn prepare_schema_field<T: Schema>(
     world: &World,
@@ -784,27 +803,71 @@ pub(crate) fn prepare_schema_field<T: Schema>(
     path: &ComponentFieldPath,
     value: &KeyframeValue,
     staged: &mut Option<ComponentValue>,
-) -> Result<PreparedPropertyWrite, PropertyAnimationError> {
+) -> Result<CommitProperty, PropertyAnimationError> {
     let component = world
         .get::<T>(entity)
         .ok_or(PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
     let schema = T::type_schema()?;
     let value = schema_value(component, &schema, path, value)?;
-    let Some(write) = component.prepare_field_write(path, value, &schema, staged)? else {
-        return Ok(PreparedPropertyWrite::Unchanged);
-    };
-    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-        if T::Mutability::MUTABLE {
-            if let Ok(mut entity) = world.get_entity_mut(entity) {
-                // SAFETY: this branch is only used for a mutable Bevy component.
-                if let Some(mut component) = unsafe { entity.get_mut_assume_mutable::<T>() } {
-                    write(&mut component);
-                }
+    let first_field = staged.is_none();
+    component.prepare_field_write(path, value.clone(), &schema, staged)?;
+    let reinsert = if first_field {
+        let before = T::decode_component((&component.encode_component()?).into())?;
+        Some(Box::new(move |world: &mut World| {
+            if let Ok(mut target) = world.get_entity_mut(entity)
+                && !target.contains::<T>()
+            {
+                target.insert(before);
             }
-        } else {
-            let _ = world.modify_component(entity, write);
-        }
-    })))
+        }) as CommitCallback)
+    } else {
+        None
+    };
+    let restore_path = ComponentFieldPath::new(path.segments().first().cloned());
+    let before = component.get_field(&restore_path)?;
+    let path = path.clone();
+    Ok(CommitProperty::schema(
+        move |world| write_schema_field::<T>(world, entity, &path, value, &schema),
+        move |world| {
+            if let Ok(schema) = T::type_schema() {
+                write_schema_field::<T>(world, entity, &restore_path, before, &schema);
+            }
+        },
+        reinsert,
+    ))
+}
+
+fn write_schema_field<T: Schema>(
+    world: &mut World,
+    entity: Entity,
+    path: &ComponentFieldPath,
+    value: ComponentValue,
+    schema: &TypeSchema,
+) -> bool {
+    let Some(component) = world.get::<T>(entity) else {
+        return false;
+    };
+    // A preceding hook may have changed a container's shape after staging.
+    let Ok(write) = component.prepare_field_write(path, value, schema, &mut None) else {
+        return false;
+    };
+    let Some(write) = write else {
+        return true;
+    };
+    if T::Mutability::MUTABLE {
+        let Ok(mut entity) = world.get_entity_mut(entity) else {
+            return false;
+        };
+        // SAFETY: this branch is only used for a mutable Bevy component.
+        let Some(mut component) = (unsafe { entity.get_mut_assume_mutable::<T>() }) else {
+            return false;
+        };
+        write(&mut component);
+        true
+    } else {
+        matches!(world.modify_component(entity, write), Ok(Some(())))
+            && world.get::<T>(entity).is_some()
+    }
 }
 
 /// Checks one keyframe using the registered Schema and native field codec.
@@ -918,13 +981,17 @@ fn transform_property(
     let Some(field) = transform_field(path, value)? else {
         return Ok(PreparedPropertyWrite::Unhandled);
     };
-    if world.get::<Transform2d>(entity).is_none() {
-        return Err(PropertyAnimationError::MissingComponent(
-            Transform2d::COMPONENT_ID,
-        ));
-    }
-    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-        if let Some(mut transform) = world.get_mut::<Transform2d>(entity) {
+    let before =
+        *world
+            .get::<Transform2d>(entity)
+            .ok_or(PropertyAnimationError::MissingComponent(
+                Transform2d::COMPONENT_ID,
+            ))?;
+    Ok(PreparedPropertyWrite::reversible(
+        move |world| {
+            let Some(mut transform) = world.get_mut::<Transform2d>(entity) else {
+                return false;
+            };
             let mut next = *transform;
             match field {
                 TransformField::Translation(value) => next.translation = value,
@@ -937,8 +1004,10 @@ fn transform_property(
                 TransformField::Z(value) => next.z = value,
             }
             transform.set_if_neq(next);
-        }
-    })))
+            true
+        },
+        move |world| restore_component(world, entity, before),
+    ))
 }
 
 fn visibility_field(
@@ -975,16 +1044,22 @@ fn visibility_property(
     let Some(next) = visibility_field(path, value)? else {
         return Ok(PreparedPropertyWrite::Unhandled);
     };
-    if world.get::<Visibility>(entity).is_none() {
-        return Err(PropertyAnimationError::MissingComponent(
-            Visibility::COMPONENT_ID,
-        ));
-    }
-    Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-        if let Some(mut visibility) = world.get_mut::<Visibility>(entity) {
+    let before =
+        *world
+            .get::<Visibility>(entity)
+            .ok_or(PropertyAnimationError::MissingComponent(
+                Visibility::COMPONENT_ID,
+            ))?;
+    Ok(PreparedPropertyWrite::reversible(
+        move |world| {
+            let Some(mut visibility) = world.get_mut::<Visibility>(entity) else {
+                return false;
+            };
             visibility.set_if_neq(next);
-        }
-    })))
+            true
+        },
+        move |world| restore_component(world, entity, before),
+    ))
 }
 
 type ActivePlayers = QueryState<Entity, (With<AnimationPlayer>, Without<AnimationGraphPlayer>)>;

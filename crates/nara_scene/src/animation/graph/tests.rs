@@ -12,8 +12,9 @@ use nara_reflect::{ComponentTypeId, Schema};
 use super::{
     AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter, AnimationEvent,
     AnimationGraph, AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState,
-    Blend1DNode, Blend2DNode, BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight,
-    RootMotion3d, RootMotionDelta, RootMotionMode, StateMachineNode, StateTransition,
+    AnimationStateEvent, AnimationStateEventKind, Blend1DNode, Blend2DNode, BlendTimeSync,
+    BoneMask, ClipNode, LayerMode, LayerWeight, RootMotion3d, RootMotionDelta, RootMotionMode,
+    StateAlias, StateMachineNode, StateTransition, TransitionSource,
 };
 use crate::{
     animation::{
@@ -25,6 +26,8 @@ use crate::{
     },
     spatial::{MorphWeights3d, Transform2d, Transform3d},
 };
+
+mod reload_regressions;
 
 const EPSILON: f32 = 1e-5;
 
@@ -121,13 +124,11 @@ fn machine<const N: usize>(
     transitions: Vec<StateTransition>,
 ) -> AnimationNode {
     AnimationNode::StateMachine(StateMachineNode {
+        aliases: Vec::new(),
         initial: 0,
         states: states
             .into_iter()
-            .map(|(name, node)| AnimationState {
-                name: name.into(),
-                node,
-            })
+            .map(|(name, node)| AnimationState::new(name, node))
             .collect(),
         transitions,
     })
@@ -135,12 +136,361 @@ fn machine<const N: usize>(
 
 fn transition(from: usize, to: usize) -> StateTransition {
     StateTransition {
-        from: Some(from),
+        from: TransitionSource::State(from),
         to,
         conditions: vec![],
         exit_time: None,
         crossfade: Duration::ZERO,
     }
+}
+
+fn event_state(name: &str, node: AnimationNode) -> AnimationState {
+    AnimationState {
+        on_enter: vec![format!("{name}-enter")],
+        on_exit: vec![format!("{name}-exit")],
+        ..AnimationState::new(name, node)
+    }
+}
+
+fn state_events(app: &mut App) -> Vec<AnimationStateEvent> {
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Messages<AnimationStateEvent>>()
+        .drain()
+        .collect()
+}
+
+#[test]
+fn alias_cuts_timed_chains_and_self_transitions_emit_only_on_commit() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = once(world, 20, [translation(None, [(0, Vec3::X)])]);
+    let graph = graph(
+        world,
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: ["idle", "walk", "run"]
+                .map(|name| event_state(name, clip.clone()))
+                .into(),
+            aliases: vec![StateAlias {
+                name: "grounded".into(),
+                states: vec![0, 1],
+            }],
+            transitions: vec![
+                StateTransition {
+                    from: TransitionSource::Alias(0),
+                    conditions: vec![AnimCondition::Trigger {
+                        parameter: "go".into(),
+                    }],
+                    ..transition(0, 1)
+                },
+                StateTransition {
+                    from: TransitionSource::Any,
+                    conditions: vec![AnimCondition::Trigger {
+                        parameter: "go".into(),
+                    }],
+                    ..transition(0, 2)
+                },
+                StateTransition {
+                    exit_time: Some(0.5),
+                    ..transition(1, 2)
+                },
+                StateTransition {
+                    conditions: vec![AnimCondition::Trigger {
+                        parameter: "again".into(),
+                    }],
+                    ..transition(2, 2)
+                },
+            ],
+        }),
+        [
+            AnimParameter::new("go", AnimParam::Trigger),
+            AnimParameter::new("again", AnimParam::Trigger),
+        ],
+    );
+    let mut graph_player = AnimationGraphPlayer::new(graph);
+    graph_player
+        .set_parameter("go", AnimParam::Trigger)
+        .unwrap();
+    let entity = world.spawn(graph_player).id();
+
+    app.step_fixed(ms(20)).unwrap();
+    assert!(state_events(&mut app).is_empty());
+    assert_eq!(player(&app, entity).current_state(), None);
+    assert_eq!(
+        player(&app, entity).parameter("go"),
+        Some(AnimParam::Trigger)
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(Transform3d::IDENTITY);
+    app.step_fixed(ms(20)).unwrap();
+    assert_state(&app, entity, "run", 10);
+    let events = state_events(&mut app);
+    use AnimationStateEventKind::{Enter, Exit};
+    assert!(events.iter().all(|event| event.entity == entity));
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (event.state.as_str(), event.kind, event.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("idle", Enter, "idle-enter"),
+            ("idle", Exit, "idle-exit"),
+            ("walk", Enter, "walk-enter"),
+            ("walk", Exit, "walk-exit"),
+            ("run", Enter, "run-enter"),
+        ]
+    );
+    set_parameter(&mut app, entity, "again", AnimParam::Trigger);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(
+        state_events(&mut app)
+            .into_iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        [Exit, Enter]
+    );
+    app.step_fixed(ms(10)).unwrap();
+    assert!(state_events(&mut app).is_empty());
+}
+
+#[test]
+fn reload_dead_blends_the_committed_transform_and_morph_with_outgoing_velocity() {
+    use nara_asset::Assets;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let morph = |value| track::<MorphWeights3d>(None, "weights[0]", [(0, Value::F32(value))]);
+    let old_rotation = Quat::from_rotation_y(1.0);
+    let new_rotation = Quat::from_rotation_y(2.0);
+    let old = once(
+        world,
+        1000,
+        [
+            translation(None, [(0, 10.0 * Vec3::X), (1000, 110.0 * Vec3::X)]),
+            rotation(None, [(0, old_rotation)]),
+            morph(0.3),
+        ],
+    );
+    let new = once(
+        world,
+        1000,
+        [
+            translation(None, [(0, 30.0 * Vec3::X)]),
+            rotation(None, [(0, new_rotation)]),
+            morph(0.7),
+        ],
+    );
+    let handle = graph(
+        world,
+        machine([("moving", old)], vec![]),
+        [
+            AnimParameter::new("retained", AnimParam::Float(0.0)),
+            AnimParameter::new("retagged", AnimParam::Float(0.0)),
+            AnimParameter::new("removed", AnimParam::Bool(false)),
+        ],
+    );
+    let replacement = AnimationGraph::new(
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![
+                event_state("sleeping", new.clone()),
+                event_state("moving", new),
+            ],
+            aliases: vec![],
+            transitions: vec![],
+        }),
+        [
+            AnimParameter::new("retained", AnimParam::Float(0.0)),
+            AnimParameter::new("retagged", AnimParam::Int(7)),
+        ],
+    )
+    .unwrap();
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    graph_player
+        .set_parameter("retained", AnimParam::Float(1.0))
+        .unwrap();
+    graph_player
+        .set_parameter("retagged", AnimParam::Float(2.0))
+        .unwrap();
+    graph_player
+        .set_parameter("removed", AnimParam::Bool(true))
+        .unwrap();
+    let entity = world
+        .spawn((
+            Transform3d::IDENTITY,
+            MorphWeights3d { weights: vec![0.0] },
+            graph_player,
+        ))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    app.step_fixed(ms(10)).unwrap();
+    let outgoing = pose(&app, entity);
+    assert!((outgoing.translation.x - 12.0).abs() < EPSILON);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, replacement);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, entity).translation, outgoing.translation);
+    assert_rotation(pose(&app, entity).rotation, old_rotation);
+    assert_eq!(weights(&app, entity), &[0.3]);
+    assert_state(&app, entity, "moving", 10);
+    assert_eq!(
+        player(&app, entity).parameter("retained"),
+        Some(AnimParam::Float(1.0))
+    );
+    assert_eq!(
+        player(&app, entity).parameter("retagged"),
+        Some(AnimParam::Int(7))
+    );
+    assert_eq!(player(&app, entity).parameter("removed"), None);
+    assert!(state_events(&mut app).is_empty());
+
+    app.step_fixed(ms(50)).unwrap();
+    // Halfway, the old 100 units/s contributes 5 units before the offset's 0.5 decay.
+    assert!((pose(&app, entity).translation.x - 23.5).abs() < EPSILON);
+    assert_rotation(pose(&app, entity).rotation, Quat::from_rotation_y(1.5));
+    assert!((weights(&app, entity)[0] - 0.5).abs() < EPSILON);
+    app.step_fixed(ms(50)).unwrap();
+    assert_eq!(pose(&app, entity).translation.x, 30.0);
+    assert_rotation(pose(&app, entity).rotation, new_rotation);
+    assert_eq!(weights(&app, entity), &[0.7]);
+}
+
+#[test]
+fn reload_preserves_velocity_across_vector_and_axis_tracks_as_a_state_stops_writing() {
+    use nara_asset::Assets;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let old = once(
+        world,
+        1000,
+        [translation(
+            None,
+            [
+                (0, Vec3::new(10.0, 20.0, 0.0)),
+                (1000, Vec3::new(110.0, 120.0, 0.0)),
+            ],
+        )],
+    );
+    let arm = once(
+        world,
+        1000,
+        [track::<Transform3d>(
+            None,
+            "translation.x",
+            [(0, Value::F32(30.0))],
+        )],
+    );
+    let still = once(world, 1000, []);
+    let replacement = AnimationGraph::new(
+        machine(
+            [("arm", arm), ("still", still)],
+            vec![StateTransition {
+                exit_time: Some(0.025),
+                ..transition(0, 1)
+            }],
+        ),
+        [],
+    )
+    .unwrap();
+    let handle = graph(world, old, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    let entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+    app.step_fixed(ms(10)).unwrap();
+    app.step_fixed(ms(10)).unwrap();
+    let outgoing = pose(&app, entity).translation;
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, replacement);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(pose(&app, entity).translation, outgoing);
+    app.step_fixed(ms(50)).unwrap();
+    assert_eq!(player(&app, entity).current_state(), Some("still"));
+    let halfway = pose(&app, entity).translation;
+    // X finishes at the last sample of the new state. Y returns to its rest pose.
+    assert!((halfway.x - 23.5).abs() < EPSILON);
+    assert!((halfway.y - 13.5).abs() < EPSILON);
+    app.step_fixed(ms(50)).unwrap();
+    assert_eq!(pose(&app, entity).translation, 30.0 * Vec3::X);
+}
+
+#[test]
+fn rejecting_a_revision_keeps_the_old_playback_and_discards_candidate_state_events() {
+    use nara_asset::Assets;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let old = once(
+        world,
+        1000,
+        [translation(None, [(0, Vec3::X), (1000, 101.0 * Vec3::X)])],
+    );
+    let invalid = once(
+        world,
+        1000,
+        [track::<Transform3d>(
+            None,
+            "translation",
+            [(0, Value::F32(1.0))],
+        )],
+    );
+    let new = once(world, 1000, [translation(None, [(0, Vec3::X * 10.0)])]);
+    let make_graph = |state| {
+        AnimationNode::StateMachine(StateMachineNode {
+            initial: 0,
+            states: vec![state],
+            aliases: vec![],
+            transitions: vec![],
+        })
+    };
+    let handle = graph(world, make_graph(event_state("old", old)), []);
+    let bad = AnimationGraph::new(make_graph(event_state("invalid", invalid)), []).unwrap();
+    let corrected = AnimationGraph::new(make_graph(event_state("new", new)), []).unwrap();
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(state_events(&mut app)[0].name, "old-enter");
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, bad);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(player(&app, entity).current_state(), Some("old"));
+    assert_eq!(player(&app, entity).state_elapsed(), Some(ms(20)));
+    assert_eq!(pose(&app, entity).translation.x, 3.0);
+    assert!(matches!(
+        player(&app, entity).error(),
+        Some(AnimationGraphError::Property(
+            PropertyAnimationError::WrongValue(_)
+        ))
+    ));
+    assert!(state_events(&mut app).is_empty());
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, corrected);
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "new", 10);
+    assert_eq!(pose(&app, entity).translation.x, 3.0);
+    assert_eq!(
+        state_events(&mut app)
+            .into_iter()
+            .map(|event| event.name)
+            .collect::<Vec<_>>(),
+        ["old-exit", "new-enter"]
+    );
 }
 
 pub(super) fn player(app: &App, entity: Entity) -> &AnimationGraphPlayer {

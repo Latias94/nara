@@ -93,3 +93,90 @@ fn despawned_bindings_are_compacted_without_recapturing_live_rest() {
     assert_eq!(player(&app, owner).layer_only, [0]);
     assert_eq!(pose(&app, stable).translation, stable_overlay);
 }
+
+#[test]
+fn blend_space_face_and_hull_hints_follow_each_players_queries() {
+    use super::super::Blend2DNode;
+    use super::{Node, NodeState};
+    use nara_core::Vec2;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = once(world, 100, []);
+    let handle = graph(
+        world,
+        AnimationNode::Blend2D(Blend2DNode {
+            x_parameter: "x".into(),
+            y_parameter: "y".into(),
+            samples: [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE]
+                .into_iter()
+                .map(|point| (point, clip.clone()))
+                .collect(),
+            time_sync: super::super::BlendTimeSync::Independent,
+        }),
+        [
+            AnimParameter::new("x", AnimParam::Float(0.15)),
+            AnimParameter::new("y", AnimParam::Float(0.25)),
+        ],
+    );
+    let a = world.spawn(AnimationGraphPlayer::new(handle)).id();
+    let b = world.spawn(AnimationGraphPlayer::new(handle)).id();
+    let set = |app: &mut _, entity, point: Vec2| {
+        set_parameter(app, entity, "x", AnimParam::Float(point.x));
+        set_parameter(app, entity, "y", AnimParam::Float(point.y));
+    };
+    let hints = |app: &_, entity| {
+        let runtime = player(app, entity).runtime.as_ref().unwrap();
+        let root = runtime.asset.graph.0.root();
+        let NodeState::Blend2D {
+            face: Some(index),
+            hull_edge,
+            ..
+        } = runtime.nodes[root]
+        else {
+            panic!("Blend2D should retain its last interior face");
+        };
+        let Node::Blend2D { space, .. } = &runtime.asset.graph.0.nodes[root].kind else {
+            unreachable!()
+        };
+        let super::super::blend_space::Topology::Triangulated {
+            triangles,
+            hull_edges,
+        } = &space.topology
+        else {
+            unreachable!()
+        };
+        assert!(index < triangles.len());
+        assert!(hull_edge.is_none_or(|edge| edge < hull_edges.len()));
+        (index, hull_edge)
+    };
+    set(&mut app, b, Vec2::new(0.85, 0.75));
+    app.step_fixed(ms(10)).unwrap();
+    let first = hints(&app, a);
+    let second = hints(&app, b);
+    assert_ne!(first, second);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!((hints(&app, a), hints(&app, b)), (first, second));
+    set(&mut app, a, Vec2::new(0.82, 0.78));
+    set(&mut app, b, Vec2::new(0.1, 0.2));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!((hints(&app, a), hints(&app, b)), (second, first));
+
+    let below = Vec2::new(0.25, -1.0);
+    let right = Vec2::new(2.0, 0.25);
+    set(&mut app, a, below);
+    set(&mut app, b, right);
+    app.step_fixed(ms(10)).unwrap();
+    let a_edge = hints(&app, a).1.unwrap();
+    let b_edge = hints(&app, b).1.unwrap();
+    assert_ne!(a_edge, b_edge);
+    set(&mut app, a, Vec2::new(0.75, -2.0));
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(hints(&app, a), (second.0, Some(a_edge)));
+    assert_eq!(hints(&app, b), (first.0, Some(b_edge)));
+    set(&mut app, a, right);
+    set(&mut app, b, below);
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(hints(&app, a), (second.0, Some(b_edge)));
+    assert_eq!(hints(&app, b), (first.0, Some(a_edge)));
+}

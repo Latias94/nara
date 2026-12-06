@@ -1,7 +1,7 @@
 //! Headless property animation over the same field paths used by scene authoring.
 
 mod clip;
-#[cfg(feature = "runtime")]
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod graph;
 #[cfg(feature = "runtime")]
 mod player;

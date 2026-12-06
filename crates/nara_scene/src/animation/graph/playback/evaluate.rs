@@ -1,20 +1,21 @@
 use std::{ops::ControlFlow, time::Duration};
 
 use bevy_ecs::{entity::Entity, world::World};
-use nara_asset::{Assets, Handle};
+use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_core::Vec2;
 
 use super::{
-    AnimationGraphPlayer, EvalError, Fade, MachineState, NodeState, QueuedEvent, TickScratch,
-    missing,
+    AnimationGraphPlayer, EvalError, Fade, MachineState, NodeState, QueuedEvent, ResolvedGraph,
+    TickScratch,
 };
 use crate::animation::{
     KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode,
     graph::{
-        AnimParam, AnimationEvent, AnimationGraphError, BlendTimeSync, BoneMask, ClipNode,
-        LayerMode,
+        AnimParam, AnimationEvent, AnimationGraphError, AnimationStateEventKind, BlendTimeSync,
+        BoneMask, ClipNode, LayerMode, TransitionSource,
         blend_space::weights_1d,
-        definition::{Condition, GraphData, Machine, Node, Transition, Weight},
+        definition::{Condition, Machine, Transition, Weight},
+        loader::{ClipLink, RuntimeGraph, RuntimeNode as Node},
         pose::{Bindings, MotionBlend, Pose, RootChannel, Sample, root_channel},
         root_motion::RootMotionContext,
     },
@@ -81,7 +82,9 @@ pub(super) struct Evaluation<'a, 's> {
     world: &'a World,
     assets: &'a Assets<PropertyAnimationClip>,
     entity: Entity,
-    data: &'a GraphData,
+    data: &'a RuntimeGraph,
+    clips: &'a [Handle<PropertyAnimationClip>],
+    require_healthy_clips: bool,
     root: Option<RootMotionContext>,
     marker_threshold: f64,
     bindings: &'a Bindings,
@@ -96,7 +99,7 @@ impl<'a, 's> Evaluation<'a, 's> {
         world: &'a World,
         entity: Entity,
         player: &'a AnimationGraphPlayer,
-        data: &'a GraphData,
+        asset: &'a ResolvedGraph,
         root: Option<RootMotionContext>,
         scratch: &'s mut TickScratch,
     ) -> Self {
@@ -104,7 +107,11 @@ impl<'a, 's> Evaluation<'a, 's> {
             world,
             assets: world.resource::<Assets<PropertyAnimationClip>>(),
             entity,
-            data,
+            data: &asset.graph.0,
+            clips: &asset.clips,
+            require_healthy_clips: player.runtime.as_ref().is_some_and(|runtime| {
+                runtime.asset.handle != asset.handle || runtime.asset.revision != asset.revision
+            }),
             root,
             marker_threshold: f64::from(player.marker_threshold),
             bindings: &player.bindings,
@@ -131,7 +138,8 @@ impl<'a, 's> Evaluation<'a, 's> {
         match node {
             Node::Clip(clip) => self.sample_clip(slot, *clip, span, None),
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
-                self.sample_blend(slot, self.blend_weights(node), *time_sync, span)
+                let weights = self.blend_weights(slot);
+                self.sample_blend(slot, weights, *time_sync, span)
             }
             Node::Layer {
                 base,
@@ -197,13 +205,17 @@ impl<'a, 's> Evaluation<'a, 's> {
         let mut phase_cycles = 0.0;
         let sync = if time_sync == BlendTimeSync::Phase {
             if let Some(period) = self.weighted_period(&weights)? {
-                let before = match self.scratch.nodes[slot] {
-                    NodeState::Blend { cycles } => cycles,
+                let state = &mut self.scratch.nodes[slot];
+                let before = match state {
+                    NodeState::Blend { cycles } | NodeState::Blend2D { cycles, .. } => *cycles,
                     _ => 0.0,
                 };
                 phase_cycles = span.len().as_secs_f64() / period.as_secs_f64();
                 let after = before + phase_cycles;
-                self.scratch.nodes[slot] = NodeState::Blend { cycles: after };
+                match state {
+                    NodeState::Blend2D { cycles, .. } => *cycles = after,
+                    _ => *state = NodeState::Blend { cycles: after },
+                }
                 Some(SyncStep {
                     before,
                     after,
@@ -294,12 +306,12 @@ impl<'a, 's> Evaluation<'a, 's> {
     fn sample_clip(
         &mut self,
         slot: usize,
-        node: ClipNode,
+        node: ClipNode<ClipLink>,
         span: Span,
         sync: Option<SyncStep>,
     ) -> Result<Pose, EvalError> {
-        let clip = self.clip(node.clip)?;
-        let revision = self.assets.slot_revision(node.clip);
+        let (handle, clip) = self.clip(node.clip)?;
+        let revision = self.assets.slot_revision(handle);
         let previous = match &self.scratch.nodes[slot] {
             NodeState::Clip {
                 elapsed,
@@ -507,7 +519,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                             order,
                             event: AnimationEvent {
                                 entity: self.entity,
-                                clip: node.clip,
+                                clip: handle,
                                 marker_name: marker.name.clone(),
                                 time: marker.time,
                             },
@@ -524,15 +536,25 @@ impl<'a, 's> Evaluation<'a, 's> {
 
     fn clip(
         &self,
-        handle: Handle<PropertyAnimationClip>,
-    ) -> Result<&'a PropertyAnimationClip, EvalError> {
-        self.assets.get(handle).ok_or_else(|| {
-            missing(
-                self.world,
-                handle.id(),
-                AnimationGraphError::FailedClip(handle),
-            )
-        })
+        link: ClipLink,
+    ) -> Result<(Handle<PropertyAnimationClip>, &'a PropertyAnimationClip), EvalError> {
+        let handle = match link {
+            ClipLink::Direct(handle) => handle,
+            ClipLink::Dependency(index) => self.clips[index],
+        };
+        let clip = self.assets.get(handle);
+        let states = self.world.resource::<AssetStates>();
+        if states
+            .state(handle.id())
+            .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
+            && (clip.is_none()
+                || (self.require_healthy_clips
+                    && states.published_slot_revision(handle.id())
+                        == Some(&self.assets.slot_revision(handle))))
+        {
+            return Err(AnimationGraphError::FailedClip(handle).into());
+        }
+        clip.map(|clip| (handle, clip)).ok_or(EvalError::Pending)
     }
 
     fn sample_machine(
@@ -543,10 +565,18 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Pose, EvalError> {
         let mut state = match std::mem::take(&mut self.scratch.nodes[slot]) {
             NodeState::Machine(state) => state,
-            _ => MachineState {
-                current: machine.initial,
-                ..MachineState::default()
-            },
+            _ => {
+                self.scratch.queue_state_events(
+                    self.entity,
+                    &machine.states[machine.initial],
+                    AnimationStateEventKind::Enter,
+                    span.start,
+                );
+                MachineState {
+                    current: machine.initial,
+                    ..MachineState::default()
+                }
+            }
         };
         let mut motion = None;
         let mut phase_cycles = 0.0;
@@ -583,18 +613,57 @@ impl<'a, 's> Evaluation<'a, 's> {
                 phase_cycles += prefix.phase_cycles;
                 self.scratch.poses.recycle(prefix);
             }
-            let destination = machine.states[rule.to].1;
+            let destination = machine.states[rule.to].node;
             let resume = if rule.crossfade.is_zero() {
+                for &(index, _) in &state.fade.sources {
+                    if index != state.current {
+                        self.scratch.deactivate_subtree(
+                            self.data,
+                            machine.states[index].node,
+                            self.entity,
+                            start,
+                        );
+                    }
+                }
                 state.fade.sources.clear();
+                self.scratch.deactivate_subtree(
+                    self.data,
+                    machine.states[state.current].node,
+                    self.entity,
+                    start,
+                );
                 false
             } else {
                 state.fade.interrupt(state.current);
-                state
-                    .fade
-                    .sources
-                    .iter()
-                    .any(|&(index, _)| index == rule.to)
+                let active = |index| {
+                    state
+                        .fade
+                        .sources
+                        .iter()
+                        .any(|&(source, _)| source == index)
+                };
+                if state.current != rule.to && !active(state.current) {
+                    self.scratch.deactivate_subtree(
+                        self.data,
+                        machine.states[state.current].node,
+                        self.entity,
+                        start,
+                    );
+                }
+                active(rule.to)
             };
+            self.scratch.queue_state_events(
+                self.entity,
+                &machine.states[state.current],
+                AnimationStateEventKind::Exit,
+                start,
+            );
+            self.scratch.queue_state_events(
+                self.entity,
+                &machine.states[rule.to],
+                AnimationStateEventKind::Enter,
+                start,
+            );
             if !resume {
                 let subtree = self.data.nodes[destination].start..=destination;
                 self.scratch.nodes[subtree.clone()].fill(NodeState::New);
@@ -622,7 +691,7 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Pose, EvalError> {
         state.age = state.age.saturating_add(span.len());
         let pose = if state.fade.duration.is_zero() {
-            self.visit(machine.states[state.current].1, span)?
+            self.visit(machine.states[state.current].node, span)?
         } else {
             self.fade_pose(machine, state.current, &mut state.fade, span)?
         };
@@ -658,7 +727,7 @@ impl<'a, 's> Evaluation<'a, 's> {
                 from,
                 to: if index == current { 1.0 } else { 0.0 },
             };
-            let mut pose = self.visit_influenced(machine.states[index].1, shared, influence)?;
+            let mut pose = self.visit_influenced(machine.states[index].node, shared, influence)?;
             if index == current {
                 phase_cycles = pose.phase_cycles;
             }
@@ -679,13 +748,23 @@ impl<'a, 's> Evaluation<'a, 's> {
         let motion = motion.finish(&mut self.scratch.motions)?;
         fade.elapsed += shared.len();
         if fade.elapsed == fade.duration {
+            for &(index, _) in &fade.sources {
+                if index != current {
+                    self.scratch.deactivate_subtree(
+                        self.data,
+                        machine.states[index].node,
+                        self.entity,
+                        fade_end,
+                    );
+                }
+            }
             fade.duration = Duration::ZERO;
             fade.sources.clear();
         }
         if fade_end < span.end {
             self.scratch.poses.recycle_inputs(inputs);
             let mut pose = self.visit(
-                machine.states[current].1,
+                machine.states[current].node,
                 Span {
                     start: fade_end,
                     ..span
@@ -712,7 +791,7 @@ impl<'a, 's> Evaluation<'a, 's> {
     }
 
     fn transition(
-        &self,
+        &mut self,
         slot: usize,
         machine: &'a Machine,
         state: &MachineState,
@@ -721,9 +800,9 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Option<(Duration, &'a Transition)>, EvalError> {
         let mut earliest = None;
         let mut duration = None;
-        let state_node = self.clock_node(machine.states[state.current].1);
+        let state_node = self.clock_node(machine.states[state.current].node);
         let phase_clock = matches!(
-            state_node,
+            self.data.nodes[state_node].kind,
             Node::Blend1D {
                 time_sync: BlendTimeSync::Phase,
                 ..
@@ -733,8 +812,14 @@ impl<'a, 's> Evaluation<'a, 's> {
             }
         );
         for rule in &machine.transitions {
-            if (rule.to == state.current && rule.from != Some(state.current))
-                || rule.from.is_some_and(|from| from != state.current)
+            let from_current = match rule.from {
+                TransitionSource::Any => rule.to != state.current,
+                TransitionSource::State(index) => index == state.current,
+                TransitionSource::Alias(index) => {
+                    machine.aliases[index].states.contains(&state.current)
+                }
+            };
+            if !from_current
                 || !rule
                     .conditions
                     .iter()
@@ -781,7 +866,7 @@ impl<'a, 's> Evaluation<'a, 's> {
         Ok(earliest)
     }
 
-    fn clock_node(&self, mut slot: usize) -> &'a Node {
+    fn clock_node(&self, mut slot: usize) -> usize {
         loop {
             match &self.data.nodes[slot].kind {
                 Node::Layer { base, .. } => slot = *base,
@@ -790,22 +875,22 @@ impl<'a, 's> Evaluation<'a, 's> {
                         NodeState::Machine(state) => state.current,
                         _ => machine.initial,
                     };
-                    slot = machine.states[current].1;
+                    slot = machine.states[current].node;
                 }
-                node => return node,
+                _ => return slot,
             }
         }
     }
 
-    fn cycle_duration(&self, node: &Node) -> Result<Option<Duration>, EvalError> {
-        match node {
+    fn cycle_duration(&mut self, slot: usize) -> Result<Option<Duration>, EvalError> {
+        match &self.data.nodes[slot].kind {
             Node::Clip(node) => {
-                let clip = self.clip(node.clip)?;
+                let (_, clip) = self.clip(node.clip)?;
                 let length = cycle_length(clip, node.mode.unwrap_or(clip.mode()));
                 Ok(finite_period(length, node.speed))
             }
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
-                let weights = self.blend_weights(node);
+                let weights = self.blend_weights(slot);
                 if *time_sync == BlendTimeSync::Phase {
                     return self.weighted_period(&weights);
                 }
@@ -824,7 +909,10 @@ impl<'a, 's> Evaluation<'a, 's> {
         }
     }
 
-    fn weighted_period(&self, weights: &[(usize, f64); 3]) -> Result<Option<Duration>, EvalError> {
+    fn weighted_period(
+        &mut self,
+        weights: &[(usize, f64); 3],
+    ) -> Result<Option<Duration>, EvalError> {
         let mut time = 0.0;
         let mut total = 0.0;
         for &(child, weight) in weights {
@@ -841,8 +929,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             .filter(|duration| !duration.is_zero()))
     }
 
-    fn blend_weights(&self, node: &Node) -> [(usize, f64); 3] {
-        match node {
+    fn blend_weights(&mut self, slot: usize) -> [(usize, f64); 3] {
+        match &self.data.nodes[slot].kind {
             Node::Blend1D {
                 parameter,
                 positions,
@@ -859,9 +947,26 @@ impl<'a, 's> Evaluation<'a, 's> {
                 space,
                 children,
                 ..
-            } => space
-                .weights(Vec2::new(self.float(*x), self.float(*y)))
-                .map(|(index, weight)| (children[index], weight)),
+            } => {
+                let query = Vec2::new(self.float(*x), self.float(*y));
+                let state = &mut self.scratch.nodes[slot];
+                if !matches!(state, NodeState::Blend2D { .. }) {
+                    *state = NodeState::Blend2D {
+                        cycles: 0.0,
+                        face: None,
+                        hull_edge: None,
+                    };
+                }
+                let NodeState::Blend2D {
+                    face, hull_edge, ..
+                } = state
+                else {
+                    unreachable!()
+                };
+                space
+                    .weights_with_hint(query, face, hull_edge)
+                    .map(|(index, weight)| (children[index], weight))
+            }
             _ => unreachable!("only blend nodes have blend weights"),
         }
     }
@@ -902,7 +1007,7 @@ fn seconds(value: f64) -> Duration {
     Duration::try_from_secs_f64(value).unwrap_or(Duration::MAX)
 }
 
-fn bone_mask(graph: &GraphData, slot: usize) -> &BoneMask {
+fn bone_mask(graph: &RuntimeGraph, slot: usize) -> &BoneMask {
     let Node::Layer {
         mask: Some(mask), ..
     } = &graph.nodes[slot].kind
