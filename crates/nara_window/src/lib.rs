@@ -230,7 +230,7 @@ pub enum CursorIcon {
     ZoomOut,
 }
 
-/// Pointer confinement or lock mode requested for a window.
+/// Pointer confinement or lock mode for a window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CursorGrabMode {
@@ -250,6 +250,7 @@ pub enum CursorGrabMode {
 pub struct CursorOptions {
     pub icon: CursorIcon,
     pub visible: bool,
+    /// The requested mode. Read [`AppliedCursorGrab`] for backend feedback.
     pub grab_mode: CursorGrabMode,
 }
 
@@ -284,6 +285,22 @@ impl CursorOptions {
     pub const fn with_grab_mode(mut self, grab_mode: CursorGrabMode) -> Self {
         self.grab_mode = grab_mode;
         self
+    }
+}
+
+/// Cursor grab feedback on the same entity as [`Window`]. Defaults to [`CursorGrabMode::None`].
+///
+/// On desktop this reflects the mode accepted by Winit, including platform fallbacks. On the web,
+/// the browser reports a lock once the window's canvas owns the document's pointer lock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime", derive(Component))]
+#[cfg_attr(feature = "runtime", component(immutable))]
+pub struct AppliedCursorGrab(CursorGrabMode);
+
+impl AppliedCursorGrab {
+    #[must_use]
+    pub const fn mode(self) -> CursorGrabMode {
+        self.0
     }
 }
 
@@ -342,7 +359,13 @@ pub enum PresentMode {
 #[cfg_attr(feature = "runtime", component(on_add = initialize_cursor_options))]
 #[cfg_attr(
     feature = "runtime",
-    require(CursorOptions, WindowCursorHint, WindowImeState, WindowImeClient)
+    require(
+        CursorOptions,
+        AppliedCursorGrab,
+        WindowCursorHint,
+        WindowImeState,
+        WindowImeClient
+    )
 )]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Window {

@@ -36,8 +36,8 @@ pub use nara_render_core::gpu as render_wgpu;
     feature = "render-wgpu"
 ))]
 pub use nara_render_data as render_data;
-/// Portable NSAV persistence. On browser Wasm, `web-save` adds IndexedDB and is included
-/// in the `full-2d` and `full-3d` profiles.
+/// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
+/// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
 pub mod save {
     pub use nara_scene::save::*;

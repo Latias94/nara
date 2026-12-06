@@ -113,3 +113,32 @@ const _: fn(
     &str,
 ) -> Result<nara::scene::save::IndexedDbSaveBackend, nara::save::SaveError> =
     nara::save::IndexedDbSaveBackend::new;
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    any(feature = "full-2d", feature = "full-3d")
+))]
+const _: () = {
+    use nara::{
+        prelude::App,
+        save::{ResilientWebSaveBackend, WebSaveStatus, install_web_save_backend},
+    };
+
+    async fn install(
+        mut app: App,
+        project: nara::core::DocumentId,
+    ) -> Result<App, nara::save::WebSaveInstallError> {
+        let status: WebSaveStatus = install_web_save_backend(&mut app, project, "campaign").await?;
+        assert_eq!(
+            app.world().resource::<ResilientWebSaveBackend>().kind(),
+            status.kind()
+        );
+        assert_eq!(
+            app.world().resource::<WebSaveStatus>().kind(),
+            status.kind()
+        );
+        Ok(app)
+    }
+    let _ = install;
+};

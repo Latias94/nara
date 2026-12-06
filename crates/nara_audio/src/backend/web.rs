@@ -10,10 +10,10 @@ use send_wrapper::SendWrapper;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use web_sys::{
     AudioContext, AudioContextOptions, AudioWorkletNode, AudioWorkletNodeOptions, Blob,
-    BlobPropertyBag, Document, Event, EventTarget, MessageEvent, MessagePort, Url, VisibilityState,
-    Window,
+    BlobPropertyBag, Document, Event, EventTarget, MessageEvent, MessagePort, Performance, Url,
+    VisibilityState, Window,
     js_sys::{
-        Array, Float32Array, Reflect,
+        Array, Float32Array, Promise, Reflect,
         futures::{JsFuture, spawn_local},
     },
 };
@@ -21,13 +21,13 @@ use web_sys::{
 use crate::AudioClockMode;
 
 use super::web_state::{
-    AudioEpoch, AudioLifecycle, AudioState, CHANNELS, CHUNK_FRAMES, CHUNK_SAMPLES, ContextState,
-    PCM_CHUNKS, PcmCredits,
+    AudioEpoch, AudioLifecycle, CHANNELS, CHUNK_FRAMES, CHUNK_SAMPLES, Command, ContextOp,
+    ContextState, GestureAction, PCM_CHUNKS, PcmCredits, PendingTimeout,
 };
 
 const PROCESSOR: &str = "nara-pcm-sink";
 const SOURCE: &str = include_str!("worklet.js");
-const UNLOCK_EVENTS: [&str; 3] = ["pointerdown", "pointerup", "keydown"];
+const UNLOCK_EVENTS: [&str; 5] = ["pointerdown", "pointerup", "keydown", "touchend", "click"];
 const PROBE_MS: i32 = 250;
 
 #[wasm_bindgen(
@@ -39,7 +39,6 @@ extern "C" {
 
 pub(crate) struct WebAudioBackend {
     output: SendWrapper<Rc<RefCell<Output>>>,
-    hooks: SendWrapper<Option<Hooks>>,
     initial: SendWrapper<Option<Context>>,
     startup_error: Arc<OnceLock<String>>,
 }
@@ -49,7 +48,11 @@ struct Output {
     rate: u32,
     renderer: Option<Renderer>,
     credits: PcmCredits,
-    sink: Option<EpochSink>,
+    sink: Option<WorkletSink>,
+    context: Option<Context>,
+    hooks: Option<Hooks>,
+    document: Document,
+    performance: Performance,
     startup_error: Arc<OnceLock<String>>,
     silent_clock: super::SilentClock,
 }
@@ -78,13 +81,21 @@ impl Backend for WebAudioBackend {
     type Error = String;
 
     fn setup(_: Self::Settings, _: usize) -> Result<(Self, u32), Self::Error> {
+        let window = web_sys::window().ok_or("WebAudio requires a browser window")?;
+        let document = window
+            .document()
+            .ok_or("WebAudio requires a browser document")?;
+        let performance = window
+            .performance()
+            .ok_or("WebAudio requires a monotonic clock")?;
+        request_playback_audio_session(&window);
         let initial = Context::new(None)?;
-        let rate = initial.0.sample_rate().round();
+        let rate = initial.audio.sample_rate().round();
         if !(1.0..=f64::from(u32::MAX)).contains(&f64::from(rate)) {
             return Err(format!("WebAudio reported an invalid sample rate ({rate})"));
         }
         initial
-            .0
+            .audio
             .audio_worklet()
             .map_err(|error| web_error("accessing AudioWorklet", error))?;
         let rate = rate as u32;
@@ -97,11 +108,14 @@ impl Backend for WebAudioBackend {
                     renderer: None,
                     credits: PcmCredits::new(),
                     sink: None,
+                    context: None,
+                    hooks: None,
+                    document,
+                    performance,
                     startup_error: Arc::clone(&startup_error),
                     silent_clock: super::SilentClock::default(),
                 }))),
                 initial: SendWrapper::new(Some(initial)),
-                hooks: SendWrapper::new(None),
                 startup_error,
             },
             rate,
@@ -115,18 +129,18 @@ impl Backend for WebAudioBackend {
         let mut output = self.output.borrow_mut();
         output.renderer = Some(renderer);
         let epoch = output.lifecycle.epoch();
-        output.attach(&self.output, epoch, initial)?;
-        *self.hooks = Some(hooks);
+        if let Err(error) = output.attach(&self.output, epoch, initial) {
+            output.shutdown(&self.output);
+            return Err(error);
+        }
+        output.hooks = Some(hooks);
         Ok(())
     }
 }
 
 impl Drop for WebAudioBackend {
     fn drop(&mut self) {
-        Option::take(&mut self.hooks);
-        let mut output = self.output.borrow_mut();
-        output.lifecycle.close();
-        output.sink = None;
+        self.output.borrow_mut().shutdown(&self.output);
     }
 }
 
@@ -134,27 +148,31 @@ type Owner = Rc<RefCell<Output>>;
 
 impl Output {
     fn attach(&mut self, owner: &Owner, epoch: AudioEpoch, context: Context) -> Result<(), String> {
+        if !self.lifecycle.attach(epoch, context.state()) {
+            return Err("WebAudio rejected a stale context".into());
+        }
+        self.credits.begin_epoch();
+        let context = &self.context.insert(context).audio;
+        if context.sample_rate().round() as u32 != self.rate {
+            return Err("WebAudio could not restore the original mixer sample rate".into());
+        }
         let url = ModuleUrl::new()?;
+        let state_owner = Rc::downgrade(owner);
+        let listener = Listener::new(context.as_ref(), "statechange", move |_| {
+            with_output(&state_owner, |output, owner| {
+                output.refresh_state(owner, epoch)
+            });
+        })?;
         let worklet = context
-            .0
             .audio_worklet()
             .map_err(|error| web_error("accessing AudioWorklet", error))?;
         let loaded = worklet
             .add_module(&url.0)
             .map_err(|error| web_error("loading the worklet module", error))?;
-        let state_owner = Rc::downgrade(owner);
-        let listener = Listener::new(context.0.as_ref(), "statechange", move |_| {
-            with_output(&state_owner, |output, _| output.refresh_state(epoch));
-        })?;
-        if !self.lifecycle.attach(epoch, context.state()) {
-            return Err("WebAudio rejected a stale context".into());
-        }
-        self.credits.begin_epoch();
-        self.sink = Some(EpochSink {
+        self.sink = Some(WorkletSink {
             node: None,
             _state_listener: listener,
             _url: url,
-            context,
         });
         let weak = Rc::downgrade(owner);
         spawn_local(async move {
@@ -167,7 +185,7 @@ impl Output {
                     .map_err(|error| web_error("loading the worklet module", error))
                     .and_then(|_| output.connect(owner, epoch));
                 if let Err(error) = result {
-                    output.fail_start(error);
+                    output.fail_start(owner, error);
                 }
             });
         });
@@ -175,96 +193,174 @@ impl Output {
     }
 
     fn connect(&mut self, owner: &Owner, epoch: AudioEpoch) -> Result<(), String> {
-        let Some(sink) = self.sink.as_mut() else {
+        let (Some(sink), Some(context)) = (&mut self.sink, &self.context) else {
             return Err("WebAudio has no context to connect".into());
         };
-        let node = SinkNode::new(owner, epoch, &sink.context.0, self.credits.consumed())?;
+        let node = SinkNode::new(owner, epoch, &context.audio, self.credits.consumed())?;
         sink.node = Some(node);
-        self.lifecycle.ready(epoch);
-        self.refresh_state(epoch);
+        self.lifecycle.ready(
+            epoch,
+            self.performance.now(),
+            self.credits.consumed_frames(),
+        );
+        self.refresh_state(owner, epoch);
         Ok(())
     }
 
-    fn refresh_state(&mut self, epoch: AudioEpoch) {
+    fn refresh_state(&mut self, owner: &Owner, epoch: AudioEpoch) {
         if !self.lifecycle.accepts(epoch) {
             return;
         }
-        if let Some(sink) = &self.sink {
-            self.lifecycle.context_changed(epoch, sink.context.state());
-        }
-        if self.lifecycle.state() == AudioState::Closed {
-            self.fail_start("WebAudio context closed".into());
+        let state = self
+            .context
+            .as_ref()
+            .map_or(ContextState::Closed, Context::state);
+        if state == ContextState::Closed {
+            self.fail_start(owner, "WebAudio context closed".into());
         } else {
-            self.pump();
+            self.lifecycle.context_changed(
+                epoch,
+                state,
+                self.performance.now(),
+                self.credits.consumed_frames(),
+            );
+            self.pump(owner);
         }
     }
 
-    fn resume_from_gesture(&mut self, owner: &Owner, now: f64) {
+    fn resume_from_gesture(&mut self, owner: &Owner) {
         let epoch = self.lifecycle.epoch();
-        self.refresh_state(epoch);
-        let rebuild = if self.sink.is_none() {
-            self.lifecycle.retry()
-        } else {
-            self.lifecycle.gesture_rebuild(epoch, now)
-        };
-        if let Some(epoch) = rebuild {
-            self.replace(owner, epoch, true);
-        } else if self.lifecycle.gesture(epoch, true)
-            && let Some(sink) = &self.sink
-        {
-            sink.context.resume();
+        if self.lifecycle.accepts(epoch) {
+            self.refresh_state(owner, epoch);
+            if !self.lifecycle.accepts(epoch) {
+                return;
+            }
         }
-        self.refresh_state(self.lifecycle.epoch());
+        let now = self.performance.now();
+        let mut action = self.lifecycle.gesture(
+            true,
+            now,
+            self.credits.consumed_frames(),
+            self.credits.in_flight(),
+        );
+        if let Some(GestureAction::Open(epoch)) = action {
+            if let Err(error) =
+                Context::new(Some(self.rate)).and_then(|context| self.attach(owner, epoch, context))
+            {
+                self.fail_start(owner, error);
+                return;
+            }
+            // Invoke resume in the same trusted event that created the new context.
+            action = self.lifecycle.gesture(
+                true,
+                now,
+                self.credits.consumed_frames(),
+                self.credits.in_flight(),
+            );
+        }
+        if let Some(GestureAction::Command(command)) = action {
+            self.run_command(owner, command);
+        }
     }
 
-    fn tick(&mut self, owner: &Owner, visible: bool, now: f64) {
+    fn tick(&mut self, owner: &Owner) {
         let epoch = self.lifecycle.epoch();
-        self.refresh_state(epoch);
-        let Some(sink) = &self.sink else { return };
-        if let Some(next) = self.lifecycle.observe(
+        let visible = self.document.visibility_state() == VisibilityState::Visible;
+        let now = self.performance.now();
+        if let Some(timeout) = self.lifecycle.pending_timeout(epoch, visible, now) {
+            let message = match timeout {
+                PendingTimeout::WorkletLoad => "WebAudio worklet module loading timed out",
+                PendingTimeout::ContextClose => "WebAudio context closing timed out",
+            };
+            self.fail_start(owner, message.into());
+            return;
+        }
+        self.refresh_state(owner, epoch);
+        if let Some(command) = self.lifecycle.observe(
             epoch,
             visible,
             now,
-            sink.context.0.current_time(),
+            self.credits.consumed_frames(),
+            self.credits.in_flight(),
+        ) {
+            self.run_command(owner, command);
+        }
+    }
+
+    fn run_command(&mut self, owner: &Owner, command: Command) {
+        let request = match (command.op, &self.context) {
+            (ContextOp::Close, _) => {
+                self.sink = None;
+                self.context
+                    .take()
+                    .ok_or_else(|| JsValue::from_str("audio context is missing"))
+                    .and_then(Context::close)
+            }
+            (ContextOp::Suspend, Some(context)) => context.audio.suspend().map(Some),
+            (ContextOp::Resume, Some(context)) => context.audio.resume().map(Some),
+            (_, None) => Err(JsValue::from_str("audio context is missing")),
+        };
+        match request {
+            Ok(Some(promise)) => {
+                let weak = Rc::downgrade(owner);
+                spawn_local(async move {
+                    let result = JsFuture::from(promise).await.map(|_| ());
+                    with_output(&weak, |output, owner| {
+                        output.command_finished(owner, command, result);
+                    });
+                });
+            }
+            result => self.command_finished(owner, command, result.map(|_| ())),
+        }
+    }
+
+    fn command_finished(&mut self, owner: &Owner, command: Command, result: Result<(), JsValue>) {
+        if command.op == ContextOp::Close {
+            if self.lifecycle.close_finished(command.epoch, result.is_ok())
+                && let Err(error) = result
+            {
+                self.fail_start(owner, web_error("closing the audio context", error));
+            }
+            return;
+        }
+        if let Some(next) = self.lifecycle.playback_finished(
+            command,
+            result.is_ok(),
+            self.document.visibility_state() == VisibilityState::Visible,
+            self.performance.now(),
             self.credits.consumed_frames(),
         ) {
-            self.replace(owner, next, true);
-        } else {
-            self.pump();
+            self.run_command(owner, next);
         }
+        self.refresh_state(owner, command.epoch);
     }
 
-    fn replace(&mut self, owner: &Owner, epoch: AudioEpoch, resume: bool) {
-        self.sink = None;
-        if let Err(error) =
-            Context::new(Some(self.rate)).and_then(|context| self.attach(owner, epoch, context))
-        {
-            self.fail_start(error);
-        } else if resume && let Some(sink) = &self.sink {
-            sink.context.resume();
+    fn fail(&mut self, owner: &Owner, epoch: AudioEpoch, message: &str) {
+        if !self.lifecycle.accepts(epoch) {
+            return;
         }
-    }
-
-    fn fail(&mut self, epoch: AudioEpoch, message: &str) {
-        if self.lifecycle.accepts(epoch) {
-            if !self.lifecycle.can_retry() {
-                self.fail_start(message.to_owned());
-                return;
-            }
-            self.lifecycle.failed(epoch);
-            self.sink = None;
+        if !self.lifecycle.can_retry() {
+            self.fail_start(owner, message.to_owned());
+        } else if let Some(close) = self.lifecycle.failed(epoch, self.performance.now()) {
             report(message);
+            self.run_command(owner, close);
         }
     }
 
-    fn fail_start(&mut self, message: String) {
-        self.lifecycle.close();
-        self.sink = None;
+    fn fail_start(&mut self, owner: &Owner, message: String) {
         report(&message);
         let _ = self.startup_error.set(message);
+        self.shutdown(owner);
     }
 
-    fn returned(&mut self, epoch: AudioEpoch, event: MessageEvent) {
+    fn shutdown(&mut self, owner: &Owner) {
+        self.hooks = None;
+        if let Some(close) = self.lifecycle.shutdown() {
+            self.run_command(owner, close);
+        }
+    }
+
+    fn returned(&mut self, owner: &Owner, epoch: AudioEpoch, event: MessageEvent) {
         if !self.lifecycle.accepts(epoch) {
             return;
         }
@@ -294,12 +390,11 @@ impl Output {
         if let Some(node) = self.sink.as_mut().and_then(|sink| sink.node.as_mut()) {
             node.free.push(buffer);
         }
-        self.refresh_state(epoch);
+        self.refresh_state(owner, epoch);
     }
 
-    fn pump(&mut self) {
-        let priming = self.lifecycle.state() != AudioState::Running;
-        if priming && !(self.lifecycle.can_prime() && !self.credits.in_flight()) {
+    fn pump(&mut self, owner: &Owner) {
+        if !self.lifecycle.can_pump() {
             return;
         }
         let Some(node) = self.sink.as_mut().and_then(|sink| sink.node.as_mut()) else {
@@ -328,24 +423,25 @@ impl Output {
                 .post_message_with_transferable(&message, &transfer)
             {
                 self.fail(
+                    owner,
                     self.lifecycle.epoch(),
                     &web_error("sending a PCM chunk", error),
                 );
                 break;
             }
             self.credits.mark_sent();
-            if priming {
-                break;
-            }
         }
     }
 }
 
-struct Context(AudioContext);
+struct Context {
+    audio: AudioContext,
+    close_started: bool,
+}
 
 impl Context {
     fn new(rate: Option<u32>) -> Result<Self, String> {
-        let context = match rate {
+        let audio = match rate {
             Some(rate) => {
                 let options = AudioContextOptions::new();
                 options.set_sample_rate(rate as f32);
@@ -353,18 +449,15 @@ impl Context {
             }
             None => AudioContext::new(),
         }
-        .map(Self)
         .map_err(|error| web_error("creating an audio context", error))?;
-        if let Some(rate) = rate
-            && context.0.sample_rate().round() as u32 != rate
-        {
-            return Err("WebAudio could not restore the original mixer sample rate".into());
-        }
-        Ok(context)
+        Ok(Self {
+            audio,
+            close_started: false,
+        })
     }
 
     fn state(&self) -> ContextState {
-        let state = Reflect::get(self.0.as_ref(), &JsValue::from_str("state")).ok();
+        let state = property(self.audio.as_ref(), "state");
         match state.as_ref().and_then(JsValue::as_string).as_deref() {
             Some("running") => ContextState::Running,
             Some("interrupted") => ContextState::Interrupted,
@@ -373,17 +466,24 @@ impl Context {
         }
     }
 
-    fn resume(&self) {
-        if let Ok(promise) = self.0.resume() {
-            ignore_rejection(promise.into());
+    fn close(mut self) -> Result<Option<Promise>, JsValue> {
+        self.close_started = true;
+        self.close_if_open()
+    }
+
+    fn close_if_open(&self) -> Result<Option<Promise>, JsValue> {
+        if self.state() == ContextState::Closed {
+            Ok(None)
+        } else {
+            self.audio.close().map(Some)
         }
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if self.state() != ContextState::Closed
-            && let Ok(promise) = self.0.close()
+        if !self.close_started
+            && let Ok(Some(promise)) = self.close_if_open()
         {
             ignore_rejection(promise.into());
         }
@@ -411,11 +511,10 @@ impl Drop for ModuleUrl {
     }
 }
 
-struct EpochSink {
+struct WorkletSink {
     node: Option<SinkNode>,
     _state_listener: Listener,
     _url: ModuleUrl,
-    context: Context,
 }
 
 struct SinkNode {
@@ -447,8 +546,8 @@ impl SinkNode {
             .map_err(|error| web_error("creating the worklet node", error))?;
         let weak = Rc::downgrade(owner);
         let error = Listener::new(node.as_ref(), "processorerror", move |_| {
-            with_output(&weak, |output, _| {
-                output.fail(epoch, "WebAudio worklet processing failed")
+            with_output(&weak, |output, owner| {
+                output.fail(owner, epoch, "WebAudio worklet processing failed")
             });
         })?;
         let port = node
@@ -456,7 +555,7 @@ impl SinkNode {
             .map_err(|error| web_error("opening the worklet port", error))?;
         let weak = Rc::downgrade(owner);
         let message = Closure::<dyn FnMut(MessageEvent)>::own_assert_unwind_safe(move |event| {
-            with_output(&weak, |output, _| output.returned(epoch, event));
+            with_output(&weak, |output, owner| output.returned(owner, epoch, event));
         });
         port.set_onmessage(Some(message.as_ref().unchecked_ref()));
         let result = Self {
@@ -532,21 +631,14 @@ struct Hooks {
 impl Hooks {
     fn install(owner: &Owner) -> Result<Self, String> {
         let window = web_sys::window().ok_or("WebAudio requires a browser window")?;
-        let document: Document = window
-            .document()
-            .ok_or("WebAudio requires a browser document")?;
-        let performance = window
-            .performance()
-            .ok_or("WebAudio requires a monotonic clock")?;
+        let document = owner.borrow().document.clone();
         let mut listeners = Vec::with_capacity(UNLOCK_EVENTS.len() + 1);
         for event in UNLOCK_EVENTS {
             let weak = Rc::downgrade(owner);
-            let performance = performance.clone();
-            listeners.push(Listener::new(window.as_ref(), event, move |event| {
-                if event.is_trusted() {
-                    with_output(&weak, |output, owner| {
-                        output.resume_from_gesture(owner, performance.now())
-                    });
+            let activation_window = window.clone();
+            listeners.push(Listener::new(window.as_ref(), event, move |input| {
+                if trusted_activation(&activation_window, event, &input) {
+                    with_output(&weak, Output::resume_from_gesture);
                 }
             })?);
         }
@@ -555,18 +647,12 @@ impl Hooks {
             document.as_ref(),
             "visibilitychange",
             move |_| {
-                with_output(&weak, |output, _| output.lifecycle.reset_probe());
+                with_output(&weak, Output::tick);
             },
         )?);
         let weak = Rc::downgrade(owner);
         let timer = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
-            with_output(&weak, |output, owner| {
-                output.tick(
-                    owner,
-                    document.visibility_state() == VisibilityState::Visible,
-                    performance.now(),
-                );
-            });
+            with_output(&weak, Output::tick);
         });
         let interval = window
             .set_interval_with_callback_and_timeout_and_arguments_0(
@@ -593,6 +679,42 @@ fn with_output(weak: &Weak<RefCell<Output>>, callback: impl FnOnce(&mut Output, 
     if let Some(owner) = weak.upgrade() {
         callback(&mut owner.borrow_mut(), &owner);
     }
+}
+
+fn request_playback_audio_session(window: &Window) {
+    if let Some(navigator) = property(window.as_ref(), "navigator")
+        && let Some(session) = property(&navigator, "audioSession")
+        && session.is_object()
+    {
+        let _ = Reflect::set(
+            &session,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("playback"),
+        );
+    }
+}
+
+fn trusted_activation(window: &Window, name: &str, event: &Event) -> bool {
+    if !event.is_trusted() {
+        return false;
+    }
+    // Touch and pen pointerdown precede activation, so wait for their release event.
+    if name == "pointerdown"
+        && property(event.as_ref(), "pointerType")
+            .and_then(|kind| kind.as_string())
+            .is_some_and(|kind| kind != "mouse")
+    {
+        return false;
+    }
+    property(window.as_ref(), "navigator")
+        .and_then(|navigator| property(&navigator, "userActivation"))
+        .and_then(|activation| property(&activation, "isActive"))
+        .and_then(|active| active.as_bool())
+        .unwrap_or(true)
+}
+
+fn property(target: &JsValue, name: &str) -> Option<JsValue> {
+    Reflect::get(target, &JsValue::from_str(name)).ok()
 }
 
 fn web_error(operation: &str, error: JsValue) -> String {

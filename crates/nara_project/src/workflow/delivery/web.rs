@@ -13,12 +13,119 @@ use nara_asset::source::SourceDirectory;
 use crate::{
     ProjectDelivery,
     play::{
-        BuildEvent, BuildRequest, ProjectTrust, build_interruptible, capture_stdout,
-        cargo_executable, program_path, run_tool,
+        BuildDiagnostic, BuildEvent, BuildRequest, ProjectTrust, build_interruptible_in_profile,
+        capture_stdout, cargo_executable, program_path, run_tool,
     },
 };
 
 use super::{DeliveryError, GAME_ARCHIVE, check_export_stop, static_files::StaticFiles};
+
+mod wasm;
+
+const WASM_PROFILE: &str = "wasm-release";
+
+#[derive(Debug, PartialEq, Eq)]
+struct WebBuildProfile {
+    cargo_profile: Option<&'static str>,
+    size_flag: &'static str,
+}
+
+impl WebBuildProfile {
+    fn from_manifest(manifest: &toml::Value, opt_level_override: Option<&OsStr>) -> Self {
+        let profiles = manifest.get("profile");
+        let custom = profiles.and_then(|profiles| profiles.get(WASM_PROFILE));
+        let cargo_profile = custom.map(|_| WASM_PROFILE);
+        let mut profile = custom.or_else(|| profiles.and_then(|profiles| profiles.get("release")));
+        let mut visited = BTreeSet::new();
+        let mut opt_level = None;
+        while let Some(current) = profile {
+            if let Some(level) = current.get("opt-level") {
+                opt_level = level.as_str();
+                break;
+            }
+            let Some(parent) = current.get("inherits").and_then(toml::Value::as_str) else {
+                break;
+            };
+            if !visited.insert(parent) {
+                break;
+            }
+            profile = profiles.and_then(|profiles| profiles.get(parent));
+        }
+        let size_flag =
+            if opt_level_override.or_else(|| opt_level.map(OsStr::new)) == Some(OsStr::new("z")) {
+                "-Oz"
+            } else {
+                "-Os"
+            };
+        Self {
+            cargo_profile,
+            size_flag,
+        }
+    }
+}
+
+fn build_profile(
+    request: &BuildRequest<'_>,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<WebBuildProfile, DeliveryError> {
+    #[derive(serde::Deserialize)]
+    struct Workspace {
+        workspace_root: PathBuf,
+    }
+
+    let project = request.project_dir;
+    let manifest = request.canonical_manifest(project)?;
+    let cargo = cargo_executable()?;
+    let output = capture_tool(
+        "cargo metadata",
+        project,
+        &cargo,
+        &[
+            "metadata".into(),
+            "--format-version=1".into(),
+            "--no-deps".into(),
+            "--manifest-path".into(),
+            manifest.into_os_string(),
+        ],
+        stop,
+        emit,
+    )?;
+    let workspace: Workspace =
+        serde_json::from_slice(&output).map_err(crate::play::BuildError::Metadata)?;
+    let manifest_path = workspace.workspace_root.join("Cargo.toml");
+    let manifest: toml::Value =
+        toml::from_str(&fs::read_to_string(&manifest_path)?).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", manifest_path.display()),
+            )
+        })?;
+    let override_key = if manifest
+        .get("profile")
+        .and_then(|profiles| profiles.get(WASM_PROFILE))
+        .is_some()
+    {
+        "CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL"
+    } else {
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL"
+    };
+    let profile = WebBuildProfile::from_manifest(&manifest, env::var_os(override_key).as_deref());
+    if profile.cargo_profile.is_none() {
+        emit(BuildEvent::Diagnostic {
+            package_id: request.package.to_owned(),
+            diagnostic: BuildDiagnostic {
+                level: "warning".into(),
+                message: "The Cargo workspace has no [profile.wasm-release]. Using the release profile for web export.".into(),
+                code: Some("wasm_release_profile_missing".into()),
+                rendered: None,
+                spans: Vec::new(),
+                children: Vec::new(),
+            },
+        });
+    }
+    Ok(profile)
+}
 
 pub(super) const TARGET: &str = "wasm32-unknown-unknown";
 pub(super) const GAME_WASM: &str = "game_bg.wasm";
@@ -29,6 +136,8 @@ const RESERVED: &[&str] = &[
     "style.css",
     GAME_JS,
     GAME_WASM,
+    wasm::BROTLI_WASM,
+    wasm::GZIP_WASM,
     GAME_ARCHIVE,
     ASSET_BUILD_MANIFEST,
     "packs",
@@ -65,9 +174,18 @@ pub(super) fn stage(
     trust: ProjectTrust,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
-) -> Result<(), DeliveryError> {
+) -> Result<wasm::StagedWasm, DeliveryError> {
     let project = request.project_dir;
-    let executable = build_interruptible(request, trust, &mut *stop, &mut *emit)?;
+    let profile = build_profile(request, stop, emit)?;
+    let executable = build_interruptible_in_profile(
+        request,
+        profile.cargo_profile,
+        // Keep the feature metadata for wasm-bindgen when the profile strips symbols.
+        &["-Clink-arg=--keep-section=target_features"],
+        trust,
+        &mut *stop,
+        &mut *emit,
+    )?;
     if executable.extension() != Some(OsStr::new("wasm")) {
         return Err(DeliveryError::InvalidWasmArtifact(executable));
     }
@@ -89,15 +207,16 @@ pub(super) fn stage(
     })?;
     check_export_stop(stop)?;
     for name in [GAME_JS, GAME_WASM] {
-        let file = staging.join(name);
-        if !file
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-        {
-            return Err(DeliveryError::IncompleteWebBundle(file));
-        }
+        wasm::artifact_size(&staging.join(name))?;
     }
-    Ok(())
+    wasm::stage(
+        project,
+        staging,
+        request.package,
+        profile.size_flag,
+        stop,
+        emit,
+    )
 }
 
 pub(super) fn stage_page(
@@ -380,6 +499,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_upgrade_starter_without_wasm_profile_uses_release() {
+        let starter = format!(
+            include_str!("../template/Cargo.toml.in"),
+            package = "\"old-game\"",
+            edition = "\"2024\"",
+            rust_version = "\"1.97.1\"",
+            game_binary = "\"game\"",
+            schema_binary = "\"nara_schema\"",
+            desktop_feature = "\"desktop\"",
+            checkout = "\"../nara\"",
+            winit_path = "\"../nara/vendor/winit\"",
+        );
+        let manifest =
+            toml::from_str(starter.split("[profile.wasm-release]").next().unwrap()).unwrap();
+        assert_eq!(
+            WebBuildProfile::from_manifest(&manifest, None),
+            WebBuildProfile {
+                cargo_profile: None,
+                size_flag: "-Os"
+            }
+        );
+    }
+
+    #[test]
+    fn wasm_opt_size_flag_follows_the_manifest_and_explicit_override() {
+        let manifest =
+            toml::from_str("[profile.wasm-release]\ninherits = 'release'\nopt-level = 'z'\n")
+                .unwrap();
+        assert_eq!(
+            WebBuildProfile::from_manifest(&manifest, None),
+            WebBuildProfile {
+                cargo_profile: Some(WASM_PROFILE),
+                size_flag: "-Oz"
+            }
+        );
+        assert_eq!(
+            WebBuildProfile::from_manifest(&manifest, Some(OsStr::new("s"))).size_flag,
+            "-Os"
+        );
+        let manifest = toml::from_str(
+            "[profile.release]\nopt-level = 'z'\n[profile.wasm-release]\ninherits = 'release'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            WebBuildProfile::from_manifest(&manifest, None).size_flag,
+            "-Oz"
+        );
+    }
+
+    #[test]
     fn game_title_is_escaped_in_text_and_attributes() {
         let html = game_page("</title><script>alert(1)</script> \"&'\u{0}\n", None);
         let escaped = "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt; &quot;&amp;&#39;";
@@ -401,19 +570,21 @@ mod tests {
     }
 
     #[test]
-    fn static_files_cannot_claim_the_asset_manifest_filename() {
+    fn static_files_cannot_claim_asset_manifest_or_compressed_wasm_names() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path();
         let staging = project.join("staging");
-        let name = "ASSETS.MANIFEST";
         fs::create_dir(&staging).unwrap();
         fs::create_dir(project.join("static")).unwrap();
-        fs::write(project.join("static").join(name), b"static content").unwrap();
-
-        let error =
-            stage_static_files(project, &staging, "static", None, &mut || false).unwrap_err();
-        assert!(error.to_string().contains("reserved for the engine bundle"));
-        assert!(!staging.join(name).exists());
+        for name in ["ASSETS.MANIFEST", "GAME_BG.WASM.BR", "GAME_BG.WASM.GZ"] {
+            let source = project.join("static").join(name);
+            fs::write(&source, b"static content").unwrap();
+            let error =
+                stage_static_files(project, &staging, "static", None, &mut || false).unwrap_err();
+            assert!(error.to_string().contains("reserved for the engine bundle"));
+            assert!(!staging.join(name).exists());
+            fs::remove_file(source).unwrap();
+        }
     }
 
     #[test]

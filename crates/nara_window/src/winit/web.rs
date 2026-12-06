@@ -11,7 +11,7 @@ use winit::{
     application::ApplicationHandler,
     event_loop::ControlFlow,
     platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys, WindowExtWebSys},
-    window::WindowAttributes,
+    window::{CursorGrabMode as WinitCursorGrabMode, WindowAttributes},
 };
 
 use super::{
@@ -20,7 +20,7 @@ use super::{
     WinitDeviceId, WinitPresentationDriver, WinitRunner, WinitShutdownState, WinitUserEvent,
     WinitWindow, WinitWindowEvent, WinitWindowId, build_event_loop, configured_window_target,
 };
-use crate::{ImeFocusToken, PointerCaptureToken, WindowImeRect};
+use crate::{CursorGrabMode, ImeFocusToken, PointerCaptureToken, WindowImeRect};
 use input::WebInputBridge;
 
 pub(super) use input::WebInput;
@@ -154,6 +154,22 @@ impl WebCanvas {
             .with_focusable(true)
     }
 
+    pub(super) fn applied_cursor_grab(&self) -> CursorGrabMode {
+        if self.document.pointer_lock_element().as_ref() == Some(self.element.as_ref()) {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        }
+    }
+
+    pub(super) fn try_set_cursor_grab(&self, mode: WinitCursorGrabMode) -> bool {
+        self.input
+            .as_ref()
+            .map_or(mode == WinitCursorGrabMode::None, |input| {
+                input.try_set_cursor_grab(mode)
+            })
+    }
+
     fn attach_input(
         &mut self,
         native: &WinitWindow,
@@ -249,6 +265,9 @@ impl WinitApp {
 
     pub(super) fn retire_web_window(&mut self, id: WindowId) {
         drop(self.web_canvas.take());
+        if let Err(error) = self.sync_cursor_grab_feedback() {
+            self.record_primary_failure(error);
+        }
         // There is no OS-window destruction to wait for in a browser. Winit tears down its
         // canvas listeners on loop exit, after we release the surface, provider and DOM bridge.
         if let Err(error) = self.backend_windows.mark_native_destroyed(id) {
@@ -345,7 +364,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             return;
         }
         if let Some(id) = self.platform_windows.keys().next().copied()
-            && let Err(error) = self.sync_web_focus(id)
+            && let Err(error) = self
+                .sync_web_focus(id)
+                .and_then(|()| self.sync_cursor_grab_feedback())
         {
             self.record_primary_failure(error);
         }

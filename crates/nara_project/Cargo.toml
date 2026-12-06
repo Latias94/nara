@@ -25,7 +25,9 @@ nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
+brotli = { version = "9", optional = true }
 ctrlc = { version = "3.5", optional = true }
+flate2 = { version = "1", optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_audio = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
@@ -61,6 +63,8 @@ replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
 delivery = [
     "workflow",
     "dep:blake3",
+    "dep:brotli",
+    "dep:flate2",
     "nara_audio/authoring",
     "dep:nara_nav",
     "dep:nara_render_2d",

@@ -17,6 +17,7 @@ use winit::{
 use super::*;
 use crate::winit::{
     DEFAULT_NATIVE_RETIREMENT_BUDGET, NoPresentationDriver, WinitControlFlow, WinitShutdownState,
+    pointer_lock::PointerLockState,
 };
 
 fn messages<T: Message + Clone>(app: &WinitApp) -> Vec<T> {
@@ -33,6 +34,86 @@ fn messages<T: Message + Clone>(app: &WinitApp) -> Vec<T> {
 struct PointerObservations {
     edges: Vec<InputEdge>,
     just_released: bool,
+}
+
+#[test]
+fn pointer_lock_handoff_preserves_drag_until_real_capture_loss() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let token = app.window_input_state(window).lifecycle.capture().unwrap();
+    let mut lock = PointerLockState::default();
+    let request = lock.request(false).unwrap();
+    assert_eq!(lock.pending(), Some(request));
+    assert_eq!(lock.capture_lost(token, false, false), None);
+    lock.lock_changed(true);
+    assert_eq!(lock.capture_lost(token, false, true), None);
+    assert_eq!(lock.settled(request, true), None);
+    assert_eq!(
+        app.window_input_state(window).lifecycle.capture(),
+        Some(token)
+    );
+    assert!(
+        app.window_input_state(window)
+            .mouse
+            .as_ref()
+            .unwrap()
+            .buttons
+            .contains(&MouseButton::Left)
+    );
+    app.apply_mouse_release(window, token, MouseButton::Left)
+        .unwrap();
+    assert!(app.window_input_state(window).mouse.is_none());
+
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let token = app.window_input_state(window).lifecycle.capture().unwrap();
+    assert_eq!(lock.capture_lost(token, true, true), Some(token));
+    assert!(app.cancel_pointer_capture(window).unwrap());
+    assert!(app.window_input_state(window).mouse.is_none());
+}
+
+#[test]
+fn failed_pointer_lock_delivers_deferred_external_capture_loss() {
+    let mut lifecycle = WindowInputLifecycle::new(WindowId::PRIMARY);
+    lifecycle.set_focused(true);
+    let token = lifecycle.begin_capture().unwrap();
+    let mut lock = PointerLockState::default();
+    assert_eq!(lock.capture_lost(token, false, false), Some(token));
+    let request = lock.request(false).unwrap();
+    assert_eq!(lock.capture_lost(token, false, false), None);
+    assert_eq!(lock.settled(request, false), Some(token));
+    assert_eq!(lock.pending(), None);
+}
+
+#[test]
+fn late_pointer_lock_respects_release_and_ignores_stale_completions() {
+    let mut lock = PointerLockState::default();
+    let old = lock.request(false).unwrap();
+    lock.release();
+    assert!(!lock.should_release(false)); // Another element may own the document lock.
+    lock.lock_changed(true);
+    assert!(lock.should_release(true));
+    let fresh = lock.request(false).unwrap();
+    assert_ne!(old, fresh);
+    assert_eq!(lock.settled(old, true), None);
+    assert_eq!(lock.pending(), Some(fresh));
+    lock.release();
+    assert_eq!(lock.settled(fresh, true), None);
+    assert!(lock.should_release(true));
+    assert!(!lock.should_release(false));
 }
 
 #[test]

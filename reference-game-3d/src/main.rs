@@ -22,6 +22,15 @@ mod test_support;
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
 const TITLE: &str = "Relay Vault";
+#[cfg(target_arch = "wasm32")]
+const PROJECT_ID: &str = "b2e65352-1b77-4780-8989-4b60c968d8fe";
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(
+    inline_js = "export function show_save_status(message) { globalThis.__nara_on_save_status?.(message); }"
+)]
+extern "C" {
+    fn show_save_status(message: &str);
+}
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "relay-vault [--archive <game.npak>] [--verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
 
@@ -38,8 +47,9 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
 
 #[cfg(target_arch = "wasm32")]
 async fn start_segmented() -> GameResult<()> {
-    use nara::asset::{
-        AssetProductRef, SegmentBudgetConfig, SegmentCancellation, SegmentedAssetBackend,
+    use nara::{
+        asset::{AssetProductRef, SegmentBudgetConfig, SegmentCancellation, SegmentedAssetBackend},
+        save::install_web_save_backend,
     };
 
     let backend = SegmentedAssetBackend::from_web_boot(SegmentBudgetConfig::default()).await?;
@@ -55,7 +65,12 @@ async fn start_segmented() -> GameResult<()> {
             .await?;
     }
     let source = RuntimeAssetSource::new(backend);
-    window_app(&source)?.run()?;
+    let mut app = window_app(&source)?;
+    let status = install_web_save_backend(&mut app, PROJECT_ID.parse()?, "campaign").await?;
+    if status.fallback_reason().is_some() {
+        show_save_status("Save storage is session-only.");
+    }
+    app.run()?;
     Ok(())
 }
 

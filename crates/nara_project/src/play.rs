@@ -23,7 +23,7 @@ use nara_core::dev_channel::{
 };
 
 #[cfg(feature = "delivery")]
-pub(crate) use build::cargo_executable;
+pub(crate) use build::{build_interruptible_in_profile, cargo_executable};
 #[cfg(any(feature = "delivery", feature = "replay"))]
 pub(crate) use build::program_path;
 pub use build::{

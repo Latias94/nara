@@ -52,6 +52,15 @@ pub(crate) struct SaveSnapshot {
     pub sector_two_best_ms: Option<u64>,
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "desktop"))]
+impl SaveSnapshot {
+    fn merge_bests(&mut self, saved: Self) {
+        let best = |local: Option<u64>, remote: Option<u64>| local.into_iter().chain(remote).min();
+        self.sector_one_best_ms = best(self.sector_one_best_ms, saved.sector_one_best_ms);
+        self.sector_two_best_ms = best(self.sector_two_best_ms, saved.sector_two_best_ms);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingSector {
     pub instance: SceneInstanceId,
@@ -133,8 +142,13 @@ impl Campaign {
 
     #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
     pub(crate) fn restore_web(&mut self, store: GameSaveStore, snapshot: SaveSnapshot) {
-        self.progress = snapshot;
+        self.progress.merge_bests(snapshot);
         self.save = Some(store);
+        if self.progress != snapshot
+            && let Err(error) = self.save_web_checkpoint()
+        {
+            eprintln!("Night Relay could not save recovered progress: {error}");
+        }
     }
 
     #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
@@ -145,12 +159,7 @@ impl Campaign {
         if let Some(latest) = store.take_conflict::<SaveSnapshot>()?
             && let Some(latest) = latest.value
         {
-            let best =
-                |local: Option<u64>, remote: Option<u64>| local.into_iter().chain(remote).min();
-            self.progress.sector_one_best_ms =
-                best(self.progress.sector_one_best_ms, latest.sector_one_best_ms);
-            self.progress.sector_two_best_ms =
-                best(self.progress.sector_two_best_ms, latest.sector_two_best_ms);
+            self.progress.merge_bests(latest);
         }
         store.save(PROGRESS_SLOT, &self.progress)?;
         Ok(())

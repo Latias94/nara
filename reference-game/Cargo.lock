@@ -2520,6 +2520,7 @@ dependencies = [
  "nara_core",
  "nara_reflect",
  "ron",
+ "send_wrapper",
  "serde",
  "spade",
  "thiserror 2.0.21",

@@ -34,5 +34,11 @@ Export. Serve the output directory over HTTPS or localhost, for example with
 `python -m http.server --directory ../my-game-web`, and open it in a WebGPU-capable browser.
 Both exports disable Cargo defaults, so the game loads cooked assets without the source importer.
 
+Web export uses the `wasm-release` profile from `Cargo.toml` and runs `wasm-opt` when it is
+on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export includes
+`game_bg.wasm.br` and `game_bg.wasm.gz`. A static host can serve these variants for requests to
+`game_bg.wasm` by negotiating `Accept-Encoding` and setting `Vary: Accept-Encoding`,
+`Content-Type: application/wasm`, and the matching `Content-Encoding` for compressed responses.
+
 If you change the entry scene, update its asset ID in `[delivery].scenes` in `nara.toml` and
 `ENTRY_SCENE` in `src/main.rs`.

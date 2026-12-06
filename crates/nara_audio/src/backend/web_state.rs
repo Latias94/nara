@@ -6,22 +6,15 @@ pub(super) const PCM_CHUNKS: usize = 12;
 
 const STALL_MS: f64 = 1_500.0;
 const MAX_OBSERVATION_GAP_MS: f64 = 1_000.0;
+const COMMAND_TIMEOUT_MS: f64 = 3_000.0;
+const CLOSE_TIMEOUT_MS: f64 = 3_000.0;
+const WORKLET_TIMEOUT_MS: f64 = 10_000.0;
 const REBUILD_INTERVAL_MS: f64 = 5_000.0;
 const HEALTHY_MS: f64 = 3_000.0;
 const MAX_REBUILDS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AudioEpoch(u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AudioState {
-    Suspended,
-    StartingWorklet,
-    Running,
-    Interrupted,
-    Rebuilding,
-    Closed,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ContextState {
@@ -32,13 +25,62 @@ pub(super) enum ContextState {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContextOp {
+    Suspend,
+    Resume,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Command {
+    pub(super) epoch: AudioEpoch,
+    pub(super) op: ContextOp,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GestureAction {
+    Open(AudioEpoch),
+    Command(Command),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PendingTimeout {
+    WorkletLoad,
+    ContextClose,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    Opening,
+    Attached,
+    Closing { epoch: AudioEpoch, retry: bool },
+    AwaitingGesture,
+    Closed,
+}
+
+enum Playback {
+    Idle,
+    GestureResume {
+        since: Option<f64>,
+        after_probe: bool,
+    },
+    ProbeSuspend(Option<f64>),
+    ResumeOnForeground,
+    ProbeResume(Option<f64>),
+    VerifyProgress {
+        after_probe: bool,
+    },
+}
+
 pub(super) struct AudioLifecycle {
     epoch: AudioEpoch,
-    state: AudioState,
+    phase: Phase,
+    phase_since: Option<f64>,
     context: ContextState,
-    attached: bool,
     ready: bool,
-    wait_for_gesture: bool,
+    started: bool,
+    playback: Playback,
     probe: Option<Probe>,
     healthy_since: Option<f64>,
     last_rebuild: Option<f64>,
@@ -48,7 +90,6 @@ pub(super) struct AudioLifecycle {
 struct Probe {
     since: f64,
     observed_at: f64,
-    context_time: f64,
     consumed_frames: u64,
 }
 
@@ -56,11 +97,12 @@ impl AudioLifecycle {
     pub(super) fn new() -> Self {
         Self {
             epoch: AudioEpoch::default(),
-            state: AudioState::Suspended,
+            phase: Phase::Opening,
+            phase_since: None,
             context: ContextState::Suspended,
-            attached: false,
             ready: false,
-            wait_for_gesture: false,
+            started: false,
+            playback: Playback::Idle,
             probe: None,
             healthy_since: None,
             last_rebuild: None,
@@ -72,61 +114,135 @@ impl AudioLifecycle {
         self.epoch
     }
 
-    pub(super) fn state(&self) -> AudioState {
-        self.state
-    }
-
     pub(super) fn accepts(&self, epoch: AudioEpoch) -> bool {
-        self.epoch == epoch && self.attached && self.state != AudioState::Closed
+        self.epoch == epoch && self.phase == Phase::Attached
     }
 
     pub(super) fn attach(&mut self, epoch: AudioEpoch, context: ContextState) -> bool {
-        if self.epoch != epoch || self.attached || self.state == AudioState::Closed {
+        if self.epoch != epoch || self.phase != Phase::Opening {
             return false;
         }
-        self.attached = true;
-        self.context_changed(epoch, context);
-        self.update_state();
+        self.phase = Phase::Attached;
+        self.phase_since = None;
+        self.context = context;
+        self.ready = false;
+        self.started = context == ContextState::Running;
         true
     }
 
-    pub(super) fn context_changed(&mut self, epoch: AudioEpoch, context: ContextState) {
+    pub(super) fn context_changed(
+        &mut self,
+        epoch: AudioEpoch,
+        context: ContextState,
+        now: f64,
+        consumed_frames: u64,
+    ) {
         if !self.accepts(epoch) || self.context == context {
             return;
         }
         self.context = context;
-        if context == ContextState::Interrupted {
-            self.wait_for_gesture = true;
+        self.started |= context == ContextState::Running;
+        match self.playback {
+            Playback::Idle => self.reset_probe(),
+            Playback::VerifyProgress { .. } if context == ContextState::Running => {
+                self.reset_progress_baseline(now, consumed_frames);
+            }
+            _ => {}
         }
-        self.reset_probe();
-        self.update_state();
     }
 
-    pub(super) fn ready(&mut self, epoch: AudioEpoch) -> bool {
+    pub(super) fn ready(&mut self, epoch: AudioEpoch, now: f64, consumed_frames: u64) -> bool {
         if !self.accepts(epoch) {
             return false;
         }
         self.ready = true;
-        self.update_state();
-        true
-    }
-
-    pub(super) fn gesture(&mut self, epoch: AudioEpoch, trusted: bool) -> bool {
-        if !trusted
-            || !self.accepts(epoch)
-            || (self.context == ContextState::Running && !self.wait_for_gesture)
-        {
-            return false;
+        self.phase_since = None;
+        if matches!(self.playback, Playback::VerifyProgress { .. }) {
+            self.reset_progress_baseline(now, consumed_frames);
         }
-        self.wait_for_gesture = false;
-        self.reset_probe();
-        self.update_state();
         true
     }
 
-    pub(super) fn reset_probe(&mut self) {
-        self.probe = None;
-        self.healthy_since = None;
+    pub(super) fn gesture(
+        &mut self,
+        activated: bool,
+        now: f64,
+        consumed_frames: u64,
+        in_flight: bool,
+    ) -> Option<GestureAction> {
+        if !activated {
+            return None;
+        }
+        if self.phase == Phase::AwaitingGesture {
+            self.epoch.0 += 1;
+            self.phase = Phase::Opening;
+            return Some(GestureAction::Open(self.epoch));
+        }
+        if self.phase != Phase::Attached {
+            return None;
+        }
+        let after_probe = match self.playback {
+            Playback::Idle => false,
+            Playback::ResumeOnForeground => {
+                return Some(GestureAction::Command(self.resume_probe(now)));
+            }
+            Playback::VerifyProgress { after_probe } if self.context != ContextState::Running => {
+                after_probe
+            }
+            _ => return None,
+        };
+        let command = match self.context {
+            ContextState::Running if self.ready => {
+                let (_, stalled) = self.sample_progress(now, consumed_frames, in_flight);
+                if !stalled {
+                    return None;
+                }
+                self.suspend_for_probe(now)
+            }
+            ContextState::Suspended | ContextState::Interrupted => {
+                self.reset_probe();
+                self.playback = Playback::GestureResume {
+                    since: Some(now),
+                    after_probe,
+                };
+                self.command(ContextOp::Resume)
+            }
+            _ => return None,
+        };
+        Some(GestureAction::Command(command))
+    }
+
+    pub(super) fn can_pump(&self) -> bool {
+        self.phase == Phase::Attached
+            && self.ready
+            && self.context == ContextState::Running
+            && matches!(
+                self.playback,
+                Playback::Idle | Playback::VerifyProgress { .. }
+            )
+    }
+
+    /// Foreground deadlines cover module initialization and the barrier between contexts.
+    /// A terminal shutdown keeps an outstanding close fenced but needs no further watchdog.
+    pub(super) fn pending_timeout(
+        &mut self,
+        epoch: AudioEpoch,
+        visible: bool,
+        now: f64,
+    ) -> Option<PendingTimeout> {
+        if self.epoch != epoch {
+            return None;
+        }
+        let (timeout, duration) = match self.phase {
+            Phase::Attached if !self.ready => (PendingTimeout::WorkletLoad, WORKLET_TIMEOUT_MS),
+            Phase::Closing { retry: true, .. } => (PendingTimeout::ContextClose, CLOSE_TIMEOUT_MS),
+            _ => return None,
+        };
+        if !visible {
+            self.phase_since = None;
+            return None;
+        }
+        (now - *self.phase_since.get_or_insert(now) >= duration).then_some(timeout)
     }
 
     pub(super) fn observe(
@@ -134,121 +250,207 @@ impl AudioLifecycle {
         epoch: AudioEpoch,
         visible: bool,
         now: f64,
-        context_time: f64,
         consumed_frames: u64,
-    ) -> Option<AudioEpoch> {
+        in_flight: bool,
+    ) -> Option<Command> {
         if !self.accepts(epoch) {
             return None;
         }
-        if !visible || self.context != ContextState::Running || !self.ready {
+        if !visible {
             self.reset_probe();
-            return None;
         }
+        match &mut self.playback {
+            Playback::GestureResume { since, .. }
+            | Playback::ProbeSuspend(since)
+            | Playback::ProbeResume(since) => {
+                if !visible {
+                    *since = None;
+                } else if now - *since.get_or_insert(now) >= COMMAND_TIMEOUT_MS {
+                    // Closing invalidates the outstanding operation, even if its promise never settles.
+                    return Some(self.retire(now));
+                }
+                return None;
+            }
+            _ if !visible => return None,
+            Playback::ResumeOnForeground => return Some(self.resume_probe(now)),
+            _ if !self.ready || !self.started || self.context == ContextState::Closed => {
+                return None;
+            }
+            _ => {}
+        }
+        let (advanced, stalled) = self.sample_progress(now, consumed_frames, in_flight);
+        if let Playback::VerifyProgress { after_probe } = self.playback {
+            if advanced {
+                self.playback = Playback::Idle;
+            } else if stalled {
+                return Some(if after_probe {
+                    self.retire(now)
+                } else {
+                    self.suspend_for_probe(now)
+                });
+            }
+        } else if (self.context != ContextState::Running || stalled)
+            && self.can_retry()
+            && self
+                .last_rebuild
+                .is_none_or(|last| now - last >= REBUILD_INTERVAL_MS)
+        {
+            return Some(self.suspend_for_probe(now));
+        }
+        None
+    }
+
+    fn reset_probe(&mut self) {
+        self.probe = None;
+        self.healthy_since = None;
+    }
+
+    fn reset_progress_baseline(&mut self, now: f64, consumed_frames: u64) {
+        self.reset_probe();
+        self.probe = Some(Probe {
+            since: now,
+            observed_at: now,
+            consumed_frames,
+        });
+    }
+
+    fn sample_progress(&mut self, now: f64, consumed_frames: u64, in_flight: bool) -> (bool, bool) {
         let probe = self.probe.get_or_insert(Probe {
             since: now,
             observed_at: now,
-            context_time,
             consumed_frames,
         });
         let timely = now - probe.observed_at <= MAX_OBSERVATION_GAP_MS;
-        let clock_advanced = context_time > probe.context_time;
-        let playback_advanced = consumed_frames > probe.consumed_frames;
-        if !timely || clock_advanced || playback_advanced {
+        let running = self.context == ContextState::Running;
+        // Safari can advance currentTime while the worklet consumes no PCM.
+        let advanced = timely && running && consumed_frames > probe.consumed_frames;
+        if !timely || advanced || (running && !in_flight) {
             probe.since = now;
         }
         probe.observed_at = now;
-        probe.context_time = context_time;
         probe.consumed_frames = consumed_frames;
         let stalled = now - probe.since >= STALL_MS;
-        if timely && clock_advanced && playback_advanced {
-            if self.wait_for_gesture {
-                self.wait_for_gesture = false;
-                self.update_state();
-            }
+        if advanced {
             if now - *self.healthy_since.get_or_insert(now) >= HEALTHY_MS {
                 self.rebuilds = 0;
             }
         } else {
             self.healthy_since = None;
         }
-        if self.wait_for_gesture
-            || !stalled
-            || self.rebuilds >= MAX_REBUILDS
-            || self
-                .last_rebuild
-                .is_some_and(|last| now - last < REBUILD_INTERVAL_MS)
-        {
+        (advanced, stalled)
+    }
+
+    pub(super) fn playback_finished(
+        &mut self,
+        command: Command,
+        succeeded: bool,
+        visible: bool,
+        now: f64,
+        consumed_frames: u64,
+    ) -> Option<Command> {
+        if !self.accepts(command.epoch) {
             return None;
         }
-        self.last_rebuild = Some(now);
-        self.rebuilds += 1;
-        Some(self.new_epoch())
-    }
-
-    pub(super) fn gesture_rebuild(&mut self, epoch: AudioEpoch, now: f64) -> Option<AudioEpoch> {
-        if self.accepts(epoch)
-            && self.rebuilds >= MAX_REBUILDS
-            && self.probe.as_ref().is_some_and(|probe| {
-                now - probe.since >= STALL_MS && now - probe.observed_at <= MAX_OBSERVATION_GAP_MS
-            })
-        {
-            self.last_rebuild = Some(now);
-            return Some(self.new_epoch());
+        match (command.op, &self.playback) {
+            (ContextOp::Resume, Playback::GestureResume { after_probe, .. }) => {
+                if succeeded {
+                    self.started = true;
+                    self.playback = Playback::VerifyProgress {
+                        after_probe: *after_probe,
+                    };
+                    self.reset_progress_baseline(now, consumed_frames);
+                } else {
+                    self.playback = Playback::Idle;
+                }
+            }
+            (ContextOp::Suspend, Playback::ProbeSuspend(_)) if succeeded => {
+                self.playback = Playback::ResumeOnForeground;
+                if visible {
+                    return Some(self.resume_probe(now));
+                }
+            }
+            (ContextOp::Resume, Playback::ProbeResume(_)) if succeeded => {
+                self.playback = Playback::VerifyProgress { after_probe: true };
+                self.reset_progress_baseline(now, consumed_frames);
+            }
+            (ContextOp::Suspend, Playback::ProbeSuspend(_))
+            | (ContextOp::Resume, Playback::ProbeResume(_)) => return Some(self.retire(now)),
+            _ => {}
         }
         None
     }
 
-    pub(super) fn failed(&mut self, epoch: AudioEpoch) {
-        if self.accepts(epoch) {
-            self.attached = false;
-            self.ready = false;
-            self.state = AudioState::Suspended;
-            self.reset_probe();
-        }
-    }
-
-    pub(super) fn retry(&mut self) -> Option<AudioEpoch> {
-        if !self.attached && self.state == AudioState::Suspended && self.can_retry() {
-            self.rebuilds += 1;
-            return Some(self.new_epoch());
-        }
-        None
+    pub(super) fn failed(&mut self, epoch: AudioEpoch, now: f64) -> Option<Command> {
+        self.accepts(epoch).then(|| self.retire(now))
     }
 
     pub(super) fn can_retry(&self) -> bool {
         self.rebuilds < MAX_REBUILDS
     }
 
-    pub(super) fn can_prime(&self) -> bool {
-        self.wait_for_gesture && self.ready && self.context == ContextState::Running
+    pub(super) fn shutdown(&mut self) -> Option<Command> {
+        match &mut self.phase {
+            Phase::Attached => return Some(self.begin_close(false)),
+            Phase::Closing { retry, .. } => *retry = false,
+            _ => self.phase = Phase::Closed,
+        }
+        None
     }
 
-    pub(super) fn close(&mut self) {
-        self.state = AudioState::Closed;
-        self.attached = false;
-        self.reset_probe();
-    }
-
-    fn new_epoch(&mut self) -> AudioEpoch {
-        self.epoch.0 += 1;
-        self.state = AudioState::Rebuilding;
-        self.context = ContextState::Suspended;
-        self.ready = false;
-        self.attached = false;
-        self.wait_for_gesture = false;
-        self.reset_probe();
-        self.epoch
-    }
-
-    fn update_state(&mut self) {
-        self.state = match self.context {
-            ContextState::Closed => AudioState::Closed,
-            ContextState::Interrupted => AudioState::Interrupted,
-            _ if self.wait_for_gesture => AudioState::Interrupted,
-            _ if !self.ready => AudioState::StartingWorklet,
-            ContextState::Running => AudioState::Running,
-            ContextState::Suspended => AudioState::Suspended,
+    pub(super) fn close_finished(&mut self, epoch: AudioEpoch, succeeded: bool) -> bool {
+        let Phase::Closing {
+            epoch: pending,
+            retry,
+        } = self.phase
+        else {
+            return false;
         };
+        if pending != epoch {
+            return false;
+        }
+        // A failed close may still hold browser audio resources.
+        self.phase = if succeeded && retry {
+            Phase::AwaitingGesture
+        } else {
+            Phase::Closed
+        };
+        self.phase_since = None;
+        true
+    }
+
+    fn suspend_for_probe(&mut self, now: f64) -> Command {
+        self.reset_probe();
+        self.playback = Playback::ProbeSuspend(Some(now));
+        self.command(ContextOp::Suspend)
+    }
+
+    fn resume_probe(&mut self, now: f64) -> Command {
+        self.playback = Playback::ProbeResume(Some(now));
+        self.command(ContextOp::Resume)
+    }
+
+    fn retire(&mut self, now: f64) -> Command {
+        self.last_rebuild = Some(now);
+        self.rebuilds = self.rebuilds.saturating_add(1);
+        self.begin_close(true)
+    }
+
+    fn begin_close(&mut self, retry: bool) -> Command {
+        self.phase = Phase::Closing {
+            epoch: self.epoch,
+            retry,
+        };
+        self.phase_since = None;
+        self.playback = Playback::Idle;
+        self.reset_probe();
+        self.command(ContextOp::Close)
+    }
+
+    fn command(&self, op: ContextOp) -> Command {
+        Command {
+            epoch: self.epoch,
+            op,
+        }
     }
 }
 

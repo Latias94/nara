@@ -20,9 +20,15 @@ Run `nara export . --target web --out ../my-game-web --trusted` to export for We
 `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by Export. Serve the
 whole output directory over HTTPS or on localhost, for example with
 `python -m http.server --directory ../my-game-web`, then open it in Chromium or Edge with WebGPU
-enabled. The browser preloads `game.npak` before the generated Wasm module starts.
+enabled. The browser preloads the startup asset packs before the generated Wasm module starts.
 `[delivery].web_features` can override `[delivery].features` for the web build. Binary-required
 features are included in both builds.
+
+Web export uses the `wasm-release` profile from `Cargo.toml` and runs `wasm-opt` when it is
+on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export includes
+`game_bg.wasm.br` and `game_bg.wasm.gz`. A static host can serve these variants for requests to
+`game_bg.wasm` by negotiating `Accept-Encoding` and setting `Vary: Accept-Encoding`,
+`Content-Type: application/wasm`, and the matching `Content-Encoding` for compressed responses.
 
 ## Project checks and Schema
 

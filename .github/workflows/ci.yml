@@ -377,6 +377,51 @@ jobs:
             cargo check --manifest-path "$starter/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
           done
 
+  wasm-size:
+    name: Web bundle sizes (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [reference-game, reference-game-3d]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.97.1 --profile minimal --target wasm32-unknown-unknown
+      - uses: *rust-cache
+        if: ${{ !inputs.cold }}
+        with:
+          key: wasm-size-${{ matrix.project }}
+          workspaces: . -> target
+      - name: Install browser delivery and analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends binaryen libasound2-dev libudev-dev pkg-config
+          cargo install --locked --version 0.2.130 wasm-bindgen-cli
+          cargo install --locked --version 0.8.0 twiggy
+          wasm-opt --version
+      - name: Export with wasm-opt and report the largest Wasm items
+        shell: bash
+        env:
+          NARA_WEB_PROJECT: ${{ matrix.project }}
+        run: |
+          export NARA_WASM_OPT="$(command -v wasm-opt)"
+          bundle="$RUNNER_TEMP/$NARA_WEB_PROJECT-web"
+          cargo run --locked -p nara_project --features baozi-importer -- \
+            export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
+          {
+            echo '### Web executable sizes in bytes'
+            echo '```text'
+            (cd "$bundle" && wc -c game_bg.wasm game_bg.wasm.br game_bg.wasm.gz)
+            echo '```'
+            echo '### Largest Wasm items'
+            echo '```text'
+            twiggy top -n 30 "$bundle/game_bg.wasm"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   clippy:
     name: Clippy (${{ matrix.project }})
     runs-on: ubuntu-latest

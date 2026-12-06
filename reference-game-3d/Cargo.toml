@@ -12,7 +12,7 @@ resolver = "3"
 
 [features]
 default = ["desktop", "editor-play"]
-desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad"]
+desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad", "nara/web-save"]
 replay-probe = ["desktop", "nara/serde"]
 editor-play = [
     "desktop",
@@ -60,3 +60,11 @@ required-features = ["desktop"]
 
 [patch.crates-io]
 winit = { path = "../vendor/winit" }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

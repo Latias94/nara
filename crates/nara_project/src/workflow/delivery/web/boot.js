@@ -1,4 +1,5 @@
 const status = document.getElementById("nara-status");
+const saveStatus = document.getElementById("nara-save-status");
 let startupFailed = false;
 
 globalThis.__nara_on_error = (error) => {
@@ -7,10 +8,16 @@ globalThis.__nara_on_error = (error) => {
   status.dataset.state = "error";
   status.setAttribute("role", "alert");
   status.hidden = false;
+  if (saveStatus) saveStatus.hidden = true;
   status.textContent = error instanceof Error ? error.message : String(error);
 };
 globalThis.__nara_on_ready = () => {
   if (status.dataset.state !== "error") status.hidden = true;
+};
+globalThis.__nara_on_save_status = (message) => {
+  if (!saveStatus || startupFailed) return;
+  saveStatus.textContent = message;
+  saveStatus.hidden = !message;
 };
 
 window.addEventListener("error", (event) => {

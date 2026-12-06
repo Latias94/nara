@@ -57,6 +57,20 @@ device delivery remain open for native verification.
 [SDL Cocoa event adapter](https://github.com/libsdl-org/SDL/blob/release-3.2.10/src/video/cocoa/SDL_cocoakeyboard.m) ·
 [Round twelve report](../../docs/audits/2026-11-23-prefab-authoring-player-and-input-review.md)
 
+## Safari 26 Canvas ResizeObserver
+
+`src/platform_impl/web/web_sys/resize_scaling.rs` catches exceptions from registering a
+`device-pixel-content-box` observation and falls back to the default `content-box` observation.
+Resize notifications track the registered box and ignore empty deliveries. When a device-pixel
+observation has no usable size, the callback uses `contentRect` scaled by the device pixel ratio
+and registers for future content-box notifications on the next animation frame. The content-box
+notification path checks for an actual layout box before using computed CSS dimensions, so a
+hidden ancestor cannot restore a nonzero canvas size during a device pixel ratio change.
+
+Retire the Safari patch once a compatible upstream Winit release starts WebGPU and reports the
+correct physical size after a CSS resize on macOS and iOS Safari 26 and after a device pixel
+ratio change on macOS Safari 26, with no uncaught ResizeObserver errors.
+
 ## Integration And Retirement
 
 The engine workspace depends directly on this path so an ordinary Git/path consumer receives
@@ -76,6 +90,6 @@ original native retirement. Actual results and remaining scope belong in the Nar
 qualification guide and UI integration handoff.
 
 Retire this directory and the corresponding manifest patches when a compatible upstream source
-passes the affected consumers, including explicit size overrides and both ISO key identities.
-Foreign native execution, maximized/snap/keyboard moves and GPU presentation retain their
-separate qualification scope.
+passes the affected consumers, including explicit size overrides, both ISO key identities, and
+the Safari canvas checks above. Foreign native execution, maximized/snap/keyboard moves and GPU
+presentation retain their separate qualification scope.

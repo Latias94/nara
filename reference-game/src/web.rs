@@ -6,15 +6,16 @@ use nara::{
         web::{wasm_bindgen, wasm_bindgen_futures},
     },
     ecs::bevy_ecs::error::Result as SystemResult,
-    prelude::{App, First, PluginError, Resource, RuntimeAssetSource, Schema, World},
+    prelude::{App, First, PluginError, RealTime, Resource, RuntimeAssetSource, Schema, World},
     save::{
-        IndexedDbSaveBackend, LoadedSave, LoadedSaveSlot, SaveBackend, SaveCommitReceipt,
-        SaveCommitRequest, SaveError, SaveOperationId, SaveRevision, SaveSlotKey,
+        LoadedSave, LoadedSaveSlot, ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt,
+        SaveCommitRequest, SaveError, SaveLocation, SaveOperationId, SaveRevision, SaveSlotKey,
     },
     scene::{SceneAsset, SceneManager},
     tasks::io_pool,
 };
 
+use super::web_save_startup::InitialSave;
 use crate::campaign::{Campaign, PROGRESS_SLOT, PendingSector, SaveSnapshot};
 
 // An explicit bindgen start suppresses the desktop binary's synchronous main on Web.
@@ -107,67 +108,151 @@ fn request_pending_scene(world: &mut World) -> SystemResult {
 
 const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";
 
-type RestoredSlots = (Option<WebSaveStore>, Option<WebSaveStore>);
-
-#[derive(Resource)]
-pub(super) struct PendingSaves(Arc<Mutex<Option<RestoredSlots>>>);
-
-pub(super) fn restore_saves(app: &mut App) -> Result<(), PluginError> {
-    let restored = Arc::new(Mutex::new(None));
-    app.insert_resource(PendingSaves(restored.clone()))?;
-    app.add_systems(First, apply_restored_saves)?;
-    io_pool()
-        .spawn_local(async move {
-            let progress = open_slot("campaign", PROGRESS_SLOT).await;
-            let settings = open_slot("settings", "settings").await;
-            if let Ok(mut restored) = restored.lock() {
-                *restored = Some((progress, settings));
-            }
-        })
-        .detach();
-    Ok(())
+#[wasm_bindgen::prelude::wasm_bindgen(
+    inline_js = "export function show_save_status(message) { globalThis.__nara_on_save_status?.(message); }"
+)]
+extern "C" {
+    fn show_save_status(message: &str);
 }
 
-async fn open_slot(role: &str, slot: &str) -> Option<WebSaveStore> {
-    match WebSaveStore::open(role, slot).await {
-        Ok(store) => Some(store),
-        Err(error) => {
-            eprintln!("Night Relay could not open its {slot} save: {error}");
-            None
+#[derive(Clone, Copy)]
+enum SaveRole {
+    Progress,
+    Settings,
+}
+
+impl SaveRole {
+    const ALL: [Self; 2] = [Self::Progress, Self::Settings];
+
+    fn store(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Progress => ("campaign", PROGRESS_SLOT),
+            Self::Settings => ("settings", "settings"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Progress => "Progress",
+            Self::Settings => "Settings",
         }
     }
 }
 
-fn apply_restored_saves(world: &mut World) -> SystemResult {
-    let Some((progress, settings)) = world
-        .get_resource::<PendingSaves>()
-        .and_then(|restored| restored.0.lock().ok()?.take())
-    else {
-        return Ok(());
-    };
-    world.remove_resource::<PendingSaves>();
-    if let Some(store) = progress {
-        let progress = store.load_with_backup::<SaveSnapshot>(PROGRESS_SLOT);
-        let snapshot = match progress {
-            Ok(loaded) => {
-                if loaded.recovered {
-                    eprintln!("Night Relay recovered progress from its backup save");
+type RestoredSlots = [InitialSave<Result<WebSaveStore, SaveError>>; 2];
+
+#[derive(Resource)]
+pub(super) struct PendingSaves;
+
+#[derive(Resource)]
+struct SaveRestoration {
+    slots: Arc<Mutex<RestoredSlots>>,
+    notices: [Option<String>; 2],
+}
+
+pub(super) fn restore_saves(app: &mut App) -> Result<(), PluginError> {
+    let slots = Arc::new(Mutex::new([InitialSave::Loading, InitialSave::Loading]));
+    app.insert_resource(PendingSaves)?;
+    app.insert_resource(SaveRestoration {
+        slots: slots.clone(),
+        notices: [None, None],
+    })?;
+    app.add_systems(First, apply_restored_saves)?;
+    for role in SaveRole::ALL {
+        let slots = slots.clone();
+        io_pool()
+            .spawn_local(async move {
+                let (namespace, slot) = role.store();
+                let result = WebSaveStore::open(namespace, slot).await;
+                if let Ok(mut slots) = slots.lock() {
+                    slots[role as usize].complete(result);
                 }
-                Some(loaded.value)
-            }
-            Err(SaveError::NotFound(_)) => Some(SaveSnapshot::default()),
-            Err(error) => {
-                eprintln!("Night Relay could not load progress: {error}");
-                None
-            }
+            })
+            .detach();
+    }
+    Ok(())
+}
+
+fn apply_restored_saves(world: &mut World) -> SystemResult {
+    if !world.contains_resource::<SaveRestoration>() {
+        return Ok(());
+    }
+    let complete = world.resource_scope(|world, mut restoration: nara::ecs::Mut<SaveRestoration>| {
+        let elapsed = world.resource::<RealTime>().elapsed;
+        let (results, waiting, recovering) = {
+            let mut slots = restoration.slots.lock().map_err(|_| SaveError::Aborted)?;
+            let results = slots.each_mut().map(|slot| slot.take(elapsed));
+            let waiting = slots.iter().any(InitialSave::blocks_input);
+            let recovering = slots.each_ref().map(InitialSave::pending_recovery);
+            (results, waiting, recovering)
         };
-        if let Some(snapshot) = snapshot {
+        if !waiting {
+            world.remove_resource::<PendingSaves>();
+        }
+        let mut notice_changed = false;
+        for ((role, result), recovering) in SaveRole::ALL.into_iter().zip(results).zip(recovering) {
+            let label = role.label();
+            let notice = &mut restoration.notices[role as usize];
+            if let Some((result, after_timeout)) = result {
+                *notice = match result.and_then(|store| apply_save(world, store, role, after_timeout)) {
+                    Ok(true) => Some(format!("{label} storage is session-only.")),
+                    Ok(false) => None,
+                    Err(error) => {
+                        eprintln!("Night Relay could not restore {label}: {error}");
+                        Some(format!("{label} could not be loaded. Saving is unavailable for this session."))
+                    }
+                };
+                notice_changed = true;
+            } else if recovering && notice.is_none() {
+                *notice = Some(format!("{label} is still loading. Saving will resume after recovery."));
+                notice_changed = true;
+            }
+        }
+        if notice_changed {
+            let message = restoration.notices.iter().filter_map(Option::as_deref).collect::<Vec<_>>().join(" ");
+            show_save_status(&message);
+        }
+        Ok::<_, SaveError>(!waiting && !recovering.into_iter().any(|slot| slot))
+    })?;
+    if complete {
+        world.remove_resource::<SaveRestoration>();
+    }
+    Ok(())
+}
+
+fn apply_save(
+    world: &mut World,
+    store: WebSaveStore,
+    role: SaveRole,
+    after_timeout: bool,
+) -> Result<bool, SaveError> {
+    let ephemeral = store.backend.fallback_reason().is_some();
+    match role {
+        SaveRole::Progress => {
+            let snapshot = match store.load_with_backup::<SaveSnapshot>(PROGRESS_SLOT) {
+                Ok(loaded) => {
+                    if loaded.recovered {
+                        eprintln!("Night Relay recovered progress from its backup save");
+                    }
+                    loaded.value
+                }
+                Err(SaveError::NotFound(_)) => SaveSnapshot::default(),
+                Err(error) => return Err(error),
+            };
             world
                 .resource_mut::<Campaign>()
                 .restore_web(store, snapshot);
         }
+        SaveRole::Settings => {
+            super::settings::restore_web(world, store, after_timeout).map_err(|error| {
+                SaveError::Backend {
+                    location: SaveLocation::Slot("settings".into()),
+                    message: error.to_string(),
+                }
+            })?
+        }
     }
-    super::settings::install(world, settings)
+    Ok(ephemeral)
 }
 
 /// Bridges the game's synchronous ECS checkpoints with the browser's asynchronous commits.
@@ -175,7 +260,7 @@ fn apply_restored_saves(world: &mut World) -> SystemResult {
 /// revision. A newer queued checkpoint can replace one that has yet to start.
 #[derive(Clone)]
 pub(crate) struct WebSaveStore {
-    backend: IndexedDbSaveBackend,
+    backend: ResilientWebSaveBackend,
     key: SaveSlotKey,
     state: Arc<Mutex<SlotState>>,
 }
@@ -197,10 +282,12 @@ impl WebSaveStore {
         let project = PROJECT_ID
             .parse()
             .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
-        let backend = IndexedDbSaveBackend::new(project, role)?;
+        let backend = ResilientWebSaveBackend::open(project, role).await?;
         let key = SaveSlotKey::new(slot)?;
         let mut initial = backend.load_slot(&key).await?;
-        if initial.as_ref().is_some_and(LoadedSaveSlot::is_empty) {
+        if backend.fallback_reason().is_none()
+            && initial.as_ref().is_some_and(LoadedSaveSlot::is_empty)
+        {
             let operation_id = backend.new_operation_id()?;
             match backend
                 .import_legacy_local_storage("night-relay", &key, operation_id)
@@ -355,19 +442,21 @@ impl WebSaveStore {
                 state.revision = Some(receipt.revision);
                 state.receipt = Some(receipt);
             }
-            if needs_reload {
+            if needs_reload || self.backend.take_change_hint() {
                 let raw = self
                     .backend
                     .load_slot(&self.key)
                     .await?
                     .ok_or(SaveError::Aborted)?;
                 let mut state = self.state.lock().map_err(|_| SaveError::Aborted)?;
-                state.revision = Some(raw.revision);
-                state.needs_reload = false;
-                state.conflict = Some(raw);
-                return Err(SaveError::Conflict {
-                    current_revision: state.revision,
-                });
+                if needs_reload || state.revision != Some(raw.revision) {
+                    state.revision = Some(raw.revision);
+                    state.needs_reload = false;
+                    state.conflict = Some(raw);
+                    return Err(SaveError::Conflict {
+                        current_revision: state.revision,
+                    });
+                }
             }
             let request = {
                 let mut state = self.state.lock().map_err(|_| SaveError::Aborted)?;

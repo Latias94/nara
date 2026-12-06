@@ -94,6 +94,8 @@ pub struct DeliveryReport {
     pub segmented: Option<SegmentedDeliveryReport>,
     /// The native executable for a host export or `game_bg.wasm` for a web export.
     pub executable: Option<PathBuf>,
+    /// Transfer sizes and precompressed variants of the web executable.
+    pub web_wasm: Option<WebWasmReport>,
     /// Size of the desktop archive, or the combined manifest and packs for a Web export.
     pub bytes: u64,
     pub assets: usize,
@@ -105,6 +107,22 @@ pub struct DeliveryReport {
 pub struct SegmentedDeliveryReport {
     pub manifest: PathBuf,
     pub packs: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct WebWasmReport {
+    pub bytes: u64,
+    pub optimized: bool,
+    pub brotli: PrecompressedWasm,
+    pub gzip: PrecompressedWasm,
+}
+
+/// A precompressed representation of `game_bg.wasm`. Static hosts negotiate `br`, `gzip`, or
+/// identity for the Wasm URL and return `Vary: Accept-Encoding` and `Content-Type: application/wasm`.
+#[derive(Debug, serde::Serialize)]
+pub struct PrecompressedWasm {
+    pub path: PathBuf,
     pub bytes: u64,
 }
 
@@ -441,7 +459,7 @@ pub fn export_project_for_target_with_importers(
         artifact_directory: Some(artifacts.path()),
         ..request
     };
-    let executable_name = match bindgen {
+    let (executable_name, web_wasm) = match bindgen {
         None => {
             let executable = build_interruptible(&request, trust, &mut stop, &mut emit)?;
             let name = executable
@@ -460,10 +478,10 @@ pub fn export_project_for_target_with_importers(
                 name,
                 &mut stop,
             )?;
-            name.to_owned()
+            (name.to_owned(), None)
         }
         Some(bindgen) => {
-            web::stage(
+            let wasm = web::stage(
                 &request,
                 temporary.path(),
                 &bindgen,
@@ -471,7 +489,7 @@ pub fn export_project_for_target_with_importers(
                 &mut stop,
                 &mut emit,
             )?;
-            web::GAME_WASM.into()
+            (web::GAME_WASM.into(), Some(wasm.report(&output)))
         }
     };
     let (asset_file, bytes, segmented) = match target {
@@ -511,6 +529,7 @@ pub fn export_project_for_target_with_importers(
         pack.len(),
     );
     report.segmented = segmented;
+    report.web_wasm = web_wasm;
     Ok(report)
 }
 

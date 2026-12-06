@@ -364,6 +364,7 @@ impl Cooker {
             archive,
             segmented: None,
             executable,
+            web_wasm: None,
             assets,
             bytes,
             cache_hits: self.cache_hits,

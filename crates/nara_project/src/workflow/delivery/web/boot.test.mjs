@@ -79,12 +79,13 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
   const signals = [];
   const received = [];
   const status = { dataset: {}, hidden: true, setAttribute() {} };
+  const saveStatus = { hidden: true, textContent: "" };
   let bootRef;
   let requestProduct;
   const context = {
     AbortController, Error,
     document: {
-      getElementById: () => status,
+      getElementById: (id) => id === "nara-status" ? status : saveStatus,
       querySelector(key) {
         return { content: key.includes("asset-manifest") ? "./assets.manifest" : "./hook.js" };
       },
@@ -170,8 +171,26 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     },
   };
   await runInNewContext(`(async () => { ${source}\n})()`, context);
-  return { calls, gets, reads, cancels, signals, received, status, requestProduct, boot: context.__nara_boot, bootRef };
+  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct,
+    boot: context.__nara_boot, bootRef, setSaveStatus: context.__nara_on_save_status,
+    showError: context.__nara_on_error };
 }
+
+test("storage notices can clear after recovery and never cover a fatal error", async () => {
+  const { status, saveStatus, setSaveStatus, showError } = await harness();
+  setSaveStatus("Settings are still loading.");
+  assert.equal(saveStatus.hidden, false);
+  assert.equal(saveStatus.textContent, "Settings are still loading.");
+  assert.equal(status.hidden, true);
+  setSaveStatus("");
+  assert.equal(saveStatus.hidden, true);
+  setSaveStatus("Save storage is session-only.");
+  showError("Fatal error");
+  setSaveStatus("Save storage is session-only.");
+  assert.equal(saveStatus.hidden, true);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "Fatal error");
+});
 
 test("initializes hooks in order and only fetches the second scene on its first request", async () => {
   const result = await harness();
