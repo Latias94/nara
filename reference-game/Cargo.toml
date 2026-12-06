@@ -23,7 +23,8 @@ source = [
 ]
 hot-reload = ["source", "nara_asset/hot-reload"]
 editor-play = ["desktop", "source", "nara/supervised-play"]
-simulation = ["nara/physics-2d", "nara/audio", "nara/save"]
+simulation = ["nara/physics-2d", "nara/audio", "nara/save", "nara/replay"]
+replay-probe = ["desktop", "nara/serde"]
 desktop = [
     "simulation",
     "dep:nara_asset",
@@ -43,6 +44,7 @@ nara = { path = "..", default-features = false, features = ["runtime-core"] }
 nara_asset = { path = "../crates/nara_asset", default-features = false, optional = true }
 
 [dev-dependencies]
+nara = { path = "..", default-features = false, features = ["scene-cook"] }
 tempfile = "3.27"
 
 [[bin]]

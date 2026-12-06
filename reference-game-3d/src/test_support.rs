@@ -1,8 +1,8 @@
 use nara::{
     asset::{
-        AssetSourcePath, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        AssetSourcePath, NpakEntryKind, RuntimeAssetSource,
+        cooked::{NpakCompression, NpakInput, encode_npak},
         fret::FretDocumentAsset,
-        source::{MemoryAssetSource, asset_id_path},
     },
     reflect::ComponentSchemaCatalog,
     scene::{authoring::SceneDocument, cook::cook_scene},
@@ -11,6 +11,10 @@ use nara::{
 use crate::{GameResult, presentation::hud::VAULT_UI, simulation};
 
 pub(crate) fn cooked_room() -> GameResult<RuntimeAssetSource> {
+    Ok(RuntimeAssetSource::from_npak_bytes(cooked_room_archive()?)?)
+}
+
+pub(crate) fn cooked_room_archive() -> GameResult<Vec<u8>> {
     let room = SceneDocument::parse(include_str!("../assets/vault-lighting.scene.ron"))?;
     let prefab = SceneDocument::parse(include_str!("../assets/work-light.prefab.ron"))?;
     let cooked = cook_scene(&room, &ComponentSchemaCatalog::default(), |id| {
@@ -21,8 +25,6 @@ pub(crate) fn cooked_room() -> GameResult<RuntimeAssetSource> {
         }
     })?;
     let id = simulation::VAULT_SCENE.parse()?;
-    let mut files = MemoryAssetSource::new();
-    files.insert(&asset_id_path(id), cooked.bytes)?;
     let entry = AssetSourcePath::new("vault.fret")?;
     let ui = FretDocumentAsset::new(
         entry.clone(),
@@ -34,13 +36,18 @@ pub(crate) fn cooked_room() -> GameResult<RuntimeAssetSource> {
         Default::default(),
     )?;
     let ui_id = VAULT_UI.parse()?;
-    files.insert(&asset_id_path(ui_id), ui.encode_cooked()?)?;
-    Ok(RuntimeAssetSource::from_memory_with_kinds(
-        RuntimeAssetMode::Cooked,
-        files,
-        [
-            (id, NpakEntryKind::Scene),
-            (ui_id, NpakEntryKind::FretBundle),
-        ],
-    ))
+    Ok(encode_npak(&[
+        NpakInput::new(
+            id,
+            NpakEntryKind::Scene,
+            &cooked.bytes,
+            NpakCompression::None,
+        ),
+        NpakInput::new(
+            ui_id,
+            NpakEntryKind::FretBundle,
+            &ui.encode_cooked()?,
+            NpakCompression::None,
+        ),
+    ])?)
 }

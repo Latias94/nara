@@ -40,6 +40,8 @@
 
 mod character;
 mod compound;
+#[cfg(test)]
+mod determinism_tests;
 mod dynamics;
 mod joint;
 mod motor;
@@ -97,6 +99,9 @@ pub use tilemap::{TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TilemapColliders2d
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
+    nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
+const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime);
 

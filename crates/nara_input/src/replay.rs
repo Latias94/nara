@@ -1,6 +1,30 @@
 //! Fixed-tick action capture and deterministic replay validation.
 
+#[cfg(feature = "serde")]
+mod bounded;
+mod digest;
+#[cfg(all(feature = "serde", any(unix, windows)))]
+mod files;
+mod headless;
+mod metadata;
+mod policy;
 mod report;
+mod sample;
+#[cfg(test)]
+mod verification_tests;
+
+pub use digest::{CanonicalDigest, CanonicalDigestError};
+#[cfg(all(feature = "serde", any(unix, windows)))]
+pub use files::read_replay_json;
+pub use headless::{HeadlessReplayError, ReplayAppError, run_app_replay, run_headless_replay};
+pub use metadata::{ReplayMetadata, ReplayMetadataError};
+pub use policy::{
+    ReplayToleranceError, ReplayTolerancePolicy, ReplayVerification, ReplayVerificationTier,
+};
+pub use sample::{
+    ReplayCausalEvent, ReplayObservation, ReplayQuantity, ReplayQuantityValue, ReplaySample,
+    ReplaySampleError,
+};
 
 use std::{collections::BTreeSet, ops::Deref, time::Duration};
 
@@ -16,12 +40,15 @@ use crate::{
 };
 
 pub use report::{
-    REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergence, ReplayDivergenceKind, ReplayVerificationReport,
-    ReplayVerificationStatus,
+    REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergence, ReplayDivergenceDetail, ReplayDivergenceKind,
+    ReplayQuantityMismatch, ReplayVerificationReport, ReplayVerificationStatus,
 };
+
+pub const MAX_REPLAY_JSON_BYTES: u32 = 64 * 1024 * 1024;
 
 pub const NARA_REPLAY_LOG_ENV: &str = "NARA_REPLAY_LOG";
 pub const NARA_REPLAY_REPORT_ENV: &str = "NARA_REPLAY_REPORT_OUT";
+pub const NARA_REPLAY_VERIFICATION_ENV: &str = "NARA_REPLAY_VERIFICATION";
 
 /// The resolved actions for this fixed step. Simulation systems can read it in place of
 /// `ActionState`. Live input and UI remain available through their normal resources.
@@ -37,19 +64,86 @@ impl Deref for FixedInput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A resolved fixed-input snapshot. Scripted headless drivers can construct held values directly.
+#[derive(Debug, Default, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct RecordedActions {
+pub struct RecordedActions {
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_HELD_ACTIONS_PER_TICK }>")
+    )]
     pub(crate) held: Vec<(InputSeatId, ActionId, ActionContext, ActionValue)>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_EDGES_PER_TICK }>")
+    )]
     pub(crate) edges: Vec<ActionEdge>,
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Vec::is_empty")
+        serde(
+            default,
+            deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_HELD_ACTIONS_PER_TICK }>"
+        )
     )]
     pub(crate) progress: Vec<(InputSeatId, ActionId, ActionContext, f32)>,
 }
 
 impl RecordedActions {
+    pub fn from_held(
+        actions: impl IntoIterator<Item = (InputSeatId, ActionId, ActionContext, ActionValue)>,
+    ) -> Result<Self, ReplayError> {
+        Self::from_resolved(actions, [])
+    }
+
+    /// Builds a fixed input snapshot from held values and ordered action edges.
+    pub fn from_resolved(
+        actions: impl IntoIterator<Item = (InputSeatId, ActionId, ActionContext, ActionValue)>,
+        edges: impl IntoIterator<Item = ActionEdge>,
+    ) -> Result<Self, ReplayError> {
+        let held = actions
+            .into_iter()
+            .take(ReplayLog::MAX_HELD_ACTIONS_PER_TICK + 1)
+            .collect();
+        let snapshot = Self {
+            held,
+            edges: edges
+                .into_iter()
+                .take(ReplayLog::MAX_EDGES_PER_TICK + 1)
+                .collect(),
+            ..Self::default()
+        };
+        if !snapshot.is_valid() {
+            return Err(ReplayError::InvalidLog);
+        }
+        Ok(snapshot)
+    }
+
+    #[must_use]
+    pub fn from_state(state: &ActionState) -> Self {
+        state.recorded(true)
+    }
+
+    /// Replaces the given action state with this snapshot.
+    pub fn load_input(&self, state: &mut ActionState) {
+        state.load_recorded(self);
+    }
+
+    fn is_valid(&self) -> bool {
+        self.within_limits()
+            && self.has_unique_held_keys()
+            && self.valid_progress()
+            && self
+                .held
+                .iter()
+                .map(|entry| entry.3)
+                .chain(self.edges.iter().map(|edge| edge.value))
+                .all(|value| match value {
+                    ActionValue::Axis2d(value) => {
+                        value.is_finite() && value.length_squared() <= 1.0 + 4.0 * f32::EPSILON
+                    }
+                    _ => true,
+                })
+    }
     fn within_limits(&self) -> bool {
         self.held.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
             && self.edges.len() <= ReplayLog::MAX_EDGES_PER_TICK
@@ -78,78 +172,35 @@ pub struct RecordedTick {
     pub tick: u64,
     pub delta: Duration,
     pub digest: [u8; 32],
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sample: Option<ReplaySample>,
     actions: RecordedActions,
 }
 
-/// Game-owned identity of the state and assets used to produce a replay.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(default)
-)]
-pub struct ReplayMetadata {
-    pub seed: Option<u64>,
-    pub scene_fingerprint: Option<String>,
-    pub cook_fingerprint: Option<String>,
-}
-
-/// The input and digest sequence for one contiguous stretch of fixed simulation.
-#[derive(Debug, Default, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct ReplayLog {
-    ticks: Vec<RecordedTick>,
-    metadata: ReplayMetadata,
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for ReplayLog {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::Deserialize as _;
-        use serde::de::{
-            MapAccess, SeqAccess, Visitor,
-            value::{MapAccessDeserializer, SeqAccessDeserializer},
-        };
-
-        #[derive(serde::Deserialize)]
-        struct Log {
-            ticks: Vec<RecordedTick>,
-            #[serde(default)]
-            metadata: ReplayMetadata,
-        }
-
-        impl From<Log> for ReplayLog {
-            fn from(Log { ticks, metadata }: Log) -> Self {
-                Self { ticks, metadata }
-            }
-        }
-
-        struct ReplayVisitor;
-        impl<'de> Visitor<'de> for ReplayVisitor {
-            type Value = ReplayLog;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a replay log or a legacy array of fixed ticks")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<ReplayLog, M::Error> {
-                Log::deserialize(MapAccessDeserializer::new(map)).map(Into::into)
-            }
-
-            fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<ReplayLog, S::Error> {
-                let ticks = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
-                Ok(ReplayLog {
-                    ticks,
-                    ..ReplayLog::default()
-                })
-            }
-        }
-        if deserializer.is_human_readable() {
-            deserializer.deserialize_any(ReplayVisitor)
-        } else {
-            Log::deserialize(deserializer).map(Into::into)
-        }
+impl RecordedTick {
+    /// Replaces the given snapshot with the actions captured for this tick.
+    pub fn load_input(&self, state: &mut ActionState) {
+        self.actions.load_input(state);
     }
+
+    fn events(&self) -> &[ReplayCausalEvent] {
+        self.sample
+            .as_ref()
+            .map_or(&[], |sample| sample.events.as_slice())
+    }
+}
+
+/// The input and observation sequence for one contiguous stretch of fixed simulation.
+#[derive(Debug, Default, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReplayLog {
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_TICKS }>")
+    )]
+    ticks: Vec<RecordedTick>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    metadata: ReplayMetadata,
 }
 
 impl ReplayLog {
@@ -170,17 +221,56 @@ impl ReplayLog {
         &self.metadata
     }
 
-    pub fn set_metadata(&mut self, metadata: ReplayMetadata) {
+    pub fn set_metadata(&mut self, metadata: ReplayMetadata) -> Result<(), ReplayMetadataError> {
+        metadata.validate()?;
         self.metadata = metadata;
+        Ok(())
     }
 
-    #[must_use]
-    pub fn with_metadata(mut self, metadata: ReplayMetadata) -> Self {
-        self.set_metadata(metadata);
-        self
+    pub fn with_metadata(mut self, metadata: ReplayMetadata) -> Result<Self, ReplayMetadataError> {
+        self.set_metadata(metadata)?;
+        Ok(self)
+    }
+
+    /// Appends a tick after validating the clock, input and observation. A rejected tick
+    /// leaves the log at the previous step.
+    pub fn push_tick(
+        &mut self,
+        tick: u64,
+        delta: Duration,
+        actions: RecordedActions,
+        observation: ReplayObservation,
+    ) -> Result<(), ReplayError> {
+        if self.ticks.len() == Self::MAX_TICKS || !actions.within_limits() {
+            return Err(ReplayError::RecordingLimitExceeded { tick });
+        }
+        if tick == 0
+            || delta.is_zero()
+            || !actions.is_valid()
+            || self
+                .ticks
+                .last()
+                .is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
+        {
+            return Err(ReplayError::InvalidLog);
+        }
+        if let Some(sample) = &observation.sample {
+            sample
+                .validate()
+                .map_err(|source| ReplayError::InvalidSample { tick, source })?;
+        }
+        self.ticks.push(RecordedTick {
+            tick,
+            delta,
+            digest: observation.digest,
+            sample: observation.sample,
+            actions,
+        });
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ReplayError> {
+        self.metadata.validate()?;
         self.validate_ticks().map_err(|_| ReplayError::InvalidLog)
     }
 
@@ -197,9 +287,11 @@ impl ReplayLog {
             }
             if tick.tick == 0
                 || tick.delta.is_zero()
-                || !tick.actions.within_limits()
-                || !tick.actions.has_unique_held_keys()
-                || !tick.actions.valid_progress()
+                || !tick.actions.is_valid()
+                || tick
+                    .sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.validate().is_err())
             {
                 return Err(Some(tick.tick));
             }
@@ -209,16 +301,17 @@ impl ReplayLog {
     }
 }
 
-/// Computes a deterministic hash of the game's authoritative fixed simulation state. Include
-/// gameplay resources that affect future ticks and order entity data by stable game identity.
-pub type SimulationDigest = fn(&World) -> [u8; 32];
+/// Observes the authoritative simulation after finalization. Include gameplay state that
+/// affects future ticks and order entity data by stable game identity.
+pub type SimulationObserver = fn(&World) -> Result<ReplayObservation, ReplaySampleError>;
 
-/// Switches between live fixed input, recording, and playback. A game supplies its own digest
-/// function and recreates the initial world state before replaying a recorded sequence.
+/// Switches between live fixed input, recording, and playback. A game supplies its own simulation
+/// observer and recreates the initial world state before replaying a recorded sequence.
 #[derive(Default, Resource)]
 pub struct FixedInputReplay {
     mode: Mode,
     error: Option<ReplayError>,
+    causal_divergence: Option<Box<ReplayDivergence>>,
 }
 
 #[derive(Default)]
@@ -227,30 +320,38 @@ enum Mode {
     Live,
     Recording {
         log: ReplayLog,
-        digest: SimulationDigest,
+        observe: SimulationObserver,
     },
     Playing {
         log: ReplayLog,
-        digest: SimulationDigest,
+        observe: SimulationObserver,
+        cursor: usize,
+    },
+    Reproducing {
+        log: ReplayLog,
+        observe: SimulationObserver,
         cursor: usize,
     },
 }
 
 impl FixedInputReplay {
-    pub fn start_recording(&mut self, digest: SimulationDigest) {
-        self.start_recording_with_metadata(digest, ReplayMetadata::default());
+    pub fn start_recording(&mut self, observe: SimulationObserver) {
+        self.begin_recording(observe, ReplayLog::default());
     }
 
     pub fn start_recording_with_metadata(
         &mut self,
-        digest: SimulationDigest,
+        observe: SimulationObserver,
         metadata: ReplayMetadata,
-    ) {
-        self.mode = Mode::Recording {
-            log: ReplayLog::default().with_metadata(metadata),
-            digest,
-        };
+    ) -> Result<(), ReplayMetadataError> {
+        self.begin_recording(observe, ReplayLog::default().with_metadata(metadata)?);
+        Ok(())
+    }
+
+    fn begin_recording(&mut self, observe: SimulationObserver, log: ReplayLog) {
+        self.mode = Mode::Recording { log, observe };
         self.error = None;
+        self.causal_divergence = None;
     }
 
     pub fn finish_recording(&mut self) -> Option<ReplayLog> {
@@ -266,15 +367,16 @@ impl FixedInputReplay {
     pub fn start_playback(
         &mut self,
         log: ReplayLog,
-        digest: SimulationDigest,
+        observe: SimulationObserver,
     ) -> Result<(), ReplayError> {
         log.validate()?;
         self.mode = Mode::Playing {
             log,
-            digest,
+            observe,
             cursor: 0,
         };
         self.error = None;
+        self.causal_divergence = None;
         Ok(())
     }
 
@@ -282,7 +384,9 @@ impl FixedInputReplay {
     /// when all ticks have been verified. Further fixed steps otherwise report exhaustion.
     #[must_use]
     pub fn playback_progress(&self) -> Option<(usize, usize)> {
-        let Mode::Playing { log, cursor, .. } = &self.mode else {
+        let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) =
+            &self.mode
+        else {
             return None;
         };
         Some((*cursor, log.ticks.len()))
@@ -293,6 +397,7 @@ impl FixedInputReplay {
     pub fn stop(&mut self, input: &mut FixedInput) {
         self.mode = Mode::Live;
         self.error = None;
+        self.causal_divergence = None;
         *input = FixedInput::default();
     }
 
@@ -310,10 +415,19 @@ impl FixedInputReplay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplayError {
+    #[error(transparent)]
+    InvalidMetadata(#[from] ReplayMetadataError),
     #[error(
-        "a replay log requires contiguous positive ticks, positive deltas, bounded counts, and unique held action keys per tick"
+        "a replay log requires contiguous positive ticks, positive deltas, bounded counts, unique held action keys, and valid samples"
     )]
     InvalidLog,
+    #[error("invalid replay observation at tick {tick}: {source}")]
+    InvalidSample {
+        tick: u64,
+        source: ReplaySampleError,
+    },
+    #[error("fixed input replay observed different causal events at tick {tick}")]
+    CausalMismatch { tick: u64 },
     #[error("fixed input recording exceeded a log size limit at tick {tick}")]
     RecordingLimitExceeded { tick: u64 },
     #[error("fixed input replay ran past the end of its log at tick {tick}")]
@@ -368,7 +482,8 @@ fn capture(
     mut replay: ResMut<FixedInputReplay>,
     mut input: ResMut<FixedInput>,
 ) -> Result<(), BevyError> {
-    let Mode::Playing { log, cursor, .. } = &replay.mode else {
+    let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) = &replay.mode
+    else {
         input
             .0
             .load_recorded(&live.recorded(time.steps_this_frame() == 1));
@@ -400,44 +515,62 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
     if replay.error.is_some() {
         return Ok(());
     }
-    let digest = match replay.mode {
-        Mode::Recording { digest, .. } | Mode::Playing { digest, .. } => digest,
+    let observe = match replay.mode {
+        Mode::Recording { observe, .. }
+        | Mode::Playing { observe, .. }
+        | Mode::Reproducing { observe, .. } => observe,
         Mode::Live => return Ok(()),
     };
-    let actual = digest(world);
     let time = *world.resource::<FixedTime>();
+    let tick = time.tick();
+    let actual = observe(world).map_err(|source| ReplayError::InvalidSample { tick, source });
     world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+        let actual = actual.map_err(|error| replay.fail(error))?;
+        if !matches!(replay.mode, Mode::Recording { .. })
+            && let Some(sample) = &actual.sample
+        {
+            sample
+                .validate()
+                .map_err(|source| replay.fail(ReplayError::InvalidSample { tick, source }))?;
+        }
         match &mut replay.mode {
             Mode::Recording { log, .. } => {
                 let actions = world.resource::<FixedInput>().0.recorded(true);
-                if log.ticks.len() == ReplayLog::MAX_TICKS || !actions.within_limits() {
-                    return Err(
-                        replay.fail(ReplayError::RecordingLimitExceeded { tick: time.tick() })
-                    );
-                }
-                log.ticks.push(RecordedTick {
-                    tick: time.tick(),
-                    delta: time.delta(),
-                    digest: actual,
-                    actions,
-                });
+                log.push_tick(tick, time.delta(), actions, actual)
+                    .map_err(|error| replay.fail(error))?;
             }
             Mode::Playing { log, cursor, .. } => {
-                let Some(entry) = log
-                    .ticks
-                    .get(*cursor)
-                    .filter(|entry| entry.tick == time.tick() && entry.delta == time.delta())
-                else {
+                let Some(entry) = log.ticks.get(*cursor) else {
                     return Ok(());
                 };
-                if entry.digest != actual {
-                    let error = ReplayError::Diverged {
-                        tick: time.tick(),
-                        expected: entry.digest,
-                        actual,
+                let output = RecordedTick {
+                    tick,
+                    delta: time.delta(),
+                    digest: actual.digest,
+                    sample: actual.sample,
+                    actions: RecordedActions::default(),
+                };
+                if let Some(difference) = report::bit_exact_difference(entry, &output) {
+                    let error = if entry.digest != output.digest {
+                        ReplayError::Diverged {
+                            tick,
+                            expected: entry.digest,
+                            actual: output.digest,
+                        }
+                    } else {
+                        replay.causal_divergence = Some(Box::new(difference));
+                        ReplayError::CausalMismatch { tick }
                     };
                     return Err(replay.fail(error));
                 }
+                *cursor += 1;
+            }
+            Mode::Reproducing { log, cursor, .. } => {
+                let Some(entry) = log.ticks.get_mut(*cursor) else {
+                    return Ok(());
+                };
+                entry.digest = actual.digest;
+                entry.sample = actual.sample;
                 *cursor += 1;
             }
             Mode::Live => {}
@@ -458,10 +591,10 @@ mod tests {
     #[derive(Default, Resource)]
     struct Score(u32);
 
-    fn digest(world: &World) -> [u8; 32] {
+    fn digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
         let mut bytes = [0; 32];
         bytes[..4].copy_from_slice(&world.resource::<Score>().0.to_le_bytes());
-        bytes
+        Ok(ReplayObservation::digest_only(bytes))
     }
 
     fn fixture() -> App {
@@ -505,13 +638,15 @@ mod tests {
 
     fn sample_log() -> ReplayLog {
         let mut app = fixture();
-        edit(&mut app).start_recording_with_metadata(
-            digest,
-            ReplayMetadata {
-                seed: Some(31),
-                ..Default::default()
-            },
-        );
+        edit(&mut app)
+            .start_recording_with_metadata(
+                digest,
+                ReplayMetadata {
+                    seed: Some(31),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         for _ in 0..4 {
             app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
         }
@@ -583,17 +718,21 @@ mod tests {
     #[test]
     fn compares_each_provenance_field_independently_of_the_simulation() {
         let mut expected = sample_log();
-        expected.set_metadata(ReplayMetadata {
-            seed: Some(42),
-            scene_fingerprint: Some("scene-a".into()),
-            cook_fingerprint: Some("cook-a".into()),
-        });
+        expected
+            .set_metadata(ReplayMetadata {
+                seed: Some(42),
+                scene_fingerprint: Some("scene-a".into()),
+                cook_fingerprint: Some("cook-a".into()),
+                ..ReplayMetadata::default()
+            })
+            .unwrap();
         let metadata = ReplayMetadata {
             seed: Some(21),
             scene_fingerprint: Some("scene-b".into()),
             cook_fingerprint: None,
+            ..ReplayMetadata::default()
         };
-        let report = expected.compare(&expected.clone().with_metadata(metadata.clone()));
+        let report = expected.compare(&expected.clone().with_metadata(metadata.clone()).unwrap());
         assert_eq!(report.status, ReplayVerificationStatus::Matched);
         assert_eq!(
             report.metadata_mismatches,
@@ -607,7 +746,8 @@ mod tests {
     fn invalid_baseline_has_no_actual_observations() {
         let mut log = sample_log();
         log.ticks.remove(1);
-        let report = ReplayVerificationReport::invalid_expected(&log);
+        let report =
+            ReplayVerificationReport::invalid_expected(&log, ReplayVerificationTier::BitExact);
         assert_eq!(report.status, ReplayVerificationStatus::InvalidLog);
         assert_eq!(report.expected_metadata.seed, Some(31));
         assert_eq!(report.actual_metadata, ReplayMetadata::default());
@@ -618,16 +758,13 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn legacy_json_arrays_and_objects_without_metadata_still_load() {
+    fn json_object_can_omit_provenance_and_rejects_bare_tick_arrays() {
         let log = sample_log();
-        for json in [
-            serde_json::json!(log.ticks()),
-            serde_json::json!({"ticks": log.ticks()}),
-        ] {
-            let decoded: ReplayLog = serde_json::from_value(json).unwrap();
-            assert_eq!(decoded.ticks(), log.ticks());
-            assert_eq!(decoded.metadata(), &ReplayMetadata::default());
-        }
+        let decoded: ReplayLog =
+            serde_json::from_value(serde_json::json!({"ticks": log.ticks()})).unwrap();
+        assert_eq!(decoded.ticks(), log.ticks());
+        assert_eq!(decoded.metadata(), &ReplayMetadata::default());
+        assert!(serde_json::from_value::<ReplayLog>(serde_json::json!(log.ticks())).is_err());
     }
 
     #[test]
@@ -652,6 +789,123 @@ mod tests {
         let report = report(&app);
         assert_eq!(report.status, ReplayVerificationStatus::Exhausted);
         assert_eq!(report.divergence.unwrap().tick, Some(5));
+    }
+
+    #[test]
+    fn live_playback_detects_causal_mismatch_even_when_digests_match() {
+        let mut expected = sample_log();
+        expected.ticks[1].sample = Some(ReplaySample {
+            events: vec![ReplayCausalEvent::new("checkpoint")],
+            quantities: Vec::new(),
+        });
+        let mut app = fixture();
+        edit(&mut app).start_playback(expected, digest).unwrap();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+        let replay = app.world().resource::<FixedInputReplay>();
+        assert_eq!(
+            replay.error(),
+            Some(ReplayError::CausalMismatch { tick: 2 })
+        );
+        let report = replay
+            .verification_report(ReplayMetadata::default())
+            .unwrap();
+        assert_eq!(report.verified_ticks, 1);
+        let difference = report.divergence.unwrap();
+        assert_eq!(difference.kind, ReplayDivergenceKind::CausalEvent);
+        assert_eq!(difference.expected_digest, difference.actual_digest);
+        assert!(matches!(
+            difference.detail,
+            Some(ReplayDivergenceDetail::CausalEvent {
+                expected: Some(_),
+                actual: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn step_failure_reports_keep_the_clock_and_verified_prefix() {
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let expected = sample_log();
+        let mut live = fixture();
+        edit(&mut live)
+            .start_playback(expected.clone(), digest)
+            .unwrap();
+        live.step_fixed(step).unwrap();
+        assert!(live.step_fixed(step * 2).is_err());
+        let report = edit(&mut live)
+            .verification_report(ReplayMetadata::default())
+            .unwrap();
+        assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+        assert_eq!((report.verified_ticks, report.actual_tick_count), (1, 2));
+        let entry = report.divergence.unwrap();
+        assert_eq!(entry.kind, ReplayDivergenceKind::Delta);
+        assert_eq!((entry.expected_tick, entry.actual_tick), (Some(2), Some(2)));
+        assert_eq!(entry.expected_delta_ns, Some(step.as_nanos()));
+        assert_eq!(entry.actual_delta_ns, Some((step * 2).as_nanos()));
+
+        let mut offset = expected;
+        for entry in &mut offset.ticks {
+            entry.tick += 1;
+        }
+        let error = run_app_replay(
+            &mut fixture(),
+            offset.clone(),
+            ReplayMetadata::default(),
+            digest,
+        )
+        .unwrap_err();
+        let report = error
+            .verification_report(&offset, &ReplayVerification::BitExact)
+            .unwrap();
+        assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+        assert_eq!((report.verified_ticks, report.actual_tick_count), (0, 1));
+        let entry = report.divergence.unwrap();
+        assert_eq!(entry.kind, ReplayDivergenceKind::Tick);
+        assert_eq!((entry.expected_tick, entry.actual_tick), (Some(2), Some(1)));
+        assert_eq!(entry.actual_delta_ns, Some(step.as_nanos()));
+    }
+
+    #[test]
+    fn invalid_observations_report_an_attempted_tick_in_both_app_drivers() {
+        fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
+            if world.resource::<FixedTime>().tick() == 2 {
+                return Err(ReplaySampleError::MissingState("pilot velocity"));
+            }
+            digest(world)
+        }
+        let expected = sample_log();
+        let mut live = fixture();
+        edit(&mut live)
+            .start_playback(expected.clone(), observe)
+            .unwrap();
+        live.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(live.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+        let live_report = edit(&mut live)
+            .verification_report(ReplayMetadata::default())
+            .unwrap();
+        let error = run_app_replay(
+            &mut fixture(),
+            expected.clone(),
+            ReplayMetadata::default(),
+            observe,
+        )
+        .unwrap_err();
+        let report = error
+            .verification_report(&expected, &ReplayVerification::BitExact)
+            .unwrap();
+        assert_eq!(report, live_report);
+        assert_eq!(report.status, ReplayVerificationStatus::InvalidSample);
+        assert_eq!((report.verified_ticks, report.actual_tick_count), (1, 2));
+        let entry = report.divergence.unwrap();
+        assert_eq!(entry.tick, Some(2));
+        assert_eq!(
+            entry.detail,
+            Some(ReplayDivergenceDetail::InvalidSample {
+                reason: "missing simulation state for pilot velocity".into()
+            })
+        );
     }
 
     #[test]
@@ -713,7 +967,7 @@ mod tests {
             app
         }
 
-        fn vector_and_hold_digest(world: &World) -> [u8; 32] {
+        fn vector_and_hold_digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
             let inputs = world.resource::<FixedInput>();
             let vector = inputs.axis_2d("look");
             let mut digest = [0; 32];
@@ -721,7 +975,7 @@ mod tests {
             digest[4..8].copy_from_slice(&vector.y.to_le_bytes());
             digest[8..12].copy_from_slice(&inputs.trigger_progress("hold").to_le_bytes());
             digest[12] = u8::from(inputs.just_pressed("hold"));
-            digest
+            Ok(ReplayObservation::digest_only(digest))
         }
 
         let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
@@ -843,6 +1097,7 @@ mod tests {
                 tick: 1,
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
+                sample: None,
                 actions: RecordedActions {
                     progress: Vec::new(),
                     held: vec![
@@ -895,6 +1150,7 @@ mod tests {
                 tick: 1,
                 delta: FixedTime::DEFAULT_TIMESTEP,
                 digest: [0; 32],
+                sample: None,
                 actions: RecordedActions {
                     progress: Vec::new(),
                     held: Vec::new(),

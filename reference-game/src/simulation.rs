@@ -3,6 +3,7 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 use nara::{
     audio::AudioBusId,
     ecs::{Single, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
+    input::replay::ReplayCausalEvent,
     prelude::*,
     scene::{SceneUpdateSet, cooked::PreparedScene},
 };
@@ -13,6 +14,26 @@ use crate::{
     audio::{ARRIVAL_BUS, Sounds},
     campaign::{Campaign, Sector, resolve_switch},
 };
+
+/// Records causal effects only when a headless probe requests them.
+#[derive(Default, Resource)]
+pub(crate) struct ReplayTrace {
+    pub(crate) events: Vec<ReplayCausalEvent>,
+    pub(crate) velocity: Vec2,
+}
+
+impl ReplayTrace {
+    fn event(trace: Option<&mut Self>, kind: &str, target: Option<u64>, payload: &[i64]) {
+        if let Some(trace) = trace {
+            trace.events.push(ReplayCausalEvent {
+                kind: kind.into(),
+                actor: Some(1),
+                target,
+                payload: payload.to_vec(),
+            });
+        }
+    }
+}
 
 const HIT_COOLDOWN: Duration = Duration::from_millis(950);
 const PLUGIN: PluginId = PluginId::new("night-relay.game");
@@ -70,6 +91,17 @@ pub struct PilotInput {
     pub restart: bool,
 }
 
+#[cfg(feature = "desktop")]
+impl PilotInput {
+    pub(crate) const MOVE: &str = "move";
+    pub(crate) const RESTART: &str = "restart";
+
+    pub(crate) fn read_actions(&mut self, actions: &ActionState) {
+        self.movement = actions.axis_2d_with_deadzone(Self::MOVE, RadialDeadZone::default());
+        self.restart |= actions.just_pressed(Self::RESTART);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundStatus {
     Running,
@@ -113,6 +145,35 @@ impl Round {
             moving: false,
             cells: [false; CELL_COUNT],
         }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+    pub(crate) fn replay_digest(
+        &self,
+        trace: &ReplayTrace,
+    ) -> Result<[u8; 32], nara::input::replay::CanonicalDigestError> {
+        let mut digest = nara::input::replay::CanonicalDigest::new("night-relay.fixed-step.v1");
+        digest.push_u8(match self.status {
+            RoundStatus::Running => 0,
+            RoundStatus::Escaped => 1,
+            RoundStatus::Failed(Failure::TimeExpired) => 2,
+            RoundStatus::Failed(Failure::ShieldDepleted) => 3,
+        });
+        digest.push_vec2(self.position)?;
+        digest.push_vec2(trace.velocity)?;
+        digest.push_f32(self.velocity_limit)?;
+        digest.push_f32(self.heading)?;
+        digest.push_bool(self.moving);
+        digest.push_u32(self.shields);
+        digest.push_u32(self.wall_contacts);
+        for value in [self.remaining, self.elapsed, self.cooldown] {
+            digest.push_u64(value.as_secs());
+            digest.push_u32(value.subsec_nanos());
+        }
+        for collected in self.cells {
+            digest.push_bool(collected);
+        }
+        Ok(digest.finish())
     }
 
     pub fn status(&self) -> RoundStatus {
@@ -223,12 +284,16 @@ pub(crate) fn advance_round(
     mut round: ResMut<Round>,
     mut input: ResMut<PilotInput>,
     rules: Single<&RunRules>,
-    time: Res<FixedTime>,
+    (time, mut trace): (Res<FixedTime>, Option<ResMut<ReplayTrace>>),
     (physics, pilot): (Res<PhysicsWorld2d>, Res<PilotCharacter>),
     (arena, instance): (Res<Arena>, Res<ArenaInstance>),
     sounds: Res<Sounds>,
     (campaign, mut scenes): (Option<ResMut<Campaign>>, ResMut<SceneManager>),
 ) -> SystemResult {
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.events.clear();
+        trace.velocity = Vec2::ZERO;
+    }
     if input.restart {
         input.restart = false;
         if campaign
@@ -236,6 +301,7 @@ pub(crate) fn advance_round(
             .is_none_or(|campaign| campaign.pending.is_none())
         {
             *round = Round::new(rules.checked()?, arena.pilot.pose);
+            ReplayTrace::event(trace.as_deref_mut(), "restart", None, &[]);
         }
         return Ok(());
     }
@@ -250,6 +316,7 @@ pub(crate) fn advance_round(
     round.remaining -= delta;
     if round.remaining.is_zero() {
         round.status = RoundStatus::Failed(Failure::TimeExpired);
+        ReplayTrace::event(trace.as_deref_mut(), "time-expired", None, &[]);
         play(sounds.expired);
         return Ok(());
     }
@@ -269,34 +336,51 @@ pub(crate) fn advance_round(
             },
         )?;
         round.position += motion.translation;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.velocity = motion.translation / delta.as_secs_f32();
+        }
+        if motion.collision_count > 0 {
+            round.wall_contacts = round.wall_contacts.saturating_add(1);
+            ReplayTrace::event(trace.as_deref_mut(), "wall-contact", None, &[]);
+        }
         round.moving = motion.translation.length_squared() > 0.0001;
         round.heading = movement.y.atan2(movement.x) - FRAC_PI_2;
-        round.wall_contacts = round
-            .wall_contacts
-            .saturating_add(u32::from(motion.collision_count > 0));
     }
 
     round.cooldown = round.cooldown.saturating_sub(delta);
     let position = round.position;
     let elapsed = round.elapsed.as_secs_f32();
     if round.cooldown.is_zero()
-        && arena.patrols.iter().any(|patrol| {
+        && let Some(patrol) = arena.patrols.iter().position(|patrol| {
             position.distance_squared(patrol.position(elapsed))
                 <= (patrol.radius() + arena.pilot.radius).powi(2)
         })
     {
         round.shields -= 1;
         round.cooldown = HIT_COOLDOWN;
+        ReplayTrace::event(
+            trace.as_deref_mut(),
+            "shield-hit",
+            Some(5 + patrol as u64),
+            &[i64::from(round.shields)],
+        );
         play(sounds.impact);
         if round.shields == 0 {
             round.status = RoundStatus::Failed(Failure::ShieldDepleted);
+            ReplayTrace::event(trace.as_deref_mut(), "shield-depleted", None, &[]);
             return Ok(());
         }
     }
 
-    for (collected, cell) in round.cells.iter_mut().zip(arena.cells) {
+    for (index, (collected, cell)) in round.cells.iter_mut().zip(arena.cells).enumerate() {
         if !*collected && position.distance_squared(cell.pose.translation) < cell.radius.powi(2) {
             *collected = true;
+            ReplayTrace::event(
+                trace.as_deref_mut(),
+                "cell-collected",
+                Some(2 + index as u64),
+                &[],
+            );
             play(sounds.pickup);
         }
     }
@@ -304,6 +388,7 @@ pub(crate) fn advance_round(
         && position.distance_squared(arena.gate.pose.translation) < arena.gate.radius.powi(2)
     {
         round.status = RoundStatus::Escaped;
+        ReplayTrace::event(trace.as_deref_mut(), "escaped", Some(8), &[]);
         play(sounds.escaped);
         if let Some(mut campaign) = campaign {
             campaign.clear(round.elapsed);

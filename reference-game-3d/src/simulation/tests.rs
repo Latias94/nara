@@ -18,7 +18,105 @@ use super::*;
 
 #[test]
 fn scripted_escape_records_and_replays() -> GameResult<()> {
-    verify_replay(&crate::test_support::cooked_room()?)
+    let (source, metadata) = cooked_replay_room()?;
+    replay::verify(&source, &metadata)
+}
+
+fn cooked_replay_room() -> GameResult<(RuntimeAssetSource, nara::input::replay::ReplayMetadata)> {
+    let archive = tempfile::NamedTempFile::new()?;
+    std::fs::write(archive.path(), crate::test_support::cooked_room_archive()?)?;
+    replay::open_archive(archive.path())
+}
+
+#[test]
+fn replay_tolerance_rejects_causal_and_physical_changes() -> GameResult<()> {
+    use nara::input::replay::{
+        ReplayDivergenceDetail, ReplayDivergenceKind, ReplayObservation, ReplayQuantityMismatch,
+        ReplayQuantityValue, run_headless_replay,
+    };
+    let (source, metadata) = cooked_replay_room()?;
+    let (baseline, _) = replay::record_route(&source, &metadata)?;
+    let (observed, _) = replay::play(replay::app(&source)?, &baseline, &metadata)?;
+    let rules = replay::tolerance();
+    assert_eq!(
+        baseline.metadata().physics_engine.as_deref(),
+        Some("rapier3d")
+    );
+    let causal: Vec<_> = baseline
+        .ticks()
+        .iter()
+        .flat_map(|tick| {
+            tick.sample
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| (event.kind.as_str(), event.actor, event.target))
+        })
+        .filter(|(kind, ..)| {
+            matches!(
+                *kind,
+                "cell-collected"
+                    | "pulse-fired"
+                    | "relay-hit"
+                    | "gate-released-by-relay"
+                    | "escaped"
+            )
+        })
+        .collect();
+    assert_eq!(
+        causal,
+        [
+            ("cell-collected", Some(PILOT), Some(CELL)),
+            ("pulse-fired", Some(PILOT), Some(RELAY_ROLE)),
+            ("relay-hit", Some(PULSE), Some(RELAY_ROLE)),
+            ("gate-released-by-relay", Some(RELAY_ROLE), Some(GATE)),
+            ("escaped", Some(PILOT), Some(EXIT)),
+        ]
+    );
+    let change = |event| {
+        run_headless_replay(&observed, observed.metadata().clone(), |entry| {
+            let mut sample = entry.sample.clone().unwrap();
+            if entry.tick == 155 && event {
+                let hit = sample
+                    .events
+                    .iter_mut()
+                    .find(|event| event.kind == "relay-hit")
+                    .unwrap();
+                hit.target = Some(100);
+            }
+            if entry.tick == 258 && !event {
+                let hinge = sample
+                    .quantities
+                    .iter_mut()
+                    .find(|quantity| quantity.name == "gate.hinge_position")
+                    .unwrap();
+                assert_eq!(hinge.unit, "m");
+                hinge.value = ReplayQuantityValue::Vec3([0.0; 3]);
+            }
+            Ok::<_, std::convert::Infallible>(ReplayObservation::new(entry.digest, sample))
+        })
+    };
+    let event = change(true)?;
+    for verification in [&nara::input::replay::ReplayVerification::BitExact, &rules] {
+        let divergence = baseline
+            .compare_with(&event, verification)
+            .divergence
+            .unwrap();
+        assert_eq!(divergence.tick, Some(155));
+        assert_eq!(divergence.kind, ReplayDivergenceKind::CausalEvent);
+    }
+    let quantity = change(false)?;
+    let divergence = baseline.compare_with(&quantity, &rules).divergence.unwrap();
+    assert_eq!(divergence.tick, Some(258));
+    assert!(matches!(
+        divergence.detail,
+        Some(ReplayDivergenceDetail::Quantity {
+            reason: ReplayQuantityMismatch::ToleranceExceeded,
+            ..
+        })
+    ));
+    Ok(())
 }
 
 fn test_app() -> GameResult<App> {

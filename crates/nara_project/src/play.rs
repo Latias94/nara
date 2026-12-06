@@ -22,12 +22,14 @@ use nara_core::dev_channel::{
     DEV_CHANNEL_ADDR_ENV, DevChannelFrame, DevChannelHost, DevControlCommand,
 };
 
+#[cfg(feature = "delivery")]
+pub(crate) use build::cargo_executable;
+#[cfg(any(feature = "delivery", feature = "replay"))]
+pub(crate) use build::program_path;
 pub use build::{
     BuildDiagnostic, BuildError, BuildEvent, BuildRequest, DiagnosticSpan, build,
     build_interruptible,
 };
-#[cfg(feature = "delivery")]
-pub(crate) use build::{cargo_executable, program_path};
 use output::LinePipe;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);

@@ -2,9 +2,9 @@
 use std::error::Error;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
-const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --editor-play <scene-path>]";
+const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json> | --editor-play <scene-path>]";
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "editor-play")))]
-const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir>]";
+const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json>]";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -19,7 +19,11 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut arguments = std::env::args_os().skip(1);
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if nara_reference_game::replay_probe::dispatch(&arguments)? {
+        return Ok(());
+    }
+    let mut arguments = arguments.into_iter();
     let argument = arguments.next();
     let option = argument.as_deref().and_then(std::ffi::OsStr::to_str);
     let operand = arguments.next();

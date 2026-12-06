@@ -13,6 +13,7 @@ resolver = "3"
 [features]
 default = ["desktop", "editor-play"]
 desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad"]
+replay-probe = ["desktop", "nara/serde"]
 editor-play = [
     "desktop",
     "dep:nara_asset",
@@ -28,7 +29,6 @@ editor-play = [
 ]
 
 [dependencies]
-blake3 = "1"
 bytemuck = "1"
 nara = { path = "..", default-features = false, features = [
     "3d",

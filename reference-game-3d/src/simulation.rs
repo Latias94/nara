@@ -13,7 +13,10 @@ use nara::{
         },
         schedule::IntoScheduleConfigs,
     },
-    input::{ActionBinding, ActionId, ActionMap, ActionMaps, KeyCode, replay::FixedInput},
+    input::{
+        ActionBinding, ActionId, ActionMap, ActionMaps, KeyCode,
+        replay::{FixedInput, ReplayCausalEvent},
+    },
     physics3d::{
         Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionEvent,
         CollisionGroups3d, Damping3d, ExternalForce3d, GravityScale3d, Joint3d, JointKind3d,
@@ -36,7 +39,6 @@ use nara::input::{ButtonTransitionPhase, InputEdge, InputEdgeKind, InputSeatId, 
 use nara::{
     DefaultPlugins,
     asset::{AssetAppExt, RuntimeAssetSource},
-    input::replay::FixedInputReplay,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
@@ -145,6 +147,32 @@ impl Run {
             vertical_speed: 0.0,
             held_buttons: [false; PRESS_ACTIONS.len()],
             pulse: None,
+        }
+    }
+}
+
+// Stable replay actor roles shared by the fixed simulation and its probe.
+const PILOT: u64 = 1;
+const CELL: u64 = 2;
+const GATE: u64 = 3;
+const RELAY_ROLE: u64 = 4;
+const EXIT: u64 = 5;
+const PULSE: u64 = 6;
+
+#[derive(Default, Resource)]
+struct ReplayTrace {
+    events: Vec<ReplayCausalEvent>,
+    velocity: Vec3,
+}
+
+impl ReplayTrace {
+    fn event(trace: Option<&mut Self>, kind: &str, actor: u64, target: Option<u64>) {
+        if let Some(trace) = trace {
+            trace.events.push(ReplayCausalEvent {
+                actor: Some(actor),
+                target,
+                ..ReplayCausalEvent::new(kind)
+            });
         }
     }
 }
@@ -418,7 +446,7 @@ fn physics_active(run: Res<Run>) -> bool {
 
 fn advance_run(
     mut commands: Commands,
-    (input, time): (Res<FixedInput>, Res<FixedTime>),
+    (input, time, mut trace): (Res<FixedInput>, Res<FixedTime>, Option<ResMut<ReplayTrace>>),
     (physics, controller, cell_rest): (
         Res<PhysicsWorld3d>,
         Res<PlayerController>,
@@ -432,6 +460,10 @@ fn advance_run(
     let Actors {
         player, gate, cell, ..
     } = run.actors;
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.events.clear();
+        trace.velocity = Vec3::ZERO;
+    }
     // A frame with no fixed tick clears its edges. The next tick still sees held actions.
     let [jump, fire, terminal, pause, restart] = std::array::from_fn(|index| {
         let action = PRESS_ACTIONS[index];
@@ -458,11 +490,14 @@ fn advance_run(
             held_buttons: run.held_buttons,
             ..Run::new(run.actors)
         };
+        ReplayTrace::event(trace.as_deref_mut(), "restart", PILOT, None);
         restarted.write(RunRestarted);
         return Ok(());
     }
     if pause && run.phase != Phase::Won {
         run.paused = !run.paused;
+        let event = if run.paused { "paused" } else { "resumed" };
+        ReplayTrace::event(trace.as_deref_mut(), event, PILOT, None);
     }
     if run.paused || run.phase == Phase::Won || physics.body_pose(player).is_none() {
         run.running = false;
@@ -472,6 +507,7 @@ fn advance_run(
         pulse.remaining = pulse.remaining.saturating_sub(time.delta());
         if pulse.remaining.is_zero() {
             retire_pulse(&mut commands, &mut run);
+            ReplayTrace::event(trace.as_deref_mut(), "pulse-expired", PULSE, None);
         }
     }
 
@@ -482,6 +518,7 @@ fn advance_run(
     let dt = time.delta().as_secs_f32();
     if run.grounded && jump {
         run.vertical_speed = JUMP_SPEED;
+        ReplayTrace::event(trace.as_deref_mut(), "jumped", PILOT, None);
     }
     run.vertical_speed -= GRAVITY * dt;
 
@@ -501,7 +538,14 @@ fn advance_run(
     if direction != Vec3::ZERO {
         transform.rotation = Quat::from_rotation_y((-direction.x).atan2(-direction.z));
     }
+    let was_grounded = run.grounded;
     run.grounded = movement.grounded && run.vertical_speed <= 0.0;
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.velocity = movement.translation / dt;
+    }
+    if run.grounded && !was_grounded {
+        ReplayTrace::event(trace.as_deref_mut(), "landed", PILOT, None);
+    }
     if run.grounded {
         run.vertical_speed = 0.0;
     }
@@ -510,12 +554,19 @@ fn advance_run(
     if run.phase == Phase::ChargeGate && terminal {
         let mut hinge = joints.get_mut(gate)?;
         release_gate(&mut commands, &mut run, &mut hinge);
+        ReplayTrace::event(
+            trace.as_deref_mut(),
+            "gate-released-by-terminal",
+            PILOT,
+            Some(GATE),
+        );
     } else if run.phase == Phase::ChargeGate && fire && run.pulse.is_none() {
         let muzzle = transform.translation + Vec3::Y * 0.20;
         let aim = RELAY_CENTER - muzzle;
         let direction = aim.try_normalize().unwrap_or(Vec3::NEG_Z);
         let start = muzzle + direction * (aim.length() * 0.5).min(0.38);
         fired.write(PulseFired(start));
+        ReplayTrace::event(trace.as_deref_mut(), "pulse-fired", PILOT, Some(RELAY_ROLE));
         let entity = commands
             .spawn((
                 Pulse,
@@ -566,6 +617,7 @@ fn started(a: Entity, b: Entity) -> CollisionEvent {
 fn resolve_collisions(
     mut commands: Commands,
     mut collisions: MessageReader<CollisionEvent>,
+    mut trace: Option<ResMut<ReplayTrace>>,
     mut run: ResMut<Run>,
     mut joints: Query<&mut Joint3d>,
 ) -> Result<(), BevyError> {
@@ -588,6 +640,7 @@ fn resolve_collisions(
                     .remove::<Collider3d>()
                     .insert(Visibility::Hidden);
                 run.phase = Phase::ChargeGate;
+                ReplayTrace::event(trace.as_deref_mut(), "cell-collected", PILOT, Some(CELL));
             }
             Phase::ChargeGate
                 if run
@@ -595,10 +648,18 @@ fn resolve_collisions(
                     .is_some_and(|pulse| event == started(pulse.entity, relay)) =>
             {
                 let mut hinge = joints.get_mut(gate)?;
+                ReplayTrace::event(trace.as_deref_mut(), "relay-hit", PULSE, Some(RELAY_ROLE));
                 release_gate(&mut commands, &mut run, &mut hinge);
+                ReplayTrace::event(
+                    trace.as_deref_mut(),
+                    "gate-released-by-relay",
+                    RELAY_ROLE,
+                    Some(GATE),
+                );
             }
             Phase::Escape if event == started(player, exit) => {
                 run.phase = Phase::Won;
+                ReplayTrace::event(trace.as_deref_mut(), "escaped", PILOT, Some(EXIT));
                 run.running = false;
             }
             _ => {}
@@ -618,96 +679,7 @@ pub(crate) const fn key_edge(key: KeyCode, phase: ButtonTransitionPhase) -> Inpu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_replay(source: &RuntimeAssetSource) -> GameResult<()> {
-    let mut record = headless_app(source)?;
-    record
-        .world_mut()?
-        .resource_mut::<FixedInputReplay>()
-        .start_recording(digest);
-    prove_route(&mut record)?;
-    let log = record
-        .world_mut()?
-        .resource_mut::<FixedInputReplay>()
-        .finish_recording()
-        .ok_or("Relay Vault did not record its fixed input")?;
-    // Pin gameplay checkpoints independently of the recorded digests. Position permits
-    // small floating-point differences across supported physics builds.
-    let checkpoints = [
-        (51, Phase::FindCell, Vec3::new(0.0, 0.851, 2.920), Vec3::X),
-        (70, Phase::FindCell, Vec3::new(0.0, 1.632, 1.737), Vec3::X),
-        (
-            135,
-            Phase::ChargeGate,
-            Vec3::new(0.0, 0.851, -1.794),
-            Vec3::X,
-        ),
-        (155, Phase::Escape, Vec3::new(0.0, 0.850, -0.444), Vec3::X),
-        (
-            258,
-            Phase::Escape,
-            Vec3::new(0.0, 0.851, -0.444),
-            Vec3::NEG_Z,
-        ),
-        (348, Phase::Won, Vec3::new(0.0, 0.851, -4.917), Vec3::NEG_Z),
-    ];
-    let ticks = checkpoints[checkpoints.len() - 1].0;
-    require(
-        &record,
-        log.ticks().len() == ticks,
-        "the fixed input route changed length",
-    )?;
-    let expected = digest(record.world());
-    record
-        .finish()
-        .map_err(|_| "could not retire the recording app")?;
-
-    let mut playback = headless_app(source)?;
-    playback
-        .world_mut()?
-        .resource_mut::<FixedInputReplay>()
-        .start_playback(log, digest)?;
-    let mut previous = 0;
-    for (tick, phase, position, gate_axis) in checkpoints {
-        step(&mut playback, tick - previous)?;
-        let run = playback.world().resource::<Run>();
-        let player = pose(&playback, run.actors.player)?.translation;
-        let gate = pose(&playback, run.actors.gate)?.rotation * Vec3::X;
-        // The native solvers can settle on adjacent positions at the exit sensor.
-        let position_tolerance = if phase == Phase::Won {
-            Vec3::new(0.02, 0.02, 0.04)
-        } else {
-            Vec3::splat(0.02)
-        };
-        if run.phase != phase
-            || !(player - position).abs().cmple(position_tolerance).all()
-            || !gate.abs_diff_eq(gate_axis, 0.01)
-        {
-            return Err(format!(
-                "Relay Vault replay diverged at tick {tick}. Expected {phase:?} at {position:?} \
-                 with gate axis {gate_axis:?}, got {:?} at {player:?} with gate axis {gate:?}",
-                run.phase,
-            )
-            .into());
-        }
-        previous = tick;
-    }
-    let replay = playback.world().resource::<FixedInputReplay>();
-    require(
-        &playback,
-        replay.playback_progress() == Some((ticks, ticks))
-            && replay.error().is_none()
-            && playback.world().resource::<Run>().phase == Phase::Won
-            && digest(playback.world()) == expected,
-        "playback did not reproduce the escape",
-    )?;
-    playback
-        .finish()
-        .map_err(|_| "could not retire the playback app")?;
-    println!(
-        "Relay Vault replay verified {ticks} fixed ticks, including the CCD relay and hinged gate"
-    );
-    Ok(())
-}
+pub(crate) mod replay;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn headless_app(source: &RuntimeAssetSource) -> GameResult<App> {
@@ -884,59 +856,6 @@ fn require(app: &App, condition: bool, message: &str) -> GameResult<()> {
         run.phase
     )
     .into())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn digest(world: &World) -> [u8; 32] {
-    let run = world.resource::<Run>();
-    let actors = run.actors;
-    let mut hash = blake3::Hasher::new();
-    hash.update(&[
-        run.phase as u8,
-        u8::from(run.grounded),
-        u8::from(run.running),
-        u8::from(run.paused),
-    ]);
-    hash.update(&run.held_buttons.map(u8::from));
-    hash.update(&run.vertical_speed.to_le_bytes());
-    hash.update(
-        &run.pulse
-            .map_or(0, |pulse| pulse.remaining.as_nanos())
-            .to_le_bytes(),
-    );
-    for entity in [
-        actors.player,
-        actors.gate,
-        actors.cell,
-        actors.relay,
-        actors.exit,
-    ]
-    .into_iter()
-    .chain(run.pulse.map(|pulse| pulse.entity))
-    {
-        let pose = world
-            .get::<Transform3d>(entity)
-            .expect("each run actor has a pose");
-        for value in pose
-            .translation
-            .to_array()
-            .into_iter()
-            .chain(pose.rotation.to_array())
-        {
-            hash.update(&value.to_le_bytes());
-        }
-        if let Some(velocity) = world.get::<Velocity3d>(entity) {
-            for value in velocity
-                .linear
-                .to_array()
-                .into_iter()
-                .chain(velocity.angular.to_array())
-            {
-                hash.update(&value.to_le_bytes());
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

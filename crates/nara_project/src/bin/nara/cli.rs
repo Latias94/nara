@@ -50,8 +50,14 @@ Usage:
   nara inspect <project> [--scene <path|uuid> | --asset <path|uuid>] [--json]
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
-  nara replay compare <expected.json> <actual.json> [--json]
-  nara replay <project> --trusted --log <expected.json> [--bin <name>] [--features <list>] [--release] [--json] [-- <game args>]
+  nara replay compare <expected.json> <actual.json> [replay options] [--json]
+  nara replay run <project> --trusted --log <expected.json> [--bin <name>] [--features <list>] [--release] [replay options] [--json] [-- <game args>]
+  nara replay run <project> --trusted --log <expected.json> --wasm <module.wasm> [replay options] [--json]
+    Wasm requires Node.js and wasm-bindgen matching the module's build.
+    --tier bit-exact|tolerance (default bit-exact)
+    --tolerance name=eps or name[unit]=eps (repeatable), --default-tolerance eps
+    --event-tick-window ticks (default 0)
+    Wasm runs with Node.js on PATH and requires the nara_replay guest ABI.
 
 New creates a 2D starter by default.
 Check validates project manifests, discovers missing sidecars, and reports model remap diagnostics.
@@ -198,8 +204,9 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::ReplayCompare {
             expected,
             actual,
+            verification,
             json,
-        } => return show_replay(&compare_logs(&expected, &actual), json),
+        } => return show_replay(&compare_logs(&expected, &actual, &verification), json),
         Command::Replay {
             project,
             log,

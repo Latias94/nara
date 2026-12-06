@@ -80,8 +80,7 @@ pub mod headless;
     feature = "simulation",
     any(
         feature = "source",
-        all(feature = "desktop", not(target_arch = "wasm32")),
-        test
+        all(feature = "desktop", not(target_arch = "wasm32"))
     )
 ))]
 mod route;
@@ -92,6 +91,9 @@ mod route;
 mod scene_roles;
 #[cfg(all(feature = "simulation", any(feature = "source", feature = "desktop")))]
 mod simulation;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "desktop"))]
+pub mod replay_probe;
 
 #[cfg(feature = "schema")]
 pub use scene_roles::register_game_schema;
