@@ -39,7 +39,9 @@ impl Material3dShaderAsset {
     /// Encodes NM3S v1 with little-endian scalars and a BLAKE3 digest over the whole record.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Material3dShaderAssetError> {
         let shader = self.compiled();
-        validate_parameters(shader)?;
+        if shader.generated_parameters && shader.parameter_layout().is_none() {
+            return Err(Material3dShaderAssetError::Format);
+        }
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
@@ -159,7 +161,6 @@ impl Material3dShaderAsset {
             return Err(Error::Metadata);
         }
         let compiled = compile_material_3d(authored, generated, options)?;
-        validate_parameters(&compiled)?;
         if compiled.source() != source
             || compiled.authored_offset != authored_offset
             || compiled.hooks() != hooks
@@ -191,27 +192,10 @@ pub enum Material3dShaderAssetError {
     Utf8(#[from] str::Utf8Error),
     #[error("invalid NM3S parameter layout: {0}")]
     Parameters(#[from] MaterialDeclarationError),
-    #[error(
-        "NM3S material_parameters must reflect into a bounded scalar/vector MaterialParameterLayout"
-    )]
-    UnsupportedParameters,
     #[error(transparent)]
     Shader(#[from] Material3dShaderError),
     #[error("load material shaders from a cooked archive or a project import mount")]
     SourceUnsupported,
-}
-
-fn validate_parameters(shader: &CompiledMaterial3d) -> Result<(), Material3dShaderAssetError> {
-    if shader.parameter_layout().is_none()
-        && shader
-            .resource_layout()
-            .bindings()
-            .iter()
-            .any(|binding| matches!(binding.kind, Material3dBindingKind::Uniform { .. }))
-    {
-        return Err(Material3dShaderAssetError::UnsupportedParameters);
-    }
-    Ok(())
 }
 
 /// Loads validated NM3S products in the asset runtime.

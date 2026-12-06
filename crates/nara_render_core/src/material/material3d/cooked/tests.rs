@@ -91,16 +91,44 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
 }
 
 #[test]
-fn cooked_uniform_requires_a_reflectable_parameter_layout() {
-    let source = format!(
-        "struct MaterialParameters {{ matrix: mat4x4f }};\n\
-        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n{LIGHTING}"
+fn round_trips_raw_matrix_uniform_and_revalidates_binding_metadata() {
+    let shader = material(
+        "
+        struct MaterialParameters { matrix: mat4x4f }
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return (material_parameters.matrix * vec4f(input.shaded_color, 1.0)).xyz;
+        }
+    ",
     );
-    let shader = material(&source);
     assert!(shader.compiled().parameter_layout().is_none());
+    let bytes = shader.encode_cooked().unwrap();
+    let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(cooked.encode_cooked().unwrap(), bytes);
+    assert!(cooked.compiled().parameter_layout().is_none());
+    assert_eq!(
+        cooked.compiled().resource_layout().bindings(),
+        [Material3dBinding {
+            binding: 0,
+            kind: Material3dBindingKind::Uniform { min_size: 64 }
+        },]
+    );
+
+    let mut generated = bytes[..bytes.len() - DIGEST_BYTES].to_vec();
+    generated[FLAGS_OFFSET] |= GENERATED_PARAMETERS;
+    sign(&mut generated);
     assert!(matches!(
-        shader.encode_cooked(),
-        Err(Material3dShaderAssetError::UnsupportedParameters)
+        Material3dShaderAsset::from_cooked(&generated),
+        Err(Material3dShaderAssetError::Format)
+    ));
+
+    let mut wrong_size = bytes[..bytes.len() - DIGEST_BYTES].to_vec();
+    let size_offset = PARAMETER_COUNT_OFFSET + 1 + 1 + 4 + 1;
+    wrong_size[size_offset..size_offset + 8].copy_from_slice(&16u64.to_le_bytes());
+    sign(&mut wrong_size);
+    assert!(matches!(
+        Material3dShaderAsset::from_cooked(&wrong_size),
+        Err(Material3dShaderAssetError::Metadata)
     ));
 }
 

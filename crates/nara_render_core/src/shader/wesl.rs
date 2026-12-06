@@ -16,7 +16,7 @@ use wesl::{
     sourcemap::{BasicSourceMap, SourceMap, SourceMapper},
     syntax::{
         Attribute, Expression, ExpressionNode, GlobalDeclaration, ImportContent, ModulePath,
-        PathOrigin, Statement, StatementNode, TranslationUnit, Visibility,
+        PathOrigin, Statement, TranslationUnit, Visibility,
     },
 };
 
@@ -88,7 +88,7 @@ struct DeclarationLocation {
     wgsl: Range<usize>,
     module: ModulePath,
     offset: usize,
-    call_offsets: Vec<usize>,
+    operation_offsets: Vec<usize>,
 }
 
 impl LoweredWesl {
@@ -127,7 +127,7 @@ impl LoweredWesl {
         wgsl::validate(module, source, |offset| self.location(offset, hook_offset))
     }
 
-    fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
+    pub(crate) fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
         let offset = offset.checked_sub(hook_offset)?;
         let original = self
             .mappings
@@ -136,7 +136,7 @@ impl LoweredWesl {
         let source = self.source_map.source(&original.module)?;
         let path = self.source_map.display_name(&original.module)?;
         let original_offset = self
-            .call_offset(original, offset)
+            .operation_offset(original, offset)
             .unwrap_or(original.offset);
         if !source.is_char_boundary(original_offset) {
             return None;
@@ -150,27 +150,27 @@ impl LoweredWesl {
     }
 
     /// WESL's printer reformats declarations. Reparse the affected declaration on
-    /// demand and match its calls in source order to the same post-condcomp AST.
-    fn call_offset(&self, original: &DeclarationLocation, offset: usize) -> Option<usize> {
-        if original.call_offsets.is_empty() {
+    /// demand and match its operations in source order to the same post-condcomp AST.
+    fn operation_offset(&self, original: &DeclarationLocation, offset: usize) -> Option<usize> {
+        if original.operation_offsets.is_empty() {
             return None;
         }
         let declaration = self.wgsl[original.wgsl.clone()].parse().ok()?;
-        let calls = call_spans(&declaration);
-        if calls.len() != original.call_offsets.len() {
+        let calls = operation_spans(&declaration);
+        if calls.len() != original.operation_offsets.len() {
             return None;
         }
         let offset = offset - original.wgsl.start;
         calls
             .iter()
-            .zip(&original.call_offsets)
+            .zip(&original.operation_offsets)
             .filter(|(span, _)| span.contains(&offset))
             .min_by_key(|(span, _)| span.len())
             .map(|(_, &offset)| offset)
     }
 }
 
-fn call_spans(declaration: &GlobalDeclaration) -> Vec<Range<usize>> {
+fn operation_spans(declaration: &GlobalDeclaration) -> Vec<Range<usize>> {
     fn expression_calls(expression: &ExpressionNode, spans: &mut Vec<Range<usize>>) {
         match expression.node() {
             Expression::FunctionCall(call) => {
@@ -194,22 +194,18 @@ fn call_spans(declaration: &GlobalDeclaration) -> Vec<Range<usize>> {
         }
     }
 
-    fn statement_calls(statement: &StatementNode, spans: &mut Vec<Range<usize>>) {
-        if matches!(statement.node(), Statement::FunctionCall(_)) {
-            spans.push(statement.span().range());
-        }
-        for child in Visit::<StatementNode>::visit(statement.node()) {
-            statement_calls(child, spans);
-        }
-    }
-
     let mut spans = Vec::new();
     for expression in Visit::<ExpressionNode>::visit(declaration) {
         expression_calls(expression, &mut spans);
     }
-    for statement in Visit::<StatementNode>::visit(declaration) {
-        statement_calls(statement, &mut spans);
-    }
+    lowering::visit_statements(declaration, |statement| {
+        if matches!(
+            statement.node(),
+            Statement::FunctionCall(_) | Statement::Discard(_)
+        ) {
+            spans.push(statement.span().range());
+        }
+    });
     spans.sort_unstable_by_key(|span| span.start);
     spans
 }
@@ -393,7 +389,7 @@ fn lower<'reader>(
             message: wgsl::bounded_diagnostic(diagnostic.colored(false).to_string()),
         }
     })?;
-    let mut call_offsets: HashMap<_, _> = lowered
+    let mut operation_offsets: HashMap<_, _> = lowered
         .syntax
         .global_declarations
         .iter()
@@ -401,7 +397,7 @@ fn lower<'reader>(
             let GlobalDeclaration::Function(function) = declaration.node() else {
                 return None;
             };
-            let offsets = call_spans(declaration)
+            let offsets = operation_spans(declaration)
                 .into_iter()
                 .map(|span| span.start)
                 .collect();
@@ -417,7 +413,7 @@ fn lower<'reader>(
                 wgsl,
                 module: module.clone(),
                 offset,
-                call_offsets: call_offsets.remove(name.as_str()).unwrap_or_default(),
+                operation_offsets: operation_offsets.remove(name.as_str()).unwrap_or_default(),
             });
         }
     });

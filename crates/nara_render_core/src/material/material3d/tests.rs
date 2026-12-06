@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use naga::{AddressSpace, Binding, BuiltIn, ImageClass, TypeInner};
 
 use super::*;
-use crate::material::{MaterialParameterKind, MaterialUniformField};
+use crate::material::{MaterialParameterKind, MaterialUniformField, shader::validate_wgsl};
 use crate::shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
 
 const VERTEX: &str = "
@@ -82,6 +82,31 @@ fn requires_a_recognized_hook_and_ignores_names_in_comments() {
 }
 
 #[test]
+fn lighting_only_material_cannot_shadow_stock_mask_sampling() {
+    let options = Material3dOptions {
+        tier: MaterialLayoutTier::UnlitCustom,
+        ..Default::default()
+    };
+    for (name, declaration) in [
+        (
+            "textureSample",
+            "fn textureSample(image: texture_2d<f32>, filter_sampler: sampler, uv: vec2f) -> vec4f { return vec4f(0.0); }",
+        ),
+        ("base_image", "var<private> base_image: f32;"),
+        ("vec3f", "alias vec3f = vec3<f32>;"),
+    ] {
+        let source = format!("\n{declaration}\n{LIGHTING}");
+        let error = compile_material_3d(&source, None, options).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("reserved") && message.contains(name),
+            "{message}"
+        );
+        assert!(message.contains("WGSL line 2, column "), "{message}");
+    }
+}
+
+#[test]
 fn rejects_authored_discard_even_in_unused_or_transitive_helpers() {
     let helper = "
 fn reject(uv: vec2f) -> vec3f {
@@ -95,7 +120,7 @@ fn reject(uv: vec2f) -> vec3f {
         VERTEX.replace("return VertexDisplaceOutput", "if input.uv0.x > 0.5 { discard; }\nreturn VertexDisplaceOutput"),
         LIGHTING.replace("return input.shaded_color", "clip_lod(Varyings(vec4f(0.0), vec3f(0.0), vec3f(0.0), vec4f(0.0), vec2f(0.0), vec2f(0.0), vec4f(0.0), 0u));\nreturn input.shaded_color"),
     ] {
-        assert!(matches!(material(&source), Err(Material3dShaderError::FragmentDiscard)));
+        assert!(matches!(material(&source), Err(Material3dShaderError::FragmentDiscard { .. })));
     }
 }
 
@@ -253,7 +278,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
                 .replace("textureSampleLevel", "textureSampleGrad")
                 .replace("material_parameters.amount", "1.0")
         ),
-        Err(Material3dShaderError::VertexSampling)
+        Err(Material3dShaderError::VertexSampling { .. })
     ));
 }
 
@@ -341,23 +366,56 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
         })
     ));
     let reads_scene_color = SURFACE.replace(
-        "input.base_color.rgb",
-        "textureSampleLevel(scene_color_image, scene_color_sampler, input.uv0, 0.0).rgb",
+        "input.uv0.x",
+        "textureLoad(scene_color_image, vec2i(0), 0).a",
     );
+    assert!(matches!(
+        compile_material_3d(&reads_scene_color, None, options),
+        Err(Material3dShaderError::HookResource {
+            hook: "surface_override",
+            binding: 2,
+            ..
+        })
+    ));
+    let uses_scene_color_sampler = SURFACE.replace(
+        "input.uv0.x",
+        "textureSampleLevel(base_image, scene_color_sampler, input.uv0, 0.0).a",
+    );
+    assert!(matches!(
+        compile_material_3d(&uses_scene_color_sampler, None, options),
+        Err(Material3dShaderError::HookResource {
+            hook: "surface_override",
+            binding: 3,
+            ..
+        })
+    ));
     let lighting = LIGHTING.replace(
         "input.shaded_color * vec3f(0.5)",
         "textureSampleLevel(scene_color_image, scene_color_sampler, clamp_scene_color_uv(input.screen_uv), 0.0).rgb
             + lights[0u].radiance + view.ambient.rgb + ibl_sky(input.world_normal)",
     );
     for tier in [MaterialLayoutTier::FullPbr, MaterialLayoutTier::LeanPbr] {
-        compile_material_3d(
-            &format!("{reads_scene_color}{lighting}"),
-            None,
-            Material3dOptions { tier, ..options },
-        )
-        .unwrap();
+        compile_material_3d(&lighting, None, Material3dOptions { tier, ..options }).unwrap();
     }
     assert!(material(&lighting).is_err());
+}
+
+#[test]
+fn material_hooks_require_error_level_derivative_uniformity() {
+    let divergent = LIGHTING.replace(
+        "return input.shaded_color",
+        "if input.uv0.x > 0.0 { return vec3f(dpdx(input.uv0.x)); }\n    return input.shaded_color",
+    );
+    for severity in ["off", "info", "warning"] {
+        let source = format!("@diagnostic({severity}, derivative_uniformity){divergent}");
+        let error = material(&source).unwrap_err();
+        assert!(
+            error.to_string().contains("derivative_uniformity"),
+            "{error}"
+        );
+    }
+    let source = format!("@diagnostic(error, derivative_uniformity){LIGHTING}");
+    material(&source).unwrap();
 }
 
 #[test]
@@ -577,4 +635,183 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             "{error}"
         );
     }
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn wesl_reflects_imported_parameter_types_and_storage_bindings() {
+    const ENTRY: &str = "shaders/custom.3d.wesl";
+    const LIBRARY: &str = "shaders/parameters.wesl";
+    let source = "
+import super::parameters::{MaterialParameters, material_storage};
+@group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return input.shaded_color * material_parameters.tint + material_storage[0].xyz;
+}";
+    let compiled = compile_material_3d_wesl(
+        WeslSource::new(ENTRY, source),
+        None,
+        Default::default(),
+        |path, _| {
+            assert_eq!(path, LIBRARY);
+            Ok("struct MaterialParameters { tint: vec3f }
+                @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;"
+                .to_owned())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        compiled.resource_layout().bindings(),
+        [
+            Material3dBinding {
+                binding: 0,
+                kind: Material3dBindingKind::Uniform { min_size: 16 }
+            },
+            Material3dBinding {
+                binding: 1,
+                kind: Material3dBindingKind::Storage { min_size: 16 }
+            },
+        ]
+    );
+    assert_eq!(
+        compiled.parameter_layout().unwrap().fields()[0].name(),
+        "tint"
+    );
+    let asset = Material3dShaderAsset::from_compiled(compiled);
+    Material3dShaderAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap();
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn wesl_reports_the_imported_discard_and_vertex_sample_sites() {
+    const IMPORT: &str = "import super::helper::read_hook;\n";
+    for (hook, helper, location, reason) in [
+        (
+            LIGHTING.replace("input.shaded_color * vec3f(0.5)", "read_hook(input.uv0)"),
+            "fn read_hook(uv: vec2f) -> vec3f {\n    if uv.x > 0.0 {\n        discard;\n    }\n    return vec3f(uv, 1.0);\n}",
+            "shaders/helper.wesl:3:9",
+            "cannot discard",
+        ),
+        (
+            VERTEX.replace("vec3f(0.0, 0.5, 0.0)", "read_hook(input.uv0)"),
+            "@group(3) @binding(4) var image: texture_2d<f32>;\n@group(3) @binding(5) var filter_sampler: sampler;\nfn read_hook(uv: vec2f) -> vec3f {\n    return textureSample(image, filter_sampler, uv).xyz;\n}",
+            "shaders/helper.wesl:4:12",
+            "textureSampleLevel or textureLoad",
+        ),
+    ] {
+        let source = format!("{IMPORT}{hook}");
+        let error = compile_material_3d_wesl(
+            WeslSource::new("shaders/custom.3d.wesl", &source),
+            None,
+            Default::default(),
+            |path, _| {
+                assert_eq!(path, "shaders/helper.wesl");
+                Ok(helper.to_owned())
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(location) && message.contains(reason),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn coverage_clamps_finite_values_and_replaces_non_finite_values() {
+    use std::{sync::mpsc, time::Duration};
+    use wgpu::util::DeviceExt as _;
+
+    let gpu = crate::gpu::GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let device = gpu.device();
+    let adapter = gpu.adapter().get_info();
+    println!(
+        "Coverage readback on {:?} ({})",
+        adapter.backend, adapter.name
+    );
+    let probe = r"
+        @group(0) @binding(31) var<storage, read_write> samples: array<vec4u>;
+        @compute @workgroup_size(1)
+        fn coverage_probe(@builtin(global_invocation_id) id: vec3u) {
+            let value = bitcast<f32>(samples[id.x].x);
+            samples[id.x].y = bitcast<u32>(coverage_value(value, 0.0));
+            samples[id.x].z = bitcast<u32>(coverage_value(value, 1.0));
+        }
+    ";
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("coverage clamp probe"),
+        source: wgpu::ShaderSource::Wgsl(format!("{PBR_FALLBACK_UNLIT}\n{probe}").into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("coverage_probe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let cases = [
+        (0x7fc0_0001, 0.0f32, 1.0f32), // NaN with a payload
+        (0xff80_0001, 0.0, 1.0),       // negative NaN
+        (f32::INFINITY.to_bits(), 0.0, 1.0),
+        (f32::NEG_INFINITY.to_bits(), 0.0, 1.0),
+        ((-0.5f32).to_bits(), 0.0, 0.0),
+        (0.5f32.to_bits(), 0.5, 0.5),
+        (1.5f32.to_bits(), 1.0, 1.0),
+    ];
+    let samples = cases.map(|(bits, _, _)| [bits, 0, 0, 0]);
+    let values = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&samples),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: values.size(),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 31,
+            resource: values.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(cases.len() as u32, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&values, 0, &readback, 0, Some(values.size()));
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        sender.send(result).unwrap()
+    });
+    let timeout = Duration::from_secs(10);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(timeout),
+        })
+        .unwrap();
+    receiver.recv_timeout(timeout).unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let actual = bytemuck::cast_slice::<_, [u32; 4]>(&mapped);
+    assert_eq!(
+        actual,
+        &cases.map(|(bits, alpha, cutoff)| [bits, alpha.to_bits(), cutoff.to_bits(), 0])
+    );
 }

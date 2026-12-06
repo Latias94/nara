@@ -2,23 +2,23 @@
 
 use std::{fmt, sync::LazyLock};
 
-use naga::valid::ModuleInfo;
 use naga::{
-    Block, Function, Handle, Module, Scalar, ShaderStage, Statement, TypeInner, VectorSize,
+    Block, Function, Handle, Module, Scalar, ShaderStage, Span, Statement, TypeInner, VectorSize,
+    diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
 };
 
 use crate::shader::builtin::{
-    PBR_FALLBACK_FULL, PBR_MATERIAL_DEFAULT_HOOKS, PBR_MATERIAL_FULL, PBR_MATERIAL_LEAN,
-    PBR_MATERIAL_UNLIT,
+    PBR_FALLBACK_FULL, PBR_MATERIAL_DEFAULT_HOOKS, PBR_MATERIAL_FULL,
+    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
+    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES,
 };
+use crate::shader::wgsl;
 #[cfg(feature = "shader-wesl")]
 use crate::shader::{LoweredWesl, WeslError, WeslSource, lower_wesl};
 
 use super::{
     MaterialParameterLayout,
-    shader::{
-        SourceByteCount, has_exact_entry_points, parse_wgsl, validate_wgsl, write_parameter_uniform,
-    },
+    shader::{SourceByteCount, has_exact_entry_points, parse_wgsl, write_parameter_uniform},
 };
 
 mod bindings;
@@ -79,6 +79,14 @@ impl MaterialLayoutTier {
             Self::UnlitCustom => PBR_MATERIAL_UNLIT,
         }
     }
+
+    const fn reserved_names(self) -> &'static [&'static str] {
+        match self {
+            Self::FullPbr => PBR_MATERIAL_FULL_RESERVED_NAMES,
+            Self::LeanPbr => PBR_MATERIAL_LEAN_RESERVED_NAMES,
+            Self::UnlitCustom => PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+        }
+    }
 }
 
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
@@ -100,9 +108,7 @@ pub struct Material3dOptions {
     pub tier: MaterialLayoutTier,
     /// Finite nonnegative world-space expansion of the mesh's culling bounds.
     pub vertex_bounds_padding: f32,
-    /// Reserves group 3 bindings 2 and 3 for a fragment-only opaque scene snapshot.
-    /// The camera color and outline passes sample the snapshot. Shadow coverage runs before
-    /// the camera's opaque pass and sees a white texel in this slot.
+    /// Reserves group 3 bindings 2 and 3 for `lighting_custom` to sample the opaque scene.
     pub uses_scene_color: bool,
 }
 
@@ -190,8 +196,12 @@ pub enum Material3dShaderError {
         "the material extension must keep the stock entry points, declare resources in group 3, and omit pipeline overrides"
     )]
     Interface,
-    #[error("material hooks and their helpers must preserve fragment coverage and cannot discard")]
-    FragmentDiscard,
+    #[error(
+        "material hooks and their helpers must preserve fragment coverage and cannot discard at {location}"
+    )]
+    FragmentDiscard { location: String },
+    #[error("'{name}' is reserved by the stock material shader at {location}")]
+    ReservedName { name: String, location: String },
     #[error("{0}")]
     Invalid(String),
     #[error("vertex_bounds_padding must be finite and nonnegative")]
@@ -217,9 +227,9 @@ pub enum Material3dShaderError {
         binding: u32,
     },
     #[error(
-        "vertex_displace and its helpers must use textureSampleLevel or textureLoad to read images"
+        "vertex_displace and its helpers must use textureSampleLevel or textureLoad to read images at {location}"
     )]
-    VertexSampling,
+    VertexSampling { location: String },
 }
 
 /// Compiles an authored WGSL material against the stock mesh and coverage passes.
@@ -228,22 +238,19 @@ pub enum Material3dShaderError {
 /// shadow passes. Its `instance_index` identifies the same draw across those passes.
 /// It can read shared vertex geometry and custom group 3 bindings with vertex visibility.
 /// `surface_override` shares its inputs and alpha threshold across color and coverage passes
-/// and can read shared draw and surface buffers, stock material maps, and group 3.
-/// `lighting_custom` can also access the main pass's view and lighting resources. Its
-/// `screen_uv` is normalized to the attachment. Use `clamp_scene_color_uv` after applying any
-/// UV offset.
+/// and can read shared draw and surface buffers, stock material maps, and custom bindings.
+/// Finite alpha and cutoff values are clamped to `[0, 1]`. Non-finite values use alpha `0`
+/// and cutoff `1` in every pass.
+/// `lighting_custom` can also access the main pass's view and lighting resources, including
+/// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
+/// to the attachment. Use `clamp_scene_color_uv` after applying any UV offset.
+/// Hook shaders require error-level `derivative_uniformity` diagnostics.
 pub fn compile_material_3d(
     source: &str,
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
 ) -> Result<CompiledMaterial3d, Material3dShaderError> {
-    compile(
-        source,
-        layout,
-        options,
-        |assembled, _| parse_wgsl(assembled),
-        |module, assembled, _| validate_wgsl(module, assembled),
-    )
+    compile(source, layout, options, |_| None)
 }
 
 /// Lowers WESL, resolves imports, and compiles the material with authored locations in diagnostics.
@@ -273,21 +280,16 @@ pub fn compile_material_3d_lowered(
             "material hooks cannot add module-wide shader directives".to_owned(),
         ));
     }
-    compile(
-        lowered.wgsl(),
-        layout,
-        options,
-        |assembled, offset| lowered.parse_assembled(assembled, offset),
-        |module, assembled, offset| lowered.validate_assembled(module, assembled, offset),
-    )
+    compile(lowered.wgsl(), layout, options, |offset| {
+        lowered.location(offset, 0)
+    })
 }
 
 fn compile(
     authored: &str,
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
-    parse: impl FnOnce(&str, usize) -> Result<Module, String>,
-    validate: impl FnOnce(&Module, &str, usize) -> Result<ModuleInfo, String>,
+    origin: impl Fn(usize) -> Option<String>,
 ) -> Result<CompiledMaterial3d, Material3dShaderError> {
     if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
         return Err(Material3dShaderError::InvalidVertexBoundsPadding);
@@ -295,7 +297,24 @@ fn compile(
     if authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES {
         return Err(Material3dShaderError::TooLarge);
     }
-    let hooks = tokens::authored_hooks(authored);
+    let authored_location = |offset: usize| {
+        origin(offset).unwrap_or_else(|| {
+            let offset = offset as u32;
+            wgsl_location(authored, Span::new(offset, offset))
+        })
+    };
+    let mut hooks = Material3dHooks::default();
+    for (declaration, name, offset) in tokens::declarations(authored) {
+        if options.tier.reserved_names().binary_search(&name).is_ok() {
+            return Err(Material3dShaderError::ReservedName {
+                name: name.to_owned(),
+                location: authored_location(offset),
+            });
+        }
+        if declaration == "fn" {
+            hooks.record(name);
+        }
+    }
     let base = options.tier.shader_base();
     let mut count =
         SourceByteCount::new(base.len() + authored.len() + MAX_MATERIAL_3D_SOURCE_BYTES);
@@ -320,12 +339,30 @@ fn compile(
     .map_err(|_| Material3dShaderError::TooLarge)?;
 
     let offset = source.len() - authored.len();
-    let module = parse(&source, offset).map_err(Material3dShaderError::Invalid)?;
+    let assembled_origin = |position: usize| origin(position.checked_sub(offset)?);
+    let location = |span: Span| {
+        span.to_range()
+            .and_then(|range| range.start.checked_sub(offset))
+            .map_or_else(|| wgsl_location(&source, span), &authored_location)
+    };
+    let module = wgsl::parse(&source, assembled_origin).map_err(Material3dShaderError::Invalid)?;
     let expected = MATERIAL_ENTRY_POINTS
         .as_ref()
         .map_err(|error| Material3dShaderError::Invalid(error.clone()))?;
     if !has_exact_entry_points(&module, expected) || !module.overrides.is_empty() {
         return Err(Material3dShaderError::Interface);
+    }
+    let derivative_uniformity =
+        FilterableTriggeringRule::Standard(StandardFilterableTriggeringRule::DerivativeUniformity);
+    for (handle, filter) in module.diagnostic_filters.iter() {
+        if filter.inner.triggering_rule == derivative_uniformity
+            && filter.inner.new_severity != Severity::Error
+        {
+            return Err(Material3dShaderError::Invalid(format!(
+                "material hooks require error-level derivative_uniformity at {}",
+                location(module.diagnostic_filters.get_span(handle))
+            )));
+        }
     }
     let authored_functions = || {
         module.functions.iter().filter(|(handle, _)| {
@@ -354,25 +391,37 @@ fn compile(
     // Diagnose discard in authored vertex and fragment helpers even if stage validation would
     // fail first, or if a helper has no callers in this material.
     for (_, function) in authored_functions() {
-        let mut may_kill = false;
-        visit_statements(&function.body, &mut |statement| {
-            may_kill |= matches!(statement, Statement::Kill);
-        });
-        if may_kill {
-            return Err(Material3dShaderError::FragmentDiscard);
+        if let Some(span) = find_statement_span(&function.body, |statement| {
+            matches!(statement, Statement::Kill)
+        }) {
+            return Err(Material3dShaderError::FragmentDiscard {
+                location: location(span),
+            });
         }
     }
     let mut checked_hooks = Vec::with_capacity(Hook::ALL.len());
     for hook in Hook::ALL.into_iter().filter(|&hook| hooks.contains(hook)) {
         let handle = hook.check_signature(&module)?;
-        if hook == Hook::Vertex {
-            validate_vertex_sampling(&module, handle)?;
+        if hook == Hook::Vertex
+            && let Some(span) = invalid_vertex_sample(&module, handle)
+        {
+            return Err(Material3dShaderError::VertexSampling {
+                location: location(span),
+            });
         }
         checked_hooks.push((hook, handle));
     }
-    let info = validate(&module, &source, offset).map_err(Material3dShaderError::Invalid)?;
-    if authored_functions().any(|(handle, _)| info[handle].may_kill) {
-        return Err(Material3dShaderError::FragmentDiscard);
+    let info = wgsl::validate(&module, &source, assembled_origin)
+        .map_err(Material3dShaderError::Invalid)?;
+    if let Some((handle, function)) =
+        authored_functions().find(|(handle, _)| info[*handle].may_kill)
+    {
+        let span = find_statement_span(&function.body, |statement| {
+            matches!(statement, Statement::Call { function, .. } if info[*function].may_kill)
+        }).unwrap_or_else(|| module.functions.get_span(handle));
+        return Err(Material3dShaderError::FragmentDiscard {
+            location: location(span),
+        });
     }
     for (hook, handle) in checked_hooks {
         hook.validate_resources(&module, &info[handle])?;
@@ -400,6 +449,14 @@ fn compile(
         options,
         hooks,
     })
+}
+
+fn wgsl_location(source: &str, span: Span) -> String {
+    let location = span.location(source);
+    format!(
+        "WGSL line {}, column {}",
+        location.line_number, location.line_position
+    )
 }
 
 fn write_shader(
@@ -507,19 +564,17 @@ impl Hook {
     const fn allows_binding(self, group: u32, binding: u32) -> bool {
         match self {
             Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4) | (3, 0 | 1 | 4..)),
-            Self::Surface => matches!((group, binding), (1, 0 | 3) | (2 | 3, _)),
+            Self::Surface => matches!((group, binding), (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)),
             Self::Lighting => match group {
                 0 => !matches!(binding, 2 | 3 | 6),
+                3 => true,
                 _ => Self::Surface.allows_binding(group, binding),
             },
         }
     }
 }
 
-fn validate_vertex_sampling(
-    module: &Module,
-    hook: Handle<Function>,
-) -> Result<(), Material3dShaderError> {
+fn invalid_vertex_sample(module: &Module, hook: Handle<Function>) -> Option<Span> {
     let mut visited = vec![false; module.functions.len()];
     let mut pending = vec![hook];
     while let Some(handle) = pending.pop() {
@@ -527,25 +582,35 @@ fn validate_vertex_sampling(
             continue;
         }
         let function = &module.functions[handle];
-        for (_, expr) in function.expressions.iter() {
+        for (expression, expr) in function.expressions.iter() {
             if let naga::Expression::ImageSample { level, gather, .. } = expr
                 && (gather.is_some() || !matches!(level, naga::SampleLevel::Exact(_)))
             {
-                return Err(Material3dShaderError::VertexSampling);
+                return Some(function.expressions.get_span(expression));
             }
         }
-        visit_statements(&function.body, &mut |statement| {
+        visit_statements(&function.body, &mut |statement, _| {
             if let Statement::Call { function, .. } = statement {
                 pending.push(*function);
             }
         });
     }
-    Ok(())
+    None
 }
 
-fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement)) {
-    for statement in block {
-        visit(statement);
+fn find_statement_span(block: &Block, mut matches: impl FnMut(&Statement) -> bool) -> Option<Span> {
+    let mut found = None;
+    visit_statements(block, &mut |statement, span| {
+        if found.is_none() && matches(statement) {
+            found = Some(span);
+        }
+    });
+    found
+}
+
+fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
+    for (statement, &span) in block.span_iter() {
+        visit(statement, span);
         match statement {
             Statement::Block(block) => visit_statements(block, visit),
             Statement::If { accept, reject, .. } => {

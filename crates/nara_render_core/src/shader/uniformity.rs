@@ -3,16 +3,31 @@
 use std::{collections::HashMap, error::Error, fmt};
 
 use naga::{
-    AddressSpace, Block, DerivativeAxis, DerivativeControl, Expression, Function, Handle,
-    ImageQuery, Module, SampleLevel, ShaderStage, Span, Statement, StorageAccess, SwitchCase,
+    AddressSpace, Block, DerivativeAxis, DerivativeControl, Expression, Function, GatherMode,
+    Handle, ImageClass, ImageQuery, Module, SampleLevel, ShaderStage, Span, Statement,
+    StorageAccess, SwitchCase, TypeInner,
+    diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
+    valid::{FunctionInfo, ModuleInfo},
 };
 
-/// An operation that requires uniform control flow could execute on only some fragments.
+/// A shader violated a uniformity requirement or exceeded the analysis limits.
 #[derive(Debug)]
 pub struct UniformityError {
     span: Span,
-    operation: &'static str,
-    remedy: &'static str,
+    kind: ErrorKind,
+}
+
+#[derive(Debug)]
+enum ErrorKind {
+    ControlFlow {
+        operation: &'static str,
+        remedy: &'static str,
+    },
+    SubgroupOperand {
+        operation: &'static str,
+        operand: &'static str,
+    },
+    AnalysisLimit,
 }
 
 impl UniformityError {
@@ -21,44 +36,54 @@ impl UniformityError {
     pub const fn span(&self) -> Span {
         self.span
     }
+
+    const fn analysis_limit(span: Span) -> Self {
+        Self {
+            span,
+            kind: ErrorKind::AnalysisLimit,
+        }
+    }
 }
 
 impl fmt::Display for UniformityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} requires uniform fragment control flow. {}",
-            self.operation, self.remedy
-        )
+        match self.kind {
+            ErrorKind::ControlFlow { operation, remedy } => {
+                write!(
+                    f,
+                    "{operation} requires uniform fragment control flow. {remedy}"
+                )
+            }
+            ErrorKind::SubgroupOperand { operation, operand } => {
+                write!(f, "{operation} requires a uniform {operand} argument.")
+            }
+            ErrorKind::AnalysisLimit => f.write_str("shader uniformity analysis limit exceeded"),
+        }
     }
 }
 
 impl Error for UniformityError {}
 
-/// Checks every fragment entry point and the helper contexts reachable from it.
+// Share a work budget across entry points and helpers, including cached call lookups and
+// loop reanalysis. Bound the native stack separately across nested blocks and calls.
+const MAX_ANALYSIS_WORK: usize = 262_144;
+const MAX_ANALYSIS_DEPTH: usize = 128;
+
+/// Checks fragment entry points and all helpers using Naga's analysis of this module.
 ///
-/// The caller must first validate the module with Naga for well-formed expressions,
-/// structured control flow, and an acyclic call graph.
-pub fn validate(module: &Module) -> Result<(), UniformityError> {
-    let mut private_count = 0;
-    let private_slots = module
-        .global_variables
-        .iter()
-        .map(|(_, global)| {
-            (global.space == AddressSpace::Private).then(|| {
-                let slot = private_count;
-                private_count += 1;
-                slot
-            })
-        })
-        .collect();
+/// Uncalled helpers start with uniform arguments so they can be checked for violations
+/// independent of their callers. Called helpers use the incoming control and value facts.
+pub fn validate(module: &Module, info: &ModuleInfo) -> Result<(), UniformityError> {
     let mut analyzer = Analyzer {
         module,
-        private_slots,
-        private_count,
+        info,
+        derivative_errors: derivative_filters(module),
+        analyzed: vec![false; module.functions.len()],
         calls: HashMap::new(),
+        work_remaining: MAX_ANALYSIS_WORK,
+        depth: 0,
     };
-    for entry in &module.entry_points {
+    for (index, entry) in module.entry_points.iter().enumerate() {
         if entry.stage == ShaderStage::Fragment {
             let arguments = vec![
                 Argument {
@@ -69,13 +94,72 @@ pub fn validate(module: &Module) -> Result<(), UniformityError> {
             ];
             analyzer.run(
                 &entry.function,
+                info.get_entry_point(index),
                 &arguments,
-                vec![Uniformity::Uniform; private_count],
+                Vec::new(),
                 true,
+                entry
+                    .function
+                    .body
+                    .span_iter()
+                    .find_map(|(_, &span)| span.is_defined().then_some(span))
+                    .unwrap_or_default(),
             )?;
         }
     }
+    for (handle, function) in module.functions.iter() {
+        if !analyzer.analyzed[handle.index()] {
+            let mut variables = Vec::new();
+            let arguments = function
+                .arguments
+                .iter()
+                .map(|parameter| {
+                    let pointee = module.types[parameter.ty]
+                        .inner
+                        .pointer_space()
+                        .map(|space| {
+                            if space == AddressSpace::Function {
+                                let slot = variables.len();
+                                variables.push(Uniformity::Uniform);
+                                Pointee::Variable { slot, whole: true }
+                            } else {
+                                Pointee::Untracked(global_memory_uniformity(space))
+                            }
+                        });
+                    Argument {
+                        value: Uniformity::Uniform,
+                        pointee,
+                    }
+                })
+                .collect();
+            analyzer.call(CallContext {
+                function: handle,
+                uniform: true,
+                arguments,
+                variables,
+            })?;
+        }
+    }
     Ok(())
+}
+
+fn derivative_filters(module: &Module) -> Vec<bool> {
+    use FilterableTriggeringRule::Standard;
+    use StandardFilterableTriggeringRule::DerivativeUniformity;
+
+    // Naga records module and function filters in parent-before-child order. It rejects
+    // diagnostic attributes on statements during WGSL parsing in this version.
+    let mut errors = Vec::with_capacity(module.diagnostic_filters.len());
+    for (_, node) in module.diagnostic_filters.iter() {
+        errors.push(
+            if node.inner.triggering_rule == Standard(DerivativeUniformity) {
+                node.inner.new_severity == Severity::Error
+            } else {
+                node.parent.is_none_or(|parent| errors[parent.index()])
+            },
+        );
+    }
+    errors
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -139,7 +223,6 @@ struct Flow {
     continued: Option<State>,
     returned: Option<State>,
     return_value: Uniformity,
-    killed: Option<bool>,
 }
 
 impl Flow {
@@ -156,30 +239,19 @@ impl Flow {
         join_paths(&mut self.continued, other.continued);
         join_paths(&mut self.returned, other.returned);
         self.return_value = self.return_value.join(other.return_value);
-        if let Some(uniform) = other.killed {
-            self.killed = Some(self.killed.unwrap_or(true) && uniform);
-        }
     }
 
     fn divergent_exit(&self) -> bool {
-        self.killed == Some(false)
-            || [&self.broken, &self.continued, &self.returned]
-                .into_iter()
-                .flatten()
-                .any(|state| !state.uniform)
+        [&self.broken, &self.continued, &self.returned]
+            .into_iter()
+            .flatten()
+            .any(|state| !state.uniform)
     }
 
-    fn rejoin_selection(
-        &mut self,
-        parent_uniform: bool,
-        selector: Uniformity,
-        divergent_exit: bool,
-    ) {
+    fn rejoin(&mut self, parent_uniform: bool) {
+        let divergent_exit = self.divergent_exit();
         if let Some(next) = &mut self.next {
-            if selector == Uniformity::NonUniform {
-                next.uniform = parent_uniform;
-            }
-            next.uniform &= !divergent_exit;
+            next.uniform = parent_uniform && !divergent_exit;
         }
     }
 }
@@ -201,45 +273,68 @@ struct CallContext {
     function: Handle<Function>,
     uniform: bool,
     arguments: Vec<Argument>,
-    /// Incoming facts for private globals and mutable argument slots. `arguments` records aliases.
+    /// Incoming facts for borrowed function-local slots. `arguments` records aliases.
     variables: Vec<Uniformity>,
 }
 
 #[derive(Clone)]
 struct CallSummary {
-    /// Variable facts on paths that return to the caller, excluding paths that discard.
+    /// Variable facts on paths that return to the caller.
     returned: Option<Vec<Uniformity>>,
     return_value: Uniformity,
-    killed: Option<bool>,
 }
 
 struct Analyzer<'a> {
     module: &'a Module,
-    private_slots: Vec<Option<usize>>,
-    private_count: usize,
+    info: &'a ModuleInfo,
+    derivative_errors: Vec<bool>,
+    analyzed: Vec<bool>,
     calls: HashMap<CallContext, CallSummary>,
+    work_remaining: usize,
+    depth: usize,
 }
 
 impl<'a> Analyzer<'a> {
+    fn spend(&mut self, work: usize, span: Span) -> Result<(), UniformityError> {
+        self.work_remaining = self
+            .work_remaining
+            .checked_sub(work)
+            .ok_or_else(|| UniformityError::analysis_limit(span))?;
+        Ok(())
+    }
+
     /// Naga locals start with constant, override, or implicit zero initializers.
     /// Runtime initializers are `Store` statements at the declaration site.
     fn run(
         &mut self,
         function: &'a Function,
+        info: &'a FunctionInfo,
         arguments: &[Argument],
         mut variables: Vec<Uniformity>,
         uniform: bool,
+        span: Span,
     ) -> Result<CallSummary, UniformityError> {
+        self.spend(
+            1 + function.expressions.len() + function.local_variables.len() + arguments.len(),
+            span,
+        )?;
         let local_start = variables.len();
         variables.resize(
             local_start + function.local_variables.len(),
             Uniformity::Uniform,
         );
+        let derivative_errors = function
+            .diagnostic_filter_leaf
+            .or(self.module.diagnostic_filter_leaf)
+            .is_none_or(|leaf| self.derivative_errors[leaf.index()]);
         let mut frame = Frame {
             analyzer: self,
             function,
+            info,
             arguments,
             local_start,
+            span,
+            derivative_errors,
             values: vec![Uniformity::Uniform; function.expressions.len()],
         };
         let mut flow = frame.block(&function.body, State { variables, uniform })?;
@@ -250,7 +345,6 @@ impl<'a> Analyzer<'a> {
                 state.variables
             }),
             return_value: flow.return_value,
-            killed: flow.killed,
         })
     }
 
@@ -259,11 +353,15 @@ impl<'a> Analyzer<'a> {
             return Ok(summary.clone());
         }
         let module = self.module;
+        let handle = context.function;
+        self.analyzed[handle.index()] = true;
         let summary = self.run(
-            &module.functions[context.function],
+            &module.functions[handle],
+            &self.info[handle],
             &context.arguments,
             context.variables.clone(),
             context.uniform,
+            module.functions.get_span(handle),
         )?;
         self.calls.insert(context, summary.clone());
         Ok(summary)
@@ -273,20 +371,36 @@ impl<'a> Analyzer<'a> {
 struct Frame<'a, 'context> {
     analyzer: &'context mut Analyzer<'a>,
     function: &'a Function,
+    info: &'a FunctionInfo,
     arguments: &'context [Argument],
     local_start: usize,
+    span: Span,
+    derivative_errors: bool,
     /// Emissions dominate their uses and are evaluated again on each analysis iteration.
     values: Vec<Uniformity>,
 }
 
 impl Frame<'_, '_> {
     fn block(&mut self, block: &Block, state: State) -> Result<Flow, UniformityError> {
+        if self.analyzer.depth == MAX_ANALYSIS_DEPTH {
+            return Err(UniformityError::analysis_limit(self.span));
+        }
+        self.analyzer.spend(1 + state.variables.len(), self.span)?;
+        self.analyzer.depth += 1;
+        let flow = self.block_statements(block, state);
+        self.analyzer.depth -= 1;
+        flow
+    }
+
+    fn block_statements(&mut self, block: &Block, state: State) -> Result<Flow, UniformityError> {
         let mut flow = Flow::next(state);
-        for (statement, span) in block.span_iter() {
+        for (statement, &span) in block.span_iter() {
             let Some(state) = flow.next.take() else {
                 break;
             };
-            flow.join(self.statement(statement, *span, state)?);
+            let span = if span.is_defined() { span } else { self.span };
+            self.analyzer.spend(1 + state.variables.len(), span)?;
+            flow.join(self.statement(statement, span, state)?);
         }
         Ok(flow)
     }
@@ -300,6 +414,7 @@ impl Frame<'_, '_> {
         match statement {
             Statement::Emit(expressions) => {
                 for handle in expressions.clone() {
+                    self.analyzer.spend(1, span)?;
                     self.values[handle.index()] = self.emit(handle, &state)?;
                 }
             }
@@ -314,7 +429,7 @@ impl Frame<'_, '_> {
                 state.uniform &= condition == Uniformity::Uniform;
                 let mut flow = self.block(accept, state.clone())?;
                 flow.join(self.block(reject, state)?);
-                flow.rejoin_selection(parent_uniform, condition, flow.divergent_exit());
+                flow.rejoin(parent_uniform);
                 return Ok(flow);
             }
             Statement::Switch { selector, cases } => {
@@ -347,12 +462,8 @@ impl Frame<'_, '_> {
                     ..Flow::default()
                 });
             }
-            Statement::Kill => {
-                return Ok(Flow {
-                    killed: Some(state.uniform),
-                    ..Flow::default()
-                });
-            }
+            // WGSL discard demotes an invocation to a helper and falls through.
+            Statement::Kill => {}
             Statement::Store { pointer, value } => {
                 if let Pointee::Variable { slot, whole } = self.pointee(*pointer) {
                     let value = self
@@ -367,7 +478,10 @@ impl Frame<'_, '_> {
                 function,
                 arguments,
                 result,
-            } => return self.call(state, *function, arguments, *result),
+            } => {
+                self.analyzer.spend(arguments.len(), span)?;
+                return self.call(state, *function, arguments, *result);
+            }
             Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
                 require_uniform(&state, span, "a barrier", HOIST)?;
             }
@@ -377,8 +491,26 @@ impl Frame<'_, '_> {
             Statement::SubgroupBallot { .. } => {
                 require_uniform(&state, span, "subgroupBallot", HOIST)?;
             }
-            Statement::SubgroupCollectiveOperation { .. } | Statement::SubgroupGather { .. } => {
+            Statement::SubgroupCollectiveOperation { .. } => {
                 require_uniform(&state, span, "a subgroup operation", HOIST)?;
+            }
+            Statement::SubgroupGather { mode, .. } => {
+                require_uniform(&state, span, "a subgroup operation", HOIST)?;
+                let required = match *mode {
+                    GatherMode::ShuffleUp(delta) => Some((delta, "subgroupShuffleUp", "delta")),
+                    GatherMode::ShuffleDown(delta) => Some((delta, "subgroupShuffleDown", "delta")),
+                    GatherMode::ShuffleXor(mask) => Some((mask, "subgroupShuffleXor", "mask")),
+                    // Naga already checks broadcast's const index. Shuffle permits varying indices.
+                    _ => None,
+                };
+                if let Some((index, operation, operand)) = required
+                    && self.value(index) == Uniformity::NonUniform
+                {
+                    return Err(UniformityError {
+                        span,
+                        kind: ErrorKind::SubgroupOperand { operation, operand },
+                    });
+                }
             }
             Statement::ImageStore { .. }
             | Statement::Atomic { .. }
@@ -411,9 +543,8 @@ impl Frame<'_, '_> {
             }
             flow.join(case_flow);
         }
-        let divergent_exit = flow.divergent_exit();
         join_paths(&mut flow.next, flow.broken.take());
-        flow.rejoin_selection(parent_uniform, selector, divergent_exit);
+        flow.rejoin(parent_uniform);
         Ok(flow)
     }
 
@@ -426,6 +557,7 @@ impl Frame<'_, '_> {
         continuing: &Block,
         break_if: Option<Handle<Expression>>,
     ) -> Result<Flow, UniformityError> {
+        let parent_uniform = header.uniform;
         loop {
             let mut flow = self.block(body, header.clone())?;
             let divergent_body = flow.divergent_exit();
@@ -448,14 +580,12 @@ impl Frame<'_, '_> {
                 }
             }
             flow.next = flow.broken.take();
-            if let Some(next) = &mut flow.next {
-                next.uniform &= !divergent_exit;
-            }
+            flow.rejoin(parent_uniform);
             return Ok(flow);
         }
     }
 
-    /// Returns rejoin at the caller, but a divergent discard removes fragment invocations.
+    /// All function returns rejoin at the call site.
     fn call(
         &mut self,
         mut state: State,
@@ -464,9 +594,9 @@ impl Frame<'_, '_> {
         result: Option<Handle<Expression>>,
     ) -> Result<Flow, UniformityError> {
         let module = self.analyzer.module;
-        let private_count = self.analyzer.private_count;
-        let mut variables = state.variables[..private_count].to_vec();
+        let mut variables = Vec::new();
         let mut borrowed = Vec::new();
+        let mut slots = HashMap::new();
         let arguments = arguments
             .iter()
             .zip(&module.functions[function].arguments)
@@ -475,19 +605,13 @@ impl Frame<'_, '_> {
                     .inner
                     .pointer_space()
                     .map(|_| match self.pointee(value) {
-                        Pointee::Variable { slot, whole } if slot >= private_count => {
-                            let index = borrowed
-                                .iter()
-                                .position(|&previous| previous == slot)
-                                .unwrap_or_else(|| {
-                                    borrowed.push(slot);
-                                    variables.push(state.variables[slot]);
-                                    borrowed.len() - 1
-                                });
-                            Pointee::Variable {
-                                slot: private_count + index,
-                                whole,
-                            }
+                        Pointee::Variable { slot, whole } => {
+                            let index = *slots.entry(slot).or_insert_with(|| {
+                                borrowed.push(slot);
+                                variables.push(state.variables[slot]);
+                                borrowed.len() - 1
+                            });
+                            Pointee::Variable { slot: index, whole }
                         }
                         pointee => pointee,
                     });
@@ -504,22 +628,16 @@ impl Frame<'_, '_> {
             variables,
         })?;
         let next = summary.returned.map(|variables| {
-            state.variables[..private_count].copy_from_slice(&variables[..private_count]);
-            for (slot, value) in borrowed
-                .into_iter()
-                .zip(variables.into_iter().skip(private_count))
-            {
+            for (slot, value) in borrowed.into_iter().zip(variables) {
                 state.variables[slot] = value;
             }
             if let Some(result) = result {
                 self.values[result.index()] = summary.return_value;
             }
-            state.uniform &= summary.killed != Some(false);
             state
         });
         Ok(Flow {
             next,
-            killed: summary.killed,
             ..Flow::default()
         })
     }
@@ -539,15 +657,8 @@ impl Frame<'_, '_> {
                     };
                 }
                 Expression::GlobalVariable(global) => {
-                    if let Some(slot) = self.analyzer.private_slots[global.index()] {
-                        return Pointee::Variable { slot, whole };
-                    }
-                    let uniform = match self.analyzer.module.global_variables[global].space {
-                        AddressSpace::Uniform | AddressSpace::Immediate => true,
-                        AddressSpace::Storage { access } => access == StorageAccess::LOAD,
-                        _ => false,
-                    };
-                    return Pointee::Untracked(Uniformity::from_control(uniform));
+                    let space = self.analyzer.module.global_variables[global].space;
+                    return Pointee::Untracked(global_memory_uniformity(space));
                 }
                 Expression::FunctionArgument(index) => {
                     return match self.arguments[index as usize].pointee {
@@ -637,12 +748,14 @@ impl Frame<'_, '_> {
                 self.value(pointer).join(pointee)
             }
             E::Derivative { axis, ctrl, .. } => {
-                require_uniform(
-                    state,
-                    expressions.get_span(handle),
-                    derivative(axis, ctrl),
-                    HOIST,
-                )?;
+                if self.derivative_errors {
+                    require_uniform(
+                        state,
+                        expressions.get_span(handle),
+                        derivative(axis, ctrl),
+                        HOIST,
+                    )?;
+                }
                 Uniformity::NonUniform
             }
             E::ImageSample {
@@ -666,11 +779,14 @@ impl Frame<'_, '_> {
                     } else {
                         ("textureSample", EXPLICIT_LEVEL)
                     };
-                    require_uniform(state, expressions.get_span(handle), operation, remedy)?;
+                    if self.derivative_errors {
+                        require_uniform(state, expressions.get_span(handle), operation, remedy)?;
+                    }
+                    return Ok(Uniformity::NonUniform);
                 }
                 let levels = match level {
-                    SampleLevel::Auto | SampleLevel::Zero => [None, None],
-                    SampleLevel::Exact(level) | SampleLevel::Bias(level) => [Some(level), None],
+                    SampleLevel::Auto | SampleLevel::Bias(_) | SampleLevel::Zero => [None, None],
+                    SampleLevel::Exact(level) => [Some(level), None],
                     SampleLevel::Gradient { x, y } => [Some(x), Some(y)],
                 };
                 self.operands(
@@ -688,11 +804,20 @@ impl Frame<'_, '_> {
                 array_index,
                 sample,
                 level,
-            } => self.operands(
-                [Some(image), Some(coordinate), array_index, sample, level]
-                    .into_iter()
-                    .flatten(),
-            ),
+            } => {
+                let ty = self.info[image].ty.inner_with(&self.analyzer.module.types);
+                if matches!(ty, TypeInner::Image { class: ImageClass::Storage { access, .. }, .. }
+                    if access.intersects(StorageAccess::STORE | StorageAccess::ATOMIC))
+                {
+                    Uniformity::NonUniform
+                } else {
+                    self.operands(
+                        [Some(image), Some(coordinate), array_index, sample, level]
+                            .into_iter()
+                            .flatten(),
+                    )
+                }
+            }
             E::ImageQuery { image, query } => {
                 let level = match query {
                     ImageQuery::Size { level } => level,
@@ -707,6 +832,14 @@ impl Frame<'_, '_> {
         };
         Ok(value)
     }
+}
+
+fn global_memory_uniformity(space: AddressSpace) -> Uniformity {
+    Uniformity::from_control(match space {
+        AddressSpace::Uniform | AddressSpace::Immediate => true,
+        AddressSpace::Storage { access } => access == StorageAccess::LOAD,
+        _ => false,
+    })
 }
 
 const HOIST: &str = "Move the operation before the divergent branch or exit.";
@@ -724,8 +857,7 @@ fn require_uniform(
     } else {
         Err(UniformityError {
             span,
-            operation,
-            remedy,
+            kind: ErrorKind::ControlFlow { operation, remedy },
         })
     }
 }

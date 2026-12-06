@@ -25,21 +25,25 @@ fn shade(@location(0) uv: vec2f) -> @location(0) vec4f {{
     )
 }
 
-fn module(source: &str) -> Module {
+fn module(source: &str) -> (Module, ModuleInfo) {
     module_with_capabilities(source, Capabilities::default())
 }
 
-fn module_with_capabilities(source: &str, capabilities: Capabilities) -> Module {
+fn module_with_capabilities(source: &str, capabilities: Capabilities) -> (Module, ModuleInfo) {
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-    Validator::new(ValidationFlags::all(), capabilities)
+    let info = Validator::new(ValidationFlags::all(), capabilities)
         .validate(&module)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-    module
+    (module, info)
+}
+
+fn check((module, info): &(Module, ModuleInfo)) -> Result<(), UniformityError> {
+    validate(module, info)
 }
 
 fn reject(source: &str, operation: &str) {
-    let error = validate(&module(source)).expect_err(source);
+    let error = check(&module(source)).expect_err(source);
     assert!(error.to_string().contains(operation), "{error}");
     let span = error
         .span()
@@ -74,7 +78,6 @@ fn rejects_implicit_samples_and_derivatives_in_divergent_branches() {
             format!("if uv.x > 0.0 {{ {assignment} }}"),
             format!("switch u32(uv.x) {{ case 0u, 1u: {{ {assignment} }} default: {{}} }}"),
             format!("loop {{ if uv.x > 0.0 {{ break; }} {assignment} break; }}"),
-            format!("if uv.x > 0.0 {{ discard; }} {assignment}"),
             format!("if uv.x > 0.0 {{ return color; }} {assignment}"),
         ] {
             reject(&fragment("", &body), operation);
@@ -98,7 +101,7 @@ fn accepts_explicit_lod_gradients_comparisons_and_texel_loads_in_divergent_flow(
         color += textureSample(image, image_sampler, uv);
         ",
     );
-    validate(&module(&source)).unwrap();
+    check(&module(&source)).unwrap();
 }
 
 #[test]
@@ -115,7 +118,7 @@ fn accepts_uniform_buffer_read_only_storage_and_constants_as_control_inputs() {
         }
         ",
     );
-    validate(&module(&source)).unwrap();
+    check(&module(&source)).unwrap();
 
     for value in ["settings[u32(uv.x)]", "f32(view.flags[u32(uv.x)])"] {
         let body = format!("if {value} > 0.0 {{ color = vec4f(dpdx(uv.x)); }}");
@@ -146,7 +149,7 @@ fn all_fragment_inputs_are_non_uniform() {
 }
 
 #[test]
-fn analyzes_all_fragment_entries_and_only_reachable_functions() {
+fn analyzes_all_fragment_entries_and_uncalled_helpers() {
     let unreachable = "fn unused(uv: vec2f) -> vec4f {
         if uv.x > 0.0 { return textureSample(image, image_sampler, uv); }
         return vec4f(0.0);
@@ -157,11 +160,17 @@ fn analyzes_all_fragment_entries_and_only_reachable_functions() {
             return vec4f(f32(index));
         }",
     );
-    validate(&module(&source)).unwrap();
+    check(&module(&source)).unwrap();
     source.push_str(
         "\n@fragment fn other(@location(0) uv: vec2f) -> @location(0) vec4f { return unused(uv); }",
     );
     reject(&source, "textureSample");
+
+    let invalid = "fn unused(x: f32) -> f32 {
+        if dpdx(x) > 0.0 { return dpdy(x); }
+        return x;
+    }";
+    reject(&fragment(invalid, ""), "dpdy");
 }
 
 #[test]
@@ -177,27 +186,34 @@ fn analyzes_helper_control_and_argument_contexts_independently() {
         let body = format!("color = sample_uv(uv, true); {later_call}");
         reject(&fragment(helper, &body), "textureSample");
     }
-    validate(&module(&fragment(helper, "color = sample_uv(uv, true);"))).unwrap();
+    check(&module(&fragment(helper, "color = sample_uv(uv, true);"))).unwrap();
 }
 
 #[test]
-fn helper_returns_rejoin_and_helper_discards_taint_the_caller() {
+fn helper_returns_and_discards_rejoin_at_the_caller() {
     let helper = "fn early_return(uv: vec2f) -> f32 {
         if uv.x > 0.0 { return 0.0; }
         return 1.0;
     }";
     let body = "let choice = early_return(uv); color = textureSample(image, image_sampler, uv);";
-    validate(&module(&fragment(helper, body))).unwrap();
+    check(&module(&fragment(helper, body))).unwrap();
     let body = "if early_return(uv) > 0.0 { color = vec4f(fwidth(uv.x)); }";
     reject(&fragment(helper, body), "fwidth");
 
     let helpers = "fn kill() { discard; }
         fn conditional_kill(flag: bool) { if flag { kill(); } }";
-    let body = "conditional_kill(uv.x > 0.0); color = textureSample(image, image_sampler, uv);";
-    reject(&fragment(helpers, body), "textureSample");
-    let body =
-        "conditional_kill(view.flags.x != 0u); color = textureSample(image, image_sampler, uv);";
-    validate(&module(&fragment(helpers, body))).unwrap();
+    for call in [
+        "if uv.x > 0.0 { kill(); }",
+        "if uv.x > 0.0 { discard; }",
+        "conditional_kill(uv.x > 0.0);",
+        "kill();",
+    ] {
+        let body =
+            format!("{call} color = textureSample(image, image_sampler, uv) + vec4f(dpdx(1.0));");
+        check(&module(&fragment(helpers, &body))).unwrap();
+    }
+    let body = "kill(); if uv.x > 0.0 { color = vec4f(dpdx(uv.x)); }";
+    reject(&fragment(helpers, body), "dpdx");
 }
 
 #[test]
@@ -212,7 +228,7 @@ fn loads_are_snapshots_and_stores_taint_local_private_and_pointer_values() {
         assign(&tracked, uv.x);
         if saved > 0.0 { color = vec4f(dpdx(uv.x)); }
         ";
-    validate(&module(&fragment(helpers, body))).unwrap();
+    check(&module(&fragment(helpers, body))).unwrap();
 
     let body = "
         var tracked = uv.x;
@@ -220,7 +236,7 @@ fn loads_are_snapshots_and_stores_taint_local_private_and_pointer_values() {
         assign(&tracked, 0.0);
         if tracked > 0.0 { color = vec4f(dpdx(uv.x)); }
         ";
-    validate(&module(&fragment(helpers, body))).unwrap();
+    check(&module(&fragment(helpers, body))).unwrap();
 
     for body in [
         "var tracked = uv.x; if tracked > 0.0 { color = vec4f(dpdx(uv.x)); }",
@@ -230,6 +246,8 @@ fn loads_are_snapshots_and_stores_taint_local_private_and_pointer_values() {
          if tracked > 0.0 { color = vec4f(dpdx(uv.x)); }",
         "let before = read_state();
          write_state(uv.x); if read_state() > before { color = vec4f(dpdx(uv.x)); }",
+        "if state > 0.0 { color = vec4f(dpdx(uv.x)); }",
+        "write_state(1.0); if read_state() > 0.0 { color = vec4f(dpdx(uv.x)); }",
         "if uv.x > 0.0 { write_state(1.0); }
          if state > 0.0 { color = vec4f(dpdx(uv.x)); }",
         "var tracked = vec2f(0.0); tracked[u32(uv.x)] = 1.0;
@@ -243,13 +261,45 @@ fn loads_are_snapshots_and_stores_taint_local_private_and_pointer_values() {
 fn image_and_derivative_results_can_taint_following_control() {
     for value in [
         "dpdy(1.0)",
-        "textureSample(image, image_sampler, uv).r",
+        "textureSample(image, image_sampler, vec2f(0.0)).r",
+        "textureSampleBias(image, image_sampler, vec2f(0.0), 1.0).r",
+        "textureSampleCompare(depth_image, depth_sampler, vec2f(0.0), 0.5)",
         "textureSampleLevel(image, image_sampler, vec2f(0.0), uv.y).r",
         "textureLoad(image, vec2i(0), i32(uv.y)).r",
         "f32(textureDimensions(image, u32(uv.y)).x)",
     ] {
         let body = format!("if {value} > 0.0 {{ color = vec4f(fwidth(uv.x)); }}");
         reject(&fragment("", &body), "fwidth");
+    }
+}
+
+#[test]
+fn writable_resources_taint_loads_with_uniform_operands() {
+    let resources = "
+        @group(3) @binding(8) var read_only: texture_storage_2d<r32float, read>;
+        @group(3) @binding(9) var writable: texture_storage_2d<r32float, read_write>;
+        @group(3) @binding(10) var<storage, read_write> buffer: array<f32>;
+        fn load_image(tex: texture_storage_2d<r32float, read_write>) -> f32 {
+            return textureLoad(tex, vec2i(0)).r;
+        }
+    ";
+    for value in [
+        "textureLoad(writable, vec2i(0)).r",
+        "load_image(writable)",
+        "buffer[0]",
+    ] {
+        let body = format!("if {value} > 0.0 {{ color = vec4f(dpdx(1.0)); }}");
+        reject(&fragment(resources, &body), "dpdx");
+    }
+    for value in [
+        "textureLoad(read_only, vec2i(0)).r",
+        "textureLoad(image, vec2i(0), 0).r",
+        "textureSampleLevel(image, image_sampler, vec2f(0.0), 0.0).r",
+        "textureSampleGrad(image, image_sampler, vec2f(0.0), vec2f(0.0), vec2f(0.0)).r",
+        "textureSampleCompareLevel(depth_image, depth_sampler, vec2f(0.0), 0.5)",
+    ] {
+        let body = format!("if {value} > 0.0 {{ color = vec4f(dpdx(1.0)); }}");
+        check(&module(&fragment(resources, &body))).unwrap();
     }
 }
 
@@ -272,7 +322,7 @@ fn loop_facts_propagate_over_multiple_back_edges() {
 }
 
 #[test]
-fn varying_exits_taint_loop_continuing_back_edge_and_following_statements() {
+fn varying_exits_taint_loop_iterations_and_returns_taint_following_statements() {
     for body in [
         "loop {
             if uv.x > 0.0 { break; }
@@ -286,14 +336,36 @@ fn varying_exits_taint_loop_continuing_back_edge_and_following_statements() {
             color = vec4f(dpdx(uv.x));
             continuing { break if uv.y > 0.0; }
          }",
-        "loop { continuing { break if uv.y > 0.0; } }
-         color = vec4f(dpdx(uv.x));",
-        "switch u32(uv.x) { case 0u: { break; } default: {} }
+        "loop {
+            switch u32(uv.x) { case 0u: { continue; } default: {} }
+            color = vec4f(dpdx(uv.x));
+            break;
+         }",
+        "loop { if uv.x > 0.0 { return color; } break; }
          color = vec4f(dpdx(uv.x));",
         "switch u32(uv.x) { case 0u: { return color; } default: {} }
          color = vec4f(dpdx(uv.x));",
     ] {
         reject(&fragment("", body), "dpdx");
+    }
+}
+
+#[test]
+fn varying_breaks_rejoin_without_restoring_variable_uniformity() {
+    for statement in [
+        "var i = 0u; loop { i += 1u; if i >= stop { break; } }",
+        "var i = 0u; loop { i += 1u; continuing { break if i >= stop; } }",
+        "var i = 0u; switch stop { case 1u: { i = 1u; break; } default: { i = 2u; } }",
+        "var i = 0u; switch view.flags.x {
+            case 1u: { if stop == 1u { i = 1u; break; } i = 2u; }
+            default: { i = 3u; }
+        }",
+    ] {
+        let header = "let stop = select(1u, 2u, uv.x > 0.0);";
+        let body = format!("{header} {statement} color = vec4f(dpdx(uv.x));");
+        check(&module(&fragment("", &body))).unwrap();
+        let body = format!("{header} {statement} if i > 0u {{ color = vec4f(dpdx(uv.x)); }}");
+        reject(&fragment("", &body), "dpdx");
     }
 }
 
@@ -310,7 +382,7 @@ fn loop_and_switch_keep_uniform_jumps_at_their_targets() {
         color += vec4f(dpdx(uv.x));
         ",
     );
-    validate(&module(&source)).unwrap();
+    check(&module(&source)).unwrap();
 }
 
 #[test]
@@ -327,17 +399,78 @@ fn subgroup_statements_require_uniform_control() {
             )
         };
         let capabilities = Capabilities::default() | Capabilities::SUBGROUP;
-        let error = validate(&module_with_capabilities(
+        let error = check(&module_with_capabilities(
             &shader("uv.x > 0.0"),
             capabilities,
         ))
         .expect_err(operation);
         assert!(error.to_string().contains(diagnostic), "{error}");
-        validate(&module_with_capabilities(
+        check(&module_with_capabilities(
             &shader("view.flags.x != 0u"),
             capabilities,
         ))
         .unwrap();
+    }
+}
+
+#[test]
+fn subgroup_relative_gathers_require_uniform_offsets() {
+    let capabilities = Capabilities::default() | Capabilities::SUBGROUP;
+    for (operation, operand) in [
+        ("subgroupShuffleUp", "delta"),
+        ("subgroupShuffleDown", "delta"),
+        ("subgroupShuffleXor", "mask"),
+    ] {
+        let body = format!("color = vec4f({operation}(uv.x, view.flags.x));");
+        let source = fragment("", &body);
+        check(&module_with_capabilities(&source, capabilities)).unwrap();
+
+        let source = source.replace("view.flags.x", "u32(uv.y)");
+        let error = check(&module_with_capabilities(&source, capabilities)).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(operation) && message.contains(operand),
+            "{message}"
+        );
+        assert!(error.span().is_defined());
+    }
+    let source = fragment(
+        "",
+        "color = vec4f(subgroupShuffle(uv.x, u32(uv.y)) + subgroupBroadcast(uv.x, 0u));",
+    );
+    check(&module_with_capabilities(&source, capabilities)).unwrap();
+}
+
+#[test]
+fn analysis_work_is_bounded_across_helper_contexts() {
+    use std::fmt::Write as _;
+
+    const PARAMETERS: usize = 14;
+    let names: Vec<_> = (0..PARAMETERS).map(|index| format!("p{index}")).collect();
+    let parameters = names
+        .iter()
+        .map(|name| format!("{name}: f32"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let arguments = names.join(", ");
+    let mut helpers = format!(
+        "fn step_0({parameters}) -> f32 {{ return {}; }}\n",
+        names.join(" + ")
+    );
+    for index in 0..PARAMETERS {
+        let mut varied = names.clone();
+        varied[index] = "dpdx(1.0)".to_owned();
+        writeln!(helpers, "fn step_{}({parameters}) -> f32 {{ return step_{index}({arguments}) + step_{index}({}); }}", index + 1, varied.join(", ")).unwrap();
+    }
+    let call = format!(
+        "color = vec4f(step_{PARAMETERS}({}));",
+        vec!["0.0"; PARAMETERS].join(", ")
+    );
+    for body in ["", &call] {
+        let source = fragment(&helpers, body);
+        let error = check(&module(&source)).unwrap_err();
+        assert!(error.to_string().contains("analysis limit"), "{error}");
+        assert!(error.span().is_defined());
     }
 }
 
@@ -349,7 +482,7 @@ fn baseline_wgsl_validation_reports_the_operation_and_fix() {
         "",
         "if uv.x > 0.0 { color = textureSample(image, image_sampler, uv); }",
     );
-    let error = validate_wgsl(&module(&source), &source).unwrap_err();
+    let error = validate_wgsl(&module(&source).0, &source).unwrap_err();
     assert!(
         error.contains("requires uniform fragment control flow"),
         "{error}"

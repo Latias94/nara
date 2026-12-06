@@ -182,10 +182,9 @@ fn binding_kind(
         && matches!(ty.inner, TypeInner::Sampler { comparison: false });
 
     match binding {
+        // Buffer slots define the ABI. WESL imports may change both the variable and type names.
         0 => {
             if global.space == AddressSpace::Uniform
-                && name == Some("material_parameters")
-                && ty.name.as_deref() == Some("MaterialParameters")
                 && matches!(ty.inner, TypeInner::Struct { .. })
                 && let Some(min_size) = size_if_bounded(u64::from(MAX_MATERIAL_UNIFORM_BYTES))
             {
@@ -193,7 +192,7 @@ fn binding_kind(
             }
             Err(invalid_binding(
                 binding,
-                "expected var<uniform> material_parameters: MaterialParameters within the 64 KiB uniform limit",
+                "expected a uniform struct within the 64 KiB uniform limit",
             ))
         }
         1 => {
@@ -201,7 +200,6 @@ fn binding_kind(
                 == (AddressSpace::Storage {
                     access: StorageAccess::LOAD,
                 })
-                && name == Some("material_storage")
                 && matches!(ty.inner, TypeInner::Array { .. })
                 && let Some(min_size) = size_if_bounded(MAX_STORAGE_BINDING_SIZE)
             {
@@ -209,7 +207,7 @@ fn binding_kind(
             }
             Err(invalid_binding(
                 binding,
-                "expected var<storage, read> material_storage with an array type within the 128 MiB storage limit",
+                "expected a read-only storage array within the 128 MiB storage limit",
             ))
         }
         2 if scene_color

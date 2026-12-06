@@ -104,6 +104,15 @@ fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
     return unit(input.normal * select(-1.0, 1.0, front), geometric);
 }
 
+fn coverage_value(value: f32, fallback: f32) -> f32 {
+    // NaN and both infinities have an all-ones exponent. Check the bits before
+    // using floating-point comparison or clamp, which may assume finite operands.
+    if (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u {
+        return fallback;
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
 fn material_surface(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
     let base = base_color(input, stock);
     let geometric = geometric_normal(g);
@@ -125,8 +134,8 @@ fn material_surface(input: Varyings, stock: SurfaceData, g: MaterialGradients, f
     var surface = surface_override(SurfaceOverrideInput(
         input.world, normal, geometric, input.uv0, input.uv1, input.color, base, metal, rough, ao, emissive, cutoff, front,
     ));
-    surface.base_color.a = clamp(surface.base_color.a, 0.0, 1.0);
-    surface.alpha_cutoff = clamp(surface.alpha_cutoff, 0.0, 1.0);
+    surface.base_color.a = coverage_value(surface.base_color.a, 0.0);
+    surface.alpha_cutoff = coverage_value(surface.alpha_cutoff, 1.0);
     return surface;
 }
 

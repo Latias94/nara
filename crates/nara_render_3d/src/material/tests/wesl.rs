@@ -101,7 +101,9 @@ fn color(value: vec3f) -> vec3f {
     assert!(
         matches!(
             result,
-            Err(Material3dShaderError::Shader(CompileError::FragmentDiscard))
+            Err(Material3dShaderError::Shader(
+                CompileError::FragmentDiscard { .. }
+            ))
         ),
         "{result:?}"
     );

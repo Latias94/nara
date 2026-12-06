@@ -115,6 +115,33 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
 }
 
 #[test]
+fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
+    let source = "
+        struct MaterialParameters { matrix: mat4x4f }
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return (material_parameters.matrix * vec4f(input.shaded_color, 1.0)).xyz;
+        }
+    ";
+    let original = compile_material_3d(source, None, Material3dOptions::default()).unwrap();
+    let bytes = Material3dShaderAsset::from_compiled(original)
+        .encode_cooked()
+        .unwrap();
+    let shader = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    let mut material = Material3d::from_cooked(&shader);
+    assert_eq!(material.digest(), shader.compiled().digest());
+    let matrix = nara_core::Mat4::IDENTITY.to_cols_array();
+    material
+        .set_uniform_bytes(bytemuck::cast_slice(&matrix).to_vec())
+        .unwrap();
+    material.validate_resources().unwrap();
+    assert!(matches!(
+        Material3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),
+        Err(Material3dShaderError::MissingParameters)
+    ));
+}
+
+#[test]
 fn typed_uniform_matches_encase_and_is_only_used_by_mesh_color() {
     let tint = parameters(1.5);
     let material = Material3d::from_parameters(TYPED, &tint).unwrap();
@@ -307,7 +334,9 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f { return color(input); }
     ] {
         assert!(matches!(
             Material3d::from_wgsl(hook),
-            Err(Material3dShaderError::Shader(CompileError::FragmentDiscard))
+            Err(Material3dShaderError::Shader(
+                CompileError::FragmentDiscard { .. }
+            ))
         ));
     }
 }

@@ -1,10 +1,13 @@
-use std::{env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode};
+use std::{
+    collections::BTreeSet, env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode,
+};
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use wesl::{
     CompileOptions, Feature, Features, ManglerKind,
+    pass::Visit,
     resolver::{FileResolver, VirtualResolver},
-    syntax::ModulePath,
+    syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
 };
 
 #[path = "src/shader/lowering.rs"]
@@ -101,6 +104,15 @@ fn build() -> Result<(), Box<dyn Error>> {
         let wgsl = if hooks.is_empty() {
             wgsl
         } else {
+            if hooks == PBR_HOOKS {
+                let reserved = material_reserved_names(&compiled.syntax);
+                writeln!(builtins, "#[cfg(feature = \"material\")]")?;
+                writeln!(
+                    builtins,
+                    "pub(crate) const {name}_RESERVED_NAMES: &[&str] = &{reserved:?};",
+                    reserved = reserved.into_iter().collect::<Vec<_>>()
+                )?;
+            }
             let defaults = strip_hooks(name, &mut compiled.syntax, hooks)?;
             if name == "PBR_MATERIAL_FULL" {
                 writeln!(builtins, "#[cfg(feature = \"material\")]")?;
@@ -120,6 +132,40 @@ fn build() -> Result<(), Box<dyn Error>> {
     fs::write(out.join("builtins.rs"), builtins)?;
 
     write_public_helpers(shaders, out)
+}
+
+fn material_reserved_names(unit: &TranslationUnit) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut locals = Vec::new();
+    for declaration in &unit.global_declarations {
+        if let Some(ident) = lowering::declaration_ident(declaration) {
+            names.insert(ident.name().clone());
+        }
+        if let GlobalDeclaration::Function(function) = declaration.node() {
+            locals.extend(
+                function
+                    .parameters
+                    .iter()
+                    .map(|parameter| parameter.ident.clone()),
+            );
+        }
+        lowering::visit_statements(declaration, |statement| {
+            if let Statement::Declaration(declaration) = statement.node() {
+                locals.push(declaration.ident.clone());
+            }
+        });
+    }
+    // The linked WESL AST shares identifiers with their declarations. Collect the stock
+    // references to predeclared names without reserving function parameters and locals.
+    Visit::<TypeExpression>::visit_rec(unit, &mut |expression| {
+        if !locals.contains(&expression.ident) {
+            names.insert(expression.ident.name().clone());
+        }
+    });
+    for hook in PBR_HOOKS {
+        names.remove(hook);
+    }
+    names
 }
 
 fn strip_hooks<'a>(
@@ -151,10 +197,10 @@ fn validate_wgsl(
 ) -> Result<naga::Module, Box<dyn Error>> {
     let module = naga::front::wgsl::parse_str(wgsl)
         .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    Validator::new(ValidationFlags::all(), capabilities)
+    let info = Validator::new(ValidationFlags::all(), capabilities)
         .validate(&module)
         .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    uniformity::validate(&module).map_err(|error| {
+    uniformity::validate(&module, &info).map_err(|error| {
         let location = error.span().location(wgsl);
         format!(
             "{name}:{}:{}: {error}",

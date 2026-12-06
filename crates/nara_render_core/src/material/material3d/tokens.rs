@@ -1,18 +1,27 @@
-use super::Material3dHooks;
-
-// Only find the hook names to decide which defaults to append. Naga parses the assembled
-// shader and checks the actual function declarations and types before admission.
-pub(super) fn authored_hooks(mut source: &str) -> Material3dHooks {
-    let mut tokens = std::iter::from_fn(|| next_token(&mut source));
-    let mut hooks = Material3dHooks::default();
-    while let Some(token) = tokens.next() {
-        if token == "fn"
-            && let Some(name) = tokens.next()
-        {
-            hooks.record(name);
+// Naga still parses and validates the complete assembled shader. Detect declaration names
+// before assembly, when WGSL's lexical shadowing cannot silently redirect stock references.
+pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, usize)> {
+    let mut remaining = source;
+    let mut braces = 0usize;
+    std::iter::from_fn(move || {
+        while let Some(token) = next_token(&mut remaining) {
+            match token {
+                "{" => braces += 1,
+                "}" => braces = braces.saturating_sub(1),
+                "fn" | "struct" | "alias" | "const" | "override" | "var" if braces == 0 => {
+                    let mut name = next_token(&mut remaining)?;
+                    if token == "var" && name == "<" {
+                        while next_token(&mut remaining)? != ">" {}
+                        name = next_token(&mut remaining)?;
+                    }
+                    let offset = source.len() - remaining.len() - name.len();
+                    return Some((token, name, offset));
+                }
+                _ => {}
+            }
         }
-    }
-    hooks
+        None
+    })
 }
 
 fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {

@@ -1,6 +1,9 @@
 use std::ops::Range;
 
-use wesl::syntax::{GlobalDeclaration, Ident, TranslationUnit};
+use wesl::{
+    pass::Visit,
+    syntax::{GlobalDeclaration, Ident, StatementNode, TranslationUnit},
+};
 
 pub(crate) fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Ident> {
     match declaration {
@@ -11,6 +14,22 @@ pub(crate) fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Iden
         GlobalDeclaration::Void
         | GlobalDeclaration::ConstAssert(_)
         | GlobalDeclaration::Compound(_) => None,
+    }
+}
+
+pub(crate) fn visit_statements(
+    declaration: &GlobalDeclaration,
+    mut visit: impl FnMut(&StatementNode),
+) {
+    fn walk(node: &StatementNode, visit: &mut impl FnMut(&StatementNode)) {
+        visit(node);
+        for child in Visit::<StatementNode>::visit(node.node()) {
+            walk(child, visit);
+        }
+    }
+
+    for statement in Visit::<StatementNode>::visit(declaration) {
+        walk(statement, &mut visit);
     }
 }
 

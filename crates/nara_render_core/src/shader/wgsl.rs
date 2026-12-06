@@ -14,7 +14,7 @@ pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)
 }
 
-pub(super) fn parse(
+pub(crate) fn parse(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<naga::Module, String> {
@@ -43,7 +43,7 @@ pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, 
     validate(module, source, |_| None)
 }
 
-pub(super) fn validate(
+pub(crate) fn validate(
     module: &naga::Module,
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
@@ -68,7 +68,7 @@ pub(super) fn validate(
             .find_map(|(span, _)| origin(span.to_range()?.start));
         diagnostic_at(message, mapped)
     })?;
-    uniformity::validate(module).map_err(|error| {
+    uniformity::validate(module, &info).map_err(|error| {
         let span = error.span();
         let offset = span
             .to_range()
@@ -128,6 +128,36 @@ pub(super) fn bounded_diagnostic(mut diagnostic: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derivative_filters_follow_the_operation_site() {
+        const HELPER: &str = "fn slope(x: f32) -> f32 { return dpdx(x); }\n";
+        const ENTRY: &str = "@fragment fn shade(@location(0) x: f32) -> @location(0) f32 {
+            if x > 0.0 { return slope(x); }
+            return 0.0;
+        }";
+        let check = |source: String| validate_wgsl(&parse_wgsl(&source).unwrap(), &source);
+        for severity in ["off", "info", "warning"] {
+            for prefix in [
+                format!("diagnostic({severity}, derivative_uniformity);\n"),
+                format!("@diagnostic({severity}, derivative_uniformity) "),
+            ] {
+                check(format!("{prefix}{HELPER}{ENTRY}")).unwrap();
+            }
+        }
+        for source in [
+            format!("{HELPER}@diagnostic(off, derivative_uniformity) {ENTRY}"),
+            format!(
+                "diagnostic(off, derivative_uniformity);\n@diagnostic(error, derivative_uniformity) {HELPER}{ENTRY}"
+            ),
+        ] {
+            let error = match check(source) {
+                Ok(_) => panic!("expected an error at the derivative operation"),
+                Err(error) => error,
+            };
+            assert!(error.contains("dpdx requires uniform"), "{error}");
+        }
+    }
 
     #[test]
     fn diagnostic_truncation_preserves_utf8_boundaries() {
