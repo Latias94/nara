@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::{component::Component, message::Messages};
+use bevy_ecs::{
+    component::Component, entity::Entity, lifecycle::HookContext, message::Messages,
+    resource::Resource, world::DeferredWorld,
+};
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetError, AssetEvents, AssetLoadError, AssetPlugin, AssetStates, Assets,
@@ -28,7 +31,12 @@ use nara_scene::{
         PreparedPropertyWrite, PropertyAnimationClip, PropertyAnimationError,
         PropertyAnimationEvent, PropertyAppliers, PropertyKeyframe, PropertyMarker,
         PropertyPlaybackMode, PropertyTrack, SPRITE_COMPONENT_ID, Tween2d, TweenFinished,
-        TweenPlugin, validate_prepared_animation,
+        TweenPlugin,
+        graph::{
+            AnimationEvent, AnimationGraph, AnimationGraphError, AnimationGraphPlayer,
+            AnimationNode, AnimationState, AnimationStateEvent, ClipNode, StateMachineNode,
+        },
+        validate_prepared_animation,
     },
     authoring::{SceneDocument, SceneEntity},
     components::{AnimationSource, Camera2dSource},
@@ -515,15 +523,29 @@ fn prepared_morph_writer_composes_with_typed_index_fallbacks() {
     let component = MorphWeights3d::COMPONENT_ID;
     world.resource_mut::<PropertyAppliers>().register_prepared(
         component,
-        |_, entity, path, _| {
+        |world, entity, path, _| {
             use ComponentFieldPathSegment::{Field, Index};
             if !matches!(path.segments(), [Field(field), Index(1)] if field == "weights") {
                 return Ok(PreparedPropertyWrite::Unhandled);
             }
-            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                let mut morph = world.get_mut::<MorphWeights3d>(entity).unwrap();
-                morph.weights[1] = morph.weights[0] * 3.0;
-            })))
+            let before = world.get::<MorphWeights3d>(entity).unwrap().clone();
+            Ok(PreparedPropertyWrite::reversible(
+                move |world| {
+                    let Some(mut morph) = world.get_mut::<MorphWeights3d>(entity) else {
+                        return false;
+                    };
+                    if morph.weights.len() < 2 {
+                        return false;
+                    }
+                    morph.weights[1] = morph.weights[0] * 3.0;
+                    true
+                },
+                move |world| {
+                    if let Some(mut morph) = world.get_mut::<MorphWeights3d>(entity) {
+                        *morph = before;
+                    }
+                },
+            ))
         },
         |_, _, _| Ok(false),
     );
@@ -697,12 +719,28 @@ fn prepared_writer_observes_preceding_typed_and_schema_commits() {
     let world = app.world_mut().unwrap();
     world.resource_mut::<PropertyAppliers>().register_prepared(
         "test.Custom",
-        |_, entity, _, _| {
-            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                let weight = world.get::<MorphWeights3d>(entity).unwrap().weights[0];
-                let mut fields = world.get_mut::<AnimatedFields>(entity).unwrap();
-                fields.position.y = fields.position.x * weight;
-            })))
+        |world, entity, _, _| {
+            let before = world.get::<AnimatedFields>(entity).unwrap().position.y;
+            Ok(PreparedPropertyWrite::reversible(
+                move |world| {
+                    let Some(weight) = world
+                        .get::<MorphWeights3d>(entity)
+                        .and_then(|morph| morph.weights.first().copied())
+                    else {
+                        return false;
+                    };
+                    let Some(mut fields) = world.get_mut::<AnimatedFields>(entity) else {
+                        return false;
+                    };
+                    fields.position.y = fields.position.x * weight;
+                    true
+                },
+                move |world| {
+                    if let Some(mut fields) = world.get_mut::<AnimatedFields>(entity) {
+                        fields.position.y = before;
+                    }
+                },
+            ))
         },
         |_, _, _| Ok(true),
     );
@@ -748,12 +786,16 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     world.resource_mut::<PropertyAppliers>().register_prepared(
         SPRITE_COMPONENT_ID,
         |_, entity, _, _| {
-            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                world.entity_mut(entity).insert(
-                    Tween2d::new(STEP, Easing::Linear)
-                        .with_translation(Vec2::ZERO, Vec2::splat(6.0)),
-                );
-            })))
+            Ok(PreparedPropertyWrite::reversible(
+                move |world| {
+                    world.entity_mut(entity).insert(
+                        Tween2d::new(STEP, Easing::Linear)
+                            .with_translation(Vec2::ZERO, Vec2::splat(6.0)),
+                    );
+                    true
+                },
+                |_| {},
+            ))
         },
         |_, _, _| Ok(true),
     );
@@ -1181,5 +1223,217 @@ fn a_despawned_scene_row_is_rejected_before_preparing_its_write() {
         matches!(app.world().get::<AnimationPlayer>(owner).unwrap().error(),
             Some(PropertyAnimationError::MissingTarget(id)) if *id == entity_id(2)
         )
+    );
+}
+
+#[derive(Component, Schema)]
+#[component(immutable, on_discard = shrink_morph_during_commit)]
+#[schema(crate = "nara_reflect", id = "test.InterruptingField", version = 1)]
+struct InterruptingField {
+    value: f32,
+    #[schema(skip)]
+    morph: Option<Entity>,
+}
+
+#[derive(Resource)]
+struct InterruptCommit(bool);
+
+fn shrink_morph_during_commit(mut world: DeferredWorld<'_>, hook: HookContext) {
+    if world.resource::<InterruptCommit>().0
+        && let Some(morph) = world
+            .get::<InterruptingField>(hook.entity)
+            .and_then(|field| field.morph)
+        && let Some(mut component) = world.get_mut::<MorphWeights3d>(morph)
+    {
+        component.weights.truncate(1);
+    }
+}
+
+fn interrupting_targets(
+    app: &mut App,
+) -> (
+    Entity,
+    Entity,
+    AnimationTargetEntities,
+    PropertyAnimationClip,
+) {
+    app.register_scene_component::<InterruptingField>().unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(InterruptCommit(true));
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let (first, second) = (a.min(b), a.max(b));
+    world.entity_mut(first).insert((
+        Transform3d::IDENTITY,
+        InterruptingField {
+            value: 2.0,
+            morph: Some(second),
+        },
+    ));
+    world.entity_mut(second).insert(MorphWeights3d {
+        weights: vec![0.2, 0.4],
+    });
+    let first_id = entity_id(1);
+    let second_id = entity_id(2);
+    let targeted = |mut track: PropertyTrack, target| {
+        track.target_child = Some(target);
+        track
+    };
+    let clip = marked_clip(vec![
+        targeted(
+            constant_3d(
+                Transform3d::COMPONENT_ID,
+                "translation.x",
+                KeyframeValue::F32(9.0),
+            ),
+            first_id,
+        ),
+        targeted(
+            constant_3d(
+                InterruptingField::COMPONENT_ID,
+                "value",
+                KeyframeValue::F32(8.0),
+            ),
+            first_id,
+        ),
+        targeted(
+            constant_3d(
+                MorphWeights3d::COMPONENT_ID,
+                "weights[1]",
+                KeyframeValue::F32(0.8),
+            ),
+            second_id,
+        ),
+    ]);
+    let targets = AnimationTargetEntities::new([(first_id, first), (second_id, second)].into());
+    (first, second, targets, clip)
+}
+
+fn assert_pose_transaction(app: &App, first: Entity, second: Entity, committed: bool) {
+    let world = app.world();
+    assert_eq!(
+        world.get::<Transform3d>(first).unwrap().translation.x,
+        if committed { 9.0 } else { 0.0 }
+    );
+    assert_eq!(
+        world.get::<InterruptingField>(first).unwrap().value,
+        if committed { 8.0 } else { 2.0 }
+    );
+    assert_eq!(
+        world.get::<MorphWeights3d>(second).unwrap().weights,
+        [0.2, if committed { 0.8 } else { 0.4 }]
+    );
+}
+
+#[test]
+fn property_player_rolls_back_a_schema_hook_and_withholds_the_clock_and_markers() {
+    let mut app = app();
+    let (first, second, targets, clip) = interrupting_targets(&mut app);
+    let world = app.world_mut().unwrap();
+    let handle = add_asset(world, clip).unwrap();
+    let entity = world.spawn((AnimationPlayer::new(handle), targets)).id();
+    let mut markers = world
+        .resource::<Messages<PropertyAnimationEvent>>()
+        .get_cursor_current();
+
+    app.step_fixed(STEP).unwrap();
+    assert_pose_transaction(&app, first, second, false);
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(entity)
+            .unwrap()
+            .elapsed(),
+        Duration::ZERO
+    );
+    assert_eq!(markers.read(app.world().resource()).count(), 0);
+
+    app.world_mut().unwrap().resource_mut::<InterruptCommit>().0 = false;
+    app.step_fixed(STEP).unwrap();
+    assert_pose_transaction(&app, first, second, true);
+    assert_eq!(
+        app.world()
+            .get::<AnimationPlayer>(entity)
+            .unwrap()
+            .elapsed(),
+        STEP
+    );
+    assert_eq!(markers.read(app.world().resource()).count(), 1);
+}
+
+#[test]
+fn a_mid_commit_hook_leaves_the_graph_on_its_committed_revision_clock_and_events() {
+    let mut app = app();
+    let (first, second, targets, clip) = interrupting_targets(&mut app);
+    let world = app.world_mut().unwrap();
+    let before = add_asset(
+        world,
+        PropertyAnimationClip::new(STEP * 2, PropertyPlaybackMode::Loop, vec![], vec![]).unwrap(),
+    )
+    .unwrap();
+    let after = add_asset(world, clip).unwrap();
+    let graph = |clip, name: &str| {
+        AnimationGraph::new(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                aliases: vec![],
+                transitions: vec![],
+                states: vec![AnimationState {
+                    on_enter: vec![format!("enter {name}")],
+                    on_exit: vec![format!("exit {name}")],
+                    ..AnimationState::new(name, ClipNode::new(clip).into())
+                }],
+            }),
+            [],
+        )
+        .unwrap()
+    };
+    let handle = add_asset(world, graph(before, "old")).unwrap();
+    let mut player = AnimationGraphPlayer::new(handle);
+    player.set_hot_reload_blend_duration(Duration::ZERO);
+    let entity = world.spawn((player, targets)).id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, graph(after, "new"));
+    let mut markers = world
+        .resource::<Messages<AnimationEvent>>()
+        .get_cursor_current();
+    let mut events = world
+        .resource::<Messages<AnimationStateEvent>>()
+        .get_cursor_current();
+
+    app.step_fixed(STEP).unwrap();
+    assert_pose_transaction(&app, first, second, false);
+    let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+    assert!(matches!(
+        player.error(),
+        Some(AnimationGraphError::PoseCommitInterrupted)
+    ));
+    assert_eq!(player.current_state(), Some("old"));
+    assert_eq!(player.state_elapsed(), Some(STEP));
+    assert_eq!(markers.read(app.world().resource()).count(), 0);
+    assert_eq!(events.read(app.world().resource()).count(), 0);
+
+    app.world_mut().unwrap().resource_mut::<InterruptCommit>().0 = false;
+    app.step_fixed(STEP).unwrap();
+    assert_pose_transaction(&app, first, second, true);
+    let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+    assert_eq!(player.current_state(), Some("new"));
+    assert_eq!(player.state_elapsed(), Some(STEP));
+    assert!(player.error().is_none());
+    assert_eq!(
+        markers
+            .read(app.world().resource())
+            .map(|event| event.marker_name.as_str())
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .map(|event| event.name.as_str())
+            .collect::<Vec<_>>(),
+        ["exit old", "enter new"]
     );
 }

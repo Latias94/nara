@@ -194,10 +194,47 @@ pub enum BlendTimeSync {
     serde(deny_unknown_fields)
 )]
 pub struct BoneMask {
-    #[cfg_attr(feature = "authoring", serde(default))]
+    #[cfg_attr(
+        feature = "authoring",
+        serde(default, deserialize_with = "deserialize_mask_joints")
+    )]
     pub(super) joints: BTreeMap<EntityUuid, f32>,
     #[cfg_attr(feature = "authoring", serde(default))]
     pub(super) owner: f32,
+}
+
+#[cfg(feature = "authoring")]
+fn deserialize_mask_joints<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<EntityUuid, f32>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Joints;
+
+    impl<'de> Visitor<'de> for Joints {
+        type Value = BTreeMap<EntityUuid, f32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique joint UUIDs to bone weights")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut joints = BTreeMap::new();
+            while let Some((joint, weight)) = map.next_entry()? {
+                if joints.insert(joint, weight).is_some() {
+                    return Err(A::Error::custom(format_args!(
+                        "duplicate bone mask joint {joint}"
+                    )));
+                }
+                if joints.len() > MAX_MASK_JOINTS {
+                    return Err(A::Error::custom("too many bone mask joints"));
+                }
+            }
+            Ok(joints)
+        }
+    }
+
+    deserializer.deserialize_map(Joints)
 }
 
 impl BoneMask {

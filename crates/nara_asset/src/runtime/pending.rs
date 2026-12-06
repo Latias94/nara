@@ -11,7 +11,7 @@ use nara_ecs::{Mut, Resource};
 
 use crate::{
     Asset, AssetError, AssetHandleId, AssetPath, AssetProductRef, AssetServer, AssetStates, Handle,
-    LoadState,
+    LoadState, NpakEntryKind,
 };
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 use crate::{AssetVersion, RuntimeAssetSource};
@@ -72,6 +72,36 @@ impl AssetServer {
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
         self.enqueue_product(reference, false)
+    }
+
+    /// Preflights a link using the mounted source's exact product index and its Rust type claim.
+    /// This does not reserve a handle or enqueue a load. The source must report the product kind.
+    pub fn validate_linked_product<T: Asset>(
+        &self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        let source = self
+            .runtime
+            .source
+            .as_ref()
+            .ok_or(AssetError::MissingRuntimeSource)?;
+        if !self.runtime.registry.contains::<T>() {
+            return Err(AssetError::MissingLoader(type_name::<T>()));
+        }
+        let actual = source
+            .backend()
+            .product_kind(reference)
+            .map_err(|error| error.into_kind_request(reference))?
+            .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+        if actual != expected {
+            return Err(AssetError::WrongRuntimeProductKind {
+                reference,
+                expected,
+                actual,
+            });
+        }
+        self.validate_product_type::<T>(reference)
     }
 
     fn enqueue_product<T: Asset>(

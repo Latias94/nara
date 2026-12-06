@@ -90,9 +90,18 @@ impl BlendSpace2d {
         Some(Self { points, topology })
     }
 
-    /// Returns positive weights in authored index order, followed by zero-weight padding.
-    #[cfg(feature = "runtime")]
+    #[cfg(all(test, feature = "runtime"))]
     pub(super) fn weights(&self, value: Vec2) -> [(usize, f64); 3] {
+        self.weights_with_hint(value, &mut None)
+    }
+
+    /// Returns positive weights in authored index order and remembers the last interior face.
+    #[cfg(feature = "runtime")]
+    pub(super) fn weights_with_hint(
+        &self,
+        value: Vec2,
+        face: &mut Option<usize>,
+    ) -> [(usize, f64); 3] {
         debug_assert!(value.is_finite());
         let value = Point::from(value);
         let point = |index: u32| Point::from(self.points[index as usize]);
@@ -123,25 +132,39 @@ impl BlendSpace2d {
                 triangles,
                 hull_edges,
             } => {
-                for &triangle in triangles {
+                let in_face = |&triangle: &[u32; 3]| {
                     let [a, b, c] = triangle.map(point);
                     let areas = [area(b, c, value), area(c, a, value), area(a, b, value)];
                     if areas.iter().any(|&area| area < 0.0) {
-                        continue;
+                        return None;
                     }
                     if let Some(edge) = areas.iter().position(|&area| area == 0.0) {
-                        return pair_weights(
+                        return Some(pair_weights(
                             &self.points,
                             triangle[(edge + 1) % 3],
                             triangle[(edge + 2) % 3],
                             value,
-                        );
+                        ));
                     }
                     let total: f64 = areas.iter().sum();
                     let mut weights =
                         std::array::from_fn(|i| (triangle[i] as usize, areas[i] / total));
                     weights.sort_unstable_by_key(|&(index, _)| index);
+                    Some(weights)
+                };
+                if let Some(weights) = face
+                    .and_then(|index| triangles.get(index))
+                    .and_then(in_face)
+                {
                     return weights;
+                }
+                for (index, triangle) in triangles.iter().enumerate() {
+                    if *face != Some(index)
+                        && let Some(weights) = in_face(triangle)
+                    {
+                        *face = Some(index);
+                        return weights;
+                    }
                 }
 
                 // Each exterior Voronoi region is an outward edge strip or a vertex wedge.

@@ -2,6 +2,9 @@
 
 use crate::{AssetSourcePath, NpakEntryKind, NpakEntryKind::*};
 
+/// Maximum size of a direct `.animgraph.ron` source read.
+pub const MAX_ANIMATION_GRAPH_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Classification of the longest recognized dot-delimited filename suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuffixClassification<'a> {
@@ -106,7 +109,7 @@ suffix_table! {
         MESH_2D_IMPORTER = "nara.mesh2d", MESH_2D_EXTENSIONS = &["mesh2d.ron"], Imported(Mesh2d), Inherit;
         SPRITE_ANIMATION_IMPORTER = "nara.sprite-animation", SPRITE_ANIMATION_EXTENSIONS = &["flipbook.ron"], Direct(SpriteAnimation), Inherit;
         PROPERTY_ANIMATION_IMPORTER = "nara.property-animation", PROPERTY_ANIMATION_EXTENSIONS = &["anim.ron"], Direct(PropertyAnimation), Inherit;
-        ANIMATION_GRAPH_IMPORTER = "nara.animation-graph", ANIMATION_GRAPH_EXTENSIONS = &["animgraph.ron"], Imported(AnimationGraph), Inherit;
+        ANIMATION_GRAPH_IMPORTER = "nara.animation-graph", ANIMATION_GRAPH_EXTENSIONS = &["animgraph.ron"], Direct(AnimationGraph), Inherit;
         TIMELINE_IMPORTER = "nara.timeline", TIMELINE_EXTENSIONS = &["timeline.ron"], Imported(Timeline), Inherit;
         LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), Inherit;
         DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), Inherit;

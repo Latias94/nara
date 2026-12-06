@@ -1,9 +1,6 @@
-use std::sync::Arc;
-
 use nara_asset::{
-    RuntimeAssetSource,
-    cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
-    load_asset_sync, set_runtime_asset_source,
+    NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync, set_runtime_asset_source,
+    source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{Quat, Vec3};
 use nara_scene::{
@@ -34,15 +31,15 @@ pub(super) fn exercise_cursor_pages(execute: ExecuteBatch) {
         ..
     } = fixture;
     let scene_id = OTHER_SCENE.parse().unwrap();
-    let bytes = encode_npak(&[NpakInput::new(
-        scene_id,
-        NpakEntryKind::Scene,
-        fixture.asset.bytes(),
-        NpakCompression::None,
-    )])
-    .unwrap();
-    let source =
-        RuntimeAssetSource::from_npak_archive(Arc::new(NpakArchive::from_bytes(bytes).unwrap()));
+    let mut files = MemoryAssetSource::default();
+    files
+        .insert(&asset_id_path(scene_id), fixture.asset.bytes())
+        .unwrap();
+    let source = RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [(scene_id, NpakEntryKind::Scene)],
+    );
     let world = fixture.world();
     set_runtime_asset_source(world, source).unwrap();
     load_asset_sync::<SceneAsset>(world, scene_id).unwrap();

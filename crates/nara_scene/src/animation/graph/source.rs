@@ -10,7 +10,7 @@ use super::{
 #[cfg(feature = "cook")]
 use super::{CookedAnimationGraph, blend_space::BlendSpace2d};
 
-pub const MAX_ANIMATION_GRAPH_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub use nara_asset::MAX_ANIMATION_GRAPH_SOURCE_BYTES;
 
 #[derive(Deserialize)]
 #[serde(rename = "AnimationGraph", deny_unknown_fields)]
@@ -62,8 +62,9 @@ impl AnimationGraphSource {
     /// ```
     pub fn from_ron(source: &str) -> Result<Self, AnimationGraphError> {
         validate_source_size(source.len())?;
+        // RON counts containers, variants and tuple fields independently of graph nodes.
         let document: Document = ron::Options::default()
-            .with_recursion_limit(MAX_DEPTH * 6)
+            .with_recursion_limit(MAX_DEPTH * 12)
             .from_str(source)?;
         let data = GraphData::compile(
             document.root,

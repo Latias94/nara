@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod asset_links;
+
 const CLIP: AssetProductRef = AssetProductRef::primary(
     match nara_core::AssetId::try_from_uuid(Uuid::from_u128(1)) {
         Ok(id) => id,
@@ -57,7 +60,7 @@ fn v1_clip_has_stable_framing_and_rejects_malformed_payloads() {
     assert!(CookedAnimationGraph::from_cooked(&oversized).is_err());
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
     use nara_asset::{
@@ -186,6 +189,29 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
         player(&app, entity).error(),
         Some(AnimationGraphError::FailedClip(_))
     ));
+    assert_eq!(pose(&app, entity).translation.x, 5.0);
+
+    let world = app.world_mut().unwrap();
+    let repaired = world
+        .resource::<AssetServer>()
+        .get_product_handle::<PropertyAnimationClip>(invalid_clip)
+        .unwrap();
+    world
+        .resource_mut::<Assets<PropertyAnimationClip>>()
+        .insert(
+            repaired,
+            PropertyAnimationClip::from_cooked(&clip_bytes).unwrap(),
+        );
+    assert!(matches!(
+        world
+            .resource::<AssetStates>()
+            .state(repaired.id())
+            .unwrap()
+            .load_state(),
+        nara_asset::LoadState::Failed { .. }
+    ));
+    app.step_fixed(ms(10)).unwrap();
+    assert!(player(&app, entity).error().is_none());
     assert_eq!(pose(&app, entity).translation.x, 5.0);
 }
 
@@ -378,4 +404,68 @@ fn ron_rejects_nonfinite_inputs_duplicate_names_and_bad_references() {
             "{to}"
         );
     }
+}
+
+#[test]
+fn child_edge_budget_rejects_a_blend_space_before_reading_its_topology() {
+    let mut wire = clip_wire(CLIP);
+    wire[48..52].copy_from_slice(&3_u32.to_le_bytes());
+    let mut writer = Writer(wire);
+    writer
+        .node(&Node::Blend1D {
+            parameter: 0,
+            positions: vec![0.0],
+            children: vec![0],
+            time_sync: BlendTimeSync::Independent,
+        })
+        .unwrap();
+    writer.byte(2);
+    writer.index(0);
+    writer.index(1);
+    writer.tag(&SYNC, BlendTimeSync::Independent);
+    // The first blend consumed one of the two edges. This blend should fail at its count.
+    writer.index(2);
+    assert!(matches!(
+        CookedAnimationGraph::from_cooked(&writer.0),
+        Err(InvalidCooked("child-edge budget exceeded"))
+    ));
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn authored_recursion_accepts_32_graph_levels_and_rejects_33() {
+    use crate::animation::graph::{AnimationGraphSource, definition::MAX_DEPTH};
+
+    let mut node = format!(r#"Clip((clip: Asset("{}")))"#, CLIP.source_id());
+    let wrap = |node: &str| format!(r#"Blend1D((parameter: "x", samples: [(0.0, {node})]))"#);
+    for _ in 1..MAX_DEPTH {
+        node = wrap(&node);
+    }
+    let source = |node| {
+        format!(r#"AnimationGraph(parameters: [(name: "x", default: Float(0.0))], root: {node})"#)
+    };
+    assert!(AnimationGraphSource::from_ron(&source(&node)).is_ok());
+    assert!(matches!(
+        AnimationGraphSource::from_ron(&source(&wrap(&node))),
+        Err(AnimationGraphError::InvalidGraph(_))
+    ));
+}
+
+#[cfg(feature = "cook")]
+#[test]
+fn authored_bone_mask_rejects_duplicate_joint_ids() {
+    use crate::animation::graph::AnimationGraphSource;
+
+    let joint = "00000000-0000-0000-0000-000000000003";
+    let source = SOURCE.replace(
+        &format!(r#""{joint}": 1.0"#),
+        &format!(r#""{joint}": 1.0, "{joint}": 0.5"#),
+    );
+    let error = AnimationGraphSource::from_ron(&source).unwrap_err();
+    assert!(matches!(error, AnimationGraphError::Source(_)));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("duplicate bone mask joint {joint}"))
+    );
 }

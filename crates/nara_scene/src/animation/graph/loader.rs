@@ -1,8 +1,9 @@
 use std::{convert::Infallible, sync::Arc};
 
+use nara_app::{App, PluginError};
 use nara_asset::{
-    AssetError, AssetLoadContext, AssetLoader, AssetProductRef, Handle, NpakEntryKind,
-    RuntimeAssetMode,
+    AssetAppExt, AssetError, AssetLoadContext, AssetLoader, AssetProductRef, AssetServer, Handle,
+    NpakEntryKind, RuntimeAssetMode,
 };
 
 use super::{
@@ -77,6 +78,20 @@ impl From<CookedAnimationGraph> for AnimationGraph {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnimationGraphAssetLoader;
+
+impl AnimationGraphAssetLoader {
+    /// Installs the default loader when the app has no loader for animation graphs.
+    pub fn register(app: &mut App) -> Result<&mut App, PluginError> {
+        if app
+            .world()
+            .get_resource::<AssetServer>()
+            .is_some_and(|server| server.loader_registry().contains::<AnimationGraph>())
+        {
+            return Ok(app);
+        }
+        app.register_asset_loader(Self)
+    }
+}
 
 impl AssetLoader for AnimationGraphAssetLoader {
     type Asset = AnimationGraph;

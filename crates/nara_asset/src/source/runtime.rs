@@ -580,6 +580,7 @@ impl RuntimeAssetBackend for ProjectBackend {
         }
         let limit = match expected {
             Some(NpakEntryKind::TileSet) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
+            Some(NpakEntryKind::AnimationGraph) => crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES,
             Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation) => {
                 8 * 1024 * 1024
             }

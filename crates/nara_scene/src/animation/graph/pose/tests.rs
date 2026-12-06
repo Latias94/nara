@@ -86,8 +86,8 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
-        for write in writes {
-            write.commit(&mut self.world);
+        for mut write in writes {
+            assert!(write.commit(&mut self.world));
         }
         *self.world.get::<Transform3d>(self.entity).unwrap()
     }
@@ -324,13 +324,25 @@ fn write_only_prepared_property_accepts_full_override_without_restoration() {
     let mut appliers = PropertyAppliers::default();
     appliers.register_prepared(
         COMPONENT,
-        |_, target, path, value| {
+        |world, target, path, value| {
             let Value::F32(x) = *value else {
                 return Err(PropertyAnimationError::WrongValue(path.clone()));
             };
-            Ok(PreparedPropertyWrite::Ready(Box::new(move |world| {
-                world.get_mut::<Transform3d>(target).unwrap().translation.x = x;
-            })))
+            let before = world.get::<Transform3d>(target).unwrap().translation.x;
+            Ok(PreparedPropertyWrite::reversible(
+                move |world| {
+                    let Some(mut transform) = world.get_mut::<Transform3d>(target) else {
+                        return false;
+                    };
+                    transform.translation.x = x;
+                    true
+                },
+                move |world| {
+                    if let Some(mut transform) = world.get_mut::<Transform3d>(target) {
+                        transform.translation.x = before;
+                    }
+                },
+            ))
         },
         |_, _, _| Ok(true),
     );

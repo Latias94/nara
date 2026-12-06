@@ -13,9 +13,11 @@ use crate::animation::{
         pose::{
             BindingFields, Field, Pose, Sample, VectorPath, merge_vector_channel, vector_channel,
         },
+        root_motion::RootMotionContext,
     },
     player::read_rest_property,
 };
+use crate::spatial::Transform3d;
 
 pub(super) fn migrate_states(
     previous: &Playback,
@@ -23,14 +25,29 @@ pub(super) fn migrate_states(
     entity: Entity,
     scratch: &mut TickScratch,
 ) {
+    let old = &previous.asset.graph.0;
+    let mut retained = vec![false; old.nodes.len()];
     migrate(
         previous,
-        previous.asset.graph.0.root(),
+        old.root(),
         data,
         data.root(),
-        entity,
-        scratch,
+        &mut scratch.nodes,
+        &mut retained,
     );
+    for (slot, retained) in retained.into_iter().enumerate() {
+        if !retained
+            && let NodeState::Machine(state) = &previous.nodes[slot]
+            && let Node::Machine(machine) = &old.nodes[slot].kind
+        {
+            scratch.queue_state_events(
+                entity,
+                &machine.states[state.current],
+                AnimationStateEventKind::Exit,
+                Duration::ZERO,
+            );
+        }
+    }
 }
 
 fn migrate(
@@ -38,8 +55,8 @@ fn migrate(
     old: usize,
     data: &RuntimeGraph,
     new: usize,
-    entity: Entity,
-    scratch: &mut TickScratch,
+    nodes: &mut [NodeState],
+    retained: &mut [bool],
 ) {
     let old_node = &previous.asset.graph.0.nodes[old].kind;
     let new_node = &data.nodes[new].kind;
@@ -52,11 +69,11 @@ fn migrate(
                 base: b, layer: bl, ..
             },
         ) => {
-            migrate(previous, *a, data, *b, entity, scratch);
-            migrate(previous, *al, data, *bl, entity, scratch);
+            migrate(previous, *a, data, *b, nodes, retained);
+            migrate(previous, *al, data, *bl, nodes, retained);
         }
-        (Node::Layer { base, .. }, _) => migrate(previous, *base, data, new, entity, scratch),
-        (_, Node::Layer { base, .. }) => migrate(previous, old, data, *base, entity, scratch),
+        (Node::Layer { base, .. }, _) => migrate(previous, *base, data, new, nodes, retained),
+        (_, Node::Layer { base, .. }) => migrate(previous, old, data, *base, nodes, retained),
         (Node::Machine(old_machine), _) => {
             let NodeState::Machine(active) = &previous.nodes[old] else {
                 return;
@@ -69,7 +86,8 @@ fn migrate(
                     .position(|state| state.name == old_state.name)
             {
                 // Keep the activity by name. The new subtree owns its own clocks and fade.
-                scratch.nodes[new] = NodeState::Machine(MachineState {
+                retained[old] = true;
+                nodes[new] = NodeState::Machine(MachineState {
                     current,
                     ..MachineState::default()
                 });
@@ -78,15 +96,8 @@ fn migrate(
                     old_state.node,
                     data,
                     new_machine.states[current].node,
-                    entity,
-                    scratch,
-                );
-            } else {
-                scratch.queue_state_events(
-                    entity,
-                    old_state,
-                    AnimationStateEventKind::Exit,
-                    Duration::ZERO,
+                    nodes,
+                    retained,
                 );
             }
         }
@@ -104,7 +115,7 @@ fn migrate(
         ) => {
             for (position, &child) in b.iter().zip(bc) {
                 if let Some(index) = a.iter().position(|old| old == position) {
-                    migrate(previous, ac[index], data, child, entity, scratch);
+                    migrate(previous, ac[index], data, child, nodes, retained);
                 }
             }
         }
@@ -122,7 +133,7 @@ fn migrate(
         ) => {
             for (position, &child) in b.points.iter().zip(bc) {
                 if let Some(index) = a.points.iter().position(|old| old == position) {
-                    migrate(previous, ac[index], data, child, entity, scratch);
+                    migrate(previous, ac[index], data, child, nodes, retained);
                 }
             }
         }
@@ -176,6 +187,10 @@ impl Snapshot {
 
     pub(super) fn remap(&mut self, indices: &[Option<usize>]) {
         remap(&mut self.0, indices);
+    }
+
+    pub(super) fn contains(&self, index: usize) -> bool {
+        self.0.contains_key(&index)
     }
 
     fn previous(
@@ -238,9 +253,60 @@ pub(super) struct DeadBlend {
 
 #[derive(Clone)]
 struct Offset {
+    outgoing: CommittedField,
     destination: Value,
-    difference: [f64; 4],
-    velocity: [f64; 4],
+    settle: Option<Value>,
+}
+
+impl Offset {
+    fn follow_destination(&mut self, pose: &Pose, fields: BindingFields<'_>, index: usize) {
+        if let Some(sample) = pose.fields.get(&index) {
+            self.destination = sample.value.clone();
+            self.settle = None;
+            return;
+        }
+        let field = fields.field(index);
+        if !fields.can_fold_axes(field) {
+            return;
+        }
+        match field.vector_path() {
+            Some(VectorPath::Axis(axis)) => {
+                if let Some(sample) = fields
+                    .find(field, &field.path.segments()[..1])
+                    .and_then(|parent| pose.fields.get(&parent))
+                    && let Some(channel) = vector_channel(&sample.value, axis)
+                {
+                    self.destination = Value::F32(channel);
+                }
+            }
+            Some(VectorPath::Whole) if linear_vector(&self.destination) => {
+                // Absent channels finish at their last destination while authored axes keep moving.
+                for (axis, index) in fields.vector_axes(field).into_iter().enumerate() {
+                    if let Some(sample) = index.and_then(|index| pose.fields.get(&index)) {
+                        merge_vector_channel(&mut self.destination, &sample.value, axis);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn correction(&self, elapsed: f64, decay: f64) -> Result<[f64; 4], AnimationGraphError> {
+        let velocity = self.outgoing.velocity.map(|v| v * elapsed);
+        let mut outgoing = self.outgoing.value.clone();
+        if matches!(outgoing, Value::Quat(_)) {
+            // Extrapolate in rotation space before taking the shortest arc to the new sample.
+            apply_difference(&mut outgoing, velocity)?;
+        }
+        let Some(diff) = difference(&self.destination, &outgoing) else {
+            return Ok([0.0; 4]);
+        };
+        Ok(if matches!(outgoing, Value::Quat(_)) {
+            diff.map(|channel| channel * decay)
+        } else {
+            std::array::from_fn(|i| (diff[i] + velocity[i]) * decay)
+        })
+    }
 }
 
 impl DeadBlend {
@@ -250,48 +316,64 @@ impl DeadBlend {
         fields: BindingFields<'_>,
         previous: &Snapshot,
         duration: Duration,
+        root: Option<RootMotionContext>,
     ) -> Result<Option<Self>, AnimationGraphError> {
         let fields = fields.with_world(world, None);
+        let mut settle = BTreeMap::new();
         for (&index, old) in &previous.0 {
             if pose.covers(index, fields) {
                 continue;
             }
             let field = fields.field(index);
-            if target_gone(world, field, &old.value) {
+            if root_owns(root, field) || !target_available(world, field, &old.value)? {
                 continue;
             }
-            let rest = field.rest()?.clone();
+            let rest = field.rest()?;
             if !rest.is_finite() {
                 return Err(AnimationGraphError::NonFiniteSample);
             }
+            let mut value = rest.clone();
+            if !duration.is_zero()
+                && matches!(old.value, Value::Quat(_))
+                && let Value::Vec4(channels) = rest
+            {
+                let transform = Transform3d {
+                    rotation: Quat::from_array(channels.to_array()),
+                    ..Transform3d::IDENTITY
+                };
+                value = Value::Quat(transform.orientation());
+                settle.insert(index, rest.clone());
+            }
             pose.fields
-                .insert(index, Sample::new(rest.clone(), rest.clone(), None));
+                .insert(index, Sample::new(value.clone(), value, None));
         }
         if duration.is_zero() {
             return Ok(None);
         }
         let mut offsets = BTreeMap::new();
         for (&index, sample) in &mut pose.fields {
-            let live = || read(world, fields.field(index), &sample.value).ok();
-            if let Some(outgoing) = previous
-                .previous(fields, index, &sample.value, live)
-                .or_else(|| {
-                    live().map(|value| CommittedField {
-                        value,
-                        velocity: [0.0; 4],
+            let field = fields.field(index);
+            let live = || read(world, field, &sample.value).ok();
+            if !root_owns(root, field)
+                && let Some(outgoing) = previous
+                    .previous(fields, index, &sample.value, live)
+                    .or_else(|| {
+                        live().map(|value| CommittedField {
+                            value,
+                            velocity: [0.0; 4],
+                        })
                     })
-                })
-                && let Some(difference) = difference(&sample.value, &outgoing.value)
+                && difference(&sample.value, &outgoing.value).is_some()
             {
+                let destination = std::mem::replace(&mut sample.value, outgoing.value.clone());
                 offsets.insert(
                     index,
                     Offset {
-                        destination: sample.value.clone(),
-                        difference,
-                        velocity: outgoing.velocity,
+                        outgoing,
+                        destination,
+                        settle: settle.remove(&index),
                     },
                 );
-                sample.value = outgoing.value;
             }
         }
         Ok((!offsets.is_empty()).then_some(Self {
@@ -307,48 +389,85 @@ impl DeadBlend {
         pose: &mut Pose,
         fields: BindingFields<'_>,
         delta: Duration,
+        root: Option<RootMotionContext>,
     ) -> Result<Option<Self>, AnimationGraphError> {
+        let fields = fields.with_world(world, None);
         self.elapsed = self.elapsed.saturating_add(delta).min(self.duration);
         let elapsed = self.elapsed.as_secs_f64();
+        let finished = self.elapsed == self.duration;
         let t = elapsed / self.duration.as_secs_f64();
         let decay = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t);
-        // A state may stop writing a channel before its offset has decayed. Finish at
-        // that channel's latest unblended sample, or its rest pose if it was retired.
-        let missing: Vec<_> = self
-            .offsets
-            .iter()
-            .filter(|&(&index, offset)| {
-                !pose.covers(index, fields)
-                    && !target_gone(world, fields.field(index), &offset.destination)
-            })
-            .map(|(&index, offset)| {
-                let value = &offset.destination;
-                (index, Sample::new(value.clone(), value.clone(), None))
-            })
-            .collect();
-        pose.fields.extend(missing);
+        self.offsets
+            .retain(|&index, _| !root_owns(root, fields.field(index)));
+
+        let mut missing = Vec::new();
         for (&index, offset) in &mut self.offsets {
-            let Some(sample) = pose.fields.get_mut(&index) else {
-                continue;
-            };
-            if discriminant(&offset.destination) != discriminant(&sample.value) {
-                offset.difference = [0.0; 4];
-                offset.velocity = [0.0; 4];
+            offset.follow_destination(pose, fields, index);
+            if !pose.covers(index, fields)
+                && target_available(world, fields.field(index), &offset.destination)?
+            {
+                let destination = if finished {
+                    offset.settle.as_ref().unwrap_or(&offset.destination)
+                } else {
+                    &offset.destination
+                };
+                missing.push((
+                    index,
+                    Sample::new(destination.clone(), destination.clone(), None),
+                ));
             }
-            offset.destination = sample.value.clone();
-            if decay > 0.0 {
-                let correction = std::array::from_fn(|i| {
-                    (offset.difference[i] + offset.velocity[i] * elapsed) * decay
-                });
+        }
+        pose.fields.extend(missing);
+        if finished {
+            return Ok(None);
+        }
+
+        for (&index, sample) in &mut pose.fields {
+            let field = fields.field(index);
+            let offset = self.offsets.get(&index);
+            let mut correction = offset
+                .map(|offset| offset.correction(elapsed, decay))
+                .transpose()?
+                .unwrap_or_default();
+            if fields.can_fold_axes(field) {
+                match field.vector_path() {
+                    Some(VectorPath::Axis(axis)) if offset.is_none() => {
+                        if let Some(parent) = fields
+                            .find(field, &field.path.segments()[..1])
+                            .and_then(|parent| self.offsets.get(&parent))
+                            .filter(|parent| linear_vector(&parent.destination))
+                        {
+                            correction[0] = parent.correction(elapsed, decay)?[axis];
+                        }
+                    }
+                    Some(VectorPath::Whole) if linear_vector(&sample.value) => {
+                        for (axis, index) in fields.vector_axes(field).into_iter().enumerate() {
+                            if let Some(offset) = index.and_then(|index| self.offsets.get(&index)) {
+                                correction[axis] = offset.correction(elapsed, decay)?[0];
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if correction != [0.0; 4] {
                 apply_difference(&mut sample.value, correction)?;
             }
         }
-        Ok((self.elapsed < self.duration).then_some(self))
+        Ok((!self.offsets.is_empty()).then_some(self))
     }
 
     pub(super) fn remap(&mut self, indices: &[Option<usize>]) {
         remap(&mut self.offsets, indices);
     }
+}
+
+fn linear_vector(value: &Value) -> bool {
+    matches!(value, Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_))
+}
+
+fn root_owns(root: Option<RootMotionContext>, field: &Field) -> bool {
+    root.is_some_and(|root| root.extracts_full_pose(field.target, &field.component, &field.path))
 }
 
 fn remap<T>(fields: &mut BTreeMap<usize, T>, indices: &[Option<usize>]) {
@@ -362,14 +481,20 @@ fn read(world: &World, field: &Field, sample: &Value) -> Result<Value, PropertyA
     read_rest_property(world, field.target, &field.component, &field.path, sample)
 }
 
-fn target_gone(world: &World, field: &Field, value: &Value) -> bool {
-    matches!(
-        read(world, field, value),
-        Err(PropertyAnimationError::MissingComponent(_) | PropertyAnimationError::MissingApplier(_))
-            | Err(PropertyAnimationError::Schema(
-                ComponentCodecError::FieldPath(ComponentFieldPathError::IndexOutOfBounds { .. })
-            ))
-    )
+fn target_available(
+    world: &World,
+    field: &Field,
+    value: &Value,
+) -> Result<bool, AnimationGraphError> {
+    match read(world, field, value) {
+        Ok(_) => Ok(true),
+        Err(PropertyAnimationError::MissingComponent(_))
+        | Err(PropertyAnimationError::Schema(ComponentCodecError::FieldPath(
+            ComponentFieldPathError::IndexOutOfBounds { .. },
+        ))) => Ok(false),
+        Err(PropertyAnimationError::MissingApplier(_)) => Err(field.missing_rest()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn difference(from: &Value, to: &Value) -> Option<[f64; 4]> {

@@ -2,7 +2,7 @@ use std::{mem, time::Duration};
 
 use bevy_ecs::{component::Component, entity::Entity, world::World};
 use nara_core::{EntityUuid, Mat3, Quat, Vec3, Vec4};
-use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment};
+use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{
     animation::{KeyframeValue, PropertyPlaybackMode, PropertyTrack, player::sample_time},
@@ -161,6 +161,18 @@ impl RootMotionContext {
 
     pub(super) fn keeps_owner_plane(&self) -> bool {
         self.root_is_owner && self.mode == RootMotionMode::PlanarXZAndYaw
+    }
+
+    pub(super) fn extracts_full_pose(
+        self,
+        target: Entity,
+        component: &ComponentTypeId,
+        path: &ComponentFieldPath,
+    ) -> bool {
+        self.mode == RootMotionMode::Full3d
+            && target == self.root
+            && component.as_str() == Transform3d::COMPONENT_ID
+            && matches!(path.top_level_field(), Some("translation" | "rotation"))
     }
 
     pub(super) fn sample(

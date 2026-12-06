@@ -27,6 +27,8 @@ use crate::{
     spatial::{MorphWeights3d, Transform2d, Transform3d},
 };
 
+mod reload_regressions;
+
 const EPSILON: f32 = 1e-5;
 
 pub(super) fn app() -> App {

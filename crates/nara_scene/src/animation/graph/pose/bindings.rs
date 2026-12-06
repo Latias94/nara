@@ -59,7 +59,7 @@ impl Field {
         })
     }
 
-    pub(super) fn missing_rest(&self) -> AnimationGraphError {
+    pub(in crate::animation::graph) fn missing_rest(&self) -> AnimationGraphError {
         AnimationGraphError::MissingRestPose {
             component: self.component.clone(),
             path: self.path.clone(),
@@ -250,7 +250,7 @@ impl Bindings {
                         registered_rest().and_then(|rest| {
                             rest.or_else(|| {
                                 // Restoration writes the original channels, including nonunit rotations.
-                                let authored = if track.path.top_level_field() == Some("rotation") {
+                                let authored = if matches!(track.path.segments(), [ComponentFieldPathSegment::Field(field)] if field == "rotation") {
                                     &KeyframeValue::Vec4(Vec4::ZERO)
                                 } else {
                                     authored

@@ -12,9 +12,7 @@ use bevy_ecs::{
     prelude::{Component, Local, Messages, QueryState, With, World},
 };
 use nara_app::{FixedTime, VirtualTime};
-use nara_asset::{
-    AssetHandleId, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle, LoadState,
-};
+use nara_asset::{AssetSlotRevision, Assets, Handle};
 use nara_reflect::Schema;
 
 use super::{
@@ -29,17 +27,20 @@ use crate::{
     animation::{
         AnimationClock, KeyframeValue, PropertyAnimationClip, PropertyAnimationError,
         player::{
-            CommitProperty, PropertySample, read_rest_property, scene_target, stage_properties,
+            CommitProperty, PropertySample, commit_properties, read_rest_property, scene_target,
+            stage_properties,
         },
     },
     spatial::Transform3d,
 };
 
+mod assets;
 mod evaluate;
 mod reload;
 #[cfg(test)]
 mod tests;
 
+use assets::{Candidate, ClipRequests, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
 use reload::{DeadBlend, Snapshot};
 
@@ -56,7 +57,8 @@ pub struct AnimationGraphPlayer {
     playing: bool,
     sampling: bool,
     runtime: Option<Playback>,
-    candidate: Option<(ResolvedGraph, u64)>,
+    candidate: Option<Candidate>,
+    clip_requests: ClipRequests,
     snapshot: Snapshot,
     dead_blend: Option<DeadBlend>,
     hot_reload_blend_duration: Duration,
@@ -77,6 +79,7 @@ impl AnimationGraphPlayer {
             sampling: false,
             runtime: None,
             candidate: None,
+            clip_requests: ClipRequests::new(),
             snapshot: Snapshot::new(),
             dead_blend: None,
             hot_reload_blend_duration: Duration::from_millis(150),
@@ -102,6 +105,7 @@ impl AnimationGraphPlayer {
     pub fn restart(&mut self) {
         self.runtime = None;
         self.candidate = None;
+        self.clip_requests.clear();
         self.snapshot = Snapshot::new();
         self.dead_blend = None;
         self.playing = true;
@@ -243,6 +247,10 @@ enum NodeState {
     Blend {
         cycles: f64,
     },
+    Blend2D {
+        cycles: f64,
+        face: Option<usize>,
+    },
     Machine(MachineState),
 }
 
@@ -255,6 +263,10 @@ impl Clone for NodeState {
                 revision: revision.clone(),
             },
             Self::Blend { cycles } => Self::Blend { cycles: *cycles },
+            Self::Blend2D { cycles, face } => Self::Blend2D {
+                cycles: *cycles,
+                face: *face,
+            },
             Self::Machine(machine) => Self::Machine(machine.clone()),
         }
     }
@@ -367,6 +379,31 @@ impl<T> Ord for QueuedEvent<T> {
 }
 
 impl TickScratch {
+    fn deactivate_subtree(
+        &mut self,
+        graph: &super::loader::RuntimeGraph,
+        slot: usize,
+        entity: Entity,
+        time: Duration,
+    ) {
+        let subtree = graph.nodes[slot].start..=slot;
+        // Postorder visits the active descendants before their containing machine.
+        for index in subtree.clone() {
+            if let NodeState::Machine(state) = &self.nodes[index]
+                && let Node::Machine(machine) = &graph.nodes[index].kind
+            {
+                self.queue_state_events(
+                    entity,
+                    &machine.states[state.current],
+                    AnimationStateEventKind::Exit,
+                    time,
+                );
+            }
+        }
+        self.nodes[subtree.clone()].fill(NodeState::New);
+        self.visited_machines[subtree].fill(false);
+    }
+
     fn queue_state_events(
         &mut self,
         entity: Entity,
@@ -500,30 +537,23 @@ fn commit(
         return RootMotionDelta::IDENTITY;
     };
     player.bypass_change_detection().sampling = true;
-    for write in tick.writes {
-        if !write.commit(world) {
-            if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity)
-                && player.sampling
-            {
-                player.sampling = false;
-                player.error = Some(AnimationGraphError::PoseCommitInterrupted);
-            }
-            return RootMotionDelta::IDENTITY;
-        }
-        if !world
+    // A component hook can restart, replace, or remove the player during a prepared write.
+    if !commit_properties(world, tick.writes, |world| {
+        world
             .get::<AnimationGraphPlayer>(entity)
             .is_some_and(|player| player.sampling)
+    }) {
+        if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity)
+            && player.sampling
         {
-            return RootMotionDelta::IDENTITY;
+            player.sampling = false;
+            player.error = Some(AnimationGraphError::PoseCommitInterrupted);
         }
+        return RootMotionDelta::IDENTITY;
     }
-    // A component hook can restart, replace, or remove the player during a prepared write.
     let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
         return RootMotionDelta::IDENTITY;
     };
-    if !player.sampling {
-        return RootMotionDelta::IDENTITY;
-    }
     let snapshot = player.snapshot.capture(
         world,
         player.bindings.with_pending(&scratch.pending_bindings),
@@ -607,7 +637,12 @@ fn prepare_tick(
     scratch: &mut TickScratch,
     delta: Duration,
 ) -> Result<PreparedTick, EvalError> {
-    let candidate = resolve_graph(world, entity);
+    let candidate = resolve_graph(world, entity).and_then(|candidate| {
+        if let Some(asset) = &candidate {
+            request_clips(world, entity, asset)?;
+        }
+        Ok(candidate)
+    });
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;
@@ -616,20 +651,22 @@ fn prepare_tick(
             Ok(tick) => return Ok(tick),
             Err(error) => error,
         },
-        Ok(None) => {
-            let runtime = player.runtime.as_ref().ok_or(EvalError::Pending)?;
-            return prepare(world, entity, player, &runtime.asset, scratch, delta, false);
-        }
+        Ok(None) => return prepare_current(world, entity, scratch, delta),
         Err(error) => error,
     };
-    let Some(runtime) = &player.runtime else {
+    if player.runtime.is_none()
+        || world
+            .resource::<Assets<AnimationGraph>>()
+            .get(player.graph)
+            .is_none()
+    {
         return Err(failure);
-    };
+    }
     let diagnostic = match failure {
         EvalError::Pending => AnimationGraphError::ReloadPending,
         EvalError::Failed(error) => error,
     };
-    match prepare(world, entity, player, &runtime.asset, scratch, delta, false) {
+    match prepare_current(world, entity, scratch, delta) {
         Ok(mut tick) => {
             tick.reload_error = Some(diagnostic);
             Ok(tick)
@@ -638,57 +675,23 @@ fn prepare_tick(
     }
 }
 
-fn resolve_graph(world: &mut World, entity: Entity) -> Result<Option<ResolvedGraph>, EvalError> {
+fn prepare_current(
+    world: &mut World,
+    entity: Entity,
+    scratch: &mut TickScratch,
+    delta: Duration,
+) -> Result<PreparedTick, EvalError> {
+    let asset = world
+        .get::<AnimationGraphPlayer>(entity)
+        .and_then(|player| player.runtime.as_ref())
+        .ok_or(EvalError::Pending)?
+        .asset
+        .clone();
+    request_clips(world, entity, &asset)?;
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;
-    let handle = player.graph;
-    let assets = world.resource::<Assets<AnimationGraph>>();
-    let revision = assets.slot_revision(handle);
-    let states = world.resource::<AssetStates>();
-    if let Some(state) = states.state(handle.id())
-        && let LoadState::Failed { message } = state.load_state()
-        && (assets.get(handle).is_none()
-            || states.published_slot_revision(handle.id()) == Some(&revision))
-    {
-        return Err(AnimationGraphError::FailedGraph(message.clone()).into());
-    }
-    if player
-        .runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.asset.handle == handle && runtime.asset.revision == revision)
-    {
-        return Ok(None);
-    }
-    let graph = assets.get(handle).ok_or(EvalError::Pending)?.clone();
-    let generation = world.resource::<AssetServer>().runtime_source_generation();
-    if let Some((candidate, mount)) = &player.candidate
-        && candidate.handle == handle
-        && candidate.revision == revision
-        && *mount == generation
-    {
-        return Ok(Some(candidate.clone()));
-    }
-    let mut server = world.resource_mut::<AssetServer>();
-    let clips = graph
-        .clip_dependencies()
-        .iter()
-        .map(|&reference| {
-            server
-                .load_linked_product(reference)
-                .map_err(|source| AnimationGraphError::ClipDependency { reference, source })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let asset = ResolvedGraph {
-        handle,
-        revision,
-        graph,
-        clips: clips.into(),
-    };
-    if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
-        player.bypass_change_detection().candidate = Some((asset.clone(), generation));
-    }
-    Ok(Some(asset))
+    prepare(world, entity, player, &asset, scratch, delta, false)
 }
 
 fn prepare(
@@ -754,7 +757,12 @@ fn prepare(
     scratch.restoring.clear();
     for &index in &player.layer_only {
         let field = fields.field(index);
-        if pose.covers(index, fields) {
+        if pose.covers(index, fields)
+            || (swapping && player.snapshot.contains(index))
+            || root.is_some_and(|root| {
+                root.extracts_full_pose(field.target, &field.component, &field.path)
+            })
+        {
             continue;
         }
         let rest = field.rest()?;
@@ -779,6 +787,7 @@ fn prepare(
                 fields,
                 &player.snapshot,
                 player.hot_reload_blend_duration,
+                root,
             )?
         } else if let Some(blend) = player.dead_blend.clone() {
             blend.step(
@@ -786,6 +795,7 @@ fn prepare(
                 &mut pose,
                 player.bindings.with_pending(&scratch.pending_bindings),
                 delta,
+                root,
             )?
         } else {
             None
@@ -889,16 +899,4 @@ fn stage_pose(
             .map(|&index| (index, pose.fields[&index].value.clone())),
     );
     Ok(writes)
-}
-
-fn missing(world: &World, id: AssetHandleId, failed: AnimationGraphError) -> EvalError {
-    if world
-        .resource::<AssetStates>()
-        .state(id)
-        .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
-    {
-        EvalError::Failed(failed)
-    } else {
-        EvalError::Pending
-    }
 }

@@ -64,7 +64,12 @@ impl CookedAnimationGraph {
         let parameters = reader.list(MAX_PARAMETERS, 4, |reader| {
             Ok(AnimParameter::new(reader.text()?, reader.parameter()?))
         })?;
-        let nodes = reader.list(MAX_NODES, 1, Reader::node)?;
+        let node_count = reader.index()?;
+        if node_count > MAX_NODES {
+            return Err(InvalidCooked("node count exceeds limit"));
+        }
+        let mut edges_left = node_count.saturating_sub(1);
+        let nodes = reader.items(node_count, 1, |reader| reader.node(&mut edges_left))?;
         if !reader.0.is_empty() {
             return Err(InvalidCooked("trailing bytes"));
         }
@@ -174,13 +179,36 @@ impl Reader<'_> {
         &mut self,
         limit: usize,
         minimum_bytes: usize,
-        mut read: impl FnMut(&mut Self) -> Result<T>,
+        read: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
         let count = self.index()?;
-        if count > limit || count * minimum_bytes > self.0.len() {
-            return Err(InvalidCooked("list exceeds count or remaining byte limit"));
+        if count > limit {
+            return Err(InvalidCooked("list exceeds count limit"));
+        }
+        self.items(count, minimum_bytes, read)
+    }
+
+    fn items<T>(
+        &mut self,
+        count: usize,
+        minimum_bytes: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        if count > self.0.len() / minimum_bytes {
+            return Err(InvalidCooked("list exceeds remaining byte limit"));
         }
         (0..count).map(|_| read(self)).collect()
+    }
+
+    fn child_list<T>(
+        &mut self,
+        edges_left: &mut usize,
+        minimum_bytes: usize,
+        read: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let count = self.index()?;
+        consume_edges(edges_left, count)?;
+        self.items(count, minimum_bytes, read)
     }
 
     fn text(&mut self) -> Result<String> {
@@ -211,7 +239,7 @@ impl Reader<'_> {
         })
     }
 
-    fn node(&mut self) -> Result<GraphNode> {
+    fn node(&mut self, edges_left: &mut usize) -> Result<GraphNode> {
         Ok(match self.byte()? {
             0 => Node::Clip(ClipNode {
                 clip: self.index()?,
@@ -223,7 +251,7 @@ impl Reader<'_> {
                 let parameter = self.index()?;
                 let time_sync = self.tag(&SYNC)?;
                 let (positions, children) = self
-                    .list(MAX_NODES, 8, |r| Ok((r.float()?, r.index()?)))?
+                    .child_list(edges_left, 8, |r| Ok((r.float()?, r.index()?)))?
                     .into_iter()
                     .unzip();
                 Node::Blend1D {
@@ -238,7 +266,7 @@ impl Reader<'_> {
                 let y = self.index()?;
                 let time_sync = self.tag(&SYNC)?;
                 let (points, children) = self
-                    .list(MAX_NODES, 12, |r| {
+                    .child_list(edges_left, 12, |r| {
                         Ok((Vec2::new(r.float()?, r.float()?), r.index()?))
                     })?
                     .into_iter()
@@ -266,6 +294,7 @@ impl Reader<'_> {
                 }
             }
             3 => {
+                consume_edges(edges_left, 2)?;
                 let base = self.index()?;
                 let layer = self.index()?;
                 let mode = self.tag(&LAYERS)?;
@@ -283,7 +312,7 @@ impl Reader<'_> {
                     weight,
                 }
             }
-            4 => Node::Machine(self.machine()?),
+            4 => Node::Machine(self.machine(edges_left)?),
             _ => return Err(InvalidCooked("invalid graph node tag")),
         })
     }
@@ -315,9 +344,9 @@ impl Reader<'_> {
         Ok(BoneMask { joints, owner })
     }
 
-    fn machine(&mut self) -> Result<Machine> {
+    fn machine(&mut self, edges_left: &mut usize) -> Result<Machine> {
         let initial = self.index()?;
-        let states = self.list(MAX_NODES, 15, |r| {
+        let states = self.child_list(edges_left, 15, |r| {
             Ok(State {
                 name: r.text()?,
                 node: r.index()?,
@@ -359,6 +388,13 @@ impl Reader<'_> {
             transitions,
         })
     }
+}
+
+fn consume_edges(edges_left: &mut usize, count: usize) -> Result<()> {
+    *edges_left = edges_left
+        .checked_sub(count)
+        .ok_or(InvalidCooked("child-edge budget exceeded"))?;
+    Ok(())
 }
 
 struct Writer(Vec<u8>);

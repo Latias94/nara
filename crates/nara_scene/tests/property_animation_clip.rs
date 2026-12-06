@@ -610,7 +610,7 @@ fn source_rejects_unknown_fields_invalid_persistent_targets_and_excess_tracks() 
     ));
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
 fn loader_reads_npak_tag_ten_and_rejects_wrong_kind_before_decode() {
     use nara_asset::{
