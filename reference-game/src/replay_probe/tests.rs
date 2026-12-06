@@ -2,9 +2,12 @@ use std::convert::Infallible;
 
 use nara::{
     asset::cooked::{NpakCompression, NpakInput, encode_npak},
-    input::replay::{
-        ReplayDivergenceDetail, ReplayDivergenceKind, ReplayQuantityMismatch, ReplayQuantityValue,
-        run_headless_replay,
+    input::{
+        ActionState,
+        replay::{
+            HeadlessReplayStep, RecordedActions, ReplayDivergenceDetail, ReplayDivergenceKind,
+            ReplayQuantityMismatch, ReplayQuantityValue, run_headless_replay,
+        },
     },
     reflect::component_registry,
     scene::{authoring::SceneDocument, cook::cook_scene},
@@ -85,6 +88,8 @@ fn fixed_route_replays_both_tiers_and_detects_changed_observations() -> GameResu
     );
     let change = |event| {
         run_headless_replay(&actual, actual.metadata().clone(), |entry| {
+            let mut state = ActionState::default();
+            entry.load_input(&mut state);
             let mut sample = entry.sample.clone().unwrap();
             if entry.tick == 1 {
                 if event {
@@ -93,7 +98,12 @@ fn fixed_route_replays_both_tiers_and_detects_changed_observations() -> GameResu
                     sample.quantities[0].value = ReplayQuantityValue::Vec2([0.0; 2]);
                 }
             }
-            Ok::<_, Infallible>(ReplayObservation::new(entry.digest, sample))
+            Ok::<_, Infallible>(HeadlessReplayStep {
+                tick: entry.tick,
+                delta: entry.delta,
+                actions: RecordedActions::from_state(&state),
+                observation: ReplayObservation::new(entry.digest, sample),
+            })
         })
     };
     let event = change(true)?;

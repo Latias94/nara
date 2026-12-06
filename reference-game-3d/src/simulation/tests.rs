@@ -30,9 +30,12 @@ fn cooked_replay_room() -> GameResult<(RuntimeAssetSource, nara::input::replay::
 
 #[test]
 fn replay_tolerance_rejects_causal_and_physical_changes() -> GameResult<()> {
-    use nara::input::replay::{
-        ReplayDivergenceDetail, ReplayDivergenceKind, ReplayObservation, ReplayQuantityMismatch,
-        ReplayQuantityValue, run_headless_replay,
+    use nara::input::{
+        ActionState,
+        replay::{
+            HeadlessReplayStep, RecordedActions, ReplayDivergenceDetail, ReplayDivergenceKind,
+            ReplayObservation, ReplayQuantityMismatch, ReplayQuantityValue, run_headless_replay,
+        },
     };
     let (source, metadata) = cooked_replay_room()?;
     let (baseline, _) = replay::record_route(&source, &metadata)?;
@@ -76,6 +79,8 @@ fn replay_tolerance_rejects_causal_and_physical_changes() -> GameResult<()> {
     );
     let change = |event| {
         run_headless_replay(&observed, observed.metadata().clone(), |entry| {
+            let mut state = ActionState::default();
+            entry.load_input(&mut state);
             let mut sample = entry.sample.clone().unwrap();
             if entry.tick == 155 && event {
                 let hit = sample
@@ -94,7 +99,12 @@ fn replay_tolerance_rejects_causal_and_physical_changes() -> GameResult<()> {
                 assert_eq!(hinge.unit, "m");
                 hinge.value = ReplayQuantityValue::Vec3([0.0; 3]);
             }
-            Ok::<_, std::convert::Infallible>(ReplayObservation::new(entry.digest, sample))
+            Ok::<_, std::convert::Infallible>(HeadlessReplayStep {
+                tick: entry.tick,
+                delta: entry.delta,
+                actions: RecordedActions::from_state(&state),
+                observation: ReplayObservation::new(entry.digest, sample),
+            })
         })
     };
     let event = change(true)?;
