@@ -3,11 +3,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::editor_ipc::EditorIpcErrorCode;
+use nara_core::editor_ipc::{
+    EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES,
+};
 use nara_reflect::runtime_wire::{decode_json, encode_json_to_writer};
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{EditorIpcError, Stream, io_error};
+use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream, io_error};
 
 const PREFIX_BYTES: usize = size_of::<u32>();
 const IO_CHUNK_BYTES: usize = 64 * 1024;
@@ -21,8 +23,8 @@ pub(super) struct FrameReader {
 }
 
 impl FrameReader {
-    pub(super) fn started(&self) -> bool {
-        self.prefix_read != 0
+    pub(super) fn bytes_read(&self) -> usize {
+        self.prefix_read + self.body_read
     }
 
     /// Performs at most one read, advancing either the prefix or a bounded body chunk.
@@ -54,6 +56,44 @@ impl FrameReader {
         });
         *self = Self::default();
         result.map(Some)
+    }
+}
+
+pub(super) struct RequestReader {
+    frame: FrameReader,
+    idle_deadline: Instant,
+    frame_deadline: Option<Instant>,
+}
+
+impl RequestReader {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            frame: FrameReader::default(),
+            idle_deadline: now + IDLE_TIMEOUT,
+            frame_deadline: None,
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        input: &mut impl Read,
+        may_dispatch: bool,
+        now: Instant,
+    ) -> Result<Option<EditorControlEnvelope>, EditorIpcError> {
+        check_deadline(now, self.idle_deadline)?;
+        if let Some(deadline) = self.frame_deadline {
+            check_deadline(now, deadline)?;
+        }
+        if !may_dispatch {
+            return Ok(None);
+        }
+        let before = self.frame.bytes_read();
+        let envelope = self.frame.advance(input, MAX_EDITOR_IPC_FRAME_BYTES)?;
+        if self.frame.bytes_read() > before {
+            self.idle_deadline = now + FRAME_TIMEOUT;
+            self.frame_deadline.get_or_insert(now + MAX_FRAME_TIME);
+        }
+        Ok(envelope)
     }
 }
 
@@ -199,12 +239,17 @@ pub(super) fn receive<T: DeserializeOwned>(
 }
 
 pub(super) fn remaining(deadline: Instant) -> Result<Duration, EditorIpcError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    let now = Instant::now();
+    check_deadline(now, deadline)?;
+    Ok(deadline - now)
+}
+
+pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), EditorIpcError> {
+    if now >= deadline {
         return Err(io_error(
             "control deadline expired",
             io::ErrorKind::TimedOut.into(),
         ));
     }
-    Ok(remaining)
+    Ok(())
 }

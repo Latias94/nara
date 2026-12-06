@@ -30,7 +30,7 @@ use nara_core::editor_ipc::{
 
 use self::{
     discovery::{Discovery, Publication},
-    frame::{FrameReader, FrameWriter, receive, transmit},
+    frame::{FrameReader, FrameWriter, RequestReader, receive, transmit},
     socket::{Listener, Stream},
 };
 use super::EditorIpcError;
@@ -39,16 +39,19 @@ pub use discovery::{discovery_path, workspace_hash};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(6);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FRAME_TIME: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const AUTH_FRAME_BYTES: usize = 1024;
-const MAX_PEERS: usize = 8;
+const MAX_HANDSHAKES: usize = 8;
+const MAX_CLIENTS: usize = 8;
 const MAX_ACCEPTS_PER_POLL: usize = 4;
 const MAX_REQUESTS_PER_POLL: usize = 2;
 
 pub(super) struct ControlTransport {
     publication: Publication,
     listener: Listener,
+    handshakes: VecDeque<Peer>,
     peers: VecDeque<Peer>,
 }
 
@@ -81,7 +84,8 @@ impl ControlTransport {
         Ok(Self {
             publication,
             listener,
-            peers: VecDeque::with_capacity(MAX_PEERS),
+            handshakes: VecDeque::with_capacity(MAX_HANDSHAKES),
+            peers: VecDeque::with_capacity(MAX_CLIENTS),
         })
     }
 
@@ -94,13 +98,14 @@ impl ControlTransport {
     }
 
     pub(super) fn drain(&mut self) -> Vec<(EditorControlEnvelope, ReplyPort)> {
+        let now = Instant::now();
         let mut requests = Vec::new();
         for _ in 0..self.peers.len() {
             let Some(mut peer) = self.peers.pop_front() else {
                 break;
             };
             let may_dispatch = requests.len() < MAX_REQUESTS_PER_POLL;
-            if let Ok(request) = peer.advance(&self.publication.info, may_dispatch) {
+            if let Ok(request) = peer.advance(&self.publication.info, may_dispatch, now) {
                 requests.extend(request);
                 self.peers.push_back(peer);
             }
@@ -109,12 +114,35 @@ impl ControlTransport {
             self.peers.rotate_left(1);
         }
 
-        for _ in 0..MAX_ACCEPTS_PER_POLL.min(MAX_PEERS - self.peers.len()) {
-            match self.listener.accept() {
-                Ok(stream) => self.peers.push_back(Peer::new(stream)),
+        for _ in 0..self.handshakes.len() {
+            let Some(mut peer) = self.handshakes.pop_front() else {
+                break;
+            };
+            if peer.advance(&self.publication.info, false, now).is_ok() {
+                if matches!(peer.phase, PeerPhase::Handshake(_)) {
+                    self.handshakes.push_back(peer);
+                } else if self.peers.len() < MAX_CLIENTS {
+                    self.peers.push_back(peer);
+                }
+            }
+        }
+
+        for _ in 0..MAX_ACCEPTS_PER_POLL {
+            let stream = match self.listener.accept() {
+                Ok(stream) => stream,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
+            };
+            if self.handshakes.len() == MAX_HANDSHAKES
+                && let Some((oldest, _)) = self
+                    .handshakes
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, peer)| peer.handshake_progress)
+            {
+                self.handshakes.remove(oldest);
             }
+            self.handshakes.push_back(Peer::new(stream, now));
         }
         requests
     }
@@ -154,22 +182,24 @@ struct Peer {
     stream: Stream,
     phase: PeerPhase,
     deadline: Instant,
+    handshake_progress: Instant,
 }
 
 enum PeerPhase {
     Handshake(FrameReader),
     Acknowledge(FrameWriter),
-    Request(FrameReader),
+    Request(RequestReader),
     AwaitReply(Receiver<FrameWriter>),
     Reply(FrameWriter),
 }
 
 impl Peer {
-    fn new(stream: Stream) -> Self {
+    fn new(stream: Stream, now: Instant) -> Self {
         Self {
             stream,
             phase: PeerPhase::Handshake(FrameReader::default()),
-            deadline: Instant::now() + AUTH_TIMEOUT,
+            deadline: now + AUTH_TIMEOUT,
+            handshake_progress: now,
         }
     }
 
@@ -177,30 +207,31 @@ impl Peer {
         &mut self,
         info: &Discovery,
         may_dispatch: bool,
+        now: Instant,
     ) -> Result<Option<(EditorControlEnvelope, ReplyPort)>, EditorIpcError> {
-        let now = Instant::now();
-        frame::remaining(self.deadline)?;
+        if !matches!(self.phase, PeerPhase::Request(_)) {
+            frame::check_deadline(now, self.deadline)?;
+        }
         match &mut self.phase {
             PeerPhase::Handshake(reader) => {
+                let received = reader.bytes_read();
                 if let Some(hello) = reader.advance(&mut self.stream, AUTH_FRAME_BYTES)? {
                     info.verify_handshake(&hello)?;
                     self.phase = PeerPhase::Acknowledge(FrameWriter::encode(
                         &info.acknowledgment(),
                         AUTH_FRAME_BYTES,
                     )?);
+                } else if reader.bytes_read() > received {
+                    self.handshake_progress = now;
                 }
             }
             PeerPhase::Acknowledge(writer) | PeerPhase::Reply(writer) => {
                 if writer.advance(&mut self.stream)? {
-                    self.phase = PeerPhase::Request(FrameReader::default());
-                    self.deadline = now + IDLE_TIMEOUT;
+                    self.phase = PeerPhase::Request(RequestReader::new(now));
                 }
             }
-            PeerPhase::Request(reader) if may_dispatch => {
-                let started = reader.started();
-                let envelope: Option<EditorControlEnvelope> =
-                    reader.advance(&mut self.stream, MAX_EDITOR_IPC_FRAME_BYTES)?;
-                if let Some(envelope) = envelope {
+            PeerPhase::Request(reader) => {
+                if let Some(envelope) = reader.advance(&mut self.stream, may_dispatch, now)? {
                     let (sender, receiver) = mpsc::sync_channel(1);
                     self.phase = PeerPhase::AwaitReply(receiver);
                     self.deadline = now + FRAME_TIMEOUT;
@@ -210,15 +241,11 @@ impl Peer {
                     };
                     return Ok(Some((envelope, port)));
                 }
-                if !started && reader.started() {
-                    self.deadline = now + FRAME_TIMEOUT;
-                }
             }
-            PeerPhase::Request(_) => {}
             PeerPhase::AwaitReply(receiver) => match receiver.try_recv() {
                 Ok(frame) => {
                     self.phase = PeerPhase::Reply(frame);
-                    self.deadline = now + FRAME_TIMEOUT;
+                    self.deadline = now + MAX_FRAME_TIME;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {

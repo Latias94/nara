@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt::Display,
+    fmt::{Display, Write as _},
     sync::Arc,
 };
 
@@ -11,18 +11,32 @@ use nara_core::{
         VerifyBadgesWire,
     },
 };
-use nara_scene::authoring::{AuthoringSpatialSnapshot, SceneEntity, SpatialSnapshotEntity};
+use nara_scene::authoring::{
+    AuthoringSpatialSnapshot, SceneDocument, SceneEntity, SpatialSnapshotEntity, document_digest,
+};
 
 use super::{
     GizmoLease, NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
     SpatialQueryResult,
 };
-use crate::{EditorCommand, EditorError, EditorSession};
+use crate::{DocumentRevision, EditorCommand, EditorError, EditorSession};
 
+mod budget;
 mod merge;
 mod operations;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use operations::check_references;
 
 const RECENT_SCENE_CUTS: usize = 8;
+const MAX_RECENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ACTIVE_PROPOSALS: usize = 64;
+const MAX_ACTIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+const MAX_RECEIPTS: usize = 256;
+const MAX_RECEIPT_CONFLICTS: usize = 256;
+const MAX_MESSAGE_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
@@ -48,7 +62,9 @@ impl From<EditorError> for ProposalError {
     fn from(error: EditorError) -> Self {
         let code = match error {
             EditorError::DocumentNotOpen(_) => Code::NotFound,
-            EditorError::GestureActive | EditorError::PairedHistoryBlocked { .. } => Code::Conflict,
+            EditorError::GestureActive
+            | EditorError::PairedHistoryBlocked { .. }
+            | EditorError::ProposalConsumerReferences { .. } => Code::Conflict,
             _ => Code::InvalidRequest,
         };
         Self::new(code, error.to_string())
@@ -85,9 +101,13 @@ pub struct ProposalDecisionResult {
 /// Non-destructive proposal queue. The workspace owns publication and paired history admission.
 /// Captured scene cuts supply three-way baselines for revisions the editor has seen.
 pub struct ProposalStore {
-    proposals: BTreeMap<String, QueuedProposal>,
+    active: BTreeMap<String, QueuedProposal>,
+    receipts: VecDeque<Receipt>,
+    active_bytes: usize,
     recent: VecDeque<Arc<SceneCut>>,
+    recent_bytes: usize,
     query: Box<dyn SpatialQueryProvider>,
+    source_preview_active: bool,
 }
 
 impl Default for ProposalStore {
@@ -96,42 +116,135 @@ impl Default for ProposalStore {
     }
 }
 
-struct SceneCut {
+struct SceneView {
     snapshot: AuthoringSpatialSnapshot,
+    revision: String,
+    aliases: Option<[u8; 32]>,
+}
+
+impl SceneView {
+    fn new(session: &EditorSession) -> Self {
+        let snapshot = session.authoring_snapshot();
+        let assets = &session.document().scene().assets;
+        let aliases = (!assets.is_empty()).then(|| {
+            let mut bytes = Vec::new();
+            for (alias, asset) in assets {
+                bytes.extend_from_slice(&(alias.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(alias.as_bytes());
+                bytes.extend_from_slice(asset.id.as_uuid().as_bytes());
+            }
+            document_digest(&bytes)
+        });
+        let revision = if let Some(aliases) = aliases {
+            let mut bytes = b"nara.editor.proposal.aliases.v1\0".to_vec();
+            bytes.extend_from_slice(snapshot.base_scene_rev.as_bytes());
+            bytes.extend_from_slice(&aliases);
+            let mut revision = String::with_capacity(64);
+            for byte in document_digest(&bytes) {
+                write!(&mut revision, "{byte:02x}").expect("write to String");
+            }
+            revision
+        } else {
+            snapshot.base_scene_rev.clone()
+        };
+        Self {
+            snapshot,
+            revision,
+            aliases,
+        }
+    }
+
+    fn matches_revision(&self, revision: &str) -> bool {
+        self.revision == revision || self.snapshot.base_scene_rev == revision
+    }
+}
+
+struct SceneCut {
+    view: SceneView,
     rows: Vec<SceneEntity>,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Assessment {
+    revision: DocumentRevision,
+    gesture_active: bool,
+    source_preview_active: bool,
+}
+
+impl Assessment {
+    fn new(session: &EditorSession, source_preview_active: bool) -> Self {
+        Self {
+            revision: session.revision(),
+            gesture_active: session.gesture_active(),
+            source_preview_active,
+        }
+    }
+
+    fn is_tentative(self) -> bool {
+        self.gesture_active || self.source_preview_active
+    }
 }
 
 struct QueuedProposal {
     proposal: SubmitProposalWire,
     digest: String,
     base: Option<Arc<SceneCut>>,
+    base_aliases: Option<[u8; 32]>,
     status: ProposalStatus,
-    promoted_from: Option<AuthoringSpatialSnapshot>,
+    assessed: Option<Assessment>,
+    consumer_conflict: bool,
+    reserved_bytes: usize,
+}
+
+struct Receipt {
+    proposal_id: String,
+    document_id: DocumentId,
+    digest: String,
+    state: State,
+    message: Option<String>,
+    conflict_entities: Vec<EntityUuid>,
+}
+
+impl Receipt {
+    fn status(&self) -> ProposalStatus {
+        let mut status = ProposalStatus::new(&self.proposal_id, self.document_id);
+        status.state = self.state;
+        status.message.clone_from(&self.message);
+        status.conflict_entities.clone_from(&self.conflict_entities);
+        status
+    }
 }
 
 pub(crate) struct PreparedReview {
-    pub(crate) status: ProposalStatus,
     pub(crate) command: EditorCommand,
 }
 
 impl ProposalStore {
     pub fn new(query: impl SpatialQueryProvider + 'static) -> Self {
         Self {
-            proposals: BTreeMap::new(),
+            active: BTreeMap::new(),
+            receipts: VecDeque::new(),
+            active_bytes: 0,
             recent: VecDeque::new(),
+            recent_bytes: 0,
             query: Box::new(query),
+            source_preview_active: false,
         }
     }
 
-    /// Captures a published authoring cut so later submissions based on it can be merged.
+    /// Remembers the observed cut for later three-way merges. The editor's scene revision also
+    /// commits to the alias bindings. Shared headless revisions pin their aliases on submission
+    /// when the editor has no conflicting observation for that revision.
     pub fn observe(&mut self, session: &EditorSession) -> AuthoringSpatialSnapshot {
-        let snapshot = session.authoring_snapshot();
-        self.remember(session, &snapshot);
-        snapshot
+        let mut live = SceneView::new(session);
+        self.remember(session, &live);
+        live.snapshot.base_scene_rev = live.revision;
+        live.snapshot
     }
 
-    /// Submitting the same ID and canonical payload returns its recorded status. The optional
-    /// session is the open document named in the submission, if it is still available.
+    /// A repeated ID and canonical payload returns its status while it is active or its receipt
+    /// is retained. Admission is bounded by both active count and retained bytes.
     pub fn submit(
         &mut self,
         proposal: SubmitProposalWire,
@@ -140,9 +253,24 @@ impl ProposalStore {
         proposal
             .validate_bounds()
             .map_err(|code| ProposalError::new(code, "invalid proposal bounds"))?;
+        let payload_bytes = budget::proposal_bytes(&proposal);
+        if payload_bytes > MAX_ACTIVE_BYTES {
+            return Err(ProposalError::new(
+                Code::PayloadTooLarge,
+                "proposal exceeds the workspace storage budget",
+            ));
+        }
         let digest = proposal.canonical_digest();
-        if let Some(existing) = self.proposals.get(&proposal.proposal_id) {
-            if digest != existing.digest {
+        let existing = self
+            .active
+            .get(&proposal.proposal_id)
+            .map(|entry| entry.digest.as_str())
+            .or_else(|| {
+                self.receipt(&proposal.proposal_id)
+                    .map(|entry| entry.digest.as_str())
+            });
+        if let Some(existing) = existing {
+            if digest != existing {
                 return Err(ProposalError::new(
                     Code::Conflict,
                     "that proposal ID already has a different payload",
@@ -150,38 +278,65 @@ impl ProposalStore {
             }
             return self.status(&proposal.proposal_id, session);
         }
+        if self.active.len() == MAX_ACTIVE_PROPOSALS {
+            return Err(ProposalError::new(
+                Code::Conflict,
+                "the workspace proposal queue is full",
+            ));
+        }
         validate_structure(&proposal)?;
         let session = session
             .filter(|session| session.document().scene().id == proposal.document_id)
             .ok_or(EditorError::DocumentNotOpen(proposal.document_id))?;
-        let snapshot = self.observe(session);
-        let base = self
+        let live = SceneView::new(session);
+        let base_is_live = live.matches_revision(&proposal.base_scene_rev);
+        // Read the previous cuts before remembering the live view. A shared revision can describe
+        // several alias tables. A known mismatch makes it stale even when the entity rows match.
+        let observed = self
             .recent
             .iter()
-            .find(|cut| cut.snapshot.base_scene_rev == proposal.base_scene_rev)
+            .find(|cut| cut.view.revision == proposal.base_scene_rev)
+            .or_else(|| {
+                self.recent.iter().find(|cut| {
+                    cut.view.snapshot.base_scene_rev == proposal.base_scene_rev
+                        && (!base_is_live || cut.view.aliases != live.aliases)
+                })
+            })
             .cloned();
-        let status = ProposalStatus {
-            proposal_id: proposal.proposal_id.clone(),
-            document_id: proposal.document_id,
-            state: State::Pending,
-            assessed_scene_rev: None,
-            conflict_entities: Vec::new(),
-            message: None,
-            verify_badges: None,
-            diffs: Vec::new(),
-            placement_checks: Vec::new(),
-        };
+        let current = self.remember(session, &live);
+        let base = observed.or(current.filter(|_| base_is_live));
+        let base_aliases = base.as_ref().map_or_else(
+            || base_is_live.then_some(live.aliases).flatten(),
+            |cut| cut.view.aliases,
+        );
+        // Charge shared baselines per proposal. Evicting a cut from the observation cache then
+        // cannot turn an active proposal into unaccounted storage.
+        let reserved_bytes = payload_bytes
+            .saturating_add(MAX_PREVIEW_BYTES)
+            .saturating_add(base.as_ref().map_or(0, |cut| cut.bytes));
+        if reserved_bytes > MAX_ACTIVE_BYTES - self.active_bytes {
+            return Err(ProposalError::new(
+                Code::PayloadTooLarge,
+                "the workspace proposal storage budget is full",
+            ));
+        }
+        let status = ProposalStatus::new(&proposal.proposal_id, proposal.document_id);
         let mut entry = QueuedProposal {
             proposal,
             digest,
             base,
+            base_aliases,
             status,
-            promoted_from: None,
+            assessed: None,
+            consumer_conflict: false,
+            reserved_bytes,
         };
-        let _ = entry.assess(&*self.query, session, &snapshot, None);
-        let status = entry.status.clone();
-        self.proposals.insert(status.proposal_id.clone(), entry);
-        Ok(status)
+        let key = Assessment::new(session, self.source_preview_active);
+        let _ = entry.assess(&*self.query, session, &live, key, None);
+        let id = entry.proposal.proposal_id.clone();
+        self.active_bytes += reserved_bytes;
+        self.active.insert(id.clone(), entry);
+        Ok(self.record_assessment(&id))
     }
 
     pub fn status(
@@ -189,114 +344,126 @@ impl ProposalStore {
         id: &str,
         session: Option<&EditorSession>,
     ) -> Result<ProposalStatus, ProposalError> {
-        let entry = self.proposals.get_mut(id).ok_or_else(not_found)?;
-        let session =
-            session.filter(|session| session.document().scene().id == entry.proposal.document_id);
-        if let Some(session) = session {
-            let snapshot = session.authoring_snapshot();
-            if !entry.terminal() {
-                let _ = entry.assess(&*self.query, session, &snapshot, None);
-            } else {
-                entry.invalidate_badges(&snapshot);
-                entry
-                    .status
-                    .verify_badges
-                    .clone_from(&entry.proposal.verify_badges);
+        if let Some(receipt) = self.receipt(id) {
+            return Ok(receipt.status());
+        }
+        let entry = self.active.get_mut(id).ok_or_else(not_found)?;
+        if let Some(session) =
+            session.filter(|session| session.document().scene().id == entry.proposal.document_id)
+        {
+            let key = Assessment::new(session, self.source_preview_active);
+            if entry.assessed != Some(key) {
+                let _ = entry.assess(&*self.query, session, &SceneView::new(session), key, None);
             }
-        } else if !entry.terminal() {
-            entry.status.assessed_scene_rev = None;
-            entry.status.verify_badges = None;
-            entry.status.diffs.clear();
-            entry.status.placement_checks.clear();
+        } else {
             entry.status.block(Block::new(
                 State::Stale,
                 [],
                 "the target document is closed",
             ));
         }
-        Ok(entry.status.clone())
+        Ok(self.record_assessment(id))
     }
 
     pub(crate) fn document(&self, id: &str) -> Result<DocumentId, ProposalError> {
-        self.proposals
+        self.active
             .get(id)
             .map(|entry| entry.proposal.document_id)
+            .or_else(|| self.receipt(id).map(|receipt| receipt.document_id))
             .ok_or_else(not_found)
     }
 
     pub(crate) fn refresh_document(&mut self, session: &EditorSession) {
         let document = session.document().scene().id;
-        let entries = self
-            .proposals
-            .values_mut()
-            .filter(|entry| entry.proposal.document_id == document);
-        let mut snapshot = None;
-        for entry in entries {
-            if !entry.terminal() || entry.proposal.verify_badges.is_some() {
-                let snapshot = snapshot.get_or_insert_with(|| session.authoring_snapshot());
-                if entry.terminal() {
-                    entry.invalidate_badges(snapshot);
-                    entry
-                        .status
-                        .verify_badges
-                        .clone_from(&entry.proposal.verify_badges);
-                } else {
-                    let _ = entry.assess(&*self.query, session, snapshot, None);
-                }
+        let key = Assessment::new(session, self.source_preview_active);
+        let mut live = None;
+        let mut stale = Vec::new();
+        for (id, entry) in self.active.iter_mut().filter(|(_, entry)| {
+            entry.proposal.document_id == document && entry.assessed != Some(key)
+        }) {
+            let live = live.get_or_insert_with(|| SceneView::new(session));
+            let _ = entry.assess(&*self.query, session, live, key, None);
+            if entry.status.state == State::Stale {
+                stale.push(id.clone());
             }
+        }
+        for id in stale {
+            self.retire(&id);
         }
     }
 
-    pub(crate) fn invalidate_changed_badges(
-        &mut self,
-        sessions: &BTreeMap<DocumentId, EditorSession>,
-    ) {
-        let mut snapshots = BTreeMap::new();
+    pub(crate) fn close_document(&mut self, document: DocumentId) {
+        let ids: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(id, entry)| {
+                (entry.proposal.document_id == document).then_some(id.clone())
+            })
+            .collect();
+        for id in ids {
+            let _ = self.status(&id, None);
+        }
+    }
+
+    pub(crate) fn set_source_preview(&mut self, active: bool) {
+        self.source_preview_active = active;
+    }
+
+    pub(crate) fn invalidate_consumer_conflicts(&mut self) {
         for entry in self
-            .proposals
+            .active
             .values_mut()
-            .filter(|entry| entry.proposal.verify_badges.is_some())
+            .filter(|entry| entry.consumer_conflict)
         {
-            if let Some(session) = sessions.get(&entry.proposal.document_id) {
-                let snapshot = snapshots
-                    .entry(entry.proposal.document_id)
-                    .or_insert_with(|| session.authoring_snapshot());
-                entry.invalidate_badges(snapshot);
-                entry
-                    .status
-                    .verify_badges
-                    .clone_from(&entry.proposal.verify_badges);
-            }
+            entry.assessed = None;
         }
     }
 
-    pub(crate) fn start_promotion(&mut self, id: &str, baseline: AuthoringSpatialSnapshot) {
-        if let Some(entry) = self.proposals.get_mut(id) {
-            entry.promoted_from = Some(baseline);
+    pub(crate) fn consumer_conflict(&mut self, id: &str, entities: &[EntityUuid], message: String) {
+        if let Some(entry) = self.active.get_mut(id) {
+            entry.consumer_conflict = true;
+            entry.status.block(Block::new(
+                State::Conflict,
+                entities.iter().copied(),
+                message,
+            ));
+            entry.status.limit_preview();
         }
     }
 
-    pub(crate) fn finish_promotion(&mut self, id: &str, session: &EditorSession, committed: bool) {
-        let Some(entry) = self.proposals.get_mut(id) else {
-            return;
+    pub(crate) fn check_promotion(
+        &mut self,
+        id: &str,
+        baseline: &EditorSession,
+        candidate: &EditorSession,
+    ) -> Result<(), EditorError> {
+        let Some(entry) = self.active.get_mut(id) else {
+            return Ok(());
         };
-        let Some(before) = entry.promoted_from.take() else {
-            return;
-        };
-        if committed {
-            let live = session.authoring_snapshot();
-            entry.invalidate_badges(&live);
-            let mut review = entry.status.clone();
-            review.assessed_scene_rev = Some(live.base_scene_rev.clone());
-            review
-                .verify_badges
-                .clone_from(&entry.proposal.verify_badges);
-            review.diffs.clear();
-            review.placement_checks.clear();
-            review.message = None;
-            let _ = review.review_spatial(&*self.query, &before, live);
-            let _ = self.finish(id, State::Accepted, Some(review));
+        let before = baseline.authoring_snapshot();
+        let live = SceneView::new(candidate);
+        let mut status = ProposalStatus::new(id, entry.proposal.document_id);
+        status.assessed_scene_rev = Some(live.revision);
+        if let Err(block) = status.review_spatial(
+            &*self.query,
+            &before,
+            &live.snapshot,
+            baseline.preview_scene(),
+            candidate.preview_scene(),
+            candidate.gizmo_lease().map(|lease| lease.entities()),
+        ) {
+            let error = EditorError::GizmoSpatialConflict(block.message.clone());
+            status.block(block);
+            status.limit_preview();
+            entry.status = status;
+            entry.assessed = Some(Assessment::new(candidate, self.source_preview_active));
+            return Err(error);
         }
+        Ok(())
+    }
+
+    pub(crate) fn finish_promotion(&mut self, id: &str) {
+        let _ = self.finish(id, State::Accepted);
     }
 
     pub(crate) fn prepare_review(
@@ -305,57 +472,119 @@ impl ProposalStore {
         session: &EditorSession,
         selected: Option<&BTreeSet<EntityUuid>>,
     ) -> Result<PreparedReview, ProposalError> {
-        let entry = self.proposals.get_mut(id).ok_or_else(not_found)?;
-        if entry.terminal() {
-            return Err(ProposalError::new(
-                Code::Conflict,
-                "that proposal has already been decided",
-            ));
+        if self.receipt(id).is_some() {
+            return Err(already_decided());
         }
-        let snapshot = session.authoring_snapshot();
-        entry.assess(&*self.query, session, &snapshot, selected)
+        let entry = self.active.get_mut(id).ok_or_else(not_found)?;
+        let key = Assessment::new(session, self.source_preview_active);
+        let result = entry.assess(
+            &*self.query,
+            session,
+            &SceneView::new(session),
+            key,
+            selected,
+        );
+        if entry.status.state == State::Stale {
+            self.retire(id);
+        }
+        result
     }
 
     pub(crate) fn finish(
         &mut self,
         id: &str,
         state: State,
-        review: Option<ProposalStatus>,
     ) -> Result<ProposalStatus, ProposalError> {
-        let entry = self.proposals.get_mut(id).ok_or_else(not_found)?;
-        if entry.terminal() && entry.status.state != state {
-            return Err(ProposalError::new(
-                Code::Conflict,
-                "that proposal has already been decided",
-            ));
+        if let Some(receipt) = self.receipt(id) {
+            return (receipt.state == state)
+                .then(|| receipt.status())
+                .ok_or_else(already_decided);
         }
-        if let Some(review) = review {
-            entry.status = review;
-        }
+        let entry = self.active.get_mut(id).ok_or_else(not_found)?;
         entry.status.state = state;
-        entry.status.conflict_entities.clear();
         entry.status.message = None;
-        entry.base = None;
-        entry.proposal.ops.clear();
-        entry.proposal.expected_entity_revs.clear();
-        entry.proposal.spatial_read_revs.clear();
-        Ok(entry.status.clone())
+        entry.status.conflict_entities.clear();
+        Ok(self.retire(id))
     }
 
-    fn remember(&mut self, session: &EditorSession, snapshot: &AuthoringSpatialSnapshot) {
-        let cut = self
+    fn receipt(&self, id: &str) -> Option<&Receipt> {
+        self.receipts
+            .iter()
+            .find(|receipt| receipt.proposal_id == id)
+    }
+
+    fn record_assessment(&mut self, id: &str) -> ProposalStatus {
+        let status = &self.active[id].status;
+        if status.state == State::Stale {
+            self.retire(id)
+        } else {
+            status.clone()
+        }
+    }
+
+    fn retire(&mut self, id: &str) -> ProposalStatus {
+        let entry = self.active.remove(id).expect("active proposal");
+        self.active_bytes -= entry.reserved_bytes;
+        let ProposalStatus {
+            proposal_id,
+            document_id,
+            state,
+            message,
+            conflict_entities,
+            ..
+        } = entry.status;
+        let receipt = Receipt {
+            proposal_id,
+            document_id,
+            digest: entry.digest,
+            state,
+            message: message.map(|message| {
+                message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)].to_owned()
+            }),
+            conflict_entities: conflict_entities
+                .into_iter()
+                .take(MAX_RECEIPT_CONFLICTS)
+                .collect(),
+        };
+        let status = receipt.status();
+        if self.receipts.len() == MAX_RECEIPTS {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back(receipt);
+        status
+    }
+
+    fn remember(&mut self, session: &EditorSession, live: &SceneView) -> Option<Arc<SceneCut>> {
+        let index = self
             .recent
             .iter()
-            .position(|cut| cut.snapshot.base_scene_rev == snapshot.base_scene_rev)
-            .and_then(|index| self.recent.remove(index))
-            .unwrap_or_else(|| {
-                Arc::new(SceneCut {
-                    snapshot: snapshot.clone(),
-                    rows: session.preview_scene().entities.clone(),
-                })
-            });
-        self.recent.push_front(cut);
-        self.recent.truncate(RECENT_SCENE_CUTS);
+            .position(|cut| cut.view.revision == live.revision);
+        if let Some(cut) = index.and_then(|index| self.recent.remove(index)) {
+            self.recent.push_front(Arc::clone(&cut));
+            return Some(cut);
+        }
+        let rows = &session.preview_scene().entities;
+        let bytes = budget::cut_bytes(&live.snapshot, rows);
+        if bytes > MAX_RECENT_BYTES {
+            return None;
+        }
+        while self.recent.len() >= RECENT_SCENE_CUTS || bytes > MAX_RECENT_BYTES - self.recent_bytes
+        {
+            let evicted = self.recent.pop_back().expect("nonempty cut cache");
+            self.recent_bytes -= evicted.bytes;
+        }
+        let cut = Arc::new(SceneCut {
+            view: SceneView {
+                snapshot: live.snapshot.clone(),
+                revision: live.revision.clone(),
+                aliases: live.aliases,
+            },
+            rows: rows.clone(),
+            bytes,
+        });
+        self.recent.push_front(Arc::clone(&cut));
+        self.recent_bytes += bytes;
+        Some(cut)
     }
 }
 
@@ -363,40 +592,39 @@ fn not_found() -> ProposalError {
     ProposalError::new(Code::NotFound, "proposal not found")
 }
 
+fn already_decided() -> ProposalError {
+    ProposalError::new(Code::Conflict, "that proposal has already been decided")
+}
+
 impl QueuedProposal {
-    fn terminal(&self) -> bool {
-        matches!(self.status.state, State::Accepted | State::Rejected)
-    }
-
-    fn invalidate_badges(&mut self, snapshot: &AuthoringSpatialSnapshot) {
-        if self.proposal.verify_badges.as_ref().is_some_and(|badges| {
-            badges.verified_scene_rev.as_deref() != Some(&snapshot.base_scene_rev)
-        }) {
-            self.proposal.verify_badges = None;
-        }
-    }
-
     fn assess(
         &mut self,
         query: &dyn SpatialQueryProvider,
         session: &EditorSession,
-        snapshot: &AuthoringSpatialSnapshot,
+        live: &SceneView,
+        key: Assessment,
         selected: Option<&BTreeSet<EntityUuid>>,
     ) -> Result<PreparedReview, ProposalError> {
-        self.invalidate_badges(snapshot);
-        let mut status = ProposalStatus {
-            proposal_id: self.proposal.proposal_id.clone(),
-            document_id: self.proposal.document_id,
-            state: State::Pending,
-            assessed_scene_rev: Some(snapshot.base_scene_rev.clone()),
-            conflict_entities: Vec::new(),
-            message: None,
-            verify_badges: self.proposal.verify_badges.clone(),
-            diffs: Vec::new(),
-            placement_checks: Vec::new(),
-        };
+        let snapshot = &live.snapshot;
+        let badges_match = self.base_aliases == live.aliases
+            && self
+                .proposal
+                .verify_badges
+                .as_ref()
+                .and_then(|badges| badges.verified_scene_rev.as_deref())
+                == Some(live.revision.as_str());
+        if !badges_match && !key.is_tentative() {
+            self.proposal.verify_badges = None;
+        }
+        let mut status = ProposalStatus::new(&self.proposal.proposal_id, self.proposal.document_id);
+        status.assessed_scene_rev = Some(live.revision.clone());
+        if badges_match {
+            status
+                .verify_badges
+                .clone_from(&self.proposal.verify_badges);
+        }
         let result = self
-            .prepare(session, snapshot, selected)
+            .prepare(session, live, selected)
             .and_then(|(command, auto_merge)| {
                 status.state = if auto_merge {
                     State::AutoMergeable
@@ -405,8 +633,8 @@ impl QueuedProposal {
                 };
                 session
                     .preview_proposal(command.clone(), |proposed, next| {
-                        let dangling =
-                            operations::check_references(session.preview_scene(), proposed);
+                        let before = session.preview_scene();
+                        let dangling = operations::check_references(before, proposed);
                         if !dangling.is_empty() {
                             return Err(Block::new(
                                 State::Conflict,
@@ -414,25 +642,30 @@ impl QueuedProposal {
                                 "this selection leaves dangling entity references",
                             ));
                         }
-                        status.review_spatial(query, snapshot, next)
+                        status.review_spatial(query, snapshot, &next, before, proposed, None)
                     })
                     .map_err(Block::invalid)??;
                 Ok(command)
             });
         let result = match result {
-            Ok(command) => Ok(PreparedReview {
-                status: status.clone(),
-                command,
-            }),
-            Err(block) => {
-                let code = block.code;
-                let message = block.message.clone();
+            Ok(command) => Ok(PreparedReview { command }),
+            Err(mut block) => {
+                if block.state == State::Stale && key.is_tentative() {
+                    block.state = State::DeferredByLease;
+                    block.message =
+                        "an active gesture is previewing changes to the proposal's dependencies"
+                            .into();
+                }
+                let error = ProposalError::new(block.code, block.message.clone());
                 status.block(block);
-                Err(ProposalError::new(code, message))
+                Err(error)
             }
         };
-        if selected.is_none() {
+        if selected.is_none() || status.state == State::Stale {
+            status.limit_preview();
             self.status = status;
+            self.assessed = Some(key);
+            self.consumer_conflict = false;
         }
         result
     }
@@ -440,9 +673,10 @@ impl QueuedProposal {
     fn prepare(
         &self,
         session: &EditorSession,
-        snapshot: &AuthoringSpatialSnapshot,
+        live: &SceneView,
         selected: Option<&BTreeSet<EntityUuid>>,
     ) -> Result<(EditorCommand, bool), Block> {
+        let snapshot = &live.snapshot;
         let proposal = &self.proposal;
         let targets: BTreeSet<_> = proposal.ops.iter().map(operations::target).collect();
         if selected.is_some_and(|subset| subset.is_empty() || !subset.is_subset(&targets)) {
@@ -451,6 +685,13 @@ impl QueuedProposal {
             ));
         }
         let selected = selected.unwrap_or(&targets);
+        if self.base_aliases != live.aliases {
+            return Err(Block::new(
+                State::Stale,
+                selected.iter().copied(),
+                "the document's asset alias bindings changed",
+            ));
+        }
         let ops: Vec<_> = proposal
             .ops
             .iter()
@@ -487,9 +728,13 @@ impl QueuedProposal {
                 _ => None,
             })
             .collect();
-        let base =
-            self.base.as_ref().map(|cut| &cut.snapshot).or_else(|| {
-                (proposal.base_scene_rev == snapshot.base_scene_rev).then_some(snapshot)
+        let base = self
+            .base
+            .as_ref()
+            .map(|cut| &cut.view.snapshot)
+            .or_else(|| {
+                live.matches_revision(&proposal.base_scene_rev)
+                    .then_some(snapshot)
             });
         let stale_reads = check_reads(
             proposal, snapshot, base, &targets, &ops, &deletions, implicit,
@@ -565,7 +810,7 @@ impl QueuedProposal {
                 }
             }
         }
-        let writes = operations::lower(session, &ops).map_err(Block::invalid)?;
+        let mut writes = operations::lower(session, &ops).map_err(Block::invalid)?;
         let converged = if drifted.is_empty() {
             BTreeSet::new()
         } else {
@@ -582,6 +827,7 @@ impl QueuedProposal {
                     && (operations::is_placement(op)
                         || deletions.contains(&entity)
                         || base
+                            .view
                             .snapshot
                             .entity(entity)
                             .zip(snapshot.entity(entity))
@@ -596,7 +842,7 @@ impl QueuedProposal {
                     "a structural or spatial write target changed",
                 ));
             }
-            merge::check(session, &base.rows, &writes, &drifted).map_err(|overlap| {
+            merge::check(session, &base.rows, &mut writes, &drifted).map_err(|overlap| {
                 Block::new(
                     State::Conflict,
                     overlap,
@@ -754,6 +1000,36 @@ impl Block {
 }
 
 impl ProposalStatus {
+    fn new(id: &str, document_id: DocumentId) -> Self {
+        Self {
+            proposal_id: id.to_owned(),
+            document_id,
+            state: State::Pending,
+            assessed_scene_rev: None,
+            conflict_entities: Vec::new(),
+            message: None,
+            verify_badges: None,
+            diffs: Vec::new(),
+            placement_checks: Vec::new(),
+        }
+    }
+
+    fn limit_preview(&mut self) {
+        if let Some(message) = &mut self.message {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES));
+            message.shrink_to_fit();
+        }
+        self.conflict_entities.truncate(MAX_RECEIPT_CONFLICTS);
+        self.conflict_entities.shrink_to_fit();
+        if budget::preview_bytes(self) > MAX_PREVIEW_BYTES {
+            self.diffs = Vec::new();
+            self.placement_checks = Vec::new();
+            self.message.get_or_insert_with(|| {
+                "the proposal preview exceeds the workspace byte limit".into()
+            });
+        }
+    }
+
     fn block(&mut self, block: Block) {
         self.state = block.state;
         self.conflict_entities = block.entities;
@@ -764,7 +1040,10 @@ impl ProposalStatus {
         &mut self,
         query: &dyn SpatialQueryProvider,
         before: &AuthoringSpatialSnapshot,
-        proposed: AuthoringSpatialSnapshot,
+        proposed: &AuthoringSpatialSnapshot,
+        before_scene: &SceneDocument,
+        proposed_scene: &SceneDocument,
+        promoted: Option<&BTreeSet<EntityUuid>>,
     ) -> Result<(), Block> {
         let mut conflicts = Vec::new();
         let mut unknown = false;
@@ -777,29 +1056,39 @@ impl ProposalStatus {
         for entity in ids {
             let old = before.entity(entity);
             let next = proposed.entity(entity);
-            if old.map(|row| &row.entity_rev) == next.map(|row| &row.entity_rev) {
-                continue;
+            let changed = old.map(|row| &row.entity_rev) != next.map(|row| &row.entity_rev);
+            if changed {
+                self.diffs.push(ProposalDiff {
+                    entity,
+                    before: old.cloned(),
+                    after: next.cloned(),
+                });
             }
-            self.diffs.push(ProposalDiff {
-                entity,
-                before: old.cloned(),
-                after: next.cloned(),
-            });
             let Some(next) = next else {
                 continue;
             };
-            if old.is_some_and(|old| {
-                old.world_transform_2d == next.world_transform_2d
-                    && old.world_transform_3d == next.world_transform_3d
-                    && old.local_transform_2d == next.local_transform_2d
-                    && old.local_transform_3d == next.local_transform_3d
-            }) {
+            if !promoted.is_some_and(|entities| entities.contains(&entity))
+                && (!changed
+                    || old.is_some_and(|old| {
+                        old.world_transform_2d == next.world_transform_2d
+                            && old.world_transform_3d == next.world_transform_3d
+                            && old.local_transform_2d == next.local_transform_2d
+                            && old.local_transform_3d == next.local_transform_3d
+                            && !find_row(&before_scene.entities, entity)
+                                .zip(find_row(&proposed_scene.entities, entity))
+                                .is_some_and(|(before, after)| {
+                                    operations::geometry_changed(before, after)
+                                })
+                    }))
+            {
                 continue;
             }
             let placement = PlacementQuery {
                 entity: next,
                 before,
-                proposed: &proposed,
+                proposed,
+                before_scene,
+                proposed_scene,
             };
             let checks = if next.world_transform_2d.is_none() && next.world_transform_3d.is_none() {
                 let unknown = SpatialQueryResult::Unknown {

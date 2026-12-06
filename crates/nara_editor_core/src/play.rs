@@ -344,6 +344,10 @@ impl PlayModeSession {
         self.local_id
     }
 
+    pub(crate) fn leader_exited(&mut self) -> io::Result<bool> {
+        self.process.leader_exited()
+    }
+
     pub fn pending_control(&self) -> Option<PlayControl> {
         match self.snapshot.as_ref()?.reply {
             SnapshotReply::Control { control, .. } => match control {

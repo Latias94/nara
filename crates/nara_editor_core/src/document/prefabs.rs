@@ -113,7 +113,7 @@ impl EditorSession {
         if self.document.workspace_managed {
             return Err(EditorError::WorkspaceManagedDocument);
         }
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let PreparedOverride {
             upstream,
             scene: after,

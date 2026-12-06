@@ -136,7 +136,7 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         path: impl AsRef<Path>,
     ) -> Result<(), EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let path = path.as_ref();
         let session = self.session(document)?;
         let state = self.save_state();

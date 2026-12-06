@@ -301,6 +301,51 @@ fn snapshot_uses_a_fresh_runtime_stamp_and_keeps_the_ordinary_read_ticket() {
 }
 
 #[test]
+fn buffered_capabilities_after_exit_only_confirm_the_snapshot() {
+    use crate::play::{PlayError, PlayState};
+
+    for request in [PlayRead::Status, snapshot(PlayFence::default(), 1024)] {
+        let is_status = matches!(request, PlayRead::Status);
+        let mut proxy = PlayProxy::default();
+        let mut fixture = PlayFixture::ready();
+        fixture.reply_to_describe(&capabilities_reply(STAMP));
+        fixture.exit_after_reply();
+        start(&mut proxy, &mut fixture.play, request);
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            match fixture.play.poll(|_| {}) {
+                Ok(PlayState::Exited(status)) => {
+                    assert_eq!(status.code(), Some(23));
+                    break;
+                }
+                Ok(_) | Err(PlayError::ChannelDisconnected) => {}
+                result => panic!("unexpected Play state: {result:?}"),
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let response = proxy.poll(Some(&mut fixture.play)).unwrap();
+        if is_status {
+            assert_eq!(
+                response,
+                EditorControlResponse::PlayStatus {
+                    active: false,
+                    fence: None
+                }
+            );
+        } else {
+            assert!(
+                matches!(response, EditorControlResponse::LiveSnapshot { fence, .. }
+                if fence.fixed_tick == STAMP.fixed_tick)
+            );
+        }
+        assert!(proxy.poll(Some(&mut fixture.play)).is_none());
+    }
+}
+
+#[test]
 fn replacement_completes_the_old_read_once_and_preserves_the_ordinary_write_ticket() {
     let mut proxy = PlayProxy::default();
     let mut previous = PlayFixture::ready();

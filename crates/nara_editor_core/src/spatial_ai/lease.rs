@@ -1,15 +1,31 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
 
 use nara_core::EntityUuid;
 
 use crate::{EditorCommand, EditorGesture};
 
-/// The entity reservation owned by an editor gesture. Valid only while that gesture is active.
+/// Owns a gizmo gesture until commit, cancellation, or the last lease handle is dropped.
 #[derive(Clone, Debug)]
 pub struct GizmoLease {
+    info: Arc<GizmoLeaseInfo>,
+    live: Arc<()>,
+}
+
+/// Metadata for a gizmo reservation. Reading it does not extend the gesture's lifetime.
+#[derive(Debug)]
+pub struct GizmoLeaseInfo {
     gesture: EditorGesture,
-    entities: Arc<BTreeSet<EntityUuid>>,
-    proposal_id: Option<Arc<str>>,
+    entities: BTreeSet<EntityUuid>,
+    proposal_id: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GizmoReservation {
+    pub(crate) info: Arc<GizmoLeaseInfo>,
+    live: Weak<()>,
 }
 
 impl GizmoLease {
@@ -19,12 +35,38 @@ impl GizmoLease {
         proposal_id: Option<String>,
     ) -> Self {
         Self {
-            gesture,
-            entities: Arc::new(entities),
-            proposal_id: proposal_id.map(Arc::from),
+            info: Arc::new(GizmoLeaseInfo {
+                gesture,
+                entities,
+                proposal_id,
+            }),
+            live: Arc::new(()),
         }
     }
 
+    pub(crate) fn reservation(&self) -> GizmoReservation {
+        GizmoReservation {
+            info: Arc::clone(&self.info),
+            live: Arc::downgrade(&self.live),
+        }
+    }
+}
+
+impl std::ops::Deref for GizmoLease {
+    type Target = GizmoLeaseInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
+}
+
+impl GizmoReservation {
+    pub(crate) fn abandoned(&self) -> bool {
+        self.live.strong_count() == 0
+    }
+}
+
+impl GizmoLeaseInfo {
     pub fn gesture(&self) -> &EditorGesture {
         &self.gesture
     }

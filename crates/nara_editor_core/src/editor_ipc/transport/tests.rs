@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use nara_core::editor_ipc::EditorIpcHandshakeAck;
+use nara_core::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
 use nara_reflect::runtime_wire::decode_json;
 
 use super::*;
@@ -109,6 +109,21 @@ fn discovery_is_replaced_atomically_and_old_owner_cannot_remove_it() {
 }
 
 #[test]
+fn older_boot_epoch_cannot_replace_the_published_endpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let newest = bind(root, 41);
+    let path = newest.discovery_path();
+    let record = fs::read(path).unwrap();
+
+    let error = ControlTransport::bind(root, root, 40)
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(error.code, EditorIpcErrorCode::Conflict);
+    assert_eq!(fs::read(path).unwrap(), record);
+}
+
+#[test]
 fn client_reuses_connection_and_reply_port_echoes_id() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -167,8 +182,8 @@ fn rejects_wrong_client_version_identity_and_token_without_replying() {
         }
         send(&mut stream, &hello);
         assert!(server.drain().is_empty());
-        assert_eq!(server.peers.len(), 1);
-        poll_until(&mut server, |server| server.peers.is_empty());
+        assert_eq!(server.handshakes.len(), 1);
+        poll_until(&mut server, |server| server.handshakes.is_empty());
         stream.set_read_timeout(AUTH_TIMEOUT).unwrap();
         assert_eq!(
             stream.read(&mut [0]).unwrap(),
@@ -294,19 +309,40 @@ fn bounds_accepts_and_expires_pending_authentication() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let mut server = bind(root, 17);
-    let peers: Vec<_> = (0..MAX_PEERS + 1).map(|_| wire(&server, root)).collect();
+    let _pending: Vec<_> = (0..MAX_HANDSHAKES).map(|_| wire(&server, root)).collect();
 
     assert!(server.drain().is_empty());
-    assert_eq!(server.peers.len(), MAX_ACCEPTS_PER_POLL);
-    poll_until(&mut server, |server| server.peers.len() == MAX_PEERS);
-    assert!(server.drain().is_empty());
-    assert_eq!(server.peers.len(), MAX_PEERS);
-    for peer in &mut server.peers {
+    assert_eq!(server.handshakes.len(), MAX_ACCEPTS_PER_POLL);
+    poll_until(&mut server, |server| {
+        server.handshakes.len() == MAX_HANDSHAKES
+    });
+    assert!(server.peers.is_empty());
+    for peer in &mut server.handshakes {
         peer.deadline = Instant::now();
     }
     assert!(server.drain().is_empty());
-    assert_eq!(server.peers.len(), 1);
-    drop(peers);
+    assert!(server.handshakes.is_empty());
+}
+
+#[test]
+fn authenticated_client_can_connect_with_a_full_pending_handshake_pool() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 17);
+    let mut idle: Vec<_> = (0..MAX_HANDSHAKES).map(|_| wire(&server, root)).collect();
+    for _ in 0..3 {
+        assert!(server.drain().is_empty());
+    }
+    let mut client = wire(&server, root);
+    send(&mut client, &server.publication.info.handshake());
+    for _ in 0..5 {
+        assert!(server.drain().is_empty());
+    }
+    let ack: EditorIpcHandshakeAck =
+        receive(&mut client, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+    assert_eq!(ack, server.publication.info.acknowledgment());
+    idle[0].set_read_timeout(AUTH_TIMEOUT).unwrap();
+    assert_eq!(idle[0].read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
@@ -355,4 +391,99 @@ fn rejects_public_unix_permissions_and_symlinked_records() {
         .map(drop)
         .unwrap_err();
     assert_eq!(error.code, EditorIpcErrorCode::AuthFailed);
+}
+
+#[test]
+fn maximum_frame_finishes_at_ten_polls_per_second() {
+    let mut envelope = EditorControlEnvelope {
+        request_id: 4,
+        request: EditorControlRequest::SubmitProposal {
+            proposal: SubmitProposalWire {
+                proposal_id: "maximum frame".into(),
+                document_id: "13299ef7-45b8-46c8-9c5e-0afe10539ae2".parse().unwrap(),
+                base_scene_rev: "a".repeat(64),
+                expected_entity_revs: Default::default(),
+                spatial_read_revs: Default::default(),
+                ops: vec![ProposalOpWire::CreateEntity {
+                    entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
+                    parent: None,
+                    name: None,
+                    components_ron: Default::default(),
+                }],
+                verify_badges: None,
+                summary: Some(String::new()),
+            },
+        },
+    };
+    let overhead = nara_reflect::runtime_wire::encode_json(&envelope)
+        .unwrap()
+        .len();
+    let EditorControlRequest::SubmitProposal { proposal } = &mut envelope.request else {
+        unreachable!();
+    };
+    proposal.summary = Some("a".repeat(MAX_EDITOR_IPC_FRAME_BYTES - overhead));
+    proposal.validate_bounds().unwrap();
+    let body = nara_reflect::runtime_wire::encode_json(&envelope).unwrap();
+    assert_eq!(body.len(), MAX_EDITOR_IPC_FRAME_BYTES);
+    let prefix = (body.len() as u32).to_le_bytes();
+    let mut input = prefix.as_slice().chain(body.as_slice());
+    let start = Instant::now();
+    let mut reader = RequestReader::new(start);
+    let tick = Duration::from_millis(100);
+    for poll in 0..100 {
+        let now = start + tick * poll;
+        if let Some(received) = reader.advance(&mut input, true, now).unwrap() {
+            assert!(now - start > FRAME_TIMEOUT);
+            assert_eq!(received, envelope);
+            return;
+        }
+    }
+    panic!("the maximum-size request did not finish");
+}
+
+#[test]
+fn partial_request_expires_on_idle_or_total_deadline() {
+    struct NoData;
+    impl io::Read for NoData {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    let start = Instant::now();
+    let prefix = (1024u32).to_le_bytes();
+    let mut idle = RequestReader::new(start);
+    assert!(
+        idle.advance(&mut prefix.as_slice(), true, start)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT / 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT)
+            .is_err()
+    );
+
+    let mut trickle = RequestReader::new(start);
+    assert!(
+        trickle
+            .advance(&mut prefix.as_slice(), true, start)
+            .unwrap()
+            .is_none()
+    );
+    let mut now = start + FRAME_TIMEOUT / 2;
+    while now < start + MAX_FRAME_TIME {
+        assert!(
+            trickle
+                .advance(&mut &[b' '; 1][..], true, now)
+                .unwrap()
+                .is_none()
+        );
+        now += FRAME_TIMEOUT / 2;
+    }
+    assert!(trickle.advance(&mut &[b' '; 1][..], true, now).is_err());
 }

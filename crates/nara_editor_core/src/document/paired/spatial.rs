@@ -5,7 +5,7 @@ use nara_scene::authoring::AuthoringSpatialSnapshot;
 
 use super::*;
 use crate::spatial_ai::{
-    ProposalDecisionResult, ProposalError, ProposalStatus, SpatialQueryProvider,
+    ProposalDecisionResult, ProposalError, ProposalStatus, SpatialQueryProvider, check_references,
 };
 
 impl PrefabApplyWorkspace {
@@ -21,6 +21,7 @@ impl PrefabApplyWorkspace {
         &mut self,
         document: DocumentId,
     ) -> Result<AuthoringSpatialSnapshot, EditorError> {
+        self.poll_gizmo_lease()?;
         let session = self
             .sessions
             .get(&document)
@@ -32,11 +33,13 @@ impl PrefabApplyWorkspace {
         &mut self,
         proposal: SubmitProposalWire,
     ) -> Result<ProposalStatus, ProposalError> {
+        self.poll_gizmo_lease()?;
         let session = self.sessions.get(&proposal.document_id);
         self.proposals.submit(proposal, session)
     }
 
     pub fn proposal_status(&mut self, proposal_id: &str) -> Result<ProposalStatus, ProposalError> {
+        self.poll_gizmo_lease()?;
         let document = self.proposals.document(proposal_id)?;
         self.proposals
             .status(proposal_id, self.sessions.get(&document))
@@ -47,6 +50,7 @@ impl PrefabApplyWorkspace {
         &mut self,
         decision: ProposalDecisionWire,
     ) -> Result<ProposalDecisionResult, ProposalError> {
+        self.poll_gizmo_lease()?;
         let (id, subset, promotion) = match decision {
             ProposalDecisionWire::AcceptAll { proposal_id } => (proposal_id, None, None),
             ProposalDecisionWire::AcceptSubset {
@@ -75,9 +79,9 @@ impl PrefabApplyWorkspace {
                         "finish or cancel the promoted gesture before reviewing this proposal",
                     ));
                 }
-                let status =
-                    self.proposals
-                        .finish(&proposal_id, ProposalStateWire::Rejected, None)?;
+                let status = self
+                    .proposals
+                    .finish(&proposal_id, ProposalStateWire::Rejected)?;
                 return Ok(ProposalDecisionResult {
                     status,
                     gizmo_lease: None,
@@ -95,34 +99,50 @@ impl PrefabApplyWorkspace {
         if let Some(entity) = promotion {
             // A promotion reviews this entity as a subset. Committing accepts that edit;
             // cancelling leaves the entire proposal queued for review.
-            self.require_idle()?;
-            let baseline = self.sessions[&document].authoring_snapshot();
-            let lease = self
-                .session_mut(document)?
-                .begin_gizmo_gesture_for([entity], Some(id.clone()))?;
+            let lease = self.start_gizmo_gesture(document, [entity], Some(id.clone()))?;
             if let Err(error) = self.apply_gesture(document, lease.gesture(), review.command) {
-                self.session_mut(document)?.cancel_gesture(lease.gesture());
+                self.cancel_gesture(document, lease.gesture())?;
                 return Err(error.into());
             }
-            self.proposals.start_promotion(&id, baseline);
             let status = self.proposal_status(&id)?;
             return Ok(ProposalDecisionResult {
                 status,
                 gizmo_lease: Some(lease),
             });
         }
-        self.edit_local(document, |session| session.apply(review.command))?;
-        let status =
-            self.proposals
-                .finish(&id, ProposalStateWire::Accepted, Some(review.status))?;
-        self.invalidate_proposal_badges();
+        let result = self.edit_local_validated(
+            document,
+            |session| session.apply(review.command),
+            |workspace, projections| {
+                for (&consumer, (_, projection)) in projections {
+                    if consumer == document {
+                        continue;
+                    }
+                    let tab = &workspace.sessions[&consumer];
+                    let after = projection.scene(tab.document.scene());
+                    let dangling = check_references(tab.preview_scene(), after);
+                    if !dangling.is_empty() {
+                        return Err(EditorError::ProposalConsumerReferences {
+                            document: consumer,
+                            entities: dangling.into_iter().collect(),
+                        });
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            if let EditorError::ProposalConsumerReferences { entities, .. } = &error {
+                self.proposals
+                    .consumer_conflict(&id, entities, error.to_string());
+            }
+            return Err(error.into());
+        }
+        let status = self.proposals.finish(&id, ProposalStateWire::Accepted)?;
+        self.proposals.invalidate_consumer_conflicts();
         Ok(ProposalDecisionResult {
-            status: self.proposal_status(&id).unwrap_or(status),
+            status,
             gizmo_lease: None,
         })
-    }
-
-    pub(super) fn invalidate_proposal_badges(&mut self) {
-        self.proposals.invalidate_changed_badges(&self.sessions);
     }
 }

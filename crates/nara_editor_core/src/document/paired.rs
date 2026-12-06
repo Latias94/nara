@@ -104,7 +104,7 @@ impl PrefabApplyWorkspace {
     }
 
     pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let document = self.check_new(&session)?;
         session.document.workspace_managed = true;
         let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
@@ -118,7 +118,7 @@ impl PrefabApplyWorkspace {
         asset: AssetId,
         mut session: EditorSession,
     ) -> Result<DocumentId, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let document = self.check_new(&session)?;
         if self.sources.contains_key(&asset) {
             return Err(EditorError::PrefabAlreadyOpen(asset));
@@ -165,6 +165,7 @@ impl PrefabApplyWorkspace {
         &mut self,
         document: DocumentId,
     ) -> Result<&mut SelectionState, EditorError> {
+        self.poll_gizmo_lease()?;
         Ok(self.session_mut(document)?.selection_mut())
     }
 
@@ -175,7 +176,7 @@ impl PrefabApplyWorkspace {
     ) -> Result<bool, EditorError> {
         let changed = self.edit_local(document, |session| session.apply(command))?;
         if changed {
-            self.invalidate_proposal_badges();
+            self.proposals.invalidate_consumer_conflicts();
         }
         Ok(changed)
     }
@@ -183,7 +184,7 @@ impl PrefabApplyWorkspace {
     pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
         let changed = self.step_history(document, false)?;
         if changed {
-            self.invalidate_proposal_badges();
+            self.proposals.invalidate_consumer_conflicts();
         }
         Ok(changed)
     }
@@ -191,7 +192,7 @@ impl PrefabApplyWorkspace {
     pub fn redo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
         let changed = self.step_history(document, true)?;
         if changed {
-            self.invalidate_proposal_badges();
+            self.proposals.invalidate_consumer_conflicts();
         }
         Ok(changed)
     }
@@ -213,13 +214,11 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         accept_disk: bool,
     ) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let path = local.document.path().ok_or(EditorError::NoPath)?;
-        let disk = super::EditorDocument::open_for_reload(
-            path.to_owned(),
-            local.registry.catalog().components(),
-        )?;
+        let lock = super::disk::DocumentLock::acquire(path)?;
+        let disk = lock.read(path, local.registry.catalog().components())?;
         let reload = local.plan_disk_reload(disk, accept_disk)?;
         let Some(disk_scene) = reload.scene() else {
             return Ok(false);
@@ -243,13 +242,12 @@ impl PrefabApplyWorkspace {
         )?;
         self.publish([(document, staged)], projections);
         self.prune_records();
-        self.invalidate_proposal_badges();
         Ok(true)
     }
 
     /// Closes an unpaired tab. A closed prefab reverts to its saved definition in consumers.
     pub fn close_document(&mut self, document: DocumentId) -> Result<(), EditorError> {
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.check_has_no_pair(document)?;
         #[cfg(any(unix, windows))]
         if self
@@ -261,6 +259,7 @@ impl PrefabApplyWorkspace {
         }
         let projections = self.validate(&self.sources, &[], Some(document), true)?;
         self.sessions.remove(&document);
+        self.proposals.close_document(document);
         self.sources.retain(|_, id| *id != document);
         self.publish([], projections);
         Ok(())
@@ -344,7 +343,7 @@ impl PrefabApplyWorkspace {
             return Err(EditorError::StalePrefabApplyPlan);
         }
         let ApplyTarget { scene, source, .. } = plan.target;
-        self.require_idle()?;
+        self.require_idle_for_edit()?;
         self.check_pair_insertion(&[self.session(source)?, self.session(scene)?])?;
         let prepared = self.session(scene)?.prepare_override(&plan.edit)?;
         if prepared.upstream != plan.source_after || prepared.scene != plan.scene_after {
@@ -358,7 +357,6 @@ impl PrefabApplyWorkspace {
         self.pairs.insert(transaction, plan.target);
         self.publish(staged, projections);
         self.prune_records();
-        self.invalidate_proposal_badges();
         Ok(transaction)
     }
 
@@ -436,7 +434,16 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
     ) -> Result<bool, EditorError> {
-        self.require_idle()?;
+        self.edit_local_validated(document, edit, |_, _| Ok(()))
+    }
+
+    fn edit_local_validated(
+        &mut self,
+        document: DocumentId,
+        edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
+        validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
+    ) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let is_source = self.sources.values().any(|id| *id == document);
         if !is_source && local.history.pairs_discarded_by_push().next().is_none() {
@@ -466,11 +473,13 @@ impl PrefabApplyWorkspace {
         } else {
             BTreeMap::new()
         };
+        validate_consumers(self, &projections)?;
         self.publish([(document, staged)], projections);
         Ok(true)
     }
 
     fn step_history(&mut self, document: DocumentId, forward: bool) -> Result<bool, EditorError> {
+        self.poll_gizmo_lease()?;
         let local = self.session(document)?;
         local.require_idle()?;
         let Some(index) = local.history_index(forward) else {
@@ -542,6 +551,7 @@ impl PrefabApplyWorkspace {
                 session.prune_selection();
             }
         }
+        self.proposals.invalidate_consumer_conflicts();
     }
 
     fn prune_records(&mut self) {

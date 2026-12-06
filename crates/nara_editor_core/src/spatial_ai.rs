@@ -8,7 +8,9 @@ mod lease;
 mod proposal;
 mod query;
 
-pub use lease::GizmoLease;
+pub(crate) use lease::GizmoReservation;
+pub use lease::{GizmoLease, GizmoLeaseInfo};
+pub(crate) use proposal::check_references;
 pub use proposal::{
     ProposalDecisionResult, ProposalDiff, ProposalError, ProposalStatus, ProposalStore,
 };

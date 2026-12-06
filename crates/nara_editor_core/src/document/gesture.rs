@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
 use super::{EditorGesture, RowSlot, ScenePatch, SceneProjection};
-use crate::spatial_ai::GizmoLease;
+use crate::spatial_ai::GizmoReservation;
 
 #[derive(Clone)]
 pub(super) struct ActiveGesture {
     pub(super) owner: EditorGesture,
-    pub(super) lease: Option<GizmoLease>,
+    pub(super) lease: Option<GizmoReservation>,
     baseline: GestureBaseline,
 }
 
@@ -22,7 +22,7 @@ enum GestureBaseline {
 }
 
 impl ActiveGesture {
-    pub(super) fn new(owner: EditorGesture, lease: Option<GizmoLease>) -> Self {
+    pub(super) fn new(owner: EditorGesture, lease: Option<GizmoReservation>) -> Self {
         Self {
             owner,
             lease,

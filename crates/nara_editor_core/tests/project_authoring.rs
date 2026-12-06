@@ -902,16 +902,72 @@ fn reload_recognizes_a_moved_scene_without_disturbing_a_dirty_edit_or_gesture() 
     scene.entities[0].name = "External edit".into();
     scene.write(&renamed).unwrap();
     let disk = project.reload_document(id, &[]).unwrap();
-    assert_external_conflict(
-        session
-            .reload_sources(Some(disk), BTreeMap::new())
-            .map(|_| ()),
-        &renamed.canonicalize().unwrap(),
+    assert!(session.reload_sources(Some(disk), BTreeMap::new()).unwrap());
+    assert_eq!(
+        session.external_reload_conflict(),
+        Some(renamed.canonicalize().unwrap().as_path())
     );
     let external_bytes = fs::read(&renamed).unwrap();
     assert_external_conflict(session.save(), &renamed.canonicalize().unwrap());
     assert_eq!(fs::read(&renamed).unwrap(), external_bytes);
     session.undo().unwrap();
+    assert_eq!(session.document().scene().entities[0].name, "Root");
+}
+
+#[test]
+fn dirty_external_scene_does_not_hold_back_an_independent_prefab_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("scene.scene.ron");
+    let asset: AssetId = "9b7b01a2-8b84-4090-b9e7-da9205f92816".parse().unwrap();
+    let mut source = document(1);
+    let mut mount = document(2).entities.pop().unwrap();
+    let instance = mount.id;
+    mount.prefab = Some(nara_scene::authoring::PrefabInstance::new(asset));
+    source.entities.push(mount);
+    source.write(&path).unwrap();
+    let mut prefab = document(3);
+    let mut child = document(4).entities.pop().unwrap();
+    child.parent = Some(prefab.entities[0].id);
+    child.name = "Before reload".into();
+    prefab.entities.push(child);
+    let mut session = EditorSession::new(
+        EditorDocument::open(&path).unwrap(),
+        EditorRegistry::default(),
+    );
+    session
+        .set_prefabs(BTreeMap::from([(asset, prefab.clone())]))
+        .unwrap();
+    session
+        .apply(EditorCommand::Rename {
+            entity: source.entities[0].id,
+            name: "Working draft".into(),
+        })
+        .unwrap();
+
+    source.entities[0].name = "External scene".into();
+    source.write(&path).unwrap();
+    let original_disk = fs::read(&path).unwrap();
+    prefab.entities[1].name = "After reload".into();
+    let disk = EditorDocument::open(&path).unwrap();
+    assert!(
+        session
+            .reload_sources(Some(disk.clone()), BTreeMap::from([(asset, prefab)]))
+            .unwrap()
+    );
+    assert_eq!(session.external_reload_conflict(), Some(path.as_path()));
+    assert!(!session.reload_sources(Some(disk), BTreeMap::new()).unwrap());
+    assert!(session.is_dirty());
+    assert_eq!(session.document().scene().entities[0].name, "Working draft");
+    assert!(
+        session
+            .preview_scene()
+            .entities
+            .iter()
+            .any(|row| row.parent == Some(instance) && row.name == "After reload")
+    );
+    assert_external_conflict(session.save(), &path);
+    assert_eq!(fs::read(&path).unwrap(), original_disk);
+    assert!(session.undo().unwrap());
     assert_eq!(session.document().scene().entities[0].name, "Root");
 }
 

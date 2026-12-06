@@ -9,7 +9,7 @@ use nara_scene::{
 use thiserror::Error;
 
 use super::{Gizmo3D, GizmoDelta3D, GizmoMode3D};
-use crate::{EditorCommand, EditorError, EditorGesture, EditorSession};
+use crate::{EditorCommand, EditorError, EditorSession, spatial_ai::GizmoLease};
 
 #[cfg(test)]
 mod tests;
@@ -39,7 +39,7 @@ impl From<ComponentCodecError> for GizmoTransformError3D {
 #[must_use = "commit or cancel the selection gesture"]
 pub struct GizmoSelection3D {
     gizmo: Gizmo3D,
-    owner: EditorGesture,
+    lease: GizmoLease,
     component: ComponentTypeId,
     version: ComponentSchemaVersion,
     targets: Vec<TransformTarget>,
@@ -64,6 +64,7 @@ impl GizmoSelection3D {
         gizmo: Gizmo3D,
         parent_world: impl Fn(EntityUuid) -> Option<Affine3A>,
     ) -> Result<Option<Self>, GizmoTransformError3D> {
+        session.poll_gizmo_lease();
         if session.gesture_active() {
             return Err(EditorError::GestureActive.into());
         }
@@ -111,13 +112,10 @@ impl GizmoSelection3D {
         let component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
         session.registry().editable(&component)?;
         let version = Transform3d::type_schema()?.version();
-        let owner = session
-            .begin_gizmo_gesture(targets.iter().map(|target| target.entity))?
-            .gesture()
-            .clone();
+        let lease = session.begin_gizmo_gesture(targets.iter().map(|target| target.entity))?;
         Ok(Some(Self {
             gizmo,
-            owner,
+            lease,
             component,
             version,
             targets,
@@ -140,7 +138,8 @@ impl GizmoSelection3D {
         session: &mut EditorSession,
         delta: GizmoDelta3D,
     ) -> Result<bool, GizmoTransformError3D> {
-        if !session.owns_gesture(&self.owner) {
+        let owner = self.lease.gesture();
+        if !session.owns_gesture(owner) {
             return Err(EditorError::StaleGesture.into());
         }
         let mut edits = Vec::new();
@@ -168,7 +167,7 @@ impl GizmoSelection3D {
         if edits.is_empty() {
             return Ok(false);
         }
-        let changed = session.apply_gesture(&self.owner, EditorCommand::Batch(edits))?;
+        let changed = session.apply_gesture(owner, EditorCommand::Batch(edits))?;
         let mut updated = updated.into_iter().peekable();
         for target in &mut self.targets {
             if let Some(&(entity, transform)) = updated.peek()
@@ -189,16 +188,16 @@ impl GizmoSelection3D {
             .iter()
             .any(|target| target.current != target.original)
         {
-            session.end_gesture(&self.owner)
+            session.end_gesture(self.lease.gesture())
         } else {
-            session.cancel_gesture(&self.owner);
+            session.cancel_gesture(self.lease.gesture());
             false
         }
     }
 
     /// Restores the authored state from before the gesture, as on Escape or focus loss.
     pub fn cancel(self, session: &mut EditorSession) -> bool {
-        session.cancel_gesture(&self.owner)
+        session.cancel_gesture(self.lease.gesture())
     }
 
     fn for_each_transform(

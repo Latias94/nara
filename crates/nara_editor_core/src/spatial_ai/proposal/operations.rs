@@ -337,7 +337,7 @@ pub(super) fn check_deletion_closure(
     }
 }
 
-pub(super) fn check_references(
+pub(crate) fn check_references(
     before: &SceneDocument,
     proposed: &SceneDocument,
 ) -> BTreeSet<EntityUuid> {
@@ -388,4 +388,74 @@ fn references(row: &SceneEntity) -> BTreeSet<EntityUuid> {
         }
     }
     references
+}
+
+/// Recognizes the built-in placement inputs and project fields that directly describe geometry.
+pub(super) fn geometry_changed(before: &SceneEntity, after: &SceneEntity) -> bool {
+    fn component_changed(
+        component: &ComponentTypeId,
+        before: Option<&SceneComponent>,
+        after: Option<&SceneComponent>,
+    ) -> bool {
+        if before == after {
+            return false;
+        }
+        matches!(
+            component.as_str(),
+            "nara.ColliderSource"
+                | "nara.Collider3dSource"
+                | "nara.RigidBody2d"
+                | "nara.RigidBody3dSource"
+                | "nara.SpriteSource"
+                | "nara.TilemapSource"
+                | "nara.Mesh3dSource"
+                | "nara.ModelScene3dSource"
+        ) || component.as_str().rsplit('.').next().is_some_and(|name| {
+            name.starts_with("Nav") || name.contains("Collider") || name.contains("Mesh")
+        }) || changed_geometry_fields(
+            before.and_then(SceneComponent::value),
+            after.and_then(SceneComponent::value),
+        )
+    }
+
+    use nara_reflect::ComponentValue as Value;
+    fn changed_geometry_fields(before: Option<&Value>, after: Option<&Value>) -> bool {
+        fn fields(value: Option<&Value>) -> Option<&BTreeMap<String, Value>> {
+            match value {
+                Some(Value::Map(fields)) => Some(fields),
+                _ => None,
+            }
+        }
+        let old = fields(before);
+        let next = fields(after);
+        let differs = |name: &String| {
+            let before = old.and_then(|fields| fields.get(name));
+            let after = next.and_then(|fields| fields.get(name));
+            before != after
+                && (matches!(
+                    name.as_str(),
+                    "collider"
+                        | "shape"
+                        | "size"
+                        | "dimensions"
+                        | "extents"
+                        | "half_extents"
+                        | "radius"
+                        | "mesh"
+                        | "navmesh"
+                        | "nav_mesh"
+                        | "navigation"
+                ) || changed_geometry_fields(before, after))
+        };
+        old.into_iter()
+            .flat_map(|fields| fields.keys())
+            .chain(next.into_iter().flat_map(|fields| fields.keys()))
+            .any(differs)
+    }
+
+    before
+        .components
+        .keys()
+        .chain(after.components.keys())
+        .any(|id| component_changed(id, before.components.get(id), after.components.get(id)))
 }

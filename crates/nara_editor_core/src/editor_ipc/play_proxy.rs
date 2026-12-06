@@ -128,7 +128,15 @@ impl PlayProxy {
         let result = match play {
             Some(play) => match play.poll_play_sample(&pending.sample) {
                 Poll::Pending => return None,
-                Poll::Ready(result) => result.map(|sample| (play.local_session_id(), sample)),
+                Poll::Ready(result) => result.and_then(|sample| {
+                    // A received stamp still confirms a snapshot after its process exits.
+                    if matches!(pending.request, PlayRead::Status)
+                        && play.leader_exited().map_err(PlayError::Io)?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some((play.local_session_id(), sample)))
+                }),
             },
             None => Err(LiveRequestError::SessionExited),
         };
@@ -145,10 +153,11 @@ impl PlayProxy {
     fn complete(
         &mut self,
         request: PlayRead,
-        result: Result<(u64, LiveCapabilities), LiveRequestError>,
+        result: Result<Option<(u64, LiveCapabilities)>, LiveRequestError>,
     ) -> Result<EditorControlResponse, EditorIpcError> {
         let (local_session_id, capabilities) = match result {
-            Ok(sample) => sample,
+            Ok(Some(sample)) => sample,
+            Ok(None) => return request.inactive(),
             Err(LiveRequestError::Rejected(
                 LiveBridgeRejection::BridgeUnavailable | LiveBridgeRejection::SessionClosed,
             )) => return request.inactive(),

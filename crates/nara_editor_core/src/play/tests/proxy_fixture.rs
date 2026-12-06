@@ -22,6 +22,10 @@ impl PlayFixture {
         fs::write(self.path.with_file_name(BRIDGE_DESCRIBE_ONLY), []).unwrap();
     }
 
+    pub(crate) fn exit_after_reply(&self) {
+        fs::write(self.path.with_file_name(CRASH_ON_READ), []).unwrap();
+    }
+
     pub(crate) fn silence_bridge(&self) {
         fs::write(self.path.with_file_name(BRIDGE_SILENT), []).unwrap();
     }

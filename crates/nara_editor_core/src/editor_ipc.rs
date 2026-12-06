@@ -92,6 +92,7 @@ impl EditorControlServer {
         workspace: &mut PrefabApplyWorkspace,
         mut play: Option<&mut PlayModeSession>,
     ) {
+        let _ = workspace.poll_gizmo_lease();
         if let Some(response) = self.play_proxy.poll(play.as_deref_mut())
             && let Some(reply) = self.play_reply.take()
         {

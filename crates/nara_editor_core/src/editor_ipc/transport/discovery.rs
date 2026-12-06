@@ -281,16 +281,27 @@ impl Publication {
         let mut file = directory
             .create_file(&temporary_name)
             .map_err(|error| io_error("create private control staging file", error))?;
+        let publish_error = |error| io_error("publish control discovery record", error);
         let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
+            file.write_all(&bytes).map_err(publish_error)?;
+            file.sync_all().map_err(publish_error)?;
             drop(file);
-            let _lock = lock_workspace(&directory, hash)?;
-            directory.replace(&temporary_name, &name)
+            let _lock = lock_workspace(&directory, hash).map_err(publish_error)?;
+            if read(&directory, hash)
+                .is_ok_and(|current| current.endpoint.boot_epoch > info.endpoint.boot_epoch)
+            {
+                return Err(EditorIpcError::new(
+                    EditorIpcErrorCode::Conflict,
+                    "a newer editor boot epoch is already published for this workspace",
+                ));
+            }
+            directory
+                .replace(&temporary_name, &name)
+                .map_err(publish_error)
         })();
         if let Err(error) = result {
             let _ = directory.remove(&temporary_name);
-            return Err(io_error("publish control discovery record", error));
+            return Err(error);
         }
         Ok(Self {
             info,

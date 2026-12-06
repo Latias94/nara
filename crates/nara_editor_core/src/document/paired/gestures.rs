@@ -1,10 +1,17 @@
 use super::*;
-use crate::{EditorGesture, document::prefabs, spatial_ai::GizmoLease};
+use crate::{
+    EditorGesture,
+    document::prefabs,
+    spatial_ai::{GizmoLease, GizmoLeaseInfo},
+};
 
 impl PrefabApplyWorkspace {
     pub fn begin_gesture(&mut self, document: DocumentId) -> Result<EditorGesture, EditorError> {
-        self.require_idle()?;
-        self.session_mut(document)?.begin_gesture()
+        self.require_idle_for_edit()?;
+        let owner = self.session_mut(document)?.begin_gesture()?;
+        let source = self.source_asset(document).is_some();
+        self.proposals.set_source_preview(source);
+        Ok(owner)
     }
 
     pub fn begin_gizmo_gesture(
@@ -12,8 +19,21 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         entities: impl IntoIterator<Item = EntityUuid>,
     ) -> Result<GizmoLease, EditorError> {
-        self.require_idle()?;
-        let lease = self.session_mut(document)?.begin_gizmo_gesture(entities)?;
+        self.start_gizmo_gesture(document, entities, None)
+    }
+
+    pub(super) fn start_gizmo_gesture(
+        &mut self,
+        document: DocumentId,
+        entities: impl IntoIterator<Item = EntityUuid>,
+        proposal_id: Option<String>,
+    ) -> Result<GizmoLease, EditorError> {
+        self.require_idle_for_edit()?;
+        let lease = self
+            .session_mut(document)?
+            .begin_gizmo_gesture_for(entities, proposal_id)?;
+        let source = self.source_asset(document).is_some();
+        self.proposals.set_source_preview(source);
         self.proposals.refresh_document(&self.sessions[&document]);
         Ok(lease)
     }
@@ -24,6 +44,7 @@ impl PrefabApplyWorkspace {
         gesture: &EditorGesture,
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
+        self.poll_gizmo_lease()?;
         let Some(asset) = self.source_asset(document) else {
             return self.session_mut(document)?.apply_gesture(gesture, command);
         };
@@ -94,13 +115,17 @@ impl PrefabApplyWorkspace {
         document: DocumentId,
         gesture: &EditorGesture,
     ) -> Result<bool, EditorError> {
-        let local = self.session(document)?;
+        self.poll_gizmo_lease()?;
+        let local = self
+            .sessions
+            .get(&document)
+            .ok_or(EditorError::DocumentNotOpen(document))?;
         if !local.owns_gesture(gesture) {
             return Ok(false);
         }
         let promoted = local
             .gizmo_lease()
-            .and_then(GizmoLease::proposal_id)
+            .and_then(GizmoLeaseInfo::proposal_id)
             .map(str::to_owned);
         let changed = local
             .gesture
@@ -108,6 +133,11 @@ impl PrefabApplyWorkspace {
             .is_some_and(|gesture| gesture.changed(&local.document.scene));
         if changed {
             self.check_pair_insertion(&[local])?;
+        }
+        if let Some(id) = &promoted {
+            let mut baseline = local.stage_edit();
+            baseline.cancel_gesture(gesture);
+            self.proposals.check_promotion(id, &baseline, local)?;
         }
         let changed = if changed && self.source_asset(document).is_some() {
             let mut staged = local.stage_edit();
@@ -118,7 +148,10 @@ impl PrefabApplyWorkspace {
         } else {
             self.session_mut(document)?.end_gesture(gesture)
         };
-        self.refresh_after_gesture(document, promoted.as_deref(), true);
+        if let Some(id) = promoted {
+            self.proposals.finish_promotion(&id);
+        }
+        self.refresh_after_gesture(document);
         Ok(changed)
     }
 
@@ -131,10 +164,6 @@ impl PrefabApplyWorkspace {
         if !local.owns_gesture(gesture) {
             return Ok(false);
         }
-        let promoted = local
-            .gizmo_lease()
-            .and_then(GizmoLease::proposal_id)
-            .map(str::to_owned);
         if self.source_asset(document).is_some() {
             let mut staged = local.stage_edit();
             staged.cancel_gesture(gesture);
@@ -143,7 +172,7 @@ impl PrefabApplyWorkspace {
         } else {
             self.session_mut(document)?.cancel_gesture(gesture);
         }
-        self.refresh_after_gesture(document, promoted.as_deref(), false);
+        self.refresh_after_gesture(document);
         Ok(true)
     }
 
@@ -153,16 +182,27 @@ impl PrefabApplyWorkspace {
             .find_map(|(&asset, &source)| (source == document).then_some(asset))
     }
 
-    fn refresh_after_gesture(
-        &mut self,
-        document: DocumentId,
-        promoted: Option<&str>,
-        committed: bool,
-    ) {
-        if let Some(id) = promoted {
-            self.proposals
-                .finish_promotion(id, &self.sessions[&document], committed);
+    /// Cancels an abandoned gesture and restores every open projection affected by its preview.
+    pub fn poll_gizmo_lease(&mut self) -> Result<bool, EditorError> {
+        let abandoned = self.sessions.iter().find_map(|(&document, session)| {
+            session
+                .abandoned_gesture()
+                .map(|gesture| (document, gesture))
+        });
+        match abandoned {
+            Some((document, gesture)) => self.cancel_gesture(document, &gesture),
+            None => Ok(false),
         }
+    }
+
+    pub(super) fn require_idle_for_edit(&mut self) -> Result<(), EditorError> {
+        self.poll_gizmo_lease()?;
+        self.require_idle()
+    }
+
+    fn refresh_after_gesture(&mut self, document: DocumentId) {
+        self.proposals.set_source_preview(false);
+        self.proposals.invalidate_consumer_conflicts();
         if self.source_asset(document).is_some() {
             for session in self.sessions.values() {
                 self.proposals.refresh_document(session);
