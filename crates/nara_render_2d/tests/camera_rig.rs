@@ -7,7 +7,10 @@ use nara_core::Vec2;
 use nara_ecs::{Commands, Entity, With};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
-    camera::{CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, ParallaxLayer2d},
+    camera::{
+        CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, CameraShake2dState,
+        CameraTarget2d, ParallaxLayer2d,
+    },
 };
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
@@ -73,20 +76,75 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
 }
 
 #[test]
+fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
+    let mut app = app(false);
+    let shake = CameraShake2d {
+        initial_trauma: 0.25,
+        decay: 0.0,
+        ..Default::default()
+    };
+    let world = app.world_mut().unwrap();
+    let entity = world.spawn((image_camera(100.0), shake)).id();
+    advance(&mut app, 16);
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<CameraShake2dState>(entity)
+        .unwrap()
+        .add_trauma(0.5);
+    world.get_mut::<CameraShake2d>(entity).unwrap().seed = 42;
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world()
+            .get::<CameraShake2dState>(entity)
+            .unwrap()
+            .trauma(),
+        0.75
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<CameraShake2d>()
+        .insert((Transform2d::from_xy(100.0, -20.0), shake));
+    advance(&mut app, 16);
+    assert_eq!(
+        app.world()
+            .get::<CameraShake2dState>(entity)
+            .unwrap()
+            .trauma(),
+        0.25
+    );
+}
+
+#[test]
+fn camera_plugin_accepts_an_existing_tracking_requirement() {
+    use nara_render_2d::camera::CameraTracking2d;
+
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_required_components::<CameraRig2d, CameraTracking2d>();
+    let entity = world.spawn(CameraRig2d::default()).id();
+    app.add_plugin(Camera2dPlugin).unwrap();
+    assert!(app.world().get::<CameraTracking2d>(entity).is_some());
+}
+
+#[test]
 fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform2d::IDENTITY).id();
-    let rig = CameraRig2d::default()
-        .with_target(target)
-        .with_smooth_time(0.2);
+    let rig = CameraRig2d::default().with_smooth_time(0.2);
     let ahead = world
         .spawn((
             image_camera(100.0),
             rig.with_look_ahead(Vec2::new(0.2, 0.0)),
+            CameraTarget2d(target),
         ))
         .id();
-    let baseline = world.spawn((image_camera(100.0), rig)).id();
+    let baseline = world
+        .spawn((image_camera(100.0), rig, CameraTarget2d(target)))
+        .id();
     advance(&mut app, 0);
     app.world_mut()
         .unwrap()
@@ -99,7 +157,7 @@ fn look_ahead_leads_moving_targets_and_damps_the_predicted_center() {
 
     let world = app.world_mut().unwrap();
     let replacement = world.spawn(Transform2d::from_xy(-50.0, -2.0)).id();
-    world.get_mut::<CameraRig2d>(ahead).unwrap().target = Some(replacement);
+    world.entity_mut(ahead).insert(CameraTarget2d(replacement));
     advance(&mut app, 100);
     let expected = (Vec2::new(30.0, 5.0) * weight).lerp(Vec2::new(-50.0, -2.0), weight);
     assert!(center(&app, ahead).abs_diff_eq(expected, 1e-5));
@@ -113,7 +171,8 @@ fn parallax_uses_the_first_active_primary_view_including_rig_motion() {
     let primary = world
         .spawn((
             Camera2d::default(),
-            CameraRig2d::default().with_target(target),
+            CameraRig2d::default(),
+            CameraTarget2d(target),
         ))
         .id();
     world.spawn((
@@ -192,8 +251,8 @@ fn damping_uses_the_completed_target_and_the_same_result_at_different_frame_rate
                     deadzone: Vec2::new(20.0, 10.0),
                     smooth_time: 0.2,
                     ..CameraRig2d::default()
-                }
-                .with_target(target),
+                },
+                CameraTarget2d(target),
             ))
             .id();
         app.add_systems(CoreStage::PostUpdate, move |mut commands: Commands| {
@@ -229,13 +288,10 @@ fn deadzone_and_world_bounds_follow_the_current_window_geometry() {
             Transform2d::IDENTITY,
             CameraRig2d {
                 deadzone: Vec2::new(20.0, 16.0),
-                bounds: Some(CameraBounds2d::new(
-                    Vec2::new(-60.0, -90.0),
-                    Vec2::new(140.0, 90.0),
-                )),
                 ..CameraRig2d::default()
-            }
-            .with_target(target),
+            },
+            CameraBounds2d::new(Vec2::new(-60.0, -90.0), Vec2::new(140.0, 90.0)),
+            CameraTarget2d(target),
         ))
         .id();
 
@@ -294,11 +350,11 @@ fn bounds_and_pixel_snap_use_the_clipped_world_canvas_viewport() {
             },
             Transform2d::IDENTITY,
             CameraRig2d {
-                bounds: Some(CameraBounds2d::new(Vec2::splat(-100.0), Vec2::splat(100.3))),
                 pixel_snap: Some(2.0),
                 ..CameraRig2d::default()
-            }
-            .with_target(target),
+            },
+            CameraBounds2d::new(Vec2::splat(-100.0), Vec2::splat(100.3)),
+            CameraTarget2d(target),
         ))
         .id();
     advance(&mut app, 0);
@@ -338,21 +394,28 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     let rig = CameraRig2d {
         deadzone: Vec2::splat(2.0),
         ..CameraRig2d::default()
-    }
-    .with_target(target);
+    };
     let cameras = [37, 37, 38].map(|seed| {
-        let mut shake = CameraShake2d {
+        let shake = CameraShake2d {
             decay: 2.0,
             seed,
             ..CameraShake2d::default()
         };
-        shake.add_trauma(f32::NAN);
-        shake.add_trauma(-1.0);
-        assert_eq!(shake.trauma, 0.0);
-        shake.add_trauma(100.0);
-        assert_eq!(shake.trauma, 1.0);
+        let mut state = CameraShake2dState::default();
+        state.add_trauma(f32::NAN);
+        state.add_trauma(-1.0);
+        assert_eq!(state.trauma(), 0.0);
+        state.add_trauma(100.0);
+        assert_eq!(state.trauma(), 1.0);
         world
-            .spawn((image_camera(100.0), transform, rig, shake))
+            .spawn((
+                image_camera(100.0),
+                transform,
+                rig,
+                CameraTarget2d(target),
+                shake,
+                state,
+            ))
             .id()
     });
     let [first, second, other_seed] = cameras;
@@ -371,7 +434,10 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
     advance(&mut app, 125);
     assert_eq!(view(&app, first).mapping, view(&app, second).mapping);
     assert_eq!(
-        app.world().get::<CameraShake2d>(first).unwrap().trauma,
+        app.world()
+            .get::<CameraShake2dState>(first)
+            .unwrap()
+            .trauma(),
         0.75
     );
 
@@ -389,7 +455,10 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
         assert_eq!(center(&app, camera), anchor);
         assert_eq!(app.world().get::<Transform2d>(camera), Some(&transform));
         assert_eq!(
-            app.world().get::<CameraShake2d>(camera).unwrap().trauma,
+            app.world()
+                .get::<CameraShake2dState>(camera)
+                .unwrap()
+                .trauma(),
             0.0
         );
         assert_eq!(
@@ -406,8 +475,10 @@ fn seeded_shake_decays_without_moving_the_tracking_center() {
 fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
     let mut app = app(false);
     let world = app.world_mut().unwrap();
-    let mut shake = CameraShake2d::default();
-    shake.add_trauma(0.125);
+    let shake = CameraShake2d {
+        initial_trauma: 0.125,
+        ..Default::default()
+    };
     let camera = world
         .spawn((image_camera(100.0), Transform2d::IDENTITY, shake))
         .id();
@@ -426,7 +497,10 @@ fn shake_displays_the_full_impulse_before_a_long_frame_consumes_it() {
     assert_ne!(center(&app, camera), Vec2::ZERO);
     assert_eq!(view(&app, camera).mapping, view(&app, reference).mapping);
     assert_eq!(
-        app.world().get::<CameraShake2d>(camera).unwrap().trauma,
+        app.world()
+            .get::<CameraShake2dState>(camera)
+            .unwrap()
+            .trauma(),
         0.0
     );
 
@@ -444,15 +518,15 @@ fn invalid_effects_and_non_finite_targets_keep_the_camera_renderable() {
             image_camera(100.0),
             Transform2d::IDENTITY,
             CameraRig2d {
-                target: Some(target),
                 deadzone: Vec2::splat(f32::NAN),
                 smooth_time: f32::NEG_INFINITY,
-                bounds: Some(CameraBounds2d::new(Vec2::splat(20.0), Vec2::ZERO)),
                 pixel_snap: Some(f32::INFINITY),
                 ..Default::default()
             },
+            CameraTarget2d(target),
+            CameraBounds2d::new(Vec2::splat(20.0), Vec2::ZERO),
             CameraShake2d {
-                trauma: 1.0,
+                initial_trauma: 1.0,
                 max_translation: Vec2::new(f32::INFINITY, f32::NAN),
                 max_rotation: f32::NAN,
                 ..CameraShake2d::default()

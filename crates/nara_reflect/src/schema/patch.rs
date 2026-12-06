@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{AssetProductRef, AssetRef, StableAssetId};
 use nara_core::{AssetId, EntityUuid};
@@ -47,6 +47,31 @@ impl SetPatch {
         }
         Ok(ComponentValue::List(result.into_values().collect()))
     }
+}
+
+/// Compares two sets by their declared item identity, independent of authored order.
+/// Values that are equal structurally are accepted without rebuilding their keys.
+pub fn same_set_members(
+    item: &ComponentValueShape,
+    left: &ComponentValue,
+    right: &ComponentValue,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let (ComponentValue::List(left), ComponentValue::List(right)) = (left, right) else {
+        return false;
+    };
+    if left.len() != right.len() {
+        return false;
+    }
+    let keys = |values: &[ComponentValue]| {
+        values
+            .iter()
+            .map(|value| SetItemKey::new(item, value.into()))
+            .collect::<Option<BTreeSet<_>>>()
+    };
+    keys(left).zip(keys(right)).is_some_and(|(a, b)| a == b)
 }
 
 /// Sets and clears bits. Clearing takes precedence on overlap.

@@ -53,7 +53,7 @@ pub use {
     surface::{
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },
-    world_ui::{WorldUi3d, WorldUiBillboard, WorldUiSource},
+    world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource},
 };
 #[cfg(feature = "wgpu")]
 pub use {

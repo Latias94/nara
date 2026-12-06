@@ -424,6 +424,7 @@ impl EditorProject {
         if !matches!(AssetKind::of(path), AssetKind::Scene | AssetKind::Prefab) {
             return Err(ProjectError::NotDocument(path.clone()));
         }
+        self.validate_bitmask_labels(schemas)?;
         Ok(EditorDocument::open_with(
             self.document_path(path)?,
             schemas,
@@ -436,6 +437,7 @@ impl EditorProject {
         id: AssetId,
         schemas: &[ComponentSchema],
     ) -> Result<EditorDocument, ProjectError> {
+        self.validate_bitmask_labels(schemas)?;
         Ok(EditorDocument::open_for_reload(
             self.indexed_document_path(&self.database, id)?,
             schemas,
@@ -606,6 +608,7 @@ impl EditorProject {
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
+        self.validate_bitmask_labels(schemas)?;
         self.load_prefabs_using(scene, |path| read_editor_source(path, schemas))
     }
 
@@ -615,7 +618,14 @@ impl EditorProject {
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
+        self.validate_bitmask_labels(schemas)?;
         self.load_prefabs_using(scene, |path| SceneDocument::read_with(path, schemas))
+    }
+
+    fn validate_bitmask_labels(&self, schemas: &[ComponentSchema]) -> Result<(), ProjectError> {
+        self.manifest
+            .validate_bitmasks(schemas)
+            .map_err(|error| ProjectError::Manifest(error.to_string()))
     }
 
     fn load_prefabs_using(

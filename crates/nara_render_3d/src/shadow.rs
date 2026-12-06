@@ -84,10 +84,4 @@ fn nonnegative(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Excludes a mesh from directional and local shadow maps.
-#[derive(Debug, Default, Clone, Copy, Component)]
-pub struct NotShadowCaster;
-
-/// Shades a mesh with full direct visibility to each light.
-#[derive(Debug, Default, Clone, Copy, Component)]
-pub struct NotShadowReceiver;
+pub use nara_render_data::{NotShadowCaster, NotShadowReceiver};

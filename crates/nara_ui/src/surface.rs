@@ -19,7 +19,7 @@ use nara_window::WindowId;
 
 use crate::{
     UiAssetError, UiDocument,
-    world_ui::{WorldSurfaceSettings, WorldUiMount},
+    world_ui::{MountedWorldSurface, WorldSurfaceSettings},
 };
 
 /// Identity of a mounted UI document in an app.
@@ -137,7 +137,7 @@ pub struct UiActionEvent {
 #[derive(Default)]
 pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
-    pub(crate) world_mounts: BTreeMap<Entity, WorldUiMount>,
+    pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
     next: u64,

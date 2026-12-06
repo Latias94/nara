@@ -303,9 +303,13 @@ fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
         bus: AudioBusId::BGM,
         autoplay: false,
         paused: true,
-        ..AudioStreamPlayer::new(opus())
+        ..AudioStreamPlayer::default()
     };
-    let entity = app.world_mut().unwrap().spawn(player.clone()).id();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((player.clone(), AudioStreamPlayback::with_stream(opus())))
+        .id();
     let state = |app: &App| {
         app.world()
             .get::<AudioStreamPlayback>(entity)
@@ -385,15 +389,15 @@ fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
     app.step_fixed(millis(1)).unwrap();
     assert_eq!(meter(&app), AudioBusMeter::default());
 
-    app.world_mut()
-        .unwrap()
-        .entity_mut(entity)
-        .insert(AudioStreamPlayer {
+    app.world_mut().unwrap().entity_mut(entity).insert((
+        AudioStreamPlayer {
             autoplay: true,
             looping: true,
             paused: false,
             ..player
-        });
+        },
+        AudioStreamPlayback::with_stream(opus()),
+    ));
     step_until(&mut app, |app| meter(app).peak_left > 0.17);
     app.world_mut().unwrap().despawn(entity);
     app.step_fixed(millis(1)).unwrap();
@@ -407,10 +411,13 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn(AudioStreamPlayer {
-            bus: AudioBusId::new("missing"),
-            ..AudioStreamPlayer::new(opus())
-        })
+        .spawn((
+            AudioStreamPlayer {
+                bus: AudioBusId::new("missing"),
+                ..AudioStreamPlayer::default()
+            },
+            AudioStreamPlayback::with_stream(opus()),
+        ))
         .id();
     app.step_fixed(millis(1)).unwrap();
     let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
@@ -436,6 +443,129 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
     let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
     assert_eq!(playback.state(), PlaybackState::Failed);
     assert!(matches!(playback.error(), Some(AudioError::InvalidPitch)));
+}
+
+#[test]
+fn entity_cloning_reuses_the_stream_and_creates_an_independent_voice() {
+    use bevy_ecs::entity::EntityCloner;
+
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let original = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            AudioStreamPlayer {
+                paused: true,
+                ..Default::default()
+            },
+            AudioStreamPlayback::with_stream(opus()),
+        ))
+        .id();
+    app.step_fixed(millis(1)).unwrap();
+    let world = app.world_mut().unwrap();
+    let clone = EntityCloner::build_opt_out(world)
+        .finish()
+        .spawn_clone(world, original);
+    let copied = world.get::<AudioStreamPlayback>(clone).unwrap();
+    assert_eq!(copied.state(), PlaybackState::Idle);
+    assert_eq!(copied.position(), None);
+    world
+        .get_mut::<AudioStreamPlayback>(original)
+        .unwrap()
+        .stop();
+    app.step_fixed(millis(1)).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world.get::<AudioStreamPlayback>(original).unwrap().state(),
+        PlaybackState::Stopped
+    );
+    let copied = world.get::<AudioStreamPlayback>(clone).unwrap();
+    assert_eq!(copied.state(), PlaybackState::Paused);
+    assert_eq!(copied.position(), Some(Duration::ZERO));
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
+    use nara_asset::{
+        AssetAppExt, AssetLoadError, AssetPlugin, AssetProductRef, NpakEntryKind,
+        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetRequest, RuntimeAssetSource,
+        SegmentCancellation,
+    };
+    use nara_core::AssetId;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct DelayedAudio {
+        id: AssetId,
+        cooked: Vec<u8>,
+        requested: Arc<AtomicBool>,
+    }
+
+    impl RuntimeAssetBackend for DelayedAudio {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            assert_eq!(id, self.id);
+            assert_eq!(kind, Some(NpakEntryKind::Audio));
+            if self.requested.load(Ordering::Acquire) {
+                Ok(self.cooked.clone())
+            } else {
+                Err(AssetLoadError::NotResident {
+                    reference: AssetProductRef::primary(id),
+                })
+            }
+        }
+
+        fn request<'a>(
+            &'a self,
+            reference: AssetProductRef,
+            cancel: &'a SegmentCancellation,
+        ) -> RuntimeAssetRequest<'a> {
+            Box::pin(async move {
+                assert_eq!(reference, AssetProductRef::primary(self.id));
+                assert!(!cancel.is_cancelled());
+                self.requested.store(true, Ordering::Release);
+                Ok(())
+            })
+        }
+    }
+
+    let id = "bb981dea-4da9-4d81-8d02-0c70f3ea9a59".parse().unwrap();
+    let requested = Arc::new(AtomicBool::new(false));
+    let cooked = nara_audio::cook_audio(&hex_bytes(include_str!("fixtures/tone.ogg.hex"))).unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock()))
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(DelayedAudio {
+            id,
+            cooked,
+            requested: requested.clone(),
+        }))
+        .unwrap();
+    let original = app
+        .world_mut()
+        .unwrap()
+        .spawn(AudioStreamPlayer {
+            paused: true,
+            ..AudioStreamPlayer::new(id)
+        })
+        .id();
+    step_until(&mut app, |app| {
+        let playback = app.world().get::<AudioStreamPlayback>(original).unwrap();
+        assert!(playback.error().is_none(), "{:?}", playback.error());
+        playback.state() == PlaybackState::Paused
+    });
+    assert!(requested.load(Ordering::Acquire));
 }
 
 fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {

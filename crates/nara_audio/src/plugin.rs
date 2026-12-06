@@ -10,7 +10,7 @@ use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetServer, RuntimeAssetSource};
 use nara_scene::spatial::SpatialSet;
 
 use crate::{
-    AudioClip, AudioClipLoader, AudioClockMode, AudioMixer,
+    AudioClip, AudioClipLoader, AudioClockMode, AudioMixer, AudioOcclusion, AudioStreamPlayer,
     player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
     setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
@@ -75,6 +75,7 @@ impl Plugin for AudioPlugin {
         })?;
         setup_audio(app.world_mut()?, mixer);
         register_clip_loader(app)?;
+        register_schemas(app)?;
         #[cfg(feature = "scene-runtime")]
         if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
             register_clip_source(app)?;
@@ -105,6 +106,7 @@ impl Plugin for AudioPlugin {
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         register_clip_loader(app)?;
+        register_schemas(app)?;
         // Build registers the clip source when ScenePlugin was installed first.
         #[cfg(feature = "scene-runtime")]
         if app
@@ -116,6 +118,43 @@ impl Plugin for AudioPlugin {
         }
         Ok(())
     }
+}
+
+macro_rules! audio_components {
+    ($visit:ident) => {
+        $visit!(AudioStreamPlayer, AudioOcclusion)
+    };
+}
+
+/// Returns the built-in audio authoring catalog for streaming and occlusion.
+pub fn builtin_audio_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    use nara_reflect::Schema as _;
+    macro_rules! schemas {
+        ($($component:ty),*) => { Ok(vec![$(<$component>::type_schema()?),*]) };
+    }
+    audio_components!(schemas)
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    #[cfg(not(feature = "scene-runtime"))]
+    use nara_reflect::RegisterSchema as _;
+    let setup_error = |message: String| PluginError::SetupFailed {
+        plugin: AUDIO_PLUGIN_ID,
+        message,
+    };
+    macro_rules! register {
+        ($($component:ty),*) => {{ $(
+            #[cfg(feature = "scene-runtime")]
+            nara_scene::register_builtin_scene_component::<$component>(app).map_err(|error| setup_error(error.to_string()))?;
+            #[cfg(not(feature = "scene-runtime"))]
+            if nara_reflect::component_registry(app.world()).is_some() {
+                app.ensure_schema::<$component>().map_err(|error| setup_error(error.to_string()))?;
+            }
+        )* }};
+    }
+    audio_components!(register);
+    Ok(())
 }
 
 #[cfg(feature = "scene-runtime")]

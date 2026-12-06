@@ -428,7 +428,7 @@ dependencies = [
  "crossbeam-queue",
  "derive_more",
  "futures-lite",
- "heapless",
+ "heapless 0.9.4",
  "web-task",
 ]
 
@@ -1490,6 +1490,16 @@ dependencies = [
 
 [[package]]
 name = "heapless"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
+name = "heapless"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
@@ -2205,6 +2215,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_physics2d",
+ "nara_physics3d",
  "nara_reflect",
  "nara_render_2d",
  "nara_render_3d",
@@ -2273,6 +2284,7 @@ dependencies = [
  "nara_reflect",
  "nara_scene",
  "send_wrapper",
+ "serde",
  "symphonia",
  "symphonia-metadata",
  "symphonia-opus",
@@ -2350,6 +2362,7 @@ version = "0.1.0"
 dependencies = [
  "nara_app",
  "nara_ecs",
+ "nara_reflect",
 ]
 
 [[package]]
@@ -2364,6 +2377,21 @@ dependencies = [
  "nara_reflect",
  "nara_scene",
  "rapier2d",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_physics3d"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_physics",
+ "nara_reflect",
+ "nara_scene",
+ "rapier3d",
  "thiserror 2.0.21",
 ]
 
@@ -2411,10 +2439,8 @@ dependencies = [
  "nara_render_data",
  "nara_scene",
  "nara_window",
- "ron",
  "serde",
  "thiserror 2.0.21",
- "uuid",
  "wgpu",
 ]
 
@@ -2475,8 +2501,10 @@ dependencies = [
  "nara_ecs",
  "nara_reflect",
  "nara_scene",
+ "ron",
  "serde",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -3246,6 +3274,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "parry3d"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b626edc0b497dba4bdf6e1e0797895294ed9f61dac2bd28cb5d34d37ad2ca7e"
+dependencies = [
+ "approx",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "downcast-rs 2.0.2",
+ "either",
+ "ena",
+ "foldhash",
+ "glamx",
+ "hashbrown 0.17.2",
+ "log",
+ "num-derive 0.5.1",
+ "num-traits",
+ "ordered-float",
+ "rstar",
+ "simba",
+ "slab",
+ "smallvec",
+ "spade",
+ "static_assertions",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3468,6 +3524,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rapier3d"
+version = "0.36.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "033e2edc815d61ab97bd74ed5d1cbea5ebe575218774a7cfedbd3551f0033317"
+dependencies = [
+ "approx",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "glamx",
+ "log",
+ "nalgebra",
+ "num-traits",
+ "parry3d",
+ "profiling",
+ "serde",
+ "simba",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "wide",
+]
+
+[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3589,6 +3667,17 @@ dependencies = [
  "serde_derive",
  "typeid",
  "unicode-ident",
+]
+
+[[package]]
+name = "rstar"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90e7279515baf3838062fa9c495a408bc2f3abbf9cd2ac8c2d4108b90fa29b89"
+dependencies = [
+ "heapless 0.8.0",
+ "num-traits",
+ "smallvec",
 ]
 
 [[package]]

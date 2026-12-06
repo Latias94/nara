@@ -1,9 +1,12 @@
 use std::f32::consts::FRAC_PI_2;
 
 use crate::{
-    Pickable2d, RayPick2d, Trail2d,
+    Pickable2d, RayPick2d, Trail2d, Trail2dState,
     lighting::{PointLight2d, SpotLight2d, Unlit2d, capture_view_lighting_2d},
-    particles::{ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin},
+    particles::{
+        ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d,
+        ParticlePlugin,
+    },
     pick_2d,
     sprite::SpriteAnchor,
     tilemap::TileRotation,
@@ -68,7 +71,6 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
     let region = TextureRegion::new(Vec2::splat(0.25), Vec2::splat(0.5));
     let config = ParticleEmitterConfig {
         burst: 1,
-        texture: Some(image),
         texture_region: Some(region),
         clock: ParticleClock2d::Virtual,
         ..Default::default()
@@ -79,6 +81,12 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
     let particles1 = world
         .spawn((ParticleEmitter2d::new(config).unwrap(), layer))
         .id();
+    for entity in [particles0, particles1] {
+        world
+            .get_mut::<ParticleEmitterState2d>(entity)
+            .unwrap()
+            .set_texture(Some(image));
+    }
     let trail = world.spawn((Trail2d::default(), layer)).id();
     world.spawn((PointLight2d::default(), Transform2d::from_xy(0.0, 1.0)));
     world.spawn((
@@ -176,14 +184,16 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();
     world.spawn(offscreen_camera());
-    let mut trail = Trail2d::default();
-    trail.min_vertex_distance = 1.0;
-    trail.lifetime = 1.0;
-    trail.width_start = 2.0;
-    trail.color_start = Color::rgb(0.0, 1.0, 0.0);
-    trail.color_end = Color::TRANSPARENT;
-    trail.alpha_mode = AlphaMode2d::Additive;
-    trail.layer = 3;
+    let trail = Trail2d {
+        min_vertex_distance: 1.0,
+        lifetime: 1.0,
+        width_start: 2.0,
+        color_start: Color::rgb(0.0, 1.0, 0.0),
+        color_end: Color::TRANSPARENT,
+        alpha_mode: AlphaMode2d::Additive,
+        layer: 3,
+        ..Trail2d::default()
+    };
     let entity = world.spawn(trail).id();
     let mut runtime = start_runtime(app);
     runtime.drive(Duration::ZERO).unwrap();
@@ -202,7 +212,7 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     assert_eq!(
         runtime
             .world()
-            .get::<Trail2d>(entity)
+            .get::<Trail2dState>(entity)
             .unwrap()
             .point_count(),
         1
@@ -235,12 +245,67 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                let mut trail = world.get_mut::<Trail2d>(entity).unwrap();
+                let mut trail = world.get_mut::<Trail2dState>(entity).unwrap();
                 trail.clear();
                 assert_eq!(trail.point_count(), 0);
             })
         })
         .unwrap();
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn reattaching_a_trail_before_extract_starts_a_new_path_at_the_teleport_destination() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let trail = Trail2d {
+        lifetime: 10.0,
+        min_vertex_distance: 0.1,
+        ..Default::default()
+    };
+    let entity = world.spawn(trail.clone()).id();
+    let mut runtime = start_runtime(app);
+    runtime.drive(Duration::ZERO).unwrap();
+    let move_trail = |runtime: &mut RuntimeInstance, position: Vec2, reattach: bool| {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut item = world.entity_mut(entity);
+                    if reattach {
+                        item.remove::<Trail2d>();
+                    }
+                    item.get_mut::<Transform2d>().unwrap().translation = position;
+                    if reattach {
+                        item.insert(trail.clone());
+                    }
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::from_millis(16)).unwrap();
+    };
+    move_trail(&mut runtime, Vec2::X, false);
+    assert_eq!(
+        runtime
+            .world()
+            .get::<Trail2dState>(entity)
+            .unwrap()
+            .point_count(),
+        2
+    );
+    move_trail(&mut runtime, Vec2::new(5.0, 5.0), true);
+    assert_eq!(
+        runtime
+            .world()
+            .get::<Trail2dState>(entity)
+            .unwrap()
+            .point_count(),
+        1
+    );
+    assert!(runtime.world().resource::<ExtractedSprites>().is_empty());
+    move_trail(&mut runtime, Vec2::new(6.0, 5.0), false);
+    let sprites = runtime.world().resource::<ExtractedSprites>();
+    assert_eq!(sprites.as_slice()[0].world_center, Vec2::new(5.0, 5.0));
     runtime.finish().unwrap();
 }
 

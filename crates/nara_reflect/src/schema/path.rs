@@ -136,6 +136,11 @@ pub(super) fn validate_schema_id(value: &str, maximum: usize) -> Result<(), Sche
     Ok(())
 }
 
+/// Validates the shared name of a project bitmask registry.
+pub fn validate_bitmask_registry_name(name: &str) -> Result<(), AliasError> {
+    validate_alias(name)
+}
+
 pub(crate) fn validate_alias(alias: &str) -> Result<(), AliasError> {
     if alias.is_empty() {
         return Err(AliasError::Empty);

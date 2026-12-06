@@ -7,23 +7,7 @@ const MAX_DIMENSION: u32 = 8_192;
 const MAX_TEXELS: u64 = 16_777_216;
 const MAX_RADIANCE: f32 = 65_504.0;
 
-/// Per-camera adjustments for the skybox and image-based lighting.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct EnvironmentSettings3d {
-    /// Multiplier for scene-linear environment radiance.
-    pub intensity: f32,
-    /// Right-handed rotation of the environment around world `+Y`, in radians.
-    pub rotation_y: f32,
-}
-
-impl Default for EnvironmentSettings3d {
-    fn default() -> Self {
-        Self {
-            intensity: 1.0,
-            rotation_y: 0.0,
-        }
-    }
-}
+pub use nara_render_data::EnvironmentSettings3d;
 
 /// Immutable linear RGB radiance. Attach it to a 3D camera to supply its sky and image-based lighting.
 /// Each channel must be finite and in `0..=65504`, the nonnegative half-float range. An environment

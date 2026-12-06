@@ -1,5 +1,6 @@
 use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec2;
+use nara_reflect::{Schema, SchemaValue};
 use rapier2d::prelude::{
     LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, Shape,
 };
@@ -11,14 +12,22 @@ use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, sc
 /// Fast dynamic bodies already sweep static colliders automatically; adding this component upgrades
 /// the body to also sweep kinematic and dynamic obstacles across a step. Adding or removing the
 /// component changes the setting at the next fixed step.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Schema)]
+#[schema(id = "nara.Ccd2d", version = 1, group = "Physics", authoring_initial)]
 pub struct Ccd2d;
 
 /// Opt-in velocity input and readback for a dynamic body.
 ///
 /// Physics reads the component before the step and writes the resulting velocity back after it.
 /// A dynamic body without the component keeps its velocity internally.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
+#[schema(
+    id = "nara.Velocity2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct Velocity2d {
     /// World-space velocity in scene units per second.
     pub linear: Vec2,
@@ -59,11 +68,20 @@ pub struct ExternalImpulse2d {
 }
 
 /// Dimensionless, finite, nonnegative coefficients for an entity's collider.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.PhysicsMaterial2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct PhysicsMaterial2d {
     /// Resistance to sliding.
+    #[schema(range(min_inclusive = 0.0))]
     pub friction: f32,
     /// Resilience on impact. A value of zero is inelastic.
+    #[schema(range(min_inclusive = 0.0))]
     pub restitution: f32,
 }
 
@@ -87,14 +105,31 @@ impl PhysicsMaterial2d {
 }
 
 /// Dynamic body velocity damping coefficients, in inverse seconds. Both default to zero.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
+#[schema(
+    id = "nara.Damping2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct Damping2d {
+    #[schema(range(min_inclusive = 0.0))]
     pub linear: f32,
+    #[schema(range(min_inclusive = 0.0))]
     pub angular: f32,
 }
 
 /// Finite multiplier on gravity for a dynamic body. Defaults to `1.0`.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.GravityScale2d",
+    version = 1,
+    group = "Physics",
+    transparent,
+    default,
+    authoring_initial
+)]
 pub struct GravityScale2d(pub f32);
 
 impl Default for GravityScale2d {
@@ -104,7 +139,14 @@ impl Default for GravityScale2d {
 }
 
 /// Locks world-space translation axes and/or rotation for a dynamic body.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
+#[schema(
+    id = "nara.LockedAxes2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct LockedAxes2d {
     pub lock_translation_x: bool,
     pub lock_translation_y: bool,
@@ -148,18 +190,33 @@ pub struct ExternalImpulseAtPoint2d {
 }
 
 /// An explicit collider mass or a density scaled by the shape's area.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub enum ColliderMass2d {
+    #[schema(discriminant = 0)]
     Mass(f32),
+    #[schema(discriminant = 1)]
     Density(f32),
 }
 
 /// Overrides collider-derived mass. Inertia follows the shape at the specified mass or density.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.MassProperties2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct MassProperties2d {
     pub mass: ColliderMass2d,
     /// Optional center of mass in body-local scene coordinates.
     pub center_of_mass: Option<Vec2>,
+}
+
+impl Default for MassProperties2d {
+    fn default() -> Self {
+        Self::density(1.0)
+    }
 }
 
 impl MassProperties2d {
@@ -219,7 +276,15 @@ impl MassProperties2d {
 }
 
 /// Contact solver dominance. A body with a higher group is unaffected by a lower group's forces.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
+#[schema(
+    id = "nara.Dominance2d",
+    version = 1,
+    group = "Physics",
+    transparent,
+    default,
+    authoring_initial
+)]
 pub struct Dominance2d(pub i8);
 
 #[derive(Default)]

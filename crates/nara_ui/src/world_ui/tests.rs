@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use nara_asset::AssetPlugin;
+use nara_asset::{AssetPlugin, AssetProductRef};
 use nara_input::InputPlugin;
 use nara_render_core::{ExtractedView, RenderViewId, ViewMapping3d, ViewportRect};
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d, Visibility};
@@ -15,7 +15,7 @@ fn app() -> App {
     app
 }
 
-fn mount(app: &mut App) -> (UiId, WorldUi3d) {
+fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
     let document = UiDocument::new(
         parse_blueprint("template Panel { button width=40 height=40; }").unwrap(),
         "Panel",
@@ -29,8 +29,161 @@ fn mount(app: &mut App) -> (UiId, WorldUi3d) {
     );
     (
         id,
-        WorldUi3d::from_ui_id(id, Vec2::new(1.0, 0.5), Extent2d::new(100, 50).unwrap()),
+        WorldUiMount::from_ui_id(id, Vec2::new(1.0, 0.5), Extent2d::new(100, 50).unwrap()),
     )
+}
+
+fn cooked_panel_source(app: &mut App) -> (AssetProductRef, Handle<UiDocumentAsset>) {
+    use nara_asset::{
+        AssetAppExt, AssetSourcePath, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        fret::FretDocumentAsset,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use std::sync::Arc;
+
+    let id = "ed887534-027e-4735-a0ff-871c4aeefaaf".parse().unwrap();
+    let reference = AssetProductRef::primary(id);
+    let path = AssetSourcePath::new("panel.fret").unwrap();
+    // Two templates require both source and template to survive cloning.
+    let document = FretDocumentAsset::new(
+        path.clone(),
+        [(
+            path,
+            Arc::from(
+                &b"template First { box id=other width=20 height=20; }\ntemplate Panel { box id=panel width=40 height=40; }"[..],
+            ),
+        )]
+        .into(),
+        Default::default(),
+    )
+    .unwrap();
+    crate::load_fret_blueprint(&document).unwrap();
+    let mut source = MemoryAssetSource::new();
+    source
+        .insert(&asset_id_path(id), document.encode_cooked().unwrap())
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        source,
+        [(id, NpakEntryKind::FretBundle)],
+    ))
+    .unwrap();
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .reserve_product(reference)
+        .unwrap();
+    (reference, handle)
+}
+
+#[test]
+fn reserved_document_is_loaded_and_entity_clones_keep_reusable_sources_only() {
+    use nara_ecs::bevy_ecs::entity::EntityCloner;
+    use std::time::Instant;
+
+    let mut app = app();
+    let (asset, handle) = cooked_panel_source(&mut app);
+    let (external_id, external) = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let authored = world
+        .spawn(WorldUi3d::new(
+            WorldUiSource::Document {
+                asset,
+                template: Some("Panel".into()),
+            },
+            Vec2::ONE,
+            WorldUiResolution {
+                width: 100,
+                height: 50,
+            },
+        ))
+        .id();
+    let (panel, code_mount) =
+        WorldUiMount::from_document(handle, Vec2::ONE, Extent2d::new(100, 50).unwrap());
+    let code_first = world.spawn((panel, code_mount.with_template("Panel"))).id();
+    let external = world.spawn(external).id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().non_send::<Ui>().world_ui_id(authored).is_none() {
+        let state = app.world().resource::<AssetStates>().state(handle.id());
+        let error = app
+            .world()
+            .non_send::<Ui>()
+            .world_mounts
+            .get(&authored)
+            .and_then(|mount| mount.error.as_ref());
+        assert!(error.is_none(), "UI mounting failed: {error:?}");
+        assert!(
+            Instant::now() < deadline
+                && !matches!(
+                    state.map(nara_asset::AssetState::load_state),
+                    Some(nara_asset::LoadState::Failed { .. })
+                ),
+            "reserved UI document never mounted: {state:?}"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<Assets<UiDocumentAsset>>()
+            .get(handle)
+            .is_some()
+    );
+    let mut cloner = EntityCloner::build_opt_out(world).finish();
+    let copied = cloner.spawn_clone(world, code_first);
+    let copied_external = cloner.spawn_clone(world, external);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    let original = ui.world_ui_id(code_first).unwrap();
+    let clone = ui.world_ui_id(copied).unwrap();
+    assert_ne!(
+        ui.document(original).unwrap().tree().id(),
+        ui.document(clone).unwrap().tree().id()
+    );
+    assert_eq!(ui.world_ui_id(external), Some(external_id));
+    assert_eq!(ui.world_ui_id(copied_external), None);
+}
+
+#[test]
+fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
+    let mut app = app();
+    let (id, panel) = mount(&mut app);
+    let entity = app.world_mut().unwrap().spawn(panel).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    let tree = ui.document(id).unwrap().tree().id();
+    assert!(ui.surfaces.borrow()[&id].world.visible);
+    assert!(ui.surfaces.borrow()[&id].world.interactive);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<WorldUi3d>(entity)
+        .unwrap()
+        .resolution
+        .width = 0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    assert_eq!(ui.world_ui_id(entity), Some(id));
+    assert!(!ui.surfaces.borrow()[&id].world.visible);
+    assert!(!ui.surfaces.borrow()[&id].world.interactive);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<WorldUi3d>(entity)
+        .unwrap()
+        .resolution
+        .width = 120;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    assert_eq!(ui.world_ui_id(entity), Some(id));
+    assert_eq!(ui.document(id).unwrap().tree().id(), tree);
+    assert!(ui.surfaces.borrow()[&id].world.visible);
+    assert!(ui.surfaces.borrow()[&id].world.interactive);
+    assert!(
+        matches!(ui.surface_mode(id), Some(UiSurfaceMode::WorldSpace3d { resolution, .. }) if resolution.width == 120)
+    );
 }
 
 #[test]
@@ -124,8 +277,8 @@ fn billboards_follow_the_current_primary_camera_and_keep_position_and_scale() {
     let mut app = app();
     let (sphere, mut spherical) = mount(&mut app);
     let (cylinder, mut cylindrical) = mount(&mut app);
-    spherical.billboard = WorldUiBillboard::Spherical;
-    cylindrical.billboard = WorldUiBillboard::CylindricalY;
+    spherical.0.billboard = WorldUiBillboard::Spherical;
+    cylindrical.0.billboard = WorldUiBillboard::CylindricalY;
     let transform = Transform3d {
         translation: Vec3::X,
         scale: Vec3::new(2.0, 3.0, 1.0),

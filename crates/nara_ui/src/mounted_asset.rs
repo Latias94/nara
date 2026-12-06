@@ -318,14 +318,15 @@ mod tests {
         use nara_core::Vec2;
         use nara_input::InputPlugin;
 
-        use crate::{UiPlugin, WorldUi3d};
+        use crate::{UiPlugin, WorldUiMount};
 
         let mut app = App::new();
         app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
             .unwrap();
         let handle = allocate_anonymous_handle::<UiDocumentAsset>().unwrap();
         let world = app.world_mut().unwrap();
-        let panel = WorldUi3d::from_document(handle, Vec2::ONE, Extent2d::new(100, 100).unwrap());
+        let panel =
+            WorldUiMount::from_document(handle, Vec2::ONE, Extent2d::new(100, 100).unwrap());
         let first = world.spawn(panel.clone()).id();
         let second = world.spawn(panel).id();
         app.update_with_delta(Duration::ZERO).unwrap();

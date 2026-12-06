@@ -732,16 +732,10 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .spawn((
             UNIT_BOX,
             Transform2d::from_xy(2.0, 0.0),
-            CollisionGroups2d {
-                memberships: WALL,
-                filters: ENEMY,
-            },
+            CollisionGroups2d::new(WALL, ENEMY),
         ))
         .id();
-    let actor_groups = CollisionGroups2d {
-        memberships: PLAYER,
-        filters: WALL,
-    };
+    let actor_groups = CollisionGroups2d::new(PLAYER, WALL);
     let actor = app
         .world_mut()
         .unwrap()
@@ -784,7 +778,8 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .unwrap()
         .get_mut::<CollisionGroups2d>(wall)
         .unwrap()
-        .filters = PLAYER;
+        .filters
+        .0 = PLAYER;
     assert_eq!(ray(&app, filter), None);
     app.step_fixed(STEP).unwrap();
     assert_eq!(ray(&app, filter), Some(wall));
@@ -815,7 +810,8 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .unwrap()
         .get_mut::<CollisionGroups2d>(wall)
         .unwrap()
-        .memberships = ENEMY;
+        .memberships
+        .0 = ENEMY;
     app.step_fixed(STEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld2d>();
     assert!(

@@ -642,7 +642,7 @@ mod tests {
     use nara::{
         app::{RuntimeControl, RuntimeControlRequestResult},
         render2d::{
-            camera::{CameraRig2d, CameraRig2dPlugin},
+            camera::{CameraRig2dPlugin, CameraTarget2d},
             material::SamplerDescriptor,
         },
         scene::{TilemapAsset, authoring::SceneDocument},
@@ -1289,7 +1289,7 @@ mod tests {
             Some(404.0)
         );
         assert_eq!(
-            world.get::<CameraRig2d>(camera).and_then(|rig| rig.target),
+            world.get::<CameraTarget2d>(camera).map(|target| target.0),
             Some(pilot)
         );
 

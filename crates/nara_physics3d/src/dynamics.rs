@@ -1,5 +1,6 @@
 use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec3;
+use nara_reflect::{Schema, SchemaValue};
 use rapier3d::{
     math::Pose,
     prelude::{
@@ -14,8 +15,15 @@ use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, sc
 ///
 /// Omit it to keep the body's velocity in the solver. Inserting or editing it before the fixed
 /// step sets the body's velocity. Physics writes the resulting velocity back after the step.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.Velocity3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct Velocity3d {
     /// World-space velocity in scene units per second.
     pub linear: Vec3,
@@ -52,16 +60,33 @@ pub struct ExternalImpulse3d {
 }
 
 /// Dynamic body velocity damping, in inverse seconds. Both coefficients default to zero.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.Damping3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct Damping3d {
+    #[schema(range(min_inclusive = 0.0))]
     pub linear: f32,
+    #[schema(range(min_inclusive = 0.0))]
     pub angular: f32,
 }
 
 /// Finite multiplier on gravity for a dynamic body. Defaults to `1.0`.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.GravityScale3d",
+    version = 1,
+    group = "Physics",
+    transparent,
+    default,
+    authoring_initial
+)]
 pub struct GravityScale3d(pub f32);
 
 impl Default for GravityScale3d {
@@ -72,13 +97,21 @@ impl Default for GravityScale3d {
 
 /// Enables full continuous collision detection for a dynamic body against kinematic and dynamic
 /// obstacles in addition to static colliders.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Schema)]
 #[component(summary_tick)]
+#[schema(id = "nara.Ccd3d", version = 1, group = "Physics", authoring_initial)]
 pub struct Ccd3d;
 
 /// Locks translation and rotation about selected world axes on a dynamic body.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.LockedAxes3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct LockedAxes3d {
     pub lock_translation_x: bool,
     pub lock_translation_y: bool,
@@ -139,19 +172,34 @@ pub struct ExternalImpulseAtPoint3d {
 }
 
 /// An explicit collider mass or a density scaled by the shape's volume.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub enum ColliderMass3d {
+    #[schema(discriminant = 0)]
     Mass(f32),
+    #[schema(discriminant = 1)]
     Density(f32),
 }
 
 /// Overrides collider-derived mass. Inertia follows the shape at the specified mass or density.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.MassProperties3d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub struct MassProperties3d {
     pub mass: ColliderMass3d,
     /// Optional center of mass in body-local scene coordinates.
     pub center_of_mass: Option<Vec3>,
+}
+
+impl Default for MassProperties3d {
+    fn default() -> Self {
+        Self::density(1.0)
+    }
 }
 
 impl MassProperties3d {
@@ -218,8 +266,16 @@ impl MassProperties3d {
 }
 
 /// Contact solver dominance. A body with a higher group is unaffected by a lower group's forces.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[component(summary_tick)]
+#[schema(
+    id = "nara.Dominance3d",
+    version = 1,
+    group = "Physics",
+    transparent,
+    default,
+    authoring_initial
+)]
 pub struct Dominance3d(pub i8);
 
 #[derive(Default)]

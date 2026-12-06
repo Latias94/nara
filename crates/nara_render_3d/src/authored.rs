@@ -183,7 +183,10 @@ fn hydrate_asset<S: Component, A: Asset + Clone, T: Component>(
     }
 }
 
-fn resident_handle<T: Asset>(world: &mut World, reference: AssetProductRef) -> Option<Handle<T>> {
+pub(crate) fn resident_handle<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Option<Handle<T>> {
     let server = world.get_resource::<AssetServer>()?;
     if let Some(handle) = server.get_product_handle(reference) {
         if world

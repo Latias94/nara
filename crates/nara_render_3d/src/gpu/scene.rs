@@ -156,27 +156,30 @@ impl Scene {
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let hdr = world.get::<EnvironmentMap>(view.camera_entity).cloned();
             let sky = world.get::<Skybox>(view.camera_entity).copied();
+            let procedural = world.get::<ProceduralSky>(view.camera_entity).copied();
             let environment = world.get::<EnvironmentMapSource>(view.camera_entity);
-            let background = (sky.is_some() || hdr.is_some() || environment.is_some()).then(|| {
-                let sky = sky.unwrap_or_default();
-                let image = if hdr.is_none() {
-                    environment
-                        .and_then(|source| resolve_image_product(world, source.image))
-                        .or_else(|| {
-                            sky.image
-                                .and_then(|image| resolve_image_product(world, image))
-                        })
-                        .cloned()
-                } else {
-                    None
-                };
-                Background {
-                    color: sky.color,
-                    image,
-                    procedural: sky.procedural,
-                    hdr,
-                }
-            });
+            let background =
+                (sky.is_some() || procedural.is_some() || hdr.is_some() || environment.is_some())
+                    .then(|| {
+                        let sky = sky.unwrap_or_default();
+                        let image = if hdr.is_none() {
+                            environment
+                                .and_then(|source| resolve_image_product(world, source.image))
+                                .or_else(|| {
+                                    sky.image
+                                        .and_then(|image| resolve_image_product(world, image))
+                                })
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        Background {
+                            color: sky.color,
+                            image,
+                            procedural: procedural.or(sky.procedural),
+                            hdr,
+                        }
+                    });
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,

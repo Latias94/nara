@@ -15,7 +15,9 @@ use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, Window
 
 use crate::{Camera3d, Render3dPlugin};
 
-use super::{CameraRig3dPlugin, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d, SpringArmCamera3d};
+use super::{
+    CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d, SpringArm3d,
+};
 
 #[cfg(feature = "physics")]
 mod collision;
@@ -398,12 +400,15 @@ fn orbit_fixture() -> (App, Entity, Entity) {
             ChildOf(parent),
         ))
         .id();
-    let mut orbit = OrbitCamera3d::default();
-    orbit.target = Some(target);
-    orbit.pitch_limit = 0.5;
-    orbit.pan_sensitivity = 0.01;
-    orbit.distance = 10.0;
-    let camera = world.spawn((Camera3d::default(), orbit)).id();
+    let orbit = OrbitCamera3d {
+        pitch_limit: 0.5,
+        pan_sensitivity: 0.01,
+        distance: 10.0,
+        ..OrbitCamera3d::default()
+    };
+    let camera = world
+        .spawn((Camera3d::default(), orbit, CameraTarget3d(target)))
+        .id();
     (app, parent, camera)
 }
 
@@ -436,9 +441,10 @@ fn orbit_pan_persists_with_a_hierarchical_target_and_pitch_stays_clamped() {
     );
     app.update_with_delta(STEP).unwrap();
     let orbit = app.world().get::<OrbitCamera3d>(camera).unwrap();
-    assert_eq!(orbit.pitch, 0.5);
-    assert_vec(orbit.focus, -Vec3::X * 0.5);
+    assert_eq!(orbit.pitch, 0.0);
+    assert_eq!(orbit.focus, Vec3::ZERO);
     let pose = camera_at(&app, camera);
+    assert!((pose.translation.y - (2.0 + 0.5_f32.sin() * 10.0)).abs() < 1e-4);
     let focus = Vec3::new(2.5, 2.0, 0.0);
     assert_vec(
         pose.orientation() * Vec3::NEG_Z,
@@ -463,9 +469,16 @@ fn orbit_zoom(partitions: &[Duration], unit: MouseWheelUnit, scroll: f32) -> f32
     for &step in partitions {
         app.update_with_delta(step).unwrap();
     }
-    let orbit = app.world().get::<OrbitCamera3d>(camera).unwrap();
     let actual = camera_at(&app, camera).translation.z;
-    assert!(actual < 10.0 && actual > orbit.distance);
+    let goal = 10.0
+        * (-0.12 * scroll
+            / if unit == MouseWheelUnit::Pixels {
+                40.0
+            } else {
+                1.0
+            })
+        .exp();
+    assert!(actual < 10.0 && actual > goal);
     actual
 }
 
@@ -492,10 +505,7 @@ fn orbit_zoom_requires_a_located_scroll_unclaimed_by_the_hud() {
         [scroll(), cursor(Vec2::X), scroll()],
     );
     app.step_fixed(STEP).unwrap();
-    assert_eq!(
-        app.world().get::<OrbitCamera3d>(camera).unwrap().distance,
-        10.0
-    );
+    assert_eq!(camera_at(&app, camera).translation.z, 10.0);
     send(
         &mut app,
         WINDOW,
@@ -503,7 +513,7 @@ fn orbit_zoom_requires_a_located_scroll_unclaimed_by_the_hud() {
         [cursor(Vec2::Y), scroll()],
     );
     app.step_fixed(STEP).unwrap();
-    assert!(app.world().get::<OrbitCamera3d>(camera).unwrap().distance < 10.0);
+    assert!(camera_at(&app, camera).translation.z < 10.0);
 }
 
 #[test]
@@ -511,15 +521,20 @@ fn hidden_rigs_hold_their_pose_and_discard_held_controls() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform3d::IDENTITY).id();
-    let mut orbit = OrbitCamera3d::default();
-    orbit.target = Some(target);
+    let orbit = OrbitCamera3d::default();
     let cameras = [
         world
             .spawn((Camera3d::default(), FlyCamera3d::default()))
             .id(),
-        world.spawn((Camera3d::default(), orbit)).id(),
         world
-            .spawn((Camera3d::default(), SpringArmCamera3d::new(target, Vec3::Z)))
+            .spawn((Camera3d::default(), orbit, CameraTarget3d(target)))
+            .id(),
+        world
+            .spawn((
+                Camera3d::default(),
+                SpringArm3d::new(Vec3::Z),
+                CameraTarget3d(target),
+            ))
             .id(),
     ];
     send(
@@ -552,9 +567,11 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform3d::default()).id();
-    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 5.0);
+    let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.pivot_offset = Vec3::Y;
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(
         camera_at(&app, camera).translation,
@@ -839,10 +856,12 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let target = world.spawn(Transform3d::default()).id();
-    let arm = SpringArmCamera3d::new(target, Vec3::Z * 5.0)
+    let arm = SpringArm3d::new(Vec3::Z * 5.0)
         .with_follow_damping(2.0)
         .with_max_lag_distance(Some(1.5));
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
     app.step_fixed(STEP).unwrap();
 
     app.world_mut()

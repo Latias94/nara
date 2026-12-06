@@ -1,7 +1,7 @@
 //! Application startup, frame schedules, and runtime ownership.
 
 use std::{
-    any::TypeId,
+    any::{TypeId, type_name},
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -9,8 +9,9 @@ use std::{
 
 use bevy_platform::time::Instant;
 use nara_ecs::{
-    Resource, World,
+    Component, Resource, World,
     bevy_ecs::{
+        component::RequiredComponentsError,
         error::FallbackErrorHandler,
         message::{Message, MessageRegistry, message_update_system},
         observer::{IntoObserver, Observer},
@@ -469,6 +470,34 @@ impl App {
     pub fn world_mut(&mut self) -> Result<&mut World, PluginError> {
         self.check_open()?;
         Ok(&mut self.world)
+    }
+
+    /// Adds a cross-crate component requirement during plugin setup. An existing requirement
+    /// is accepted, even if entities already use it.
+    pub fn register_required_components<T: Component, R: Component + Default>(
+        &mut self,
+        plugin: PluginId,
+    ) -> Result<(), PluginError> {
+        let world = self.world_mut()?;
+        let already_required = world.components().component_id::<R>().is_some_and(|id| {
+            world
+                .get_required_components::<T>()
+                .is_some_and(|required| required.iter_ids().any(|required| required == id))
+        });
+        if already_required {
+            return Ok(());
+        }
+        match world.try_register_required_components::<T, R>() {
+            Ok(()) | Err(RequiredComponentsError::DuplicateRegistration(..)) => Ok(()),
+            Err(error) => Err(PluginError::SetupFailed {
+                plugin,
+                message: format!(
+                    "{} requires {}: {error}",
+                    type_name::<T>(),
+                    type_name::<R>()
+                ),
+            }),
+        }
     }
 
     pub fn insert_resource<R: Resource>(&mut self, resource: R) -> Result<&mut Self, PluginError> {

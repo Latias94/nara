@@ -15,13 +15,11 @@ nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_render_core.workspace = true
-nara_render_data = { workspace = true, optional = true }
+nara_render_data.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true
-ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
-uuid = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -31,6 +29,7 @@ nara_asset = { workspace = true, features = ["cooked"] }
 nara_input.workspace = true
 nara_reflect.workspace = true
 nara_scene = { workspace = true, features = ["cook"] }
+uuid.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["hot-reload"] }
@@ -53,19 +52,19 @@ serde = [
     "nara_core/serde",
     "nara_window/serde",
     "nara_render_core/serde",
-    "nara_render_data?/serde",
+    "nara_render_data/serde",
 ]
 image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
 render-prepare = ["image", "nara_render_core/render-prepare"]
-material = ["image", "dep:naga", "dep:nara_ecs", "dep:uuid", "nara_render_core/material"]
-material-authoring = ["material", "dep:ron", "dep:serde", "nara_asset/authoring", "nara_render_core/authoring"]
+material = ["image", "dep:naga", "dep:nara_ecs", "nara_render_core/material"]
+material-authoring = ["material", "nara_render_data/authoring", "nara_asset/authoring", "nara_render_core/authoring"]
 shader-wesl = ["material", "nara_render_core/shader-wesl"]
 sprites = ["runtime", "image", "material"]
 picking-input = ["sprites", "dep:nara_input"]
 tiles = ["runtime", "image", "material"]
 animation = ["sprites"]
-animation-authoring = ["animation", "dep:ron", "dep:serde"]
+animation-authoring = ["animation", "nara_render_data/authoring"]
 animation-scene = ["animation", "nara_scene/runtime"]
 sprite-render = ["sprites", "tiles", "image-runtime", "render-prepare"]
 sprite-source-hydration = ["sprites", "image-runtime", "nara_scene/runtime"]

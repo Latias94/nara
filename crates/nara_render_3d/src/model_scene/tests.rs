@@ -378,7 +378,9 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
     use nara_input::InputPlugin;
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsWorld3d};
 
-    use crate::{CameraRig3dPlugin, SpringArmCamera3d, SpringArmCollision3d};
+    use crate::{
+        CameraRig3dPlugin, CameraTarget3d, SpringArm3d, SpringArmCollision3d, SpringArmSweep3d,
+    };
 
     let (reference, source) = test_model();
     let mut app = model_app(source);
@@ -409,13 +411,19 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
         },
     ));
     let pivot = Vec3::Y * 0.25;
-    let mut arm = SpringArmCamera3d::new(target, Vec3::Z * 6.0);
-    arm.pivot_offset = pivot;
-    arm.collision = Some(SpringArmCollision3d {
-        exclude_root: Some(player),
-        ..Default::default()
-    });
-    let camera = world.spawn((Camera3d::default(), arm)).id();
+    let mut arm = SpringArm3d::new(Vec3::Z * 6.0).with_pivot_offset(pivot);
+    arm.collision = Some(SpringArmSweep3d::default());
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            arm,
+            CameraTarget3d(target),
+            SpringArmCollision3d {
+                exclude_root: Some(player),
+                ..Default::default()
+            },
+        ))
+        .id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     let world = app.world();
     let overlaps = world
@@ -437,8 +445,11 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
 
     // Explicitly excluding only the capsule allows the model primitive to block the arm.
     let world = app.world_mut().unwrap();
-    let mut arm = world.get_mut::<SpringArmCamera3d>(camera).unwrap();
-    arm.collision.as_mut().unwrap().filter.exclude = Some(player);
+    world
+        .get_mut::<SpringArmCollision3d>(camera)
+        .unwrap()
+        .filter
+        .exclude = Some(player);
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert_eq!(
         app.world().get::<Transform3d>(camera).unwrap().translation,

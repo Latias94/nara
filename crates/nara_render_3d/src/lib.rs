@@ -9,7 +9,6 @@ mod environment_map;
 mod fog;
 pub mod geometry;
 mod gpu;
-mod gtao;
 mod lod;
 pub mod material;
 mod model_scene;
@@ -25,17 +24,21 @@ pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
 #[cfg(all(feature = "interaction", feature = "physics"))]
 pub use camera_rig::SpringArmCollision3d;
 #[cfg(feature = "interaction")]
-pub use camera_rig::{CameraRig3dPlugin, FlyCamera3d, OrbitCamera3d, SpringArmCamera3d};
+pub use camera_rig::{
+    CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, OrbitCameraState3d, SpringArmState3d,
+};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::{Gpu3dPass, Render3dShared};
-pub use gtao::GtaoSettings;
-pub use lod::{LodGroup3d, LodLevel3d};
+pub use lod::{LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState};
 pub use material::{Material3d, Material3dShaderError};
 pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
     ModelSceneFailure, ModelSceneOverrides,
+};
+pub use nara_render_data::{
+    GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
 };
 pub use nara_scene::components::MeshColliderMode;
 #[cfg(feature = "interaction")]

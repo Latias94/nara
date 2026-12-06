@@ -9,17 +9,20 @@ pub use authored::CameraSourceHydrationSet;
 #[cfg(feature = "sprites")]
 pub(crate) use extract::CameraLayers2d;
 pub use extract::{CAMERA_2D_PLUGIN_ID, Camera2dPlugin};
-pub use parallax::ParallaxLayer2d;
+pub use nara_render_data::{CameraBounds2d, CameraRig2d, CameraShake2d, ParallaxLayer2d};
 
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{
-    Component, DetectChanges, DetectChangesMut, Entity, Query, Ref, Res, Resource, SystemParam,
-    bevy_ecs::change_detection::Tick,
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, Query, Ref, Res, Resource,
+    SystemParam, With, Without, bevy_ecs::change_detection::Tick,
 };
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+use nara_scene::{
+    SceneManager, SceneMember,
+    spatial::{GlobalTransform2d, Transform2d},
+};
 
 use nara_render_core::{
     RenderTarget, RenderViewId, ViewMapping2d, ViewportRect,
@@ -156,125 +159,29 @@ impl Plugin for CameraRig2dPlugin {
     }
 }
 
-/// An axis-aligned world rectangle that contains the camera's footprint when it fits.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CameraBounds2d {
-    pub min: Vec2,
-    pub max: Vec2,
+/// A live follow target for a code-first camera. Overrides the authored scene reference.
+#[derive(Debug, Clone, Copy, Component)]
+pub struct CameraTarget2d(pub Entity);
+
+/// Live trauma for a [`CameraShake2d`] rig.
+#[derive(Debug, Default, Component)]
+#[component(clone_behavior = Ignore)]
+pub struct CameraShake2dState {
+    initial: Option<f32>,
+    trauma: f32,
 }
 
-impl CameraBounds2d {
+impl CameraShake2dState {
     #[must_use]
-    pub const fn new(min: Vec2, max: Vec2) -> Self {
-        Self { min, max }
+    pub const fn trauma(&self) -> f32 {
+        self.trauma
     }
 
-    fn is_valid(self) -> bool {
-        self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all()
+    pub fn clear(&mut self, settings: &CameraShake2d) {
+        self.initial = Some(valid_trauma(settings.initial_trauma));
+        self.trauma = 0.0;
     }
 
-    fn center_limits(self, half_view: Vec2) -> (Vec2, Vec2) {
-        let midpoint = self.min * 0.5 + self.max * 0.5;
-        // An oversized view centers on the world independently on each axis.
-        (
-            (self.min + half_view).min(midpoint),
-            (self.max - half_view).max(midpoint),
-        )
-    }
-}
-
-/// Tracks a target in the completed spatial state. The camera's transform anchors the rig.
-/// Changes to the anchor position restart tracking from that position. The resulting view
-/// pose is available through [`ExtractedViews`](nara_render_core::ExtractedViews).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Component)]
-#[require(CameraTracking2d)]
-pub struct CameraRig2d {
-    /// A target with `GlobalTransform2d`. If it becomes unavailable, the rig holds its center.
-    pub target: Option<Entity>,
-    /// Full width and height of the deadzone in camera-local units. Invalid dimensions use zero.
-    pub deadzone: Vec2,
-    /// Exponential damping time constant in virtual seconds.
-    /// Zero or invalid values snap to the goal.
-    pub smooth_time: f32,
-    /// Optional world bounds. Non-finite or inverted rectangles are ignored.
-    pub bounds: Option<CameraBounds2d>,
-    /// Positive, finite pixels per world unit for snapping the displayed center.
-    pub pixel_snap: Option<f32>,
-    /// Seconds of target velocity to predict on each world axis before following the goal.
-    pub look_ahead: Vec2,
-}
-
-impl CameraRig2d {
-    #[must_use]
-    pub const fn with_target(mut self, target: Entity) -> Self {
-        self.target = Some(target);
-        self
-    }
-
-    /// Leads moving targets on each axis. `smooth_time` damps changes to the predicted goal.
-    #[must_use]
-    pub const fn with_look_ahead(mut self, seconds: Vec2) -> Self {
-        self.look_ahead = seconds;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_smooth_time(mut self, seconds: f32) -> Self {
-        self.smooth_time = seconds;
-        self
-    }
-
-    fn tracking_goal(self, base: Affine2, center: Vec2, target: Vec2) -> Vec2 {
-        if !self.deadzone.is_finite()
-            || self.deadzone.min_element() < 0.0
-            || self.deadzone == Vec2::ZERO
-        {
-            return target;
-        }
-        let half_zone = self.deadzone * 0.5;
-        let delta = base.matrix2.inverse() * (target - center);
-        let outside = delta - delta.clamp(-half_zone, half_zone);
-        let goal = center + base.transform_vector2(outside);
-        if goal.is_finite() { goal } else { center }
-    }
-
-    fn follow_weight(self, delta: f32) -> f32 {
-        if self.smooth_time.is_finite() && self.smooth_time > 0.0 {
-            -(-delta / self.smooth_time).exp_m1()
-        } else {
-            1.0
-        }
-    }
-}
-
-/// Seeded view shake. The current trauma squared scales the sample before virtual-time decay.
-/// It can be used on any `Camera2d` with [`CameraRig2dPlugin`] installed.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct CameraShake2d {
-    /// Current strength in `0.0..=1.0`.
-    pub trauma: f32,
-    /// Trauma lost per virtual second. Set to zero for a continuous effect.
-    pub decay: f32,
-    /// Peak translation on each world axis, in world units.
-    pub max_translation: Vec2,
-    /// Peak rotation in radians.
-    pub max_rotation: f32,
-    pub seed: u32,
-}
-
-impl Default for CameraShake2d {
-    fn default() -> Self {
-        Self {
-            trauma: 0.0,
-            decay: 1.5,
-            max_translation: Vec2::splat(6.0),
-            max_rotation: 0.03,
-            seed: 0,
-        }
-    }
-}
-
-impl CameraShake2d {
     /// Adds a finite positive impulse, saturating at full trauma.
     pub fn add_trauma(&mut self, amount: f32) {
         if amount.is_finite() && amount > 0.0 {
@@ -282,22 +189,32 @@ impl CameraShake2d {
         }
     }
 
-    fn sample(self, trauma: f32, elapsed: f64) -> Affine2 {
-        if trauma == 0.0 {
-            return Affine2::IDENTITY;
+    fn advance(&mut self, shake: &CameraShake2d, time: &VirtualTime) -> Affine2 {
+        let initial = valid_trauma(shake.initial_trauma);
+        if self.initial.replace(initial) != Some(initial) {
+            self.add_trauma(initial);
         }
-        let strength = trauma * trauma;
-        let translation = strength
-            * Vec2::new(
-                nonnegative(self.max_translation.x) * shake_noise(self.seed, elapsed * 9.0),
-                nonnegative(self.max_translation.y)
-                    * shake_noise(self.seed ^ 0xa511_e9b3, elapsed * 11.0),
-            );
-        let rotation = strength
-            * nonnegative(self.max_rotation)
-            * shake_noise(self.seed ^ 0x63d8_3595, elapsed * 13.0);
-        Affine2::from_angle_translation(rotation, translation)
+        let trauma = self.trauma;
+        self.trauma = (trauma - nonnegative(shake.decay) * time.delta_seconds()).max(0.0);
+        sample_shake(shake, trauma, time.elapsed_seconds())
     }
+}
+
+fn sample_shake(shake: &CameraShake2d, trauma: f32, elapsed: f64) -> Affine2 {
+    if trauma == 0.0 {
+        return Affine2::IDENTITY;
+    }
+    let strength = trauma * trauma;
+    let translation = strength
+        * Vec2::new(
+            nonnegative(shake.max_translation.x) * shake_noise(shake.seed, elapsed * 9.0),
+            nonnegative(shake.max_translation.y)
+                * shake_noise(shake.seed ^ 0xa511_e9b3, elapsed * 11.0),
+        );
+    let rotation = strength
+        * nonnegative(shake.max_rotation)
+        * shake_noise(shake.seed ^ 0x63d8_3595, elapsed * 13.0);
+    Affine2::from_angle_translation(rotation, translation)
 }
 
 fn shake_noise(seed: u32, time: f64) -> f32 {
@@ -331,7 +248,38 @@ fn valid_trauma(value: f32) -> f32 {
 struct CameraRigsEnabled;
 
 #[derive(Default, PartialEq, Component)]
-struct CameraTracking2d(Option<Tracking>);
+#[component(clone_behavior = Ignore)]
+pub struct CameraTracking2d(Option<Tracking>);
+
+pub(super) fn register_rig_requirements(app: &mut App) -> Result<(), PluginError> {
+    app.register_required_components::<CameraRig2d, CameraTracking2d>(CAMERA_2D_PLUGIN_ID)?;
+    crate::register_resetting_state::<CameraShake2d, CameraShake2dState>(app, CAMERA_2D_PLUGIN_ID)
+}
+
+pub(super) fn ensure_rig_state(
+    mut commands: Commands,
+    rigs: Query<Entity, (With<CameraRig2d>, Without<CameraTracking2d>)>,
+    shakes: Query<Entity, (With<CameraShake2d>, Without<CameraShake2dState>)>,
+    old_rigs: Query<Entity, (Without<CameraRig2d>, With<CameraTracking2d>)>,
+    old_shakes: Query<Entity, (Without<CameraShake2d>, With<CameraShake2dState>)>,
+) {
+    for entity in &rigs {
+        commands
+            .entity(entity)
+            .try_insert(CameraTracking2d::default());
+    }
+    for entity in &shakes {
+        commands
+            .entity(entity)
+            .try_insert(CameraShake2dState::default());
+    }
+    for entity in &old_rigs {
+        commands.entity(entity).try_remove::<CameraTracking2d>();
+    }
+    for entity in &old_shakes {
+        commands.entity(entity).try_remove::<CameraShake2dState>();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Tracking {
@@ -379,7 +327,17 @@ impl TargetSample {
 struct CameraRigExtraction<'w, 's> {
     enabled: Option<Res<'w, CameraRigsEnabled>>,
     rigs: Query<'w, 's, (Ref<'static, CameraRig2d>, &'static mut CameraTracking2d)>,
-    shakes: Query<'w, 's, &'static mut CameraShake2d>,
+    shakes: Query<'w, 's, (&'static CameraShake2d, &'static mut CameraShake2dState)>,
+    bounds: Query<'w, 's, &'static CameraBounds2d>,
+    targets: Query<
+        'w,
+        's,
+        (
+            Option<&'static CameraTarget2d>,
+            Option<&'static SceneMember>,
+        ),
+    >,
+    scenes: Option<Res<'w, SceneManager>>,
     globals: Query<'w, 's, &'static GlobalTransform2d>,
     #[cfg(feature = "camera-scene")]
     authored: Query<'w, 's, &'static authored::HydratedCamera2d>,
@@ -402,16 +360,10 @@ impl CameraRigExtraction<'_, '_> {
         if self.enabled.is_none() {
             return Affine2::IDENTITY;
         }
-        let Ok(mut shake) = self.shakes.get_mut(entity) else {
+        let Ok((shake, mut state)) = self.shakes.get_mut(entity) else {
             return Affine2::IDENTITY;
         };
-        let trauma = valid_trauma(shake.trauma);
-        let sample = shake.sample(trauma, time.elapsed_seconds());
-        let remaining = (trauma - nonnegative(shake.decay) * time.delta_seconds()).max(0.0);
-        if shake.trauma != remaining {
-            shake.trauma = remaining;
-        }
-        sample
+        state.advance(shake, time)
     }
 
     fn pose(
@@ -452,12 +404,25 @@ impl CameraRigExtraction<'_, '_> {
         {
             current = previous;
         }
-        let bounds = rig.bounds.filter(|bounds| bounds.is_valid());
+        let bounds = self
+            .bounds
+            .get(entity)
+            .ok()
+            .copied()
+            .filter(|bounds| bounds.is_valid());
         let half_footprint = world_half_footprint(base, half_view);
         let limits = bounds.map(|bounds| bounds.center_limits(half_footprint));
         let center = constrain(current.center, limits, None);
-        current.target = rig
-            .target
+        let target = self.targets.get(entity).ok().and_then(|(live, member)| {
+            live.map(|target| target.0).or_else(|| {
+                self.scenes
+                    .as_deref()?
+                    .entities(member?.0)?
+                    .get(&rig.target?)
+                    .copied()
+            })
+        });
+        current.target = target
             .filter(|&target| target != entity)
             .and_then(|target| {
                 let position = self.globals.get(target).ok()?.translation();

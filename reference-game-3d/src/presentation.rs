@@ -63,11 +63,11 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         .get::<Transform3d>(player)
         .ok_or("Relay Vault player has no transform")?;
     let camera_position = player_transform.translation + CAMERA_PIVOT + CAMERA_OFFSET;
-    let mut arm = SpringArmCamera3d::new(player, CAMERA_OFFSET);
+    let mut arm = SpringArm3d::new(CAMERA_OFFSET);
     // Keep the sweep origin inside the player capsule even when rounding a wall or gate.
     arm.pivot_offset = CAMERA_PIVOT;
     arm.follow_damping = 0.0;
-    arm.collision = Some(SpringArmCollision3d {
+    arm.collision = Some(SpringArmSweep3d {
         padding: 0.02,
         ..Default::default()
     });
@@ -103,6 +103,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 ..Default::default()
             },
             arm,
+            CameraTarget3d(player),
             RayPick3d {
                 max_distance: 60.0,
                 ..Default::default()
@@ -123,7 +124,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         .id();
     app.add_systems(
         FixedUpdate,
-        (move |mut arms: Query<&mut SpringArmCamera3d>| {
+        (move |mut arms: Query<&mut SpringArmState3d>| {
             if let Ok(mut arm) = arms.get_mut(camera) {
                 arm.reset();
             }

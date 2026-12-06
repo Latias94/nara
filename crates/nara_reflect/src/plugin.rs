@@ -37,6 +37,9 @@ pub fn component_registry(world: &World) -> Option<&ComponentSchemaCatalog> {
 pub trait RegisterSchema {
     /// Registers a component's Schema in an app with [`ComponentRegistryPlugin`] installed.
     fn register_schema<T: Schema>(&mut self) -> Result<&mut Self, SchemaRegistrationError>;
+
+    /// Registers a built-in schema, reusing an identical entry if already installed.
+    fn ensure_schema<T: Schema>(&mut self) -> Result<&mut Self, SchemaRegistrationError>;
 }
 
 impl RegisterSchema for App {
@@ -54,6 +57,24 @@ impl RegisterSchema for App {
         }
         registry.0.insert(schema)?;
         Ok(self)
+    }
+
+    fn ensure_schema<T: Schema>(&mut self) -> Result<&mut Self, SchemaRegistrationError> {
+        let catalog =
+            component_registry(self.world()).ok_or(SchemaRegistrationError::MissingRegistry)?;
+        if let Some(existing) = catalog
+            .components()
+            .iter()
+            .find(|schema| schema.id().as_str() == T::COMPONENT_ID)
+        {
+            let mut expected = T::type_schema()?;
+            expected.canonicalize();
+            if *existing == expected {
+                return Ok(self);
+            }
+            return Err(ComponentRegistryError::DuplicateComponentId(existing.id().clone()).into());
+        }
+        self.register_schema::<T>()
     }
 }
 

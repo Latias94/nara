@@ -283,17 +283,11 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
                 ..Transform3d::from_translation(Vec3::X)
             },
             ChildOf(parent),
-            CollisionGroups3d {
-                memberships: 0b01,
-                filters: 0b10,
-            },
+            CollisionGroups3d::new(0b01, 0b10),
         ))
         .id();
     let target = Vec3::new(5.0, 0.0, 2.0);
-    let sensor_groups = CollisionGroups3d {
-        memberships: 0b10,
-        filters: 0b01,
-    };
+    let sensor_groups = CollisionGroups3d::new(0b10, 0b01);
     let sensor = world
         .spawn((
             BALL,

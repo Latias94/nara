@@ -1,6 +1,5 @@
 use std::{collections::TryReserveError, time::Duration};
 
-use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 use nara_core::{AssetId, EntityUuid, Vec2};
 use thiserror::Error;
 
@@ -228,55 +227,9 @@ pub enum SpriteAnimationAssetError {
     UnsupportedVersion(u16),
     #[error("sprite animation source exceeds {MAX_SPRITE_ANIMATION_SOURCE_BYTES} bytes")]
     SourceTooLarge,
-    #[cfg(feature = "animation-authoring")]
+    #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
     #[error("could not allocate cooked sprite animation: {0}")]
     Allocation(#[from] TryReserveError),
-}
-
-/// Loads an NSAN sprite animation or an authored `.flipbook.ron` document.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SpriteAnimationLoader;
-
-impl AssetLoader for SpriteAnimationLoader {
-    type Asset = SpriteAnimationSet;
-    type Error = SpriteAnimationLoaderError;
-
-    fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        Some(NpakEntryKind::SpriteAnimation)
-    }
-
-    fn load(
-        &self,
-        bytes: &[u8],
-        context: &mut AssetLoadContext<'_>,
-    ) -> Result<SpriteAnimationSet, Self::Error> {
-        match context.mode() {
-            RuntimeAssetMode::Cooked => Ok(SpriteAnimationSet::from_cooked(bytes)?),
-            #[cfg(feature = "animation-authoring")]
-            RuntimeAssetMode::Source => {
-                super::source::validate_source_len(bytes.len())?;
-                let source =
-                    std::str::from_utf8(bytes).map_err(SpriteAnimationLoaderError::SourceUtf8)?;
-                Ok(SpriteAnimationSet::from_ron(source)?)
-            }
-            #[cfg(not(feature = "animation-authoring"))]
-            RuntimeAssetMode::Source => Err(SpriteAnimationLoaderError::SourceDisabled),
-        }
-    }
-}
-
-/// Failure to load a sprite animation asset through the runtime asset server.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum SpriteAnimationLoaderError {
-    #[cfg(not(feature = "animation-authoring"))]
-    #[error("loading source sprite animations requires the 'animation-authoring' feature")]
-    SourceDisabled,
-    #[cfg(feature = "animation-authoring")]
-    #[error("sprite animation source is not UTF-8")]
-    SourceUtf8(#[source] std::str::Utf8Error),
-    #[error(transparent)]
-    Asset(#[from] SpriteAnimationAssetError),
 }

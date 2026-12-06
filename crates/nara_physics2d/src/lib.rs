@@ -79,7 +79,8 @@ pub use dynamics::{
 pub use joint::{Joint2d, JointKind2d};
 pub use motor::{CharacterMotor2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
-    CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+    CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
+    SensorEvent,
 };
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
@@ -169,36 +170,64 @@ impl Plugin for Physics2dPlugin {
                     .in_set(Physics2dSet::Step),
             )?;
         register_spatial(app.world_mut()?);
-        #[cfg(feature = "scene-runtime")]
-        if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
-            register_scene_collisions(app)?;
-        }
-        Ok(())
+        register_schemas(app)
     }
 
-    #[cfg(feature = "scene-runtime")]
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        if app
-            .installed_plugins()
-            .skip_while(|plugin| plugin.id != PHYSICS_2D_PLUGIN_ID)
-            .any(|plugin| plugin.id == nara_scene::SCENE_PLUGIN_ID)
-        {
-            register_scene_collisions(app)?;
-        }
-        Ok(())
+        register_schemas(app)
     }
 }
 
-#[cfg(feature = "scene-runtime")]
-fn register_scene_collisions(app: &mut App) -> Result<(), PluginError> {
-    use nara_scene::RegisterSceneComponent as _;
+macro_rules! physics_components {
+    ($visit:ident) => {
+        $visit!(
+            CollisionGroups2d,
+            PhysicsMaterial2d,
+            Damping2d,
+            GravityScale2d,
+            LockedAxes2d,
+            Ccd2d,
+            Dominance2d,
+            MassProperties2d,
+            Velocity2d,
+            Sensor2d,
+            RigidBody2d,
+        )
+    };
+}
 
-    app.register_scene_component::<CollisionGroups2d>()
-        .map_err(|error| PluginError::SetupFailed {
-            plugin: PHYSICS_2D_PLUGIN_ID,
-            message: error.to_string(),
-        })?;
+/// Returns the built-in physics authoring catalog.
+pub fn builtin_physics2d_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    macro_rules! schemas {
+        ($($component:ty,)*) => { Ok(vec![$(<$component>::type_schema()?),*]) };
+    }
+    physics_components!(schemas)
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    #[cfg(not(feature = "scene-runtime"))]
+    use nara_reflect::RegisterSchema as _;
+
+    macro_rules! register {
+        ($($component:ty,)*) => {{ $(
+            #[cfg(feature = "scene-runtime")]
+            nara_scene::register_builtin_scene_component::<$component>(app).map_err(setup_error)?;
+            #[cfg(not(feature = "scene-runtime"))]
+            if nara_reflect::component_registry(app.world()).is_some() {
+                app.ensure_schema::<$component>().map_err(setup_error)?;
+            }
+        )* }};
+    }
+    physics_components!(register);
     Ok(())
+}
+
+fn setup_error(error: impl std::fmt::Display) -> PluginError {
+    PluginError::SetupFailed {
+        plugin: PHYSICS_2D_PLUGIN_ID,
+        message: error.to_string(),
+    }
 }
 
 fn propagate_physics_spatial(spatial: SpatialPropagation) {
@@ -206,18 +235,28 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
 }
 
 /// The authority for an entity's planar position and rotation.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[require(Transform2d)]
+#[schema(
+    id = "nara.RigidBody2d",
+    version = 1,
+    group = "Physics",
+    default,
+    authoring_initial
+)]
 pub enum RigidBody2d {
     /// The scene supplies the pose. A collider without a body is also static.
     #[default]
+    #[schema(discriminant = 0)]
     Static,
     /// The scene supplies the target pose every tick. Use a sweep to constrain authored motion.
+    #[schema(discriminant = 1)]
     Kinematic,
     /// The scene supplies the initial pose. Physics then writes back position and rotation.
     /// A dynamic body belongs on a scene root. Its collider supplies its mass.
     /// Use [`Teleport2d`] for immediate placement with any interpolation mode. When smoothing is
     /// enabled, edits to the local pose also request immediate placement.
+    #[schema(discriminant = 2)]
     Dynamic,
 }
 
@@ -272,28 +311,35 @@ impl Collider2d {
     id = "nara.CollisionGroups2d",
     version = 1,
     default,
+    authoring_initial,
+    group = "Physics",
     alias = "Collision Groups 2D",
     component_capabilities(scene, inspect, edit),
     field_capabilities(scene, inspect, edit)
 )]
 pub struct CollisionGroups2d {
     /// Layers this collider belongs to, one bit per layer.
-    pub memberships: u32,
+    pub memberships: CollisionLayerMask,
     /// Layers this collider accepts, one bit per layer.
-    pub filters: u32,
+    pub filters: CollisionLayerMask,
 }
 
 impl CollisionGroups2d {
     /// Participates in and accepts every layer.
-    pub const ALL: Self = Self {
-        memberships: u32::MAX,
-        filters: u32::MAX,
-    };
+    pub const ALL: Self = Self::new(u32::MAX, u32::MAX);
+
+    #[must_use]
+    pub const fn new(memberships: u32, filters: u32) -> Self {
+        Self {
+            memberships: CollisionLayerMask(memberships),
+            filters: CollisionLayerMask(filters),
+        }
+    }
 
     fn native(self) -> InteractionGroups {
         InteractionGroups::new(
-            Group::from_bits_retain(self.memberships),
-            Group::from_bits_retain(self.filters),
+            Group::from_bits_retain(self.memberships.0),
+            Group::from_bits_retain(self.filters.0),
             InteractionTestMode::And,
         )
     }
@@ -306,7 +352,13 @@ impl Default for CollisionGroups2d {
 }
 
 /// Makes an entity's collider detect intersections without applying contact forces.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Schema)]
+#[schema(
+    id = "nara.Sensor2d",
+    version = 1,
+    group = "Physics",
+    authoring_initial
+)]
 pub struct Sensor2d;
 
 /// Use the authored [`Transform2d`] as an immediate pose once, before the next physics step.

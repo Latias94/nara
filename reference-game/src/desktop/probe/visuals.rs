@@ -6,7 +6,7 @@ use nara::{
     render_core::ExtractedViews,
     render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
     render2d::{
-        camera::CameraShake2d,
+        camera::CameraShake2dState,
         material::AlphaMode2d,
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},
     },
@@ -198,7 +198,7 @@ pub(super) fn observe(
     (animations, tweens, shakes): (
         Query<(&AnimationPlayer, &Transform2d)>,
         Query<&Tween2d>,
-        Query<&CameraShake2d>,
+        Query<&CameraShake2dState>,
     ),
     maps: Query<(&TilemapSource, &TilemapAsset, &TilemapColliders2d)>,
     (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),
@@ -225,7 +225,7 @@ pub(super) fn observe(
     let camera_shake = view.is_some_and(|(_, view, mapping)| {
         shakes
             .get(view.camera_entity)
-            .is_ok_and(|shake| shake.trauma > 0.0)
+            .is_ok_and(|shake| shake.trauma() > 0.0)
             && mapping.clip_to_world_matrix().x_axis.y.abs() > 0.1
     });
     let mut courier = false;

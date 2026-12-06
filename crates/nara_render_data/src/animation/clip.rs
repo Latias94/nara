@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use crate::sprite::TextureRegion;
+use nara_reflect::SchemaValue;
 use thiserror::Error;
 
 /// Maximum number of named clips in one animation set.
@@ -17,19 +18,22 @@ pub const MAX_FRAME_MARKER_BYTES: usize = 64;
 pub const MAX_MARKERS_PER_STEP: usize = 1024;
 
 /// Behavior at and after the clip's total duration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaValue)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(
-    any(feature = "serde", feature = "animation-authoring"),
+    any(feature = "serde", feature = "authoring"),
     derive(serde::Deserialize),
     serde(rename_all = "snake_case")
 )]
 pub enum PlaybackMode {
     /// Repeat forever; the exact end of each cycle samples the first frame.
+    #[schema(discriminant = 0)]
     Loop,
     /// Hold the last frame and report completion at the exact end of the clip.
+    #[schema(discriminant = 1)]
     Once,
     /// Repeat forward and backward, giving each endpoint one frame duration per cycle.
+    #[schema(discriminant = 2)]
     PingPong,
 }
 
@@ -229,7 +233,7 @@ impl Clip {
         }
     }
 
-    pub(super) fn visit_markers(
+    pub fn visit_markers(
         &self,
         previous: Option<Duration>,
         elapsed: Duration,

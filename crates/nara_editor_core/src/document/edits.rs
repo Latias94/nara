@@ -6,8 +6,8 @@ use std::{
 
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
-    ComponentSchema, ComponentValue, ComponentValueShape, decode_asset_reference_value,
-    validate_component_value,
+    ComponentCodecError, ComponentFieldPathError, ComponentSchema, ComponentValue,
+    ComponentValueShape, decode_asset_reference_value, same_set_members, validate_component_value,
 };
 use nara_scene::authoring::{SceneDocument, SceneEntity, prefab::ExpandedScene};
 
@@ -60,6 +60,7 @@ fn collect_row_targets(command: &EditorCommand, targets: &mut BTreeSet<EntityUui
             true
         }
         EditorCommand::SetField { entities, .. }
+        | EditorCommand::PatchField { entities, .. }
         | EditorCommand::SetComponent { entities, .. }
         | EditorCommand::RemoveComponent { entities, .. } => {
             targets.extend(entities.iter().copied());
@@ -214,6 +215,62 @@ fn apply_command(
             for entity in entities {
                 let view = projection.before_edit(entity);
                 prefabs::set_component(scene, prefabs, registry, view, entity, &component, &value)?;
+            }
+        }
+        EditorCommand::PatchField {
+            entities,
+            component,
+            path,
+            patch,
+        } => {
+            let schema = registry.editable(&component)?;
+            prefabs::check_editable_field(schema, &path)?;
+            let field = schema
+                .fields()
+                .iter()
+                .find(|field| field.path() == &path)
+                .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))?;
+            for entity in BTreeSet::from_iter(entities) {
+                let view = projection.before_edit(entity);
+                let inherited = prefabs::projection(scene, prefabs, registry, view, entity)?;
+                let row = if let Some(expanded) = &inherited {
+                    let origin = &expanded.provenance[&entity];
+                    expanded
+                        .resolve_target(origin.instance, &origin.child_path)
+                        .ok_or(EditorError::MissingEntity(entity))?
+                } else {
+                    row_mut(scene, entity)?
+                };
+                let record = row.components.get(&component).ok_or_else(|| {
+                    EditorError::MissingComponent {
+                        entity,
+                        component: component.clone(),
+                    }
+                })?;
+                let current = prefabs::known(&component, record, schema)?;
+                let current = match current.get_path(&path) {
+                    Ok(value) => value,
+                    Err(ComponentFieldPathError::MissingField { .. }) => field
+                        .default_value()
+                        .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?,
+                    Err(error) => return Err(error.into()),
+                };
+                let next = patch.apply(current, field)?;
+                let changed = match field.shape() {
+                    ComponentValueShape::Set { item } => !same_set_members(item, current, &next),
+                    _ => next != *current,
+                };
+                if changed {
+                    prefabs::set_field(
+                        scene,
+                        registry,
+                        inherited.as_deref(),
+                        entity,
+                        schema,
+                        &path,
+                        &next,
+                    )?;
+                }
             }
         }
         EditorCommand::RemoveComponent {

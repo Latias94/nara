@@ -26,7 +26,7 @@ use nara_scene::authoring::{
 use nara_scene::authoring::{document_digest, read_document_digest};
 use thiserror::Error;
 
-use crate::{EditorRegistry, SelectionState};
+use crate::{EditorRegistry, InspectorPatch, SelectionState};
 
 mod edits;
 mod gesture;
@@ -77,6 +77,12 @@ pub enum EditorCommand {
         component: ComponentTypeId,
         path: ComponentFieldPath,
         value: ComponentValue,
+    },
+    PatchField {
+        entities: Vec<EntityUuid>,
+        component: ComponentTypeId,
+        path: ComponentFieldPath,
+        patch: InspectorPatch,
     },
     SetComponent {
         entities: Vec<EntityUuid>,

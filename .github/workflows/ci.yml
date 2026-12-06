@@ -213,6 +213,9 @@ jobs:
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_project/baozi-importer
           --features nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/save,nara_scene/serde,nara_ui/fret-authoring
           -E 'not binary_id(nara::ordered_hierarchy)' --no-tests fail --no-fail-fast
+      - name: Test built-in schema round trips
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio --test builtin_schema_round_trip --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara --bin nara-shot --features tool-shot --no-tests fail

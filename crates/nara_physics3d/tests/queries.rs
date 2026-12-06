@@ -41,10 +41,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
                 half_extents: Vec3::new(0.5, 3.0, 3.0),
             },
             Transform3d::from_translation(Vec3::X * 4.5),
-            CollisionGroups3d {
-                memberships: 0b010,
-                filters: 0b100,
-            },
+            CollisionGroups3d::new(0b010, 0b100),
         ))
         .id();
     let sensor = world
@@ -135,10 +132,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
     );
 
     let mut groups = PhysicsQueryFilter3d {
-        groups: Some(CollisionGroups3d {
-            memberships: 0b100,
-            filters: 0b010,
-        }),
+        groups: Some(CollisionGroups3d::new(0b100, 0b010)),
         ..default
     };
     assert_eq!(
@@ -149,7 +143,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
             .entity,
         wall
     );
-    groups.groups.as_mut().unwrap().memberships = 0b001;
+    groups.groups.as_mut().unwrap().memberships.0 = 0b001;
     assert!(
         physics
             .cast_ray(Vec3::ZERO, Vec3::X, 10.0, groups)

@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 nara_core.workspace = true
+nara_reflect.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
@@ -17,25 +19,26 @@ tempfile = "3.27"
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["hot-reload"] }
 nara_ecs.workspace = true
+nara_render_core = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
 ctrlc = { version = "3.5", optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
-nara_audio = { workspace = true, optional = true, features = ["authoring"] }
+nara_audio = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
-nara_reflect = { workspace = true, optional = true, features = ["serde"] }
-nara_render_2d = { workspace = true, optional = true, features = ["animation-authoring", "material-authoring", "shader-wesl"] }
+nara_physics2d = { workspace = true, optional = true }
+nara_physics3d = { workspace = true, optional = true }
+nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
 nara_render_core = { workspace = true, optional = true, features = ["shader-wesl"] }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { version = "3.27", optional = true }
-thiserror = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
@@ -57,7 +60,7 @@ replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
 delivery = [
     "workflow",
     "dep:blake3",
-    "dep:nara_audio",
+    "nara_audio/authoring",
     "dep:nara_nav",
     "dep:nara_render_2d",
     "dep:nara_render_core",
@@ -73,11 +76,13 @@ workflow = [
     "dep:ctrlc",
     "dep:libc",
     "dep:nara_asset",
-    "dep:nara_reflect",
+    "dep:nara_audio",
+    "dep:nara_physics2d",
+    "dep:nara_physics3d",
+    "nara_reflect/serde",
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:serde_json",
-    "dep:thiserror",
     "dep:windows-sys",
     "nara_core/dev-channel",
     "nara_core/serde",

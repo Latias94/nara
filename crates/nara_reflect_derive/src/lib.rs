@@ -20,6 +20,8 @@ use metadata::{Attributes, FieldMetadata};
 /// Rust names unless given a stable `id`. `#[schema(default)]` on the type uses its Rust
 /// `Default` for omitted fields. Field defaults can override it individually.
 /// Add extension metadata to the type or a field with `#[schema(attr("editor.group" = "Combat"))]`.
+/// A named component can use `#[schema(validate = Self::validate)]` to check its decoded
+/// fields together. The function takes `&Self` and returns `Result<(), ComponentCodecError>`.
 #[proc_macro_derive(Schema, attributes(schema))]
 pub fn derive_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -92,6 +94,7 @@ struct ComponentArgs {
     attributes: Attributes,
     transparent: Option<Span>,
     bitmask: Option<values::Bitmask>,
+    validator: Option<Path>,
 }
 
 #[derive(Default)]
@@ -159,6 +162,12 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     }
     let args = parse_component_args(&input.attrs)?;
     if matches!(input.data, Data::Enum(_)) || args.transparent.is_some() || args.bitmask.is_some() {
+        if let Some(validator) = args.validator {
+            return Err(Error::new_spanned(
+                validator,
+                "validate requires a named component struct",
+            ));
+        }
         return values::expand_root_component(input, args);
     }
     let (fields, is_unit) = match input.data {
@@ -230,7 +239,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             continue;
         }
         match (args.authoring_initial, &field.initial) {
-            (Some(_), None) => {
+            (Some(_), None) if args.use_default.is_none() => {
                 return Err(Error::new(
                     field.ident.span(),
                     "authoring_initial requires an explicit `initial` literal on every field",
@@ -287,13 +296,16 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         .iter()
         .map(|field| field_schema(field, &support, use_default));
     let authoring_initial = if args.authoring_initial.is_some() {
+        let from_default = persistent_fields
+            .iter()
+            .any(|field| field.initial.is_none());
         let values = persistent_fields.iter().map(|field| {
             let id = &field.id;
             let ty = &field.ty;
-            let initial = field
-                .initial
-                .as_ref()
-                .expect("creation fields were validated");
+            let Some(initial) = &field.initial else {
+                let ident = &field.ident;
+                return quote!((#id, #support::encode_persistent_field(&initial_default.#ident)?));
+            };
             let value = match initial {
                 Expr::Lit(literal) if matches!(literal.lit, Lit::Str(_)) => {
                     quote!(::std::string::String::from(#initial))
@@ -312,7 +324,9 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         } else {
             quote!(#support::ComponentValue::map([#(#values),*]))
         };
-        quote!(.with_authoring_initial_value(#value))
+        let defaults = from_default
+            .then(|| quote!(let initial_default = <Self as ::core::default::Default>::default();));
+        quote!(.with_authoring_initial_value({ #defaults #value }))
     } else {
         TokenStream2::new()
     };
@@ -348,8 +362,28 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     } else {
         quote!(Self { #(#field_decoders,)* #(#skipped_decoders,)* })
     };
+    if is_unit && let Some(validator) = &args.validator {
+        return Err(Error::new_spanned(
+            validator,
+            "validate requires a named component struct",
+        ));
+    }
+    let validator = args.validator.as_ref().map(|validator| {
+        quote! {
+            .with_value_validator(|schema, value| {
+                let component = #component_decoder;
+                #validator(&component)
+            })
+        }
+    });
     let field_access = field_accessors(&persistent_fields, &support);
-    let postcard = postcard_methods(&persistent_fields, &skipped_decoders, is_unit, &support);
+    let postcard = postcard_methods(
+        &persistent_fields,
+        &skipped_decoders,
+        is_unit,
+        args.validator.as_ref(),
+        &support,
+    );
 
     Ok(quote! {
         #finite_literal_checks
@@ -375,7 +409,8 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 .with_field_tombstones([
                     #(#support::ComponentFieldId::new(#tombstone_values)),*
                 ])
-                #authoring_initial)
+                #authoring_initial
+                #validator)
             }
 
             fn decode_component(
@@ -475,6 +510,7 @@ fn postcard_methods(
     fields: &[PersistentField],
     skipped_decoders: &[TokenStream2],
     is_unit: bool,
+    validator: Option<&Path>,
     support: &TokenStream2,
 ) -> TokenStream2 {
     let writes = fields.iter().map(|field| {
@@ -499,6 +535,8 @@ fn postcard_methods(
     };
     let write_checks = postcard_checks(fields, |ident| quote!(self.#ident), support);
     let read_checks = postcard_checks(fields, |ident| quote!(component.#ident), support);
+    let validate_write = validator.map(|validate| quote!(#validate(self)?;));
+    let validate_read = validator.map(|validate| quote!(#validate(&component)?;));
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
     let budget = (!fields.is_empty())
         .then(|| quote!(let mut budget = #support::PostcardElementBudget::default();));
@@ -506,6 +544,7 @@ fn postcard_methods(
         #support::__schema_postcard_methods! {
             fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
                 #write_checks
+                #validate_write
                 let #mutable bytes = ::std::vec::Vec::new();
                 #budget
                 #(#writes)*
@@ -517,6 +556,7 @@ fn postcard_methods(
                 let component = #constructed;
                 #support::finish_postcard(bytes)?;
                 #read_checks
+                #validate_read
                 ::core::result::Result::Ok(component)
             }
 
@@ -588,6 +628,13 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
             } else if meta.path.is_ident("alias") {
                 args.aliases.push(meta.value()?.parse()?);
                 Ok(())
+            } else if meta.path.is_ident("validate") {
+                set_once(
+                    &mut args.validator,
+                    meta.value()?.parse()?,
+                    meta.path.span(),
+                    "validate",
+                )
             } else if meta.path.is_ident("group") {
                 set_once(
                     &mut args.group,

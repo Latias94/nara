@@ -1,5 +1,6 @@
 use bevy_ecs::prelude::Component;
 use nara_core::{Vec2, Vec3};
+use nara_reflect::Schema;
 use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, SpatialAudio3d};
 
 /// The world position of a spatial emitter or listener, in scene units.
@@ -125,7 +126,14 @@ impl AudioCone3d {
 
 /// Emitter obstruction, supplied by gameplay or a visibility query. `factor` ranges from
 /// 0 (clear) to 1 (fully obstructed). `min_gain` is the linear gain at full obstruction.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.AudioOcclusion",
+    version = 1,
+    group = "Audio",
+    default,
+    authoring_initial
+)]
 pub struct AudioOcclusion {
     pub factor: f32,
     pub min_gain: f32,

@@ -6,10 +6,11 @@ mod orbit;
 mod spring_arm;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
-pub use orbit::OrbitCamera3d;
-pub use spring_arm::SpringArmCamera3d;
+pub use nara_render_data::{OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
+pub use orbit::OrbitCameraState3d;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
+pub use spring_arm::SpringArmState3d;
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -19,13 +20,15 @@ use nara_app::{
 };
 use nara_core::{Quat, Vec3};
 use nara_ecs::{
-    ChildOf, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query, Res, SystemParam, With,
+    ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
+    Res, SystemParam, With, Without,
     bevy_ecs::{self, query::QueryData, schedule::common_conditions::any_match_filter},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
 };
+use nara_scene::{SceneManager, SceneMember};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
 use crate::{Camera3d, RENDER_3D_PLUGIN_ID};
@@ -54,13 +57,19 @@ impl Plugin for CameraRig3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
+            CAMERA_RIG_3D_PLUGIN_ID,
+        )?;
+        app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         app.add_systems(
             CoreStage::Extract,
-            advance_rigs.before(propagate_spatial_3d),
+            (maintain_rig_state, advance_rigs)
+                .chain()
+                .before(propagate_spatial_3d),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            (advance_rigs, propagate_spatial_3d)
+            (maintain_rig_state, advance_rigs, propagate_spatial_3d)
                 .chain()
                 .after(FixedUpdateSet::Finalize)
                 .run_if(exact_step)
@@ -74,6 +83,31 @@ fn exact_step(now: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bo
     start.is_none_or(|start| start.frame() != now.frame)
 }
 
+/// A live target for a code-first orbit camera or spring arm.
+#[derive(Debug, Clone, Copy, Component)]
+pub struct CameraTarget3d(pub Entity);
+
+fn maintain_rig_state(
+    mut commands: Commands,
+    orbits: Query<Entity, (With<OrbitCamera3d>, Without<OrbitCameraState3d>)>,
+    arms: Query<Entity, (With<SpringArm3d>, Without<SpringArmState3d>)>,
+    old_arms: Query<Entity, (Without<SpringArm3d>, With<SpringArmState3d>)>,
+) {
+    for entity in &orbits {
+        commands
+            .entity(entity)
+            .try_insert(OrbitCameraState3d::default());
+    }
+    for entity in &arms {
+        commands
+            .entity(entity)
+            .try_insert(SpringArmState3d::default());
+    }
+    for entity in &old_arms {
+        commands.entity(entity).try_remove::<SpringArmState3d>();
+    }
+}
+
 #[derive(QueryData)]
 #[query_data(mutable)]
 struct RigCamera {
@@ -83,14 +117,21 @@ struct RigCamera {
     child: Has<ChildOf>,
     pose: &'static mut Transform3d,
     fly: Option<&'static mut FlyCamera3d>,
-    orbit: Option<&'static mut OrbitCamera3d>,
-    spring: Option<&'static mut SpringArmCamera3d>,
+    orbit: Option<&'static OrbitCamera3d>,
+    orbit_state: Option<&'static mut OrbitCameraState3d>,
+    spring: Option<(&'static SpringArm3d, &'static mut SpringArmState3d)>,
+    target: Option<&'static CameraTarget3d>,
+    scene: Option<&'static SceneMember>,
+    #[cfg(feature = "physics")]
+    collision: Option<&'static SpringArmCollision3d>,
 }
 
 type HasRig = Or<(
     With<FlyCamera3d>,
     With<OrbitCamera3d>,
-    With<SpringArmCamera3d>,
+    With<SpringArm3d>,
+    With<OrbitCameraState3d>,
+    With<SpringArmState3d>,
 )>;
 
 #[derive(SystemParam)]
@@ -103,6 +144,8 @@ struct RigFrame<'w, 's> {
     physics: spring_arm::SpringArmPhysics<'w, 's>,
     world_poses: Query<'w, 's, &'static GlobalTransform3d>,
     cameras: Query<'w, 's, RigCamera, HasRig>,
+    scenes: Option<Res<'w, SceneManager>>,
+    commands: Commands<'w, 's>,
 }
 
 fn sync_rig_cursor_grab(
@@ -163,8 +206,27 @@ fn advance_rigs(mut frame: RigFrame) {
                 .flatten()
                 .map(GlobalTransform3d::translation)
         };
+        let resolve_target = |target| {
+            rig.target.map(|target| target.0).or_else(|| {
+                frame
+                    .scenes
+                    .as_deref()?
+                    .entities(rig.scene?.0)?
+                    .get(&target?)
+                    .copied()
+            })
+        };
         let mut next = *rig.pose;
-        match (rig.fly, rig.orbit, rig.spring) {
+        if rig.orbit.is_none()
+            && let Some(state) = rig.orbit_state.as_deref()
+        {
+            sync_rig_cursor_grab(&mut frame.windows, None, false, state.saved_cursor());
+            frame
+                .commands
+                .entity(rig.entity)
+                .try_remove::<OrbitCameraState3d>();
+        }
+        match (rig.fly, rig.orbit.zip(rig.orbit_state), rig.spring) {
             (Some(mut fly), None, None) if active => {
                 let (command, wheel) = fly.sample_controls(window, &frame.input);
                 let wants_grab = seconds > 0.0 && fly.wants_cursor_grab();
@@ -179,9 +241,10 @@ fn advance_rigs(mut frame: RigFrame) {
                     fly.advance(&mut next, command, wheel, seconds);
                 }
             }
-            (None, Some(mut orbit), None) if active => {
-                let controls = orbit.controls(window, &frame.input);
-                let wants_grab = seconds > 0.0 && orbit.wants_cursor_grab();
+            (None, Some((settings, mut orbit)), None) if active => {
+                let controls = orbit.controls(window, &frame.input, settings.input_seat);
+                let wants_grab =
+                    seconds > 0.0 && settings.grab_cursor_on_drag && orbit.wants_cursor_grab();
                 let next_saved = sync_rig_cursor_grab(
                     &mut frame.windows,
                     window_id,
@@ -189,23 +252,33 @@ fn advance_rigs(mut frame: RigFrame) {
                     orbit.saved_cursor(),
                 );
                 orbit.set_saved_cursor(next_saved);
-                if let Some(origin) = orbit.target.map_or(Some(Vec3::ZERO), target_position) {
+                let origin = if settings.target.is_none() && rig.target.is_none() {
+                    Some(Vec3::ZERO)
+                } else {
+                    resolve_target(settings.target).and_then(target_position)
+                };
+                if let Some(origin) = origin {
                     let controls = if seconds > 0.0 {
                         controls
                     } else {
                         Default::default()
                     };
-                    orbit.advance(&mut next, origin, controls, seconds);
+                    orbit.advance(settings, &mut next, origin, controls, seconds);
                 }
             }
-            (None, None, Some(mut spring)) if active => {
-                if let Some(target) = target_position(spring.target) {
+            (None, None, Some((settings, mut spring))) if active => {
+                if let Some(target) = resolve_target(settings.target)
+                    && let Some(position) = target_position(target)
+                {
                     spring.advance(
+                        settings,
                         &mut next,
-                        target,
+                        (target, position),
                         seconds,
                         #[cfg(feature = "physics")]
                         &mut frame.physics,
+                        #[cfg(feature = "physics")]
+                        rig.collision.copied().unwrap_or_default(),
                     );
                 }
             }
@@ -217,8 +290,8 @@ fn advance_rigs(mut frame: RigFrame) {
                         sync_rig_cursor_grab(&mut frame.windows, None, false, fly.saved_cursor());
                     fly.set_saved_cursor(next_saved);
                 }
-                if let Some(mut orbit) = orbit {
-                    orbit.controls(None, &frame.input);
+                if let Some((_, mut orbit)) = orbit {
+                    orbit.controls(None, &frame.input, None);
                     let next_saved =
                         sync_rig_cursor_grab(&mut frame.windows, None, false, orbit.saved_cursor());
                     orbit.set_saved_cursor(next_saved);

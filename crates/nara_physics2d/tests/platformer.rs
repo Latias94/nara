@@ -406,10 +406,7 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
         Collider2d::Box {
             half_extents: Vec2::new(2.0, 0.125),
         },
-        CollisionGroups2d {
-            memberships: ONE_WAY,
-            filters: u32::MAX,
-        },
+        CollisionGroups2d::new(ONE_WAY, u32::MAX),
     ));
     world.spawn((
         Collider2d::Box {
@@ -463,10 +460,7 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
             Vec2::NEG_Y * 2.0,
             STEP,
             PhysicsQueryFilter2d {
-                groups: Some(CollisionGroups2d {
-                    memberships: 1,
-                    filters: 1,
-                }),
+                groups: Some(CollisionGroups2d::new(1, 1)),
                 ..Default::default()
             },
         )
@@ -494,10 +488,7 @@ fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, CollisionGroups2d
             half_extents: Vec2::new(half_width, 0.125),
         },
         Transform2d::from_xy(0.0, -0.125),
-        CollisionGroups2d {
-            memberships: ONE_WAY,
-            filters: u32::MAX,
-        },
+        CollisionGroups2d::new(ONE_WAY, u32::MAX),
     )
 }
 
@@ -1029,13 +1020,9 @@ fn one_way_compound_uses_each_box_top_for_landing_and_ground_probe() {
         half_extents: Vec2::new(2.0, 0.125),
     }))
     .unwrap();
-    app.world_mut().unwrap().spawn((
-        platforms,
-        CollisionGroups2d {
-            memberships: ONE_WAY,
-            filters: u32::MAX,
-        },
-    ));
+    app.world_mut()
+        .unwrap()
+        .spawn((platforms, CollisionGroups2d::new(ONE_WAY, u32::MAX)));
     app.step_fixed(STEP).unwrap();
     let character = PlatformerCharacter::new(
         CIRCLE,
@@ -1070,10 +1057,7 @@ fn ground_snap_reaches_a_lower_one_way_platform() {
     world.spawn((
         shape,
         Transform2d::from_xy(2.0, -0.7),
-        CollisionGroups2d {
-            memberships: ONE_WAY,
-            filters: u32::MAX,
-        },
+        CollisionGroups2d::new(ONE_WAY, u32::MAX),
     ));
     app.step_fixed(STEP).unwrap();
     let config = PlatformerConfig {

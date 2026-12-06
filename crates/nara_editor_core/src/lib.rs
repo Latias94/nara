@@ -21,10 +21,10 @@ pub use document::{
     PrefabFieldOverride,
 };
 pub use inspector::{
-    AccessState, AggregateState, BaselineDiff, EditorRegistry, EffectiveValue,
+    AccessState, AggregateState, BaselineDiff, EditorRegistry, EditorRegistryError, EffectiveValue,
     InspectorAccessReason, InspectorComponent, InspectorField, InspectorFieldAddress,
-    InspectorFieldSample, InspectorFieldState, InspectorModel, InspectorTargetState,
-    InspectorValue, PersistentSource,
+    InspectorFieldSample, InspectorFieldState, InspectorModel, InspectorPatch,
+    InspectorTargetState, InspectorValue, PersistentSource,
 };
 pub use models::{ConsoleModel, HierarchyModel, HierarchyRow, SelectionMode, SelectionState};
 #[cfg(any(unix, windows))]

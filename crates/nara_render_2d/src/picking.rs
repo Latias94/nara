@@ -2,21 +2,17 @@
 
 use nara_core::Vec2;
 use nara_ecs::{
-    Component, Entity, With, World,
+    Entity, With, World,
     bevy_ecs::{self, message::Message},
 };
 use nara_render_core::{ExtractedView, RenderViewId};
-use nara_render_data::RenderLayers;
+use nara_render_data::{Pickable2d, RenderLayers};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use crate::{
     camera::CameraLayers2d,
     sprite::{PainterOrder, Sprite},
 };
-
-/// Includes a sprite in point and pointer pick queries.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component)]
-pub struct Pickable2d;
 
 /// An orthographic pick through a single point on the 2D world plane.
 #[derive(Debug, Clone, Copy, PartialEq)]

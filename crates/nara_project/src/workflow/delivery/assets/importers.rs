@@ -12,7 +12,7 @@ use nara_asset::{
 };
 use nara_audio::register_audio_importer;
 use nara_core::Vec4;
-use nara_render_2d::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
+use nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 use nara_scene::animation::graph::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
 use nara_scene::animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
 
@@ -30,7 +30,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         NpakEntryKind::Material,
         |bytes, _| {
             let material =
-                SpriteMaterialAsset::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
+                SpriteMaterialData::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
             Ok((
                 material.to_cooked().to_vec(),
                 vec![AssetProductRef::primary(material.shader())],

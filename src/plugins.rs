@@ -13,12 +13,41 @@ impl PluginGroup for MinimalPlugins {
         #[cfg(feature = "scene-3d")]
         let plugins = plugins.add_default::<nara_scene::spatial::Spatial3dPlugin>();
         #[cfg(feature = "scene-cooked")]
-        let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
+        let plugins = plugins
+            .add_default::<nara_scene::ScenePlugin>()
+            .add_default::<BuiltinSceneSchemasPlugin>();
         #[cfg(feature = "runtime-input")]
         let plugins = plugins.add_default::<nara_input::InputPlugin>();
         #[cfg(feature = "replay")]
         let plugins = plugins.add_default::<nara_input::replay::FixedInputReplayPlugin>();
         plugins
+    }
+}
+
+#[cfg(feature = "scene-cooked")]
+#[derive(Default)]
+struct BuiltinSceneSchemasPlugin;
+
+#[cfg(feature = "scene-cooked")]
+impl nara_app::Plugin for BuiltinSceneSchemasPlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+            nara_app::PluginId::new("nara.scene.builtin-schemas"),
+            nara_app::PluginCategory::Core,
+        )
+        .requires_plugins(&[nara_scene::SCENE_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+        let registration = nara_render_data::register_render_data_schemas(app);
+        #[cfg(not(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui")))]
+        let registration = nara_scene::register_builtin_scene_component::<nara_scene::Tags>(app);
+        registration.map_err(|error| nara_app::PluginError::SetupFailed {
+            plugin: Self::declaration().id,
+            message: error.to_string(),
+        })
     }
 }
 

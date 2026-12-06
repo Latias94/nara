@@ -4,7 +4,7 @@ use nara::{
     input::InputSeatId,
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     render_wgpu::PostProcess2d,
-    render2d::camera::CameraShake2d,
+    render2d::camera::{CameraShake2d, CameraShake2dState},
     save::SaveError,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
@@ -221,10 +221,11 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
     }
 
     if !settings.shake {
-        for mut shake in world.query::<&mut CameraShake2d>().iter_mut(world) {
-            if shake.trauma != 0.0 {
-                shake.trauma = 0.0;
-            }
+        for (settings, mut state) in world
+            .query::<(&CameraShake2d, &mut CameraShake2dState)>()
+            .iter_mut(world)
+        {
+            state.clear(settings);
         }
     }
     if stop_rumble && let Some(mut messages) = world.get_resource_mut::<Messages<GamepadRumble>>() {

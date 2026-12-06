@@ -2,10 +2,10 @@ use std::{cmp::Reverse, sync::Arc};
 
 use crate::lighting::Unlit2d;
 use crate::material::{Material2dBinding, SamplerDescriptor};
-use crate::particles::ParticleEmitter2d;
+use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
 use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
 use crate::tilemap::{TileCell, TileCoord, TileIndex, TileRotation, TileSet, Tilemap};
-use crate::trail::Trail2d;
+use crate::trail::{Trail2d, Trail2dState};
 use nara_asset::{AssetStates, Assets, Handle};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{
@@ -40,8 +40,8 @@ pub(crate) struct SpriteSource {
     entity: Entity,
     sprite: Option<&'static Sprite>,
     tilemap: Option<&'static Tilemap>,
-    emitter: Option<&'static ParticleEmitter2d>,
-    trail: Option<&'static Trail2d>,
+    emitter: Option<(&'static ParticleEmitter2d, &'static ParticleEmitterState2d)>,
+    trail: Option<(&'static Trail2d, &'static Trail2dState)>,
     binding: Option<&'static Material2dBinding>,
     global: Option<&'static GlobalTransform2d>,
     visibility: Option<&'static InheritedVisibility>,
@@ -173,11 +173,11 @@ pub(crate) fn extract_sprites(
             layers: layers.copied().unwrap_or_default(),
             unlit,
         };
-        if let Some(emitter) = emitter {
-            extract_particles(scratch, entity, emitter, global, style);
+        if let Some((emitter, state)) = emitter {
+            extract_particles(scratch, entity, emitter, state, global, style);
         }
-        if let Some(trail) = trail {
-            extract_trail(scratch, entity, trail, global, style);
+        if let Some((trail, state)) = trail {
+            extract_trail(scratch, entity, trail, state, global, style);
         }
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
@@ -273,10 +273,11 @@ fn extract_particles(
     scratch: &mut ExtractedSpriteScratch,
     entity: Entity,
     emitter: &ParticleEmitter2d,
+    state: &ParticleEmitterState2d,
     global: &GlobalTransform2d,
     style: SourceStyle,
 ) {
-    let instances = emitter.render_instances(global);
+    let instances = state.render_instances(emitter, global);
     scratch.stats.extracted_sprites = scratch
         .stats
         .extracted_sprites
@@ -315,10 +316,11 @@ fn extract_trail(
     scratch: &mut ExtractedSpriteScratch,
     entity: Entity,
     trail: &Trail2d,
+    state: &Trail2dState,
     global: &GlobalTransform2d,
     style: SourceStyle,
 ) {
-    for [start, end] in trail.segments() {
+    for [start, end] in state.segments(trail) {
         scratch.sprites.push(ExtractedSprite {
             entity,
             layers: style.layers,

@@ -1,6 +1,10 @@
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
 
 use nara_core::{AssetId, vfs::AssetPath};
+use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
 /// The tooling metadata in `nara.toml`. Game settings are configured in Rust.
@@ -21,6 +25,13 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub editor: ProjectEditor,
     pub delivery: Option<ProjectDelivery>,
+    /// Human-readable names for individual bits, keyed by Schema bitmask registry name.
+    #[serde(
+        default,
+        deserialize_with = "bitmask_tables",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub bitmasks: BTreeMap<String, BitmaskLabels>,
     /// Project-wide settings keyed by plugin ID. Each plugin owns its table's schema.
     #[serde(
         default,
@@ -30,9 +41,137 @@ pub struct ProjectManifest {
     pub plugins: BTreeMap<String, toml::Table>,
 }
 
+/// Labels indexed by bit position in ascending order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmaskLabels(BTreeMap<u8, String>);
+
+impl BitmaskLabels {
+    pub fn iter(&self) -> impl Iterator<Item = (u8, &str)> {
+        self.0.iter().map(|(&bit, label)| (bit, label.as_str()))
+    }
+}
+
+impl serde::Serialize for BitmaskLabels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter().map(|(bit, label)| (bit.to_string(), label)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("bitmask registry {registry:?} labels bit {bit}, outside its schema width of {width} bits")]
+pub struct BitmaskLabelError {
+    pub registry: String,
+    pub bit: u8,
+    pub width: u8,
+}
+
+fn bitmask_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BitmaskLabels>, D::Error> {
+    let tables = BTreeMap::<String, BTreeMap<String, String>>::deserialize(deserializer)?;
+    let mut registries = BTreeMap::new();
+    for (registry, labels) in tables {
+        validate_bitmask_registry_name(&registry).map_err(|error| {
+            D::Error::custom(format!(
+                "invalid bitmask registry name {registry:?}: {error}"
+            ))
+        })?;
+        let mut used_labels = BTreeSet::new();
+        let mut indexed = BTreeMap::new();
+        for (index, label) in labels {
+            let bit = index
+                .parse::<u8>()
+                .ok()
+                .filter(|bit| *bit < 64 && bit.to_string() == index)
+                .ok_or_else(|| {
+                    D::Error::custom(format!(
+                        "bitmask {registry:?} index {index:?} must be a decimal bit position in 0..64"
+                    ))
+                })?;
+            if label.trim().is_empty() || label.chars().any(char::is_control) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} index {bit} needs a visible label"
+                )));
+            }
+            if !used_labels.insert(label.trim().to_owned()) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} repeats the label {label:?}"
+                )));
+            }
+            indexed.insert(bit, label);
+        }
+        registries.insert(registry, BitmaskLabels(indexed));
+    }
+    Ok(registries)
+}
+
 impl ProjectManifest {
     pub fn parse_toml(source: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(source)
+    }
+
+    /// Checks the labels against every use of their registry in an admitted schema catalog.
+    pub fn validate_bitmasks(&self, schemas: &[ComponentSchema]) -> Result<(), BitmaskLabelError> {
+        if !self.bitmasks.is_empty() {
+            for field in schemas.iter().flat_map(ComponentSchema::fields) {
+                self.validate_bitmask_shape(field.shape())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up the labels for a field and reports labels outside its declared width.
+    pub fn bitmask_labels(
+        &self,
+        registry: &str,
+        width: u8,
+    ) -> Result<Option<&BitmaskLabels>, BitmaskLabelError> {
+        let labels = self.bitmasks.get(registry);
+        if let Some(labels) = labels
+            && let Some((&bit, _)) = labels.0.range(width..).next()
+        {
+            return Err(BitmaskLabelError {
+                registry: registry.into(),
+                bit,
+                width,
+            });
+        }
+        Ok(labels)
+    }
+
+    fn validate_bitmask_shape(&self, shape: &ComponentValueShape) -> Result<(), BitmaskLabelError> {
+        use ComponentValueShape as Shape;
+
+        match shape {
+            Shape::Bitmask {
+                bits,
+                registry: Some(registry),
+            } => {
+                self.bitmask_labels(registry, *bits)?;
+            }
+            Shape::Record { members } => {
+                for member in members {
+                    self.validate_bitmask_shape(&member.shape)?;
+                }
+            }
+            Shape::Enum { variants } => {
+                for payload in variants
+                    .iter()
+                    .filter_map(|variant| variant.payload.as_ref())
+                {
+                    self.validate_bitmask_shape(payload)?;
+                }
+            }
+            Shape::List { item }
+            | Shape::Set { item }
+            | Shape::KeyedList { item, .. }
+            | Shape::Map { value: item }
+            | Shape::Optional { value: item } => {
+                self.validate_bitmask_shape(item)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -266,6 +405,98 @@ mod tests {
     use super::*;
 
     const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
+
+    #[test]
+    fn named_bitmasks_validate_indices_and_have_independent_label_namespaces() {
+        let source = format!(
+            "{PROJECT}[bitmasks.render_layers]\n63 = 'Actors'\n0 = 'Default'\n[bitmasks.collision_layers]\n31 = 'Actors'\n"
+        );
+        let manifest = ProjectManifest::parse_toml(&source).unwrap();
+        assert_eq!(
+            manifest.bitmasks["render_layers"]
+                .iter()
+                .collect::<Vec<_>>(),
+            [(0, "Default"), (63, "Actors")]
+        );
+        assert_eq!(
+            manifest.bitmasks["collision_layers"]
+                .iter()
+                .collect::<Vec<_>>(),
+            [(31, "Actors")]
+        );
+        assert!(
+            ProjectManifest::parse_toml(PROJECT)
+                .unwrap()
+                .bitmasks
+                .is_empty()
+        );
+
+        for (table, entries) in [
+            ("render_layers", "64 = 'Overflow'"),
+            ("render_layers", "-1 = 'Negative'"),
+            ("render_layers", "0 = 'Default'\n00 = 'Leading zero'"),
+            ("render_layers", "0 = 'Default'\n0 = 'Duplicate bit'"),
+            ("render_layers", "0 = 'Default'\n1 = 'Default'"),
+            ("render_layers", "0 = ' '"),
+        ] {
+            assert!(
+                ProjectManifest::parse_toml(&format!("{PROJECT}[bitmasks.{table}]\n{entries}\n"))
+                    .is_err(),
+                "{table}\n{entries}"
+            );
+        }
+    }
+
+    #[test]
+    fn bitmask_labels_use_the_width_of_nested_schema_fields() {
+        use nara_reflect::{
+            ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchemaCatalog,
+            ComponentSchemaVersion, ComponentTypeId,
+        };
+
+        let registry = "Player flags";
+        let source =
+            format!("{PROJECT}[bitmasks.'{registry}']\n7 = 'Sprint'\n8 = 'Out of range'\n");
+        let manifest = ProjectManifest::parse_toml(&source).unwrap();
+        let flags = |bits| {
+            ComponentSchemaCatalog::from_components([ComponentSchema::new(
+                ComponentTypeId::new("game.Player"),
+                "Player",
+                ComponentSchemaVersion::ONE,
+            )
+            .with_fields([ComponentFieldSchema::required(
+                ComponentFieldId::new("input"),
+                "Input",
+                ComponentFieldPath::from_fields(["input"]),
+                ComponentValueShape::record([(
+                    "flags".into(),
+                    ComponentValueShape::bitmask_with_registry(bits, registry),
+                )]),
+            )])])
+            .unwrap()
+        };
+        manifest.validate_bitmasks(flags(16).components()).unwrap();
+        let error = manifest
+            .validate_bitmasks(flags(8).components())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            BitmaskLabelError {
+                registry: registry.into(),
+                bit: 8,
+                width: 8
+            }
+        );
+        assert!(error.to_string().contains("Player flags"));
+        assert!(error.to_string().contains("bit 8"));
+        let too_long = "a".repeat(1024);
+        assert!(
+            ProjectManifest::parse_toml(&format!(
+                "{PROJECT}[bitmasks.'{too_long}']\n0 = 'Label'\n"
+            ))
+            .is_err()
+        );
+    }
 
     #[test]
     fn manifest_accepts_only_namespaced_plugin_configuration() {

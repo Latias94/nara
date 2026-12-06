@@ -1,4 +1,6 @@
-use crate::particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticlePlugin};
+use crate::particles::{
+    ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
+};
 use crate::sprite::{NineSlice, SpriteAnchor, SpriteScaleMode};
 
 use super::*;
@@ -258,8 +260,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
     let config = ParticleEmitterConfig {
         max_particles: 2,
         burst: 2,
-        size_over_life: [2.0; 2],
-        texture: Some(texture),
+        size_over_life: [2.0; 2].into(),
         alpha_mode: AlphaMode2d::Additive,
         layer: 3,
         sort_key: 8,
@@ -274,6 +275,10 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
             ChildOf(parent),
         ))
         .id();
+    world
+        .get_mut::<ParticleEmitterState2d>(emitter)
+        .unwrap()
+        .set_texture(Some(texture));
     let hidden_parent = world
         .spawn((Transform2d::default(), Visibility::Hidden))
         .id();

@@ -24,6 +24,7 @@ use nara_app::{
 };
 use nara_core::{Quat, Vec3, Vec4};
 use nara_physics::{PhysicsStep, install_collision_events};
+use nara_reflect::Schema;
 use nara_scene::{
     SpatialSet,
     spatial::{SpatialPropagation3d, Transform3d, propagate_spatial_3d, register_spatial_3d},
@@ -47,7 +48,8 @@ pub use dynamics::{
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
 pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
-    CollisionEvent, PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+    CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
+    SensorEvent,
 };
 pub use nara_scene::components::Sensor3d;
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
@@ -125,7 +127,61 @@ impl Plugin for Physics3dPlugin {
         let world = app.world_mut()?;
         register_spatial_3d(world);
         simulation::register_structural_edits(world);
-        Ok(())
+        register_schemas(app)
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        register_schemas(app)
+    }
+}
+
+macro_rules! physics_components {
+    ($visit:ident) => {
+        $visit!(
+            CollisionGroups3d,
+            PhysicsMaterial3d,
+            Damping3d,
+            GravityScale3d,
+            LockedAxes3d,
+            Ccd3d,
+            Dominance3d,
+            MassProperties3d,
+            Velocity3d,
+        )
+    };
+}
+
+/// Returns the built-in physics authoring catalog.
+pub fn builtin_physics3d_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    macro_rules! schemas {
+        ($($component:ty,)*) => { Ok(vec![$(<$component>::type_schema()?),*]) };
+    }
+    physics_components!(schemas)
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    #[cfg(not(feature = "scene-runtime"))]
+    use nara_reflect::RegisterSchema as _;
+
+    macro_rules! register {
+        ($($component:ty,)*) => {{ $(
+            #[cfg(feature = "scene-runtime")]
+            nara_scene::register_builtin_scene_component::<$component>(app).map_err(setup_error)?;
+            #[cfg(not(feature = "scene-runtime"))]
+            if nara_reflect::component_registry(app.world()).is_some() {
+                app.ensure_schema::<$component>().map_err(setup_error)?;
+            }
+        )* }};
+    }
+    physics_components!(register);
+    Ok(())
+}
+
+fn setup_error(error: impl std::fmt::Display) -> PluginError {
+    PluginError::SetupFailed {
+        plugin: PHYSICS_3D_PLUGIN_ID,
+        message: error.to_string(),
     }
 }
 

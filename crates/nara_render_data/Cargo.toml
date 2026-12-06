@@ -13,12 +13,14 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect.workspace = true
 nara_scene.workspace = true
+ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
+uuid.workspace = true
 
 [features]
 default = []
-authoring = ["nara_scene/authoring", "nara_asset/authoring"]
+authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authoring"]
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
 runtime = ["dep:nara_app", "nara_scene/runtime"]
 serde = [

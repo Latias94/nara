@@ -304,12 +304,9 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let other_window = world
         .spawn(Window::default().with_id(WindowId::new(2)))
         .id();
-    let shake = world
-        .spawn(CameraShake2d {
-            trauma: 0.8,
-            ..Default::default()
-        })
-        .id();
+    let mut shake_state = CameraShake2dState::default();
+    shake_state.add_trauma(0.8);
+    let shake = world.spawn((CameraShake2d::default(), shake_state)).id();
     let fade = Some(ScreenFade2d {
         color: Color::BLACK,
         alpha: 0.5,
@@ -370,7 +367,10 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let effects = world.resource::<PostProcess2d>();
     assert_eq!(effects.bloom, None);
     assert_eq!(effects.screen_fade, fade);
-    assert_eq!(world.get::<CameraShake2d>(shake).unwrap().trauma, 0.0);
+    assert_eq!(
+        world.get::<CameraShake2dState>(shake).unwrap().trauma(),
+        0.0
+    );
     assert!(
         rumble
             .read(world.resource::<Messages<GamepadRumble>>())

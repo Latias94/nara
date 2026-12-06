@@ -1,11 +1,18 @@
 use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::{
+    entity::{ComponentCloneCtx, SourceComponent},
     lifecycle::HookContext,
-    prelude::{Component, Query, ResMut},
+    prelude::{Component, Query, Res, ResMut},
     world::DeferredWorld,
 };
 use kira::Tween;
+use nara_app::tasks::{Task, block_on, io_pool};
+use nara_asset::{
+    AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+};
+use nara_core::AssetId;
+use nara_reflect::Schema;
 
 use crate::{
     AudioBusId, AudioError, AudioMixer, PlaybackState,
@@ -17,37 +24,57 @@ use super::{
     start_stream,
 };
 
-/// A bounded stream and its controls on the gameplay clock.
+/// Authored stream selection and controls on the gameplay clock.
 ///
-/// A newly attached stream applies `autoplay` once. Replacing `stream` with a different source
+/// A newly attached stream applies `autoplay` once. Selecting a different clip or live source
 /// applies `autoplay` again. The bus is selected at start. Call [`AudioStreamPlayback::play`]
 /// to play manually, restart the same source, or apply a different route. Volume, pitch, looping,
 /// and local pause update during playback.
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, Schema)]
+#[schema(
+    id = "nara.AudioStreamPlayer",
+    version = 1,
+    group = "Audio",
+    default,
+    authoring_initial
+)]
 #[require(AudioStreamPlayback)]
 #[component(on_remove = clear_playback)]
 pub struct AudioStreamPlayer {
-    pub stream: AudioStream,
+    /// Vorbis source resolved on demand by the streaming player.
+    #[schema(asset_demand = deferred)]
+    pub clip: Option<AssetId>,
     pub bus: AudioBusId,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 2.0))]
     pub volume: f32,
+    #[schema(range(min_inclusive = 0.25, max_inclusive = 4.0))]
     pub pitch: f32,
     pub looping: bool,
     pub paused: bool,
     pub autoplay: bool,
 }
 
-impl AudioStreamPlayer {
-    /// Creates an autoplaying, non-looping stream player on SFX.
-    #[must_use]
-    pub fn new(stream: AudioStream) -> Self {
+impl Default for AudioStreamPlayer {
+    fn default() -> Self {
         Self {
-            stream,
+            clip: None,
             bus: AudioBusId::SFX,
             volume: 1.0,
             pitch: 1.0,
             looping: false,
             paused: false,
             autoplay: true,
+        }
+    }
+}
+
+impl AudioStreamPlayer {
+    /// Creates an autoplaying player using a durable clip ID.
+    #[must_use]
+    pub fn new(clip: AssetId) -> Self {
+        Self {
+            clip: Some(clip),
+            ..Self::default()
         }
     }
 }
@@ -63,7 +90,10 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 /// Play and stop are applied on the next fixed update. The last request before the update wins.
 /// Change the player's `paused` field to hold or resume its current voice.
 #[derive(Component, Default)]
+#[component(clone_behavior = Custom(clone_stream_source))]
 pub struct AudioStreamPlayback {
+    stream: Option<AudioStream>,
+    asset: Option<StreamAsset>,
     source: Option<Arc<StreamSource>>,
     voice: Option<PlayerVoice>,
     request: Option<Request>,
@@ -71,7 +101,30 @@ pub struct AudioStreamPlayback {
     error: Option<AudioError>,
 }
 
+fn clone_stream_source(source: &SourceComponent, context: &mut ComponentCloneCtx) {
+    if let Some(stream) = source
+        .read::<AudioStreamPlayback>()
+        .and_then(|playback| playback.stream.clone())
+    {
+        context.write_target_component(AudioStreamPlayback::with_stream(stream));
+    }
+}
+
 impl AudioStreamPlayback {
+    /// Supplies an in-memory or file stream for a code-first player.
+    #[must_use]
+    pub fn with_stream(stream: AudioStream) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Overrides the authored clip until cleared. A new source applies autoplay again.
+    pub fn set_stream(&mut self, stream: Option<AudioStream>) {
+        self.stream = stream;
+    }
+
     /// Starts from the beginning using the player's current settings.
     pub fn play(&mut self) {
         self.request = Some(Request::Play);
@@ -112,13 +165,37 @@ impl AudioStreamPlayback {
         self.error = Some(error);
     }
 
-    fn update(&mut self, player: &AudioStreamPlayer, mixer: &mut AudioMixer) {
+    fn update(
+        &mut self,
+        player: &AudioStreamPlayer,
+        mixer: &mut AudioMixer,
+        assets: Option<(&RuntimeAssetSource, u64)>,
+    ) {
+        let stream = if let Some(stream) = self.stream.clone() {
+            self.asset = None;
+            stream
+        } else if let Some(clip) = player.clip {
+            let Some(stream) = self.resolve_asset(clip, assets) else {
+                return;
+            };
+            stream
+        } else {
+            let had_asset = self.asset.take().is_some();
+            let had_source = self.source.take().is_some();
+            if self.request == Some(Request::Stop) {
+                self.request = None;
+                self.reset(PlaybackState::Stopped);
+            } else if had_asset || had_source {
+                self.reset(PlaybackState::Idle);
+            }
+            return;
+        };
         let changed = self
             .source
             .as_ref()
-            .is_none_or(|source| !Arc::ptr_eq(source, &player.stream.source));
+            .is_none_or(|source| !Arc::ptr_eq(source, &stream.source));
         if changed {
-            self.source = Some(player.stream.source.clone());
+            self.source = Some(stream.source.clone());
             self.reset(PlaybackState::Idle);
         }
 
@@ -127,7 +204,7 @@ impl AudioStreamPlayback {
             self.reset(PlaybackState::Stopped);
         } else if request == Some(Request::Play) || (changed && player.autoplay) {
             self.reset(PlaybackState::Idle);
-            match PlayerVoice::start(player, mixer) {
+            match PlayerVoice::start(player, &stream, mixer) {
                 Ok(voice) => self.voice = Some(voice),
                 Err(error) => self.fail(error),
             }
@@ -143,6 +220,127 @@ impl AudioStreamPlayback {
                 self.reset(state);
             }
         }
+    }
+
+    fn resolve_asset(
+        &mut self,
+        clip: AssetId,
+        assets: Option<(&RuntimeAssetSource, u64)>,
+    ) -> Option<AudioStream> {
+        let Some((source, generation)) = assets else {
+            self.asset = None;
+            self.source = None;
+            self.reset(if self.request == Some(Request::Stop) {
+                PlaybackState::Stopped
+            } else {
+                PlaybackState::WaitingForClip
+            });
+            return None;
+        };
+        let key = (clip, generation);
+        if self.request == Some(Request::Stop) {
+            self.request = None;
+            self.asset = Some(StreamAsset {
+                key,
+                state: StreamAssetState::Stopped,
+            });
+            self.source = None;
+            self.reset(PlaybackState::Stopped);
+            return None;
+        }
+        if self.asset.as_ref().is_none_or(|asset| {
+            asset.key != key
+                || matches!(
+                    asset.state,
+                    StreamAssetState::Failed | StreamAssetState::Stopped
+                ) && self.request == Some(Request::Play)
+        }) {
+            self.asset = Some(StreamAsset {
+                key,
+                state: StreamAssetState::Loading(StreamRequest::new(source.clone(), clip)),
+            });
+            self.source = None;
+            self.reset(PlaybackState::WaitingForClip);
+        }
+        let asset = self.asset.as_mut()?;
+        if let StreamAssetState::Loading(request) = &mut asset.state
+            && request.task.as_ref().is_some_and(Task::is_finished)
+            && let Some(task) = request.task.take()
+        {
+            match block_on(task) {
+                Ok(stream) => asset.state = StreamAssetState::Ready(stream),
+                Err(error) => {
+                    asset.state = StreamAssetState::Failed;
+                    self.request = None;
+                    self.fail(error);
+                    return None;
+                }
+            }
+        }
+        match &asset.state {
+            StreamAssetState::Ready(stream) => Some(stream.clone()),
+            _ => None,
+        }
+    }
+}
+
+struct StreamAsset {
+    key: (AssetId, u64),
+    state: StreamAssetState,
+}
+
+enum StreamAssetState {
+    Loading(StreamRequest),
+    Ready(AudioStream),
+    Failed,
+    Stopped,
+}
+
+struct StreamRequest {
+    task: Option<Task<Result<AudioStream, AudioError>>>,
+    #[cfg(feature = "cooked")]
+    cancel: nara_asset::SegmentCancellation,
+}
+
+impl StreamRequest {
+    fn new(source: RuntimeAssetSource, clip: AssetId) -> Self {
+        #[cfg(feature = "cooked")]
+        let cancel = nara_asset::SegmentCancellation::default();
+        #[cfg(feature = "cooked")]
+        let request_cancel = cancel.clone();
+        let task = io_pool().spawn(async move {
+            let reference = AssetProductRef::primary(clip);
+            let backend = source.backend();
+            let payload = backend.read_resident(reference, Some(NpakEntryKind::Audio));
+            #[cfg(feature = "cooked")]
+            let payload = if matches!(payload, Err(nara_asset::AssetLoadError::NotResident { .. }))
+            {
+                source
+                    .request_product(reference, &request_cancel)
+                    .await
+                    .and_then(|()| backend.read_resident(reference, Some(NpakEntryKind::Audio)))
+            } else {
+                payload
+            };
+            let payload = payload.map_err(|error| AudioError::ClipLoadFailed(error.to_string()))?;
+            match payload.mode {
+                RuntimeAssetMode::Cooked => AudioStream::from_cooked(payload.bytes),
+                RuntimeAssetMode::Source => AudioStream::from_bytes(payload.bytes),
+            }
+            .map_err(AudioError::from)
+        });
+        Self {
+            task: Some(task),
+            #[cfg(feature = "cooked")]
+            cancel,
+        }
+    }
+}
+
+#[cfg(feature = "cooked")]
+impl Drop for StreamRequest {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -177,20 +375,24 @@ struct PlayerVoice {
 }
 
 impl PlayerVoice {
-    fn start(player: &AudioStreamPlayer, mixer: &mut AudioMixer) -> Result<Self, AudioError> {
+    fn start(
+        player: &AudioStreamPlayer,
+        stream: &AudioStream,
+        mixer: &mut AudioMixer,
+    ) -> Result<Self, AudioError> {
         let controls = Controls::from(player);
         let mut settings = AudioStreamSettings {
             volume: controls.volume,
             ..AudioStreamSettings::default()
         }
-        .resolve(player.stream.info)?
+        .resolve(stream.info)?
         .with_options(AudioStreamOptions {
             pitch: controls.pitch,
             paused: controls.paused,
         })?;
-        settings.loop_region = controls.looping.then_some(0..player.stream.info.frames);
+        settings.loop_region = controls.looping.then_some(0..stream.info.frames);
         let route = mixer.sound_bus(&player.bus)?;
-        let playback = start_stream(&player.stream, &player.bus, settings, |data| {
+        let playback = start_stream(stream, &player.bus, settings, |data| {
             route.play_gameplay(data)
         })?;
         Ok(Self { playback, controls })
@@ -225,8 +427,15 @@ impl PlayerVoice {
 pub(crate) fn update_stream_players(
     mut mixer: ResMut<AudioMixer>,
     mut players: Query<(&AudioStreamPlayer, &mut AudioStreamPlayback)>,
+    source: Option<Res<RuntimeAssetSource>>,
+    server: Option<Res<AssetServer>>,
 ) {
+    let assets = source.as_deref().zip(
+        server
+            .as_deref()
+            .map(AssetServer::runtime_source_generation),
+    );
     for (player, mut playback) in &mut players {
-        playback.update(player, &mut mixer);
+        playback.update(player, &mut mixer, assets);
     }
 }

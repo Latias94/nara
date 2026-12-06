@@ -1,27 +1,16 @@
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{
-    Component, In, Local, Query, Res, Without,
+    In, Local, Query, Res, Without,
     bevy_ecs::{entity::EntityHashSet, entity_disabling::Disabled, query::Allow},
 };
 use nara_render_core::{ViewDimension, view::AdditionalViews};
+use nara_render_data::ParallaxLayer2d;
 use nara_scene::spatial::{
     ChildOf, GlobalTransform2d, SpatialPropagation, Transform2d, propagate_spatial,
 };
 use nara_window::PrimaryWindowId;
 
 use super::Camera2d;
-
-/// Moves a visual layer with the first active 2D view of the primary window, in camera order.
-/// The camera's displayed world center is multiplied by `factor` and added to the layer's
-/// anchor. A factor of zero anchors the layer and one follows the camera on that axis.
-/// [`Camera2dPlugin`](super::Camera2dPlugin) publishes the translation before draw extraction.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Component)]
-#[require(Transform2d)]
-pub struct ParallaxLayer2d {
-    pub factor: Vec2,
-    /// Anchor in the layer's parent space, or in world space for a root.
-    pub offset: Vec2,
-}
 
 type Parents<'w, 's> =
     Query<'w, 's, (Option<&'static ChildOf>, Option<&'static GlobalTransform2d>), Allow<Disabled>>;
