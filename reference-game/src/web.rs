@@ -9,7 +9,7 @@ use nara::{
     prelude::{App, First, PluginError, RealTime, Resource, RuntimeAssetSource, Schema, World},
     save::{
         LoadedSave, LoadedSaveSlot, ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt,
-        SaveCommitRequest, SaveError, SaveLocation, SaveOperationId, SaveRevision, SaveSlotKey,
+        SaveCommitRequest, SaveError, SaveOperationId, SaveRevision, SaveSlotKey,
     },
     scene::{SceneAsset, SceneManager},
     tasks::io_pool,
@@ -199,7 +199,7 @@ fn apply_restored_saves(world: &mut World) -> SystemResult {
                     Ok(false) => None,
                     Err(error) => {
                         eprintln!("Night Relay could not restore {label}: {error}");
-                        Some(format!("{label} could not be loaded. Saving is unavailable for this session."))
+                        Some(format!("{label} could not be loaded ({error}). Saving is unavailable for this session."))
                     }
                 };
                 notice_changed = true;
@@ -242,14 +242,10 @@ fn apply_save(
             world
                 .resource_mut::<Campaign>()
                 .restore_web(store, snapshot);
+            super::menu::sync_title_progress(world);
         }
         SaveRole::Settings => {
-            super::settings::restore_web(world, store, after_timeout).map_err(|error| {
-                SaveError::Backend {
-                    location: SaveLocation::Slot("settings".into()),
-                    message: error.to_string(),
-                }
-            })?
+            super::settings::restore_web(world, store, after_timeout)?;
         }
     }
     Ok(ephemeral)

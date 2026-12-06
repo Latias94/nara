@@ -58,7 +58,7 @@ fn pointer_lock_handoff_preserves_drag_until_real_capture_loss() {
     let request = lock.request(false).unwrap();
     assert_eq!(lock.pending(), Some(request));
     assert_eq!(lock.capture_lost(token, false, false), None);
-    lock.lock_changed(true);
+    assert_eq!(lock.lock_changed(true, Some(token)), (None, false));
     assert_eq!(lock.capture_lost(token, false, true), None);
     assert_eq!(lock.settled(request, true), None);
     assert_eq!(
@@ -103,17 +103,62 @@ fn late_pointer_lock_respects_release_and_ignores_stale_completions() {
     let mut lock = PointerLockState::default();
     let old = lock.request(false).unwrap();
     lock.release();
-    assert!(!lock.should_release(false)); // Another element may own the document lock.
-    lock.lock_changed(true);
-    assert!(lock.should_release(true));
+    assert!(!lock.begin_unlock(false)); // Another element may own the document lock.
+    assert_eq!(lock.lock_changed(true, None), (None, false));
+    assert!(lock.begin_unlock(true));
+    assert_eq!(lock.lock_changed(false, None), (None, false));
     let fresh = lock.request(false).unwrap();
     assert_ne!(old, fresh);
     assert_eq!(lock.settled(old, true), None);
     assert_eq!(lock.pending(), Some(fresh));
     lock.release();
     assert_eq!(lock.settled(fresh, true), None);
-    assert!(lock.should_release(true));
-    assert!(!lock.should_release(false));
+    assert!(lock.begin_unlock(true));
+    assert!(!lock.begin_unlock(false));
+}
+
+#[test]
+fn pointer_unlock_cancels_the_handed_off_capture_and_allows_a_fresh_click() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    let token = app.window_input_state(window).lifecycle.capture().unwrap();
+    let mut lock = PointerLockState::default();
+    lock.request(false).unwrap();
+    assert_eq!(lock.lock_changed(true, Some(token)), (None, false));
+    assert_eq!(lock.capture_lost(token, false, false), None);
+    let (lost, relock) = lock.lock_changed(false, Some(token));
+    assert!(!relock); // Escape leaves the canvas unlocked.
+    app.cancel_pointer_lock_capture(window, lost.unwrap())
+        .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert!(app.window_input_state(window).mouse.is_none());
+    assert!(
+        !app.runtime
+            .world()
+            .resource::<ButtonInput<MouseButton>>()
+            .pressed(MouseButton::Left)
+    );
+
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
+        .unwrap();
+    app.cancel_pointer_lock_capture(window, token).unwrap();
+    assert!(app.window_input_state(window).mouse.is_some());
+    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Released)
+        .unwrap();
+    assert!(app.window_input_state(window).mouse.is_none());
 }
 
 #[test]

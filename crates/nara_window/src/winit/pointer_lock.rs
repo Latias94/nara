@@ -6,13 +6,16 @@ pub(super) struct PointerLockState {
     requested: bool,
     next_request: u64,
     pending: Option<u64>,
+    pending_unlock: bool,
+    was_locked: bool,
     deferred_loss: Option<PointerCaptureToken>,
 }
 
 impl PointerLockState {
     pub(super) fn request(&mut self, owned: bool) -> Option<u64> {
         self.requested = true;
-        if owned || self.pending.is_some() {
+        self.was_locked |= owned;
+        if owned || self.pending_unlock || self.pending.is_some() {
             return None;
         }
         self.next_request += 1;
@@ -29,15 +32,32 @@ impl PointerLockState {
     }
 
     /// A late acquisition must respect the latest intent, even after a release request.
-    pub(super) fn should_release(&self, owned: bool) -> bool {
-        owned && !self.requested
+    pub(super) fn begin_unlock(&mut self, owned: bool) -> bool {
+        if !owned || self.requested || self.pending_unlock {
+            return false;
+        }
+        self.was_locked = true;
+        self.pending_unlock = true;
+        true
     }
 
-    pub(super) fn lock_changed(&mut self, owned: bool) {
+    pub(super) fn unlock_failed(&mut self) {
+        self.pending_unlock = false;
+    }
+
+    pub(super) fn lock_changed(
+        &mut self,
+        owned: bool,
+        capture: Option<PointerCaptureToken>,
+    ) -> (Option<PointerCaptureToken>, bool) {
+        let was_locked = std::mem::replace(&mut self.was_locked, owned);
         if owned {
             self.pending = None;
             self.deferred_loss = None;
+            return (None, false);
         }
+        let relock = std::mem::take(&mut self.pending_unlock) && self.requested;
+        (capture.filter(|_| was_locked), relock)
     }
 
     pub(super) fn settled(&mut self, request: u64, acquired: bool) -> Option<PointerCaptureToken> {
@@ -59,7 +79,8 @@ impl PointerLockState {
             self.deferred_loss = None;
             return Some(token);
         }
-        if owned {
+        self.was_locked |= owned;
+        if self.was_locked {
             return None;
         }
         if self.pending.is_some() {

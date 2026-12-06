@@ -49,14 +49,14 @@ pub(super) fn stage(
     project: &Path,
     staging: &Path,
     package: &str,
-    size_flag: &str,
+    opt_level: Option<&str>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<StagedWasm, DeliveryError> {
     let wasm = staging.join(GAME_WASM);
     let optimizer = find_optimizer(env::var_os(OPTIMIZER_ENV))?;
     if let Some(executable) = &optimizer {
-        optimize(project, &wasm, executable, size_flag, stop, emit)?;
+        optimize(project, &wasm, executable, opt_level, stop, emit)?;
     } else {
         emit(BuildEvent::Diagnostic {
             package_id: package.to_owned(),
@@ -109,7 +109,7 @@ fn optimize(
     project: &Path,
     wasm: &Path,
     executable: &Path,
-    size_flag: &str,
+    opt_level: Option<&str>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<(), DeliveryError> {
@@ -118,6 +118,7 @@ fn optimize(
         .ok_or_else(|| io::Error::other("Wasm output has no parent"))?;
     let temporary = tempfile::tempdir_in(parent)?;
     let optimized = temporary.path().join(GAME_WASM);
+    let size_flag = if opt_level == Some("z") { "-Oz" } else { "-Os" };
     let arguments = [
         wasm.as_os_str().into(),
         "-o".into(),

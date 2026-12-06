@@ -176,6 +176,12 @@ pub fn build_interruptible(
     emit: impl FnMut(BuildEvent),
 ) -> Result<PathBuf, BuildError> {
     build_interruptible_in_profile(request, None, &[], trust, stop, emit)
+        .map(|artifact| artifact.executable)
+}
+
+pub(crate) struct BuildArtifact {
+    pub(crate) executable: PathBuf,
+    pub(crate) opt_level: Option<String>,
 }
 
 pub(crate) fn build_interruptible_in_profile(
@@ -185,7 +191,7 @@ pub(crate) fn build_interruptible_in_profile(
     trust: ProjectTrust,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
-) -> Result<PathBuf, BuildError> {
+) -> Result<BuildArtifact, BuildError> {
     if trust != ProjectTrust::Trusted {
         return Err(BuildError::UntrustedProject);
     }
@@ -252,13 +258,17 @@ pub(crate) fn build_interruptible_in_profile(
     if interrupted {
         return Err(BuildError::Interrupted);
     }
+    let opt_level = messages.opt_level.take();
     let executable = messages.finish(status)?;
     if let Some(artifacts) = artifact_directory
         && !executable.canonicalize()?.starts_with(artifacts)
     {
         return Err(BuildError::ArtifactOutsideDirectory(executable));
     }
-    Ok(executable)
+    Ok(BuildArtifact {
+        executable,
+        opt_level,
+    })
 }
 
 fn cargo_build_directory(
@@ -314,6 +324,7 @@ enum CargoMessage {
         manifest_path: PathBuf,
         target: CargoTarget,
         executable: Option<PathBuf>,
+        profile: Option<CargoArtifactProfile>,
     },
     CompilerMessage {
         package_id: String,
@@ -332,10 +343,16 @@ struct CargoTarget {
     kind: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct CargoArtifactProfile {
+    opt_level: String,
+}
+
 struct BuildMessages<'selection> {
     manifest: &'selection Path,
     binary: &'selection str,
     executable: Option<PathBuf>,
+    opt_level: Option<String>,
     ambiguous: bool,
     successful: bool,
 }
@@ -346,6 +363,7 @@ impl<'selection> BuildMessages<'selection> {
             manifest,
             binary,
             executable: None,
+            opt_level: None,
             ambiguous: false,
             successful: false,
         }
@@ -361,6 +379,7 @@ impl<'selection> BuildMessages<'selection> {
                 manifest_path,
                 target,
                 executable: Some(executable),
+                profile,
             }) if target.name == self.binary
                 && target.kind.iter().any(|kind| kind == "bin")
                 && fs::canonicalize(&manifest_path).is_ok_and(|path| path == self.manifest) =>
@@ -369,6 +388,7 @@ impl<'selection> BuildMessages<'selection> {
                     self.ambiguous |= *previous != executable;
                 } else {
                     self.executable = Some(executable);
+                    self.opt_level = profile.map(|profile| profile.opt_level);
                 }
             }
             Ok(CargoMessage::CompilerMessage {

@@ -1,3 +1,5 @@
+#[cfg(any(test, target_arch = "wasm32"))]
+use nara::save::{SaveCommitReceipt, SaveOperationId};
 use nara::{
     audio::AudioBusId,
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
@@ -89,36 +91,121 @@ struct SettingsStorage {
     saved: Settings,
     applied: Option<Settings>,
     #[cfg(target_arch = "wasm32")]
-    pending: Option<PendingSettings>,
+    web: WebSettingsSave,
     #[cfg(target_arch = "wasm32")]
     error: Option<String>,
-    #[cfg(target_arch = "wasm32")]
-    merge_base: Option<Settings>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 struct PendingSettings {
-    operation_id: nara::save::SaveOperationId,
+    operation_id: SaveOperationId,
     snapshot: Settings,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct WebSettingsSave {
+    intent: Option<Settings>,
+    pending: Option<PendingSettings>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WebSettingsSave {
+    fn request(&mut self, edited: Settings, saved: &Settings) {
+        if self.intent.is_some() || &edited != saved {
+            self.intent = Some(edited);
+        }
+    }
+
+    fn submit(
+        &mut self,
+        write: impl FnOnce(&Settings) -> Result<SaveOperationId, SaveError>,
+    ) -> Result<(), SaveError> {
+        if self.pending.is_none()
+            && let Some(snapshot) = &self.intent
+        {
+            self.pending = Some(PendingSettings {
+                operation_id: write(snapshot)?,
+                snapshot: snapshot.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn confirm(&mut self, saved: &mut Settings, receipt: SaveCommitReceipt) -> bool {
+        if !acknowledge(saved, &mut self.pending, receipt) {
+            return false;
+        }
+        if self.intent.as_ref() == Some(saved) {
+            self.intent = None;
+        }
+        true
+    }
+
+    fn rebase(&mut self, live: &mut Settings, saved: &mut Settings, latest: Settings) {
+        if let Some(intent) = &mut self.intent {
+            let mut rebased = intent.clone();
+            merge_web_edits(&mut rebased, saved, &latest);
+            // Preserve edits made in the UI after the last explicit save.
+            merge_web_edits(live, intent, &rebased);
+            *intent = rebased;
+        } else {
+            merge_web_edits(live, saved, &latest);
+        }
+        self.pending = None;
+        *saved = latest;
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn acknowledge(
     saved: &mut Settings,
     pending: &mut Option<PendingSettings>,
-    receipt: nara::save::SaveCommitReceipt,
-) {
-    if pending
-        .as_ref()
-        .is_some_and(|pending| pending.operation_id == receipt.operation_id)
-        && let Some(confirmed) = pending.take()
-    {
-        *saved = confirmed.snapshot;
+    receipt: SaveCommitReceipt,
+) -> bool {
+    let Some(confirmed) = pending.take_if(|pending| pending.operation_id == receipt.operation_id)
+    else {
+        return false;
+    };
+    *saved = confirmed.snapshot;
+    true
+}
+
+fn load_settings(store: &GameSaveStore) -> Result<Settings, SaveError> {
+    match store.load_with_backup::<SettingsSnapshot>(SAVE_SLOT) {
+        Ok(loaded) => {
+            if loaded.recovered {
+                eprintln!("Night Relay recovered settings from its backup save");
+            }
+            Ok(loaded.value.into_settings())
+        }
+        Err(SaveError::NotFound(_)) => Ok(Settings::default()),
+        Err(error) => Err(error),
     }
 }
 
 pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> SystemResult {
-    install_with_edits(world, store, |settings| settings.clone())
+    let (store, saved) = match store {
+        Some(store) => match load_settings(&store) {
+            Ok(saved) => (Some(store), saved),
+            Err(error) => {
+                eprintln!("Night Relay could not load settings: {error}");
+                (None, Settings::default())
+            }
+        },
+        None => (None, Settings::default()),
+    };
+    world.insert_resource(saved.clone());
+    world.insert_resource(SettingsStorage {
+        store,
+        saved,
+        applied: None,
+        #[cfg(target_arch = "wasm32")]
+        web: WebSettingsSave::default(),
+        #[cfg(target_arch = "wasm32")]
+        error: None,
+    });
+    apply(world)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -126,53 +213,28 @@ pub(super) fn restore_web(
     world: &mut World,
     store: GameSaveStore,
     after_timeout: bool,
-) -> SystemResult {
-    let edited = after_timeout.then(|| world.resource::<Settings>().clone());
-    install_with_edits(world, Some(store), |saved| {
-        if let Some(mut edited) = edited {
-            merge_web_edits(&mut edited, &Settings::default(), saved);
-            edited
-        } else {
-            saved.clone()
+) -> Result<(), SaveError> {
+    let latest = load_settings(&store)?;
+    let mut live = world.resource::<Settings>().clone();
+    {
+        let storage = &mut *world.resource_mut::<SettingsStorage>();
+        if !after_timeout {
+            live.clone_from(&storage.saved);
         }
-    })
-}
-
-fn install_with_edits(
-    world: &mut World,
-    store: Option<GameSaveStore>,
-    edit: impl FnOnce(&Settings) -> Settings,
-) -> SystemResult {
-    let mut settings = Settings::default();
-    if let Some(store) = &store {
-        match store.load_with_backup::<SettingsSnapshot>(SAVE_SLOT) {
-            Ok(loaded) => {
-                if loaded.recovered {
-                    eprintln!("Night Relay recovered settings from its backup save");
-                }
-                settings = loaded.value.into_settings();
-            }
-            Err(SaveError::NotFound(_)) => {}
-            Err(error) => eprintln!("Night Relay could not load settings: {error}"),
-        }
+        storage.web.rebase(&mut live, &mut storage.saved, latest);
     }
-    let edited = edit(&settings);
-    world.insert_resource(SettingsStorage {
-        store,
-        saved: settings,
-        applied: None,
-        #[cfg(target_arch = "wasm32")]
-        pending: None,
-        #[cfg(target_arch = "wasm32")]
-        error: None,
-        #[cfg(target_arch = "wasm32")]
-        merge_base: None,
-    });
-    world.insert_resource(edited);
-    apply(world)
+    world.insert_resource(live);
+    apply(world).map_err(|error| SaveError::Backend {
+        location: nara::save::SaveLocation::Slot(SAVE_SLOT.into()),
+        message: error.to_string(),
+    })?;
+    let mut storage = world.resource_mut::<SettingsStorage>();
+    storage.submit(&store);
+    storage.store = Some(store);
+    Ok(())
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 fn merge_web_edits(edited: &mut Settings, baseline: &Settings, latest: &Settings) {
     macro_rules! merge {
         ($($field:ident),+ $(,)?) => {
@@ -298,46 +360,56 @@ pub(super) fn save(world: &mut World) -> SystemResult {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl SettingsStorage {
+    fn confirm(&mut self, store: &GameSaveStore) -> bool {
+        let receipt = self
+            .web
+            .pending
+            .as_ref()
+            .and_then(|pending| store.receipt(pending.operation_id));
+        receipt.is_some_and(|receipt| self.web.confirm(&mut self.saved, receipt))
+    }
+
+    fn submit(&mut self, store: &GameSaveStore) {
+        self.error = self
+            .web
+            .submit(|snapshot| store.save(SAVE_SLOT, &SettingsSnapshot::from(snapshot)))
+            .err()
+            .map(|error| error.to_string());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) fn save(world: &mut World) -> SystemResult {
-    poll_save(world);
     let mut edited = world.resource::<Settings>().clone();
-    let mut storage = world.resource_mut::<SettingsStorage>();
-    let Some(store) = storage.store.clone() else {
+    let storage = &mut *world.resource_mut::<SettingsStorage>();
+    let store = storage.store.clone();
+    if let Some(store) = &store {
+        storage.confirm(store);
+    }
+    edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
+    storage.web.request(edited.clone(), &storage.saved);
+    let Some(store) = store else {
         return Ok(());
     };
-    let conflict = match store.take_conflict::<SettingsSnapshot>() {
-        Ok(conflict) => conflict,
+    match store.take_conflict::<SettingsSnapshot>() {
+        Ok(Some(conflict)) => {
+            let latest = conflict
+                .value
+                .map_or_else(Settings::default, SettingsSnapshot::into_settings);
+            storage.web.rebase(&mut edited, &mut storage.saved, latest);
+        }
+        Ok(None) => {}
         Err(error) => {
             storage.error = Some(error.to_string());
             return Ok(());
         }
-    };
-    let rebased = conflict.is_some();
-    if let Some(latest) = conflict {
-        let latest = latest
-            .value
-            .map_or_else(Settings::default, SettingsSnapshot::into_settings);
-        let baseline = storage.merge_base.as_ref().unwrap_or(&storage.saved);
-        merge_web_edits(&mut edited, baseline, &latest);
-        storage.merge_base = Some(latest);
-        storage.pending = None;
     }
-    edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
-    let result = if storage.pending.is_some() {
-        store.retry()
-    } else if rebased || storage.merge_base.is_some() || edited != storage.saved {
-        store
-            .save(SAVE_SLOT, &SettingsSnapshot::from(&edited))
-            .map(|operation_id| {
-                storage.pending = Some(PendingSettings {
-                    operation_id,
-                    snapshot: edited.clone(),
-                });
-            })
+    if storage.web.pending.is_some() {
+        storage.error = store.retry().err().map(|error| error.to_string());
     } else {
-        Ok(())
-    };
-    storage.error = result.err().map(|error| error.to_string());
+        storage.submit(&store);
+    }
     world.insert_resource(edited);
     Ok(())
 }
@@ -346,20 +418,155 @@ pub(super) fn save(world: &mut World) -> SystemResult {
 pub(super) fn poll_save(world: &mut World) -> Option<String> {
     let mut storage = world.get_resource_mut::<SettingsStorage>()?;
     let store = storage.store.clone()?;
-    if let Some(receipt) = storage
-        .pending
-        .as_ref()
-        .and_then(|pending| store.receipt(pending.operation_id))
-    {
-        let storage = &mut *storage;
-        acknowledge(&mut storage.saved, &mut storage.pending, receipt);
-        storage.merge_base = None;
+    if storage.confirm(&store) {
+        storage.submit(&store);
     }
     match storage.error.clone().or_else(|| store.error()) {
         Some(error) => Some(format!(
             "Settings unsaved ({error}). Select Back in Settings to retry."
         )),
-        None if storage.pending.is_some() => Some("Saving settings...".into()),
+        None if storage.web.intent.is_some() => Some("Saving settings...".into()),
         None => None,
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod persistence_tests {
+    use std::time::Duration;
+
+    use nara::{
+        prelude::{Component, Schema},
+        save::{SaveBackend, SaveSlotKey, SaveStore},
+        tasks::block_on,
+    };
+
+    use super::*;
+    use crate::desktop::web_save_startup::InitialSave;
+
+    fn submit_to_store(
+        queue: &mut WebSettingsSave,
+        store: &GameSaveStore,
+    ) -> Option<SaveCommitReceipt> {
+        let mut receipt = None;
+        queue
+            .submit(|snapshot| {
+                let committed = store.save(SAVE_SLOT, &SettingsSnapshot::from(snapshot))?;
+                receipt = Some(committed);
+                Ok(committed.operation_id)
+            })
+            .unwrap();
+        receipt
+    }
+
+    #[test]
+    fn back_save_waits_for_late_recovery_and_keeps_unsaved_edits_live() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SaveStore::in_dir(directory.path());
+        let stored = Settings {
+            master: 0.5,
+            callsign: "RELAY".into(),
+            ..Settings::default()
+        };
+        let baseline = store
+            .save(SAVE_SLOT, &SettingsSnapshot::from(&stored))
+            .unwrap();
+
+        let mut startup = InitialSave::Loading;
+        let mut queue = WebSettingsSave::default();
+        let mut saved = Settings::default();
+        let mut live = saved.clone();
+        let deadline = Duration::from_secs(5);
+        assert!(startup.take(deadline).is_none());
+        assert!(!startup.blocks_input());
+        live.muted = true;
+        queue.request(live.clone(), &saved); // Back in Settings while IndexedDB is loading.
+        live.set_callsign("PILOT TWO");
+        startup.complete(load_settings(&store));
+        let (result, after_timeout) = startup.take(deadline * 2).unwrap();
+        assert!(after_timeout);
+        queue.rebase(&mut live, &mut saved, result.unwrap());
+        let receipt = submit_to_store(&mut queue, &store).unwrap();
+        let expected = Settings {
+            muted: true,
+            ..stored
+        };
+        assert_eq!(receipt.revision.incarnation, baseline.revision.incarnation);
+        assert_eq!(receipt.revision.revision, baseline.revision.revision + 1);
+        assert_eq!(load_settings(&store).unwrap(), expected);
+        assert_eq!(
+            live,
+            Settings {
+                callsign: "PILOT TWO".into(),
+                ..expected.clone()
+            }
+        );
+        assert!(queue.confirm(&mut saved, receipt));
+        assert_eq!(saved, expected);
+        assert!(submit_to_store(&mut queue, &store).is_none());
+    }
+
+    #[test]
+    fn second_back_save_is_submitted_after_the_first_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SaveStore::in_dir(directory.path());
+        let mut queue = WebSettingsSave::default();
+        let mut saved = Settings::default();
+        let first_edit = Settings {
+            master: 0.25,
+            ..Settings::default()
+        };
+        queue.request(first_edit.clone(), &saved);
+        let first = submit_to_store(&mut queue, &store).unwrap();
+
+        // Back can save a revert to the original value while the first edit is in flight.
+        queue.request(Settings::default(), &saved);
+        assert!(submit_to_store(&mut queue, &store).is_none());
+        assert_eq!(load_settings(&store).unwrap(), first_edit);
+        assert!(queue.confirm(&mut saved, first));
+        let second = submit_to_store(&mut queue, &store).unwrap();
+        assert_ne!(second.operation_id, first.operation_id);
+        assert_eq!(second.revision.revision, first.revision.revision + 1);
+        assert_eq!(load_settings(&store).unwrap(), Settings::default());
+        assert!(!queue.confirm(&mut saved, first));
+        assert_eq!(saved, first_edit);
+        assert!(queue.confirm(&mut saved, second));
+        assert_eq!(saved, Settings::default());
+        assert!(submit_to_store(&mut queue, &store).is_none());
+    }
+
+    #[derive(Component, Schema)]
+    #[schema(id = "night-relay.SettingsSnapshot", version = 2)]
+    struct NewerSettings {
+        master: f32,
+    }
+
+    #[test]
+    fn editing_settings_cannot_overwrite_a_newer_schema_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SaveStore::in_dir(directory.path());
+        let key = SaveSlotKey::new(SAVE_SLOT).unwrap();
+        store
+            .save(SAVE_SLOT, &NewerSettings { master: 0.75 })
+            .unwrap();
+        let original = block_on(store.backend().load_slot(&key)).unwrap().unwrap();
+        assert!(matches!(
+            original.decode::<SettingsSnapshot>(),
+            Err(SaveError::SchemaVersionMismatch {
+                expected: 1,
+                found: 2
+            })
+        ));
+
+        let mut world = World::new();
+        install(&mut world, Some(store)).unwrap();
+        world.resource_mut::<Settings>().master = 0.25;
+        save(&mut world).unwrap();
+
+        let observer = SaveStore::in_dir(directory.path());
+        let after = block_on(observer.backend().load_slot(&key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.revision, original.revision);
+        assert_eq!(after.primary(), original.primary());
     }
 }

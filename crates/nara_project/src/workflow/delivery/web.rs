@@ -24,51 +24,18 @@ mod wasm;
 
 const WASM_PROFILE: &str = "wasm-release";
 
-#[derive(Debug, PartialEq, Eq)]
-struct WebBuildProfile {
-    cargo_profile: Option<&'static str>,
-    size_flag: &'static str,
-}
-
-impl WebBuildProfile {
-    fn from_manifest(manifest: &toml::Value, opt_level_override: Option<&OsStr>) -> Self {
-        let profiles = manifest.get("profile");
-        let custom = profiles.and_then(|profiles| profiles.get(WASM_PROFILE));
-        let cargo_profile = custom.map(|_| WASM_PROFILE);
-        let mut profile = custom.or_else(|| profiles.and_then(|profiles| profiles.get("release")));
-        let mut visited = BTreeSet::new();
-        let mut opt_level = None;
-        while let Some(current) = profile {
-            if let Some(level) = current.get("opt-level") {
-                opt_level = level.as_str();
-                break;
-            }
-            let Some(parent) = current.get("inherits").and_then(toml::Value::as_str) else {
-                break;
-            };
-            if !visited.insert(parent) {
-                break;
-            }
-            profile = profiles.and_then(|profiles| profiles.get(parent));
-        }
-        let size_flag =
-            if opt_level_override.or_else(|| opt_level.map(OsStr::new)) == Some(OsStr::new("z")) {
-                "-Oz"
-            } else {
-                "-Os"
-            };
-        Self {
-            cargo_profile,
-            size_flag,
-        }
-    }
+fn web_cargo_profile(manifest: &toml::Value) -> Option<&'static str> {
+    manifest
+        .get("profile")?
+        .get(WASM_PROFILE)
+        .map(|_| WASM_PROFILE)
 }
 
 fn build_profile(
     request: &BuildRequest<'_>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
-) -> Result<WebBuildProfile, DeliveryError> {
+) -> Result<Option<&'static str>, DeliveryError> {
     #[derive(serde::Deserialize)]
     struct Workspace {
         workspace_root: PathBuf,
@@ -101,17 +68,8 @@ fn build_profile(
                 format!("{}: {error}", manifest_path.display()),
             )
         })?;
-    let override_key = if manifest
-        .get("profile")
-        .and_then(|profiles| profiles.get(WASM_PROFILE))
-        .is_some()
-    {
-        "CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL"
-    } else {
-        "CARGO_PROFILE_RELEASE_OPT_LEVEL"
-    };
-    let profile = WebBuildProfile::from_manifest(&manifest, env::var_os(override_key).as_deref());
-    if profile.cargo_profile.is_none() {
+    let profile = web_cargo_profile(&manifest);
+    if profile.is_none() {
         emit(BuildEvent::Diagnostic {
             package_id: request.package.to_owned(),
             diagnostic: BuildDiagnostic {
@@ -177,15 +135,16 @@ pub(super) fn stage(
 ) -> Result<wasm::StagedWasm, DeliveryError> {
     let project = request.project_dir;
     let profile = build_profile(request, stop, emit)?;
-    let executable = build_interruptible_in_profile(
+    let artifact = build_interruptible_in_profile(
         request,
-        profile.cargo_profile,
+        profile,
         // Keep the feature metadata for wasm-bindgen when the profile strips symbols.
         &["-Clink-arg=--keep-section=target_features"],
         trust,
         &mut *stop,
         &mut *emit,
     )?;
+    let executable = artifact.executable;
     if executable.extension() != Some(OsStr::new("wasm")) {
         return Err(DeliveryError::InvalidWasmArtifact(executable));
     }
@@ -213,7 +172,7 @@ pub(super) fn stage(
         project,
         staging,
         request.package,
-        profile.size_flag,
+        artifact.opt_level.as_deref(),
         stop,
         emit,
     )
@@ -513,39 +472,7 @@ mod tests {
         );
         let manifest =
             toml::from_str(starter.split("[profile.wasm-release]").next().unwrap()).unwrap();
-        assert_eq!(
-            WebBuildProfile::from_manifest(&manifest, None),
-            WebBuildProfile {
-                cargo_profile: None,
-                size_flag: "-Os"
-            }
-        );
-    }
-
-    #[test]
-    fn wasm_opt_size_flag_follows_the_manifest_and_explicit_override() {
-        let manifest =
-            toml::from_str("[profile.wasm-release]\ninherits = 'release'\nopt-level = 'z'\n")
-                .unwrap();
-        assert_eq!(
-            WebBuildProfile::from_manifest(&manifest, None),
-            WebBuildProfile {
-                cargo_profile: Some(WASM_PROFILE),
-                size_flag: "-Oz"
-            }
-        );
-        assert_eq!(
-            WebBuildProfile::from_manifest(&manifest, Some(OsStr::new("s"))).size_flag,
-            "-Os"
-        );
-        let manifest = toml::from_str(
-            "[profile.release]\nopt-level = 'z'\n[profile.wasm-release]\ninherits = 'release'\n",
-        )
-        .unwrap();
-        assert_eq!(
-            WebBuildProfile::from_manifest(&manifest, None).size_flag,
-            "-Oz"
-        );
+        assert_eq!(web_cargo_profile(&manifest), None);
     }
 
     #[test]

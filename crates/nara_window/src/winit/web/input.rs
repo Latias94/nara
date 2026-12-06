@@ -29,7 +29,7 @@ use crate::{ImeCompositionToken, ImeFocusToken, PointerCaptureToken, winit::conv
 #[derive(Debug)]
 pub(in crate::winit) enum WebInput {
     Focus(bool),
-    PointerLockChanged,
+    PointerLockChanged(Option<PointerCaptureToken>),
     Key {
         key: PhysicalKey,
         state: ElementState,
@@ -54,7 +54,10 @@ impl WinitApp {
             WebInput::Focus(focused) if self.is_window_focused(id) != focused => {
                 self.apply_focus_driver_event(id, focused)?;
             }
-            WebInput::PointerLockChanged => {
+            WebInput::PointerLockChanged(lost_capture) => {
+                if let Some(token) = lost_capture {
+                    self.cancel_pointer_lock_capture(id, token)?;
+                }
                 self.sync_cursor_grab_feedback()?;
             }
             WebInput::Key {
@@ -102,6 +105,7 @@ struct InputSender {
 struct PointerLock {
     document: Document,
     canvas: HtmlCanvasElement,
+    capture: Rc<Cell<Option<PointerCaptureToken>>>,
     state: RefCell<PointerLockState>,
     sender: InputSender,
 }
@@ -133,7 +137,7 @@ impl PointerLock {
                         let acquired = JsFuture::from(Promise::resolve(&result)).await.is_ok();
                         lock.settled(request, acquired);
                         lock.release_if_unrequested();
-                        lock.sender.send(WebInput::PointerLockChanged);
+                        lock.sender.send(WebInput::PointerLockChanged(None));
                     });
                 }
                 true
@@ -148,10 +152,17 @@ impl PointerLock {
         }
     }
 
-    fn changed(&self) {
-        self.state.borrow_mut().lock_changed(self.owned());
-        self.release_if_unrequested();
-        self.sender.send(WebInput::PointerLockChanged);
+    fn changed(self: &Rc<Self>) {
+        let (lost_capture, relock) = self
+            .state
+            .borrow_mut()
+            .lock_changed(self.owned(), self.capture.get());
+        self.sender.send(WebInput::PointerLockChanged(lost_capture));
+        if relock {
+            self.set(CursorGrabMode::Locked);
+        } else {
+            self.release_if_unrequested();
+        }
     }
 
     fn rejected(&self) {
@@ -162,11 +173,15 @@ impl PointerLock {
     }
 
     fn release_if_unrequested(&self) -> bool {
-        if !self.state.borrow().should_release(self.owned()) {
+        if !self.state.borrow_mut().begin_unlock(self.owned()) {
             return true;
         }
         // The host page can own a different lock. Release only this canvas's lock.
-        call_method(self.document.as_ref(), "exitPointerLock").is_ok()
+        if call_method(self.document.as_ref(), "exitPointerLock").is_err() {
+            self.state.borrow_mut().unlock_failed();
+            return false;
+        }
+        true
     }
 }
 
@@ -272,6 +287,7 @@ impl WebInputBridge {
         let pointer_lock = Rc::new(PointerLock {
             document: document.clone(),
             canvas: canvas.clone(),
+            capture: capture.clone(),
             state: RefCell::default(),
             sender: sender.clone(),
         });

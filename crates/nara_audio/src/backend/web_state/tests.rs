@@ -137,6 +137,36 @@ fn gesture_resume_must_stall_before_the_suspend_resume_probe() {
 }
 
 #[test]
+fn repeated_gestures_share_the_interrupted_playback_deadline() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+    let resume = expected(epoch, ContextOp::Resume);
+    for step in 0..15 {
+        let now = f64::from(step) * 100.0;
+        assert_eq!(
+            lifecycle.gesture(true, now, 0, true),
+            Some(GestureAction::Command(resume))
+        );
+        assert_eq!(lifecycle.observe(epoch, true, now + 10.0, 0, true), None);
+        // Safari can resolve resume while its context is still interrupted.
+        assert_eq!(
+            lifecycle.playback_finished(resume, true, true, now + 20.0, 0),
+            None
+        );
+    }
+    let suspend = expected(epoch, ContextOp::Suspend);
+    assert_eq!(
+        lifecycle.gesture(true, STALL_MS, 0, true),
+        Some(GestureAction::Command(suspend))
+    );
+    assert_eq!(
+        lifecycle.playback_finished(suspend, true, true, STALL_MS + 20.0, 0),
+        Some(resume)
+    );
+}
+
+#[test]
 fn late_running_transition_gives_pcm_a_full_verification_window() {
     let mut lifecycle = AudioLifecycle::new();
     let epoch = ready(&mut lifecycle);
