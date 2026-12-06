@@ -22,8 +22,9 @@ const SLOT_BYTES: usize = 16 + 4 + 4 + 16;
 /// Structurally validated NPRF v1 data. Component payloads borrow the original bytes.
 ///
 /// The little-endian header holds `NPRF`, version `u16`, zero flags `u16`, entity count `u32`,
-/// root slot `u32`, column count `u32`, and the 16-byte NSCN schema digest. The NSCN dependency
-/// list follows, then 40-byte slots in ascending template UUID order. Each slot holds its
+/// root slot `u32`, column count `u32`, and the 16-byte NSCN schema digest. The NSCN immediate and
+/// deferred dependency lists follow, then 40-byte slots in ascending template UUID order. Each slot
+/// holds its
 /// template UUID, ECS parent slot (`i32`), namespace parent slot (`i32`), and authored UUID
 /// segment. Both parent slots are `-1` only on the explicit root. Other slots derive their UUID
 /// from their namespace parent, which is not necessarily their ECS parent.
@@ -206,7 +207,7 @@ impl<'a> CookedPrefab<'a> {
                 "invalid NPRF entity count or root slot",
             ));
         }
-        let assets = reader.assets()?;
+        let (assets, deferred_assets) = reader.asset_tables()?;
         reader.expect_minimum(count, SLOT_BYTES)?;
         let mut entities = Vec::<EntityRow>::with_capacity(count);
         let mut slots = Vec::with_capacity(count);
@@ -260,7 +261,14 @@ impl<'a> CookedPrefab<'a> {
                 }
             }
         }
-        let mut rows = CookedRows::parse_tail(reader, column_count, digest, assets, entities)?;
+        let mut rows = CookedRows::parse_tail(
+            reader,
+            column_count,
+            digest,
+            assets,
+            deferred_assets,
+            entities,
+        )?;
         for component in PREFAB_LINEAGE_COMPONENTS {
             if rows
                 .columns
@@ -304,6 +312,19 @@ impl<'a> CookedPrefab<'a> {
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.rows.assets
+    }
+
+    #[must_use]
+    pub fn deferred_asset_dependencies(&self) -> &[AssetProductRef] {
+        &self.rows.deferred_assets
+    }
+
+    pub fn all_asset_dependencies(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.rows
+            .assets
+            .iter()
+            .chain(&self.rows.deferred_assets)
+            .copied()
     }
 
     /// Validates native columns and their references without deriving an instance namespace.

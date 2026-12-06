@@ -397,7 +397,7 @@ fn native_dynamic_map_postcard_matches_catalog_encoding_and_reference_visits() {
     assert_eq!(
         native,
         [
-            PostcardReference::Asset(AssetProductRef::primary(asset)),
+            PostcardReference::immediate_asset(AssetProductRef::primary(asset)),
             PostcardReference::Entity(entity)
         ]
     );

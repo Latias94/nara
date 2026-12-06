@@ -27,6 +27,7 @@ impl Fixture {
         bytes.extend(0_u32.to_le_bytes());
         bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
         bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes());
         bytes.extend(entity.as_uuid().into_bytes());
         bytes.extend((-1_i32).to_le_bytes());
         bytes.extend([0; 8]);
@@ -381,7 +382,7 @@ fn ready_can_precede_activation_and_the_startup_instance_never_rebinds() {
     let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
     bytes.extend([0; 8]);
     bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
-    bytes.extend([0; 12]);
+    bytes.extend([0; 16]);
     let cooked = SceneAsset::from_cooked(bytes).unwrap();
     let world = fixture.app.world_mut().unwrap();
     let first = switch_scene_asset_sync(world, asset, &cooked).unwrap();

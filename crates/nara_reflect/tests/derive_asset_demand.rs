@@ -144,3 +144,95 @@ fn asset_codecs_round_trip_nested_empty_and_absent_values() {
         );
     }
 }
+
+#[cfg(feature = "postcard")]
+#[test]
+fn postcard_reference_visitors_match_declared_and_overridden_demands() {
+    use nara_asset::AssetProductRef;
+    use nara_core::AssetId;
+    use nara_reflect::{PostcardReference, SchemaValue};
+
+    #[derive(SchemaValue, Debug, Clone, PartialEq)]
+    struct NestedLinks {
+        #[schema(asset_demand = deferred)]
+        deferred_inner: AssetId,
+        immediate_inner: AssetProductRef,
+    }
+
+    #[derive(SchemaValue, Debug, Clone, PartialEq)]
+    enum LinkChoice {
+        #[schema(discriminant = 0)]
+        Deferred {
+            #[schema(asset_demand = deferred)]
+            clip: AssetId,
+        },
+        #[schema(discriminant = 1)]
+        Immediate(AssetId),
+    }
+
+    #[derive(Component, Schema, Debug, Clone, PartialEq)]
+    #[schema(id = "nara.test.PostcardDemandProbe", version = 1)]
+    struct PostcardDemandProbe {
+        nested_natural: NestedLinks,
+        #[schema(asset_demand = deferred)]
+        nested_forced_deferred: NestedLinks,
+        #[schema(asset_demand = immediate)]
+        nested_forced_immediate: NestedLinks,
+        choice: LinkChoice,
+        #[schema(asset_demand = deferred)]
+        dynamic_deferred: BTreeMap<String, ComponentValue>,
+    }
+
+    let id = |n: u128| AssetId::try_from_uuid(uuid::Uuid::from_u128(n)).unwrap();
+    let product = |n: u128| AssetProductRef::primary(id(n));
+    let probe = PostcardDemandProbe {
+        nested_natural: NestedLinks {
+            deferred_inner: id(1),
+            immediate_inner: product(2),
+        },
+        nested_forced_deferred: NestedLinks {
+            deferred_inner: id(3),
+            immediate_inner: product(4),
+        },
+        nested_forced_immediate: NestedLinks {
+            deferred_inner: id(5),
+            immediate_inner: product(6),
+        },
+        choice: LinkChoice::Deferred { clip: id(7) },
+        dynamic_deferred: BTreeMap::from([(
+            "stream".to_owned(),
+            ComponentValue::AssetReference(id(8)),
+        )]),
+    };
+
+    let expected = vec![
+        PostcardReference::deferred_asset(product(1)),
+        PostcardReference::immediate_asset(product(2)),
+        PostcardReference::deferred_asset(product(3)),
+        PostcardReference::deferred_asset(product(4)),
+        PostcardReference::immediate_asset(product(5)),
+        PostcardReference::immediate_asset(product(6)),
+        PostcardReference::deferred_asset(product(7)),
+        PostcardReference::deferred_asset(product(8)),
+    ];
+
+    let mut native_refs = Vec::new();
+    probe
+        .visit_postcard_references(&mut |reference| native_refs.push(reference))
+        .unwrap();
+    assert_eq!(native_refs, expected);
+
+    let schema = PostcardDemandProbe::type_schema().unwrap();
+    let mut dynamic_refs = Vec::new();
+    let encoded = schema
+        .encode_postcard_value_with_references(&probe.encode_component().unwrap(), |reference| {
+            dynamic_refs.push(reference)
+        })
+        .unwrap();
+    assert_eq!(dynamic_refs, expected);
+    assert_eq!(encoded, probe.encode_postcard().unwrap());
+    assert_eq!(
+        PostcardDemandProbe::decode_postcard(&encoded).unwrap(),
+        probe
+    );
+}

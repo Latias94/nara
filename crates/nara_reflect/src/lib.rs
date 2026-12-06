@@ -123,7 +123,8 @@ pub mod __macro_support {
     pub use crate::binary::{
         PostcardElementBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
         finish_postcard, read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
-        visit_postcard_field_references, write_postcard_field, write_postcard_field_with_budget,
+        visit_postcard_field_references, visit_postcard_field_references_with_demand,
+        write_postcard_field, write_postcard_field_with_budget,
     };
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,

@@ -10,8 +10,9 @@ use crate::{
 };
 
 use super::{
-    PostcardElementBudget, PostcardReference, referenced_product, visit_postcard_field_references,
-    write_postcard_field, write_postcard_field_at_depth,
+    PostcardElementBudget, PostcardReference, referenced_product,
+    visit_postcard_field_references_with_demand, write_postcard_field,
+    write_postcard_field_at_depth,
 };
 
 impl TypeSchema {
@@ -89,20 +90,23 @@ fn write_value(
             write_postcard_field(bytes, id, field)?;
             visit(PostcardReference::Entity(*id));
         }
-        (Shape::StableAssetRef { .. }, Value::AssetReference(id)) => {
+        (Shape::StableAssetRef { demand }, Value::AssetReference(id)) => {
             write_postcard_field(bytes, id, field)?;
-            visit(PostcardReference::Asset(AssetProductRef::primary(*id)));
+            visit(PostcardReference::asset(
+                AssetProductRef::primary(*id),
+                *demand,
+            ));
         }
-        (Shape::AssetProductRef { .. }, value) => {
+        (Shape::AssetProductRef { demand }, value) => {
             let product = AssetProductRef::decode(value.into(), field)?;
             write_postcard_field(bytes, &product, field)?;
-            visit(PostcardReference::Asset(product));
+            visit(PostcardReference::asset(product, *demand));
         }
-        (Shape::AssetRef { .. }, value) => {
+        (Shape::AssetRef { demand }, value) => {
             let reference = decode_asset_reference_value(value)?;
             let product = referenced_product(&reference, field)?;
             write_postcard_field(bytes, &reference, field)?;
-            visit(PostcardReference::Asset(product));
+            visit(PostcardReference::asset(product, *demand));
         }
         (Shape::Optional { .. }, Value::Null) => bytes.push(0),
         (Shape::Optional { value: inner }, value) => {
@@ -171,9 +175,9 @@ fn write_value(
                 write_value(bytes, value, item, field, depth + 1, budget, visit)?;
             }
         }
-        (Shape::DynamicMap { .. }, Value::Map(values)) => {
+        (Shape::DynamicMap { demand }, Value::Map(values)) => {
             write_postcard_field_at_depth(bytes, values, field, depth, budget)?;
-            visit_postcard_field_references(values, visit)?;
+            visit_postcard_field_references_with_demand(values, Some(*demand), visit)?;
         }
         _ => {
             return Err(ComponentCodecError::invalid_field(

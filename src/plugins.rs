@@ -13,9 +13,9 @@ impl PluginGroup for MinimalPlugins {
         #[cfg(feature = "scene-3d")]
         let plugins = plugins.add_default::<nara_scene::spatial::Spatial3dPlugin>();
         #[cfg(feature = "scene-cooked")]
-        let plugins = plugins
-            .add_default::<nara_scene::ScenePlugin>()
-            .add_default::<BuiltinSceneSchemasPlugin>();
+        let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
+        #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+        let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
         #[cfg(feature = "runtime-input")]
         let plugins = plugins.add_default::<nara_input::InputPlugin>();
         #[cfg(feature = "replay")]
@@ -24,31 +24,14 @@ impl PluginGroup for MinimalPlugins {
     }
 }
 
-#[cfg(feature = "scene-cooked")]
-#[derive(Default)]
-struct BuiltinSceneSchemasPlugin;
-
-#[cfg(feature = "scene-cooked")]
-impl nara_app::Plugin for BuiltinSceneSchemasPlugin {
-    fn declaration() -> &'static nara_app::PluginDeclaration {
-        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
-            nara_app::PluginId::new("nara.scene.builtin-schemas"),
-            nara_app::PluginCategory::Core,
-        )
-        .requires_plugins(&[nara_scene::SCENE_PLUGIN_ID]);
-        &DECLARATION
-    }
-
-    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-        #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
-        let registration = nara_render_data::register_render_data_schemas(app);
-        #[cfg(not(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui")))]
-        let registration = nara_scene::register_builtin_scene_component::<nara_scene::Tags>(app);
-        registration.map_err(|error| nara_app::PluginError::SetupFailed {
-            plugin: Self::declaration().id,
-            message: error.to_string(),
-        })
-    }
+#[cfg(all(test, feature = "scene-cooked"))]
+#[test]
+fn minimal_plugins_can_disable_scene_plugin() {
+    let mut app = nara_app::App::new();
+    app.add_plugins(MinimalPlugins.build().disable::<nara_scene::ScenePlugin>())
+        .unwrap();
+    assert!(!app.has_plugin(nara_scene::SCENE_PLUGIN_ID));
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
 }
 
 #[cfg(all(test, feature = "audio"))]

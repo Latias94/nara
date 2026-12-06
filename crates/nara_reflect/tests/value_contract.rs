@@ -346,7 +346,7 @@ fn sparse_enum_discriminants_produce_identical_postcard_bytes_and_wire_hashes_ac
             },
             vec![
                 PostcardReference::Entity(target),
-                PostcardReference::Asset(nara_asset::AssetProductRef::primary(asset)),
+                PostcardReference::immediate_asset(nara_asset::AssetProductRef::primary(asset)),
             ],
         ),
     ];
@@ -846,7 +846,7 @@ fn asset_product_sets_use_the_same_canonical_order_in_both_postcard_encoders() {
             .products
             .iter()
             .copied()
-            .map(PostcardReference::Asset))
+            .map(PostcardReference::immediate_asset))
     );
 }
 

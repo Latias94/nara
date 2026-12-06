@@ -5,10 +5,10 @@ use bevy_ecs::{component::Component, entity::Entity, world::World};
 use nara_core::AssetId;
 use nara_reflect::{
     __macro_support::{finish_postcard, read_postcard_field, write_postcard_field},
-    ComponentCapability, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
-    ComponentFieldSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
-    ComponentValue, ComponentValueKind, ComponentValueRef, PostcardReference, Schema, TypeSchema,
-    validate_component_value,
+    AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentFieldId,
+    ComponentFieldPath, ComponentFieldSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
+    ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueRef, PostcardReference,
+    Schema, TypeSchema, validate_component_value,
 };
 
 #[cfg(feature = "runtime")]
@@ -17,7 +17,7 @@ use crate::animation::{
     prepare_schema_field, read_schema_field, validate_schema_keyframe,
 };
 use crate::{
-    Name,
+    Name, Tags,
     components::{
         AmbientLight, AnimationSource, AudioListener3d, Billboard3dSource, Camera2dSource,
         Camera3dSource, Collider3dSource, ColliderSource, Decal3dSource, DirectionalLight,
@@ -104,6 +104,7 @@ impl CookedRegistry {
         let mut builtins = Self::new();
         builtins
             .register::<Name>()?
+            .register::<Tags>()?
             .register::<Transform2d>()?
             .register::<Transform3d>()?
             .register::<MorphWeights3d>()?
@@ -384,10 +385,20 @@ fn decode_rows<T: Schema>(
                         return;
                     }
                     missing = match reference {
-                        PostcardReference::Asset(asset)
-                            if scene.assets.binary_search(&asset).is_err() =>
-                        {
-                            Some(CookedSceneError::MissingAssetReference {
+                        PostcardReference::Asset {
+                            reference: asset,
+                            demand,
+                        } => {
+                            let listed = match demand {
+                                AssetReferenceDemand::Immediate => {
+                                    scene.assets.binary_search(&asset).is_ok()
+                                }
+                                AssetReferenceDemand::Deferred => {
+                                    scene.assets.binary_search(&asset).is_ok()
+                                        || scene.deferred_assets.binary_search(&asset).is_ok()
+                                }
+                            };
+                            (!listed).then_some(CookedSceneError::MissingAssetReference {
                                 component: entry.component,
                                 entity,
                                 asset,
@@ -404,7 +415,6 @@ fn decode_rows<T: Schema>(
                             changed |= remap.is_some_and(|remap| remap.ids[&target] != target);
                             None
                         }
-                        _ => None,
                     };
                 })
                 .map_err(invalid)?;

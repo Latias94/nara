@@ -5,7 +5,7 @@ use std::{
     fmt::Display,
 };
 
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetProductRef, AssetReferenceDemand};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     __macro_support::write_postcard_field, ComponentCodecError, ComponentRegistryError,
@@ -36,18 +36,21 @@ use crate::{
 #[derive(Debug)]
 pub struct CookedSceneOutput {
     pub bytes: Vec<u8>,
-    /// Runtime products used by the flattened components, in source and product UUID order.
+    /// Immediate runtime products preloaded before activation, in source and product UUID order.
     pub asset_dependencies: Vec<AssetProductRef>,
+    /// Deferred runtime products packaged into archives and resolved on demand.
+    pub deferred_asset_dependencies: Vec<AssetProductRef>,
     /// Source prefabs read during expansion, in UUID order.
     pub prefab_dependencies: Vec<AssetId>,
 }
 
-/// A cooked prefab, the hard product dependencies of its flattened components, and the
+/// A cooked prefab, the product dependencies of its flattened components, and the
 /// source prefab inputs read during expansion (excluding the prefab being cooked).
 #[derive(Debug)]
 pub struct CookedPrefabOutput {
     pub bytes: Vec<u8>,
     pub asset_dependencies: Vec<AssetProductRef>,
+    pub deferred_asset_dependencies: Vec<AssetProductRef>,
     pub prefab_dependencies: Vec<AssetId>,
 }
 
@@ -100,6 +103,7 @@ impl PrefabCook {
         Ok(CookedPrefabOutput {
             bytes: output.bytes,
             asset_dependencies: output.asset_dependencies,
+            deferred_asset_dependencies: output.deferred_asset_dependencies,
             prefab_dependencies: self.prefab_dependencies,
         })
     }
@@ -224,6 +228,7 @@ fn encode_flattened(
     let mut binding_column = binding_schema.as_ref().map(EncodedColumn::new);
     let mut columns = BTreeMap::<&ComponentTypeId, EncodedColumn<'_>>::new();
     let mut assets = BTreeSet::new();
+    let mut deferred_assets = BTreeSet::new();
     for (index, entity) in (0..entity_count as u32).zip(&entities) {
         if entity.prefab.is_some() {
             return Err(CookSceneError::UnexpandedPrefab(entity.id));
@@ -328,9 +333,17 @@ fn encode_flattened(
             let payload = column
                 .schema
                 .encode_postcard_value_with_references(value, |reference| match reference {
-                    PostcardReference::Asset(asset) => {
-                        assets.insert(asset);
-                    }
+                    PostcardReference::Asset {
+                        reference: asset,
+                        demand,
+                    } => match demand {
+                        AssetReferenceDemand::Immediate => {
+                            assets.insert(asset);
+                        }
+                        AssetReferenceDemand::Deferred => {
+                            deferred_assets.insert(asset);
+                        }
+                    },
                     PostcardReference::Entity(target) => {
                         if missing.is_none()
                             && entities
@@ -394,9 +407,17 @@ fn encode_flattened(
             .map(|column| (column.type_hash, &column.schema_hash)),
     ));
 
+    deferred_assets.retain(|asset| !assets.contains(asset));
     let assets: Vec<_> = assets.into_iter().collect();
     bytes.extend_from_slice(&length(assets.len(), "asset dependencies")?.to_le_bytes());
     for reference in &assets {
+        bytes.extend_from_slice(&reference.to_bytes());
+    }
+    let deferred_assets: Vec<_> = deferred_assets.into_iter().collect();
+    bytes.extend_from_slice(
+        &length(deferred_assets.len(), "deferred asset dependencies")?.to_le_bytes(),
+    );
+    for reference in &deferred_assets {
         bytes.extend_from_slice(&reference.to_bytes());
     }
 
@@ -458,6 +479,7 @@ fn encode_flattened(
     Ok(CookedSceneOutput {
         bytes,
         asset_dependencies: assets,
+        deferred_asset_dependencies: deferred_assets,
         prefab_dependencies: Vec::new(),
     })
 }

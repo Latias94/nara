@@ -78,6 +78,7 @@ mod native {
         bytes.extend(0_u32.to_le_bytes());
         bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
         bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes());
         bytes.extend(entity.as_uuid().into_bytes());
         bytes.extend((-1_i32).to_le_bytes());
         bytes.extend([0; 8]);

@@ -733,3 +733,295 @@ fn unbounded_cooked_lod_resolves_at_long_distance_and_restores_the_original_draw
     ));
     assert!(app.world().get::<LodState>(root).is_none());
 }
+
+fn long_vorbis_exceeding_static_clip_limit() -> Vec<u8> {
+    fn ogg_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000_0000) != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    let fixture: Vec<u8> = include_str!("../crates/nara_audio/tests/fixtures/long-tone.ogg.hex")
+        .split_whitespace()
+        .flat_map(|line| {
+            (0..line.len())
+                .step_by(2)
+                .map(move |index| u8::from_str_radix(&line[index..index + 2], 16).unwrap())
+        })
+        .collect();
+    let mut remaining = fixture.as_slice();
+    let mut pages = Vec::new();
+    while !remaining.is_empty() {
+        let body = 27 + usize::from(remaining[26]);
+        let length = body
+            + remaining[27..body]
+                .iter()
+                .map(|&lace| usize::from(lace))
+                .sum::<usize>();
+        let (page, rest) = remaining.split_at(length);
+        pages.push(page);
+        remaining = rest;
+    }
+
+    // Exceeds AudioClip's 128 MiB static PCM limit (16_777_216 decoded stereo f32 frames).
+    let period = 1_792_u64;
+    let repeats = 16_777_216_u64 / period;
+    let mut long = pages[..3].concat();
+    let mut append = |source: &[u8], offset: u64, index: u32| {
+        let mut page = source.to_vec();
+        let granule = u64::from_le_bytes(page[6..14].try_into().unwrap());
+        page[6..14].copy_from_slice(&(granule + offset).to_le_bytes());
+        page[18..22].copy_from_slice(&index.to_le_bytes());
+        page[22..26].fill(0);
+        let crc = ogg_crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        long.extend(page);
+    };
+    for repeat in 0..repeats {
+        append(pages[3], repeat * period, 3 + repeat as u32);
+    }
+    for (index, page) in pages[3..].iter().enumerate() {
+        append(page, repeats * period, (3 + index) as u32 + repeats as u32);
+    }
+    long
+}
+
+#[test]
+fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_limit() {
+    use nara::{
+        audio::{AudioClip, AudioClipError, AudioClipSource},
+        scene::cooked::{CookedPrefab, CookedScene},
+    };
+
+    const STREAM_PREFAB: &str = "ab700000-6231-7000-8000-000000000011";
+    const LONG_MUSIC: &str = "ab700000-6231-7000-8000-000000000012";
+    const SHARED_CLIP: &str = "ab700000-6231-7000-8000-000000000013";
+    const SHARED_SCENE: &str = "ab700000-6231-7000-8000-000000000014";
+
+    let long_ogg = long_vorbis_exceeding_static_clip_limit();
+    assert!(matches!(
+        AudioClip::from_bytes(&long_ogg),
+        Err(AudioClipError::StaticPcmLimit)
+    ));
+
+    let temp = tempfile::tempdir().unwrap();
+    let assets = temp.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        temp.path().join("nara.toml"),
+        format!(
+            "[project]\nname = 'Deferred stream audio'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}', '{SHARED_SCENE}']\nassets = ['{STREAM_PREFAB}']\n"
+        ),
+    )
+    .unwrap();
+    write_source(&assets, "long.ogg", LONG_MUSIC, "nara.audio", &long_ogg);
+    write_source(
+        &assets,
+        "short.ogg",
+        SHARED_CLIP,
+        "nara.audio",
+        include_bytes!("../reference-game-3d/assets/music-idle.ogg"),
+    );
+
+    let registry = registry();
+    let schemas = registry.catalog().components();
+    let stream_player = AudioStreamPlayer {
+        paused: true,
+        ..AudioStreamPlayer::new(LONG_MUSIC.parse().unwrap())
+    };
+
+    let mut scene_doc = SceneDocument::new(SCENE.parse().unwrap());
+    let mut scene_entity = SceneEntity::new(LEFT.parse().unwrap(), "Long BGM Scene");
+    scene_entity.set(&stream_player).unwrap();
+    scene_doc.entities.push(scene_entity);
+    write_source(
+        &assets,
+        "stream.scene.ron",
+        SCENE,
+        "nara.scene",
+        scene_doc.to_ron_with(schemas).unwrap(),
+    );
+
+    let mut prefab_doc = SceneDocument::new(STREAM_PREFAB.parse().unwrap());
+    let mut prefab_entity = SceneEntity::new(RIGHT.parse().unwrap(), "Long BGM Prefab");
+    prefab_entity.set(&stream_player).unwrap();
+    prefab_doc.entities.push(prefab_entity);
+    write_source(
+        &assets,
+        "stream.prefab.ron",
+        STREAM_PREFAB,
+        "nara.prefab",
+        prefab_doc.to_ron_with(schemas).unwrap(),
+    );
+
+    let mut all_schemas = schemas.to_vec();
+    all_schemas.push(AudioClipSource::type_schema().unwrap());
+    let schema_cache =
+        ComponentSchemaCatalog::from_components([AudioClipSource::type_schema().unwrap()]).unwrap();
+    fs::create_dir_all(temp.path().join(".nara")).unwrap();
+    fs::write(
+        temp.path().join(".nara/schema_cache.json"),
+        schema_cache.to_json_string().unwrap(),
+    )
+    .unwrap();
+
+    let mut shared_doc = SceneDocument::new(SHARED_SCENE.parse().unwrap());
+    let mut shared_entity = SceneEntity::new(LEFT.parse().unwrap(), "Immediate + Deferred Audio");
+    shared_entity
+        .set(&AudioClipSource {
+            clip: SHARED_CLIP.parse().unwrap(),
+            bus: AudioBusId::SFX.as_str().to_owned(),
+            volume: 1.0,
+            looping: false,
+            autoplay: false,
+            spatial: false,
+        })
+        .unwrap();
+    shared_entity
+        .set(&AudioStreamPlayer {
+            paused: true,
+            ..AudioStreamPlayer::new(SHARED_CLIP.parse().unwrap())
+        })
+        .unwrap();
+    shared_doc.entities.push(shared_entity);
+    write_source(
+        &assets,
+        "shared.scene.ron",
+        SHARED_SCENE,
+        "nara.scene",
+        shared_doc.to_ron_with(&all_schemas).unwrap(),
+    );
+
+    let report = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = Arc::new(NpakArchive::from_bytes(fs::read(&report.archive).unwrap()).unwrap());
+    let long_ref = AssetProductRef::primary(LONG_MUSIC.parse().unwrap());
+    let shared_ref = AssetProductRef::primary(SHARED_CLIP.parse().unwrap());
+    assert!(archive.entry(LONG_MUSIC.parse().unwrap()).is_some());
+
+    let scene_bytes = archive
+        .read_product_kind(
+            AssetProductRef::primary(SCENE.parse().unwrap()),
+            NpakEntryKind::Scene,
+        )
+        .unwrap();
+    let cooked_scene = CookedScene::parse(&scene_bytes).unwrap();
+    assert!(cooked_scene.asset_dependencies().is_empty());
+    assert_eq!(cooked_scene.deferred_asset_dependencies(), &[long_ref]);
+
+    let prefab_bytes = archive
+        .read_product_kind(
+            AssetProductRef::primary(STREAM_PREFAB.parse().unwrap()),
+            NpakEntryKind::Prefab,
+        )
+        .unwrap();
+    let cooked_prefab = CookedPrefab::parse(&prefab_bytes).unwrap();
+    assert!(cooked_prefab.asset_dependencies().is_empty());
+    assert_eq!(cooked_prefab.deferred_asset_dependencies(), &[long_ref]);
+
+    let shared_bytes = archive
+        .read_product_kind(
+            AssetProductRef::primary(SHARED_SCENE.parse().unwrap()),
+            NpakEntryKind::Scene,
+        )
+        .unwrap();
+    let cooked_shared = CookedScene::parse(&shared_bytes).unwrap();
+    assert_eq!(cooked_shared.asset_dependencies(), &[shared_ref]);
+    assert!(cooked_shared.deferred_asset_dependencies().is_empty());
+
+    let source = RuntimeAssetSource::from_npak_archive(archive);
+    let mut app = app();
+    app.set_asset_source(source).unwrap();
+
+    // 1. Async SceneManager preload + switch succeeds without loading >128 MiB Vorbis into AudioClip.
+    let scene_id = SCENE.parse().unwrap();
+    let preload = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .preload_scene(scene_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let state = app
+            .world()
+            .resource::<SceneManager>()
+            .preload_progress(preload)
+            .unwrap()
+            .clone();
+        match state {
+            SceneLoadProgress::Ready => break,
+            SceneLoadProgress::Failed(message) => panic!("async preload failed: {message}"),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "async preload timed out");
+        std::thread::yield_now();
+    }
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .switch_scene(scene_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if let Some(instance) = app.world().resource::<SceneManager>().main_instance() {
+            let root = entity(&app, instance, LEFT);
+            assert!(app.world().resource::<Assets<AudioClip>>().is_empty());
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let playback = app.world().get::<AudioStreamPlayback>(root).unwrap();
+            assert!(playback.error().is_none(), "{:?}", playback.error());
+            if playback.state() == PlaybackState::Paused {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "async scene stream did not hydrate"
+        );
+        std::thread::yield_now();
+    }
+
+    // 2. Sync scene switch succeeds without StaticPcmLimit.
+    let sync_scene = switch_scene_sync(app.world_mut().unwrap(), scene_id).unwrap();
+    assert!(app.world().resource::<Assets<AudioClip>>().is_empty());
+    let _ = entity(&app, sync_scene, LEFT);
+
+    // 3. Sync prefab instantiation succeeds without StaticPcmLimit and streams cleanly.
+    let prefab_outcome = instantiate_prefab_sync(
+        app.world_mut().unwrap(),
+        STREAM_PREFAB.parse().unwrap(),
+        PrefabInstantiateOptions::default(),
+    )
+    .unwrap();
+    assert!(app.world().resource::<Assets<AudioClip>>().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let playback = app
+            .world()
+            .get::<AudioStreamPlayback>(prefab_outcome.root)
+            .unwrap();
+        assert!(playback.error().is_none(), "{:?}", playback.error());
+        if playback.state() == PlaybackState::Paused {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "prefab long vorbis stream did not hydrate"
+        );
+        std::thread::yield_now();
+    }
+
+    // 4. Shared immediate + deferred clip stays in immediate preload and hydrates Assets<AudioClip>.
+    switch_scene_sync(app.world_mut().unwrap(), SHARED_SCENE.parse().unwrap()).unwrap();
+    assert!(!app.world().resource::<Assets<AudioClip>>().is_empty());
+}

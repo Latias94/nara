@@ -19,6 +19,7 @@ tempfile = "3.27"
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["hot-reload"] }
 nara_ecs.workspace = true
+nara_render_2d = { workspace = true, features = ["runtime"] }
 nara_render_core = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
@@ -69,6 +70,7 @@ delivery = [
     "dep:tempfile",
     "nara_asset/cook",
     "nara_core/visual-verification",
+    "nara_render_data/cooked",
     "nara_scene/cook",
     "windows-sys/Win32_Storage_FileSystem",
 ]

@@ -161,7 +161,9 @@ impl PostcardField for BTreeMap<String, ComponentValue> {
         while let Some(value) = pending.pop() {
             match value {
                 ComponentValue::AssetReference(id) => {
-                    visit(PostcardReference::Asset(AssetProductRef::primary(*id)));
+                    visit(PostcardReference::immediate_asset(
+                        AssetProductRef::primary(*id),
+                    ));
                 }
                 ComponentValue::EntityReference(id) => visit(PostcardReference::Entity(*id)),
                 ComponentValue::List(values) => pending.extend(values.iter().rev()),

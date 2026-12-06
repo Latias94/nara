@@ -425,7 +425,7 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         Err(CookedSceneError::Format("invalid asset product reference"))
     ));
     changed.copy_from_slice(&bytes);
-    let first_parent = first_asset + 32 + 16;
+    let first_parent = first_asset + 32 + 4 + 16;
     changed[first_parent..first_parent + 4].copy_from_slice(&2_i32.to_le_bytes());
     assert!(matches!(
         CookedScene::parse(&changed),
@@ -437,7 +437,7 @@ fn rejects_broken_headers_identity_tables_and_truncation() {
         Err(CookedSceneError::HierarchyCycle(_))
     ));
     changed.copy_from_slice(&bytes);
-    let first_column = first_asset + 32 + 2 * 20;
+    let first_column = first_asset + 32 + 4 + 2 * 20;
     changed[first_column + 48..first_column + 52].copy_from_slice(&2_u32.to_le_bytes());
     assert!(matches!(
         CookedScene::parse(&changed),
@@ -573,7 +573,7 @@ fn cook_requires_resolved_prefabs_schemas_and_entity_references() {
 
     let empty = document(100, vec![]);
     let output = cook_flattened_scene(&empty, &catalog()).unwrap();
-    assert_eq!(output.bytes.len(), 44);
+    assert_eq!(output.bytes.len(), 48);
     let scene = CookedScene::parse(&output.bytes).unwrap();
     assert!(
         scene
@@ -637,4 +637,155 @@ fn source_only_schema_is_rejected_for_cook_and_native_registration() {
             source: ComponentCodecError::PostcardUnavailable,
         })
     ));
+}
+
+#[test]
+fn builtins_decode_tags_and_wire_separates_immediate_and_deferred_assets() {
+    use nara_scene::{Tags, cook::cook_prefab, cooked::CookedPrefab};
+
+    #[derive(Component, Schema, Debug, PartialEq)]
+    #[schema(crate = "nara_reflect", id = "game.DemandSplit", version = 1)]
+    struct DemandSplit {
+        immediate: Option<AssetId>,
+        #[schema(asset_demand = deferred)]
+        deferred: Option<AssetId>,
+    }
+
+    let immediate_only = asset(601);
+    let deferred_only = asset(602);
+    let shared = asset(603);
+    let schemas =
+        ComponentSchemaCatalog::from_components([DemandSplit::type_schema().unwrap()]).unwrap();
+
+    let mut entity_a = SceneEntity::new(id(10), "A");
+    entity_a
+        .set(&Tags::single("hero").with_tag("playable"))
+        .unwrap();
+    entity_a
+        .set(&DemandSplit {
+            immediate: Some(immediate_only),
+            deferred: Some(deferred_only),
+        })
+        .unwrap();
+    let mut entity_b = SceneEntity::new(id(11), "B");
+    entity_b
+        .set(&DemandSplit {
+            immediate: Some(shared),
+            deferred: Some(shared),
+        })
+        .unwrap();
+    let source = document(600, vec![entity_a.clone(), entity_b]);
+
+    let scene_out = cook_flattened_scene(&source, &schemas).unwrap();
+    assert_eq!(
+        scene_out.asset_dependencies,
+        [
+            AssetProductRef::primary(immediate_only),
+            AssetProductRef::primary(shared),
+        ]
+    );
+    assert_eq!(
+        scene_out.deferred_asset_dependencies,
+        [AssetProductRef::primary(deferred_only)]
+    );
+    let cooked = CookedScene::parse(&scene_out.bytes).unwrap();
+    assert_eq!(cooked.asset_dependencies(), scene_out.asset_dependencies);
+    assert_eq!(
+        cooked.deferred_asset_dependencies(),
+        scene_out.deferred_asset_dependencies
+    );
+    assert_eq!(
+        cooked.all_asset_dependencies().collect::<Vec<_>>(),
+        [
+            AssetProductRef::primary(immediate_only),
+            AssetProductRef::primary(shared),
+            AssetProductRef::primary(deferred_only),
+        ]
+    );
+
+    let mut native = CookedRegistry::new();
+    native
+        .register_builtins()
+        .unwrap()
+        .register::<DemandSplit>()
+        .unwrap();
+    let mut world = World::new();
+    let spawned = cooked.instantiate(&mut world, &native).unwrap();
+    assert_eq!(
+        world.get::<Tags>(spawned[&id(10)]),
+        Some(&Tags::single("hero").with_tag("playable"))
+    );
+
+    // Overlapping immediate & deferred tables must be rejected at parse time.
+    let mut overlap = scene_out.bytes.clone();
+    let deferred_first = 36 + 2 * 32 + 4;
+    overlap[deferred_first..deferred_first + 32]
+        .copy_from_slice(&AssetProductRef::primary(shared).to_bytes());
+    assert!(matches!(
+        CookedScene::parse(&overlap),
+        Err(CookedSceneError::Format(
+            "asset product reference cannot be both immediate and deferred"
+        ))
+    ));
+
+    // Moving an immediate reference into only the deferred table must be rejected during decode.
+    let mut single_row = SceneEntity::new(id(12), "Single");
+    single_row
+        .set(&DemandSplit {
+            immediate: Some(immediate_only),
+            deferred: None,
+        })
+        .unwrap();
+    let mut smuggled = cook_flattened_scene(&document(601, vec![single_row]), &schemas)
+        .unwrap()
+        .bytes;
+    // Immediate table at [32..68] has count=1 + immediate_only; deferred count=0 at [68..72].
+    // Rewrite as immediate count=0, deferred count=1 + immediate_only.
+    let product_bytes = AssetProductRef::primary(immediate_only).to_bytes();
+    smuggled[32..36].copy_from_slice(&0_u32.to_le_bytes());
+    smuggled[36..40].copy_from_slice(&1_u32.to_le_bytes());
+    smuggled[40..72].copy_from_slice(&product_bytes);
+    let parsed = CookedScene::parse(&smuggled).unwrap();
+    assert!(parsed.asset_dependencies().is_empty());
+    assert_eq!(
+        parsed.deferred_asset_dependencies(),
+        [AssetProductRef::primary(immediate_only)]
+    );
+    assert!(matches!(
+        parsed.prepare(&native),
+        Err(CookedSceneError::MissingAssetReference {
+            component: "game.DemandSplit",
+            asset: missing,
+            ..
+        }) if missing == AssetProductRef::primary(immediate_only)
+    ));
+
+    // Prefabs preserve identical immediate/deferred separation and native Tags decoding.
+    let prefab_doc = document(602, vec![entity_a]);
+    let prefab_out = cook_prefab(asset(604), &prefab_doc, &schemas, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    assert_eq!(
+        prefab_out.asset_dependencies,
+        [AssetProductRef::primary(immediate_only)]
+    );
+    assert_eq!(
+        prefab_out.deferred_asset_dependencies,
+        [AssetProductRef::primary(deferred_only)]
+    );
+    let parsed_prefab = CookedPrefab::parse(&prefab_out.bytes).unwrap();
+    assert_eq!(
+        parsed_prefab.asset_dependencies(),
+        prefab_out.asset_dependencies
+    );
+    assert_eq!(
+        parsed_prefab.deferred_asset_dependencies(),
+        prefab_out.deferred_asset_dependencies
+    );
+    let prepared = parsed_prefab.prepare(&native, id(99)).unwrap();
+    assert_eq!(
+        prepared.scene().row(id(99)).unwrap().get::<Tags>(),
+        Some(&Tags::single("hero").with_tag("playable"))
+    );
 }

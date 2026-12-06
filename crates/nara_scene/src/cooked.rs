@@ -2,10 +2,11 @@
 //!
 //! Integers are little-endian. The 32-byte header contains `NSCN`, the `u16` version
 //! and flags, the `u32` entity and column counts, and a 16-byte schema-set digest. Flags are zero.
-//! A `u32` dependency count precedes the sorted 32-byte product references. Each reference
-//! contains the source UUID and the product UUID in byte order, with a nil UUID for the primary
-//! product. Entities are sorted by UUID and carry their 16-byte UUID and an `i32` parent index
-//! (`-1` for a root).
+//! A `u32` immediate dependency count precedes the sorted 32-byte immediate product references,
+//! followed by a `u32` deferred dependency count and disjoint sorted 32-byte deferred product
+//! references. Each reference contains the source UUID and the product UUID in byte order, with a
+//! nil UUID for the primary product. Entities are sorted by UUID and carry their 16-byte UUID and
+//! an `i32` parent index (`-1` for a root).
 //! Columns in ascending type-hash order carry a `u64` type hash, 32-byte schema hash, `u32` row
 //! count, and `u32` byte length. Each row contains a `u32` entity index, `u32` payload length, and
 //! a typed Postcard payload, with rows in ascending entity-index order. Entity names use the
@@ -102,6 +103,7 @@ pub struct CookedScene<'a> {
 #[derive(Debug)]
 struct CookedRows<'a> {
     assets: Vec<AssetProductRef>,
+    deferred_assets: Vec<AssetProductRef>,
     entities: Vec<EntityRow>,
     columns: Vec<Column<'a>>,
     animation_targets: Arc<AnimationTargetBindings>,
@@ -115,16 +117,36 @@ impl<'a> CookedScene<'a> {
         let entity_count = reader.read_u32()? as usize;
         let column_count = reader.read_u32()? as usize;
         let digest = reader.read_array()?;
-        let assets = reader.assets()?;
+        let (assets, deferred_assets) = reader.asset_tables()?;
         let entities = reader.entities(entity_count)?;
         Ok(Self {
-            rows: CookedRows::parse_tail(reader, column_count, digest, assets, entities)?,
+            rows: CookedRows::parse_tail(
+                reader,
+                column_count,
+                digest,
+                assets,
+                deferred_assets,
+                entities,
+            )?,
         })
     }
 
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.rows.assets
+    }
+
+    #[must_use]
+    pub fn deferred_asset_dependencies(&self) -> &[AssetProductRef] {
+        &self.rows.deferred_assets
+    }
+
+    pub fn all_asset_dependencies(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.rows
+            .assets
+            .iter()
+            .chain(&self.rows.deferred_assets)
+            .copied()
     }
 
     #[must_use]
@@ -167,6 +189,7 @@ impl<'a> CookedRows<'a> {
         column_count: usize,
         digest: [u8; 16],
         assets: Vec<AssetProductRef>,
+        deferred_assets: Vec<AssetProductRef>,
         entities: Vec<EntityRow>,
     ) -> Result<Self, CookedSceneError> {
         let columns = reader.columns(column_count, entities.len())?;
@@ -183,6 +206,7 @@ impl<'a> CookedRows<'a> {
         }
         let rows = Self {
             assets,
+            deferred_assets,
             entities,
             columns,
             animation_targets: Arc::new(animation_targets),

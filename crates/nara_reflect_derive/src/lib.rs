@@ -526,7 +526,17 @@ fn postcard_methods(
     });
     let references = fields.iter().map(|field| {
         let ident = &field.ident;
-        quote!(#support::visit_postcard_field_references(&self.#ident, _visit)?;)
+        match field.asset_demand {
+            Some((demand, _)) => {
+                let demand = demand.tokens(support);
+                quote!(#support::visit_postcard_field_references_with_demand(
+                    &self.#ident,
+                    ::core::option::Option::Some(#demand),
+                    _visit,
+                )?;)
+            }
+            None => quote!(#support::visit_postcard_field_references(&self.#ident, _visit)?;),
+        }
     });
     let constructed = if is_unit {
         quote!(Self)

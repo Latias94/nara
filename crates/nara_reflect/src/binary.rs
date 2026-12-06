@@ -9,7 +9,9 @@ use std::{
     marker::PhantomData,
 };
 
-use nara_asset::{AssetProductRef, AssetRef, ImportedProductId, StableAssetId};
+use nara_asset::{
+    AssetProductRef, AssetRef, AssetReferenceDemand, ImportedProductId, StableAssetId,
+};
 use nara_core::{
     Aabb3d, Affine3A, AssetId, BoundingSphere, Color, EntityUuid, IVec3, Mat3, Mat4, Quat, Ray3d,
     RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
@@ -26,8 +28,34 @@ use crate::{Bytes, ComponentCodecError, PackedF32, PackedI32, PackedU16, PackedU
 /// An identity reference stored in a typed Postcard component payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostcardReference {
-    Asset(AssetProductRef),
+    Asset {
+        reference: AssetProductRef,
+        demand: AssetReferenceDemand,
+    },
     Entity(EntityUuid),
+}
+
+impl PostcardReference {
+    #[must_use]
+    pub const fn asset(reference: AssetProductRef, demand: AssetReferenceDemand) -> Self {
+        Self::Asset { reference, demand }
+    }
+
+    #[must_use]
+    pub const fn immediate_asset(reference: AssetProductRef) -> Self {
+        Self::Asset {
+            reference,
+            demand: AssetReferenceDemand::Immediate,
+        }
+    }
+
+    #[must_use]
+    pub const fn deferred_asset(reference: AssetProductRef) -> Self {
+        Self::Asset {
+            reference,
+            demand: AssetReferenceDemand::Deferred,
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -395,6 +423,28 @@ pub fn visit_postcard_field_references<T: PostcardField>(
     Ok(())
 }
 
+pub fn visit_postcard_field_references_with_demand<T: PostcardField>(
+    value: &T,
+    demand: Option<AssetReferenceDemand>,
+    visit: &mut dyn FnMut(PostcardReference),
+) -> Result<(), ComponentCodecError> {
+    if !T::HAS_REFERENCES {
+        return Ok(());
+    }
+    match demand {
+        Some(override_demand) => value.visit_references(&mut |reference| {
+            let reference = match reference {
+                PostcardReference::Asset { reference, .. } => {
+                    PostcardReference::asset(reference, override_demand)
+                }
+                entity @ PostcardReference::Entity(_) => entity,
+            };
+            visit(reference);
+        }),
+        None => value.visit_references(visit),
+    }
+}
+
 fn binary_error(field: &str, error: postcard::Error) -> ComponentCodecError {
     ComponentCodecError::invalid_field(field, format!("a typed Postcard value ({error})"))
 }
@@ -678,7 +728,7 @@ macro_rules! uuid_field {
 }
 
 uuid_field!(
-    AssetId => |id| PostcardReference::Asset(AssetProductRef::primary(id)),
+    AssetId => |id| PostcardReference::immediate_asset(AssetProductRef::primary(id)),
     EntityUuid => PostcardReference::Entity
 );
 
@@ -739,7 +789,7 @@ impl PostcardField for AssetRef {
         &self,
         visit: &mut dyn FnMut(PostcardReference),
     ) -> Result<(), ComponentCodecError> {
-        visit(PostcardReference::Asset(referenced_product(
+        visit(PostcardReference::immediate_asset(referenced_product(
             self,
             "<asset-ref>",
         )?));
@@ -780,7 +830,7 @@ impl PostcardField for AssetProductRef {
         &self,
         visit: &mut dyn FnMut(PostcardReference),
     ) -> Result<(), ComponentCodecError> {
-        visit(PostcardReference::Asset(*self));
+        visit(PostcardReference::immediate_asset(*self));
         Ok(())
     }
 }

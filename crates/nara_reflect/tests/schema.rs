@@ -499,7 +499,7 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
         .unwrap();
     assert_eq!(
         dynamic_refs,
-        [primary, primary, primary, auxiliary].map(PostcardReference::Asset)
+        [primary, primary, primary, auxiliary].map(PostcardReference::immediate_asset)
     );
     assert_eq!(dynamic_refs, native_refs);
     assert_eq!(encoded, expected.encode_postcard().unwrap());

@@ -39,20 +39,25 @@ pub use manager::{
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
-/// Validated NSCN bytes with the product references required by their component values.
+/// Validated NSCN bytes with the immediate and deferred product references required by their
+/// component values.
 #[derive(Clone, Debug)]
 pub struct SceneAsset {
     bytes: Arc<[u8]>,
     dependencies: Arc<[AssetProductRef]>,
+    deferred_dependencies: Arc<[AssetProductRef]>,
 }
 
 impl SceneAsset {
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, CookedSceneError> {
         let bytes = bytes.into();
-        let dependencies = Arc::from(CookedScene::parse(&bytes)?.asset_dependencies());
+        let cooked = CookedScene::parse(&bytes)?;
+        let dependencies = Arc::from(cooked.asset_dependencies());
+        let deferred_dependencies = Arc::from(cooked.deferred_asset_dependencies());
         Ok(Self {
             bytes,
             dependencies,
+            deferred_dependencies,
         })
     }
 
@@ -64,6 +69,11 @@ impl SceneAsset {
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
+    }
+
+    #[must_use]
+    pub fn deferred_asset_dependencies(&self) -> &[AssetProductRef] {
+        &self.deferred_dependencies
     }
 }
 
@@ -510,7 +520,8 @@ impl Plugin for ScenePlugin {
                 message: error.to_string(),
             })?;
         let loader = SceneAssetLoader::default();
-        app.register_schema::<PrefabOrigin>()
+        app.ensure_schema::<crate::Tags>()
+            .and_then(|app| app.register_schema::<PrefabOrigin>())
             .and_then(|app| app.register_schema::<PrefabMember>())
             .map_err(|error| PluginError::SetupFailed {
                 plugin: SCENE_PLUGIN_ID,

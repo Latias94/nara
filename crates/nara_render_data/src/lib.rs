@@ -87,7 +87,38 @@ pub fn register_render_data_schemas(
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
-    register_builtin_scene_component::<nara_scene::Tags>(app)
+    Ok(())
+}
+
+#[cfg(feature = "runtime")]
+pub const RENDER_DATA_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.data");
+
+/// Registers built-in rendering authoring schemas with any installed reflection or scene registry.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderDataPlugin;
+
+#[cfg(feature = "runtime")]
+impl nara_app::Plugin for RenderDataPlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration =
+            nara_app::PluginDeclaration::new(RENDER_DATA_PLUGIN_ID, nara_app::PluginCategory::Core);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        register_render_data_schemas(app).map_err(|error| nara_app::PluginError::SetupFailed {
+            plugin: RENDER_DATA_PLUGIN_ID,
+            message: error.to_string(),
+        })
+    }
+
+    fn finish(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        register_render_data_schemas(app).map_err(|error| nara_app::PluginError::SetupFailed {
+            plugin: RENDER_DATA_PLUGIN_ID,
+            message: error.to_string(),
+        })
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]

@@ -146,6 +146,26 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    pub(crate) fn asset_tables(
+        &mut self,
+    ) -> Result<(Vec<AssetProductRef>, Vec<AssetProductRef>), CookedSceneError> {
+        let immediate = self.assets()?;
+        let deferred = self.assets()?;
+        let (mut i, mut j) = (0, 0);
+        while i < immediate.len() && j < deferred.len() {
+            match immediate[i].cmp(&deferred[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    return Err(CookedSceneError::Format(
+                        "asset product reference cannot be both immediate and deferred",
+                    ));
+                }
+            }
+        }
+        Ok((immediate, deferred))
+    }
+
     pub(crate) fn assets(&mut self) -> Result<Vec<AssetProductRef>, CookedSceneError> {
         let count = self.read_u32()? as usize;
         self.expect_minimum(count, PRODUCT_REF_LEN)?;

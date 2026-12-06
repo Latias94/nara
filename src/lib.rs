@@ -335,8 +335,6 @@ pub mod prelude {
         Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
         RenderTarget, RenderTargetDependency,
     };
-    #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
-    pub use nara_render_data::register_render_data_schemas;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",
@@ -345,6 +343,10 @@ pub mod prelude {
         feature = "render-wgpu"
     ))]
     pub use nara_render_data::{AlphaMode2d, RenderLayers, builtin_render_data_schemas};
+    #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+    pub use nara_render_data::{
+        RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
+    };
     pub use nara_scene::spatial::{
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
         Transform2d, Visibility,

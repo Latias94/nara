@@ -8,20 +8,24 @@ use super::SceneAssetError;
 #[cfg(feature = "cook")]
 use super::SceneAssetLoader;
 
-/// Validated NPRF bytes and their hard product dependencies.
+/// Validated NPRF bytes and their immediate and deferred product dependencies.
 #[derive(Clone, Debug)]
 pub struct PrefabAsset {
     bytes: Arc<[u8]>,
     dependencies: Arc<[AssetProductRef]>,
+    deferred_dependencies: Arc<[AssetProductRef]>,
 }
 
 impl PrefabAsset {
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, CookedSceneError> {
         let bytes = bytes.into();
-        let dependencies = Arc::from(CookedPrefab::parse(&bytes)?.asset_dependencies());
+        let cooked = CookedPrefab::parse(&bytes)?;
+        let dependencies = Arc::from(cooked.asset_dependencies());
+        let deferred_dependencies = Arc::from(cooked.deferred_asset_dependencies());
         Ok(Self {
             bytes,
             dependencies,
+            deferred_dependencies,
         })
     }
 
@@ -33,6 +37,11 @@ impl PrefabAsset {
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
+    }
+
+    #[must_use]
+    pub fn deferred_asset_dependencies(&self) -> &[AssetProductRef] {
+        &self.deferred_dependencies
     }
 }
 

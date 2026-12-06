@@ -19,13 +19,13 @@ use nara_asset::{
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
 };
-use nara_audio::{AudioClipSource, AudioCodec, validate_cooked_audio};
+use nara_audio::{AudioClipSource, AudioCodec, AudioStreamPlayer, validate_cooked_audio};
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render_2d::material::SpriteMaterialAsset;
 use nara_render_core::shader::validate_post_process_wgsl;
 use nara_render_data::{
-    SpriteMaterialData,
+    LodGroup3d, ParticleEmitter2d, SpriteMaterialData, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -70,11 +70,20 @@ struct SpriteAnimationReference {
     clip: String,
 }
 
+struct AudioStreamReference {
+    owner: AssetProductRef,
+    entity: EntityUuid,
+    field: &'static str,
+    clip: AssetId,
+}
+
 #[derive(Default)]
 struct ProductLinks {
     tilemaps: Vec<TilemapReference>,
     tile_counts: BTreeMap<AssetProductRef, usize>,
     sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
+    audio_streams: Vec<AudioStreamReference>,
+    audio_codecs: BTreeMap<AssetProductRef, AudioCodec>,
     product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind)>,
     image_extents: BTreeMap<AssetProductRef, ImageExtent>,
     fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
@@ -297,6 +306,20 @@ impl Cooker {
                 }
             }
         }
+        for stream in links.audio_streams {
+            check_stop(stop)?;
+            let clip = AssetProductRef::primary(stream.clip);
+            let codec = *links
+                .audio_codecs
+                .get(&clip)
+                .ok_or_else(|| self.missing_product(clip, Some(stream.owner)))?;
+            if codec != AudioCodec::OggVorbis {
+                return Err(self.asset(stream.owner.source_id())?.error(format!(
+                    "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis audio, got {codec:?} from '{}'",
+                    stream.entity, stream.field, stream.owner, stream.clip
+                )));
+            }
+        }
         if self.cache_misses > 0
             && let Some(cache) = &self.cache
         {
@@ -393,11 +416,11 @@ impl Cooker {
         match kind {
             NpakEntryKind::Scene => {
                 let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend_from_slice(scene.asset_dependencies());
+                dependencies.extend(scene.all_asset_dependencies());
             }
             NpakEntryKind::Prefab => {
                 let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
-                dependencies.extend_from_slice(prefab.asset_dependencies());
+                dependencies.extend(prefab.all_asset_dependencies());
                 let prepared = prefab
                     .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
@@ -451,10 +474,9 @@ impl Cooker {
             NpakEntryKind::Raw => {}
             NpakEntryKind::Custom(_) => compress = true,
             NpakEntryKind::Audio => {
-                compress = matches!(
-                    validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?,
-                    AudioCodec::PcmWav
-                );
+                let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
+                links.audio_codecs.insert(reference, codec);
+                compress = matches!(codec, AudioCodec::PcmWav);
             }
             NpakEntryKind::Font => {
                 nara_ui::FontFace::validate_bytes(&bytes, 0).map_err(|error| asset.error(error))?;
@@ -586,7 +608,7 @@ impl Cooker {
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
             self.read_prefab(id, &mut prefab_inputs)
         })?;
-        let version = self.document_cache_version("nara.scene.nscn.v2", prefab_inputs);
+        let version = self.document_cache_version("nara.scene.nscn.v3", prefab_inputs);
         let (bytes, hit) = self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)
@@ -608,7 +630,7 @@ impl Cooker {
             self.read_prefab(id, &mut prefab_inputs)
         })
         .map_err(|error| asset.cook_error(error))?;
-        let version = self.document_cache_version("nara.prefab.nprf.v1.1", prefab_inputs);
+        let version = self.document_cache_version("nara.prefab.nprf.v1.2", prefab_inputs);
         self.cached(asset, source, &version, NpakEntryKind::Prefab, |_| {
             prepared
                 .encode()
@@ -769,6 +791,10 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
     registry
         .register_builtins()
         .and_then(|registry| registry.register::<AudioClipSource>())
+        .and_then(|registry| registry.register::<AudioStreamPlayer>())
+        .and_then(|registry| registry.register::<LodGroup3d>())
+        .and_then(|registry| registry.register::<WorldUi3d>())
+        .and_then(|registry| registry.register::<ParticleEmitter2d>())
         .map_err(|error| asset.error(error))?;
     Ok(registry)
 }
@@ -793,6 +819,45 @@ fn record_component_links(
         }
         if let Some(audio) = row.get::<AudioClipSource>() {
             links.require_primary(owner, audio.clip, NpakEntryKind::Audio);
+        }
+        if let Some(stream) = row.get::<AudioStreamPlayer>()
+            && let Some(clip) = stream.clip
+        {
+            links.require_primary(owner, clip, NpakEntryKind::Audio);
+            links.audio_streams.push(AudioStreamReference {
+                owner,
+                entity: row.id(),
+                field: "clip",
+                clip,
+            });
+        }
+        if let Some(lod) = row.get::<LodGroup3d>() {
+            for level in &lod.levels {
+                links
+                    .product_kinds
+                    .push((owner, level.mesh, NpakEntryKind::Mesh));
+                if let Some(material) = level.material {
+                    links
+                        .product_kinds
+                        .push((owner, material, NpakEntryKind::Material3d));
+                }
+            }
+        }
+        if let Some(ui) = row.get::<WorldUi3d>()
+            && let WorldUiSource::Document {
+                asset: document, ..
+            } = &ui.source
+        {
+            links
+                .product_kinds
+                .push((owner, *document, NpakEntryKind::FretBundle));
+        }
+        if let Some(particles) = row.get::<ParticleEmitter2d>()
+            && let Some(texture) = particles.config.texture
+        {
+            links
+                .product_kinds
+                .push((owner, texture, NpakEntryKind::Image));
         }
         if let Some(map) = row.get::<TilemapSource>() {
             map.validate().map_err(|error| {

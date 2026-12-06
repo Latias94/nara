@@ -1482,7 +1482,8 @@ fn a_deep_prefab_hierarchy_unloads_on_a_small_stack() {
 
 #[test]
 fn nprf_rejects_malformed_records_and_invalid_references_before_spawning() {
-    const HEADER: usize = 40;
+    const ASSET_HEADER: usize = 40;
+    const HEADER: usize = 44;
     const SLOT: usize = 40;
     let source = document(
         700,
@@ -1543,7 +1544,7 @@ fn nprf_rejects_malformed_records_and_invalid_references_before_spawning() {
     let source = document(700, vec![root.clone(), row(1, "Child", Some(ROOT))]);
     let with_refs = cook_single(source, &catalog()).bytes;
     let mut bad_asset = with_refs.clone();
-    bad_asset[HEADER..HEADER + 16].copy_from_slice(asset(104).as_uuid().as_bytes());
+    bad_asset[ASSET_HEADER..ASSET_HEADER + 16].copy_from_slice(asset(104).as_uuid().as_bytes());
     assert!(matches!(
         CookedPrefab::parse(&bad_asset)
             .unwrap()
@@ -1609,7 +1610,13 @@ fn prefab_lineage_is_reserved_in_cook_and_decode() {
         // Reframe a valid NSCN column so NPRF encounters the reserved type with a valid digest.
         let scene = cook_flattened_scene(&document, &catalog).unwrap().bytes;
         let dependencies = u32::from_le_bytes(scene[32..36].try_into().unwrap()) as usize;
-        let row_end = 36 + dependencies * 32 + 20;
+        let deferred_offset = 36 + dependencies * 32;
+        let deferred = u32::from_le_bytes(
+            scene[deferred_offset..deferred_offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let row_end = deferred_offset + 4 + deferred * 32 + 20;
         let mut prefab = b"NPRF".to_vec();
         prefab.extend_from_slice(&scene[4..12]);
         prefab.extend_from_slice(&0_u32.to_le_bytes());
@@ -1655,4 +1662,83 @@ fn prefab_cook_bounds_cumulative_mount_binding_paths() {
             PrefabError::BindingPathByteLimit { .. }
         ))
     ));
+}
+
+#[test]
+fn standalone_scene_plugin_cooks_and_loads_scene_and_prefab_with_tags() {
+    use nara_scene::{Tags, switch_scene_sync};
+
+    let scene_id = asset(901);
+    let prefab_id = asset(902);
+    let scene_entity = entity(903);
+    let prefab_root = entity(904);
+    let instance_uuid = entity(905);
+
+    let mut scene_row = row(903, "Tagged Scene Entity", None);
+    scene_row
+        .set(&Tags::single("scene-tag").with_tag("common"))
+        .unwrap();
+    let scene_doc = document(901, vec![scene_row]);
+
+    let mut prefab_row = row(904, "Tagged Prefab Root", None);
+    prefab_row
+        .set(&Tags::single("prefab-tag").with_tag("common"))
+        .unwrap();
+    let prefab_doc = document(902, vec![prefab_row]);
+
+    let builtins = nara_scene::authoring::builtin_component_schemas().unwrap();
+    let scene_ron = scene_doc.to_ron_with(&builtins).unwrap();
+    let prefab_ron = prefab_doc.to_ron_with(&builtins).unwrap();
+
+    let mut source = MemoryAssetSource::new();
+    source
+        .insert(&asset_id_path(scene_id), scene_ron.into_bytes())
+        .unwrap();
+    source
+        .insert(&asset_id_path(prefab_id), prefab_ron.into_bytes())
+        .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    assert!(
+        nara_reflect::component_registry(app.world())
+            .unwrap()
+            .components()
+            .iter()
+            .any(|schema| schema.id().as_str() == Tags::COMPONENT_ID)
+    );
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Source,
+        source,
+        [
+            (scene_id, NpakEntryKind::Scene),
+            (prefab_id, NpakEntryKind::Prefab),
+        ],
+    ))
+    .unwrap();
+
+    let world = app.world_mut().unwrap();
+    let scene_instance = switch_scene_sync(world, scene_id).unwrap();
+    let live_scene_entity = world
+        .resource::<SceneManager>()
+        .entities(scene_instance)
+        .unwrap()[&scene_entity];
+    assert_eq!(
+        world.get::<Tags>(live_scene_entity),
+        Some(&Tags::single("scene-tag").with_tag("common"))
+    );
+
+    let prefab_outcome = instantiate_prefab_sync(
+        world,
+        prefab_id,
+        PrefabInstantiateOptions::default().with_instance_uuid(instance_uuid),
+    )
+    .unwrap();
+    assert_eq!(prefab_outcome.root_uuid, instance_uuid);
+    assert_eq!(
+        world.get::<Tags>(prefab_outcome.root),
+        Some(&Tags::single("prefab-tag").with_tag("common"))
+    );
+    assert_ne!(prefab_root, instance_uuid);
 }

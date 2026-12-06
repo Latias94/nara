@@ -881,7 +881,17 @@ fn postcard_impl(
         let pattern = case.pattern(quote!(Self));
         let fields = case.fields.iter().map(|field| {
             let binding = Case::bind(&field.ident);
-            quote!(#support::visit_postcard_field_references(#binding, _visit)?;)
+            match field.asset_demand {
+                Some((demand, _)) => {
+                    let demand = demand.tokens(support);
+                    quote!(#support::visit_postcard_field_references_with_demand(
+                        #binding,
+                        ::core::option::Option::Some(#demand),
+                        _visit,
+                    )?;)
+                }
+                None => quote!(#support::visit_postcard_field_references(#binding, _visit)?;),
+            }
         });
         quote!(#pattern => { #(#fields)* })
     });

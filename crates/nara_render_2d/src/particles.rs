@@ -355,6 +355,12 @@ impl Plugin for ParticlePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: PARTICLE_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })?;
         crate::register_resetting_state::<ParticleEmitter2d, ParticleEmitterState2d>(
             app,
             PARTICLE_PLUGIN_ID,
@@ -378,6 +384,15 @@ impl Plugin for ParticlePlugin {
             advance_virtual.in_set(ParticleUpdateSet),
         )?;
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::register_render_data_schemas(app).map_err(|error| {
+            PluginError::SetupFailed {
+                plugin: PARTICLE_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
     }
 }
 
