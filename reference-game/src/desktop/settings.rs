@@ -118,6 +118,31 @@ fn acknowledge(
 }
 
 pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> SystemResult {
+    install_with_edits(world, store, |settings| settings.clone())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn restore_web(
+    world: &mut World,
+    store: GameSaveStore,
+    after_timeout: bool,
+) -> SystemResult {
+    let edited = after_timeout.then(|| world.resource::<Settings>().clone());
+    install_with_edits(world, Some(store), |saved| {
+        if let Some(mut edited) = edited {
+            merge_web_edits(&mut edited, &Settings::default(), saved);
+            edited
+        } else {
+            saved.clone()
+        }
+    })
+}
+
+fn install_with_edits(
+    world: &mut World,
+    store: Option<GameSaveStore>,
+    edit: impl FnOnce(&Settings) -> Settings,
+) -> SystemResult {
     let mut settings = Settings::default();
     if let Some(store) = &store {
         match store.load_with_backup::<SettingsSnapshot>(SAVE_SLOT) {
@@ -131,9 +156,10 @@ pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> System
             Err(error) => eprintln!("Night Relay could not load settings: {error}"),
         }
     }
+    let edited = edit(&settings);
     world.insert_resource(SettingsStorage {
         store,
-        saved: settings.clone(),
+        saved: settings,
         applied: None,
         #[cfg(target_arch = "wasm32")]
         pending: None,
@@ -142,8 +168,20 @@ pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> System
         #[cfg(target_arch = "wasm32")]
         merge_base: None,
     });
-    world.insert_resource(settings);
+    world.insert_resource(edited);
     apply(world)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn merge_web_edits(edited: &mut Settings, baseline: &Settings, latest: &Settings) {
+    macro_rules! merge {
+        ($($field:ident),+ $(,)?) => {
+            $(if edited.$field == baseline.$field { edited.$field.clone_from(&latest.$field); })+
+        };
+    }
+    merge!(
+        master, sfx, muted, borderless, bloom, shake, rumble, callsign, bindings
+    );
 }
 
 pub(super) fn apply(world: &mut World) -> SystemResult {
@@ -280,14 +318,7 @@ pub(super) fn save(world: &mut World) -> SystemResult {
             .value
             .map_or_else(Settings::default, SettingsSnapshot::into_settings);
         let baseline = storage.merge_base.as_ref().unwrap_or(&storage.saved);
-        macro_rules! merge {
-            ($($field:ident),+ $(,)?) => {
-                $(if edited.$field == baseline.$field { edited.$field.clone_from(&latest.$field); })+
-            };
-        }
-        merge!(
-            master, sfx, muted, borderless, bloom, shake, rumble, callsign, bindings
-        );
+        merge_web_edits(&mut edited, baseline, &latest);
         storage.merge_base = Some(latest);
         storage.pending = None;
     }

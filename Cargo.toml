@@ -300,3 +300,11 @@ required-features = ["runtime-core", "serde"]
 [[test]]
 name = "window_surface_retirement"
 required-features = ["runtime-window"]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

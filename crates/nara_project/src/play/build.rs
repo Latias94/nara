@@ -172,6 +172,17 @@ pub fn build(
 pub fn build_interruptible(
     request: &BuildRequest<'_>,
     trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<PathBuf, BuildError> {
+    build_interruptible_in_profile(request, None, &[], trust, stop, emit)
+}
+
+pub(crate) fn build_interruptible_in_profile(
+    request: &BuildRequest<'_>,
+    profile: Option<&str>,
+    rustc_args: &[&str],
+    trust: ProjectTrust,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<PathBuf, BuildError> {
@@ -185,8 +196,13 @@ pub fn build_interruptible(
     let manifest = request.canonical_manifest(&directory)?;
     let cargo = cargo_executable()?;
     let target = request.target.unwrap_or("host-tuple");
+    let subcommand = if rustc_args.is_empty() {
+        "build"
+    } else {
+        "rustc"
+    };
     let mut arguments: Vec<OsString> = vec![
-        "build".into(),
+        subcommand.into(),
         "--message-format=json".into(),
         format!("--target={target}").into(),
         "--manifest-path".into(),
@@ -194,7 +210,9 @@ pub fn build_interruptible(
         format!("--package={}", request.package).into(),
         format!("--bin={}", request.binary).into(),
     ];
-    if request.release {
+    if let Some(profile) = profile {
+        arguments.extend(["--profile".into(), profile.into()]);
+    } else if request.release {
         arguments.push("--release".into());
     }
     request.append_feature_arguments(&mut arguments);
@@ -216,6 +234,10 @@ pub fn build_interruptible(
             OsString::from("--target-dir"),
             artifacts.as_os_str().to_owned(),
         ]);
+    }
+    if !rustc_args.is_empty() {
+        arguments.push("--".into());
+        arguments.extend(rustc_args.iter().map(OsString::from));
     }
 
     let mut messages = BuildMessages::new(&manifest, request.binary);

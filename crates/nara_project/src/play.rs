@@ -27,7 +27,7 @@ pub use build::{
     build_interruptible,
 };
 #[cfg(feature = "delivery")]
-pub(crate) use build::{cargo_executable, program_path};
+pub(crate) use build::{build_interruptible_in_profile, cargo_executable, program_path};
 use output::LinePipe;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);

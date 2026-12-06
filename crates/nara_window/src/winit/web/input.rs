@@ -1,7 +1,14 @@
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
+use js_sys::{
+    Function, Promise, Reflect,
+    futures::{JsFuture, spawn_local},
+};
 use nara_input::ImeEventKind;
-use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{
     CompositionEvent, Document, Event, EventTarget, FocusEvent, FocusOptions, HtmlCanvasElement,
     HtmlElement, HtmlTextAreaElement, InputEvent, KeyboardEvent,
@@ -9,17 +16,20 @@ use web_sys::{
 use winit::{
     event::{ElementState, RawKeyEvent},
     keyboard::PhysicalKey,
+    window::CursorGrabMode,
 };
 
 use super::{
     AppRunError, EventLoopProxy, WindowId, WindowImeRect, WinitApp, WinitUserEvent,
     is_active_element,
 };
+use crate::winit::pointer_lock::PointerLockState;
 use crate::{ImeCompositionToken, ImeFocusToken, PointerCaptureToken, winit::convert_physical_key};
 
 #[derive(Debug)]
 pub(in crate::winit) enum WebInput {
     Focus(bool),
+    PointerLockChanged,
     Key {
         key: PhysicalKey,
         state: ElementState,
@@ -43,6 +53,9 @@ impl WinitApp {
         match input {
             WebInput::Focus(focused) if self.is_window_focused(id) != focused => {
                 self.apply_focus_driver_event(id, focused)?;
+            }
+            WebInput::PointerLockChanged => {
+                self.sync_cursor_grab_feedback()?;
             }
             WebInput::Key {
                 key,
@@ -84,6 +97,83 @@ impl WinitApp {
 struct InputSender {
     id: WindowId,
     proxy: EventLoopProxy<WinitUserEvent>,
+}
+
+struct PointerLock {
+    document: Document,
+    canvas: HtmlCanvasElement,
+    state: RefCell<PointerLockState>,
+    sender: InputSender,
+}
+
+impl PointerLock {
+    fn owned(&self) -> bool {
+        self.document.pointer_lock_element().as_ref() == Some(self.canvas.as_ref())
+    }
+
+    fn set(self: &Rc<Self>, mode: CursorGrabMode) -> bool {
+        match mode {
+            CursorGrabMode::None => {
+                self.state.borrow_mut().release();
+                self.release_if_unrequested()
+            }
+            CursorGrabMode::Confined => false,
+            CursorGrabMode::Locked => {
+                let Some(request) = self.state.borrow_mut().request(self.owned()) else {
+                    return true;
+                };
+                let Ok(result) = call_method(self.canvas.as_ref(), "requestPointerLock") else {
+                    self.settled(request, false);
+                    return false;
+                };
+                // Older browsers return void and finish through the document events.
+                if !result.is_undefined() {
+                    let lock = Rc::clone(self);
+                    spawn_local(async move {
+                        let acquired = JsFuture::from(Promise::resolve(&result)).await.is_ok();
+                        lock.settled(request, acquired);
+                        lock.release_if_unrequested();
+                        lock.sender.send(WebInput::PointerLockChanged);
+                    });
+                }
+                true
+            }
+        }
+    }
+
+    fn settled(&self, request: u64, acquired: bool) {
+        let lost = self.state.borrow_mut().settled(request, acquired);
+        if let Some(token) = lost {
+            self.sender.send(WebInput::CaptureLost(token));
+        }
+    }
+
+    fn changed(&self) {
+        self.state.borrow_mut().lock_changed(self.owned());
+        self.release_if_unrequested();
+        self.sender.send(WebInput::PointerLockChanged);
+    }
+
+    fn rejected(&self) {
+        let pending = self.state.borrow().pending();
+        if let Some(request) = pending {
+            self.settled(request, false);
+        }
+    }
+
+    fn release_if_unrequested(&self) -> bool {
+        if !self.state.borrow().should_release(self.owned()) {
+            return true;
+        }
+        // The host page can own a different lock. Release only this canvas's lock.
+        call_method(self.document.as_ref(), "exitPointerLock").is_ok()
+    }
+}
+
+fn call_method(target: &JsValue, name: &str) -> Result<JsValue, JsValue> {
+    Reflect::get(target, &JsValue::from_str(name))?
+        .dyn_into::<Function>()?
+        .call0(target)
 }
 
 impl InputSender {
@@ -144,6 +234,7 @@ pub(super) struct WebInputBridge {
     canvas: HtmlCanvasElement,
     editor: HtmlTextAreaElement,
     composition: Rc<Composition>,
+    pointer_lock: Rc<PointerLock>,
     listeners: Vec<Listener>,
 }
 
@@ -177,19 +268,39 @@ impl WebInputBridge {
              border: 0; opacity: 0; pointer-events: none; resize: none; font-size: 16px;",
         );
 
+        let sender = InputSender { id, proxy };
+        let pointer_lock = Rc::new(PointerLock {
+            document: document.clone(),
+            canvas: canvas.clone(),
+            state: RefCell::default(),
+            sender: sender.clone(),
+        });
         let mut bridge = Self {
             document: document.clone(),
             canvas: canvas.clone(),
             editor,
             composition: Rc::new(Composition::default()),
+            pointer_lock: pointer_lock.clone(),
             listeners: Vec::new(),
         };
-        let sender = InputSender { id, proxy };
         bridge.listen_for_focus(window, &sender)?;
         bridge.listen_for_text(&sender)?;
+        let lock = pointer_lock.clone();
+        bridge.listeners.push(Listener::new(
+            document,
+            "pointerlockchange",
+            move |_: Event| lock.changed(),
+        )?);
+        let lock = pointer_lock.clone();
+        bridge.listeners.push(Listener::new(
+            document,
+            "pointerlockerror",
+            move |_: Event| lock.rejected(),
+        )?);
         for name in ["pointercancel", "lostpointercapture"] {
             let capture = Rc::clone(&capture);
             let sender = sender.clone();
+            let lock = pointer_lock.clone();
             bridge
                 .listeners
                 .push(Listener::new(canvas, name, move |event: Event| {
@@ -198,6 +309,11 @@ impl WebInputBridge {
                         .and_then(|value| value.as_string());
                     if pointer_type.as_deref() == Some("mouse")
                         && let Some(token) = capture.get()
+                        && let Some(token) = lock.state.borrow_mut().capture_lost(
+                            token,
+                            name == "pointercancel",
+                            lock.owned(),
+                        )
                     {
                         sender.send(WebInput::CaptureLost(token));
                     }
@@ -209,6 +325,10 @@ impl WebInputBridge {
             .append_child(&bridge.editor)
             .map_err(|_| AppRunError::runner("could not mount the browser IME text control"))?;
         Ok(bridge)
+    }
+
+    pub(super) fn try_set_cursor_grab(&self, mode: CursorGrabMode) -> bool {
+        self.pointer_lock.set(mode)
     }
 
     pub(super) fn is_focused(&self) -> bool {
@@ -414,6 +534,7 @@ impl WebInputBridge {
 
 impl Drop for WebInputBridge {
     fn drop(&mut self) {
+        self.pointer_lock.set(CursorGrabMode::None);
         self.listeners.clear();
         self.editor.remove();
     }

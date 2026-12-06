@@ -65,6 +65,9 @@ impl WinitApp {
             .as_ref()
             .is_some_and(|controls| controls.id == window_id)
         {
+            if let Err(error) = self.retire_window_controls() {
+                self.record_primary_failure(error);
+            }
             self.window_controls = None;
         }
 
@@ -117,7 +120,9 @@ impl WinitApp {
             WinitShutdownState::Retiring => return self.poll_native_shutdown_transition(now),
             WinitShutdownState::Running => {
                 self.shutdown = WinitShutdownState::Retiring;
-                self.retire_window_controls();
+                if let Err(error) = self.retire_window_controls() {
+                    self.record_primary_failure(error);
+                }
                 self.presentation_next_wake = None;
                 self.retirement_deadline = Some(
                     now.checked_add(self.native_retirement_budget)

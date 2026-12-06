@@ -1,4 +1,4 @@
-use js_sys::{Array, Object};
+use js_sys::{Array, Function, Object, Reflect};
 use tracing::warn;
 use wasm_bindgen::prelude::{wasm_bindgen, Closure};
 use wasm_bindgen::{JsCast, JsValue};
@@ -10,6 +10,7 @@ use web_sys::{
 use crate::dpi::{LogicalSize, PhysicalSize};
 
 use super::super::backend;
+use super::animation_frame::AnimationFrameHandler;
 use super::canvas::Style;
 use super::media_query_handle::MediaQueryListHandle;
 
@@ -55,6 +56,8 @@ struct ResizeScaleInternal {
     style: Style,
     mql: RefCell<MediaQueryListHandle>,
     observer: ResizeObserver,
+    uses_device_pixel_box: Cell<bool>,
+    reobserve_content_box: AnimationFrameHandler,
     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
     resize_handler: Box<dyn Fn(PhysicalSize<u32>)>,
@@ -87,7 +90,9 @@ impl ResizeScaleInternal {
             let weak_self = weak_self.clone();
             let observer_closure = Closure::new(move |entries: Array, _| {
                 if let Some(this) = weak_self.upgrade() {
-                    let size = this.process_entry(entries);
+                    let Some(size) = this.process_entry(entries) else {
+                        return;
+                    };
 
                     if this.notify_scale.replace(false) {
                         let scale = backend::scale_factor(&this.window);
@@ -97,7 +102,16 @@ impl ResizeScaleInternal {
                     }
                 }
             });
-            let observer = Self::create_observer(&canvas, observer_closure.as_ref());
+            let observer = ResizeObserver::new(observer_closure.as_ref().unchecked_ref())
+                .expect("Failed to create `ResizeObserver`");
+            let uses_device_pixel_box =
+                Self::observe(&observer, &canvas, has_device_pixel_support());
+            let mut reobserve_content_box = AnimationFrameHandler::new(window.clone());
+            reobserve_content_box.on_animation_frame({
+                let observer = observer.clone();
+                let canvas = canvas.clone();
+                move || observer.observe(&canvas)
+            });
 
             Self {
                 window,
@@ -106,6 +120,8 @@ impl ResizeScaleInternal {
                 style,
                 mql: RefCell::new(mql),
                 observer,
+                uses_device_pixel_box: Cell::new(uses_device_pixel_box),
+                reobserve_content_box,
                 _observer_closure: observer_closure,
                 scale_handler: Box::new(scale_handler),
                 resize_handler: Box::new(resize_handler),
@@ -133,20 +149,17 @@ impl ResizeScaleInternal {
         mql
     }
 
-    fn create_observer(canvas: &HtmlCanvasElement, closure: &JsValue) -> ResizeObserver {
-        let observer = ResizeObserver::new(closure.as_ref().unchecked_ref())
-            .expect("Failed to create `ResizeObserver`");
-
-        // Safari doesn't support `devicePixelContentBoxSize`
-        if has_device_pixel_support() {
-            let options = ResizeObserverOptions::new();
-            options.set_box(ResizeObserverBoxOptions::DevicePixelContentBox);
-            observer.observe_with_options(canvas, &options);
-        } else {
-            observer.observe(canvas);
+    fn observe(
+        observer: &ResizeObserver,
+        canvas: &HtmlCanvasElement,
+        try_device_pixel_box: bool,
+    ) -> bool {
+        if try_device_pixel_box && try_observe_device_pixel_box(observer, canvas).is_ok() {
+            return true;
         }
 
-        observer
+        observer.observe(canvas);
+        false
     }
 
     fn notify(&self) {
@@ -163,20 +176,35 @@ impl ResizeScaleInternal {
             return;
         }
 
-        // Safari doesn't support `devicePixelContentBoxSize`
-        if has_device_pixel_support() {
+        if self.uses_device_pixel_box.get() {
             self.observer.unobserve(&self.canvas);
-            self.observer.observe(&self.canvas);
-
-            return;
+            let uses_device_pixel_box = Self::observe(&self.observer, &self.canvas, true);
+            self.uses_device_pixel_box.set(uses_device_pixel_box);
+            if uses_device_pixel_box {
+                return;
+            }
         }
 
-        let mut size = LogicalSize::new(
-            backend::style_size_property(&self.style, "width"),
-            backend::style_size_property(&self.style, "height"),
-        );
+        // An ancestor with display:none leaves computed CSS dimensions intact, but the canvas
+        // has no layout box. Inspect the rect list without adding a web-sys feature to Winit.
+        let has_layout_box =
+            Reflect::get(self.canvas.as_ref(), &JsValue::from_str("getClientRects"))
+                .and_then(JsCast::dyn_into::<Function>)
+                .and_then(|method| method.call0(self.canvas.as_ref()))
+                .and_then(|rects| Reflect::get(&rects, &JsValue::from_str("length")))
+                .ok()
+                .and_then(|length| length.as_f64())
+                .is_none_or(|length| length > 0.);
+        let mut size = if has_layout_box {
+            LogicalSize::new(
+                backend::style_size_property(&self.style, "width"),
+                backend::style_size_property(&self.style, "height"),
+            )
+        } else {
+            LogicalSize::new(0., 0.)
+        };
 
-        if self.style.get("box-sizing") == "border-box" {
+        if has_layout_box && self.style.get("box-sizing") == "border-box" {
             size.width -= backend::style_size_property(&self.style, "border-left-width")
                 + backend::style_size_property(&self.style, "border-right-width")
                 + backend::style_size_property(&self.style, "padding-left")
@@ -224,28 +252,34 @@ impl ResizeScaleInternal {
         self.notify();
     }
 
-    fn process_entry(&self, entries: Array) -> PhysicalSize<u32> {
-        let entry: ResizeObserverEntry = entries.get(0).unchecked_into();
-
-        // Safari doesn't support `devicePixelContentBoxSize`
-        if !has_device_pixel_support() {
-            let rect = entry.content_rect();
-
-            return LogicalSize::new(rect.width(), rect.height())
-                .to_physical(backend::scale_factor(&self.window));
+    fn process_entry(&self, entries: Array) -> Option<PhysicalSize<u32>> {
+        if entries.length() == 0 {
+            return None;
         }
+        let entry = entries.get(0).dyn_into::<ResizeObserverEntry>().ok()?;
 
-        let entry: ResizeObserverSize =
-            entry.device_pixel_content_box_size().get(0).unchecked_into();
+        let size =
+            if self.uses_device_pixel_box.get() { device_pixel_box_size(&entry) } else { None };
+        let Some(size) = size else {
+            if self.uses_device_pixel_box.replace(false) {
+                self.observer.unobserve(&self.canvas);
+                // Re-observing during delivery can trigger a ResizeObserver loop error.
+                self.reobserve_content_box.request();
+            }
+
+            let rect = entry.content_rect();
+            let size = LogicalSize::new(rect.width(), rect.height());
+            return Some(size.to_physical(backend::scale_factor(&self.window)));
+        };
 
         let writing_mode = self.style.get("writing-mode");
 
         // means the canvas is not inserted into the DOM
         if writing_mode.is_empty() {
-            debug_assert_eq!(entry.inline_size(), 0.);
-            debug_assert_eq!(entry.block_size(), 0.);
+            debug_assert_eq!(size.inline_size(), 0.);
+            debug_assert_eq!(size.block_size(), 0.);
 
-            return PhysicalSize::new(0, 0);
+            return Some(PhysicalSize::new(0, 0));
         }
 
         let horizontal = match writing_mode.as_str() {
@@ -262,11 +296,12 @@ impl ResizeScaleInternal {
             },
         };
 
-        if horizontal {
-            PhysicalSize::new(entry.inline_size() as u32, entry.block_size() as u32)
+        let physical_size = if horizontal {
+            PhysicalSize::new(size.inline_size() as u32, size.block_size() as u32)
         } else {
-            PhysicalSize::new(entry.block_size() as u32, entry.inline_size() as u32)
-        }
+            PhysicalSize::new(size.block_size() as u32, size.inline_size() as u32)
+        };
+        Some(physical_size)
     }
 }
 
@@ -276,7 +311,30 @@ impl Drop for ResizeScaleInternal {
     }
 }
 
-// TODO: Remove when Safari supports `devicePixelContentBoxSize`.
+fn try_observe_device_pixel_box(
+    observer: &ResizeObserver,
+    canvas: &HtmlCanvasElement,
+) -> Result<(), JsValue> {
+    let options = ResizeObserverOptions::new();
+    options.set_box(ResizeObserverBoxOptions::DevicePixelContentBox);
+
+    // Safari can throw a TypeError when selecting this box.
+    let observe =
+        Reflect::get(observer.as_ref(), &JsValue::from_str("observe"))?.dyn_into::<Function>()?;
+    observe.call2(observer.as_ref(), canvas.as_ref(), options.as_ref())?;
+    Ok(())
+}
+
+fn device_pixel_box_size(entry: &ResizeObserverEntry) -> Option<ResizeObserverSize> {
+    let sizes = entry.device_pixel_content_box_size();
+    if !Array::is_array(sizes.as_ref()) || sizes.length() == 0 {
+        return None;
+    }
+
+    sizes.get(0).dyn_into().ok()
+}
+
+// Probe the entry property before attempting to select the device-pixel box.
 // See <https://bugs.webkit.org/show_bug.cgi?id=219005>.
 pub fn has_device_pixel_support() -> bool {
     thread_local! {

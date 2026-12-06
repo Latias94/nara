@@ -1,7 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    future::poll_fn,
+    future::{Future, poll_fn},
+    pin::pin,
     rc::{Rc, Weak},
     task::{Poll, Waker},
 };
@@ -9,8 +10,8 @@ use std::{
 use nara_core::DocumentId;
 use web_sys::{
     DomException, Event, EventTarget, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest,
-    IdbTransaction, IdbTransactionMode,
-    js_sys::{Function, Object, Reflect, Uint8Array},
+    IdbTransaction, IdbTransactionMode, Window,
+    js_sys::{Function, Object, Reflect, Uint8Array, futures::spawn_local},
     wasm_bindgen::{JsCast, JsValue, closure::Closure},
 };
 
@@ -22,7 +23,9 @@ use super::{
 
 const STORE: &str = "slots";
 const INCARNATION_KEY: &str = "@incarnation";
+const PROBE_KEY: &str = "@probe";
 const DB_VERSION: u32 = 1;
+const PROBE_TIMEOUT_MS: i32 = 5_000;
 
 /// Transactional browser storage scoped to a stable project UUID and role.
 ///
@@ -64,6 +67,18 @@ impl IndexedDbSaveBackend {
         key: &SaveSlotKey,
         operation_id: SaveOperationId,
     ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        match self.legacy_import_request(namespace, key, operation_id)? {
+            Some(request) => self.commit(request).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn legacy_import_request(
+        &self,
+        namespace: &str,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitRequest>, SaveError> {
         let location = self.location();
         let storage = web_sys::window()
             .ok_or(SaveError::PermissionDenied)?
@@ -82,16 +97,37 @@ impl IndexedDbSaveBackend {
                 })
                 .transpose()
         };
-        let request = SaveCommitRequest::from_legacy(
-            key.clone(),
-            operation_id,
-            read(".nsav"),
-            read(".nsav.bak"),
-        )?;
-        match request {
-            Some(request) => self.commit(request).await.map(Some),
-            None => Ok(None),
-        }
+        SaveCommitRequest::from_legacy(key.clone(), operation_id, read(".nsav"), read(".nsav.bak"))
+    }
+
+    pub(super) async fn probe(&self) -> Result<(), SaveError> {
+        // Persistent commits need independent operation IDs even on an existing database.
+        self.new_operation_id()?;
+        let location = self.location();
+        let deadline = ProbeDeadline::start(web_sys::window().ok_or(SaveError::PermissionDenied)?)
+            .map_err(|error| js_error(&location, error))?;
+        // Probe write access in the same transaction that removes the temporary key.
+        // A successful open alone can still leave an unusable store in restricted contexts.
+        let mut probe =
+            pin!(
+                self.transact(PROBE_KEY, Transaction::Probe, move |store, _, _, _| {
+                    let key = JsValue::from_str(PROBE_KEY);
+                    store
+                        .put_with_key(&JsValue::TRUE, &key)
+                        .and_then(|_| store.delete(&key))
+                        .map_err(|error| js_error(&location, error))?;
+                    Ok(())
+                })
+            );
+        let mut expired = pin!(deadline.expired.wait());
+        poll_fn(|context| match probe.as_mut().poll(context) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => expired
+                .as_mut()
+                .poll(context)
+                .map(|()| Err(SaveError::InitializationTimedOut)),
+        })
+        .await
     }
 
     fn location(&self) -> SaveLocation {
@@ -104,8 +140,8 @@ impl IndexedDbSaveBackend {
 
     async fn transact<T: 'static>(
         &self,
-        key: &SaveSlotKey,
-        operation_id: Option<SaveOperationId>,
+        slot_name: &str,
+        mode: Transaction,
         visit: impl FnOnce(
             &IdbObjectStore,
             Option<SaveSlotRecord>,
@@ -114,10 +150,19 @@ impl IndexedDbSaveBackend {
         ) -> Result<T, SaveError>
         + 'static,
     ) -> Result<T, SaveError> {
+        let writable = !matches!(mode, Transaction::Read);
+        let (operation_id, on_commit) = match mode {
+            Transaction::Commit {
+                operation_id,
+                on_commit,
+            } => (Some(operation_id), on_commit),
+            Transaction::Read | Transaction::Probe => (None, None),
+        };
+        let notify_on_commit = on_commit.is_some();
         let location = self.location();
         let database = open_database(&self.database, &location).await?;
-        let transaction = open_transaction(&database.0, operation_id.is_some())
-            .map_err(|error| js_error(&location, error))?;
+        let transaction =
+            open_transaction(&database.0, writable).map_err(|error| js_error(&location, error))?;
         let durability = transaction_durability(&transaction);
         let store = transaction
             .object_store(STORE)
@@ -126,16 +171,15 @@ impl IndexedDbSaveBackend {
             .get(&JsValue::from_str(INCARNATION_KEY))
             .map_err(|error| js_error(&location, error))?;
         let slot = store
-            .get(&JsValue::from_str(&self.slot_name(key)))
+            .get(&JsValue::from_str(slot_name))
             .map_err(|error| js_error(&location, error))?;
 
         let completion = Rc::new(Completion::default());
         let outcome = Rc::new(RefCell::new(None));
         let version_changed = Rc::new(Cell::new(false));
-        let slot_location =
-            SaveLocation::Slot(format!("{}/{}", self.database, self.slot_name(key)));
+        let slot_location = SaveLocation::Slot(format!("{}/{slot_name}", self.database));
 
-        let _handlers = [
+        let handlers = [
             Listener::new(&slot, "success", {
                 let transaction = transaction.clone();
                 let slot = slot.clone();
@@ -158,13 +202,18 @@ impl IndexedDbSaveBackend {
             Listener::new(&transaction, "complete", {
                 let completion = completion.clone();
                 let outcome = outcome.clone();
+                let mut on_commit = on_commit;
                 move |_| {
-                    completion.finish(
-                        outcome
-                            .borrow_mut()
-                            .take()
-                            .unwrap_or_else(|| Err(unknown_outcome(operation_id))),
-                    )
+                    let result = outcome
+                        .borrow_mut()
+                        .take()
+                        .unwrap_or_else(|| Err(unknown_outcome(operation_id)));
+                    if result.is_ok()
+                        && let Some(notify) = on_commit.take()
+                    {
+                        notify();
+                    }
+                    completion.finish(result);
                 }
             })?,
             Listener::new(&transaction, "abort", {
@@ -200,48 +249,35 @@ impl IndexedDbSaveBackend {
                 move |_| completion.finish(Err(unknown_outcome(operation_id)))
             })?,
         ];
-        completion.wait().await
-    }
-}
-
-impl SaveBackend for IndexedDbSaveBackend {
-    fn capabilities(&self) -> SaveCapabilities {
-        SaveCapabilities {
-            writable: true,
-            durability: SaveDurability::Unknown,
-            cross_session_persistence: self.persistence,
+        if notify_on_commit {
+            // Once a browser transaction is active, it can commit after its caller stops
+            // waiting. The transaction task holds the completion listener through that event.
+            let result = Rc::new(Completion::default());
+            let target = result.clone();
+            spawn_local(async move {
+                let _transaction = (database, handlers);
+                target.finish(completion.wait().await);
+            });
+            result.wait().await
+        } else {
+            let _handlers = handlers;
+            completion.wait().await
         }
     }
 
-    fn load_slot<'a>(
-        &'a self,
-        key: &'a SaveSlotKey,
-    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
-        Box::pin(async move {
-            let location = key.location();
-            let capabilities = self.capabilities();
-            self.transact(key, None, move |_, record, incarnation, _| {
-                Ok(Some(match record {
-                    Some(record) => record.into_loaded(capabilities, location),
-                    None => LoadedSaveSlot::empty(incarnation, capabilities, location),
-                }))
-            })
-            .await
-        })
-    }
-
-    fn commit(
+    pub(super) fn commit_notifying(
         &self,
         request: SaveCommitRequest,
+        on_commit: Option<Box<dyn FnOnce()>>,
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         Box::pin(async move {
             let operation = request.operation_id;
             let prepared = request.prepare()?;
-            let key = prepared.key().clone();
-            let slot = JsValue::from_str(&self.slot_name(&key));
-            let location = key.location();
+            let slot_name = self.slot_name(prepared.key());
+            let slot = JsValue::from_str(&slot_name);
+            let location = prepared.key().location();
             let verified = if prepared.may_rotate_primary() {
-                self.transact(&key, None, |_, record, _, _| Ok(record))
+                self.transact(&slot_name, Transaction::Read, |_, record, _, _| Ok(record))
                     .await?
                     .as_ref()
                     .and_then(|record| prepared.verify_previous(record))
@@ -249,8 +285,11 @@ impl SaveBackend for IndexedDbSaveBackend {
                 None
             };
             self.transact(
-                &key,
-                Some(operation),
+                &slot_name,
+                Transaction::Commit {
+                    operation_id: operation,
+                    on_commit,
+                },
                 move |store, mut record, incarnation, durability| {
                     let receipt = SaveSlotRecord::apply_verified(
                         &mut record,
@@ -270,6 +309,86 @@ impl SaveBackend for IndexedDbSaveBackend {
             .await
         })
     }
+}
+
+enum Transaction {
+    Read,
+    Probe,
+    Commit {
+        operation_id: SaveOperationId,
+        on_commit: Option<Box<dyn FnOnce()>>,
+    },
+}
+
+struct ProbeDeadline {
+    window: Window,
+    handle: i32,
+    expired: Rc<Completion<()>>,
+    _listener: Closure<dyn FnMut()>,
+}
+
+impl ProbeDeadline {
+    fn start(window: Window) -> Result<Self, JsValue> {
+        let expired = Rc::new(Completion::default());
+        let listener = Closure::<dyn FnMut()>::own_assert_unwind_safe({
+            let expired = expired.clone();
+            move || expired.finish(())
+        });
+        let handle = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            listener.as_ref().unchecked_ref(),
+            PROBE_TIMEOUT_MS,
+        )?;
+        Ok(Self {
+            window,
+            handle,
+            expired,
+            _listener: listener,
+        })
+    }
+}
+
+impl Drop for ProbeDeadline {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.handle);
+    }
+}
+
+impl SaveBackend for IndexedDbSaveBackend {
+    fn capabilities(&self) -> SaveCapabilities {
+        SaveCapabilities {
+            writable: true,
+            durability: SaveDurability::Unknown,
+            cross_session_persistence: self.persistence,
+        }
+    }
+
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        Box::pin(async move {
+            let location = key.location();
+            let capabilities = self.capabilities();
+            self.transact(
+                &self.slot_name(key),
+                Transaction::Read,
+                move |_, record, incarnation, _| {
+                    Ok(Some(match record {
+                        Some(record) => record.into_loaded(capabilities, location),
+                        None => LoadedSaveSlot::empty(incarnation, capabilities, location),
+                    }))
+                },
+            )
+            .await
+        })
+    }
+
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        self.commit_notifying(request, None)
+    }
 
     fn inspect_operation<'a>(
         &'a self,
@@ -277,9 +396,13 @@ impl SaveBackend for IndexedDbSaveBackend {
         operation_id: SaveOperationId,
     ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
         Box::pin(async move {
-            self.transact(key, None, move |_, record, _, _| {
-                Ok(record.and_then(|record| record.inspect_operation(operation_id)))
-            })
+            self.transact(
+                &self.slot_name(key),
+                Transaction::Read,
+                move |_, record, _, _| {
+                    Ok(record.and_then(|record| record.inspect_operation(operation_id)))
+                },
+            )
             .await
         })
     }
@@ -507,7 +630,9 @@ fn initialize_database(
     Ok(())
 }
 
-fn random_bytes<const SIZE: usize>(location: &SaveLocation) -> Result<[u8; SIZE], SaveError> {
+pub(super) fn random_bytes<const SIZE: usize>(
+    location: &SaveLocation,
+) -> Result<[u8; SIZE], SaveError> {
     let mut bytes = [0; SIZE];
     web_sys::window()
         .ok_or(SaveError::PermissionDenied)?

@@ -16,6 +16,11 @@ mod file;
 mod indexed_db;
 mod memory;
 mod record;
+#[cfg(any(
+    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"),
+    all(test, not(target_arch = "wasm32"))
+))]
+mod resilient_web;
 mod store;
 mod wire;
 
@@ -25,6 +30,11 @@ pub use file::FileSaveBackend;
 pub use indexed_db::IndexedDbSaveBackend;
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+pub use resilient_web::{
+    ResilientWebSaveBackend, WebSaveBackendKind, WebSaveInstallError, WebSaveStatus,
+    install_web_save_backend,
+};
 pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
 pub use wire::MAX_SAVE_BYTES;
 
@@ -212,6 +222,8 @@ pub enum SaveError {
     PermissionDenied,
     #[error("save database open blocked by another connection")]
     Blocked,
+    #[error("save database initialization timed out")]
+    InitializationTimedOut,
     #[error("save database version changed")]
     VersionChange,
     #[error("outcome of save operation {operation_id:?} is indeterminate")]

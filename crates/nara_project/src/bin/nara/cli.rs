@@ -494,6 +494,8 @@ fn deliver(
             packs: Option<std::borrow::Cow<'a, str>>,
             segmented_bytes: Option<u64>,
             executable: Option<std::borrow::Cow<'a, str>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            web_wasm: Option<&'a nara_project::workflow::delivery::WebWasmReport>,
             bytes: u64,
             assets: usize,
             cache_hits: usize,
@@ -510,6 +512,7 @@ fn deliver(
             packs: segmented.map(|assets| assets.packs.to_string_lossy()),
             segmented_bytes: segmented.map(|assets| assets.bytes),
             executable: report.executable.as_deref().map(Path::to_string_lossy),
+            web_wasm: report.web_wasm.as_ref(),
             bytes: report.bytes,
             assets: report.assets,
             cache_hits: report.cache_hits,
@@ -538,6 +541,17 @@ fn deliver(
     }
     if let Some(executable) = report.executable {
         writeln!(stdout, "Exported {}.", executable.display())?;
+    }
+    if let Some(wasm) = report.web_wasm {
+        writeln!(stdout, "Wasm size is {} bytes.", wasm.bytes)?;
+        for variant in [wasm.brotli, wasm.gzip] {
+            writeln!(
+                stdout,
+                "Exported {} ({} bytes).",
+                variant.path.display(),
+                variant.bytes
+            )?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

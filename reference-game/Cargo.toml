@@ -66,3 +66,11 @@ required-features = ["schema"]
 
 [patch.crates-io]
 winit = { path = "../vendor/winit" }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

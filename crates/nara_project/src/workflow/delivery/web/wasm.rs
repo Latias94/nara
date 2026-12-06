@@ -1,0 +1,173 @@
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use flate2::{Compression, read::GzEncoder};
+
+use crate::play::{BuildDiagnostic, BuildEvent, program_path, run_tool};
+
+use super::{DeliveryError, GAME_WASM, check_export_stop, wait_for_tool};
+use crate::workflow::delivery::{PrecompressedWasm, WebWasmReport};
+
+pub(super) const BROTLI_WASM: &str = "game_bg.wasm.br";
+pub(super) const GZIP_WASM: &str = "game_bg.wasm.gz";
+const WASM_OPT: &str = "wasm-opt";
+const OPTIMIZER_ENV: &str = "NARA_WASM_OPT";
+const BUFFER_SIZE: usize = 64 * 1024;
+const BROTLI_QUALITY: u32 = 9;
+const BROTLI_WINDOW: u32 = 22;
+
+pub(in crate::workflow::delivery) struct StagedWasm {
+    bytes: u64,
+    optimized: bool,
+    brotli: u64,
+    gzip: u64,
+}
+
+impl StagedWasm {
+    pub(in crate::workflow::delivery) fn report(&self, output: &Path) -> WebWasmReport {
+        WebWasmReport {
+            bytes: self.bytes,
+            optimized: self.optimized,
+            brotli: PrecompressedWasm {
+                path: output.join(BROTLI_WASM),
+                bytes: self.brotli,
+            },
+            gzip: PrecompressedWasm {
+                path: output.join(GZIP_WASM),
+                bytes: self.gzip,
+            },
+        }
+    }
+}
+
+pub(super) fn stage(
+    project: &Path,
+    staging: &Path,
+    package: &str,
+    size_flag: &str,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<StagedWasm, DeliveryError> {
+    let wasm = staging.join(GAME_WASM);
+    let optimizer = find_optimizer(env::var_os(OPTIMIZER_ENV))?;
+    if let Some(executable) = &optimizer {
+        optimize(project, &wasm, executable, size_flag, stop, emit)?;
+    } else {
+        emit(BuildEvent::Diagnostic {
+            package_id: package.to_owned(),
+            diagnostic: BuildDiagnostic {
+                level: "warning".into(),
+                message: "wasm-opt was not found on PATH. Exporting the wasm-bindgen output. Set NARA_WASM_OPT to use a specific optimizer.".into(),
+                code: Some("wasm_opt_missing".into()),
+                rendered: None,
+                spans: Vec::new(),
+                children: Vec::new(),
+            },
+        });
+    }
+    Ok(StagedWasm {
+        bytes: artifact_size(&wasm)?,
+        optimized: optimizer.is_some(),
+        brotli: compress(
+            brotli::CompressorReader::new(
+                File::open(&wasm)?,
+                BUFFER_SIZE,
+                BROTLI_QUALITY,
+                BROTLI_WINDOW,
+            ),
+            &staging.join(BROTLI_WASM),
+            stop,
+        )?,
+        gzip: compress(
+            GzEncoder::new(File::open(&wasm)?, Compression::best()),
+            &staging.join(GZIP_WASM),
+            stop,
+        )?,
+    })
+}
+
+fn find_optimizer(override_path: Option<OsString>) -> Result<Option<PathBuf>, DeliveryError> {
+    let program = override_path.as_deref().unwrap_or(OsStr::new(WASM_OPT));
+    match program_path(program) {
+        Ok(executable) => Ok(Some(executable)),
+        Err(error) if override_path.is_none() && error.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(source) => Err(DeliveryError::WebToolIo {
+            tool: WASM_OPT,
+            source,
+        }),
+    }
+}
+
+fn optimize(
+    project: &Path,
+    wasm: &Path,
+    executable: &Path,
+    size_flag: &str,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<(), DeliveryError> {
+    let parent = wasm
+        .parent()
+        .ok_or_else(|| io::Error::other("Wasm output has no parent"))?;
+    let temporary = tempfile::tempdir_in(parent)?;
+    let optimized = temporary.path().join(GAME_WASM);
+    let arguments = [
+        wasm.as_os_str().into(),
+        "-o".into(),
+        optimized.as_os_str().into(),
+        size_flag.into(),
+        "--enable-bulk-memory".into(),
+        "--enable-nontrapping-float-to-int".into(),
+        "--enable-sign-ext".into(),
+        "--enable-mutable-globals".into(),
+        "--enable-reference-types".into(),
+        "--enable-multivalue".into(),
+    ];
+    wait_for_tool(WASM_OPT, stop, |stop| {
+        let status = run_tool(project, executable, &arguments, stop, |line| {
+            emit(BuildEvent::Output(line));
+        })?;
+        Ok((status, ()))
+    })?;
+    artifact_size(&optimized)?;
+    fs::rename(optimized, wasm)?;
+    Ok(())
+}
+
+pub(super) fn artifact_size(path: &Path) -> Result<u64, DeliveryError> {
+    path.metadata()
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.len() > 0)
+        .map(|metadata| metadata.len())
+        .ok_or_else(|| DeliveryError::IncompleteWebBundle(path.to_owned()))
+}
+
+fn compress(
+    mut encoder: impl Read,
+    path: &Path,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<u64, DeliveryError> {
+    check_export_stop(stop)?;
+    let mut output = File::create_new(path)?;
+    let mut buffer = vec![0; BUFFER_SIZE];
+    let mut bytes = 0;
+    loop {
+        check_export_stop(stop)?;
+        let count = encoder.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        output.write_all(&buffer[..count])?;
+        bytes += count as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -39,3 +39,22 @@ html, body {
   border-color: #ba676a;
   background: #391e23;
 }
+
+body:has(#nara-save-status:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+}
+
+body:has(#nara-save-status:not([hidden])) #nara-canvas {
+  flex: 1;
+  min-height: 0;
+}
+
+#nara-save-status {
+  flex: none;
+  padding: 0.25rem max(0.75rem, env(safe-area-inset-right))
+    max(0.25rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+  background: #1c2635;
+  font-size: 0.875rem;
+  text-align: center;
+}

@@ -1,158 +1,621 @@
 use super::*;
 
-fn ready(lifecycle: &mut AudioLifecycle, epoch: AudioEpoch) {
-    assert!(lifecycle.attach(epoch, ContextState::Suspended));
-    assert_eq!(lifecycle.state(), AudioState::StartingWorklet);
-    assert!(lifecycle.ready(epoch));
-    assert_eq!(lifecycle.state(), AudioState::Suspended);
-    assert!(!lifecycle.gesture(epoch, false));
-    assert!(lifecycle.gesture(epoch, true));
-    lifecycle.context_changed(epoch, ContextState::Running);
-    assert_eq!(lifecycle.state(), AudioState::Running);
+fn ready(lifecycle: &mut AudioLifecycle) -> AudioEpoch {
+    let epoch = lifecycle.epoch();
+    assert!(lifecycle.attach(epoch, ContextState::Running));
+    assert!(lifecycle.ready(epoch, 0.0, 0));
+    assert!(lifecycle.can_pump());
+    epoch
 }
 
-#[test]
-fn interruption_waits_for_a_real_gesture_and_does_not_rebuild() {
-    let mut lifecycle = AudioLifecycle::new();
-    let epoch = lifecycle.epoch();
-    ready(&mut lifecycle, epoch);
-    lifecycle.context_changed(epoch, ContextState::Interrupted);
-    for step in 0..100 {
+fn expected(epoch: AudioEpoch, op: ContextOp) -> Command {
+    Command { epoch, op }
+}
+
+fn stall(lifecycle: &mut AudioLifecycle, epoch: AudioEpoch, start: f64) -> Option<Command> {
+    for tick in 0..6 {
         assert_eq!(
-            lifecycle.observe(epoch, true, f64::from(step) * 250.0, 0.0, 0),
+            lifecycle.observe(epoch, true, start + f64::from(tick) * 250.0, 0, true),
             None
         );
     }
-    lifecycle.context_changed(epoch, ContextState::Suspended);
-    assert_eq!(lifecycle.state(), AudioState::Interrupted);
-    assert!(!lifecycle.gesture(epoch, false));
-    assert!(lifecycle.gesture(epoch, true));
-    lifecycle.context_changed(epoch, ContextState::Running);
-    assert_eq!(lifecycle.state(), AudioState::Running);
-    lifecycle.context_changed(epoch, ContextState::Closed);
-    assert!(!lifecycle.ready(epoch));
-    lifecycle.close();
-    assert_eq!(lifecycle.state(), AudioState::Closed);
-    assert!(lifecycle.retry().is_none());
+    lifecycle.observe(epoch, true, start + STALL_MS, 0, true)
 }
 
 #[test]
-fn foreground_stall_needs_both_clocks_and_restarts_are_rate_limited_and_capped() {
-    let mut lifecycle = AudioLifecycle::new();
-    let mut epoch = lifecycle.epoch();
-    ready(&mut lifecycle, epoch);
-    let mut rebuilds = Vec::new();
-    for tick in 0..150 {
-        let now = f64::from(tick) * 250.0;
-        let visible = tick >= 20;
-        let time = if tick < 40 { now / 1000.0 } else { 10.0 };
-        let consumed = u64::try_from(tick.min(60)).unwrap() * CHUNK_FRAMES as u64;
-        if let Some(fresh) = lifecycle.observe(epoch, visible, now, time, consumed) {
-            assert!(tick >= 66);
-            rebuilds.push(tick);
-            assert_eq!(lifecycle.state(), AudioState::Rebuilding);
-            assert_ne!(epoch, fresh);
-            assert!(!lifecycle.ready(epoch));
-            assert!(!lifecycle.gesture(epoch, true));
-            lifecycle.context_changed(epoch, ContextState::Closed);
-            assert_eq!(lifecycle.state(), AudioState::Rebuilding);
-            epoch = fresh;
-            ready(&mut lifecycle, epoch);
-        }
-    }
-    assert_eq!(rebuilds, [66, 86, 106]);
-    let fresh = lifecycle.gesture_rebuild(epoch, 149.0 * 250.0).unwrap();
-    assert_ne!(fresh, epoch);
-    assert!(lifecycle.gesture_rebuild(epoch, 149.0 * 250.0).is_none());
-}
-
-#[test]
-fn sustained_progress_restores_the_rebuild_allowance() {
-    let mut lifecycle = AudioLifecycle::new();
-    let mut epoch = lifecycle.epoch();
-    let mut now = 0.0;
-    for _ in 0..4 {
-        ready(&mut lifecycle, epoch);
-        for step in 0..=24_u32 {
-            assert_eq!(
-                lifecycle.observe(
-                    epoch,
-                    true,
-                    now,
-                    f64::from(step) / 4.0,
-                    u64::from(step) * 12_000
-                ),
-                None
-            );
-            now += 250.0;
-        }
-        assert_eq!(lifecycle.rebuilds, 0);
-        for _ in 0..5 {
-            assert_eq!(lifecycle.observe(epoch, true, now, 6.0, 288_000), None);
-            now += 250.0;
-        }
-        epoch = lifecycle.observe(epoch, true, now, 6.0, 288_000).unwrap();
-        now += 250.0;
-    }
-}
-
-#[test]
-fn interrupted_context_can_resume_on_its_own_with_confirmed_progress() {
-    let mut lifecycle = AudioLifecycle::new();
-    let epoch = lifecycle.epoch();
-    ready(&mut lifecycle, epoch);
-    lifecycle.context_changed(epoch, ContextState::Interrupted);
-    assert!(!lifecycle.can_prime());
-    lifecycle.context_changed(epoch, ContextState::Running);
-    assert!(lifecycle.can_prime());
-    lifecycle.observe(epoch, true, 500.0, 0.0, 0);
-    lifecycle.observe(epoch, true, 750.0, 0.25, 0);
-    assert_eq!(lifecycle.state(), AudioState::Interrupted);
-    lifecycle.observe(epoch, true, 1_000.0, 0.5, 12_000);
-    assert_eq!(lifecycle.state(), AudioState::Running);
-    assert!(!lifecycle.can_prime());
-    assert!(!lifecycle.gesture(epoch, true));
-}
-
-#[test]
-fn background_time_and_delayed_observations_do_not_count_as_a_stall() {
-    let mut lifecycle = AudioLifecycle::new();
-    let epoch = lifecycle.epoch();
-    ready(&mut lifecycle, epoch);
-    for tick in 0..100 {
-        assert_eq!(
-            lifecycle.observe(epoch, false, f64::from(tick) * 250.0, 0.0, 0),
-            None
-        );
-    }
-    assert_eq!(lifecycle.observe(epoch, true, 25_000.0, 0.0, 0), None);
-    assert_eq!(lifecycle.observe(epoch, true, 50_000.0, 0.0, 0), None);
-    for tick in 1..=6 {
-        assert_eq!(
-            lifecycle.observe(
-                epoch,
-                true,
-                50_000.0 + f64::from(tick) * 250.0,
-                f64::from(tick),
-                0
-            ),
-            None
-        );
-    }
-}
-
-#[test]
-fn failed_start_only_retries_in_a_new_epoch() {
+fn trusted_gestures_serialize_unlock_and_can_retry_a_rejected_resume() {
     let mut lifecycle = AudioLifecycle::new();
     let epoch = lifecycle.epoch();
     assert!(lifecycle.attach(epoch, ContextState::Suspended));
-    lifecycle.failed(epoch);
-    assert!(!lifecycle.ready(epoch));
-    let fresh = lifecycle.retry().unwrap();
-    assert!(!lifecycle.attach(epoch, ContextState::Running));
+    assert_eq!(lifecycle.observe(epoch, true, 0.0, 0, false), None);
+    assert_eq!(lifecycle.gesture(false, 10.0, 0, true), None);
+
+    // Unlock can run while addModule() is still pending.
+    let resume = expected(epoch, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.gesture(true, 20.0, 0, true),
+        Some(GestureAction::Command(resume))
+    );
+    assert_eq!(lifecycle.gesture(true, 21.0, 0, true), None);
+    assert_eq!(lifecycle.gesture(true, 22.0, 0, true), None);
+    assert_eq!(
+        lifecycle.playback_finished(resume, false, true, 30.0, 0),
+        None
+    );
+    assert_eq!(lifecycle.gesture(false, 40.0, 0, true), None);
+    assert_eq!(
+        lifecycle.gesture(true, 50.0, 0, true),
+        Some(GestureAction::Command(resume))
+    );
+    lifecycle.context_changed(epoch, ContextState::Running, 55.0, 0);
+    assert!(lifecycle.ready(epoch, 56.0, 0));
+    assert!(!lifecycle.can_pump());
+    assert_eq!(lifecycle.gesture(true, 60.0, 0, true), None);
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 70.0, 0),
+        None
+    );
+    assert!(lifecycle.can_pump());
+    assert_eq!(lifecycle.gesture(true, 80.0, 0, true), None);
+}
+
+#[test]
+fn initial_unlock_that_finishes_interrupted_can_recover_on_return() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = lifecycle.epoch();
+    assert!(lifecycle.attach(epoch, ContextState::Suspended));
+    assert!(lifecycle.ready(epoch, 0.0, 0));
+    let resume = expected(epoch, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.gesture(true, 0.0, 0, true),
+        Some(GestureAction::Command(resume))
+    );
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 5.0, 0);
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, false, 10.0, 0),
+        None
+    );
+    assert_eq!(lifecycle.observe(epoch, false, 20.0, 0, false), None);
+    assert_eq!(lifecycle.observe(epoch, true, 10_000.0, 0, false), None);
+    for step in 1..6 {
+        assert_eq!(
+            lifecycle.observe(epoch, true, 10_000.0 + f64::from(step) * 250.0, 0, false),
+            None
+        );
+    }
+    assert_eq!(
+        lifecycle.observe(epoch, true, 11_500.0, 0, false),
+        Some(expected(epoch, ContextOp::Suspend))
+    );
+}
+
+#[test]
+fn interrupted_and_suspended_contexts_resume_during_the_gesture_before_probing() {
+    for context in [ContextState::Suspended, ContextState::Interrupted] {
+        let mut lifecycle = AudioLifecycle::new();
+        let epoch = ready(&mut lifecycle);
+        lifecycle.context_changed(epoch, context, 100.0, 128);
+        let resume = expected(epoch, ContextOp::Resume);
+        assert_eq!(
+            lifecycle.gesture(true, 110.0, 128, true),
+            Some(GestureAction::Command(resume))
+        );
+        assert_eq!(lifecycle.gesture(true, 112.0, 128, true), None);
+        lifecycle.context_changed(epoch, ContextState::Running, 120.0, 128);
+        assert_eq!(
+            lifecycle.playback_finished(resume, true, true, 125.0, 128),
+            None
+        );
+        assert!(matches!(
+            lifecycle.playback,
+            Playback::VerifyProgress { after_probe: false }
+        ));
+        assert_eq!(lifecycle.observe(epoch, true, 250.0, 256, true), None);
+        assert!(matches!(lifecycle.playback, Playback::Idle));
+    }
+}
+
+#[test]
+fn gesture_resume_must_stall_before_the_suspend_resume_probe() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Suspended, 0.0, 0);
+    let resume = expected(epoch, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.gesture(true, 0.0, 0, true),
+        Some(GestureAction::Command(resume))
+    );
+    lifecycle.context_changed(epoch, ContextState::Running, 1.0, 0);
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 10.0, 0),
+        None
+    );
+    assert_eq!(
+        stall(&mut lifecycle, epoch, 10.0),
+        Some(expected(epoch, ContextOp::Suspend))
+    );
+}
+
+#[test]
+fn late_running_transition_gives_pcm_a_full_verification_window() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 128);
+    let suspend = lifecycle.observe(epoch, true, 0.0, 128, true).unwrap();
+    let resume = lifecycle
+        .playback_finished(suspend, true, true, 10.0, 128)
+        .unwrap();
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 20.0, 128),
+        None
+    );
+    for step in 1..6 {
+        assert_eq!(
+            lifecycle.observe(epoch, true, f64::from(step) * 250.0, 128, true),
+            None
+        );
+    }
+    lifecycle.context_changed(epoch, ContextState::Running, 1_500.0, 256);
+    for step in 0..6 {
+        assert_eq!(
+            lifecycle.observe(epoch, true, 1_500.0 + f64::from(step) * 250.0, 256, true),
+            None
+        );
+    }
+    assert!(matches!(
+        lifecycle.playback,
+        Playback::VerifyProgress { after_probe: true }
+    ));
+    assert_eq!(lifecycle.observe(epoch, true, 2_990.0, 384, true), None);
+    assert!(matches!(lifecycle.playback, Playback::Idle));
+}
+
+#[test]
+fn gesture_checks_credits_since_the_last_watchdog_sample() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.rebuilds = MAX_REBUILDS;
+    assert_eq!(stall(&mut lifecycle, epoch, 0.0), None);
+    assert_eq!(lifecycle.gesture(true, 1_600.0, 128, true), None);
+    assert_eq!(lifecycle.probe.as_ref().unwrap().since, 1_600.0);
+    assert_eq!(lifecycle.probe.as_ref().unwrap().consumed_frames, 128);
+    assert_eq!(lifecycle.gesture(true, 1_700.0, 128, true), None);
+}
+
+#[test]
+fn pending_worklet_load_times_out_only_in_foreground_and_closes_once() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = lifecycle.epoch();
+    assert!(lifecycle.attach(epoch, ContextState::Suspended));
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 0.0), None);
+    assert_eq!(lifecycle.pending_timeout(epoch, false, 50_000.0), None);
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 100_000.0), None);
+    assert_eq!(
+        lifecycle.pending_timeout(epoch, true, 100_000.0 + WORKLET_TIMEOUT_MS - 1.0),
+        None
+    );
+    assert_eq!(
+        lifecycle.pending_timeout(epoch, true, 100_000.0 + WORKLET_TIMEOUT_MS),
+        Some(PendingTimeout::WorkletLoad)
+    );
+    // The terminal error switches the mixer clock and fences the incomplete context.
+    assert_eq!(
+        lifecycle.shutdown(),
+        Some(expected(epoch, ContextOp::Close))
+    );
+    assert_eq!(lifecycle.shutdown(), None);
+    assert!(!lifecycle.ready(epoch, 120_000.0, 0));
+    assert!(!lifecycle.can_pump());
+    assert_eq!(lifecycle.gesture(true, 120_000.0, 0, true), None);
+    assert!(lifecycle.close_finished(epoch, true));
+    assert_eq!(lifecycle.phase, Phase::Closed);
+}
+
+#[test]
+fn successful_worklet_load_disarms_the_deadline() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = lifecycle.epoch();
+    assert!(lifecycle.attach(epoch, ContextState::Suspended));
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 0.0), None);
+    assert!(lifecycle.ready(epoch, WORKLET_TIMEOUT_MS - 1.0, 0));
+    assert_eq!(
+        lifecycle.pending_timeout(epoch, true, WORKLET_TIMEOUT_MS * 2.0),
+        None
+    );
+}
+
+#[test]
+fn close_timeout_keeps_the_epoch_barrier_even_after_terminal_failure() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    assert_eq!(
+        lifecycle.failed(epoch, 0.0),
+        Some(expected(epoch, ContextOp::Close))
+    );
+    assert!(!lifecycle.accepts(epoch));
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 0.0), None);
+    assert_eq!(lifecycle.pending_timeout(epoch, false, 10_000.0), None);
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 20_000.0), None);
+    assert_eq!(
+        lifecycle.pending_timeout(AudioEpoch(42), true, 20_000.0 + CLOSE_TIMEOUT_MS),
+        None
+    );
+    assert_eq!(
+        lifecycle.pending_timeout(epoch, true, 20_000.0 + CLOSE_TIMEOUT_MS - 1.0),
+        None
+    );
+    assert_eq!(
+        lifecycle.pending_timeout(epoch, true, 20_000.0 + CLOSE_TIMEOUT_MS),
+        Some(PendingTimeout::ContextClose)
+    );
+    // A timed-out close must never issue another close or permit a replacement context.
+    assert_eq!(lifecycle.shutdown(), None);
+    assert_eq!(
+        lifecycle.phase,
+        Phase::Closing {
+            epoch,
+            retry: false
+        }
+    );
+    assert_eq!(lifecycle.pending_timeout(epoch, true, 30_000.0), None);
+    assert_eq!(lifecycle.gesture(true, 30_000.0, 0, true), None);
+    assert!(!lifecycle.close_finished(AudioEpoch(42), true));
+    assert!(lifecycle.close_finished(epoch, true));
+    assert_eq!(lifecycle.phase, Phase::Closed);
+    assert_eq!(lifecycle.gesture(true, 30_001.0, 0, true), None);
+}
+
+#[test]
+fn foreground_interruption_serializes_suspend_and_resume_across_visibility_changes() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+    assert!(!lifecycle.can_pump());
+    assert_eq!(lifecycle.observe(epoch, false, 10.0, 0, true), None);
+    let suspend = expected(epoch, ContextOp::Suspend);
+    assert_eq!(
+        lifecycle.observe(epoch, true, 10_000.0, 0, true),
+        Some(suspend)
+    );
+    assert_eq!(lifecycle.observe(epoch, true, 10_250.0, 0, true), None);
+    assert_eq!(lifecycle.gesture(true, 10_250.0, 0, true), None);
+
+    let resume = expected(epoch, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 10_300.0, 0),
+        None
+    );
+    lifecycle.context_changed(epoch, ContextState::Suspended, 10_400.0, 0);
+    assert_eq!(
+        lifecycle.playback_finished(suspend, true, false, 10_500.0, 0),
+        None
+    );
+    assert_eq!(lifecycle.observe(epoch, false, 20_000.0, 0, true), None);
+    assert_eq!(
+        lifecycle.observe(epoch, true, 30_000.0, 0, true),
+        Some(resume)
+    );
+    assert_eq!(lifecycle.observe(epoch, true, 30_250.0, 0, true), None);
+    assert_eq!(lifecycle.gesture(true, 30_250.0, 0, true), None);
+
+    lifecycle.context_changed(epoch, ContextState::Running, 30_450.0, 0);
+    assert!(!lifecycle.can_pump());
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 30_500.0, 0),
+        None
+    );
+    assert!(lifecycle.can_pump());
+    assert!(matches!(
+        lifecycle.playback,
+        Playback::VerifyProgress { .. }
+    ));
+    assert_eq!(lifecycle.observe(epoch, true, 30_750.0, 0, true), None);
+    assert_eq!(lifecycle.observe(epoch, true, 31_000.0, 128, true), None);
+    assert!(matches!(lifecycle.playback, Playback::Idle));
+    assert_eq!(lifecycle.epoch(), epoch);
+}
+
+#[test]
+fn stalled_pcm_first_probes_the_same_context_and_closes_if_playback_stays_stalled() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    let suspend = expected(epoch, ContextOp::Suspend);
+    assert_eq!(stall(&mut lifecycle, epoch, 0.0), Some(suspend));
+    assert!(!lifecycle.can_pump());
+    assert!(lifecycle.accepts(epoch));
+    let resume = expected(epoch, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.playback_finished(suspend, true, true, 1_600.0, 0),
+        Some(resume)
+    );
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 1_700.0, 0),
+        None
+    );
+    assert!(lifecycle.can_pump());
+    assert_eq!(
+        stall(&mut lifecycle, epoch, 1_750.0),
+        Some(expected(epoch, ContextOp::Close))
+    );
+    assert!(!lifecycle.accepts(epoch));
+    assert!(!lifecycle.can_pump());
+    assert_eq!(lifecycle.epoch(), epoch);
+}
+
+#[test]
+fn resume_resolution_without_a_running_context_still_requires_recovery() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+    let suspend = lifecycle.observe(epoch, true, 0.0, 0, false).unwrap();
+    let resume = lifecycle
+        .playback_finished(suspend, true, true, 10.0, 0)
+        .unwrap();
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 20.0, 0),
+        None
+    );
+    assert!(!lifecycle.can_pump());
+    for step in 1..=6 {
+        let now = f64::from(step) * 250.0;
+        let state = if step % 2 == 0 {
+            ContextState::Suspended
+        } else {
+            ContextState::Interrupted
+        };
+        lifecycle.context_changed(epoch, state, now, 0);
+        assert_eq!(lifecycle.observe(epoch, true, now, 0, false), None);
+    }
+    assert_eq!(
+        lifecycle.observe(epoch, true, 1_750.0, 0, false),
+        Some(expected(epoch, ContextOp::Close))
+    );
+}
+
+#[test]
+fn replacement_waits_for_the_matching_close_and_a_new_trusted_gesture() {
+    let mut lifecycle = AudioLifecycle::new();
+    let old = ready(&mut lifecycle);
+    let close = expected(old, ContextOp::Close);
+    assert_eq!(lifecycle.failed(old, 10.0), Some(close));
+    assert_eq!(lifecycle.failed(old, 11.0), None);
+    assert_eq!(lifecycle.gesture(true, 20.0, 0, true), None);
+    assert_eq!(lifecycle.observe(old, true, 30.0, 0, true), None);
+    assert!(!lifecycle.attach(old, ContextState::Running));
+    assert!(!lifecycle.ready(old, 0.0, 0));
+    assert!(!lifecycle.close_finished(AudioEpoch(10), true));
+    assert_eq!(lifecycle.gesture(true, 35.0, 0, true), None);
+
+    assert!(lifecycle.close_finished(old, true));
+    assert_eq!(lifecycle.phase, Phase::AwaitingGesture);
+    assert!(!lifecycle.close_finished(old, true));
+    assert_eq!(lifecycle.observe(old, true, 40.0, 0, true), None);
+    assert_eq!(lifecycle.gesture(false, 50.0, 0, true), None);
+    let Some(GestureAction::Open(fresh)) = lifecycle.gesture(true, 60.0, 0, true) else {
+        panic!("a fresh activation must open a new context");
+    };
+    assert_ne!(fresh, old);
+    assert_eq!(lifecycle.gesture(true, 60.0, 0, true), None);
+    assert!(!lifecycle.attach(old, ContextState::Running));
     assert!(lifecycle.attach(fresh, ContextState::Suspended));
-    lifecycle.close();
-    assert!(lifecycle.retry().is_none());
+    let new_resume = expected(fresh, ContextOp::Resume);
+    assert_eq!(
+        lifecycle.gesture(true, 60.0, 0, true),
+        Some(GestureAction::Command(new_resume))
+    );
+
+    assert!(!lifecycle.close_finished(old, false));
+    assert_eq!(
+        lifecycle.playback_finished(expected(old, ContextOp::Resume), true, true, 70.0, 0),
+        None
+    );
+    lifecycle.context_changed(old, ContextState::Closed, 0.0, 0);
+    assert!(!lifecycle.ready(old, 0.0, 0));
+    assert_eq!(lifecycle.gesture(true, 70.0, 0, true), None);
+    assert!(lifecycle.ready(fresh, 75.0, 0));
+    lifecycle.context_changed(fresh, ContextState::Running, 76.0, 0);
+    assert_eq!(
+        lifecycle.playback_finished(new_resume, true, true, 80.0, 0),
+        None
+    );
+    assert!(lifecycle.can_pump());
+}
+
+#[test]
+fn rejected_probe_operations_close_the_epoch_before_retrying() {
+    for rejected in [ContextOp::Suspend, ContextOp::Resume] {
+        let mut lifecycle = AudioLifecycle::new();
+        let epoch = ready(&mut lifecycle);
+        lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+        let suspend = lifecycle.observe(epoch, true, 0.0, 0, true).unwrap();
+        let operation = if rejected == ContextOp::Resume {
+            lifecycle
+                .playback_finished(suspend, true, true, 10.0, 0)
+                .unwrap()
+        } else {
+            suspend
+        };
+        assert_eq!(operation.op, rejected);
+        assert_eq!(
+            lifecycle.playback_finished(operation, false, true, 20.0, 0),
+            Some(expected(epoch, ContextOp::Close))
+        );
+        assert_eq!(lifecycle.gesture(true, 30.0, 0, true), None);
+        assert!(lifecycle.close_finished(epoch, true));
+        assert_eq!(lifecycle.phase, Phase::AwaitingGesture);
+    }
+}
+
+#[test]
+fn timeouts_ignore_hidden_time_and_invalidate_late_playback_completions() {
+    for (started, op) in [
+        (false, ContextOp::Resume),
+        (true, ContextOp::Suspend),
+        (true, ContextOp::Resume),
+    ] {
+        let mut lifecycle = AudioLifecycle::new();
+        let epoch = lifecycle.epoch();
+        let pending = if started {
+            ready(&mut lifecycle);
+            lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+            let suspend = lifecycle.observe(epoch, true, 0.0, 0, true).unwrap();
+            if op == ContextOp::Suspend {
+                suspend
+            } else {
+                lifecycle
+                    .playback_finished(suspend, true, true, 10.0, 0)
+                    .unwrap()
+            }
+        } else {
+            assert!(lifecycle.attach(epoch, ContextState::Suspended));
+            let Some(GestureAction::Command(resume)) = lifecycle.gesture(true, 0.0, 0, true) else {
+                panic!("expected initial resume");
+            };
+            resume
+        };
+        assert_eq!(pending.op, op);
+        assert_eq!(lifecycle.observe(epoch, false, 500.0, 0, true), None);
+        assert_eq!(lifecycle.observe(epoch, false, 10_000.0, 0, true), None);
+        assert_eq!(lifecycle.observe(epoch, true, 20_000.0, 0, true), None);
+        assert_eq!(lifecycle.observe(epoch, true, 22_750.0, 0, true), None);
+        assert_eq!(
+            lifecycle.observe(epoch, true, 23_000.0, 0, true),
+            Some(expected(epoch, ContextOp::Close))
+        );
+        assert_eq!(
+            lifecycle.playback_finished(pending, true, true, 23_100.0, 0),
+            None
+        );
+        assert_eq!(lifecycle.gesture(true, 23_200.0, 0, true), None);
+        assert!(lifecycle.close_finished(epoch, true));
+        assert_eq!(lifecycle.phase, Phase::AwaitingGesture);
+    }
+}
+
+#[test]
+fn close_rejection_prevents_opening_another_context() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    assert_eq!(
+        lifecycle.failed(epoch, 0.0),
+        Some(expected(epoch, ContextOp::Close))
+    );
+    assert!(lifecycle.close_finished(epoch, false));
+    assert_eq!(lifecycle.phase, Phase::Closed);
+    assert_eq!(lifecycle.gesture(true, 10.0, 0, true), None);
+    assert!(!lifecycle.close_finished(epoch, true));
+    assert_eq!(lifecycle.shutdown(), None);
+}
+
+#[test]
+fn shutdown_closes_once_even_if_replacement_was_planned() {
+    for retiring in [true, false] {
+        let mut lifecycle = AudioLifecycle::new();
+        let epoch = ready(&mut lifecycle);
+        if retiring {
+            assert_eq!(
+                lifecycle.failed(epoch, 0.0),
+                Some(expected(epoch, ContextOp::Close))
+            );
+            assert_eq!(lifecycle.shutdown(), None);
+        } else {
+            assert_eq!(
+                lifecycle.shutdown(),
+                Some(expected(epoch, ContextOp::Close))
+            );
+        }
+        assert_eq!(lifecycle.shutdown(), None);
+        assert!(lifecycle.close_finished(epoch, true));
+        assert_eq!(lifecycle.phase, Phase::Closed);
+        assert_eq!(lifecycle.gesture(true, 10.0, 0, true), None);
+    }
+}
+
+#[test]
+fn observation_gaps_background_time_and_idle_queues_do_not_count_as_stalls() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    for tick in 0..100 {
+        let now = f64::from(tick) * 250.0;
+        assert_eq!(lifecycle.observe(epoch, false, now, 0, true), None);
+    }
+    assert_eq!(lifecycle.observe(epoch, true, 25_000.0, 0, true), None);
+    assert_eq!(lifecycle.observe(epoch, true, 50_000.0, 0, true), None);
+    for tick in 1..=20 {
+        let now = 50_000.0 + f64::from(tick) * 250.0;
+        assert_eq!(lifecycle.observe(epoch, true, now, 0, false), None);
+    }
+}
+
+#[test]
+fn context_that_already_resumed_on_foreground_can_continue_playing() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 0.0, 0);
+    assert_eq!(lifecycle.observe(epoch, false, 0.0, 0, true), None);
+    lifecycle.context_changed(epoch, ContextState::Running, 99_999.0, 0);
+    for step in 0..30_u32 {
+        let now = 100_000.0 + f64::from(step) * 250.0;
+        assert_eq!(
+            lifecycle.observe(epoch, true, now, u64::from(step), true),
+            None
+        );
+    }
+    assert_eq!(lifecycle.epoch(), epoch);
+    assert!(lifecycle.can_pump());
+}
+
+#[test]
+fn automatic_recovery_is_rate_limited_and_real_progress_restores_the_budget() {
+    let mut lifecycle = AudioLifecycle::new();
+    for attempt in 0..MAX_REBUILDS {
+        let epoch = ready(&mut lifecycle);
+        let now = f64::from(attempt) * REBUILD_INTERVAL_MS;
+        lifecycle.context_changed(epoch, ContextState::Interrupted, now, 0);
+        if attempt > 0 {
+            assert_eq!(lifecycle.observe(epoch, true, now - 1.0, 0, true), None);
+        }
+        let suspend = expected(epoch, ContextOp::Suspend);
+        assert_eq!(lifecycle.observe(epoch, true, now, 0, true), Some(suspend));
+        assert_eq!(
+            lifecycle.playback_finished(suspend, false, true, now, 0),
+            Some(expected(epoch, ContextOp::Close))
+        );
+        assert!(lifecycle.close_finished(epoch, true));
+        assert!(matches!(
+            lifecycle.gesture(true, now + 1.0, 0, true),
+            Some(GestureAction::Open(_))
+        ));
+    }
+
+    let epoch = ready(&mut lifecycle);
+    assert!(!lifecycle.can_retry());
+    assert_eq!(stall(&mut lifecycle, epoch, 20_000.0), None);
+    let suspend = expected(epoch, ContextOp::Suspend);
+    assert_eq!(
+        lifecycle.gesture(true, 21_600.0, 0, true),
+        Some(GestureAction::Command(suspend))
+    );
+    let resume = lifecycle
+        .playback_finished(suspend, true, true, 21_700.0, 0)
+        .unwrap();
+    assert_eq!(
+        lifecycle.playback_finished(resume, true, true, 21_800.0, 0),
+        None
+    );
+    for step in 0..=16_u32 {
+        let now = 22_000.0 + f64::from(step) * 250.0;
+        assert_eq!(
+            lifecycle.observe(epoch, true, now, u64::from(step), true),
+            None
+        );
+    }
+    assert!(lifecycle.can_retry());
+    lifecycle.context_changed(epoch, ContextState::Interrupted, 26_200.0, 16);
+    assert_eq!(
+        lifecycle.observe(epoch, true, 26_250.0, 16, true),
+        Some(suspend)
+    );
 }
 
 #[test]

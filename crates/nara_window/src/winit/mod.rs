@@ -25,6 +25,8 @@ mod maintenance_wake;
 mod monitors;
 #[cfg(all(test, target_os = "windows"))]
 mod native_tests;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod pointer_lock;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 mod shutdown;

@@ -213,7 +213,7 @@ impl WinitApp {
     }
 
     pub(super) fn cancel_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
-        self.release_cursor_grab(id);
+        self.release_cursor_grab(id)?;
         let input = self.window_input_state(id);
         let mouse_cancelled = input.lifecycle.capture_lost().is_some();
         if let Some(mouse) = input.mouse.take() {

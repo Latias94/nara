@@ -500,7 +500,6 @@ impl WinitApp {
         if !focused {
             self.cancel_pointer_capture(window_id)?;
             self.invalidate_ime_composition(window_id)?;
-            self.release_cursor_grab(window_id);
         }
         self.window_input_state(window_id)
             .lifecycle
