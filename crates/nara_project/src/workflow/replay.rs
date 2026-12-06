@@ -21,7 +21,7 @@ pub use nara_input::replay::{ReplayTolerancePolicy, ReplayVerification};
 
 use super::{
     CargoPackage,
-    diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics},
+    diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
 };
 use crate::play::{
     BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible, program_path,
@@ -38,11 +38,15 @@ pub struct ReplayOutcome {
     pub diagnostics: Vec<Diagnostic>,
     #[serde(skip)]
     pub interrupted: bool,
+    #[serde(skip)]
+    regression: bool,
 }
 
 impl ReplayOutcome {
     fn from_report(report: ReplayVerificationReport, mut diagnostics: Vec<Diagnostic>) -> Self {
         use ReplayVerificationStatus as Status;
+        let regression = diagnostics_ok(&diagnostics)
+            && !matches!(report.status, Status::Matched | Status::InvalidLog);
         let (code, message) = match report.status {
             Status::Matched => ("", ""),
             Status::Diverged => (
@@ -101,15 +105,13 @@ impl ReplayOutcome {
                 ),
             ));
         }
-        let ok = report.status == Status::Matched
-            && diagnostics
-                .iter()
-                .all(|entry| entry.severity != DiagnosticSeverity::Error);
+        let ok = diagnostics_ok(&diagnostics);
         Self {
             report,
             ok,
             diagnostics,
             interrupted: false,
+            regression,
         }
     }
 
@@ -138,7 +140,12 @@ impl ReplayOutcome {
             ok: false,
             diagnostics,
             interrupted,
+            regression: false,
         }
+    }
+
+    pub(super) fn is_regression(&self) -> bool {
+        self.regression
     }
 }
 

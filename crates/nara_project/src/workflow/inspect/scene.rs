@@ -4,7 +4,8 @@ use nara_asset::{AssetProductRef, PREFAB_IMPORTER, SCENE_IMPORTER};
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog, ComponentTypeId};
 use nara_scene::authoring::{
-    SceneComponent, SceneDocument, SceneEntity, prefab::expand_prefabs_for_editor,
+    SceneComponent, SceneDocument, SceneEntity,
+    prefab::{ExpandedScene, expand_prefabs_for_editor},
 };
 use serde::Serialize;
 
@@ -12,6 +13,7 @@ use crate::workflow::schema::scene_schemas;
 
 use super::{
     Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, cached_schema,
+    diagnostics_ok,
 };
 
 const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -19,6 +21,7 @@ const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Serialize)]
 pub struct SceneInspection {
     pub schema_version: u32,
+    pub ok: bool,
     pub asset_id: AssetId,
     pub path: String,
     pub importer: String,
@@ -63,42 +66,24 @@ pub struct PrefabExpansion {
 pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
     let asset = index.resolve(target)?;
-    if !matches!(asset.meta.importer(), SCENE_IMPORTER | PREFAB_IMPORTER) {
-        return Err(asset
-            .locate(Diagnostic::error(
-                "nara.scene.wrong_importer",
-                "scene",
-                format!(
-                    "expected a scene or prefab, found importer {:?}",
-                    asset.meta.importer()
-                ),
-            ))
-            .into());
-    }
     let mut diagnostics = index.diagnostics();
-    let cached = cached_schema(project_dir, &mut diagnostics).unwrap_or_default();
-    let catalog = scene_schemas(&cached)
-        .map_err(|error| error.to_string())
-        .and_then(|schemas| {
-            ComponentSchemaCatalog::from_components(schemas).map_err(|error| error.to_string())
-        });
-    let catalog = match catalog {
+    let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
         Ok(catalog) => catalog,
         Err(error) => {
-            return Err(InspectError::from(asset.locate(Diagnostic::error(
-                "nara.scene.expansion_schema",
-                "schema",
-                error,
-            )))
-            .with_context(diagnostics));
+            return Err(error.at_asset(asset).with_context(diagnostics));
         }
     };
-    let mut document = match read_document(&index, asset, catalog.components()) {
+    let mut document = match read_scene_document(&index, asset, &catalog) {
         Ok(document) => document,
         Err(error) => return Err(error.with_context(diagnostics)),
     };
     document.entities.sort_unstable_by_key(|entity| entity.id);
-    let expanded_entity_count = expand(&index, asset, &document, &catalog, &mut diagnostics);
+    let expanded_entity_count = if document.entities.iter().any(|row| row.prefab.is_some()) {
+        expand(&index, asset, &document, &catalog, &mut diagnostics)
+            .map(|expanded| expanded.document.entities.len())
+    } else {
+        Some(document.entities.len())
+    };
 
     let declared_assets = document
         .assets
@@ -114,6 +99,7 @@ pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection
         .collect();
     Ok(SceneInspection {
         schema_version: INSPECT_SCHEMA_VERSION,
+        ok: diagnostics_ok(&diagnostics),
         asset_id: asset.id,
         path: asset.path().into(),
         importer: asset.meta.importer().into(),
@@ -129,6 +115,39 @@ pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection
         },
         diagnostics,
     })
+}
+
+pub(super) fn inspection_catalog(
+    project_dir: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<ComponentSchemaCatalog, InspectError> {
+    let cached = cached_schema(project_dir, diagnostics).unwrap_or_default();
+    scene_schemas(&cached)
+        .map_err(|error| error.to_string())
+        .and_then(|schemas| {
+            ComponentSchemaCatalog::from_components(schemas).map_err(|error| error.to_string())
+        })
+        .map_err(|error| Diagnostic::error("nara.scene.expansion_schema", "schema", error).into())
+}
+
+pub(super) fn read_scene_document(
+    index: &Inspection,
+    asset: IndexedAsset<'_>,
+    catalog: &ComponentSchemaCatalog,
+) -> Result<SceneDocument, InspectError> {
+    if !matches!(asset.meta.importer(), SCENE_IMPORTER | PREFAB_IMPORTER) {
+        return Err(asset
+            .locate(Diagnostic::error(
+                "nara.scene.wrong_importer",
+                "scene",
+                format!(
+                    "expected a scene or prefab, found importer {:?}",
+                    asset.meta.importer()
+                ),
+            ))
+            .into());
+    }
+    read_document(index, asset, catalog.components())
 }
 
 fn entity_inspection(entity: SceneEntity) -> EntityInspection {
@@ -214,20 +233,13 @@ fn load_prefab(
     read_document(index, asset, schema)
 }
 
-fn expand(
+pub(super) fn expand(
     index: &Inspection,
     asset: IndexedAsset<'_>,
     document: &SceneDocument,
     catalog: &ComponentSchemaCatalog,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<usize> {
-    if document
-        .entities
-        .iter()
-        .all(|entity| entity.prefab.is_none())
-    {
-        return Some(document.entities.len());
-    }
+) -> Option<ExpandedScene> {
     let mut load_failure = None;
     let expanded = expand_prefabs_for_editor(document, catalog, |id| {
         let result = load_prefab(index, id, catalog.components());
@@ -237,7 +249,7 @@ fn expand(
         result
     });
     match expanded {
-        Ok(expanded) => Some(expanded.document.entities.len()),
+        Ok(expanded) => Some(expanded),
         Err(error) => {
             let mut diagnostic = load_failure.unwrap_or_else(|| Diagnostic::from(&error));
             diagnostic.document_id.get_or_insert(document.id);

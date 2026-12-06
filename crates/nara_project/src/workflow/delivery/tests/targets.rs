@@ -132,7 +132,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         )
         .unwrap();
         let pack = cooker
-            .cook(&profile.scenes, &profile.assets, &mut || false)
+            .build_pack(&profile.scenes, &profile.assets, &mut || false)
             .unwrap();
         let report = cooker.report(PathBuf::new(), None, 0, pack.len());
         assert_eq!(

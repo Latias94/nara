@@ -21,6 +21,14 @@ pub enum DiagnosticSeverity {
     Info,
 }
 
+/// A report succeeds only when its complete diagnostic list contains no errors.
+#[must_use]
+pub fn diagnostics_ok(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .all(|entry| entry.severity != DiagnosticSeverity::Error)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
@@ -180,6 +188,11 @@ impl From<&AssetScanError> for Diagnostic {
             "assets",
             error.to_string(),
         );
+        if matches!(error, AssetScanError::MissingSidecar { .. }) {
+            diagnostic.message.push_str(
+                ". Run `nara check <project> --fix-sidecars` to discover known formats, or add an explicit .meta for ambiguous formats.",
+            );
+        }
         diagnostic.path = path;
         diagnostic.asset_id = asset_id;
         diagnostic.owner_path = owner_path;

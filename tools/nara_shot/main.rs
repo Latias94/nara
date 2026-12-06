@@ -1,11 +1,33 @@
 #[cfg(any(unix, windows))]
+mod aov;
+#[cfg(any(unix, windows))]
 mod args;
 #[cfg(any(unix, windows))]
 mod camera;
 #[cfg(any(unix, windows))]
 mod capture;
 #[cfg(any(unix, windows))]
+mod evidence;
+#[cfg(any(unix, windows))]
 mod pixels;
+#[cfg(any(unix, windows))]
+mod probes;
+#[cfg(any(unix, windows))]
+mod readback;
+#[cfg(any(unix, windows))]
+mod scene_meshes;
+#[cfg(any(unix, windows))]
+mod som;
+
+#[cfg(any(unix, windows))]
+mod wire {
+    use nara::reflect::__macro_support::postcard_serde as serde;
+
+    nara::core::__nara_capture_report_types!();
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod smoke;
 
 #[cfg(any(unix, windows))]
 fn main() -> std::process::ExitCode {
@@ -15,43 +37,43 @@ fn main() -> std::process::ExitCode {
         process::ExitCode,
     };
 
-    use serde_json::json;
+    use wire::CaptureReport;
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let machine = arguments.iter().any(|arg| arg == "--json");
-    let (mut report, code) = match secure_library_search().map(|()| args::parse(arguments)) {
-        Err(error) => (
-            failure("nara.shot.library_search_failed", &error.to_string()),
-            ExitCode::FAILURE,
-        ),
-        Ok(Ok(args::Command::Version)) => {
-            println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        Ok(Ok(args::Command::Help)) => {
-            print!("{}", args::HELP);
-            return ExitCode::SUCCESS;
-        }
-        Ok(Ok(args::Command::Capture(options))) => match capture::run(&options) {
-            Ok(report) => {
-                let code = if report["ok"] == true {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                };
-                (report, code)
+    let (report, code): (CaptureReport, ExitCode) =
+        match secure_library_search().map(|()| args::parse(arguments)) {
+            Err(error) => (
+                failure("nara.shot.library_search_failed", &error.to_string()),
+                ExitCode::FAILURE,
+            ),
+            Ok(Ok(args::Command::Version)) => {
+                println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
             }
-            Err(error) => (failure(error.code(), &error.to_string()), ExitCode::FAILURE),
-        },
-        Ok(Err(error)) => (
-            failure("nara.shot.invalid_arguments", &error),
-            ExitCode::from(2),
-        ),
-    };
-    report["schema_version"] = json!(1);
+            Ok(Ok(args::Command::Help)) => {
+                print!("{}", args::HELP);
+                return ExitCode::SUCCESS;
+            }
+            Ok(Ok(args::Command::Capture(options))) => match capture::run(&options) {
+                Ok(report) => {
+                    let code = if report.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    };
+                    (report, code)
+                }
+                Err(error) => (failure(error.code(), &error.to_string()), ExitCode::FAILURE),
+            },
+            Ok(Err(error)) => (
+                failure("nara.shot.invalid_arguments", &error),
+                ExitCode::from(2),
+            ),
+        };
     if machine {
         let stdout = &mut io::stdout().lock();
-        if let Err(error) = serde_json::to_writer_pretty(&mut *stdout, &report)
+        if let Err(error) = serde_json::to_writer(&mut *stdout, &report)
             .map_err(io::Error::other)
             .and_then(|()| writeln!(stdout))
         {
@@ -59,21 +81,21 @@ fn main() -> std::process::ExitCode {
             return ExitCode::FAILURE;
         }
     } else {
-        if let Some(path) = report["out"].as_str() {
-            println!(
-                "Captured {} × {} to {path}.",
-                report["width"], report["height"]
-            );
-        }
-        if let Some(diagnostics) = report["diagnostics"].as_array() {
-            for entry in diagnostics {
-                eprintln!(
-                    "{}[{}]: {}",
-                    entry["severity"].as_str().unwrap_or_default(),
-                    entry["code"].as_str().unwrap_or_default(),
-                    entry["message"].as_str().unwrap_or_default()
+        if let Some(evidence) = report.evidence {
+            for view in evidence.views {
+                println!(
+                    "Captured {} × {} to {}.",
+                    evidence.width, evidence.height, view.image.out
                 );
             }
+        }
+        for entry in report.diagnostics {
+            eprintln!(
+                "{}[{}]: {}",
+                entry.severity.name(),
+                entry.code,
+                entry.message
+            );
         }
     }
     code
@@ -100,13 +122,28 @@ fn secure_library_search() -> std::io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn failure(code: &str, message: &str) -> serde_json::Value {
-    serde_json::json!({"ok": false, "diagnostics": [diagnostic(code, "error", message)]})
+fn failure(code: &str, message: &str) -> wire::CaptureReport {
+    wire::CaptureReport {
+        schema_version: 1,
+        ok: false,
+        diagnostics: vec![diagnostic(code, wire::CaptureSeverity::Error, message)],
+        evidence: None,
+    }
 }
 
 #[cfg(any(unix, windows))]
-fn diagnostic(code: &str, severity: &str, message: &str) -> serde_json::Value {
-    serde_json::json!({"code": code, "stage": "shot", "severity": severity, "message": message})
+fn diagnostic(
+    code: &str,
+    severity: wire::CaptureSeverity,
+    message: &str,
+) -> wire::CaptureDiagnostic {
+    wire::CaptureDiagnostic {
+        code: code.into(),
+        stage: "shot".into(),
+        severity,
+        message: message.into(),
+        asset_id: None,
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

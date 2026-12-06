@@ -17,6 +17,17 @@ pub struct NavRaycastHit {
     pub triangle: u32,
 }
 
+/// Result of tracing between two XZ positions on one connected walkable surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NavRaycastOutcome {
+    /// The start has no usable walkable surface, or the segment is not finite.
+    NoSurface,
+    /// The trace reached the end's XZ position.
+    Clear,
+    /// The trace stopped at a walkability boundary before reaching the end.
+    Hit(NavRaycastHit),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Carve {
     pub(crate) base: Vec3,
@@ -26,8 +37,8 @@ pub(crate) struct Carve {
 
 impl NavMeshQuery {
     /// Traces a segment in XZ from the floor nearest `start.y` at the start's XZ position.
-    /// A boundary hit carries the surface height there. Returns `None` for a clear segment or
-    /// an unavailable start surface. Only shared portals participate in the trace.
+    /// A boundary hit carries the surface height there. Use [`Self::raycast_outcome`] to also
+    /// distinguish a clear segment from an unavailable start surface.
     #[must_use]
     pub fn raycast(&self, start: Vec3, end: Vec3) -> Option<NavRaycastHit> {
         self.raycast_with_filter(start, end, &self.filter)
@@ -40,20 +51,48 @@ impl NavMeshQuery {
         end: Vec3,
         filter: &NavQueryFilter,
     ) -> Option<NavRaycastHit> {
+        match self.raycast_outcome_with_filter(start, end, filter) {
+            NavRaycastOutcome::Hit(hit) => Some(hit),
+            NavRaycastOutcome::Clear | NavRaycastOutcome::NoSurface => None,
+        }
+    }
+
+    /// Traces between XZ positions through shared portals on the floor nearest `start.y`.
+    /// The trace uses `end.x` and `end.z`. An off-mesh link does not extend the surface.
+    #[must_use]
+    pub fn raycast_outcome(&self, start: Vec3, end: Vec3) -> NavRaycastOutcome {
+        self.raycast_outcome_with_filter(start, end, &self.filter)
+    }
+
+    #[must_use]
+    pub fn raycast_outcome_with_filter(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        filter: &NavQueryFilter,
+    ) -> NavRaycastOutcome {
         if !start.is_finite() || !end.is_finite() {
-            return None;
+            return NavRaycastOutcome::NoSurface;
         }
-        let surface = self.surface.as_ref()?;
-        let origin = surface.vertical_projection(start.as_dvec3(), filter)?;
-        if !surface.walkable(origin.triangle, filter) {
-            return None;
-        }
+        let Some(surface) = self.surface.as_ref() else {
+            return NavRaycastOutcome::NoSurface;
+        };
+        let Some(origin) = surface
+            .vertical_projection(start.as_dvec3(), filter)
+            .filter(|origin| surface.walkable(origin.triangle, filter))
+        else {
+            return NavRaycastOutcome::NoSurface;
+        };
         let (t, hit) = surface.trace(origin, end.as_dvec3().xz(), filter);
-        (t < 1.0).then_some(NavRaycastHit {
-            point: hit.position.as_vec3(),
-            t: t as f32,
-            triangle: hit.triangle,
-        })
+        if t < 1.0 {
+            NavRaycastOutcome::Hit(NavRaycastHit {
+                point: hit.position.as_vec3(),
+                t: t as f32,
+                triangle: hit.triangle,
+            })
+        } else {
+            NavRaycastOutcome::Clear
+        }
     }
 
     /// Samples reachable ground within the 3D radius of `center`, using a deterministic seed.
@@ -73,7 +112,10 @@ impl NavMeshQuery {
         filter: &NavQueryFilter,
     ) -> Option<Vec3> {
         let surface = self.surface.as_ref()?;
-        let start = surface.project(center, radius, |id| Some(surface.walkable(id, filter)))?;
+        let start = surface
+            .asset
+            .surface_index()
+            .project(center, radius, |id| Some(surface.walkable(id, filter)))?;
         if !surface.walkable(start.triangle, filter) {
             return None;
         }
@@ -107,14 +149,14 @@ impl NavMeshQuery {
             }
             pending.extend(
                 surface
-                    .graph
+                    .asset
                     .portals(id)
                     .iter()
                     .flatten()
                     .map(|edge| (edge / 3) as u32),
             );
-            pending.extend(surface.graph.links_from(id).filter_map(|key| {
-                let (link, _, end) = surface.graph.traverse(key);
+            pending.extend(surface.links.links_from(id).filter_map(|key| {
+                let (link, _, end) = surface.links.traverse(key);
                 filter.area_mask.contains(link.area).then_some(end.triangle)
             }));
         }
@@ -158,7 +200,12 @@ impl NavMeshQuery {
                 (center - extent).to_array(),
                 (center + extent + DVec3::Y * f64::from(carve.height)).to_array(),
             );
-            for triangle in surface.surfaces.locate_in_envelope_intersecting(envelope) {
+            for triangle in surface
+                .asset
+                .surface_index()
+                .0
+                .locate_in_envelope_intersecting(envelope)
+            {
                 let blocked = &mut carved[triangle.index as usize];
                 if !*blocked {
                     *blocked = triangle.intersects_carve(carve);
@@ -192,7 +239,12 @@ impl SurfaceQuery {
             [point.x + tolerance, f64::MAX, point.z + tolerance],
         );
         let mut best = None;
-        for face in self.surfaces.locate_in_envelope_intersecting(envelope) {
+        for face in self
+            .asset
+            .surface_index()
+            .0
+            .locate_in_envelope_intersecting(envelope)
+        {
             let xz = point.xz();
             if face
                 .sides()
@@ -256,7 +308,7 @@ impl SurfaceQuery {
             }
             // A vertex can touch several triangles at the same fraction. Follow the open
             // portals around it, including faces of zero span, before deciding it is a wall.
-            for ((a, edge), portal) in sides.into_iter().zip(self.graph.portals(id)).rev() {
+            for ((a, edge), portal) in sides.into_iter().zip(self.asset.portals(id)).rev() {
                 let Some(other) = portal.map(|edge| (edge / 3) as u32) else {
                     continue;
                 };

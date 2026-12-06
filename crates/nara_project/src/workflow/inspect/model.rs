@@ -138,7 +138,7 @@ pub(in crate::workflow) fn check_settings(
     Ok(diagnostics)
 }
 
-fn import(
+pub(super) fn import(
     source: &ProjectAssetSource<'_>,
     asset_root: &AssetSourcePath,
     asset: IndexedAsset<'_>,

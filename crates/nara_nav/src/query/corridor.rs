@@ -1,98 +1,44 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use glam::DVec3;
 
 use super::{
     NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId, Projection,
-    SurfaceQuery,
+    ResolvedLink, SurfaceQuery,
 };
 
-/// Each half-edge is `3 * triangle + side`. Its opposite is the neighbor's entry edge.
-#[derive(Debug)]
-pub(super) struct TriangleGraph {
-    opposite: Vec<[Option<usize>; 3]>,
-    component: Vec<u32>,
+#[derive(Debug, Default)]
+pub(super) struct OffMeshLinks {
     outgoing: HashMap<u32, Vec<DirectedLink>>,
-    links: HashMap<OffMeshLinkId, RegisteredLink>,
-    next_link: u64,
-}
-
-pub(super) fn edge(asset: &NavMeshAsset, id: usize) -> [u32; 2] {
-    let triangle = asset.triangles()[id / 3];
-    [triangle[id % 3], triangle[(id % 3 + 1) % 3]]
+    entries: HashMap<OffMeshLinkId, ResolvedLink>,
 }
 
 fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
-    let [a, b] = edge(asset, id).map(|vertex| asset.vertices()[vertex as usize].as_dvec3());
+    let [a, b] = asset
+        .edge(id)
+        .map(|vertex| asset.vertices()[vertex as usize].as_dvec3());
     (a + b) * 0.5
 }
 
-impl TriangleGraph {
-    pub(super) fn new(asset: &NavMeshAsset) -> Self {
-        let count = asset.triangles().len();
-        let mut opposite = vec![[None; 3]; count];
-        let mut unmatched = HashMap::<[u32; 2], usize>::new();
-        for id in 0..count * 3 {
-            let [a, b] = edge(asset, id);
-            if let Some(other) = unmatched.remove(&[b, a]) {
-                opposite[id / 3][id % 3] = Some(other);
-                opposite[other / 3][other % 3] = Some(id);
-            } else {
-                unmatched.insert([a, b], id);
-            }
-        }
-        let mut component = vec![u32::MAX; count];
-        let mut stack = Vec::new();
-        for root in 0..count {
-            if component[root] != u32::MAX {
-                continue;
-            }
-            component[root] = root as u32;
-            stack.push(root);
-            while let Some(triangle) = stack.pop() {
-                for other in opposite[triangle].iter().flatten().map(|id| id / 3) {
-                    if component[other] == u32::MAX {
-                        component[other] = root as u32;
-                        stack.push(other);
-                    }
-                }
-            }
-        }
-        Self {
-            opposite,
-            component,
-            outgoing: HashMap::new(),
-            links: HashMap::new(),
-            next_link: 0,
-        }
-    }
-
-    pub(super) fn portals(&self, triangle: u32) -> &[Option<usize>; 3] {
-        &self.opposite[triangle as usize]
-    }
-
-    pub(super) fn add_link(
-        &mut self,
-        link: OffMeshLink3d,
-        start: Projection,
-        end: Projection,
-    ) -> Result<OffMeshLinkId, NavQueryError> {
-        let id = OffMeshLinkId(self.next_link);
-        self.next_link = self
-            .next_link
-            .checked_add(1)
-            .ok_or(NavQueryError::LinkLimit)?;
-        self.links.insert(id, RegisteredLink { link, start, end });
+impl OffMeshLinks {
+    pub(super) fn add_link(&mut self, link: ResolvedLink) -> Result<OffMeshLinkId, NavQueryError> {
+        static NEXT_LINK_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_LINK_ID
+            .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+            .map(OffMeshLinkId)
+            .map_err(|_| NavQueryError::LinkLimit)?;
+        self.entries.insert(id, link);
         self.outgoing
-            .entry(start.triangle)
+            .entry(link.start.triangle)
             .or_default()
             .push(DirectedLink { id, reverse: false });
-        if link.bidirectional {
+        if link.declaration.link.bidirectional {
             self.outgoing
-                .entry(end.triangle)
+                .entry(link.end.triangle)
                 .or_default()
                 .push(DirectedLink { id, reverse: true });
         }
@@ -100,7 +46,7 @@ impl TriangleGraph {
     }
 
     pub(super) fn remove_link(&mut self, id: OffMeshLinkId) -> bool {
-        let Some(RegisteredLink { start, end, .. }) = self.links.remove(&id) else {
+        let Some(ResolvedLink { start, end, .. }) = self.entries.remove(&id) else {
             return false;
         };
         for triangle in [start.triangle, end.triangle] {
@@ -115,11 +61,16 @@ impl TriangleGraph {
     }
 
     pub(super) fn link(&self, id: OffMeshLinkId) -> Option<OffMeshLink3d> {
-        self.links.get(&id).map(|entry| entry.link)
+        self.entries.get(&id).map(|entry| entry.declaration.link)
     }
 
     pub(super) fn traverse(&self, key: DirectedLink) -> (OffMeshLink3d, Projection, Projection) {
-        let RegisteredLink { link, start, end } = self.links[&key.id];
+        let ResolvedLink {
+            declaration,
+            start,
+            end,
+        } = self.entries[&key.id];
+        let link = declaration.link;
         if key.reverse {
             (link, end, start)
         } else {
@@ -130,13 +81,6 @@ impl TriangleGraph {
     pub(super) fn links_from(&self, triangle: u32) -> impl Iterator<Item = DirectedLink> + '_ {
         self.outgoing.get(&triangle).into_iter().flatten().copied()
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RegisteredLink {
-    link: OffMeshLink3d,
-    start: Projection,
-    end: Projection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,6 +104,39 @@ pub(super) struct Corridor {
 }
 
 impl SurfaceQuery {
+    pub(super) fn first_unreachable_triangle(
+        &self,
+        start: u32,
+        filter: &NavQueryFilter,
+    ) -> Option<u32> {
+        let mut seen = vec![false; self.areas.len()];
+        let mut pending = Vec::new();
+        if self.walkable(start, filter) {
+            seen[start as usize] = true;
+            pending.push(start);
+        }
+        while let Some(triangle) = pending.pop() {
+            let portals = self
+                .asset
+                .portals(triangle)
+                .iter()
+                .flatten()
+                .map(|edge| (edge / 3) as u32);
+            let links = self.links.links_from(triangle).filter_map(|key| {
+                let (link, _, to) = self.links.traverse(key);
+                filter.area_mask.contains(link.area).then_some(to.triangle)
+            });
+            for next in portals.chain(links) {
+                if !seen[next as usize] && self.walkable(next, filter) {
+                    seen[next as usize] = true;
+                    pending.push(next);
+                }
+            }
+        }
+        (0..self.areas.len() as u32)
+            .find(|&triangle| !seen[triangle as usize] && self.walkable(triangle, filter))
+    }
+
     /// Search arrivals at individual portals and directed links. A triangle can have several
     /// different arrival positions. A separate goal state charges the final in-triangle leg.
     pub(super) fn corridor(
@@ -170,26 +147,26 @@ impl SurfaceQuery {
         filter: &NavQueryFilter,
         allow_partial: bool,
     ) -> Option<Corridor> {
-        let graph = &self.graph;
         if !allow_partial {
             let goal = goal?;
-            if graph.links.is_empty()
-                && graph.component[start.triangle as usize]
-                    != graph.component[goal.triangle as usize]
+            if self.links.entries.is_empty()
+                && !self.asset.same_component(start.triangle, goal.triangle)
             {
                 return None;
             }
         }
         // Every transition costs at least its XYZ displacement times this factor. Discounted
         // areas and links can lower the bound, including across disconnected components.
-        let link_bound = graph
+        let link_bound = self
             .links
+            .entries
             .values()
-            .map(|entry| f64::from(entry.link.cost_multiplier))
+            .map(|entry| f64::from(entry.declaration.link.cost_multiplier))
             .fold(1.0, f64::min);
+        let area_costs = self.asset.area_costs();
         let mut queue = SearchQueue {
             destination: goal.map_or(destination, |goal| goal.position),
-            distance_bound: filter.minimum_cost() * link_bound,
+            distance_bound: filter.minimum_cost(area_costs) * link_bound,
             pending: BinaryHeap::new(),
             discovered: HashMap::new(),
         };
@@ -203,9 +180,9 @@ impl SurfaceQuery {
                     triangle: (edge / 3) as u32,
                     position: midpoint(&self.asset, edge),
                 },
-                ArrivalId::Link(key) => graph.traverse(key).2,
+                ArrivalId::Link(key) => self.links.traverse(key).2,
             };
-            let area_cost = filter.cost(self.areas[triangle as usize]);
+            let area_cost = filter.cost(self.areas[triangle as usize], area_costs);
             let cost_to = |point| cost + position.distance(point) * area_cost;
             if let Some(goal) = goal.filter(|goal| goal.triangle == triangle) {
                 queue.offer(ArrivalId::Goal, goal.position, cost_to(goal.position), id);
@@ -217,7 +194,7 @@ impl SurfaceQuery {
                     partial = Some((score, point));
                 }
             }
-            for (side, &portal) in graph.portals(triangle).iter().enumerate() {
+            for (side, &portal) in self.asset.portals(triangle).iter().enumerate() {
                 if id == ArrivalId::Portal(triangle as usize * 3 + side) {
                     continue;
                 }
@@ -227,12 +204,12 @@ impl SurfaceQuery {
                     queue.offer(ArrivalId::Portal(portal), point, cost_to(point), id);
                 }
             }
-            for key in graph.links_from(triangle) {
-                let (link, from, to) = graph.traverse(key);
+            for key in self.links.links_from(triangle) {
+                let (link, from, to) = self.links.traverse(key);
                 if filter.area_mask.contains(link.area) && self.walkable(to.triangle, filter) {
                     let crossing = from.position.distance(to.position)
                         * f64::from(link.cost_multiplier)
-                        * filter.cost(link.area);
+                        * filter.cost(link.area, area_costs);
                     queue.offer(
                         ArrivalId::Link(key),
                         to.position,

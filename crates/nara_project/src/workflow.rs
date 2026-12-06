@@ -6,14 +6,21 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod inspect;
 #[cfg(feature = "replay")]
+pub mod mcp;
+#[cfg(feature = "replay")]
 pub mod replay;
 mod schema;
 #[cfg(feature = "delivery")]
 pub mod shot;
 mod starter;
+#[cfg(feature = "replay")]
+pub mod verify;
 
 pub use crate::play::ProjectTrust;
-pub use check::{CargoPackage, ProjectCheckError, check_project, read_project_manifest};
+pub use check::{
+    CargoPackage, CheckOptions, ProjectCheckError, check_project, check_project_with_options,
+    read_project_manifest,
+};
 pub use schema::{
     SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, builtin_subsystem_schemas,
     read_schema_cache, refresh_schema, refresh_schema_interruptible,

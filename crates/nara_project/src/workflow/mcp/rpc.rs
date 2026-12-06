@@ -1,0 +1,233 @@
+use std::io::{self, BufRead, Write};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{
+    super::diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity},
+    tools::{Tool, ToolOutput},
+};
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ID_BYTES: usize = 256;
+const MAX_RESPONSE_BYTES: usize = 24_576;
+
+/// Reads one message while retaining at most one bounded request and recovering at the next LF.
+pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut fits = true;
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((!line.is_empty() || !fits).then_some(fits));
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let end = newline.unwrap_or(buffer.len());
+        fits &= line.len() + end <= MAX_REQUEST_BYTES;
+        if fits {
+            line.extend_from_slice(&buffer[..end]);
+        }
+        input.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(Some(fits));
+        }
+    }
+}
+
+pub(super) struct Call {
+    pub(super) id: Option<Value>,
+    pub(super) method: String,
+    pub(super) params: Value,
+}
+
+impl Call {
+    pub(super) fn parse(message: Value) -> Result<Self, RpcError> {
+        let invalid = || RpcError::new(-32600, "Invalid request");
+        let Value::Object(mut message) = message else {
+            return Err(invalid());
+        };
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(invalid());
+        }
+        let Some(Value::String(method)) = message.remove("method") else {
+            return Err(invalid());
+        };
+        let id = message.remove("id");
+        if id.as_ref().is_some_and(|id| match id {
+            Value::String(text) => text.len() > MAX_ID_BYTES,
+            Value::Number(_) => false,
+            _ => true,
+        }) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            id,
+            method,
+            params: message.remove("params").unwrap_or(Value::Null),
+        })
+    }
+}
+
+pub(super) struct RpcError {
+    code: i32,
+    message: &'static str,
+}
+
+impl RpcError {
+    pub(super) const fn new(code: i32, message: &'static str) -> Self {
+        Self { code, message }
+    }
+}
+
+#[derive(Serialize)]
+struct Reply<'a, T> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: T,
+}
+
+pub(super) fn send_result(output: &mut impl Write, id: &Value, result: &Value) -> io::Result<()> {
+    let encoded = Encoded::json(&Reply {
+        jsonrpc: "2.0",
+        id,
+        result,
+    })?;
+    if encoded.fits() {
+        encoded.send(output)
+    } else {
+        let error = json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {
+                "code": -32000, "message": "Response exceeds the MCP size limit",
+                "data": {
+                    "truncated": true, "total_bytes": encoded.total_bytes,
+                    "hint": "Use the corresponding nara CLI command to read the full result."
+                },
+            },
+        });
+        Encoded::json(&error)?.send(output)
+    }
+}
+
+pub(super) fn send_error(output: &mut impl Write, id: &Value, error: RpcError) -> io::Result<()> {
+    Encoded::json(&json!({
+        "jsonrpc": "2.0", "id": id, "error": { "code": error.code, "message": error.message },
+    }))?
+    .send(output)
+}
+
+pub(super) fn send_tool(
+    output: &mut impl Write,
+    id: &Value,
+    tool: Tool,
+    result: &ToolOutput,
+) -> io::Result<()> {
+    let encoded = Encoded::json(&result.value)?;
+    let total_bytes = encoded.total_bytes;
+    if encoded.fits() {
+        let reply = encode_tool(id, result.ok, &result.value, encoded.into_text()?)?;
+        if reply.fits() {
+            return reply.send(output);
+        }
+    }
+    let hint = tool.narrowing_hint();
+    let summary = result.truncated(total_bytes, hint);
+    // Apply the same ceiling after escaping and duplicating the summary for MCP clients.
+    let summary_json = Encoded::json(&summary)?;
+    if summary_json.fits() {
+        let reply = encode_tool(id, result.ok, &summary, summary_json.into_text()?)?;
+        if reply.fits() {
+            return reply.send(output);
+        }
+    }
+    let minimal = json!({
+        "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+        "ok": result.ok, "truncated": true, "total_bytes": total_bytes, "hint": hint,
+        "diagnostics": [Diagnostic::new(
+            "nara.mcp.response_truncated",
+            if result.ok { DiagnosticSeverity::Info }
+            else { DiagnosticSeverity::Error },
+            "mcp", "The full report exceeded the MCP response limit.",
+        )],
+    });
+    let text = serde_json::to_string(&minimal)?;
+    encode_tool(id, result.ok, &minimal, text)?.send(output)
+}
+
+fn encode_tool(id: &Value, ok: bool, value: &Value, text: String) -> io::Result<Encoded> {
+    #[derive(Serialize)]
+    struct Content {
+        r#type: &'static str,
+        text: String,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResultBody<'a> {
+        content: [Content; 1],
+        structured_content: &'a Value,
+        is_error: bool,
+    }
+
+    Encoded::json(&Reply {
+        jsonrpc: "2.0",
+        id,
+        result: ResultBody {
+            content: [Content {
+                r#type: "text",
+                text,
+            }],
+            structured_content: value,
+            is_error: !ok,
+        },
+    })
+}
+
+/// Counts the untruncated JSON bytes while retaining only what fits in one response line.
+#[derive(Default)]
+struct Encoded {
+    bytes: Vec<u8>,
+    total_bytes: usize,
+}
+
+impl Encoded {
+    fn json(value: &impl Serialize) -> io::Result<Self> {
+        let mut encoded = Self::default();
+        serde_json::to_writer(&mut encoded, value)?;
+        Ok(encoded)
+    }
+
+    fn fits(&self) -> bool {
+        self.total_bytes < MAX_RESPONSE_BYTES
+    }
+
+    fn into_text(self) -> io::Result<String> {
+        String::from_utf8(self.bytes).map_err(io::Error::other)
+    }
+
+    fn send(self, output: &mut impl Write) -> io::Result<()> {
+        if !self.fits() {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "MCP response exceeds the byte limit",
+            ));
+        }
+        output.write_all(&self.bytes)?;
+        output.write_all(b"\n")?;
+        output.flush()
+    }
+}
+
+impl Write for Encoded {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.total_bytes = self.total_bytes.saturating_add(buffer.len());
+        let remaining = (MAX_RESPONSE_BYTES - 1).saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&buffer[..remaining.min(buffer.len())]);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

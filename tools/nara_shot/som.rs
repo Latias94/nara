@@ -1,0 +1,329 @@
+use std::sync::Arc;
+
+use nara::{
+    ecs::World,
+    render_core::ExtractedView,
+    render_wgpu::{RenderPassContext, begin_color_pass, wgpu},
+    render3d::{Camera3d, MsaaSamples},
+};
+
+use crate::{
+    scene_meshes::{self, SceneMesh, SceneMeshes},
+    wire::{CaptureSomCoverage, CaptureSomIndexEntry, CaptureSomMapping},
+};
+
+const MAX_VERTICES: usize = 900_000;
+const CULL_BACK: u32 = 1 << 31;
+const MSAA: u32 = 1 << 30;
+
+pub struct SomCapture {
+    scene: Arc<SceneMeshes>,
+    pub mapping: Vec<CaptureSomMapping>,
+    pipeline: Option<wgpu::RenderPipeline>,
+    prepared: Option<SomView>,
+}
+
+struct SomView {
+    view: ExtractedView,
+    meshes: Vec<SceneMesh>,
+    coverage: CaptureSomCoverage,
+    multisampled: bool,
+}
+
+impl SomCapture {
+    pub fn new(scene: Arc<SceneMeshes>) -> Self {
+        let mapping = scene.mapping();
+        Self {
+            scene,
+            mapping,
+            pipeline: None,
+            prepared: None,
+        }
+    }
+
+    pub fn prepare(&mut self, world: &World, view: ExtractedView) {
+        let mut coverage = CaptureSomCoverage {
+            raster: "opaque_and_masked_rigid_3d_meshes".into(),
+            unmapped_meshes: 0,
+            approximate_meshes: 0,
+            truncated: false,
+        };
+        let wireframe = scene_meshes::wireframe(world, &view);
+        let mut meshes = Vec::new();
+        for mesh in self.scene.visible(world, &view) {
+            if mesh.unsupported_geometry || mesh.blended || wireframe {
+                coverage.approximate_meshes += 1;
+            } else if mesh.uuid.is_some() {
+                meshes.push(mesh.clone());
+            } else {
+                coverage.unmapped_meshes += 1;
+            }
+        }
+        let multisampled = world
+            .get::<Camera3d>(view.camera_entity)
+            .is_some_and(|camera| camera.msaa == MsaaSamples::X4);
+        self.prepared = Some(SomView {
+            view,
+            meshes,
+            coverage,
+            multisampled,
+        });
+    }
+
+    pub fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        ids: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+    ) -> Result<CaptureSomCoverage, nara::render_wgpu::WgpuRenderError> {
+        let Some(mut input) = self.prepared.take() else {
+            return Err(nara::render_wgpu::WgpuRenderError::InvalidTarget(
+                "entity ID pass is missing its 3D view",
+            ));
+        };
+        let mapping =
+            input
+                .view
+                .mapping_3d()
+                .ok_or(nara::render_wgpu::WgpuRenderError::InvalidTarget(
+                    "entity ID pass requires a 3D projection",
+                ))?;
+        let world_to_clip = mapping.world_to_clip_matrix();
+        let mut bytes = Vec::new();
+        let mut vertex_count = 0;
+        'meshes: for mesh in &input.meshes {
+            let Some(id) = mesh.uuid.and_then(|uuid| {
+                self.mapping
+                    .binary_search_by_key(&uuid, |entry| entry.entity_uuid)
+                    .ok()
+            }) else {
+                continue;
+            };
+            let tags = (id + 1) as u32
+                | if mesh.cull_back { CULL_BACK } else { 0 }
+                | if input.multisampled { MSAA } else { 0 };
+            let mirrored = mesh.transform.matrix3.determinant() < 0.0;
+            for (_, mut points) in mesh.triangles() {
+                if vertex_count == MAX_VERTICES {
+                    input.coverage.truncated = true;
+                    break 'meshes;
+                }
+                if mirrored {
+                    points.swap(1, 2);
+                }
+                let clip = points.map(|point| world_to_clip * point.extend(1.0));
+                if clip.iter().any(|point| !point.is_finite()) {
+                    continue;
+                }
+                for point in clip {
+                    for coordinate in point.to_array() {
+                        bytes.extend_from_slice(&coordinate.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&tags.to_le_bytes());
+                }
+                vertex_count += 3;
+            }
+        }
+        if bytes.is_empty() {
+            begin_color_pass(
+                context.encoder,
+                ids,
+                "nara-shot empty entity_id",
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            return Ok(input.coverage);
+        }
+        let vertices = context.upload_buffer(
+            "nara-shot entity vertices",
+            wgpu::BufferUsages::VERTEX,
+            &bytes,
+        )?;
+        let pipeline = self
+            .pipeline
+            .get_or_insert_with(|| pipeline(context.device));
+        let binding = context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nara-shot entity_id depth input"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_depth),
+                }],
+            });
+        let mut pass = context
+            .encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nara-shot entity_id"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ids,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        let viewport = input.view.viewport;
+        pass.set_viewport(
+            viewport.physical_x as f32,
+            viewport.physical_y as f32,
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(
+            viewport.physical_x,
+            viewport.physical_y,
+            viewport.physical_width,
+            viewport.physical_height,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.draw(0..vertex_count as u32, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+        Ok(input.coverage)
+    }
+}
+
+fn pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara-shot entity_id"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("entity_id.wesl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("nara-shot entity_id"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_id"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 20,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_id"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::R32Uint,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[derive(Default)]
+struct PixelStats {
+    count: u64,
+    min: [u32; 2],
+    max: [u32; 2],
+    sum: [u64; 2],
+}
+
+pub fn index(
+    pixels: &[u8],
+    width: u32,
+    mapping: &[CaptureSomMapping],
+) -> Vec<CaptureSomIndexEntry> {
+    let mut by_id: Vec<PixelStats> = (0..mapping.len()).map(|_| PixelStats::default()).collect();
+    let (texels, _) = pixels.as_chunks::<4>();
+    for (address, &value) in texels.iter().enumerate() {
+        let id = u32::from_le_bytes(value);
+        let Some(stats) = id
+            .checked_sub(1)
+            .and_then(|index| by_id.get_mut(index as usize))
+        else {
+            continue;
+        };
+        let x = address as u32 % width;
+        let y = address as u32 / width;
+        if stats.count == 0 {
+            stats.min = [x, y];
+        }
+        stats.count += 1;
+        stats.min = [stats.min[0].min(x), stats.min[1].min(y)];
+        stats.max = [stats.max[0].max(x), stats.max[1].max(y)];
+        stats.sum[0] += u64::from(x);
+        stats.sum[1] += u64::from(y);
+    }
+    by_id
+        .into_iter()
+        .zip(mapping)
+        .filter(|(stats, _)| stats.count > 0)
+        .map(|(stats, entity)| CaptureSomIndexEntry {
+            id: entity.id,
+            entity_uuid: entity.entity_uuid,
+            visible_pixels: stats.count,
+            bbox: [
+                stats.min[0],
+                stats.min[1],
+                stats.max[0] - stats.min[0] + 1,
+                stats.max[1] - stats.min[1] + 1,
+            ],
+            centroid: stats
+                .sum
+                .map(|sum| ((2 * sum + stats.count) as f64) / (2 * stats.count) as f64),
+            coverage_ratio: stats.count as f64 / texels.len() as f64,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_exposed_pixels_in_frozen_id_order() {
+        let mapping = (1..=3)
+            .map(|id| CaptureSomMapping {
+                id,
+                entity_uuid: format!("0193f300-657f-7000-8000-{id:012}").parse().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let pixels = [2_u32, 0, 1, 2, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let result = index(&pixels, 3, &mapping);
+        assert_eq!(
+            result.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(result[0].entity_uuid, mapping[0].entity_uuid);
+        assert_eq!(result[0].bbox, [2, 0, 1, 1]);
+        assert_eq!(result[1].bbox, [0, 0, 2, 2]);
+        assert_eq!(result[1].visible_pixels, 3);
+        assert_eq!(result[1].coverage_ratio, 0.5);
+        assert_eq!(result[1].centroid, [5.0 / 6.0, 7.0 / 6.0]);
+    }
+}

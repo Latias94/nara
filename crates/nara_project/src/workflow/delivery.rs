@@ -47,10 +47,17 @@ pub(crate) fn project_archive(project: &Path) -> PathBuf {
     project.join(PROJECT_STATE).join(GAME_ARCHIVE)
 }
 
+pub(crate) fn open_project_archive(project: &Path) -> std::io::Result<std::fs::File> {
+    nara_asset::source::SourceDirectory::open_root(project)?
+        .open_dir(PROJECT_STATE)?
+        .open_file(GAME_ARCHIVE)
+}
+
 #[derive(Clone, Copy)]
 struct CookPolicy {
     trust: ProjectTrust,
     scan: AssetScanMode,
+    cache_imports: bool,
 }
 
 impl From<ProjectTrust> for CookPolicy {
@@ -59,7 +66,11 @@ impl From<ProjectTrust> for CookPolicy {
             ProjectTrust::Trusted => AssetScanMode::Discover,
             ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
         };
-        Self { trust, scan }
+        Self {
+            trust,
+            scan,
+            cache_imports: true,
+        }
     }
 }
 
@@ -327,22 +338,45 @@ pub fn cook_project_with_importers(
     cook_with_policy(project, trust.into(), importers, stop, emit)
 }
 
-pub(crate) fn cook_project_read_only(
+/// Builds one capture archive without publishing delivery products or import cache entries.
+pub(super) fn cook_capture_archive(
     project: &Path,
+    mut manifest: ProjectManifest,
+    scene: AssetId,
     trust: ProjectTrust,
-    stop: impl FnMut() -> bool,
-    emit: impl FnMut(BuildEvent),
-) -> Result<DeliveryReport, DeliveryError> {
-    cook_with_policy(
-        project,
+    mut stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(BuildEvent),
+) -> Result<tempfile::TempPath, DeliveryError> {
+    let project = project.canonicalize()?;
+    manifest
+        .delivery
+        .get_or_insert_with(ProjectDelivery::default)
+        .scenes = vec![scene];
+    let mut cooker = prepare(
+        &project,
+        &manifest,
+        ExportTarget::Host,
         CookPolicy {
             trust,
             scan: AssetScanMode::ReadOnly,
+            cache_imports: false,
         },
         default_importers()?,
-        stop,
-        emit,
-    )
+        &mut stop,
+        &mut emit,
+    )?;
+    let assets = manifest
+        .delivery
+        .as_ref()
+        .map_or(&[][..], |profile| profile.assets.as_slice());
+    let pack = cooker.build_pack(&[scene], assets, &mut stop)?;
+    check_stop(&mut stop)?;
+    let archive = tempfile::Builder::new()
+        .prefix("nara-shot-")
+        .suffix(".npak")
+        .tempfile()?;
+    write_archive(&pack, archive.as_file())?;
+    Ok(archive.into_temp_path())
 }
 
 fn cook_with_policy(
@@ -368,7 +402,7 @@ fn cook_with_policy(
         &mut stop,
         &mut emit,
     )?;
-    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
+    let pack = cooker.build_pack(&profile.scenes, &profile.assets, &mut stop)?;
     let state = project.join(PROJECT_STATE);
     let archive = project_archive(&project);
     let (packs, bytes) =
@@ -465,7 +499,7 @@ pub fn export_project_for_target_with_importers(
         &mut stop,
         &mut emit,
     )?;
-    let pack = cooker.cook(&profile.scenes, &profile.assets, &mut stop)?;
+    let pack = cooker.build_pack(&profile.scenes, &profile.assets, &mut stop)?;
     let artifacts = tempfile::tempdir_in(&parent)?;
     let request = BuildRequest {
         artifact_directory: Some(artifacts.path()),
@@ -580,7 +614,7 @@ fn prepare(
         project,
         &manifest.paths.assets,
         target,
-        policy.scan,
+        policy,
         project_schemas,
         importers,
     )

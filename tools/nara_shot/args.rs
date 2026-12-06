@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ffi::OsString, ops::Deref, path::PathBuf, time::Duration};
 
-use nara::{app::FixedTime, core::visual_verification::CaptureSettings};
+use nara::core::visual_verification::CaptureSettings;
 
 pub const HELP: &str = "\
 Capture a cooked Nara scene to PNG without opening a window.
@@ -10,12 +10,16 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
   --width <px> --height <px>        Target dimensions (default 1280 x 720).
   --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
   --fixed-dt-ms <ms>                Fixed timestep (default 1/60 second).
+  --camera <uuid|name|override>     Repeat for independent views in argument order.
+                                   Overrides are 2d:x,y[:zoom] and 3d:eye:target[:fov_deg].
   --camera-3d <px,py,pz:tx,ty,tz[:fov_deg]>
-  --camera-2d <x,y[:zoom]>           Override the active authored camera.
+  --camera-2d <x,y[:zoom]>           Single-view override.
+  --aov <3d.depth|3d.normal|entity_id>
+  --probe <zfight|missing_mat|luma_hist>
   --default-light                   Add neutral light to an unlit 3D scene.
   --color-conversion <srgb-straight|srgb-opaque>
   --backend <auto|dx12|vulkan|metal|gl>
-  --compare <ref.png>                Compare at the same dimensions. Requires a --max-* budget.
+  --compare <ref.png>                Compare the first view. Requires a --max-* budget.
   --channel-tolerance <u8>           Per-channel threshold for counting outliers (default 2).
   --max-channel-diff <u8>
   --max-mean-abs-error <0..255>
@@ -42,9 +46,7 @@ pub struct Options {
 
 impl Options {
     pub fn fixed_dt(&self) -> Duration {
-        self.fixed_dt_ms.map_or(FixedTime::DEFAULT_TIMESTEP, |ms| {
-            Duration::from_secs_f64(ms / 1000.0)
-        })
+        Duration::from_nanos(self.fixed_dt_ns())
     }
 }
 
@@ -72,7 +74,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         let flag = option
             .into_string()
             .map_err(|_| "expected a UTF-8 capture option")?;
-        if !seen.insert(flag.clone()) {
+        if !CaptureSettings::is_repeatable(&flag) && !seen.insert(flag.clone()) {
             return Err(format!("repeated option {flag}"));
         }
         match flag.as_str() {
@@ -131,7 +133,7 @@ mod tests {
             (options.width, options.height, options.steps, options.frames),
             (1280, 720, 1, 1)
         );
-        assert_eq!(options.fixed_dt(), FixedTime::DEFAULT_TIMESTEP);
+        assert_eq!(options.fixed_dt(), nara::app::FixedTime::DEFAULT_TIMESTEP);
         for args in [
             ["--width", "0"],
             ["--height", "4097"],
@@ -165,5 +167,83 @@ mod tests {
         assert!(capture(&["--compare", "ref.png"]).is_err());
         assert!(capture(&["--compare", "ref.png", "--channel-tolerance", "2"]).is_err());
         assert!(capture(&["--compare", "ref.png", "--max-channel-diff", "0"]).is_ok());
+    }
+
+    #[test]
+    fn repeatable_settings_survive_helper_argument_forwarding() {
+        use nara::core::visual_verification::{Aov, VisualProbe};
+
+        let Command::Capture(options) = capture(&[
+            "--camera",
+            "Main Camera",
+            "--camera",
+            "2d:10,20",
+            "--camera",
+            "3d:0,1,2:0,0,0:45",
+            "--aov",
+            "3d.depth",
+            "--aov",
+            "3d.depth",
+            "--aov",
+            "entity_id",
+            "--probe",
+            "zfight",
+            "--probe",
+            "luma_hist",
+            "--fixed-dt-ms",
+            "7.5",
+        ])
+        .unwrap() else {
+            panic!("expected capture");
+        };
+        let mut args = ["--archive", "scene.npak", "--out", "shot.png"]
+            .map(OsString::from)
+            .to_vec();
+        options.append_arguments(&mut args, None);
+        let Command::Capture(forwarded) = parse(args).unwrap() else {
+            panic!("expected capture");
+        };
+        assert_eq!(
+            forwarded
+                .cameras
+                .iter()
+                .map(|camera| camera.argument())
+                .collect::<Vec<_>>(),
+            ["name:Main Camera", "2d:10,20:1", "3d:0,1,2:0,0,0:45",]
+        );
+        assert_eq!(forwarded.aovs, BTreeSet::from([Aov::Depth, Aov::EntityId]));
+        assert_eq!(
+            forwarded.probes,
+            BTreeSet::from([VisualProbe::Zfight, VisualProbe::LumaHist])
+        );
+        assert_eq!(forwarded.fixed_dt_ns(), 7_500_000);
+        assert!(capture(&["--camera", "Main Camera", "--camera-2d", "0,0"]).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn all_generated_outputs_are_validated() {
+        use nara::core::visual_verification::Aov;
+
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("shot.png");
+        let second_depth = root.path().join("shot.view-2.depth.png");
+        let Command::Capture(options) = capture(&[
+            "--camera", "Main", "--camera", "Detail", "--aov", "3d.depth",
+        ])
+        .unwrap() else {
+            panic!("expected capture");
+        };
+        assert!(options.output_plan(&out, &[&second_depth]).is_err());
+        let plan = options.output_plan(&out, &[]).unwrap();
+        assert_eq!(plan.views[0].out.file_name().unwrap(), "shot.png");
+        assert_eq!(plan.views[1].out.file_name().unwrap(), "shot.view-2.png");
+        assert_eq!(
+            plan.views[1].aovs[&Aov::Depth].file_name().unwrap(),
+            "shot.view-2.depth.png"
+        );
+        std::fs::write(second_depth, b"Keep this source file").unwrap();
+        assert!(options.output_plan(&out, &[]).is_err());
+        assert!(!out.exists());
     }
 }

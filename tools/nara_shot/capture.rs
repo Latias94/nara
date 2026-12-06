@@ -1,10 +1,23 @@
 use std::{
     collections::BTreeSet,
     io::{self, Seek},
-    sync::{Arc, mpsc},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
+use crate::{
+    aov::{self, CapturePass},
+    args::Options,
+    camera, diagnostic,
+    evidence::{SubmittedView, ViewWriter},
+    pixels::{self, PixelError},
+    readback,
+    scene_meshes::SceneMeshes,
+    wire::{
+        CaptureAdapter, CaptureEvidence, CaptureFrameMetrics, CaptureReport, CaptureSeverity,
+        CaptureSkippedComponent,
+    },
+};
 use nara::{
     MinimalPlugins,
     app::{
@@ -20,17 +33,18 @@ use nara::{
         set_runtime_asset_source,
         source::asset_product_path,
     },
-    core::visual_verification::{Backend, open_regular, validate_png_output},
+    core::visual_verification::{Aov, Backend, VisualProbe, open_regular},
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
     render_core::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFramePacketError,
-        RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderImageTargets,
-        RenderPlugin, RenderTarget,
+        RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
+        RenderImageTargets, RenderPlugin,
         image::{ImagePlugin, ImagePreparePlugin},
         runtime_integration::RenderExtractSet,
     },
     render_wgpu::{
-        GpuContext, GpuDeviceRequirements, Renderer, WgpuImageOutput, WgpuRenderError, wgpu,
+        GpuContext, GpuDeviceRequirements, PostProcessStage, RenderFrameOutput, Renderer,
+        WgpuRenderError, wgpu,
     },
     render2d::{
         Camera2dPlugin,
@@ -55,15 +69,7 @@ use nara::{
     },
     ui::UiPlugin,
 };
-use serde_json::{Value, json};
 
-use crate::{
-    args::Options,
-    camera, diagnostic,
-    pixels::{self, PixelError},
-};
-
-const GPU_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SCENE_PARTICLES: u64 = 250_000;
 const MAX_SCENE_TRAIL_POINTS: u64 = 100_000;
 
@@ -75,8 +81,8 @@ pub enum CaptureError {
     Archive(#[from] NpakError),
     #[error("{0}. Available scene IDs: {1}")]
     SceneSelection(String, String),
-    #[error("no active camera in the cooked scene. Provide --camera-2d or --camera-3d")]
-    NoCamera,
+    #[error("view {0} has no active camera. Select a visible camera or provide a camera override")]
+    NoCamera(usize),
     #[error("{0}")]
     InvalidCamera(String),
     #[error(transparent)]
@@ -111,6 +117,8 @@ pub enum CaptureError {
     MissingOutput,
     #[error("GPU image readback failed: {0}")]
     Readback(#[source] Box<dyn std::error::Error>),
+    #[error("the preview scene ran {actual} fixed steps, expected {expected}")]
+    FixedSteps { actual: u64, expected: u32 },
     #[error("{0}")]
     SceneBudget(String),
 }
@@ -119,7 +127,7 @@ impl CaptureError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::SceneSelection(..) => "nara.shot.scene_selection",
-            Self::NoCamera => "nara.shot.no_camera",
+            Self::NoCamera(_) => "nara.shot.no_camera",
             Self::InvalidCamera(_) => "nara.shot.invalid_arguments",
             Self::Reference(_) => "nara.shot.invalid_reference",
             Self::Output(_) => "nara.shot.output_failed",
@@ -134,12 +142,13 @@ impl CaptureError {
     }
 }
 
-pub fn run(options: &Options) -> Result<Value, CaptureError> {
+pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
         .collect();
-    let out = validate_png_output(&options.out, &protected)
+    let outputs = options
+        .output_plan(&options.out, &protected)
         .map_err(|error| CaptureError::Output(error.into()))?;
     let mut file = open_regular(archive_path)?;
     let archive = NpakArchive::from_file(file.try_clone()?)?;
@@ -160,9 +169,16 @@ pub fn run(options: &Options) -> Result<Value, CaptureError> {
 
     let extent =
         Extent2d::new(options.width, options.height).ok_or(CaptureError::IncompleteTarget)?;
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
+    let images = (0..outputs.views.len())
+        .map(|_| {
+            Ok(RenderImagePacket::new(
+                RenderImage2d::allocate_handle()?,
+                extent,
+            )?)
+        })
+        .collect::<Result<Vec<_>, CaptureError>>()?;
     let fixed_dt = options.fixed_dt();
-    let mut app = preview_app(image, fixed_dt)?;
+    let mut app = preview_app(&images, fixed_dt)?;
     let world = app.world_mut()?;
     set_runtime_asset_source(
         world,
@@ -180,15 +196,12 @@ pub fn run(options: &Options) -> Result<Value, CaptureError> {
     .map_err(Box::new)?;
     validate_scene_budget(world)?;
     prepare_models_and_textures(world)?;
-    let target = RenderTarget::Image(image.image());
-    let explicit = options
-        .camera
-        .map(|spec| camera::spawn_override(world, spec, target, options.height))
-        .transpose()
-        .map_err(CaptureError::InvalidCamera)?;
+    let bindings =
+        Arc::new(camera::bind(world, &images, options).map_err(CaptureError::InvalidCamera)?);
+    let camera_routes = Arc::clone(&bindings);
     app.add_systems(
         CoreStage::Extract,
-        (move |world: &mut World| camera::route(world, target, explicit))
+        (move |world: &mut World| camera::route(world, &camera_routes))
             .after(propagate_spatial_3d)
             .before(RenderExtractSet::AdditionalViews),
     )?;
@@ -197,17 +210,21 @@ pub fn run(options: &Options) -> Result<Value, CaptureError> {
         app.update_with_delta(fixed_dt)?;
     }
     app.update_with_delta(Duration::ZERO)?;
-    if !app
-        .world()
-        .resource::<ExtractedViews>()
-        .as_slice()
-        .iter()
-        .any(|view| view.target == target)
-    {
-        return Err(CaptureError::NoCamera);
+    let fixed_steps = app.world().resource::<FixedTime>().tick();
+    if fixed_steps != u64::from(options.steps) {
+        return Err(CaptureError::FixedSteps {
+            actual: fixed_steps,
+            expected: options.steps,
+        });
+    }
+    let extracted = app.world().resource::<ExtractedViews>().as_slice();
+    for (index, binding) in bindings.iter().enumerate() {
+        if !extracted.iter().any(|view| view.target == binding.target) {
+            return Err(CaptureError::NoCamera(index + 1));
+        }
     }
     let default_light_applied =
-        options.default_light && camera::apply_default_light(app.world_mut()?, target);
+        options.default_light && camera::apply_default_light(app.world_mut()?, &bindings);
     if default_light_applied {
         app.update_with_delta(Duration::ZERO)?;
     }
@@ -223,96 +240,201 @@ pub fn run(options: &Options) -> Result<Value, CaptureError> {
     let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
     let gpu =
         GpuContext::request_with_requirements(wgpu::Instance::new(descriptor), None, requirements)?;
-    let mut renderer = Renderer::new(gpu.clone());
-    renderer.adopt_passes(app.world_mut()?)?;
-    let generation =
-        RenderFrameSourceGeneration::try_acquire().ok_or(CaptureError::IncompleteTarget)?;
-    let mut last_image = None;
-    for index in 1..=options.frames {
-        if index > 1 {
-            app.update_with_delta(Duration::ZERO)?;
-        }
-        let world = app.world();
-        let views = world.resource::<ExtractedViews>();
-        let mut frame = RenderFrameBuilder::new(generation, u64::from(index), views);
-        frame.add_image_targets(views.image_targets());
-        let output = renderer.render_frame(world, &frame.build()?, &[])?;
-        wait(&gpu, output.report.submission)?;
-        last_image = output
-            .images
-            .into_iter()
-            .find_map(|(packet, output)| (packet == image).then_some(output));
-    }
-    let last_image = last_image.ok_or(CaptureError::MissingOutput)?;
-    let mut rgba = readback(&gpu, &last_image)?;
-    renderer.check_errors()?;
-    let world = app.world();
-    let resolved = world
-        .resource::<ExtractedViews>()
-        .as_slice()
-        .iter()
-        .find(|view| view.target == target)
-        .and_then(|view| camera::describe(world, view, options.camera))
-        .ok_or(CaptureError::NoCamera)?;
-    let fixed_steps = world.resource::<FixedTime>().tick();
     let adapter = gpu.adapter().get_info();
-    pixels::convert(&mut rgba, options.conversion);
-    let comparison = reference
-        .as_ref()
-        .zip(options.compare.as_deref())
-        .map(|(reference, path)| pixels::compare(&rgba, reference, path, options.budget));
+    let mut renderer = Renderer::new(gpu);
+    renderer.adopt_passes(app.world_mut()?)?;
+    let CapturedFrames {
+        mut last,
+        metrics,
+        meshes,
+    } = render_frames(&mut app, &mut renderer, &images, options)?;
+
     let mut diagnostics = Vec::new();
     let mut skipped_components = Vec::new();
     for component in spawned.skipped_components {
         let hash = format!("{:016x}", component.type_hash);
         let mut warning = diagnostic(
             "nara.shot.skipped_component",
-            "warning",
+            CaptureSeverity::Warning,
             &format!(
                 "Skipped {} rows for unregistered component type {hash} and any animation tracks targeting those rows.",
                 component.row_count
             ),
         );
-        warning["asset_id"] = json!(scene.source_id().to_string());
+        warning.asset_id = Some(scene.source_id().to_string());
         diagnostics.push(warning);
-        skipped_components.push(json!({"type_hash": hash, "row_count": component.row_count}));
+        skipped_components.push(CaptureSkippedComponent {
+            type_hash: hash,
+            row_count: component.row_count,
+        });
     }
     for (product, kind) in spawned.skipped_dependencies {
         let mut warning = diagnostic(
             "nara.shot.skipped_dependency",
-            "warning",
+            CaptureSeverity::Warning,
             &format!("Skipped {kind:?} product {product} because no preview loader is installed."),
         );
-        warning["asset_id"] = json!(product.source_id().to_string());
+        warning.asset_id = Some(product.source_id().to_string());
         diagnostics.push(warning);
     }
-    let ok = comparison
-        .as_ref()
-        .is_none_or(|value| value["passed"] == true);
-    if !ok {
-        diagnostics.push(diagnostic(
-            "nara.shot.visual_mismatch",
-            "error",
-            "The image exceeds one or more configured visual tolerances.",
-        ));
+
+    let mut writer = ViewWriter {
+        options,
+        protected: &protected,
+        reference: reference.as_ref(),
+        world: app.world(),
+        meshes: meshes.as_deref(),
+        diagnostics: &mut diagnostics,
+    };
+    let mut views = Vec::with_capacity(images.len());
+    for (index, ((image, binding), paths)) in images
+        .iter()
+        .zip(bindings.iter())
+        .zip(&outputs.views)
+        .enumerate()
+    {
+        let target = RenderFrameTarget::Image(*image);
+        let packet = last
+            .report
+            .presented_packet(target)
+            .ok_or(CaptureError::MissingOutput)?;
+        let slot = last
+            .images
+            .iter()
+            .position(|(candidate, _)| candidate == image)
+            .ok_or(CaptureError::MissingOutput)?;
+        let (_, image) = last.images.swap_remove(slot);
+        views.push(writer.write(
+            index,
+            paths,
+            &mut renderer,
+            SubmittedView {
+                packet,
+                binding,
+                image: &image,
+                draw_calls: last.report.draw_calls(target) as u64,
+            },
+        )?);
     }
-    validate_png_output(&out, &protected).map_err(|error| CaptureError::Output(error.into()))?;
-    let image_blake3 = pixels::write_png(&out, &rgba, options.width, options.height)
-        .map_err(CaptureError::Output)?;
-    Ok(json!({
-        "ok": ok, "diagnostics": diagnostics, "out": out.to_string_lossy(),
-        "scene_id": scene.source_id().to_string(), "scene_path": asset_product_path(scene).as_str(),
-        "archive_blake3": archive_blake3, "image_blake3": image_blake3, "camera": resolved,
-        "width": options.width, "height": options.height, "steps": fixed_steps, "frames": options.frames,
-        "fixed_dt_ns": fixed_dt.as_nanos() as u64, "color_conversion": options.conversion.name(),
-        "default_light_applied": default_light_applied,
-        "pixel_summary": pixels::summarize(&rgba), "comparison": comparison, "skipped_components": skipped_components,
-        "adapter": {
-            "name": adapter.name, "backend": adapter.backend.to_str(),
-            "device_type": format!("{:?}", adapter.device_type), "vendor_id": adapter.vendor, "device_id": adapter.device,
-            "driver": adapter.driver, "driver_info": adapter.driver_info,
-        },
-    }))
+    let primary = views
+        .first()
+        .ok_or(CaptureError::MissingOutput)?
+        .image
+        .clone();
+    let ok = diagnostics
+        .iter()
+        .all(|entry| entry.severity != CaptureSeverity::Error);
+    Ok(CaptureReport {
+        schema_version: 1,
+        ok,
+        diagnostics,
+        evidence: Some(CaptureEvidence {
+            scene_id: scene.source_id(),
+            scene_path: asset_product_path(scene).to_string(),
+            archive_blake3,
+            width: options.width,
+            height: options.height,
+            steps: fixed_steps,
+            frames: options.frames,
+            fixed_dt_ns: options.fixed_dt_ns(),
+            color_conversion: options.conversion.name().into(),
+            default_light_applied,
+            adapter: CaptureAdapter {
+                name: adapter.name,
+                backend: adapter.backend.to_str().into(),
+                device_type: format!("{:?}", adapter.device_type),
+                vendor_id: adapter.vendor,
+                device_id: adapter.device,
+                driver: adapter.driver,
+                driver_info: adapter.driver_info,
+            },
+            skipped_components,
+            frame_metrics: metrics,
+            primary,
+            views,
+        }),
+    })
+}
+
+struct CapturedFrames {
+    last: RenderFrameOutput,
+    metrics: Vec<CaptureFrameMetrics>,
+    meshes: Option<Arc<SceneMeshes>>,
+}
+
+fn render_frames(
+    app: &mut App,
+    renderer: &mut Renderer,
+    images: &[RenderImagePacket],
+    options: &Options,
+) -> Result<CapturedFrames, CaptureError> {
+    let generation =
+        RenderFrameSourceGeneration::try_acquire().ok_or(CaptureError::IncompleteTarget)?;
+    let mut metrics = Vec::with_capacity(options.frames as usize);
+    let collect_meshes = options.aovs.contains(&Aov::EntityId)
+        || options.probes.contains(&VisualProbe::MissingMat)
+        || options.probes.contains(&VisualProbe::Zfight);
+    for index in 1..=options.frames {
+        if index > 1 {
+            app.update_with_delta(Duration::ZERO)?;
+        }
+        let final_frame = index == options.frames;
+        let meshes = if final_frame && collect_meshes {
+            Some(Arc::new(SceneMeshes::freeze(app.world_mut()?)))
+        } else {
+            None
+        };
+        if final_frame && let Some(pass) = CapturePass::new(options, meshes.clone()) {
+            renderer
+                .passes_mut()
+                .register_post_process(aov::PASS, PostProcessStage::BeforeToneMapping, pass)
+                .map_err(WgpuRenderError::from)?;
+        }
+        let world = app.world();
+        let views = world.resource::<ExtractedViews>();
+        let mut frame = RenderFrameBuilder::new(generation, u64::from(index), views);
+        frame.add_image_targets(views.image_targets());
+        let frame = frame.build()?;
+        let start = Instant::now();
+        let output = renderer.render_frame(world, &frame, &[])?;
+        readback::poll(renderer.context(), Some(output.report.submission.clone()))?;
+        let render_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        renderer.check_errors()?;
+
+        let mut metric = CaptureFrameMetrics {
+            frame_index: u64::from(index),
+            render_ns,
+            draw_calls: 0,
+            view_draw_calls: Vec::with_capacity(images.len()),
+            world_instances: 0,
+            graph_passes: 0,
+        };
+        for (view_index, &image) in images.iter().enumerate() {
+            let target = RenderFrameTarget::Image(image);
+            let packet = output
+                .report
+                .presented_packet(target)
+                .ok_or(CaptureError::MissingOutput)?;
+            if packet.views().is_empty() {
+                return Err(CaptureError::NoCamera(view_index + 1));
+            }
+            metric.frame_index = packet.frame_index();
+            let draw_calls = output.report.draw_calls(target) as u64;
+            metric.view_draw_calls.push(draw_calls);
+            metric.draw_calls += draw_calls;
+            metric.world_instances += output.report.world_instances(target) as u64;
+            metric.graph_passes += output.report.pass_count(target) as u64;
+        }
+        metrics.push(metric);
+        if final_frame {
+            return Ok(CapturedFrames {
+                last: output,
+                metrics,
+                meshes,
+            });
+        }
+    }
+    Err(CaptureError::MissingOutput)
 }
 
 fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
@@ -392,7 +514,7 @@ fn prepare_models_and_textures(world: &mut World) -> Result<(), CaptureError> {
     Ok(())
 }
 
-fn preview_app(image: RenderImagePacket, fixed_dt: Duration) -> Result<App, CaptureError> {
+fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, CaptureError> {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)?
         .add_plugins((
@@ -416,9 +538,10 @@ fn preview_app(image: RenderImagePacket, fixed_dt: Duration) -> Result<App, Capt
         ))?;
     app.insert_resource(FixedTime::new(fixed_dt)?)?
         .insert_resource(RuntimeTimeSettings::default().with_max_delta(Duration::from_secs(1))?)?;
-    app.world_mut()?
-        .resource_mut::<RenderImageTargets>()
-        .insert(image);
+    let mut targets = app.world_mut()?.resource_mut::<RenderImageTargets>();
+    for &image in images {
+        targets.insert(image);
+    }
     Ok(app)
 }
 
@@ -466,63 +589,6 @@ fn select_scene(
             ids.join(", ")
         },
     ))
-}
-
-fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) -> Result<(), CaptureError> {
-    gpu.device()
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(GPU_TIMEOUT),
-        })
-        .map_err(|error| CaptureError::Readback(Box::new(error)))?;
-    Ok(())
-}
-
-fn readback(gpu: &GpuContext, image: &WgpuImageOutput) -> Result<Vec<u8>, CaptureError> {
-    let texture = image.native_texture().ok_or(CaptureError::MissingOutput)?;
-    let extent = texture.size();
-    let row = extent.width * 4;
-    let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nara-shot readback"),
-        size: u64::from(stride) * u64::from(extent.height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        extent,
-    );
-    let submission = gpu.queue().submit([encoder.finish()]);
-    let (send, receive) = mpsc::channel();
-    let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = send.send(result);
-    });
-    wait(gpu, submission)?;
-    receive
-        .recv_timeout(GPU_TIMEOUT)
-        .map_err(|error| CaptureError::Readback(Box::new(error)))?
-        .map_err(|error| CaptureError::Readback(Box::new(error)))?;
-    let bytes = slice
-        .get_mapped_range()
-        .map_err(|error| CaptureError::Readback(Box::new(error)))?;
-    let mut rgba = Vec::with_capacity((row * extent.height) as usize);
-    for padded in bytes.chunks_exact(stride as usize) {
-        rgba.extend_from_slice(&padded[..row as usize]);
-    }
-    drop(bytes);
-    buffer.unmap();
-    Ok(rgba)
 }
 
 #[cfg(test)]

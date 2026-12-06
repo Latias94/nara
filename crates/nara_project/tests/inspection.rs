@@ -138,6 +138,7 @@ fn project_inspection_collects_asset_errors_without_changes() {
     let before = snapshot(root);
     let report = inspect_project(root).unwrap();
     let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["ok"], false);
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["default_binary"], "example");
     assert_eq!(json["editor"]["play"], "snapshot");
@@ -283,6 +284,7 @@ Scene(version: 1, id: "{FIRST}", entities: [(id: "{THIRD}", name: "Mount", prefa
         ),
     );
     let missing = inspect_scene(root, FIRST).unwrap();
+    assert!(!missing.ok);
     assert_eq!(missing.prefab_expansion.expanded_entity_count, None);
     assert_eq!(missing.diagnostics[0].code, "nara.scene.missing_prefab");
     assert_eq!(missing.diagnostics[0].asset_id.unwrap().to_string(), SECOND);

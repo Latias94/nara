@@ -1,0 +1,210 @@
+//! Project-scoped Model Context Protocol over newline-delimited JSON-RPC on stdio.
+
+mod editor;
+mod rpc;
+mod tools;
+
+use std::{
+    io::{self, BufRead, Write},
+    path::Path,
+};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use self::{
+    rpc::{Call, RpcError},
+    tools::{Tool, ToolOutput},
+};
+use super::diagnostics::Diagnostic;
+
+/// Process-level grants. Tool arguments cannot change either grant.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct McpOptions {
+    pub trusted: bool,
+    pub editor_ipc: bool,
+}
+
+/// Serves a single MCP session until stdin closes. Each reply is flushed to stdout.
+/// Editor calls additionally use `NARA_EDITOR_IPC_DIR`, the absolute runtime parent passed to
+/// the editor host. The host publishes discovery under its `nara-editor-control` subdirectory.
+pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
+    serve_io(project, options, io::stdin().lock(), io::stdout().lock())
+}
+
+fn serve_io(
+    project: &Path,
+    options: &McpOptions,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    if options.editor_ipc && !options.trusted {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "--editor-ipc requires --trusted",
+        ));
+    }
+    let mut session = Session {
+        project,
+        options,
+        lifecycle: Lifecycle::New,
+        consecutive_errors: [0; Tool::ALL.len()],
+    };
+    let mut line = Vec::new();
+    while let Some(fits) = rpc::read_line(&mut input, &mut line)? {
+        let call = if fits {
+            serde_json::from_slice(&line)
+                .map_err(|_| RpcError::new(-32700, "Parse error"))
+                .and_then(Call::parse)
+        } else {
+            Err(RpcError::new(-32600, "Request too large"))
+        };
+        match call {
+            Ok(call) => session.handle(call, &mut output)?,
+            Err(error) => rpc::send_error(&mut output, &Value::Null, error)?,
+        }
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum Lifecycle {
+    New,
+    Initializing,
+    Ready,
+}
+
+struct Session<'a> {
+    project: &'a Path,
+    options: &'a McpOptions,
+    lifecycle: Lifecycle,
+    consecutive_errors: [u8; Tool::ALL.len()],
+}
+
+const ERROR_LIMIT: u8 = 3;
+const PROTOCOL_VERSION: &str = "2025-11-25";
+
+impl Session<'_> {
+    fn handle(&mut self, call: Call, output: &mut impl Write) -> io::Result<()> {
+        let Call { id, method, params } = call;
+        let Some(id) = id else {
+            if method == "notifications/initialized" && self.lifecycle == Lifecycle::Initializing {
+                self.lifecycle = Lifecycle::Ready;
+            }
+            return Ok(());
+        };
+
+        let result = match method.as_str() {
+            "initialize" => self.initialize(params),
+            "ping" => Ok(json!({})),
+            "tools/list" | "tools/call" if self.lifecycle != Lifecycle::Ready => {
+                Err(RpcError::new(-32002, "MCP session is not initialized"))
+            }
+            "tools/list" => Ok(json!({
+                "tools": Tool::ALL.into_iter().filter_map(|tool| tool.definition(self.options)).collect::<Vec<_>>(),
+            })),
+            "tools/call" => match ToolCall::parse(params) {
+                Ok(call) => {
+                    let result = self.call_tool(call.tool, call.arguments);
+                    return rpc::send_tool(output, &id, call.tool, &result);
+                }
+                Err(error) => Err(error),
+            },
+            _ => Err(RpcError::new(-32601, "Method not found")),
+        };
+        match result {
+            Ok(result) => rpc::send_result(output, &id, &result),
+            Err(error) => rpc::send_error(output, &id, error),
+        }
+    }
+
+    fn initialize(&mut self, params: Value) -> Result<Value, RpcError> {
+        if self.lifecycle != Lifecycle::New {
+            return Err(RpcError::new(-32600, "MCP session is already initialized"));
+        }
+        let params = serde_json::from_value::<Initialize>(params)
+            .map_err(|_| RpcError::new(-32602, "Invalid initialize parameters"))?;
+        if params.client_info.name.is_empty() || params.client_info.version.is_empty() {
+            return Err(RpcError::new(-32602, "Invalid MCP client identity"));
+        }
+        // MCP negotiation returns a supported version when the requested version is unknown.
+        let protocol_version = match params.protocol_version.as_str() {
+            "2025-06-18" => "2025-06-18",
+            _ => PROTOCOL_VERSION,
+        };
+        self.lifecycle = Lifecycle::Initializing;
+        Ok(json!({
+            "protocolVersion": protocol_version,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "nara", "version": env!("CARGO_PKG_VERSION") },
+        }))
+    }
+
+    fn call_tool(&mut self, tool: Tool, arguments: Value) -> ToolOutput {
+        let errors = &mut self.consecutive_errors[tool as usize];
+        let recovery =
+            "Resolve the previous diagnostic and restart `nara mcp serve` to reset this tool.";
+        if *errors == ERROR_LIMIT {
+            let mut blocked = ToolOutput::failed(Diagnostic::error(
+                "nara.mcp.circuit_open",
+                "mcp",
+                format!(
+                    "{} reached {ERROR_LIMIT} consecutive errors. {recovery}",
+                    tool.name()
+                ),
+            ));
+            blocked.value["circuit_open"] = json!(true);
+            blocked.value["reset_hint"] = json!(recovery);
+            return blocked;
+        }
+        let mut result = tool.execute(self.project, self.options, arguments);
+        *errors = if result.ok { 0 } else { *errors + 1 };
+        if *errors == ERROR_LIMIT {
+            result.value["circuit_open"] = json!(true);
+            result.value["reset_hint"] = json!(recovery);
+        }
+        result
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Initialize {
+    protocol_version: String,
+    #[serde(rename = "capabilities")]
+    _capabilities: Map<String, Value>,
+    client_info: ClientInfo,
+}
+
+#[derive(Deserialize)]
+struct ClientInfo {
+    name: String,
+    version: String,
+}
+
+struct ToolCall {
+    tool: Tool,
+    arguments: Value,
+}
+
+impl ToolCall {
+    fn parse(params: Value) -> Result<Self, RpcError> {
+        #[derive(Deserialize)]
+        struct Params {
+            name: String,
+            #[serde(default)]
+            arguments: Option<Value>,
+        }
+
+        let params = serde_json::from_value::<Params>(params)
+            .map_err(|_| RpcError::new(-32602, "Invalid tools/call parameters"))?;
+        let tool = Tool::ALL
+            .into_iter()
+            .find(|tool| tool.name() == params.name)
+            .ok_or_else(|| RpcError::new(-32602, "Unknown tool"))?;
+        Ok(Self {
+            tool,
+            arguments: params.arguments.unwrap_or_else(|| json!({})),
+        })
+    }
+}

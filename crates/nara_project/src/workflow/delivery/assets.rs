@@ -5,9 +5,9 @@ use std::{
 };
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanMode, AssetSourcePath,
-    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER,
-    ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourcePath, ImportContext,
+    ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER, ProductCompression,
+    ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
     cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
@@ -45,7 +45,7 @@ use nara_scene::{
     cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
 
-use super::{DeliveryError, DeliveryReport, ExportTarget, check_stop};
+use super::{CookPolicy, DeliveryError, DeliveryReport, ExportTarget, check_stop};
 use crate::workflow::schema::scene_schemas;
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
@@ -128,7 +128,7 @@ impl Cooker {
         project: &Path,
         asset_root: &str,
         target: ExportTarget,
-        scan_mode: AssetScanMode,
+        policy: CookPolicy,
         project_schemas: ComponentSchemaCatalog,
         importers: ImporterRegistry,
     ) -> Result<Self, DeliveryError> {
@@ -138,12 +138,14 @@ impl Cooker {
         let database = ProjectAssetDatabase::scan_with_importers(
             source.root(),
             std::slice::from_ref(&root),
-            scan_mode,
+            policy.scan,
             &importers,
         )?;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
-        let cache = ImportCache::new(source.root())
-            .ok()
+        let cache = policy
+            .cache_imports
+            .then(|| ImportCache::new(source.root()).ok())
+            .flatten()
             .map(ImportCache::best_effort);
         Ok(Self {
             source,
@@ -158,7 +160,7 @@ impl Cooker {
         })
     }
 
-    pub(super) fn cook(
+    pub(super) fn build_pack(
         &mut self,
         scenes: &[AssetId],
         assets: &[AssetId],

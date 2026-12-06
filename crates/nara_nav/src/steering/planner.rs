@@ -104,8 +104,12 @@ impl NavAgent3d {
         position: Vec3,
         goal: Vec3,
     ) {
-        // Complete a committed off-mesh segment before consulting the new topology.
-        if self.traversing_link {
+        if self.traversing_link
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| nav.path_uses_current_surface(path))
+        {
             return;
         }
         let revised = self
@@ -118,15 +122,11 @@ impl NavAgent3d {
             .is_none_or(|plan| !Arc::ptr_eq(&plan.carve_revision, nav.carve_revision()));
         let changed = revised || carve_changed;
         let invalid = changed
-            && self.path.as_ref().is_some_and(|path| {
-                let same_asset = self
-                    .plan
-                    .as_ref()
-                    .and_then(|plan| plan.asset.as_ref())
-                    .zip(nav.asset())
-                    .is_some_and(|(old, current)| Arc::ptr_eq(old, current));
-                !same_asset || !nav.route_is_open(path, self.next, position, filter)
-            });
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| !nav.route_is_open(path, self.next, position, filter));
+        let has_mesh = nav.mesh().is_some();
         let replan = self.plan.as_ref().is_none_or(|plan| {
             plan.area_mask != self.area_mask
                 || plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits()
@@ -135,7 +135,7 @@ impl NavAgent3d {
                         || revised
                         || invalid
                         || (carve_changed && (self.partial || self.path.is_none()))))
-                || (plan.asset.is_none() && nav.asset().is_some())
+                || (!plan.has_mesh && has_mesh)
         });
         if replan {
             self.reset_route();
@@ -152,7 +152,7 @@ impl NavAgent3d {
             self.plan = Some(PlanStamp {
                 revision: Arc::clone(nav.revision()),
                 carve_revision: Arc::clone(nav.carve_revision()),
-                asset: nav.asset().cloned(),
+                has_mesh,
                 area_mask: self.area_mask,
                 max_snap_distance: self.max_snap_distance,
                 auto_repath: self.auto_repath,

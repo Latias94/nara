@@ -4,10 +4,26 @@ use rapier2d::{
     prelude::{Collider, ColliderBuilder},
 };
 
+use crate::{ColliderShape2d, PhysicsPose2d, validate_shape_pose};
+
 use super::CollisionError;
 
 const ABSOLUTE_CORNER_BUDGET: f64 = 1e-4;
 const RELATIVE_CORNER_BUDGET: f64 = 1e-5;
+
+/// Builds a standalone collider from Nara geometry and a rigid world pose.
+///
+/// Shape dimensions are in scene units. Use [`affine_box_collider`] for a box whose dimensions
+/// and corners should follow a complete visual affine transform.
+pub fn shape_collider(
+    shape: &ColliderShape2d,
+    pose: PhysicsPose2d,
+) -> Result<Collider, CollisionError> {
+    let shape = shape.native_shape()?;
+    let pose = pose.native()?;
+    validate_shape_pose(&shape, &pose)?;
+    Ok(ColliderBuilder::new(shape).position(pose).build())
+}
 
 /// Constructs an unattached native collider for a local box under a complete 2D affine map.
 ///

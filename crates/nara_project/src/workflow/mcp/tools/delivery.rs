@@ -1,0 +1,162 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use nara_core::visual_verification::CaptureSettings;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{ToolOutput, log_build, log_output};
+use crate::{
+    play::{BuildEvent, ProjectTrust},
+    workflow::{
+        delivery::cook_project,
+        diagnostics::{Diagnostic, collect_build_diagnostics},
+        shot::{ArchiveSelection, ShotOptions, capture_project},
+    },
+};
+
+pub(super) fn cook(project: &Path) -> ToolOutput {
+    let mut diagnostics = Vec::new();
+    let result = cook_project(
+        project,
+        ProjectTrust::Trusted,
+        || false,
+        |event| {
+            if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+                collect_build_diagnostics(diagnostic, &mut diagnostics);
+            }
+            log_build(event);
+        },
+    );
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            diagnostics.push(Diagnostic::from(&error));
+            diagnostics.sort_unstable();
+            diagnostics.dedup();
+            return ToolOutput::from_diagnostics(&diagnostics);
+        }
+    };
+    diagnostics.sort_unstable();
+    let segmented = report.segmented.as_ref();
+    ToolOutput::report(
+        &json!({
+            "archive": report.archive.to_string_lossy(),
+            "asset_manifest": segmented.map(|assets| assets.manifest.to_string_lossy()),
+            "packs": segmented.map(|assets| assets.packs.to_string_lossy()),
+            "segmented_bytes": segmented.map(|assets| assets.bytes),
+            "pso_manifest": report.pso_manifest.to_string_lossy(),
+            "pso_manifest_cooked": report.pso_manifest_cooked.to_string_lossy(),
+            "bytes": report.bytes,
+            "assets": report.assets,
+            "cache_hits": report.cache_hits,
+            "cache_misses": report.cache_misses,
+        }),
+        &diagnostics,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ShotArgs {
+    out: PathBuf,
+    scene: Option<String>,
+    archive: Option<PathBuf>,
+    #[serde(default)]
+    cook: bool,
+    helper: Option<PathBuf>,
+    timeout_secs: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    steps: Option<u32>,
+    frames: Option<u32>,
+    fixed_dt_ms: Option<f64>,
+    camera_2d: Option<String>,
+    camera_3d: Option<String>,
+    #[serde(default)]
+    cameras: Vec<String>,
+    #[serde(default)]
+    aovs: Vec<String>,
+    #[serde(default)]
+    probes: Vec<String>,
+    #[serde(default)]
+    default_light: bool,
+    color_conversion: Option<String>,
+    backend: Option<String>,
+    compare: Option<PathBuf>,
+    channel_tolerance: Option<u8>,
+    max_channel_diff: Option<u8>,
+    max_mean_abs_error: Option<f64>,
+    max_outlier_ratio: Option<f64>,
+}
+
+impl ShotArgs {
+    fn options(self, project: &Path) -> Result<ShotOptions, String> {
+        let timeout = self.timeout_secs.unwrap_or(120);
+        if !(1..=3600).contains(&timeout) {
+            return Err("timeout_secs must be an integer in 1..=3600".to_owned());
+        }
+        let archive = match (self.archive, self.cook) {
+            (Some(_), true) => return Err("archive and cook are mutually exclusive".to_owned()),
+            (Some(archive), false) => ArchiveSelection::Explicit(project.join(archive)),
+            (None, true) => ArchiveSelection::Cook(ProjectTrust::Trusted),
+            (None, false) => ArchiveSelection::Existing,
+        };
+        let mut settings = CaptureSettings::default();
+        settings.default_light = self.default_light;
+        settings.compare = self.compare.map(|path| project.join(path));
+        for (flag, value) in [
+            ("--width", text(self.width)),
+            ("--height", text(self.height)),
+            ("--steps", text(self.steps)),
+            ("--frames", text(self.frames)),
+            ("--fixed-dt-ms", text(self.fixed_dt_ms)),
+            ("--camera-2d", self.camera_2d),
+            ("--camera-3d", self.camera_3d),
+            ("--color-conversion", self.color_conversion),
+            ("--backend", self.backend),
+            ("--channel-tolerance", text(self.channel_tolerance)),
+            ("--max-channel-diff", text(self.max_channel_diff)),
+            ("--max-mean-abs-error", text(self.max_mean_abs_error)),
+            ("--max-outlier-ratio", text(self.max_outlier_ratio)),
+        ] {
+            if let Some(value) = value {
+                settings.parse_option(flag, &mut std::iter::once(value.into()))?;
+            }
+        }
+        for (flag, values) in [
+            ("--camera", self.cameras),
+            ("--aov", self.aovs),
+            ("--probe", self.probes),
+        ] {
+            for value in values {
+                settings.parse_option(flag, &mut std::iter::once(value.into()))?;
+            }
+        }
+        settings.validate()?;
+        Ok(ShotOptions {
+            scene: self.scene,
+            out: project.join(self.out),
+            archive,
+            helper: self.helper.map(|path| project.join(path)),
+            settings,
+            timeout: Duration::from_secs(timeout),
+        })
+    }
+}
+
+fn text(value: Option<impl ToString>) -> Option<String> {
+    value.map(|value| value.to_string())
+}
+
+pub(super) fn shot(project: &Path, args: ShotArgs) -> ToolOutput {
+    match args.options(project) {
+        Ok(options) => {
+            let report = capture_project(project, &options, || false, log_build, log_output);
+            ToolOutput::report(&report, &report.diagnostics)
+        }
+        Err(error) => ToolOutput::invalid(error),
+    }
+}

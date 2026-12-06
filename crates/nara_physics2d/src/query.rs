@@ -308,7 +308,11 @@ impl PhysicsWorld2d {
     }
 }
 
-fn validate_ray(origin: Vec2, direction: Vec2, max_distance: f32) -> Result<Ray, PhysicsError> {
+pub(super) fn validate_ray(
+    origin: Vec2,
+    direction: Vec2,
+    max_distance: f32,
+) -> Result<Ray, PhysicsError> {
     let direction = (direction / direction.abs().max_element())
         .try_normalize()
         .ok_or(PhysicsError::InvalidRay)?;

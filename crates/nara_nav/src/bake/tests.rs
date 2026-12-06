@@ -37,14 +37,34 @@ fn loose_contour_faces_are_filtered_without_losing_shared_portals() {
         Vec3::X * f32::MIN_POSITIVE,
     ];
     let degenerate = [[0, 1, 1], [0, 4, 1], [0, 5, 2]];
+    let bake = |faces: &[[u16; 3]], areas: &[AreaType]| {
+        bake_faces(
+            vertices.clone(),
+            faces,
+            areas,
+            DEFAULT_AREA_COSTS,
+            Vec::new(),
+        )
+    };
     assert!(matches!(
-        bake_faces(vertices.clone(), &degenerate),
+        bake(&degenerate, &[AreaType(5); 3]),
         Err(NavBakeError::Empty)
     ));
     let mut faces = degenerate.to_vec();
     faces.extend([[0, 1, 2], [2, 1, 3]]);
-    let mesh = bake_faces(vertices, &faces).unwrap();
+    let mesh = bake(
+        &faces,
+        &[
+            AreaType(5),
+            AreaType(5),
+            AreaType(5),
+            AreaType::DEFAULT_WALKABLE,
+            AreaType(7),
+        ],
+    )
+    .unwrap();
     assert_eq!(mesh.triangles(), &[[0, 1, 2], [2, 1, 3]]);
+    assert_eq!(mesh.triangle_areas(), &[NavAreaId(0), NavAreaId(7)]);
     assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), 1);
 }
 
@@ -114,7 +134,7 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
         agent_height: 1.75,
         ..Default::default()
     };
-    let source = geometry.clone().build_polygons(settings).unwrap();
+    let source = geometry.clone().build_polygons(settings, &[]).unwrap();
     let mesh = geometry.bake(settings).unwrap();
     assert_eq!(mesh.triangles().len(), source.polygon_count());
     let mut portals = 0;

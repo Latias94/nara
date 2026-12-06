@@ -1,0 +1,275 @@
+use std::sync::Arc;
+
+use nara::{
+    core::visual_verification::{Aov, CaptureSettings, VisualProbe},
+    ecs::World,
+    render_core::{Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId},
+    render_wgpu::{
+        GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
+        WgpuRenderError, begin_color_pass, wgpu,
+    },
+    render3d::Render3dShared,
+};
+
+use crate::{
+    readback::TextureReadback, scene_meshes::SceneMeshes, som::SomCapture, wire::CaptureSomCoverage,
+};
+
+pub const PASS: PassId = PassId("nara.shot.readback");
+
+/// An explicit graph consumer for the final frame's shared 3D raster attachments.
+/// The post-process seam requires a full color output, so its first draw copies scene color.
+pub struct CapturePass {
+    labels: Vec<&'static str>,
+    depth: bool,
+    normals: bool,
+    som: Option<SomCapture>,
+    pipelines: Option<CopyPipelines>,
+    outputs: Vec<(RenderFrameTarget, ViewReadbacks)>,
+}
+
+#[derive(Default)]
+pub struct ViewReadbacks {
+    pub depth: Option<TextureReadback>,
+    pub normals: Option<TextureReadback>,
+    pub entity_ids: Option<TextureReadback>,
+    pub som: Option<CaptureSomCoverage>,
+}
+
+impl CapturePass {
+    pub fn new(settings: &CaptureSettings, meshes: Option<Arc<SceneMeshes>>) -> Option<Self> {
+        let depth =
+            settings.aovs.contains(&Aov::Depth) || settings.probes.contains(&VisualProbe::Zfight);
+        let normals = settings.aovs.contains(&Aov::Normal);
+        let som = meshes
+            .filter(|_| settings.aovs.contains(&Aov::EntityId))
+            .map(SomCapture::new);
+        let mut labels = Vec::new();
+        if depth || som.is_some() {
+            labels.push(Render3dShared::DEPTH_LABEL);
+        }
+        if normals {
+            labels.push(Render3dShared::NORMAL_LABEL);
+        }
+        (!labels.is_empty()).then(|| Self {
+            labels,
+            depth,
+            normals,
+            som,
+            pipelines: None,
+            outputs: Vec::new(),
+        })
+    }
+
+    pub fn take(&mut self, target: RenderFrameTarget) -> Option<ViewReadbacks> {
+        let index = self
+            .outputs
+            .iter()
+            .position(|(saved, _)| *saved == target)?;
+        Some(self.outputs.swap_remove(index).1)
+    }
+
+    pub fn mapping(&self) -> &[crate::wire::CaptureSomMapping] {
+        self.som.as_ref().map_or(&[], |som| &som.mapping)
+    }
+}
+
+impl PostProcessPass for CapturePass {
+    fn required_view_transients(&self) -> &[&'static str] {
+        &self.labels
+    }
+
+    fn plan(
+        &self,
+        _world: &World,
+        frame: &RenderFramePacket,
+        extent: Extent2d,
+        _device: &wgpu::Device,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        if !frame
+            .views()
+            .iter()
+            .any(|view| view.dimension() == ViewDimension::ThreeD)
+        {
+            return Ok(None);
+        }
+        let descriptor = |format| PooledTextureDescriptor::target(extent, format);
+        let mut scratch = Vec::new();
+        if self.depth {
+            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
+        }
+        if self.normals {
+            scratch.push(descriptor(wgpu::TextureFormat::Rgba8Unorm));
+        }
+        if self.som.is_some() {
+            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
+            scratch.push(PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ..descriptor(wgpu::TextureFormat::Depth32Float)
+            });
+        }
+        Ok(Some(scratch))
+    }
+
+    fn begin_frame(&mut self) {
+        self.outputs.clear();
+    }
+
+    fn abort_frame(&mut self) {
+        self.outputs.clear();
+    }
+
+    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        if let Some(som) = &mut self.som
+            && let Some(&view) = frame
+                .views()
+                .iter()
+                .find(|view| view.dimension() == ViewDimension::ThreeD)
+        {
+            som.prepare(world, view);
+        }
+    }
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let needs_depth = self.depth || self.som.is_some();
+        let pipelines = self
+            .pipelines
+            .get_or_insert_with(|| CopyPipelines::new(context.device, self.depth, self.normals));
+        copy(
+            context,
+            &pipelines.color,
+            0,
+            graph.read(0)?.target.view,
+            graph.write(0)?.target.view,
+        );
+        let mut write = 1;
+        let mut output = ViewReadbacks::default();
+        if let Some(pipeline) = &pipelines.depth {
+            let source = graph.read(1)?;
+            let target = graph.write(write)?;
+            copy(context, pipeline, 1, source.target.view, target.target.view);
+            output.depth = Some(readback(context, target)?);
+            write += 1;
+        }
+        if let Some(pipeline) = &pipelines.normals {
+            let source = graph.read(1 + usize::from(needs_depth))?;
+            let target = graph.write(write)?;
+            copy(context, pipeline, 0, source.target.view, target.target.view);
+            output.normals = Some(readback(context, target)?);
+            write += 1;
+        }
+        if let Some(som) = &mut self.som {
+            let target = graph.write(write)?;
+            let coverage = som.record(
+                context,
+                target.target.view,
+                graph.write(write + 1)?.target.view,
+                graph.read(1)?.target.view,
+            )?;
+            output.entity_ids = Some(readback(context, target)?);
+            output.som = Some(coverage);
+        }
+        self.outputs.push((context.frame.target(), output));
+        Ok(())
+    }
+
+    fn clear_caches(&mut self) {
+        self.pipelines = None;
+        self.outputs.clear();
+    }
+}
+
+fn readback(
+    context: &mut RenderPassContext<'_>,
+    input: GraphTexture<'_>,
+) -> Result<TextureReadback, WgpuRenderError> {
+    let texture = input.texture.ok_or(WgpuRenderError::InvalidTarget(
+        "capture scratch texture is missing",
+    ))?;
+    Ok(TextureReadback::record(
+        context.device,
+        context.encoder,
+        texture,
+    ))
+}
+
+struct CopyPipelines {
+    color: wgpu::RenderPipeline,
+    depth: Option<wgpu::RenderPipeline>,
+    normals: Option<wgpu::RenderPipeline>,
+}
+
+impl CopyPipelines {
+    fn new(device: &wgpu::Device, depth: bool, normals: bool) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara-shot graph readback"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("readback.wesl").into()),
+        });
+        let pipeline = |entry_point, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nara-shot graph readback"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            color: pipeline("fs_color", wgpu::TextureFormat::Rgba16Float),
+            depth: depth.then(|| pipeline("fs_depth", wgpu::TextureFormat::R32Uint)),
+            normals: normals.then(|| pipeline("fs_normal", wgpu::TextureFormat::Rgba8Unorm)),
+        }
+    }
+}
+
+fn copy(
+    context: &mut RenderPassContext<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    binding: u32,
+    source: &wgpu::TextureView,
+    target: &wgpu::TextureView,
+) {
+    let group = context
+        .device
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara-shot graph readback source"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(source),
+            }],
+        });
+    let mut pass = begin_color_pass(
+        context.encoder,
+        target,
+        "nara-shot graph readback",
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+    );
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    context.record_draw_calls(1);
+}

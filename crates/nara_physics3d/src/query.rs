@@ -252,7 +252,11 @@ impl PhysicsWorld3d {
     }
 }
 
-fn validate_ray(origin: Vec3, direction: Vec3, max_distance: f32) -> Result<Ray, PhysicsError> {
+pub(super) fn validate_ray(
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+) -> Result<Ray, PhysicsError> {
     let direction = unit_vector(direction).ok_or(PhysicsError::InvalidRay)?;
     if !origin.is_finite()
         || !max_distance.is_finite()
