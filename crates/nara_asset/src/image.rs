@@ -18,7 +18,10 @@ mod runtime_loader;
 mod source_import;
 
 #[cfg(feature = "cooked")]
-pub use cooked::CookedImageError;
+pub use cooked::{
+    CookedImageError, CookedImageHeader, CookedImageMip, NimgCompression, NimgEncodeOptions,
+    NimgPayloadCodec,
+};
 #[cfg(any(feature = "image-import", feature = "cook"))]
 pub use decode::ImageDecodeError;
 #[cfg(all(feature = "image-import", any(unix, windows)))]
@@ -27,9 +30,12 @@ pub use load::{ImageLoadError, ImageSourceDirectory, load_image};
 pub use plugin::{IMAGE_PLUGIN_DECLARATION, IMAGE_PLUGIN_ID, ImagePlugin};
 #[cfg(feature = "runtime")]
 pub use runtime_loader::{ImageAssetLoader, ImageAssetLoaderError};
+#[cfg(feature = "cook")]
+pub(crate) use source_import::decode_png_with_settings;
 #[cfg(all(feature = "authoring", any(feature = "image-import", feature = "cook")))]
 pub use source_import::{
-    ImageImportError, ImageImportFilter, ImageImportSettings, decode_png_source,
+    ImageContainerCompression, ImageImportCompression, ImageImportError, ImageImportFilter,
+    ImageImportSettings, decode_png_source,
 };
 
 #[cfg(any(feature = "cooked", feature = "image-import", feature = "mip-bake"))]
@@ -238,6 +244,48 @@ impl ImageColorSpace {
     }
 }
 
+/// Semantic flags carried with the pixels through baking, storage, and reload.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageFlags(u16);
+
+impl ImageFlags {
+    pub const NORMAL_MAP: Self = Self(1);
+    pub const PREMULTIPLIED_ALPHA: Self = Self(2);
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        let known = Self::NORMAL_MAP.0 | Self::PREMULTIPLIED_ALPHA.0;
+        if bits & !known == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+}
+
+impl std::ops::BitOr for ImageFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
 /// Selects what the mip filter averages across source texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageMipFilter {
@@ -293,14 +341,16 @@ impl ImageContentHash {
         extent: ImageExtent,
         format: ImageFormat,
         color: ImageColorSpace,
+        flags: ImageFlags,
         mip_level_count: u32,
         pixels: &[u8],
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"nara.image.content.v1\0");
+        hasher.update(b"nara.image.content.v2\0");
         hasher.update(&extent.width.to_le_bytes());
         hasher.update(&extent.height.to_le_bytes());
         hasher.update(&[format.tag(), color.tag()]);
+        hasher.update(&flags.bits().to_le_bytes());
         hasher.update(&mip_level_count.to_le_bytes());
         hasher.update(pixels);
         Self(*hasher.finalize().as_bytes())
@@ -333,6 +383,7 @@ pub struct ImageAsset {
     extent: ImageExtent,
     format: ImageFormat,
     color_space: ImageColorSpace,
+    flags: ImageFlags,
     mip_level_count: u32,
     content_hash: ImageContentHash,
     pixels: ImagePixels,
@@ -357,6 +408,24 @@ impl ImageAsset {
         mip_level_count: u32,
         pixels: Vec<u8>,
     ) -> Result<Self, ImageAssetCreateError> {
+        Self::with_mips_and_flags(
+            extent,
+            format,
+            color_space,
+            ImageFlags::empty(),
+            mip_level_count,
+            pixels,
+        )
+    }
+
+    fn with_mips_and_flags(
+        extent: ImageExtent,
+        format: ImageFormat,
+        color_space: ImageColorSpace,
+        flags: ImageFlags,
+        mip_level_count: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, ImageAssetCreateError> {
         let expected = payload_byte_len(extent, format, color_space, mip_level_count)?;
         if pixels.len() != expected {
             return Err(ImageAssetCreateError::PixelLengthMismatch {
@@ -369,11 +438,13 @@ impl ImageAsset {
             extent,
             format,
             color_space,
+            flags,
             mip_level_count,
             content_hash: ImageContentHash::compute(
                 extent,
                 format,
                 color_space,
+                flags,
                 mip_level_count,
                 &pixels,
             ),
@@ -397,6 +468,28 @@ impl ImageAsset {
     #[must_use]
     pub const fn color_space(&self) -> ImageColorSpace {
         self.color_space
+    }
+
+    #[must_use]
+    pub const fn flags(&self) -> ImageFlags {
+        self.flags
+    }
+
+    /// Replaces the flags while retaining the shared pixel bytes.
+    #[must_use]
+    pub fn with_flags(mut self, flags: ImageFlags) -> Self {
+        if self.flags != flags {
+            self.flags = flags;
+            self.content_hash = ImageContentHash::compute(
+                self.extent,
+                self.format,
+                self.color_space,
+                flags,
+                self.mip_level_count,
+                &self.pixels.packed,
+            );
+        }
+        self
     }
 
     #[must_use]
@@ -462,7 +555,14 @@ impl ImageAsset {
             previous = bytes.len();
             bytes.extend_from_slice(&mip);
         }
-        Self::with_mips(self.extent, self.format, self.color_space, count, bytes)
+        Self::with_mips_and_flags(
+            self.extent,
+            self.format,
+            self.color_space,
+            self.flags,
+            count,
+            bytes,
+        )
     }
 
     #[cfg(feature = "mip-bake")]
@@ -480,10 +580,11 @@ impl ImageAsset {
         for mip in self.mips() {
             bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, format));
         }
-        Self::with_mips(
+        Self::with_mips_and_flags(
             self.extent,
             format,
             self.color_space,
+            self.flags,
             self.mip_level_count,
             bytes,
         )
@@ -549,6 +650,7 @@ impl fmt::Debug for ImageAsset {
             .field("extent", &self.extent)
             .field("format", &self.format)
             .field("color_space", &self.color_space)
+            .field("flags", &self.flags)
             .field("mip_level_count", &self.mip_level_count)
             .field("content_hash", &self.content_hash)
             .finish_non_exhaustive()

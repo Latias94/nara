@@ -39,7 +39,7 @@ fn png_import_obeys_source_color_profile_in_development_and_cook() {
         #[cfg(feature = "cook")]
         {
             let cooked = nara_asset::cook::cook_png(&encoded, &meta).unwrap();
-            assert_eq!(&cooked[..4], b"NIMG");
+            assert_eq!(&cooked[..6], b"NIMG\x02\x00");
             assert_eq!(
                 nara_asset::image::ImageAsset::from_cooked(&cooked).unwrap(),
                 imported

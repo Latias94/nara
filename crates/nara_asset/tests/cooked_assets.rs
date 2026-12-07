@@ -481,13 +481,14 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
     .unwrap();
     let bytes = image.encode_cooked().unwrap();
     assert_eq!(
-        &bytes[..20],
-        b"NIMG\x01\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
+        &bytes[..24],
+        b"NIMG\x02\x00\x01\x02\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
     );
     assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), image);
-    assert!(ImageAsset::from_cooked(&bytes[..19]).is_err());
+    assert_eq!(&bytes[24..40], b"\0\0\0\0\0\0\0\0\x04\0\0\0\x04\0\0\0");
+    assert!(ImageAsset::from_cooked(&bytes[..23]).is_err());
     let mut wrong_version = bytes.clone();
-    for version in [0u16, 2] {
+    for version in [0u16, 1, 3] {
         wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             ImageAsset::from_cooked(&wrong_version),
@@ -498,7 +499,7 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
     trailing.push(0);
     assert!(ImageAsset::from_cooked(&trailing).is_err());
     let mut oversized = bytes;
-    oversized[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    oversized[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         ImageAsset::from_cooked(&oversized),
         Err(CookedImageError::ExtentLimit { .. })
@@ -536,7 +537,7 @@ fn image_payload_round_trips_bc_blocks_and_rejects_bad_mip_metadata() {
         assert_eq!(ImageAsset::from_cooked(&packed).unwrap(), image);
         assert!(ImageAsset::from_cooked(&packed[..packed.len() - 1]).is_err());
         let mut invalid = packed;
-        invalid[16..20].copy_from_slice(&5_u32.to_le_bytes());
+        invalid[20..24].copy_from_slice(&5_u32.to_le_bytes());
         assert!(ImageAsset::from_cooked(&invalid).is_err());
     }
 }
