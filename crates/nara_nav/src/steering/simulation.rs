@@ -90,10 +90,10 @@ pub(crate) fn update(
             let velocity = measured_velocity(previous, entity, position, dt);
             crowd.push(Body {
                 entity,
-                position: position.as_dvec3(),
+                position: position.as_dvec3().xz(),
                 velocity: velocity.xz(),
                 radius,
-                height,
+                height_span: Some([f64::from(position.y), f64::from(position.y) + height]),
                 intent: None,
             });
             if obstacle.carve {
@@ -148,10 +148,10 @@ pub(crate) fn update(
                 };
                 Body {
                     entity,
-                    position: position.as_dvec3(),
+                    position: position.as_dvec3().xz(),
                     velocity: velocity.xz(),
                     radius,
-                    height,
+                    height_span: Some([f64::from(position.y), f64::from(position.y) + height]),
                     intent: steering
                         .filter(|steering| steering.travel != Travel::Link)
                         .map(|steering| Intent {

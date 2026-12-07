@@ -1,31 +1,31 @@
-use glam::{DVec2, DVec3, Vec3Swizzles};
+use glam::DVec2;
 use nara_ecs::Entity;
 use rstar::{AABB, RTree, RTreeObject};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Intent {
-    pub(super) desired: DVec2,
-    pub(super) priority: u8,
-    pub(super) neighbor_distance: f64,
-    pub(super) time_horizon: f64,
+pub(crate) struct Intent {
+    pub(crate) desired: DVec2,
+    pub(crate) priority: u8,
+    pub(crate) neighbor_distance: f64,
+    pub(crate) time_horizon: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Body {
-    pub(super) entity: Entity,
-    pub(super) position: DVec3,
-    pub(super) velocity: DVec2,
-    pub(super) radius: f64,
-    pub(super) height: f64,
+pub(crate) struct Body {
+    pub(crate) entity: Entity,
+    pub(crate) position: DVec2,
+    pub(crate) velocity: DVec2,
+    pub(crate) radius: f64,
+    pub(crate) height_span: Option<[f64; 2]>,
     /// Passive bodies, including obstacles, leave the full correction to the active agent.
-    pub(super) intent: Option<Intent>,
+    pub(crate) intent: Option<Intent>,
 }
 
 impl RTreeObject for Body {
     type Envelope = AABB<[f64; 2]>;
 
     fn envelope(&self) -> Self::Envelope {
-        search_envelope(self.position.xz(), self.radius)
+        search_envelope(self.position, self.radius)
     }
 }
 
@@ -36,7 +36,7 @@ fn search_envelope(center: DVec2, radius: f64) -> AABB<[f64; 2]> {
 
 /// Optimal reciprocal collision avoidance for moving discs. Build a permitted half-plane from
 /// each truncated relative velocity obstacle, then solve for the closest feasible velocity.
-pub(super) fn solve(
+pub(crate) fn solve(
     body: Body,
     preferred: DVec2,
     speed: f64,
@@ -47,17 +47,15 @@ pub(super) fn solve(
     let Some(intent) = body.intent else {
         return preferred;
     };
-    let envelope = search_envelope(
-        body.position.xz(),
-        intent.neighbor_distance.max(body.radius),
-    );
+    let envelope = search_envelope(body.position, intent.neighbor_distance.max(body.radius));
     let mut neighbors: Vec<_> = crowd
         .locate_in_envelope_intersecting(envelope)
         .filter(|other| {
             other.entity != body.entity
-                && body.position.y < other.position.y + other.height
-                && other.position.y < body.position.y + body.height
-                && body.position.xz().distance_squared(other.position.xz())
+                && body.height_span.zip(other.height_span).is_none_or(
+                    |([base, top], [other_base, other_top])| base < other_top && other_base < top,
+                )
+                && body.position.distance_squared(other.position)
                     <= intent
                         .neighbor_distance
                         .max(body.radius + other.radius)
@@ -70,7 +68,7 @@ pub(super) fn solve(
     let mut passing_bias = 0.0_f64;
     let forward = intent.desired.normalize_or_zero();
     for other in neighbors {
-        let separation = other.position.xz() - body.position.xz();
+        let separation = other.position - body.position;
         let distance = separation.length();
         let radius = body.radius + other.radius;
         let reciprocal = other

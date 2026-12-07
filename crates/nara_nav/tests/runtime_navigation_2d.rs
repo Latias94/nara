@@ -1,0 +1,399 @@
+use std::{sync::Arc, time::Duration};
+
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
+    RuntimeAssetMode, RuntimeAssetSource, load_asset_sync, load_dependency_sync,
+    reload_asset_product_sync,
+    source::{MemoryAssetSource, asset_product_path},
+};
+use nara_core::{AssetId, Vec2, Vec3};
+use nara_ecs::{Entity, Mut};
+use nara_nav::{
+    Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery,
+    NavMeshAsset, NavMeshDimension, NavMeshError, NavObstacle2d, NavQueryFilter,
+    NavRaycastOutcome2d, NavReachability, OffMeshLink2d, validate_cooked_nav_mesh,
+};
+use nara_scene::spatial::Transform2d;
+
+fn grid(width: u32, height: u32, keep: impl Fn(u32, u32) -> bool) -> NavMesh2dAsset {
+    let vertices = (0..=height)
+        .flat_map(|y| (0..=width).map(move |x| Vec2::new(x as f32, y as f32)))
+        .collect();
+    let mut triangles = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if keep(x, y) {
+                let a = y * (width + 1) + x;
+                let b = a + 1;
+                let d = a + width + 1;
+                let c = d + 1;
+                triangles.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+    }
+    NavMesh2dAsset::new(vertices, triangles).unwrap()
+}
+
+fn query(mesh: NavMesh2dAsset) -> NavMesh2dQuery {
+    NavMesh2dQuery::new(Arc::new(mesh)).unwrap()
+}
+
+#[test]
+fn nnav_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
+    let vertices = vec![Vec2::ZERO, Vec2::X, Vec2::Y];
+    let mesh = NavMesh2dAsset::new(vertices.clone(), vec![[0, 2, 1]]).unwrap();
+    assert_eq!(mesh.triangles(), &[[0, 1, 2]]);
+    let bytes = mesh.encode_cooked();
+    assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
+    assert_eq!(bytes.len(), 24 + 3 * 8 + 12 + 1 + 64 * 4);
+    assert_eq!(NavMesh2dAsset::from_cooked(&bytes).unwrap(), mesh);
+    assert_eq!(
+        validate_cooked_nav_mesh(&bytes).unwrap(),
+        NavMeshDimension::TwoD
+    );
+    assert!(matches!(
+        NavMeshAsset::from_cooked(&bytes),
+        Err(NavMeshError::DimensionMismatch {
+            expected: 3,
+            actual: 2
+        })
+    ));
+    let xyz = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+    let xyz = xyz.encode_cooked();
+    assert_eq!(
+        validate_cooked_nav_mesh(&xyz).unwrap(),
+        NavMeshDimension::ThreeD
+    );
+    assert!(matches!(
+        NavMesh2dAsset::from_cooked(&xyz),
+        Err(NavMeshError::DimensionMismatch {
+            expected: 2,
+            actual: 3
+        })
+    ));
+    assert!(matches!(
+        NavMesh2dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 1]]),
+        Err(NavMeshError::InvalidEdge(_))
+    ));
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(matches!(
+        NavMesh2dAsset::from_cooked(&trailing),
+        Err(NavMeshError::InvalidCooked)
+    ));
+    assert!(matches!(
+        validate_cooked_nav_mesh(&trailing),
+        Err(NavMeshError::InvalidCooked)
+    ));
+    trailing[8..12].copy_from_slice(&4_u32.to_le_bytes());
+    assert!(matches!(
+        validate_cooked_nav_mesh(&trailing),
+        Err(NavMeshError::UnsupportedDimension(4))
+    ));
+}
+
+#[test]
+fn paths_pull_to_exact_corners_and_rays_stop_at_holes() {
+    let nav = query(grid(3, 3, |x, y| x != 1 || y != 1));
+    let filter = NavQueryFilter::default();
+    let start = Vec2::new(0.5, 1.5);
+    let end = Vec2::new(2.5, 1.5);
+    assert!(nav.contains_point(start, &filter));
+    assert!(!nav.contains_point(Vec2::splat(1.5), &filter));
+    assert_eq!(
+        nav.closest_point(Vec2::splat(1.5), &filter),
+        Some(Vec2::new(1.5, 1.0))
+    );
+    let hit = nav.raycast(start, end, &filter).unwrap();
+    assert_eq!(hit.point, Vec2::new(1.0, 1.5));
+    assert_eq!(hit.t, 0.25);
+    let distant = nav
+        .raycast(start, Vec2::new(f32::MAX, start.y), &filter)
+        .unwrap();
+    assert_eq!(distant.point, hit.point);
+    let path = nav.find_path(start, end, &filter).unwrap();
+    let points = path.points();
+    assert_eq!(points.len(), 4, "{points:?}");
+    assert_eq!(points[0], start);
+    assert_eq!(points[3], end);
+    assert!(points[1] == Vec2::new(1.0, 1.0) || points[1] == Vec2::new(1.0, 2.0));
+    assert_eq!(points[2], Vec2::new(2.0, points[1].y));
+    for pair in points.windows(2) {
+        assert_eq!(
+            nav.raycast_outcome(pair[0], pair[1], &filter),
+            nara_nav::NavRaycastOutcome2d::Clear
+        );
+    }
+    let straight = query(grid(4, 4, |_, _| true));
+    assert_eq!(
+        straight
+            .find_path(Vec2::ZERO, Vec2::splat(4.0), &filter)
+            .unwrap()
+            .points(),
+        &[Vec2::ZERO, Vec2::splat(4.0)]
+    );
+    assert!(
+        straight
+            .raycast(Vec2::ZERO, Vec2::splat(4.0), &filter)
+            .is_none()
+    );
+}
+
+#[test]
+fn off_mesh_links_keep_direction_and_area_after_roundtrip() {
+    let start = Vec2::new(0.5, 0.5);
+    let end = Vec2::new(2.5, 0.5);
+    let mesh = grid(3, 1, |x, _| x != 1);
+    assert_ne!(mesh.component_id(0), mesh.component_id(2));
+    let link = OffMeshLink2d {
+        start,
+        end,
+        area: NavAreaId(4),
+        tag: 8,
+        bidirectional: false,
+        cost_multiplier: 0.5,
+        max_snap_distance: 0.0,
+    };
+    let mut costs = [1.0; 64];
+    costs[4] = 2.5;
+    let mesh = mesh
+        .with_navigation(vec![NavAreaId(0); 4], costs, vec![link])
+        .unwrap();
+    let bytes = mesh.encode_cooked();
+    assert_eq!(bytes.len(), 24 + 8 * 8 + 13 * 4 + 64 * 4 + 36);
+    let decoded = NavMesh2dAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded.off_mesh_links().collect::<Vec<_>>(), vec![link]);
+    assert_eq!(decoded.area_cost(NavAreaId(4)), Some(2.5));
+    let nav = query(decoded);
+    let mut filter = NavQueryFilter::default();
+    let path = nav.find_path(start, end, &filter).unwrap();
+    assert_eq!(path.points(), &[start, end]);
+    assert_eq!(path.links()[0].start_index, 0);
+    assert_eq!(path.links()[0].tag, 8);
+    assert!(nav.find_path(end, start, &filter).is_none());
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    assert!(nav.find_path(start, end, &filter).is_none());
+    let NavReachability::Partial(path) = nav.reachability(start, end, &filter) else {
+        panic!("expected partial path")
+    };
+    assert_eq!(path.points().last(), Some(&Vec2::new(1.0, 0.5)));
+}
+
+#[test]
+fn ray_that_grazes_a_portal_vertex_hits_the_finite_wall() {
+    let vertices = vec![
+        Vec2::new(-1.0, -1.0),
+        Vec2::ZERO,
+        Vec2::new(-1.0, 1.0),
+        Vec2::new(1.0, -0.5),
+    ];
+    let nav = query(NavMesh2dAsset::new(vertices, vec![[0, 1, 2], [1, 3, 2]]).unwrap());
+    let start = Vec2::new(-0.5, 0.0);
+    let filter = NavQueryFilter::default();
+    let hit = nav
+        .raycast(start, Vec2::new(0.25, -1e-16), &filter)
+        .unwrap();
+    assert_eq!(hit.triangle, 0);
+    assert_eq!(hit.t, 2.0 / 3.0);
+    assert!(hit.point.x < 0.0 && hit.point.y < 0.0);
+    assert_eq!(
+        nav.raycast_outcome(start, Vec2::new(0.25, 0.0), &filter),
+        NavRaycastOutcome2d::Clear
+    );
+}
+
+#[test]
+fn shared_edge_and_vertex_anchors_use_allowed_incident_faces_in_both_directions() {
+    for anchor in [Vec2::splat(0.5), Vec2::ZERO] {
+        let mesh = grid(3, 1, |x, _| x != 1);
+        let allowed = NavAreaId(1);
+        let left = Vec2::new(0.25, 0.75);
+        let right = Vec2::new(2.75, 0.25);
+        let mesh = mesh
+            .with_navigation(
+                vec![NavAreaId(0), allowed, allowed, NavAreaId(0)],
+                [1.0; 64],
+                vec![OffMeshLink2d {
+                    start: anchor,
+                    end: Vec2::new(2.5, 0.5),
+                    bidirectional: true,
+                    cost_multiplier: 1.0,
+                    max_snap_distance: 0.0,
+                    area: allowed,
+                    tag: 42,
+                }],
+            )
+            .unwrap();
+        let nav = query(NavMesh2dAsset::from_cooked(&mesh.encode_cooked()).unwrap());
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask = NavAreaMask::from_area(allowed);
+        for (start, goal) in [(left, right), (right, left)] {
+            let path = nav.find_path(start, goal, &filter).unwrap();
+            assert_eq!(path.links().len(), 1);
+            assert_eq!(path.links()[0].tag, 42);
+            assert_eq!(path.points().last(), Some(&goal));
+        }
+    }
+}
+
+#[test]
+fn rejects_duplicate_and_excessive_incident_links_on_2d_assets() {
+    let mesh = grid(3, 1, |x, _| x != 1);
+    let link = OffMeshLink2d {
+        start: Vec2::new(0.25, 0.75),
+        end: Vec2::new(2.5, 0.5),
+        bidirectional: true,
+        cost_multiplier: 1.0,
+        max_snap_distance: 0.0,
+        area: NavAreaId(0),
+        tag: 0,
+    };
+    let annotate = |links| {
+        mesh.clone()
+            .with_navigation(vec![NavAreaId(0); 4], [1.0; 64], links)
+    };
+    let reversed = OffMeshLink2d {
+        start: link.end,
+        end: link.start,
+        max_snap_distance: 1.0,
+        ..link
+    };
+    assert!(matches!(
+        annotate(vec![link, reversed]),
+        Err(NavMeshError::DuplicateLink(1))
+    ));
+    let links = |count| {
+        (0..count)
+            .map(|tag| OffMeshLink2d { tag, ..link })
+            .collect()
+    };
+    assert!(annotate(links(64)).is_ok());
+    assert!(matches!(
+        annotate(links(65)),
+        Err(NavMeshError::LinkDegree(1))
+    ));
+}
+
+fn set_meshes(app: &mut App, meshes: impl IntoIterator<Item = (AssetId, Vec<u8>)>) {
+    let mut files = MemoryAssetSource::new();
+    let kinds: Vec<_> = meshes
+        .into_iter()
+        .map(|(id, bytes)| {
+            let product = AssetProductRef::primary(id);
+            files.insert(&asset_product_path(product), bytes).unwrap();
+            (product, NpakEntryKind::NavMesh)
+        })
+        .collect();
+    app.set_asset_source(RuntimeAssetSource::from_memory_products(
+        RuntimeAssetMode::Cooked,
+        files,
+        kinds,
+    ))
+    .unwrap();
+}
+
+fn position(app: &App, entity: Entity) -> Vec2 {
+    app.world().get::<Transform2d>(entity).unwrap().translation
+}
+
+#[test]
+fn both_plugins_load_and_xy_agents_replan_on_a_resident_replacement() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin, Nav3dPlugin))
+        .unwrap();
+    let xy = "0193a100-1111-7000-8000-000000000001"
+        .parse::<AssetId>()
+        .unwrap();
+    let xyz = "0193a100-1111-7000-8000-000000000002"
+        .parse::<AssetId>()
+        .unwrap();
+    let flat = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+    set_meshes(
+        &mut app,
+        [
+            (xy, grid(4, 1, |x, _| x != 2).encode_cooked()),
+            (xyz, flat.encode_cooked()),
+        ],
+    );
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<NavMesh2dAsset>(world, xy).unwrap();
+    assert_eq!(
+        load_dependency_sync(world, xyz).unwrap(),
+        load_asset_sync::<NavMeshAsset>(world, xyz).unwrap().id()
+    );
+    let product = AssetProductRef::primary(xy);
+    world.resource_scope(|world, mut nav: Mut<NavMesh2dQuery>| {
+        let assets = world.resource::<Assets<NavMesh2dAsset>>();
+        let server = world.resource::<AssetServer>();
+        assert!(nav.refresh_from_assets(product, server, assets).unwrap());
+        assert!(!nav.refresh_from_assets(product, server, assets).unwrap());
+    });
+    let start = Vec2::splat(0.5);
+    let target = Vec2::new(3.5, 0.5);
+    let agent = world
+        .spawn((
+            Transform2d::from_translation(start),
+            NavAgent2d::autonomous(target),
+        ))
+        .id();
+    let delta = Duration::from_millis(16);
+    app.step_fixed(delta).unwrap();
+    assert!(app.world().get::<NavAgent2d>(agent).unwrap().is_partial());
+    set_meshes(&mut app, [(xy, grid(4, 1, |_, _| true).encode_cooked())]);
+    assert_eq!(
+        reload_asset_product_sync::<NavMesh2dAsset>(app.world_mut().unwrap(), product).unwrap(),
+        handle
+    );
+    for _ in 0..100 {
+        app.step_fixed(delta).unwrap();
+    }
+    assert!(position(&app, agent).distance(target) <= 0.001);
+    let agent = app.world().get::<NavAgent2d>(agent).unwrap();
+    assert!(agent.is_finished());
+    assert!(!agent.is_partial());
+}
+
+#[test]
+fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let start = Vec2::new(0.5, 2.0);
+    let goal = Vec2::new(7.5, 2.0);
+    let nav = query(grid(8, 4, |_, _| true));
+    let path = nav
+        .find_path(start, goal, &NavQueryFilter::default())
+        .unwrap();
+    let mut manual = NavAgent2d::default();
+    manual.set_path(path);
+    assert_eq!(manual.advance(start, 1.0), Vec2::new(1.5, 2.0));
+    let world = app.world_mut().unwrap();
+    world.insert_resource(nav);
+    let manual = world.spawn((Transform2d::from_xy(0.5, 0.5), manual)).id();
+    let center = Vec2::new(4.0, 2.0);
+    world.spawn((
+        Transform2d::from_translation(center),
+        NavObstacle2d {
+            radius: 0.5,
+            enabled: true,
+        },
+    ));
+    let agent = world
+        .spawn((
+            Transform2d::from_translation(start),
+            NavAgent2d::autonomous(goal),
+        ))
+        .id();
+    let mut shortest = f32::INFINITY;
+    for _ in 0..360 {
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        shortest = shortest.min(position(&app, agent).distance(center));
+    }
+    assert!(shortest >= 0.79, "minimum separation {shortest}");
+    assert!(
+        position(&app, agent).distance(goal) <= 0.001,
+        "agent ended at {:?}",
+        position(&app, agent)
+    );
+    assert_eq!(position(&app, manual), Vec2::splat(0.5));
+}

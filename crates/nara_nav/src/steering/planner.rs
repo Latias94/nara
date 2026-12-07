@@ -163,7 +163,7 @@ impl NavAgent3d {
     }
 }
 
-pub(super) fn nonnegative(value: f32) -> f64 {
+pub(crate) fn nonnegative(value: f32) -> f64 {
     if value.is_finite() && value > 0.0 {
         f64::from(value)
     } else {

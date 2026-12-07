@@ -734,10 +734,54 @@ pub(super) fn apply_sample<'a>(
     owner: Entity,
     samples: impl Iterator<Item = PropertySample<'a>>,
 ) -> Result<bool, PropertyAnimationError> {
-    apply_properties(world, samples, |world, target| match target {
+    apply_properties(world, samples, |world, target| {
+        property_target(world, owner, target)
+    })
+}
+
+fn property_target(
+    world: &World,
+    owner: Entity,
+    target: Option<EntityUuid>,
+) -> Result<Option<Entity>, PropertyAnimationError> {
+    match target {
         Some(id) => scene_target(world, owner, id).map(|(_, entity)| Some(entity)),
         None => Ok(world.get_entity(owner).ok().map(|_| owner)),
-    })
+    }
+}
+
+impl PropertyAnimationClip {
+    /// Samples a temporary pose clip as part of its owner's transaction.
+    pub(crate) fn commit_pose(
+        &self,
+        world: &mut World,
+        owner: Entity,
+        is_current: impl Fn(&World) -> bool,
+    ) -> Result<bool, PropertyAnimationError> {
+        let samples = self.tracks().iter().map(|track| PropertySample {
+            target: track.target_child,
+            component: &track.component,
+            path: &track.path,
+            value: track.sample(Duration::ZERO),
+        });
+        let Some(writes) = stage_properties(
+            world,
+            samples,
+            |world, target| property_target(world, owner, target),
+            |_| false,
+        )?
+        else {
+            return Ok(false);
+        };
+        // Every writer needs a restore before user callbacks can invalidate the owner.
+        if writes.iter().any(|write| !write.can_restore()) || !is_current(world) {
+            return Ok(false);
+        }
+        Ok(commit_properties(world, writes, |world| {
+            world.flush();
+            is_current(world)
+        }))
+    }
 }
 
 fn apply_properties<'a, T: Copy>(

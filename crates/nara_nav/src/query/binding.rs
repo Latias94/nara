@@ -6,9 +6,9 @@ use nara_ecs::{DetectChangesMut, Res, ResMut};
 use crate::{NavMeshAsset, NavMeshError, NavMeshQuery};
 
 #[derive(Debug)]
-pub(super) struct AssetBinding {
-    product: AssetProductRef,
-    revision: AssetSlotRevision,
+pub(crate) struct AssetBinding {
+    pub(crate) product: AssetProductRef,
+    pub(crate) revision: AssetSlotRevision,
 }
 
 impl NavMeshQuery {
