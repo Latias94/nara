@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nara_core::AssetId;
 
 use super::{
-    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetSource, check_read_kind, validate_kind, validate_product_kind,
+    AssetLeaseRegistry, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode,
+    RuntimeAssetPayload, RuntimeAssetSource, check_read_kind, validate_kind, validate_product_kind,
 };
 use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
 
@@ -61,7 +61,7 @@ impl ProductOverlay {
                 Err(error) => return Err(error),
                 Ok(None) => {}
             }
-            match primary.read_resident(reference, None) {
+            match primary.probe_resident(reference, None) {
                 Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => {
                     return Ok(fallback.backend());
                 }
@@ -72,22 +72,20 @@ impl ProductOverlay {
         Ok(primary)
     }
 
-    fn read(
+    fn read<T>(
         &self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
-        read: impl Fn(&dyn RuntimeAssetBackend) -> Result<RuntimeAssetPayload, AssetLoadError>,
-    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        overridden: impl FnOnce(&[u8]) -> T,
+        read: impl Fn(&dyn RuntimeAssetBackend) -> Result<T, AssetLoadError>,
+    ) -> Result<T, AssetLoadError> {
         if let Some((_, bytes)) = self.overrides.get(&reference) {
             if reference.is_primary() {
                 check_read_kind(self, reference.source_id(), expected)?;
             } else if let Some(expected) = expected {
                 self.validate_product_kind(reference, expected)?;
             }
-            return Ok(RuntimeAssetPayload::new(
-                bytes.clone(),
-                RuntimeAssetMode::Cooked,
-            ));
+            return Ok(overridden(bytes));
         }
         match read(self.primary.backend()) {
             Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => self
@@ -104,6 +102,13 @@ impl ProductOverlay {
 impl RuntimeAssetBackend for ProductOverlay {
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
+    }
+
+    fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
+        self.primary.backend().attach_lease_registry(leases);
+        if let Some(fallback) = &self.fallback {
+            fallback.backend().attach_lease_registry(leases);
+        }
     }
 
     fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
@@ -143,7 +148,7 @@ impl RuntimeAssetBackend for ProductOverlay {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        self.read(reference, expected, |backend| {
+        self.read(reference, expected, cooked_payload, |backend| {
             backend.read_product(reference, expected)
         })
     }
@@ -153,9 +158,22 @@ impl RuntimeAssetBackend for ProductOverlay {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        self.read(reference, expected, |backend| {
+        self.read(reference, expected, cooked_payload, |backend| {
             backend.read_resident(reference, expected)
         })
+    }
+
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        self.read(
+            reference,
+            expected,
+            |_| (),
+            |backend| backend.probe_resident(reference, expected),
+        )
     }
 
     #[cfg(feature = "cooked")]
@@ -238,6 +256,10 @@ impl RuntimeAssetBackend for ProductOverlay {
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
         self.primary.backend().meta(id)
     }
+}
+
+fn cooked_payload(bytes: &[u8]) -> RuntimeAssetPayload {
+    RuntimeAssetPayload::new(bytes.to_vec(), RuntimeAssetMode::Cooked)
 }
 
 #[cfg(test)]

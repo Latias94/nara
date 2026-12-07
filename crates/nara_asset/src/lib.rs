@@ -49,6 +49,9 @@ pub use classification::*;
 pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
 };
+pub use dependency::{
+    AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetLease, AssetLeaseRegistry,
+};
 pub use identity::{AssetHandleId, AssetPath, AssetPathScope, AssetRef};
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use importer::ImportDependencyIo;
@@ -78,9 +81,10 @@ pub use reference::AssetReferenceDemand;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoadSet, AssetLoader, AssetLoaderRegistry,
-    PreparedAsset, is_runtime_asset_resident, load_asset_product_sync, load_asset_sync,
-    load_dependency_sync, load_product_dependency_sync, prepare_asset, prepare_asset_product,
-    reload_asset_product_sync, set_runtime_asset_source,
+    PreparedAsset, evict_runtime_asset, is_runtime_asset_resident, load_asset_product_sync,
+    load_asset_sync, load_dependency_sync, load_product_dependency_sync, prepare_asset,
+    prepare_asset_product, reload_asset_product_sync, runtime_asset_slot_revision,
+    set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use scan::{AssetScanError, AssetScanMode, AssetScanReport};

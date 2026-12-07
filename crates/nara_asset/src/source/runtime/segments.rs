@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::poll_fn,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
@@ -11,7 +11,7 @@ use std::{
 use nara_core::AssetId;
 
 use crate::{
-    AssetLoadError, AssetProductRef, NpakEntryKind,
+    AssetLeaseRegistry, AssetLoadError, AssetProductRef, NpakEntryKind,
     cooked::{
         AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
         staged_decode_workspace, staged_entries,
@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-    RuntimeAssetRequest,
+    RuntimeAssetRequest, check_resident_kind,
 };
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -465,6 +465,7 @@ struct ResidentSegment {
 struct Storage {
     inflight: BTreeMap<SegmentId, Flight>,
     resident: BTreeMap<SegmentId, ResidentSegment>,
+    leases: Vec<Weak<AssetLeaseRegistry>>,
 }
 
 struct Inner {
@@ -598,17 +599,47 @@ impl SegmentedAssetBackend {
         self.0.budgets.reserve(SegmentMemory::GpuStaging, bytes)
     }
 
-    /// Explicit eviction never removes boot. Bytes already returned to callers are caller-owned.
+    /// Evicts a non-boot pack only if none of its products are pinned by a mounted asset server.
     pub fn evict_segment(&self, id: SegmentId) -> bool {
-        id != SegmentId::BOOT
-            && self
+        if id == SegmentId::BOOT {
+            return false;
+        }
+        let removed = {
+            let mut storage = self
                 .0
                 .storage
                 .lock()
-                .unwrap()
-                .resident
-                .remove(&id)
-                .is_some()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !storage.resident.contains_key(&id) {
+                return false;
+            }
+            storage.leases.retain(|mount| mount.strong_count() != 0);
+            let mut registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
+            // Mounts may overlap while replacing an overlay. Lock each distinct registry once
+            // in pointer order and hold the guards through removal.
+            registries.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
+            registries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
+            let counts: Vec<_> = registries
+                .iter()
+                .map(|registry| registry.0.read().unwrap_or_else(PoisonError::into_inner))
+                .collect();
+            if self
+                .0
+                .members
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .any(|reference| {
+                    counts
+                        .iter()
+                        .any(|registry| registry.contains_key(reference))
+                })
+            {
+                return false;
+            }
+            storage.resident.remove(&id)
+        };
+        removed.is_some()
     }
 
     pub async fn request_segment(
@@ -799,6 +830,20 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         RuntimeAssetMode::Cooked
     }
 
+    fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
+        let mut storage = self
+            .0
+            .storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let registries = &mut storage.leases;
+        registries.retain(|registry| registry.strong_count() != 0);
+        let registry = Arc::downgrade(leases);
+        if let Err(index) = registries.binary_search_by_key(&registry.as_ptr(), Weak::as_ptr) {
+            registries.insert(index, registry);
+        }
+    }
+
     fn reserve_gpu_staging(&self, bytes: usize) -> Result<Option<GpuStagingLease>, AssetLoadError> {
         match self.reserve_gpu_staging(bytes) {
             Ok(lease) => Ok(Some(GpuStagingLease::new(lease))),
@@ -836,19 +881,33 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         self.with_product(reference, |product| {
-            if let Some(expected) = expected.filter(|&kind| kind != product.entry.kind) {
-                return Err(crate::cooked::NpakError::WrongKind {
-                    reference,
-                    expected,
-                    actual: product.entry.kind,
-                }
-                .into());
-            }
+            check_resident_kind(reference, expected, product.entry.kind)?;
             Ok(RuntimeAssetPayload::new(
                 product.bytes.clone(),
                 RuntimeAssetMode::Cooked,
             ))
         })
+    }
+
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        let product = self
+            .manifest()
+            .index()
+            .get(&reference)
+            .ok_or(AssetLoadError::NotFound { reference })?;
+        let storage = self
+            .0
+            .storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !storage.resident.contains_key(&product.segment) {
+            return Err(AssetLoadError::NotResident { reference });
+        }
+        check_resident_kind(reference, expected, product.kind)
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {

@@ -4,9 +4,9 @@ use nara_asset::{AssetLoadContext, AssetLoader, AssetProductRef, NpakEntryKind, 
 
 use crate::cooked::{CookedPrefab, CookedSceneError};
 
-use super::SceneAssetError;
 #[cfg(feature = "cook")]
 use super::SceneAssetLoader;
+use super::{SceneAssetError, record_scene_dependencies};
 
 /// Validated NPRF bytes and their immediate and deferred product dependencies.
 #[derive(Clone, Debug)]
@@ -65,8 +65,8 @@ impl AssetLoader for PrefabAssetLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<PrefabAsset, SceneAssetError> {
-        match context.mode() {
-            RuntimeAssetMode::Cooked => Ok(PrefabAsset::from_cooked(bytes)?),
+        let asset = match context.mode() {
+            RuntimeAssetMode::Cooked => PrefabAsset::from_cooked(bytes)?,
             #[cfg(feature = "cook")]
             RuntimeAssetMode::Source => {
                 let cooked = self.source.with_source_documents(
@@ -75,10 +75,16 @@ impl AssetLoader for PrefabAssetLoader {
                     nara_asset::PREFAB_IMPORTER,
                     |id, prefab, schemas, load| crate::cook::cook_prefab(id, prefab, schemas, load),
                 )?;
-                Ok(PrefabAsset::from_cooked(cooked.bytes)?)
+                PrefabAsset::from_cooked(cooked.bytes)?
             }
             #[cfg(not(feature = "cook"))]
-            RuntimeAssetMode::Source => Err(SceneAssetError::SourceDisabled),
-        }
+            RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
+        };
+        record_scene_dependencies(
+            context,
+            asset.asset_dependencies(),
+            asset.deferred_asset_dependencies(),
+        );
+        Ok(asset)
     }
 }

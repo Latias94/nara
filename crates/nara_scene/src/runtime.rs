@@ -14,8 +14,9 @@ use nara_app::{
     PluginError, PluginId,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetError, AssetLoadContext, AssetLoadSet, AssetLoader,
-    AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError,
+    AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+    RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema};
@@ -31,10 +32,11 @@ pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
     PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneError, SceneEvent,
     SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
-    SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
-    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
-    instantiate_scene_sync, switch_scene_asset_sync, switch_scene_asset_sync_with_options,
-    switch_scene_sync,
+    SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition,
+    SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
+    SceneTransitionRequest, instantiate_prefab_asset_sync, instantiate_prefab_sync,
+    instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
+    switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
@@ -97,12 +99,33 @@ impl AssetLoader for SceneAssetLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<SceneAsset, SceneAssetError> {
-        match context.mode() {
-            RuntimeAssetMode::Cooked => Ok(SceneAsset::from_cooked(bytes)?),
+        let asset = match context.mode() {
+            RuntimeAssetMode::Cooked => SceneAsset::from_cooked(bytes)?,
             #[cfg(feature = "cook")]
-            RuntimeAssetMode::Source => self.cook(bytes, context),
+            RuntimeAssetMode::Source => self.cook(bytes, context)?,
             #[cfg(not(feature = "cook"))]
-            RuntimeAssetMode::Source => Err(SceneAssetError::SourceDisabled),
+            RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
+        };
+        record_scene_dependencies(
+            context,
+            asset.asset_dependencies(),
+            asset.deferred_asset_dependencies(),
+        );
+        Ok(asset)
+    }
+}
+
+fn record_scene_dependencies(
+    context: &mut AssetLoadContext<'_>,
+    required: &[AssetProductRef],
+    deferred: &[AssetProductRef],
+) {
+    for (references, kind) in [
+        (required, AssetDependencyKind::Hard),
+        (deferred, AssetDependencyKind::Weak),
+    ] {
+        for &reference in references {
+            context.record_dependency(AssetDependencyEdge::new(reference, None, kind));
         }
     }
 }
@@ -538,17 +561,27 @@ impl Plugin for ScenePlugin {
                 #[cfg(feature = "cook")]
                 loader,
             })?
-            .init_resource::<SceneManager>()?
+            .init_resource::<SceneManager>()?;
+        let transitions = app
+            .world()
+            .resource::<SceneManager>()
+            .transition_controller();
+        app.insert_resource(transitions)?
             .init_resource::<Messages<SceneEvent>>()?
+            .init_resource::<Messages<SceneTransitionEvent>>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                manager::update_scenes
+                (manager::refresh_scene_leases, manager::update_scenes)
+                    .chain()
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish),
             )?
             .add_systems(
                 FrameCleanup,
-                |mut messages: ResMut<Messages<SceneEvent>>| messages.update(),
+                (
+                    |mut messages: ResMut<Messages<SceneEvent>>| messages.update(),
+                    |mut messages: ResMut<Messages<SceneTransitionEvent>>| messages.update(),
+                ),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,

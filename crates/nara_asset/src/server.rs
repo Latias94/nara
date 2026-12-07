@@ -9,8 +9,9 @@ use std::{
 use nara_ecs::Resource;
 
 use crate::{
-    AssetHandleId, AssetPath, AssetPathError, AssetProductIdentityError, AssetProductRef,
-    AssetRecord, AssetSourcePath, Handle, ImportedProductId, StableAssetId,
+    AssetDependencyEdge, AssetDependencyGraph, AssetHandleId, AssetLease, AssetLeaseRegistry,
+    AssetPath, AssetPathError, AssetProductIdentityError, AssetProductRef, AssetRecord,
+    AssetSourcePath, Handle, ImportedProductId, StableAssetId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +195,7 @@ impl Error for AssetError {}
 /// Source paths alias only their source's primary product. Concrete content owners may reserve
 /// primary or auxiliary products without authoring paths. A binding proves neither actual content
 /// existence, codec compatibility nor residency; those remain the content owner's responsibility.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct AssetServer {
     paths: HashMap<AssetSourcePath, AssetHandleId>,
@@ -202,9 +203,31 @@ pub struct AssetServer {
     products: HashMap<AssetProductRef, AssetHandleId>,
     reverse_products: HashMap<AssetHandleId, AssetProductRef>,
     type_claims: HashMap<AssetHandleId, (TypeId, &'static str)>,
+    dependencies: AssetDependencyGraph,
+    leases: AssetLeaseRegistry,
     #[cfg(feature = "runtime")]
     pub(crate) runtime: crate::runtime::RuntimeLoading,
+    #[cfg(feature = "runtime")]
+    pub(crate) mount_leases: Option<std::sync::Arc<AssetLeaseRegistry>>,
 }
+
+// Residency pins belong to the shared registry, independently of the catalogue snapshot.
+impl PartialEq for AssetServer {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "runtime")]
+        if self.runtime != other.runtime {
+            return false;
+        }
+        self.paths == other.paths
+            && self.reverse_paths == other.reverse_paths
+            && self.products == other.products
+            && self.reverse_products == other.reverse_products
+            && self.type_claims == other.type_claims
+            && self.dependencies == other.dependencies
+    }
+}
+
+impl Eq for AssetServer {}
 
 impl Default for AssetServer {
     fn default() -> Self {
@@ -221,9 +244,43 @@ impl AssetServer {
             products: HashMap::new(),
             reverse_products: HashMap::new(),
             type_claims: HashMap::new(),
+            dependencies: AssetDependencyGraph::default(),
+            leases: AssetLeaseRegistry::default(),
             #[cfg(feature = "runtime")]
             runtime: crate::runtime::RuntimeLoading::default(),
+            #[cfg(feature = "runtime")]
+            mount_leases: None,
         }
+    }
+
+    #[must_use]
+    pub const fn dependency_graph(&self) -> &AssetDependencyGraph {
+        &self.dependencies
+    }
+
+    pub fn dependency_graph_mut(&mut self) -> &mut AssetDependencyGraph {
+        &mut self.dependencies
+    }
+
+    pub fn set_dependencies(
+        &mut self,
+        owner: AssetProductRef,
+        edges: impl IntoIterator<Item = AssetDependencyEdge>,
+    ) {
+        self.dependencies.set_dependencies(owner, edges);
+    }
+
+    #[must_use]
+    pub const fn leases(&self) -> &AssetLeaseRegistry {
+        &self.leases
+    }
+
+    pub fn acquire_lease(&self, target: AssetProductRef) -> AssetLease {
+        self.leases.acquire(target)
+    }
+
+    pub fn acquire_lease_closure(&self, root: AssetProductRef) -> AssetLease {
+        self.leases.acquire_closure(root, &self.dependencies)
     }
 
     /// Reserves a canonical source location, independently of authored alias scopes.
