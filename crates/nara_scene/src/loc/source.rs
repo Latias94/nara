@@ -9,7 +9,10 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
-use super::{LocEntry, LocaleId, LocaleIdError, LocalizationCatalog, LocalizationCatalogError};
+use super::{
+    LocEntry, LocaleId, LocaleIdError, LocalizationCatalog, LocalizationCatalogError,
+    PluralCategory,
+};
 
 pub const MAX_LOCALIZATION_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const VERSION: u16 = 1;
@@ -25,6 +28,21 @@ struct Document {
     fallbacks: Vec<String>,
     #[serde(deserialize_with = "unique_ron_map")]
     entries: BTreeMap<String, LocEntrySource>,
+}
+
+impl Document {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, LocalizationSourceError> {
+        if bytes.len() > MAX_LOCALIZATION_SOURCE_BYTES {
+            return Err(LocalizationSourceError::SourceTooLarge);
+        }
+        let doc: Self = ron::Options::default()
+            .with_recursion_limit(32)
+            .from_str(std::str::from_utf8(bytes)?)?;
+        if doc.version != VERSION {
+            return Err(LocalizationSourceError::UnsupportedVersion(doc.version));
+        }
+        Ok(doc)
+    }
 }
 
 // Authored maps must preserve validation of every written value.
@@ -86,6 +104,39 @@ pub enum LocalizationSourceError {
     Catalog(#[from] LocalizationCatalogError),
 }
 
+/// A plural entry missing its required `Other` form in an authored document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingPluralOther {
+    pub source_index: usize,
+    pub locale: LocaleId,
+    pub key: String,
+}
+
+/// Collects missing `Other` forms in source order and then key order, before catalog validation.
+/// Each document must be readable as version 1 RON with a valid locale. Use
+/// [`LocalizationCatalogSource::from_ron`] for complete catalog validation.
+pub fn audit_source_catalogs<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<MissingPluralOther>, LocalizationSourceError> {
+    let mut missing = Vec::new();
+    for (source_index, source) in sources.into_iter().enumerate() {
+        let doc = Document::from_bytes(source.as_bytes())?;
+        let locale = parse_locale(doc.locale)?;
+        for (key, entry) in doc.entries {
+            if let LocEntry::Plural(forms) = entry
+                && !forms.contains_key(&PluralCategory::Other)
+            {
+                missing.push(MissingPluralOther {
+                    source_index,
+                    locale: locale.clone(),
+                    key,
+                });
+            }
+        }
+    }
+    Ok(missing)
+}
+
 /// A validated version 1 `.loc.ron` document.
 ///
 /// ```ron
@@ -108,15 +159,7 @@ impl LocalizationCatalogSource {
     }
 
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, LocalizationSourceError> {
-        if bytes.len() > MAX_LOCALIZATION_SOURCE_BYTES {
-            return Err(LocalizationSourceError::SourceTooLarge);
-        }
-        let doc: Document = ron::Options::default()
-            .with_recursion_limit(32)
-            .from_str(std::str::from_utf8(bytes)?)?;
-        if doc.version != VERSION {
-            return Err(LocalizationSourceError::UnsupportedVersion(doc.version));
-        }
+        let doc = Document::from_bytes(bytes)?;
         let locale = parse_locale(doc.locale)?;
         if doc.fallbacks.len() > super::MAX_FALLBACKS {
             return Err(LocalizationCatalogError::TooManyFallbacks.into());

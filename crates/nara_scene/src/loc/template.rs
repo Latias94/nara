@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
+use std::{borrow::Cow, collections::BTreeSet};
+
+/// Maximum UTF-8 byte length returned by the argument-formatting APIs.
+pub const MAX_FORMATTED_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -7,6 +10,8 @@ pub enum FormatError {
     InvalidTemplate { offset: usize, reason: &'static str },
     #[error("missing argument '{0}'")]
     MissingArgument(String),
+    #[error("formatted localization output exceeds {limit} bytes")]
+    OutputTooLarge { limit: usize },
 }
 
 /// An argument value for lossy formatting.
@@ -86,34 +91,81 @@ pub(super) fn placeholders(template: &str) -> BTreeSet<&str> {
 
 pub(super) fn render<'a>(
     template: &str,
-    mut argument: impl FnMut(&str) -> Option<LocArg<'a>>,
+    argument: impl FnMut(&str) -> Option<LocArg<'a>>,
     lossy: bool,
 ) -> Result<String, FormatError> {
-    let mut output = String::with_capacity(template.len());
-    walk(template, |token| {
-        match token {
-            Token::Text(text) => output.push_str(text),
-            Token::Placeholder(name) => match argument(name) {
-                Some(LocArg::Str(value)) => output.push_str(value),
-                Some(LocArg::Int(value)) => {
-                    let _ = write!(output, "{value}");
-                }
-                None if lossy => {
-                    output.push('{');
-                    output.push_str(name);
-                    output.push('}');
-                }
-                None => return Err(FormatError::MissingArgument(name.to_owned())),
-            },
+    render_with_limit(template, argument, lossy, MAX_FORMATTED_OUTPUT_BYTES)
+}
+
+fn render_with_limit<'a>(
+    template: &str,
+    mut argument: impl FnMut(&str) -> Option<LocArg<'a>>,
+    lossy: bool,
+    limit: usize,
+) -> Result<String, FormatError> {
+    let mut output = Output::new(template.len(), limit);
+    let result = walk(template, |token| match token {
+        Token::Text(text) => output.push(text),
+        Token::Placeholder(name) => match argument(name) {
+            Some(LocArg::Str(value)) => output.push(value),
+            Some(LocArg::Int(value)) => output.push(&value.to_string()),
+            None if lossy => {
+                output.push("{")?;
+                output.push(name)?;
+                output.push("}")
+            }
+            None => Err(FormatError::MissingArgument(name.to_owned())),
+        },
+    });
+    output.finish(result, lossy)
+}
+
+pub(super) fn render_missing_key(key: &str, lossy: bool) -> Result<String, FormatError> {
+    let mut output = Output::new(key.len(), MAX_FORMATTED_OUTPUT_BYTES);
+    let result = ["[missing:", key, "]"]
+        .into_iter()
+        .try_for_each(|part| output.push(part));
+    output.finish(result, lossy)
+}
+
+struct Output {
+    text: String,
+    limit: usize,
+}
+
+impl Output {
+    fn new(capacity: usize, limit: usize) -> Self {
+        Self {
+            text: String::with_capacity(capacity.min(limit)),
+            limit,
         }
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), FormatError> {
+        let remaining = self.limit - self.text.len();
+        if text.len() > remaining {
+            self.text
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+            return Err(FormatError::OutputTooLarge { limit: self.limit });
+        }
+        self.text.push_str(text);
         Ok(())
-    })?;
-    Ok(output)
+    }
+
+    fn finish(self, result: Result<(), FormatError>, lossy: bool) -> Result<String, FormatError> {
+        match result {
+            Err(FormatError::OutputTooLarge { .. }) if lossy => Ok(self.text),
+            result => {
+                result?;
+                Ok(self.text)
+            }
+        }
+    }
 }
 
 pub(super) fn unescape(template: &str) -> Cow<'_, str> {
     if (template.contains("{{") || template.contains("}}"))
-        && let Ok(text) = render(template, |_| None, true)
+        && let Ok(text) = render_with_limit(template, |_| None, true, template.len())
     {
         return Cow::Owned(text);
     }

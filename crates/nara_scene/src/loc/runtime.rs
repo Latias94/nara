@@ -68,6 +68,7 @@ pub(super) struct CatalogMounts {
     handles: BTreeMap<AssetHandleId, Mount>,
     pub(super) catalogs: BTreeMap<LocaleId, LocalizationCatalog>,
     pub(super) locale_changes: Vec<LocaleChanged>,
+    pub(super) emit_locale_changes: bool,
     dirty: bool,
 }
 
@@ -162,6 +163,10 @@ impl Plugin for LocalizationPlugin {
                 CoreStage::TaskUpdate,
                 sync_localization.after(AssetLoadSet::Publish),
             )?;
+        app.world_mut()?
+            .resource_mut::<Localization>()
+            .mounts
+            .emit_locale_changes = true;
         Ok(())
     }
 }

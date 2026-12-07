@@ -23,12 +23,19 @@ pub type LocValue = LocEntry;
 
 impl LocEntry {
     pub(super) fn template(&self, category: PluralCategory) -> Option<&str> {
+        self.template_form(category).map(|(_, text)| text)
+    }
+
+    pub(super) fn template_form(
+        &self,
+        category: PluralCategory,
+    ) -> Option<(Option<PluralCategory>, &str)> {
         match self {
-            Self::Text(text) => Some(text),
+            Self::Text(text) => Some((None, text)),
             Self::Plural(forms) => forms
-                .get(&category)
-                .or_else(|| forms.get(&PluralCategory::Other))
-                .map(String::as_str),
+                .get_key_value(&category)
+                .or_else(|| forms.get_key_value(&PluralCategory::Other))
+                .map(|(&category, text)| (Some(category), text.as_str())),
         }
     }
 }

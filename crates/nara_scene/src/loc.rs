@@ -31,6 +31,6 @@ pub(crate) use source::unique_ron_map;
 #[cfg(feature = "authoring")]
 pub use source::{
     LocEntrySource, LocalizationCatalogSource, LocalizationSourceError,
-    MAX_LOCALIZATION_SOURCE_BYTES,
+    MAX_LOCALIZATION_SOURCE_BYTES, MissingPluralOther, audit_source_catalogs,
 };
-pub use template::{FormatError, LocArg};
+pub use template::{FormatError, LocArg, MAX_FORMATTED_OUTPUT_BYTES};

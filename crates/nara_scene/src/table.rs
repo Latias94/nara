@@ -26,6 +26,9 @@ pub use source::{
     DataTableSource, DataTableSourceError, MAX_DATA_TABLE_SOURCE_BYTES, TableCellValue,
     TableColumnDef,
 };
-pub use typed::{TableKeyType, TableRow, TypedDataTable};
+pub use typed::{
+    MAX_TYPED_TABLE_EXPANDED_BYTES, MAX_TYPED_TABLE_EXPANDED_ELEMENTS, TableKeyType, TableRow,
+    TypedDataTable,
+};
 #[cfg(feature = "cooked")]
 pub use wire::{CookedDataTableError, MAX_TABLE_BYTES};

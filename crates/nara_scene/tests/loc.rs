@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use nara_scene::loc::{
-    FormatError, LocArg, LocEntry, LocaleId, Localization, LocalizationCatalog, PluralCategory,
+    FormatError, LocArg, LocEntry, LocaleId, Localization, LocalizationCatalog,
+    MAX_FORMATTED_OUTPUT_BYTES, PluralCategory,
 };
 
 fn locale(tag: &str) -> LocaleId {
@@ -65,14 +66,72 @@ fn locale_tags_validate_casing_and_parent_lookup() {
 }
 
 #[test]
+fn locale_extension_blocks_are_canonicalized_in_singleton_order() {
+    let canonical = locale("en-t-en-u-ca-gregory");
+    assert_eq!(locale("en-u-ca-gregory-t-en"), canonical);
+    assert_eq!(
+        locale("ZH-hans-cn-u-NU-latn-t-EN-0-AA-x-u-CA").as_str(),
+        "zh-Hans-CN-0-aa-t-en-u-nu-latn-x-u-ca"
+    );
+    assert_eq!(
+        locale("en-u-nu-latn-ca-gregory-t-en").as_str(),
+        "en-t-en-u-nu-latn-ca-gregory"
+    );
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn nloc_verifies_canonical_extension_order() {
+    let canonical = catalog("en-t-en-u-ca-gregory", &[], &[("hello", text("Hello"))]);
+    let reordered = catalog("en-u-ca-gregory-t-en", &[], &[("hello", text("Hello"))]);
+    let bytes = canonical.encode_cooked().unwrap();
+    assert_eq!(reordered.encode_cooked().unwrap(), bytes);
+    assert_eq!(LocalizationCatalog::from_cooked(&bytes).unwrap(), canonical);
+
+    let mut noncanonical = bytes;
+    let tag = b"en-u-ca-gregory-t-en";
+    noncanonical[10..10 + tag.len()].copy_from_slice(tag);
+    assert!(matches!(
+        LocalizationCatalog::from_cooked(&noncanonical),
+        Err(nara_scene::loc::CookedLocalizationError::Invalid(
+            "expected a canonical locale tag"
+        ))
+    ));
+}
+
+#[test]
 fn cardinal_plural_rules_cover_integer_language_families() {
     use PluralCategory::*;
 
     for (tag, cases) in [
-        ("en-US", &[(0, Other), (1, One), (2, Other), (-1, One)][..]),
+        (
+            "en-US",
+            &[(0, Other), (1, One), (2, Other), (1_000_000, Other)][..],
+        ),
         ("de", &[(1, One), (21, Other)]),
-        ("fr", &[(0, One), (1, One), (2, Other)]),
-        ("pt-BR", &[(0, One), (-1, One), (2, Other)]),
+        (
+            "fr",
+            &[
+                (0, One),
+                (1, One),
+                (2, Other),
+                (1_000_000, Many),
+                (1_000_001, Other),
+            ],
+        ),
+        ("fr-CA", &[(0, One), (2_000_000, Many)]),
+        ("es", &[(0, Other), (1, One), (2, Other), (1_000_000, Many)]),
+        ("es-MX", &[(1, One), (2_000_000, Many)]),
+        ("pt", &[(0, One), (1_000_000, Many)]),
+        (
+            "pt-BR",
+            &[(0, One), (1, One), (2, Other), (1_000_000, Many)],
+        ),
+        (
+            "pt-PT",
+            &[(0, Other), (1, One), (2, Other), (1_000_000, Many)],
+        ),
+        ("pt-Latn-PT-u-nu-latn", &[(0, Other), (1, One)]),
         (
             "ru",
             &[
@@ -83,11 +142,25 @@ fn cardinal_plural_rules_cover_integer_language_families() {
                 (12, Many),
                 (21, One),
                 (24, Few),
-                (i64::MIN, Many),
+                (5, Many),
             ],
         ),
-        ("uk", &[(14, Many), (-22, Few)]),
-        ("sr", &[(1, One), (2, Few), (5, Many)]),
+        ("uk", &[(0, Many), (1, One), (14, Many), (22, Few)]),
+        (
+            "sr",
+            &[
+                (0, Other),
+                (1, One),
+                (2, Few),
+                (5, Other),
+                (11, Other),
+                (12, Other),
+                (21, One),
+                (24, Few),
+            ],
+        ),
+        ("bs", &[(1, One), (2, Few), (5, Other)]),
+        ("hr", &[(1, One), (2, Few), (5, Other)]),
         (
             "pl",
             &[
@@ -117,20 +190,25 @@ fn cardinal_plural_rules_cover_integer_language_families() {
         ("cs", &[(1, One), (4, Few), (5, Other), (24, Other)]),
         ("sk", &[(1, One), (3, Few), (5, Other)]),
         ("zh-Hans-CN", &[(0, Other), (1, Other), (99, Other)]),
-        ("ja", &[(1, Other)]),
-        ("ko", &[(1, Other)]),
+        ("yue-Hant-HK", &[(0, Other), (1, Other), (1_000_000, Other)]),
+        ("ja", &[(0, Other), (1, Other), (2, Other)]),
+        ("ko", &[(0, Other), (1, Other), (2, Other)]),
         ("th", &[(1, Other)]),
         ("vi", &[(1, Other)]),
     ] {
         let locale = locale(tag);
-        for &(count, expected) in cases {
-            assert_eq!(
-                PluralCategory::select(&locale, count),
-                expected,
-                "{tag}, {count}"
-            );
+        for &(magnitude, expected) in cases {
+            for count in [magnitude, -magnitude] {
+                assert_eq!(
+                    PluralCategory::select(&locale, count),
+                    expected,
+                    "{tag}, {count}"
+                );
+            }
         }
     }
+    assert_eq!(PluralCategory::select(&locale("ru"), i64::MIN), Many);
+    assert_eq!(PluralCategory::select(&locale("sr"), i64::MIN), Other);
 }
 
 #[test]
@@ -220,6 +298,53 @@ fn interpolation_escapes_braces_and_copies_arguments_once() {
 }
 
 #[test]
+fn interpolation_bounds_expanded_output_at_utf8_boundaries() {
+    let limit = MAX_FORMATTED_OUTPUT_BYTES;
+    let literal = "a".repeat(limit + 1);
+    let mut loc = Localization::default();
+    loc.register_catalog(catalog(
+        "en",
+        &[],
+        &[
+            ("repeat", text("{{}}{x}{x}")),
+            ("single", text("{x}")),
+            ("literal", text(&literal)),
+            ("escaped", text(&format!("{{{{}}}}{literal}"))),
+            (
+                "plural",
+                LocEntry::Plural([(PluralCategory::Other, "{count} {x}{x}".to_owned())].into()),
+            ),
+        ],
+    ));
+    let argument = "🦀".repeat(limit / 8 + 1);
+    let expanded = format!("{{}}{argument}{argument}");
+    let too_large = Err(FormatError::OutputTooLarge { limit });
+    assert_eq!(loc.tr_args("repeat", &[("x", &argument)]), too_large);
+    assert_eq!(loc.tr_plural("plural", 2, &[("x", &argument)]), too_large);
+    let lossy = loc.tr_args_lossy("repeat", &[("x", LocArg::Str(&argument))]);
+    assert_eq!(lossy, expanded[..expanded.floor_char_boundary(limit)]);
+    assert!(lossy.len() < limit);
+    assert_eq!(
+        loc.tr_args("single", &[("x", &literal[..limit])])
+            .unwrap()
+            .len(),
+        limit
+    );
+    assert_eq!(loc.tr_args("literal", &[]), too_large);
+    assert_eq!(loc.tr_args_lossy("literal", &[]), literal[..limit]);
+    assert_eq!(loc.tr("escaped"), format!("{{}}{literal}"));
+
+    let missing = "界".repeat(limit / 3 + 1);
+    let marker = format!("[missing:{missing}]");
+    assert_eq!(loc.tr_args(&missing, &[]), too_large);
+    assert_eq!(loc.tr_plural(&missing, 1, &[]), too_large);
+    assert_eq!(
+        loc.tr_args_lossy(&missing, &[]),
+        marker[..marker.floor_char_boundary(limit)]
+    );
+}
+
+#[test]
 fn audit_checks_direct_coverage_and_plural_placeholders() {
     let mut loc = Localization::default();
     loc.register_catalog(catalog(
@@ -257,11 +382,12 @@ fn audit_checks_direct_coverage_and_plural_placeholders() {
     let french = &report.locales[&locale("fr")];
     assert_eq!(french.missing_keys, ["missing"]);
     assert_eq!(french.extra_keys, ["extra"]);
-    assert!(french.missing_plural_other.is_empty());
     assert_eq!(french.placeholder_mismatches.len(), 2);
     let score = &french.placeholder_mismatches[0];
     assert_eq!(score.key, "score");
     assert_eq!(score.category, Some(PluralCategory::One));
+    assert_eq!(score.reference_category, Some(PluralCategory::Other));
+    assert_eq!(score.representative_count, Some(0));
     assert_eq!(score.expected, BTreeSet::from(["count".to_owned()]));
     assert_eq!(score.actual, BTreeSet::from(["value".to_owned()]));
     let welcome = &french.placeholder_mismatches[1];
@@ -270,11 +396,51 @@ fn audit_checks_direct_coverage_and_plural_placeholders() {
     assert!(!loc.audit(&locale("ja")).reference_found);
 }
 
+#[test]
+fn audit_compares_plural_forms_reached_by_the_same_count() {
+    use PluralCategory::{Many, One, Other};
+
+    let mut loc = Localization::default();
+    let forms = [(One, "{single}".to_owned()), (Other, "{items}".to_owned())];
+    loc.register_catalog(catalog(
+        "en",
+        &[],
+        &[("items", LocEntry::Plural(forms.clone().into()))],
+    ));
+    let mut french_forms = std::collections::BTreeMap::from(forms);
+    french_forms.insert(Many, "{millions}".to_owned());
+    loc.register_catalog(catalog(
+        "fr",
+        &[],
+        &[("items", LocEntry::Plural(french_forms))],
+    ));
+
+    let report = loc.audit(&locale("en"));
+    assert!(
+        report.locales[&locale("en")]
+            .placeholder_mismatches
+            .is_empty()
+    );
+    let mismatches = &report.locales[&locale("fr")].placeholder_mismatches;
+    assert_eq!(mismatches.len(), 2);
+    let zero = &mismatches[0];
+    assert_eq!(zero.key, "items");
+    assert_eq!(zero.representative_count, Some(0));
+    assert_eq!(zero.reference_category, Some(Other));
+    assert_eq!(zero.category, Some(One));
+    assert_eq!(zero.expected, BTreeSet::from(["items".to_owned()]));
+    assert_eq!(zero.actual, BTreeSet::from(["single".to_owned()]));
+    let million = &mismatches[1];
+    assert_eq!(million.representative_count, Some(1_000_000));
+    assert_eq!(million.reference_category, Some(Other));
+    assert_eq!(million.category, Some(Many));
+}
+
 #[cfg(feature = "authoring")]
 mod authoring {
     use nara_scene::loc::{
         LocalizationCatalogError, LocalizationCatalogSource, LocalizationSourceError,
-        MAX_LOCALIZATION_SOURCE_BYTES,
+        MAX_LOCALIZATION_SOURCE_BYTES, MissingPluralOther, audit_source_catalogs,
     };
 
     const SOURCE: &str = r#"(
@@ -343,6 +509,44 @@ mod authoring {
             parse(&" ".repeat(MAX_LOCALIZATION_SOURCE_BYTES + 1)),
             Err(LocalizationSourceError::SourceTooLarge)
         ));
+    }
+
+    #[test]
+    fn source_audit_collects_all_missing_other_forms_before_validation() {
+        let french = r#"(version: 1, locale: "FR-fr", entries: {
+            "z": Plural({One: "{count} point"}),
+            "ok": Plural({Other: "{count} points"}),
+            "text": Text("Bonjour"),
+            "a": Plural({}),
+        })"#;
+        let japanese = r#"(version: 1, locale: "ja", entries: {
+            "count": Plural({One: "{count}"}),
+        })"#;
+        let missing = audit_source_catalogs([SOURCE, french, japanese]).unwrap();
+        assert_eq!(
+            missing,
+            [
+                MissingPluralOther {
+                    source_index: 1,
+                    locale: super::locale("fr-FR"),
+                    key: "a".into()
+                },
+                MissingPluralOther {
+                    source_index: 1,
+                    locale: super::locale("fr-FR"),
+                    key: "z".into()
+                },
+                MissingPluralOther {
+                    source_index: 2,
+                    locale: super::locale("ja"),
+                    key: "count".into()
+                },
+            ]
+        );
+        assert!(
+            matches!(LocalizationCatalogSource::from_ron(french), Err(LocalizationSourceError::Catalog(LocalizationCatalogError::MissingOther { key })) if key == "a")
+        );
+        assert!(audit_source_catalogs([SOURCE]).unwrap().is_empty());
     }
 
     #[cfg(feature = "cooked")]
@@ -438,7 +642,7 @@ fn nloc_checks_version_counts_order_and_exact_consumption() {
     ));
 }
 
-#[cfg(all(feature = "runtime", feature = "authoring"))]
+#[cfg(feature = "runtime")]
 #[test]
 fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
     use std::time::Duration;
@@ -466,8 +670,10 @@ fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, LocalizationPlugin)).unwrap();
     app.set_asset_source(source(
-        RuntimeAssetMode::Source,
-        br#"(version:1, locale:"fr", entries:{"hello":Text("Bonjour")})"#.to_vec(),
+        RuntimeAssetMode::Cooked,
+        catalog("fr", &[], &[("hello", text("Bonjour"))])
+            .encode_cooked()
+            .unwrap(),
     ))
     .unwrap();
     let world = app.world_mut().unwrap();
@@ -540,4 +746,104 @@ fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
     let mut loc = app.world_mut().unwrap().resource_mut::<Localization>();
     assert!(loc.unmount(handle));
     assert_eq!(loc.tr("hello"), "Hello");
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn standalone_locale_switches_do_not_queue_messages() {
+    use std::time::Duration;
+
+    use bevy_ecs::message::{MessageCursor, Messages};
+    use nara_app::App;
+    use nara_asset::AssetPlugin;
+    use nara_scene::loc::{LocaleChanged, LocalizationPlugin};
+
+    let mut loc = Localization::default();
+    for _ in 0..4096 {
+        assert!(loc.set_locale(locale("fr")));
+        assert!(loc.set_locale(locale("en")));
+    }
+    assert_eq!(loc.revision(), 8192);
+    assert_eq!(loc.active_locale(), &locale("en"));
+
+    let mut app = App::new();
+    app.insert_resource(loc).unwrap();
+    app.add_plugins((AssetPlugin, LocalizationPlugin)).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut cursor = MessageCursor::<LocaleChanged>::default();
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<LocaleChanged>>())
+            .count(),
+        0
+    );
+    let mut loc = app.world_mut().unwrap().resource_mut::<Localization>();
+    assert!(loc.set_locale(locale("fr")));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<LocaleChanged>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [LocaleChanged {
+            previous_locale: locale("en"),
+            locale: locale("fr"),
+            revision: 8193,
+        }]
+    );
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn runtime_localization_source_mode_respects_authoring_feature() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        load_asset_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_core::AssetId;
+    use nara_scene::loc::LocalizationPlugin;
+
+    let id: AssetId = "10000000-0000-0000-0000-000000000024".parse().unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(id),
+            br#"(version:1, locale:"fr", entries:{"hello":Text("Bonjour")})"#.to_vec(),
+        )
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, LocalizationPlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Source,
+        files,
+        [(id, NpakEntryKind::LocalizationCatalog)],
+    ))
+    .unwrap();
+    let result = load_asset_sync::<LocalizationCatalog>(app.world_mut().unwrap(), id);
+    #[cfg(feature = "authoring")]
+    {
+        let handle = result.unwrap();
+        let assets = app
+            .world()
+            .resource::<nara_asset::Assets<LocalizationCatalog>>();
+        assert_eq!(
+            assets.get(handle).unwrap().get("hello"),
+            Some(&text("Bonjour"))
+        );
+    }
+    #[cfg(not(feature = "authoring"))]
+    {
+        use nara_asset::AssetLoadError;
+        use nara_scene::loc::LocalizationCatalogLoaderError;
+
+        let Err(AssetLoadError::Decode { source, .. }) = result else {
+            panic!("expected a loader decode error");
+        };
+        assert!(matches!(
+            source.downcast_ref::<LocalizationCatalogLoaderError>(),
+            Some(LocalizationCatalogLoaderError::SourceDisabled)
+        ));
+    }
 }

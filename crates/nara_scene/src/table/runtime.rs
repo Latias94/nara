@@ -69,7 +69,7 @@ pub struct DataTableReloaded {
 
 /// Discovers resident tables by their ID and retains the last accepted revision of each handle.
 /// The first resident handle for an ID stays selected until removal. If multiple handles first
-/// become resident together, the lowest ID wins. Table IDs are stable for a resident handle.
+/// become resident together, the lowest ID wins. Table IDs are stable within a slot generation.
 #[derive(Default, Resource)]
 pub struct DataTableRegistry {
     tables: BTreeMap<String, Registration>,
@@ -157,6 +157,9 @@ impl DataTableRegistry {
                 return false;
             };
             let revision = assets.slot_revision(entry.handle);
+            if !entry.observed.same_generation(&revision) {
+                return false;
+            }
             if revision != entry.observed {
                 entry.observed = revision;
                 match entry.accept(table_id, candidate) {

@@ -1,8 +1,13 @@
 use std::{borrow::Borrow, collections::BTreeMap};
 
-use nara_reflect::{ComponentValueKind, ComponentValueShape, SchemaValue};
+use nara_reflect::{ComponentValue, ComponentValueKind, ComponentValueShape, SchemaValue};
 
 use super::{DataTableAsset, DataTableError, TableFieldType, TableKey, TableKeyRef, TableRowRef};
+
+/// Maximum aggregate UTF-8 bytes in expanded reflected rows, including field names.
+pub const MAX_TYPED_TABLE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum aggregate list elements in expanded reflected rows.
+pub const MAX_TYPED_TABLE_EXPANDED_ELEMENTS: usize = 524_288;
 
 /// Decodes a borrowed row into a game type. `SchemaValue` records implement this automatically.
 pub trait TableRow: Sized {
@@ -37,6 +42,24 @@ impl<T: SchemaValue> TableRow for T {
                     "column '{}' is incompatible with the row field",
                     column.name
                 )));
+            }
+            if let Some(default) = &column.default {
+                member.shape.validate_value(default).map_err(|source| {
+                    DataTableError::InvalidValue {
+                        row_index: None,
+                        column: column.name.clone(),
+                        source: source.into(),
+                    }
+                })?;
+                if let ComponentValue::String(text) = default
+                    && !member.choices.is_empty()
+                    && !member.choices.contains(text)
+                {
+                    return Err(DataTableError::TypedSchema(format!(
+                        "column '{}' has a default outside the row field's declared choices",
+                        column.name
+                    )));
+                }
             }
             if !(column.required
                 || column.name == table.primary_key().name
@@ -105,6 +128,76 @@ fn compatible(expected: &ComponentValueShape, declared: &ComponentValueShape) ->
     }
 }
 
+struct ExpandedRowBudget {
+    bytes: usize,
+    elements: usize,
+}
+
+impl ExpandedRowBudget {
+    fn charge_bytes(&mut self, len: usize, copies: usize) -> Result<(), DataTableError> {
+        self.bytes = len
+            .checked_mul(copies)
+            .and_then(|cost| self.bytes.checked_sub(cost))
+            .ok_or(DataTableError::Limit("typed table expanded bytes"))?;
+        Ok(())
+    }
+
+    fn charge_value(
+        &mut self,
+        value: &ComponentValue,
+        copies: usize,
+    ) -> Result<(), DataTableError> {
+        match value {
+            ComponentValue::String(text) => self.charge_bytes(text.len(), copies)?,
+            ComponentValue::List(values) => {
+                self.elements = values
+                    .len()
+                    .checked_mul(copies)
+                    .and_then(|cost| self.elements.checked_sub(cost))
+                    .ok_or(DataTableError::Limit("typed table expanded elements"))?;
+                for value in values {
+                    self.charge_value(value, copies)?;
+                }
+            }
+            ComponentValue::Map(fields) => {
+                for (name, value) in fields {
+                    self.charge_bytes(name.len(), copies)?;
+                    self.charge_value(value, copies)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn check_expanded_rows(table: &DataTableAsset) -> Result<(), DataTableError> {
+    let mut budget = ExpandedRowBudget {
+        bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
+        elements: MAX_TYPED_TABLE_EXPANDED_ELEMENTS,
+    };
+    // Charge inherited defaults in one pass per column, without materializing any row.
+    for (index, column) in table.columns().iter().enumerate() {
+        let mut absent = 0;
+        for row in &table.0.rows {
+            if matches!(row[index], ComponentValue::Null) {
+                absent += 1;
+            } else {
+                budget.charge_value(&row[index], 1)?;
+            }
+        }
+        let mut present = table.len() - absent;
+        if let Some(default) = &column.default
+            && absent != 0
+        {
+            budget.charge_value(default, absent)?;
+            present += absent;
+        }
+        budget.charge_bytes(column.name.len(), present)?;
+    }
+    Ok(())
+}
+
 /// Converts an NTBL primary key to the key type used by a typed table.
 pub trait TableKeyType: Ord {
     fn accepts(kind: TableFieldType) -> bool;
@@ -166,11 +259,13 @@ pub struct TypedDataTable<K, R> {
 }
 
 impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
+    /// Checks the expanded row budgets before decoding any owned row.
     pub fn decode(table: &DataTableAsset) -> Result<Self, DataTableError> {
         let kind = table.primary_key().kind;
         if !K::accepts(kind) {
             return Err(DataTableError::TypedKeyType(kind));
         }
+        check_expanded_rows(table)?;
         R::validate_schema(table)?;
         let mut rows = BTreeMap::new();
         for row in table.iter() {

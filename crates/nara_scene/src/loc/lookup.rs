@@ -6,8 +6,8 @@ use std::{
 #[cfg(feature = "runtime")]
 use super::runtime::{CatalogMounts, LocaleChanged};
 use super::{
-    FormatError, LocArg, LocEntry, LocaleId, LocalizationCatalog, PluralCategory,
-    locale::parent_tag, template,
+    FormatError, LocArg, LocEntry, LocaleId, LocalizationCatalog, MAX_FORMATTED_OUTPUT_BYTES,
+    PluralCategory, locale::parent_tag, template,
 };
 
 /// Locale selection and lookup for headless games and ECS apps.
@@ -60,18 +60,20 @@ impl Localization {
         &self.default_fallback
     }
 
-    /// Changes the locale immediately and queues a message for the plugin's next update.
+    /// Changes the locale immediately. When installed by the plugin, queues a change message.
     pub fn set_locale(&mut self, locale: LocaleId) -> bool {
         if locale == self.active_locale {
             return false;
         }
         self.bump_revision();
         #[cfg(feature = "runtime")]
-        self.mounts.locale_changes.push(LocaleChanged {
-            previous_locale: self.active_locale.clone(),
-            locale: locale.clone(),
-            revision: self.revision,
-        });
+        if self.mounts.emit_locale_changes {
+            self.mounts.locale_changes.push(LocaleChanged {
+                previous_locale: self.active_locale.clone(),
+                locale: locale.clone(),
+                revision: self.revision,
+            });
+        }
         self.active_locale = locale;
         true
     }
@@ -137,24 +139,26 @@ impl Localization {
     }
 
     /// Interpolates named string arguments. Missing keys produce the same marker as [`Self::tr`].
+    /// Output exceeding [`MAX_FORMATTED_OUTPUT_BYTES`] returns [`FormatError::OutputTooLarge`].
     pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> Result<String, FormatError> {
         let text = self
             .resolve(key)
             .and_then(|(_, value)| value.template(PluralCategory::Other));
         text.map_or_else(
-            || Ok(missing_key(key)),
+            || template::render_missing_key(key, false),
             |text| template::render(text, |name| string_arg(args, name), false),
         )
     }
 
     /// Formats strings and integers while keeping placeholders for missing arguments visible.
+    /// Returns a prefix at a UTF-8 boundary when output exceeds [`MAX_FORMATTED_OUTPUT_BYTES`].
     #[must_use]
     pub fn tr_args_lossy(&self, key: &str, args: &[(&str, LocArg<'_>)]) -> String {
         let Some(text) = self
             .resolve(key)
             .and_then(|(_, value)| value.template(PluralCategory::Other))
         else {
-            return missing_key(key);
+            return template::render_missing_key(key, true).unwrap_or_default();
         };
         template::render(
             text,
@@ -165,11 +169,12 @@ impl Localization {
             },
             true,
         )
-        .unwrap_or_else(|_| text.to_owned())
+        .unwrap_or_else(|_| text[..text.floor_char_boundary(MAX_FORMATTED_OUTPUT_BYTES)].to_owned())
     }
 
     /// Selects the plural form in the locale that supplied the translation.
     /// The explicit `count` argument can override the text shown for `{count}`.
+    /// Output exceeding [`MAX_FORMATTED_OUTPUT_BYTES`] returns [`FormatError::OutputTooLarge`].
     pub fn tr_plural(
         &self,
         key: &str,
@@ -177,10 +182,10 @@ impl Localization {
         args: &[(&str, &str)],
     ) -> Result<String, FormatError> {
         let Some((locale, value)) = self.resolve(key) else {
-            return Ok(missing_key(key));
+            return template::render_missing_key(key, false);
         };
         let Some(text) = value.template(PluralCategory::select(locale, count)) else {
-            return Ok(missing_key(key));
+            return template::render_missing_key(key, false);
         };
         template::render(
             text,
@@ -236,13 +241,17 @@ pub struct LocaleAudit {
     pub missing_keys: Vec<String>,
     pub extra_keys: Vec<String>,
     pub placeholder_mismatches: Vec<PlaceholderMismatch>,
-    pub missing_plural_other: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaceholderMismatch {
     pub key: String,
+    /// The target form used after falling back to `Other`, or `None` for plain text.
     pub category: Option<PluralCategory>,
+    /// The reference form used for the same count, or `None` for plain text.
+    pub reference_category: Option<PluralCategory>,
+    /// A nonnegative integer that selects this pair of forms, if either entry is plural.
+    pub representative_count: Option<i64>,
     pub expected: BTreeSet<String>,
     pub actual: BTreeSet<String>,
 }
@@ -252,49 +261,66 @@ fn audit_catalog(
     reference: Option<&LocalizationCatalog>,
 ) -> LocaleAudit {
     let mut audit = LocaleAudit::default();
-    if let Some(reference) = reference {
-        audit.missing_keys.extend(
-            reference
-                .keys()
-                .filter(|key| catalog.get(key).is_none())
-                .map(str::to_owned),
-        );
-    }
+    let Some(reference) = reference else {
+        return audit;
+    };
+    audit.missing_keys.extend(
+        reference
+            .keys()
+            .filter(|key| catalog.get(key).is_none())
+            .map(str::to_owned),
+    );
+    let pairs = reachable_plural_pairs(reference.locale(), catalog.locale());
     for (key, value) in catalog.entries() {
-        if let LocEntry::Plural(forms) = value
-            && !forms.contains_key(&PluralCategory::Other)
-        {
-            audit.missing_plural_other.push(key.clone());
-        }
-        let Some(reference) = reference else { continue };
         let Some(expected) = reference.get(key) else {
             audit.extra_keys.push(key.clone());
             continue;
         };
-        let mut compare = |category: Option<PluralCategory>, text: &str| {
-            let Some(reference_text) = expected.template(category.unwrap_or(PluralCategory::Other))
+        let mut compared = BTreeSet::new();
+        for &(count, reference_category, target_category) in &pairs {
+            let Some((reference_category, reference_text)) =
+                expected.template_form(reference_category)
             else {
-                return;
+                continue;
             };
+            let Some((category, text)) = value.template_form(target_category) else {
+                continue;
+            };
+            if !compared.insert((reference_category, category)) {
+                continue;
+            }
             let expected = template::placeholders(reference_text);
             let actual = template::placeholders(text);
             if expected != actual {
                 audit.placeholder_mismatches.push(PlaceholderMismatch {
                     key: key.clone(),
                     category,
+                    reference_category,
+                    representative_count: (reference_category.is_some() || category.is_some())
+                        .then_some(count),
                     expected: expected.into_iter().map(str::to_owned).collect(),
                     actual: actual.into_iter().map(str::to_owned).collect(),
                 });
             }
-        };
-        match value {
-            LocEntry::Text(text) => compare(None, text),
-            LocEntry::Plural(forms) => {
-                for (&category, text) in forms {
-                    compare(Some(category), text);
-                }
-            }
         }
     }
     audit
+}
+
+fn reachable_plural_pairs(
+    reference: &LocaleId,
+    target: &LocaleId,
+) -> Vec<(i64, PluralCategory, PluralCategory)> {
+    let mut seen = BTreeSet::new();
+    // The integer families distinguish small counts, residues modulo 100, and nonzero
+    // multiples of one million. Negative counts use the same categories as positive counts.
+    (0..200)
+        .chain(std::iter::once(1_000_000))
+        .filter_map(|count| {
+            let expected = PluralCategory::select(reference, count);
+            let actual = PluralCategory::select(target, count);
+            seen.insert((expected, actual))
+                .then_some((count, expected, actual))
+        })
+        .collect()
 }

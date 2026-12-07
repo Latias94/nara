@@ -1,12 +1,16 @@
-#![cfg(feature = "authoring")]
+#![cfg(any(feature = "authoring", feature = "cooked"))]
 
-use nara_reflect::{ComponentValue, SchemaValue};
+#[cfg(feature = "authoring")]
+use nara_reflect::ComponentValue;
+use nara_reflect::SchemaValue;
+use nara_scene::table::{DataTableAsset, DataTableError, TableRow, TableRowRef, TypedDataTable};
+#[cfg(feature = "authoring")]
 use nara_scene::table::{
-    DataTableAsset, DataTableError, DataTableSource, DataTableSourceError,
-    MAX_DATA_TABLE_SOURCE_BYTES, TableFieldType, TableKey, TableKeyRef, TableRow, TableRowRef,
-    TypedDataTable,
+    DataTableSource, DataTableSourceError, MAX_DATA_TABLE_SOURCE_BYTES, TableFieldType, TableKey,
+    TableKeyRef,
 };
 
+#[cfg(any(feature = "authoring", feature = "runtime"))]
 const COLUMNS: &str = r#"
     (name: "id", kind: String),
     (name: "cost", kind: I64, required: true),
@@ -14,18 +18,21 @@ const COLUMNS: &str = r#"
     (name: "description", kind: String),
 "#;
 
+#[cfg(any(feature = "authoring", feature = "runtime"))]
 fn document(columns: &str, rows: &str) -> String {
     format!(
         r#"(version: 1, table_id: "inventory", primary_key: "id", columns: [{columns}], rows: [{rows}])"#
     )
 }
 
+#[cfg(feature = "authoring")]
 fn parse(columns: &str, rows: &str) -> DataTableAsset {
     DataTableSource::from_ron(&document(columns, rows))
         .unwrap()
         .into_table()
 }
 
+#[cfg(feature = "authoring")]
 fn invalid(columns: &str, rows: &str) -> DataTableError {
     match DataTableSource::from_ron(&document(columns, rows)).unwrap_err() {
         DataTableSourceError::Table(error) => error,
@@ -33,6 +40,7 @@ fn invalid(columns: &str, rows: &str) -> DataTableError {
     }
 }
 
+#[cfg(feature = "authoring")]
 #[test]
 fn strict_validation_reports_authored_rows_and_declared_types() {
     let duplicate = invalid(
@@ -141,6 +149,7 @@ fn strict_validation_reports_authored_rows_and_declared_types() {
     ));
 }
 
+#[cfg(feature = "authoring")]
 #[test]
 fn primary_and_secondary_queries_use_homogeneous_keys_and_schema_defaults() {
     let table = parse(
@@ -240,15 +249,18 @@ struct InventoryRow {
     description: Option<String>,
 }
 
+#[cfg(any(feature = "authoring", feature = "runtime"))]
 #[derive(Debug, PartialEq)]
 struct Cost(i64);
 
+#[cfg(any(feature = "authoring", feature = "runtime"))]
 impl TableRow for Cost {
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
         Ok(Self(row.decode("cost")?))
     }
 }
 
+#[cfg(feature = "authoring")]
 #[test]
 fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
     let rows = r#"{"id": String("sword"), "cost": I64(8), "description": String("sharp")}"#;
@@ -299,7 +311,7 @@ fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
     assert_eq!(typed.get("axe").unwrap().cost, 32);
 }
 
-#[cfg(feature = "cooked")]
+#[cfg(all(feature = "cooked", feature = "authoring"))]
 mod cooked {
     use nara_asset::AssetProductRef;
     use nara_core::{AssetId, Color, Vec2, Vec3, Vec4};
@@ -540,6 +552,224 @@ mod cooked {
     }
 }
 
+#[cfg(feature = "cooked")]
+mod fixtures {
+    use super::*;
+    use nara_scene::table::{MAX_TYPED_TABLE_EXPANDED_BYTES, MAX_TYPED_TABLE_EXPANDED_ELEMENTS};
+
+    fn text(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend(u32::try_from(value.len()).unwrap().to_le_bytes());
+        bytes.extend(value.as_bytes());
+    }
+
+    fn column(schema: &mut Vec<u8>, name: &str, kind: u8, flags: u8) {
+        text(schema, name);
+        schema.extend([kind, flags]);
+    }
+
+    // Build canonical NTBL v1 fixtures independently of RON and the authoring encoder.
+    fn ntbl(table_id: &str, schema: &[u8], row_count: u32, rows: &[u8]) -> Vec<u8> {
+        let mut bytes = b"NTBL\x01\x00".to_vec();
+        text(&mut bytes, table_id);
+        bytes.extend(
+            blake3::Hasher::new()
+                .update(b"nara.data-table.schema.v1\0")
+                .update(schema)
+                .finalize()
+                .as_bytes(),
+        );
+        bytes.extend(schema);
+        bytes.extend(row_count.to_le_bytes());
+        bytes.extend(rows);
+        bytes
+    }
+
+    pub(super) fn inventory(
+        table_id: &str,
+        cost: Option<i64>,
+        cost_default: Option<i64>,
+    ) -> Vec<u8> {
+        let mut schema = Vec::new();
+        schema.extend(0_u32.to_le_bytes());
+        schema.extend(4_u32.to_le_bytes());
+        column(&mut schema, "id", 5, 0); // String
+        column(
+            &mut schema,
+            "cost",
+            1,
+            if cost_default.is_some() { 5 } else { 1 },
+        ); // I64
+        if let Some(value) = cost_default {
+            schema.extend(value.to_le_bytes());
+        }
+        column(&mut schema, "rarity", 2, 6); // Indexed U64 with a default
+        schema.extend(0_u64.to_le_bytes());
+        column(&mut schema, "description", 5, 0);
+        let mut rows = Vec::new();
+        if let Some(value) = cost {
+            rows.push(1);
+            text(&mut rows, "sword");
+            rows.push(1);
+            rows.extend(value.to_le_bytes());
+            rows.extend([0, 0]);
+        }
+        ntbl(table_id, &schema, u32::from(cost.is_some()), &rows)
+    }
+
+    // The remaining rows explicitly override the default with an empty string or list.
+    fn default_payload(kind: u8, default: &[u8], row_count: u32, inherited: u32) -> DataTableAsset {
+        let mut schema = Vec::new();
+        schema.extend(0_u32.to_le_bytes());
+        schema.extend(2_u32.to_le_bytes());
+        column(&mut schema, "id", 2, 0); // U64
+        column(&mut schema, "payload", kind, 4);
+        schema.extend(default);
+        let mut rows = Vec::new();
+        for index in 0..row_count {
+            rows.push(1);
+            rows.extend(u64::from(index).to_le_bytes());
+            if index < inherited {
+                rows.push(0);
+            } else {
+                rows.push(1);
+                rows.extend(0_u32.to_le_bytes());
+            }
+        }
+        DataTableAsset::from_cooked(&ntbl("payload", &schema, row_count, &rows)).unwrap()
+    }
+
+    struct DecodeMustNotRun;
+
+    impl TableRow for DecodeMustNotRun {
+        fn from_row(_row: TableRowRef<'_>) -> Result<Self, DataTableError> {
+            panic!("the expanded budget must be checked before any row is decoded")
+        }
+    }
+
+    #[test]
+    fn typed_expansion_charges_string_defaults_per_inheriting_row() {
+        #[derive(SchemaValue)]
+        struct Payload {
+            id: u64,
+            payload: String,
+        }
+
+        let value = "a".repeat(64 * 1024);
+        let mut default = Vec::new();
+        text(&mut default, &value);
+        let row_count = u32::try_from(MAX_TYPED_TABLE_EXPANDED_BYTES / value.len() + 1)
+            .unwrap()
+            .max(10_000);
+        let amplified = default_payload(5, &default, row_count, row_count);
+        assert!(matches!(
+            TypedDataTable::<u64, DecodeMustNotRun>::decode(&amplified),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+
+        let initial = default_payload(5, &default, 1, 1);
+        let mut typed = TypedDataTable::<u64, Payload>::decode(&initial).unwrap();
+        assert!(matches!(
+            typed.refresh(&amplified),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed.get(&0).unwrap().payload, value);
+
+        let overridden = default_payload(5, &default, row_count, 1);
+        typed.refresh(&overridden).unwrap();
+        assert_eq!(typed.len(), row_count as usize);
+        assert_eq!(typed.get(&0).unwrap().payload, value);
+        assert!(typed.get(&1).unwrap().payload.is_empty());
+
+        let mut list_default = 1_u32.to_le_bytes().to_vec();
+        list_default.extend(default);
+        let strings = default_payload(11, &list_default, row_count, row_count);
+        assert!(matches!(
+            TypedDataTable::<u64, DecodeMustNotRun>::decode(&strings),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+    }
+
+    #[test]
+    fn typed_expansion_charges_list_elements_per_inheriting_row() {
+        #[derive(SchemaValue)]
+        struct Payload {
+            id: u64,
+            payload: Vec<i64>,
+        }
+
+        let count = 1024_u32;
+        let mut default = count.to_le_bytes().to_vec();
+        default.resize(default.len() + count as usize * size_of::<i64>(), 0);
+        let row_count =
+            u32::try_from(MAX_TYPED_TABLE_EXPANDED_ELEMENTS / count as usize + 1).unwrap();
+        let amplified = default_payload(12, &default, row_count, row_count);
+        assert!(matches!(
+            TypedDataTable::<u64, DecodeMustNotRun>::decode(&amplified),
+            Err(DataTableError::Limit("typed table expanded elements"))
+        ));
+        let initial = default_payload(12, &default, 1, 1);
+        let mut typed = TypedDataTable::<u64, Payload>::decode(&initial).unwrap();
+        assert!(matches!(
+            typed.refresh(&amplified),
+            Err(DataTableError::Limit("typed table expanded elements"))
+        ));
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed.get(&0).unwrap().payload.len(), count as usize);
+
+        let overridden = default_payload(12, &default, row_count, row_count - 1);
+        typed.refresh(&overridden).unwrap();
+        assert_eq!(typed.len(), row_count as usize);
+        assert_eq!(typed.get(&0).unwrap().payload.len(), count as usize);
+        assert!(
+            typed
+                .get(&u64::from(row_count - 1))
+                .unwrap()
+                .payload
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn typed_refresh_validates_column_defaults_even_with_no_rows() {
+        let initial = DataTableAsset::from_cooked(&inventory("inventory", Some(8), None)).unwrap();
+        let mut typed = TypedDataTable::<String, InventoryRow>::decode(&initial).unwrap();
+        for row_cost in [None, Some(9)] {
+            let invalid = DataTableAsset::from_cooked(&inventory(
+                "inventory",
+                row_cost,
+                Some(i64::from(i32::MAX) + 1),
+            ))
+            .unwrap();
+            assert!(
+                matches!(typed.refresh(&invalid), Err(DataTableError::InvalidValue { row_index: None, column, .. }) if column == "cost")
+            );
+            assert_eq!(typed.len(), 1);
+            assert_eq!(typed.get("sword").unwrap().cost, 8);
+        }
+
+        #[derive(SchemaValue)]
+        struct BoundedInventoryRow {
+            id: String,
+            #[schema(range = 0..=10)]
+            cost: i32,
+            rarity: u64,
+            description: Option<String>,
+        }
+
+        let invalid = DataTableAsset::from_cooked(&inventory("inventory", None, Some(11))).unwrap();
+        assert!(
+            matches!(TypedDataTable::<String, BoundedInventoryRow>::decode(&invalid), Err(DataTableError::InvalidValue { row_index: None, column, .. }) if column == "cost")
+        );
+
+        let valid =
+            DataTableAsset::from_cooked(&inventory("inventory", None, Some(i64::from(i32::MAX))))
+                .unwrap();
+        typed.refresh(&valid).unwrap();
+        assert!(typed.is_empty());
+    }
+}
+
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
@@ -581,8 +811,8 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
     app.set_asset_source(memory(
-        RuntimeAssetMode::Source,
-        document(COLUMNS, r#"{"id":String("sword"), "cost":I64(4)}"#).into_bytes(),
+        RuntimeAssetMode::Cooked,
+        fixtures::inventory("inventory", Some(4), None),
     ))
     .unwrap();
     let handle = load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), id).unwrap();
@@ -603,14 +833,8 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(read_cost(app.world()), 4);
 
-    let broken = parse(
-        COLUMNS,
-        r#"{"id":String("axe"), "cost":I64(7)}, {"id":String("sword"), "cost":I64(2147483648)}"#,
-    );
-    assert_eq!(
-        write(&mut app, broken.encode_cooked().unwrap()).unwrap(),
-        handle
-    );
+    let broken = fixtures::inventory("inventory", Some(i64::from(i32::MAX) + 1), None);
+    assert_eq!(write(&mut app, broken).unwrap(), handle);
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world();
     let registry = world.resource::<DataTableRegistry>();
@@ -638,11 +862,25 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
         first
     );
 
-    let valid = parse(COLUMNS, r#"{"id":String("sword"), "cost":I64(50)}"#);
-    assert_eq!(
-        write(&mut app, valid.encode_cooked().unwrap()).unwrap(),
-        handle
+    let invalid_default = fixtures::inventory("inventory", None, Some(i64::from(i32::MAX) + 1));
+    assert_eq!(write(&mut app, invalid_default).unwrap(), handle);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let registry = world.resource::<DataTableRegistry>();
+    assert_eq!(read_cost(world), 4);
+    assert_eq!(registry.revision("inventory"), Some(&first));
+    assert!(
+        matches!(registry.last_reload_error("inventory"), Some(DataTableError::InvalidValue { row_index: None, column, .. }) if column == "cost")
     );
+    assert_eq!(
+        cursor
+            .read(world.resource::<Messages<DataTableReloaded>>())
+            .count(),
+        0
+    );
+
+    let valid = fixtures::inventory("inventory", Some(50), None);
+    assert_eq!(write(&mut app, valid).unwrap(), handle);
     assert_eq!(read_cost(app.world()), 4);
     app.update_with_delta(Duration::ZERO).unwrap();
     let world = app.world();
@@ -678,4 +916,150 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
             .count(),
         0
     );
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn runtime_registry_treats_reinserted_handles_as_new_generations() {
+    use std::time::Duration;
+
+    use bevy_ecs::message::{MessageCursor, Messages};
+    use nara_app::App;
+    use nara_asset::{AssetPlugin, Assets, allocate_anonymous_handle};
+    use nara_scene::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+    let handle = allocate_anonymous_handle::<DataTableAsset>().unwrap();
+    let table =
+        DataTableAsset::from_cooked(&fixtures::inventory("inventory", Some(4), None)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<DataTableAsset>>()
+        .insert(handle, table);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+    registry
+        .register_typed::<String, InventoryRow>("inventory")
+        .unwrap();
+    let first = registry.revision("inventory").unwrap().clone();
+    let mut cursor = MessageCursor::<DataTableReloaded>::default();
+
+    let replacement =
+        DataTableAsset::from_cooked(&fixtures::inventory("equipment", Some(7), None)).unwrap();
+    let mut assets = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Assets<DataTableAsset>>();
+    assert!(assets.insert(handle, replacement.clone()).is_some());
+    assert!(first.same_generation(&assets.slot_revision(handle)));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let registry = app.world().resource::<DataTableRegistry>();
+    assert_eq!(registry.handle("inventory"), Some(handle));
+    assert_eq!(registry.handle("equipment"), None);
+    assert!(matches!(
+        registry.last_reload_error("inventory"),
+        Some(DataTableError::TableIdMismatch { .. })
+    ));
+
+    let mut assets = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Assets<DataTableAsset>>();
+    assert!(assets.remove(handle).is_some());
+    assert!(assets.insert(handle, replacement).is_none());
+    let revision = assets.slot_revision(handle);
+    assert!(!first.same_generation(&revision));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let registry = world.resource::<DataTableRegistry>();
+    assert_eq!(registry.handle("inventory"), None);
+    assert!(registry.table("inventory").is_none());
+    assert!(
+        registry
+            .typed::<String, InventoryRow>("inventory")
+            .is_none()
+    );
+    assert!(registry.last_reload_error("inventory").is_none());
+    assert_eq!(registry.handle("equipment"), Some(handle));
+    assert_eq!(registry.revision("equipment"), Some(&revision));
+    assert!(registry.last_reload_error("equipment").is_none());
+    assert_eq!(
+        cursor
+            .read(world.resource::<Messages<DataTableReloaded>>())
+            .count(),
+        0
+    );
+    let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+    registry
+        .register_typed::<String, InventoryRow>("equipment")
+        .unwrap();
+    assert_eq!(
+        registry
+            .typed::<String, InventoryRow>("equipment")
+            .unwrap()
+            .get("sword")
+            .unwrap()
+            .cost,
+        7
+    );
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn runtime_table_source_mode_respects_authoring_feature() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        load_asset_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_core::AssetId;
+    use nara_scene::table::DataTablePlugin;
+
+    let id: AssetId = "20000000-0000-0000-0000-000000000024".parse().unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(id),
+            document(COLUMNS, r#"{"id":String("sword"), "cost":I64(4)}"#).into_bytes(),
+        )
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Source,
+        files,
+        [(id, NpakEntryKind::DataTable)],
+    ))
+    .unwrap();
+    let result = load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), id);
+    #[cfg(feature = "authoring")]
+    {
+        let handle = result.unwrap();
+        let assets = app.world().resource::<nara_asset::Assets<DataTableAsset>>();
+        assert_eq!(
+            assets
+                .get(handle)
+                .unwrap()
+                .get_str("sword")
+                .unwrap()
+                .decode::<i32>("cost")
+                .unwrap(),
+            4
+        );
+    }
+    #[cfg(not(feature = "authoring"))]
+    {
+        use nara_asset::AssetLoadError;
+        use nara_scene::table::DataTableAssetLoaderError;
+
+        let Err(AssetLoadError::Decode { source, .. }) = result else {
+            panic!("expected a loader decode error");
+        };
+        assert!(matches!(
+            source.downcast_ref::<DataTableAssetLoaderError>(),
+            Some(DataTableAssetLoaderError::SourceDisabled)
+        ));
+    }
 }

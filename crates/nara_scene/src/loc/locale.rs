@@ -1,4 +1,9 @@
-use std::{borrow::Borrow, collections::BTreeSet, fmt, str::FromStr};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 const MAX_LOCALE_BYTES: usize = 63;
 
@@ -22,12 +27,12 @@ impl LocaleId {
             return Err(LocaleIdError);
         }
 
-        let mut canonical = tag.to_ascii_lowercase();
-        let mut parts = canonical.split('-').peekable();
+        let lowercase = tag.to_ascii_lowercase();
+        let mut parts = lowercase.split('-').peekable();
         let language = parts.next().ok_or(LocaleIdError)?;
         if language == "x" {
             return if parts.next().is_some() {
-                Ok(Self(canonical))
+                Ok(Self(lowercase))
             } else {
                 Err(LocaleIdError)
             };
@@ -59,7 +64,11 @@ impl LocaleId {
                 (part.len() == 2 && alpha(part))
                     || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
             })
-            .map(|part| offset..offset + part.len());
+            .map(|part| {
+                let start = offset;
+                offset += part.len() + 1;
+                start..offset - 1
+            });
 
         let mut variants = BTreeSet::new();
         while let Some(variant) = parts.next_if(|part| {
@@ -68,25 +77,44 @@ impl LocaleId {
             if !variants.insert(variant) {
                 return Err(LocaleIdError);
             }
+            offset += variant.len() + 1;
         }
 
-        let mut extensions = BTreeSet::new();
+        let base_end = offset - 1;
+        let mut extensions = BTreeMap::new();
+        let mut private_use = None;
         while let Some(singleton) = parts.next() {
+            let start = offset;
             if singleton == "x" {
                 if parts.next().is_none() {
                     return Err(LocaleIdError);
                 }
+                private_use = Some(&lowercase[start..]);
                 break;
             }
-            if singleton.len() != 1
-                || !extensions.insert(singleton)
-                || parts.next_if(|part| part.len() >= 2).is_none()
+            if singleton.len() != 1 {
+                return Err(LocaleIdError);
+            }
+            offset += 2;
+            let first = parts.next_if(|part| part.len() >= 2).ok_or(LocaleIdError)?;
+            offset += first.len() + 1;
+            while let Some(part) = parts.next_if(|part| part.len() >= 2) {
+                offset += part.len() + 1;
+            }
+            if extensions
+                .insert(singleton, &lowercase[start..offset - 1])
+                .is_some()
             {
                 return Err(LocaleIdError);
             }
-            while parts.next_if(|part| part.len() >= 2).is_some() {}
         }
 
+        let mut canonical = String::with_capacity(lowercase.len());
+        canonical.push_str(&lowercase[..base_end]);
+        for block in extensions.into_values().chain(private_use) {
+            canonical.push('-');
+            canonical.push_str(block);
+        }
         if let Some(start) = script {
             canonical[start..start + 1].make_ascii_uppercase();
         }
@@ -178,7 +206,7 @@ impl PluralCategory {
         Self::Other,
     ];
 
-    /// Selects a cardinal form for an integer using the built-in language families.
+    /// Selects a CLDR 48 cardinal form for an integer using the built-in language families.
     /// Negative counts follow the same selection as their absolute magnitude.
     #[must_use]
     pub fn select(locale: &LocaleId, count: i64) -> Self {
@@ -188,12 +216,16 @@ impl PluralCategory {
         let last = n % 10;
         let last_two = n % 100;
         let slavic_few = (2..=4).contains(&last) && !(12..=14).contains(&last_two);
-        match locale.language() {
-            "zh" | "ja" | "ko" | "th" | "vi" | "id" | "ms" | "lo" | "km" | "my" => Other,
-            "fr" | "pt" if n <= 1 => One,
-            "ru" | "uk" | "sr" | "be" => match last {
+        let language = locale.language();
+        match language {
+            "zh" | "yue" | "ja" | "ko" | "th" | "vi" | "id" | "ms" | "lo" | "km" | "my" => Other,
+            "fr" | "es" | "pt" if n != 0 && n.is_multiple_of(1_000_000) => Many,
+            "fr" if n == 0 => One,
+            "pt" if n == 0 && !locale.as_str().split('-').any(|part| part == "PT") => One,
+            "ru" | "uk" | "be" | "sr" | "bs" | "hr" => match last {
                 1 if last_two != 11 => One,
                 _ if slavic_few => Few,
+                _ if matches!(language, "sr" | "bs" | "hr") => Other,
                 _ => Many,
             },
             "pl" => match n {
