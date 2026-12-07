@@ -86,6 +86,10 @@ impl CommitProperty {
         }
     }
 
+    pub(super) fn can_restore(&self) -> bool {
+        self.restore_field.is_some() || self.restore_component.is_some()
+    }
+
     pub(in crate::animation) fn commit(&mut self, world: &mut World) -> bool {
         match self.write.take().expect("each prepared write commits once") {
             CommitWrite::Callback(write) => return write(world),
@@ -123,11 +127,12 @@ impl CommitProperty {
 pub(in crate::animation) fn commit_properties(
     world: &mut World,
     mut writes: Vec<CommitProperty>,
-    is_current: impl Fn(&World) -> bool,
+    is_current: impl Fn(&mut World) -> bool,
 ) -> bool {
     for (index, write) in writes.iter_mut().enumerate() {
         let applied = write.commit(world);
-        if !applied || !is_current(world) {
+        let current = is_current(world);
+        if !applied || !current {
             // Undo applied writes first. Their hooks can touch targets that were never reached.
             let pending = writes.split_off(index + usize::from(applied));
             let mut components = Vec::new();

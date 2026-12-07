@@ -5,7 +5,7 @@ use nara_core::Vec3;
 use nara_ecs::Resource;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
-use crate::{NavMeshAsset, NavMeshError};
+use crate::{NavMeshAsset, NavMeshError, asset::LinkKey};
 
 mod binding;
 mod corridor;
@@ -448,6 +448,25 @@ pub(crate) struct ResolvedLink {
     pub(crate) declaration: LinkDeclaration,
     start: Projection,
     end: Projection,
+}
+
+impl ResolvedLink {
+    pub(crate) fn key(self) -> LinkKey<3> {
+        let link = self.declaration.link;
+        LinkKey::new(
+            [self.start, self.end].map(|anchor| (anchor.triangle, anchor.position.to_array())),
+            link.bidirectional,
+            link.cost_multiplier,
+            link.area,
+            link.tag,
+        )
+    }
+
+    pub(crate) fn incident_faces(self) -> impl Iterator<Item = u32> + Clone {
+        let start = self.start.triangle;
+        let end = self.end.triangle;
+        std::iter::once(start).chain((start != end).then_some(end))
+    }
 }
 
 #[derive(Debug)]

@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use glam::DVec3;
 
+use crate::asset::LinkBudget;
+
 use super::{
     ArrivalId, DirectedLink, NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d,
     OffMeshLinkId, Projection, ResolvedLink, SearchQueue, SurfaceQuery,
@@ -11,6 +13,7 @@ use super::{
 pub(super) struct OffMeshLinks {
     outgoing: HashMap<u32, Vec<DirectedLink>>,
     entries: HashMap<OffMeshLinkId, ResolvedLink>,
+    budget: LinkBudget<3>,
 }
 
 fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
@@ -23,6 +26,7 @@ fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
 impl OffMeshLinks {
     pub(super) fn add_link(&mut self, link: ResolvedLink) -> Result<OffMeshLinkId, NavQueryError> {
         let id = OffMeshLinkId::allocate()?;
+        self.budget.insert(link.key(), link.incident_faces())?;
         self.entries.insert(id, link);
         self.outgoing
             .entry(link.start.triangle)
@@ -38,10 +42,11 @@ impl OffMeshLinks {
     }
 
     pub(super) fn remove_link(&mut self, id: OffMeshLinkId) -> bool {
-        let Some(ResolvedLink { start, end, .. }) = self.entries.remove(&id) else {
+        let Some(link) = self.entries.remove(&id) else {
             return false;
         };
-        for triangle in [start.triangle, end.triangle] {
+        self.budget.remove(link.key(), link.incident_faces());
+        for triangle in link.incident_faces() {
             if let Some(links) = self.outgoing.get_mut(&triangle) {
                 links.retain(|key| key.id != id);
                 if links.is_empty() {

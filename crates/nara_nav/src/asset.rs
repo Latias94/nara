@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -14,11 +14,13 @@ use crate::query::{
 mod cooked;
 mod two_d;
 
-pub(crate) use two_d::ResolvedLink2d;
+pub use cooked::{NavMeshDimension, validate_cooked_nav_mesh};
+pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
 pub(crate) const MAX_ROWS: usize = 1 << 18;
 pub(crate) const MAX_COORDINATE: f32 = 1e8;
+pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 
 /// A walkable triangle surface in scene units. Full XYZ vertex identity keeps overlapping
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
@@ -57,6 +59,8 @@ pub enum NavMeshError {
     InvalidCooked,
     #[error("unsupported NNAV version {0}")]
     UnsupportedVersion(u32),
+    #[error("unsupported NNAV dimension {0}")]
+    UnsupportedDimension(u32),
     #[error("NNAV dimension {actual} does not match expected dimension {expected}")]
     DimensionMismatch { expected: u32, actual: u32 },
     #[error("navigation needs 3..={MAX_ROWS} vertices and 1..={MAX_ROWS} triangles")]
@@ -75,6 +79,12 @@ pub enum NavMeshError {
     InvalidAreaCost(NavAreaId),
     #[error("navigation supports at most {MAX_ROWS} off-mesh links")]
     TooManyLinks,
+    #[error("navigation off-mesh link {0} duplicates a resolved crossing")]
+    DuplicateLink(usize),
+    #[error(
+        "navigation triangle {0} supports at most {MAX_LINKS_PER_FACE} incident off-mesh links"
+    )]
+    LinkDegree(u32),
     #[error("navigation off-mesh link {index}: {source}")]
     InvalidLink {
         index: usize,
@@ -140,14 +150,20 @@ impl NavMeshAsset {
             &area_costs,
             links.len(),
         )?;
+        let mut budget = LinkBudget::default();
         let links = links
             .into_iter()
             .enumerate()
             .map(|(index, link)| {
-                link.link
+                let link = link
+                    .link
                     .validate()
                     .and_then(|()| link.resolve(self.surface_index()))
-                    .map_err(|source| NavMeshError::InvalidLink { index, source })
+                    .map_err(|err| link_error(index, err))?;
+                budget
+                    .insert(link.key(), link.incident_faces())
+                    .map_err(|err| link_error(index, err))?;
+                Ok::<_, NavMeshError>(link)
             })
             .collect::<Result<Arc<_>, _>>()?;
         self.triangle_areas = triangle_areas.into();
@@ -216,6 +232,93 @@ impl NavMeshAsset {
 
     pub(crate) fn edge(&self, id: usize) -> [u32; 2] {
         directed_edge(self.triangles[id / 3], id % 3)
+    }
+}
+
+fn link_error(index: usize, source: NavQueryError) -> NavMeshError {
+    match source {
+        NavQueryError::DuplicateLink => NavMeshError::DuplicateLink(index),
+        NavQueryError::LinkDegree(triangle) => NavMeshError::LinkDegree(triangle),
+        _ => NavMeshError::InvalidLink { index, source },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LinkKey<const AXES: usize> {
+    anchors: [(u32, [u64; AXES]); 2],
+    bidirectional: bool,
+    cost: u32,
+    area: NavAreaId,
+    tag: u32,
+}
+
+impl<const AXES: usize> LinkKey<AXES> {
+    pub(crate) fn new(
+        anchors: [(u32, [f64; AXES]); 2],
+        bidirectional: bool,
+        cost: f32,
+        area: NavAreaId,
+        tag: u32,
+    ) -> Self {
+        let mut anchors = anchors.map(|(face, point)| {
+            (
+                face,
+                point.map(|value| if value == 0.0 { 0 } else { value.to_bits() }),
+            )
+        });
+        if bidirectional {
+            anchors.sort_unstable();
+        }
+        Self {
+            anchors,
+            bidirectional,
+            cost: cost.to_bits(),
+            area,
+            tag,
+        }
+    }
+}
+
+/// Counts each declaration once on every incident face, including inbound-only faces.
+#[derive(Debug, Default)]
+pub(crate) struct LinkBudget<const AXES: usize> {
+    keys: HashSet<LinkKey<AXES>>,
+    degree: HashMap<u32, usize>,
+}
+
+impl<const AXES: usize> LinkBudget<AXES> {
+    pub(crate) fn insert(
+        &mut self,
+        key: LinkKey<AXES>,
+        faces: impl Iterator<Item = u32> + Clone,
+    ) -> Result<(), NavQueryError> {
+        if self.keys.contains(&key) {
+            return Err(NavQueryError::DuplicateLink);
+        }
+        if let Some(face) = faces
+            .clone()
+            .find(|face| self.degree.get(face) == Some(&MAX_LINKS_PER_FACE))
+        {
+            return Err(NavQueryError::LinkDegree(face));
+        }
+        self.keys.insert(key);
+        for face in faces {
+            *self.degree.entry(face).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, key: LinkKey<AXES>, faces: impl Iterator<Item = u32>) {
+        self.keys.remove(&key);
+        for face in faces {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.degree.entry(face)
+            {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
     }
 }
 

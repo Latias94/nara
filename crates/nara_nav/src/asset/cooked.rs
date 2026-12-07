@@ -11,6 +11,43 @@ const HEADER_BYTES: usize = 24;
 const TRIANGLE_BYTES: usize = 12;
 const COST_BYTES: usize = AREA_COUNT * 4;
 
+/// The coordinate layout of a validated NNAV v1 product.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavMeshDimension {
+    TwoD,
+    ThreeD,
+}
+
+/// Validates a complete NNAV v1 product using the decoder for its declared dimension.
+pub fn validate_cooked_nav_mesh(bytes: &[u8]) -> Result<NavMeshDimension, NavMeshError> {
+    match header(bytes)?.0[0] {
+        DIMENSION_2D => NavMesh2dAsset::from_cooked(bytes).map(|_| NavMeshDimension::TwoD),
+        DIMENSION_3D => NavMeshAsset::from_cooked(bytes).map(|_| NavMeshDimension::ThreeD),
+        dimension => Err(NavMeshError::UnsupportedDimension(dimension)),
+    }
+}
+
+fn header(bytes: &[u8]) -> Result<([u32; 4], &[u8]), NavMeshError> {
+    let bytes = bytes
+        .strip_prefix(MAGIC)
+        .ok_or(NavMeshError::InvalidCooked)?;
+    let (version, bytes) = bytes
+        .split_first_chunk::<4>()
+        .ok_or(NavMeshError::InvalidCooked)?;
+    let version = u32::from_le_bytes(*version);
+    if version != VERSION {
+        return Err(NavMeshError::UnsupportedVersion(version));
+    }
+    let (header, payload) = bytes
+        .split_first_chunk::<16>()
+        .ok_or(NavMeshError::InvalidCooked)?;
+    let (words, _) = header.as_chunks::<4>();
+    Ok((
+        std::array::from_fn(|i| u32::from_le_bytes(words[i])),
+        payload,
+    ))
+}
+
 const fn link_bytes(axes: usize) -> usize {
     4 * (2 * axes + 5)
 }
@@ -172,22 +209,7 @@ struct CookedRows<'a, const AXES: usize> {
 
 impl<'a, const AXES: usize> CookedRows<'a, AXES> {
     fn decode(bytes: &'a [u8], expected: u32) -> Result<Self, NavMeshError> {
-        let bytes = bytes
-            .strip_prefix(MAGIC)
-            .ok_or(NavMeshError::InvalidCooked)?;
-        let (version, bytes) = bytes
-            .split_first_chunk::<4>()
-            .ok_or(NavMeshError::InvalidCooked)?;
-        let version = u32::from_le_bytes(*version);
-        if version != VERSION {
-            return Err(NavMeshError::UnsupportedVersion(version));
-        }
-        let (header, payload) = bytes
-            .split_first_chunk::<16>()
-            .ok_or(NavMeshError::InvalidCooked)?;
-        let (words, _) = header.as_chunks::<4>();
-        let [actual, vertices, triangles, links] =
-            std::array::from_fn(|i| u32::from_le_bytes(words[i]));
+        let ([actual, vertices, triangles, links], payload) = header(bytes)?;
         if actual != expected {
             return Err(NavMeshError::DimensionMismatch { expected, actual });
         }
@@ -363,6 +385,66 @@ mod tests {
         assert!(matches!(
             NavMeshAsset::new(mesh.vertices().into(), vec![[0, 1, 2], [0, 2, 1]]),
             Err(NavMeshError::InvalidEdge(_))
+        ));
+    }
+
+    #[test]
+    fn decoder_rejects_duplicate_crossings_and_inbound_link_overflow() {
+        let vertices = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Z,
+            Vec3::X * 3.0,
+            Vec3::X * 4.0,
+            Vec3::X * 3.0 + Vec3::Z,
+        ];
+        let triangles = [[0, 1, 2], [3, 4, 5]];
+        let row = |tag| LinkRow {
+            start: vertices[0].to_array(),
+            end: vertices[3].to_array(),
+            cost_multiplier: 1.0,
+            max_snap_distance: 0.0,
+            tag,
+            area: NavAreaId(0),
+            bidirectional: false,
+        };
+        let cooked = |count, link: fn(u32) -> u32| {
+            encode(
+                vertices.iter().map(|vertex| vertex.to_array()),
+                &triangles,
+                &[NavAreaId(0); 2],
+                &DEFAULT_AREA_COSTS,
+                (0..count).map(|index| row(link(index))),
+            )
+        };
+        assert!(matches!(
+            NavMeshAsset::from_cooked(&cooked(2, |_| 0)),
+            Err(NavMeshError::DuplicateLink(1))
+        ));
+        let mesh = NavMeshAsset::from_cooked(&cooked(64, |tag| tag)).unwrap();
+        let mut nav = crate::NavMeshQuery::new(std::sync::Arc::new(mesh)).unwrap();
+        let mut probe = OffMeshLink3d {
+            start: vertices[3],
+            end: vertices[0],
+            bidirectional: false,
+            cost_multiplier: 1.0,
+            area: NavAreaId(0),
+            tag: 64,
+        };
+        assert_eq!(
+            nav.add_off_mesh_link(probe, 0.0),
+            Err(crate::NavQueryError::LinkDegree(1))
+        );
+        probe.start = vertices[0];
+        probe.end = vertices[3];
+        probe.tag = 0;
+        assert_eq!(
+            nav.add_off_mesh_link(probe, 0.0),
+            Err(crate::NavQueryError::DuplicateLink)
+        );
+        assert!(matches!(
+            validate_cooked_nav_mesh(&cooked(65, |tag| tag)),
+            Err(NavMeshError::LinkDegree(_))
         ));
     }
 

@@ -47,6 +47,35 @@ impl SurfaceIndex {
         max_distance: f32,
         preference: impl Fn(u32) -> Option<bool>,
     ) -> Option<Projection> {
+        let triangle = self.nearest(point, max_distance, preference)?;
+        Some(Projection {
+            position: triangle.closest(point.as_dvec2()),
+            triangle: triangle.id,
+        })
+    }
+
+    pub(crate) fn project_anchor(
+        &self,
+        point: Vec2,
+        max_distance: f32,
+    ) -> Option<(Projection, AnchorFeature)> {
+        let triangle = self.nearest(point, max_distance, |_| Some(true))?;
+        let (position, feature) = triangle.closest_feature(point.as_dvec2());
+        Some((
+            Projection {
+                position,
+                triangle: triangle.id,
+            },
+            feature,
+        ))
+    }
+
+    fn nearest(
+        &self,
+        point: Vec2,
+        max_distance: f32,
+        preference: impl Fn(u32) -> Option<bool>,
+    ) -> Option<&Triangle> {
         if !point.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
@@ -68,10 +97,7 @@ impl SurfaceIndex {
                 }
             }
         }
-        best.map(|(_, triangle)| Projection {
-            position: triangle.closest(point),
-            triangle: triangle.id,
-        })
+        best.map(|(_, triangle)| triangle)
     }
 
     pub(super) fn containing(&self, point: Vec2, walkable: impl Fn(u32) -> bool) -> Option<u32> {
@@ -85,6 +111,12 @@ impl SurfaceIndex {
             .map(|triangle| triangle.id)
             .min()
     }
+}
+
+pub(crate) enum AnchorFeature {
+    Face,
+    Edge(usize),
+    Vertex(usize),
 }
 
 #[derive(Debug)]
@@ -102,33 +134,98 @@ impl Triangle {
         }
     }
 
-    fn sides(&self) -> [(DVec2, DVec2); 3] {
+    fn sides(&self) -> [[DVec2; 2]; 3] {
         let [a, b, c] = self.points;
-        [(a, b - a), (b, c - b), (c, a - c)]
+        [[a, b], [b, c], [c, a]]
     }
 
     fn contains(&self, point: DVec2) -> bool {
         self.sides()
             .into_iter()
-            .all(|(a, edge)| edge.perp_dot(point - a) >= 0.0)
+            .all(|[a, b]| orient(a, b, point) >= 0.0)
     }
 
     pub(super) fn closest(&self, point: DVec2) -> DVec2 {
-        if self.contains(point) {
-            return point;
+        self.closest_feature(point).0
+    }
+
+    fn closest_feature(&self, point: DVec2) -> (DVec2, AnchorFeature) {
+        use AnchorFeature::{Edge, Face, Vertex};
+        if let Some(vertex) = self.points.iter().position(|&v| v == point) {
+            return (point, Vertex(vertex));
         }
-        let [a, b, c] = self.sides().map(|(a, edge)| {
-            a + edge * ((point - a).dot(edge) / edge.length_squared()).clamp(0.0, 1.0)
+        let sides = self.sides();
+        let distances = sides.map(|[a, b]| orient(a, b, point));
+        if distances.iter().all(|&distance| distance >= 0.0) {
+            return (
+                point,
+                distances
+                    .iter()
+                    .position(|&distance| distance == 0.0)
+                    .map_or(Face, Edge),
+            );
+        }
+        let [ab, bc, ca] = std::array::from_fn(|side| {
+            let [a, b] = sides[side];
+            let direction = b - a;
+            let t = (point - a).dot(direction) / direction.length_squared();
+            if t <= 0.0 {
+                (a, Vertex(side))
+            } else if t >= 1.0 {
+                (b, Vertex((side + 1) % 3))
+            } else {
+                (a + direction * t, Edge(side))
+            }
         });
-        let closest = |first: DVec2, second: DVec2| {
-            if first.distance_squared(point) <= second.distance_squared(point) {
+        let closest = |first: (DVec2, AnchorFeature), second: (DVec2, AnchorFeature)| {
+            if first.0.distance_squared(point) <= second.0.distance_squared(point) {
                 first
             } else {
                 second
             }
         };
-        closest(closest(a, b), c)
+        closest(closest(ab, bc), ca)
     }
+}
+
+/// Orientation with an exact sign for the coordinates used by the mesh and its rays.
+/// Near collinearity, sum the six signed products and their roundoff as an expansion.
+pub(crate) fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
+    let ac = a - c;
+    let bc = b - c;
+    let left = ac.x * bc.y;
+    let right = ac.y * bc.x;
+    let det = left - right;
+    if det.abs() > 4.0 * f64::EPSILON * (left.abs() + right.abs()) {
+        return det;
+    }
+    let mut terms = [0.0; 12];
+    let mut len = 0;
+    for (a, b) in [(a, b), (b, c), (c, a)] {
+        for (x, y) in [(a.x, b.y), (-a.y, b.x)] {
+            let product = x * y;
+            for mut value in [x.mul_add(y, -product), product] {
+                if value == 0.0 {
+                    continue;
+                }
+                let mut next = 0;
+                for index in 0..len {
+                    let term = terms[index];
+                    let sum = value + term;
+                    let virtual_term = sum - value;
+                    let tail = (value - (sum - virtual_term)) + (term - virtual_term);
+                    if tail != 0.0 {
+                        terms[next] = tail;
+                        next += 1;
+                    }
+                    value = sum;
+                }
+                terms[next] = value;
+                len = next + 1;
+            }
+        }
+    }
+    terms[..len].iter().sum()
 }
 
 impl RTreeObject for Triangle {
@@ -180,7 +277,7 @@ impl NavMesh2dQuery {
         else {
             return NavRaycastOutcome2d::NoSurface;
         };
-        let (t, hit) = trace(
+        match trace(
             mesh,
             Projection {
                 position: start.as_dvec2(),
@@ -188,15 +285,13 @@ impl NavMesh2dQuery {
             },
             end.as_dvec2(),
             filter,
-        );
-        if t == 1.0 {
-            NavRaycastOutcome2d::Clear
-        } else {
-            NavRaycastOutcome2d::Hit(NavRaycastHit2d {
+        ) {
+            None => NavRaycastOutcome2d::Clear,
+            Some((t, hit)) => NavRaycastOutcome2d::Hit(NavRaycastHit2d {
                 point: hit.position.as_vec2(),
                 t: t as f32,
                 triangle: hit.triangle,
-            })
+            }),
         }
     }
 
@@ -212,7 +307,11 @@ impl NavMesh2dQuery {
         let start = mesh.surface_index().project(start, tolerance, |id| {
             walkable(mesh, id, filter).then_some(true)
         })?;
-        Some(trace(mesh, start, end, filter).1.position.as_vec2())
+        Some(
+            trace(mesh, start, end, filter)
+                .map_or(end, |(_, hit)| hit.position)
+                .as_vec2(),
+        )
     }
 }
 
@@ -222,61 +321,114 @@ pub(super) fn walkable(mesh: &NavMesh2dAsset, id: u32, filter: &NavQueryFilter) 
         .contains(mesh.triangle_areas()[id as usize])
 }
 
+struct Exit {
+    side: usize,
+    vertex: Option<usize>,
+    time: f64,
+    point: DVec2,
+}
+
+impl Exit {
+    fn on_side(&self, side: usize) -> bool {
+        self.side == side
+            || self
+                .vertex
+                .is_some_and(|vertex| side == vertex || (side + 1) % 3 == vertex)
+    }
+}
+
+fn edge_exit(
+    side: usize,
+    [a, b]: [DVec2; 2],
+    origin: DVec2,
+    end: DVec2,
+    beyond: f64,
+) -> Option<Exit> {
+    if beyond >= 0.0 {
+        return None;
+    }
+    let inside = orient(a, b, origin);
+    if inside < 0.0 {
+        return None;
+    }
+    let a_side = orient(origin, end, a);
+    let b_side = orient(origin, end, b);
+    // A hit on the supporting line is an exit only if the finite edge straddles the ray.
+    if (a_side > 0.0 && b_side > 0.0) || (a_side < 0.0 && b_side < 0.0) {
+        return None;
+    }
+    let (point, vertex) = if a_side == 0.0 {
+        (a, Some(side))
+    } else if b_side == 0.0 {
+        (b, Some((side + 1) % 3))
+    } else {
+        let (da, db) = (a_side.abs(), b_side.abs());
+        // Interpolate from the nearer vertex so near-endpoint hits keep the small offset.
+        let point = if da < db {
+            a + (b - a) * (da / (da + db))
+        } else {
+            b + (a - b) * (db / (da + db))
+        };
+        (point, None)
+    };
+    Some(Exit {
+        side,
+        vertex,
+        time: inside / (inside - beyond),
+        point,
+    })
+}
+
 fn trace(
     mesh: &NavMesh2dAsset,
     start: Projection,
     end: DVec2,
     filter: &NavQueryFilter,
-) -> (f64, Projection) {
+) -> Option<(f64, Projection)> {
     let origin = start.position;
     let direction = end - origin;
-    let mut pending = vec![(0.0, start.triangle)];
+    let axis = usize::from(direction.y.abs() > direction.x.abs());
+    let along = |point: DVec2| point[axis] * direction[axis].signum();
+    let mut pending = vec![start.triangle];
     let mut visited = HashSet::new();
     let mut furthest = (0.0, start);
-    while let Some((enter, id)) = pending.pop() {
+    while let Some(id) = pending.pop() {
         if !visited.insert(id) {
             continue;
         }
         let sides = Triangle::new(mesh, id).sides();
-        let entry = origin + direction * enter;
-        let mut exit = 1.0_f64;
-        for (a, edge) in sides {
-            let beyond = edge.perp_dot(end - a);
-            if beyond < 0.0 {
-                let inside = edge.perp_dot(entry - a).max(0.0);
-                exit = exit.min(enter + (1.0 - enter) * inside / (inside - beyond));
-            }
+        let end_sides = sides.map(|[a, b]| orient(a, b, end));
+        if end_sides.iter().all(|&side| side >= 0.0) {
+            return None;
         }
-        let traveled = direction * exit;
-        let position = if exit == 1.0 { end } else { origin + traveled };
-        if exit > furthest.0 || (exit == furthest.0 && id < furthest.1.triangle) {
+        let Some(exit) = sides
+            .into_iter()
+            .zip(end_sides)
+            .enumerate()
+            .filter_map(|(side, (edge, beyond))| edge_exit(side, edge, origin, end, beyond))
+            .min_by(|a, b| a.time.total_cmp(&b.time))
+        else {
+            continue;
+        };
+        let advance = along(exit.point).total_cmp(&along(furthest.1.position));
+        if advance.is_gt() || (advance.is_eq() && id < furthest.1.triangle) {
             furthest = (
-                exit,
+                exit.time,
                 Projection {
-                    position,
+                    position: exit.point,
                     triangle: id,
                 },
             );
         }
-        if exit == 1.0 {
-            break;
-        }
-        // Visit every adjacent face incident at a vertex hit, including zero-length steps.
-        for ((a, edge), portal) in sides.into_iter().zip(mesh.portals(id)).rev() {
-            let Some(other) = portal.map(|edge| (edge / 3) as u32) else {
-                continue;
-            };
-            let scale = origin
-                .abs()
-                .max(traveled.abs())
-                .max(a.abs())
-                .max(edge.abs())
-                .max_element();
-            let tolerance = 16.0 * f64::EPSILON * edge.length() * scale;
-            if edge.perp_dot(position - a).abs() <= tolerance && walkable(mesh, other, filter) {
-                pending.push((exit, other));
+        // A vertex tie permits zero-length steps through adjacent faces around that vertex.
+        for (side, portal) in mesh.portals(id).iter().enumerate().rev() {
+            if let Some(other) = portal.map(|edge| (edge / 3) as u32)
+                && exit.on_side(side)
+                && walkable(mesh, other, filter)
+            {
+                pending.push(other);
             }
         }
     }
-    furthest
+    Some(furthest)
 }

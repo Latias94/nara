@@ -211,17 +211,19 @@ fn rejects_nonfinite_timestamps_and_overlapping_intervals() {
 
 #[cfg(feature = "runtime")]
 mod playback {
-    use std::time::Duration;
+    use std::{num::NonZeroU32, time::Duration};
 
     use bevy_ecs::{
         component::Component,
         entity::Entity,
         entity_disabling::Disabled,
+        lifecycle::HookContext,
         message::{Message, Messages},
         resource::Resource,
+        world::DeferredWorld,
     };
     use nara_app::{App, RuntimeTimeSettings};
-    use nara_asset::{AssetPlugin, Assets, Handle, add_asset};
+    use nara_asset::{AssetPlugin, Assets, Handle, add_asset, allocate_anonymous_handle};
     use nara_reflect::{ComponentRegistryPlugin, Schema};
     use nara_scene::{
         RegisterSceneComponent, ScenePlugin, SpatialPlugin,
@@ -347,6 +349,40 @@ mod playback {
         app.step_fixed(Duration::from_secs(1)).unwrap();
         assert!(signal_names(&mut app).is_empty());
         assert!(messages::<TimelineFinished>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn eventful_seek_after_reverse_stop_starts_at_the_public_playhead() {
+        let mut app = app();
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![signals(&[(0.5, "middle"), (1.0, "end")])],
+        );
+        let mut player = fixed(handle);
+        player.speed = -1.0;
+        let entity = app.world_mut().unwrap().spawn(player).id();
+        let step = Duration::from_millis(100);
+        app.step_fixed(step).unwrap();
+        assert_eq!(signal_names(&mut app), ["end"]);
+        let mut player = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap();
+        player.stop();
+        assert_eq!(player.position_secs(), 0.0);
+        player.seek(0.25, true);
+        app.step_fixed(step).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        assert_eq!(read(&app, entity).position_secs(), 0.25);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .seek(0.75, true);
+        app.step_fixed(step).unwrap();
+        assert_eq!(signal_names(&mut app), ["middle"]);
     }
 
     #[test]
@@ -499,6 +535,343 @@ mod playback {
             value: KeyframeValue::F32(value),
             interpolation,
         }
+    }
+
+    fn actor_activation(intervals: Vec<ActivationInterval>) -> TimelineTrack {
+        TimelineTrack::Activation {
+            target: TimelineTarget::Named("actor".into()),
+            intervals,
+            restore_on_stop: true,
+        }
+    }
+
+    fn actor_binding(actor: Entity) -> TimelineBindings {
+        TimelineBindings {
+            named: [("actor".into(), actor)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn depth(target: TimelineTarget, value: f32) -> TimelineTrack {
+        property(
+            target,
+            "nara.Transform2d",
+            "z",
+            vec![key(0.0, value, TimelineInterpolation::Step)],
+        )
+    }
+
+    #[test]
+    fn repeated_large_messages_exceed_the_byte_budget_before_property_commit() {
+        let mut app = app();
+        let payload = "x".repeat(16 * 1024);
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![
+                depth(TimelineTarget::SelfEntity, 7.0),
+                TimelineTrack::Signal {
+                    name: "markers".into(),
+                    markers: vec![SignalMarker {
+                        time_secs: 0.5,
+                        name: "large".into(),
+                        payload: Some(payload.clone()),
+                    }],
+                },
+            ],
+        );
+        let mut player = fixed(handle);
+        player.loop_mode = TimelineLoopMode::Loop;
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((player, Transform2d::IDENTITY))
+            .id();
+        app.step_fixed(Duration::from_secs(2048)).unwrap();
+        assert!(matches!(
+            read(&app, entity).error(),
+            Some(TimelinePlaybackError::MessageByteLimit)
+        ));
+        assert_eq!(read(&app, entity).position_secs(), 0.0);
+        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 0.0);
+        assert!(messages::<TimelineSignalEvent>(&mut app).is_empty());
+        app.step_fixed(Duration::from_millis(500)).unwrap();
+        assert!(read(&app, entity).error().is_none());
+        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 7.0);
+        assert_eq!(
+            messages::<TimelineSignalEvent>(&mut app)[0]
+                .marker
+                .payload
+                .as_deref(),
+            Some(payload.as_str())
+        );
+        app.step_fixed_batch(Duration::from_secs(600), NonZeroU32::new(2).unwrap())
+            .unwrap();
+        assert_eq!(messages::<TimelineSignalEvent>(&mut app).len(), 600);
+        assert!(matches!(
+            read(&app, entity).error(),
+            Some(TimelinePlaybackError::MessageByteLimit)
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Invalidation {
+        Stop,
+        Seek,
+        Despawn,
+        ChangeSpeed,
+    }
+
+    #[derive(Resource)]
+    struct InvalidateDuringCommit(InvalidatePlayer);
+
+    #[derive(Clone, Copy, Component)]
+    #[component(on_insert = invalidate_player)]
+    struct InvalidatePlayer {
+        owner: Entity,
+        action: Invalidation,
+    }
+
+    fn invalidate_player(mut world: DeferredWorld, context: HookContext) {
+        let InvalidatePlayer { owner, action } =
+            *world.get::<InvalidatePlayer>(context.entity).unwrap();
+        if matches!(action, Invalidation::Despawn) {
+            world.commands().entity(owner).despawn();
+        } else if let Some(mut player) = world.get_mut::<TimelinePlayer>(owner) {
+            match action {
+                Invalidation::Stop => player.stop(),
+                Invalidation::Seek => player.seek(0.8, true),
+                Invalidation::ChangeSpeed => player.speed = 2.0,
+                Invalidation::Despawn => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn invalidating_the_real_player_in_a_property_hook_rolls_back_the_pose() {
+        for action in [
+            Invalidation::Stop,
+            Invalidation::Seek,
+            Invalidation::Despawn,
+            Invalidation::ChangeSpeed,
+        ] {
+            let mut app = app();
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PropertyAppliers>()
+                .register_prepared(
+                    "test.InvalidatingTimelineWriter",
+                    |world, entity, _, value| {
+                        let KeyframeValue::F32(value) = *value else {
+                            return Ok(PreparedPropertyWrite::Unhandled);
+                        };
+                        let before = world.get::<Registered>(entity).unwrap().0;
+                        let invalidation = world.resource::<InvalidateDuringCommit>().0;
+                        Ok(PreparedPropertyWrite::reversible(
+                            move |world| {
+                                world.get_mut::<Registered>(entity).unwrap().0 = value;
+                                world.entity_mut(entity).insert(invalidation);
+                                true
+                            },
+                            move |world| {
+                                world.get_mut::<Registered>(entity).unwrap().0 = before;
+                                world.entity_mut(entity).remove::<InvalidatePlayer>();
+                            },
+                        ))
+                    },
+                    |_, _, _| Ok(true),
+                );
+            let actor = TimelineTarget::Named("actor".into());
+            let handle = add(
+                &mut app,
+                1.0,
+                vec![
+                    depth(actor.clone(), 7.0),
+                    property(
+                        actor,
+                        "test.InvalidatingTimelineWriter",
+                        "value",
+                        vec![key(0.0, 9.0, TimelineInterpolation::Step)],
+                    ),
+                    actor_activation(vec![]),
+                    signals(&[(0.25, "skipped")]),
+                ],
+            );
+            let world = app.world_mut().unwrap();
+            let actor = world.spawn((Registered(5.0), Transform2d::IDENTITY)).id();
+            let owner = world.spawn((fixed(handle), actor_binding(actor))).id();
+            world.insert_resource(InvalidateDuringCommit(InvalidatePlayer { owner, action }));
+            app.step_fixed(Duration::from_millis(500)).unwrap();
+            match action {
+                Invalidation::Despawn => assert!(app.world().get_entity(owner).is_err()),
+                Invalidation::Stop => {
+                    assert_eq!(read(&app, owner).state, TimelinePlaybackState::Stopped)
+                }
+                Invalidation::ChangeSpeed => assert_eq!(read(&app, owner).speed, 2.0),
+                Invalidation::Seek => assert_eq!(read(&app, owner).position_secs(), 0.0),
+            }
+            assert_eq!(app.world().get::<Registered>(actor).unwrap().0, 5.0);
+            assert_eq!(app.world().get::<Transform2d>(actor).unwrap().z, 0.0);
+            assert!(app.world().get::<Disabled>(actor).is_none());
+            assert!(messages::<TimelineSignalEvent>(&mut app).is_empty());
+            assert!(messages::<TimelineActivationEvent>(&mut app).is_empty());
+        }
+    }
+
+    #[test]
+    fn unresident_assets_release_activation_and_pose_for_playing_and_paused_players() {
+        for (switch, pause) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut app = app();
+            let handle = add(
+                &mut app,
+                1.0,
+                vec![
+                    depth(TimelineTarget::SelfEntity, 3.0),
+                    actor_activation(vec![]),
+                ],
+            );
+            let world = app.world_mut().unwrap();
+            let actor = world.spawn_empty().id();
+            let owner = world
+                .spawn((fixed(handle), actor_binding(actor), Transform2d::IDENTITY))
+                .id();
+            let step = Duration::from_millis(250);
+            app.step_fixed(step).unwrap();
+            assert!(app.world().get::<Disabled>(actor).is_some());
+            assert_eq!(
+                app.world()
+                    .resource::<Assets<PropertyAnimationClip>>()
+                    .len(),
+                1
+            );
+            let world = app.world_mut().unwrap();
+            if pause {
+                world.get_mut::<TimelinePlayer>(owner).unwrap().pause();
+            }
+            let (awaited, asset) = if switch {
+                let missing = allocate_anonymous_handle().unwrap();
+                world
+                    .get_mut::<TimelinePlayer>(owner)
+                    .unwrap()
+                    .play(missing);
+                (
+                    missing,
+                    world
+                        .resource::<Assets<TimelineAsset>>()
+                        .get(handle)
+                        .unwrap()
+                        .clone(),
+                )
+            } else {
+                (
+                    handle,
+                    world
+                        .resource_mut::<Assets<TimelineAsset>>()
+                        .remove(handle)
+                        .unwrap(),
+                )
+            };
+            app.step_fixed(step).unwrap();
+            assert!(app.world().get::<Disabled>(actor).is_none());
+            assert!(
+                app.world()
+                    .resource::<Assets<PropertyAnimationClip>>()
+                    .is_empty()
+            );
+            assert_eq!(
+                read(&app, owner).position_secs(),
+                if switch { 0.0 } else { 0.25 }
+            );
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Assets<TimelineAsset>>()
+                .insert(awaited, asset);
+            app.step_fixed(step).unwrap();
+            assert!(app.world().get::<Disabled>(actor).is_some());
+            assert_eq!(
+                app.world()
+                    .resource::<Assets<PropertyAnimationClip>>()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_a_self_disable_externally_suspends_playback_and_releases_targets() {
+        let mut app = app();
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![
+                TimelineTrack::Activation {
+                    target: TimelineTarget::SelfEntity,
+                    intervals: vec![ActivationInterval {
+                        start_secs: 0.75,
+                        end_secs: 1.0,
+                    }],
+                    restore_on_stop: true,
+                },
+                actor_activation(vec![]),
+            ],
+        );
+        let world = app.world_mut().unwrap();
+        let actor = world.spawn_empty().id();
+        let owner = world.spawn((fixed(handle), actor_binding(actor))).id();
+        let step = Duration::from_millis(250);
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(owner).is_some());
+        assert!(app.world().get::<Disabled>(actor).is_some());
+        app.world_mut().unwrap().entity_mut(owner).insert(Disabled);
+        for _ in 0..2 {
+            app.step_fixed(step).unwrap();
+            assert_eq!(read(&app, owner).position_secs(), 0.25);
+            assert!(app.world().get::<Disabled>(owner).is_some());
+            assert!(app.world().get::<Disabled>(actor).is_none());
+        }
+        app.world_mut()
+            .unwrap()
+            .entity_mut(owner)
+            .remove::<Disabled>();
+        app.step_fixed(step).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.5);
+        assert!(app.world().get::<Disabled>(owner).is_some());
+        assert!(app.world().get::<Disabled>(actor).is_some());
+        app.step_fixed(step).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.75);
+        assert!(app.world().get::<Disabled>(owner).is_none());
+    }
+
+    #[test]
+    fn another_timeline_disabling_a_player_suspends_it_until_the_claim_is_released() {
+        let mut app = app();
+        let handle = add(&mut app, 4.0, vec![actor_activation(vec![])]);
+        let world = app.world_mut().unwrap();
+        let actor = world.spawn_empty().id();
+        let owner = world.spawn((fixed(handle), actor_binding(actor))).id();
+        let step = Duration::from_millis(250);
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(actor).is_some());
+        let controller = app
+            .world_mut()
+            .unwrap()
+            .spawn((fixed(handle), actor_binding(owner)))
+            .id();
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(owner).is_some());
+        assert!(app.world().get::<Disabled>(actor).is_none());
+        let paused_position = read(&app, owner).position_secs();
+        app.step_fixed(step).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), paused_position);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(controller)
+            .unwrap()
+            .stop();
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(owner).is_none());
+        assert!(app.world().get::<Disabled>(actor).is_some());
+        assert_eq!(read(&app, owner).position_secs(), paused_position + 0.25);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
 use crate::{
     NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability, OffMeshLinkId,
-    asset::ResolvedLink2d,
+    asset::{LinkAnchor2d, ResolvedLink2d},
     query::{ArrivalId, AssetBinding, DirectedLink, SearchQueue},
 };
 
@@ -15,7 +15,7 @@ mod funnel;
 pub(crate) mod surface;
 
 pub use surface::{NavRaycastHit2d, NavRaycastOutcome2d};
-use surface::{Projection, Triangle, walkable};
+use surface::{Triangle, walkable};
 
 /// World-space XY waypoints and the off-mesh segments between them.
 #[derive(Clone, Debug)]
@@ -62,7 +62,7 @@ pub struct NavPath2dResult {
 #[derive(Debug, Default, Resource)]
 pub struct NavMesh2dQuery {
     mesh: Option<Arc<NavMesh2dAsset>>,
-    links: HashMap<OffMeshLinkId, ResolvedLink2d>,
+    links: HashMap<OffMeshLinkId, usize>,
     outgoing: HashMap<u32, Vec<DirectedLink>>,
     link_bound: f64,
     generation: Arc<()>,
@@ -75,21 +75,23 @@ impl NavMesh2dQuery {
             link_bound: 1.0,
             ..Self::default()
         };
-        for &link in mesh.resolved_links() {
+        for (index, link) in mesh.resolved_links().iter().enumerate() {
             let id = OffMeshLinkId::allocate()?;
             nav.link_bound = nav
                 .link_bound
                 .min(f64::from(link.declaration.cost_multiplier));
-            nav.links.insert(id, link);
-            nav.outgoing
-                .entry(link.start.triangle)
-                .or_default()
-                .push(DirectedLink { id, reverse: false });
+            nav.links.insert(id, index);
+            let mut add_direction = |anchor: &LinkAnchor2d, reverse| {
+                for &face in anchor.faces.iter() {
+                    nav.outgoing
+                        .entry(face)
+                        .or_default()
+                        .push(DirectedLink { id, reverse });
+                }
+            };
+            add_direction(&link.start, false);
             if link.declaration.bidirectional {
-                nav.outgoing
-                    .entry(link.end.triangle)
-                    .or_default()
-                    .push(DirectedLink { id, reverse: true });
+                add_direction(&link.end, true);
             }
         }
         nav.mesh = Some(mesh);
@@ -233,61 +235,76 @@ impl NavMesh2dQuery {
         );
         let mut partial = None;
         while let Some((id, cost)) = queue.pop() {
-            let Projection { position, triangle } = match id {
-                ArrivalId::Start => start,
+            let single;
+            let (position, faces): (DVec2, &[u32]) = match id {
+                ArrivalId::Start => {
+                    single = [start.triangle];
+                    (start.position, &single)
+                }
                 ArrivalId::Goal => {
                     return Some(NavPath2dResult {
                         path: self.make_path(mesh, start.position, queue.trace(id), end?.position),
                         is_partial: false,
                     });
                 }
-                ArrivalId::Portal(edge) => Projection {
-                    position: midpoint(edge),
-                    triangle: (edge / 3) as u32,
-                },
-                ArrivalId::Link(link) => self.crossing(link).2,
+                ArrivalId::Portal(edge) => {
+                    single = [(edge / 3) as u32];
+                    (midpoint(edge), &single)
+                }
+                ArrivalId::Link(key) => {
+                    let (_, _, to) = self.crossing(mesh, key);
+                    (to.position, &to.faces)
+                }
             };
-            let area_cost = filter.cost(mesh.triangle_areas()[triangle as usize], mesh.costs());
-            let cost_to = |point| cost + position.distance(point) * area_cost;
-            if let Some(end) = end.filter(|end| end.triangle == triangle) {
-                queue.offer(ArrivalId::Goal, cost_to(end.position), 0.0, id);
-            }
-            if allow_partial {
-                let point = Triangle::new(mesh, triangle).closest(destination);
-                let score = (point.distance_squared(destination), cost_to(point), id);
-                if partial.as_ref().is_none_or(|(best, _)| score < *best) {
-                    partial = Some((score, point));
+            // All allowed destination faces share one link arrival and one crossing cost.
+            // Expanding that arrival once avoids pairing every source face with every exit.
+            for triangle in faces
+                .iter()
+                .copied()
+                .filter(|&face| walkable(mesh, face, filter))
+            {
+                let area_cost = filter.cost(mesh.triangle_areas()[triangle as usize], mesh.costs());
+                let cost_to = |point| cost + position.distance(point) * area_cost;
+                if let Some(end) = end.filter(|end| end.triangle == triangle) {
+                    queue.offer(ArrivalId::Goal, cost_to(end.position), 0.0, id);
                 }
-            }
-            for (side, &portal) in mesh.portals(triangle).iter().enumerate() {
-                if id == ArrivalId::Portal(triangle as usize * 3 + side) {
-                    continue;
+                if allow_partial {
+                    let point = Triangle::new(mesh, triangle).closest(destination);
+                    let score = (point.distance_squared(destination), cost_to(point), id);
+                    if partial.as_ref().is_none_or(|(best, _)| score < *best) {
+                        partial = Some((score, point));
+                    }
                 }
-                if let Some(portal) =
-                    portal.filter(|edge| walkable(mesh, (edge / 3) as u32, filter))
-                {
-                    let point = midpoint(portal);
-                    queue.offer(
-                        ArrivalId::Portal(portal),
-                        cost_to(point),
-                        estimate(point),
-                        id,
-                    );
+                for (side, &portal) in mesh.portals(triangle).iter().enumerate() {
+                    if id == ArrivalId::Portal(triangle as usize * 3 + side) {
+                        continue;
+                    }
+                    if let Some(portal) =
+                        portal.filter(|edge| walkable(mesh, (edge / 3) as u32, filter))
+                    {
+                        let point = midpoint(portal);
+                        queue.offer(
+                            ArrivalId::Portal(portal),
+                            cost_to(point),
+                            estimate(point),
+                            id,
+                        );
+                    }
                 }
-            }
-            for &key in self.outgoing.get(&triangle).into_iter().flatten() {
-                let (link, from, to) = self.crossing(key);
-                let area = link.declaration.area;
-                if filter.area_mask.contains(area) && walkable(mesh, to.triangle, filter) {
-                    let crossing = from.position.distance(to.position)
-                        * f64::from(link.declaration.cost_multiplier)
-                        * filter.cost(area, mesh.costs());
-                    queue.offer(
-                        ArrivalId::Link(key),
-                        cost_to(from.position) + crossing,
-                        estimate(to.position),
-                        id,
-                    );
+                for &key in self.outgoing.get(&triangle).into_iter().flatten() {
+                    let (link, from, to) = self.crossing(mesh, key);
+                    let area = link.declaration.area;
+                    if filter.area_mask.contains(area) {
+                        let crossing = from.position.distance(to.position)
+                            * f64::from(link.declaration.cost_multiplier)
+                            * filter.cost(area, mesh.costs());
+                        queue.offer(
+                            ArrivalId::Link(key),
+                            cost_to(from.position) + crossing,
+                            estimate(to.position),
+                            id,
+                        );
+                    }
                 }
             }
         }
@@ -307,12 +324,16 @@ impl NavMesh2dQuery {
         &self.generation
     }
 
-    fn crossing(&self, key: DirectedLink) -> (ResolvedLink2d, Projection, Projection) {
-        let link = self.links[&key.id];
+    fn crossing<'a>(
+        &self,
+        mesh: &'a NavMesh2dAsset,
+        key: DirectedLink,
+    ) -> (&'a ResolvedLink2d, &'a LinkAnchor2d, &'a LinkAnchor2d) {
+        let link = &mesh.resolved_links()[self.links[&key.id]];
         if key.reverse {
-            (link, link.end, link.start)
+            (link, &link.end, &link.start)
         } else {
-            (link, link.start, link.end)
+            (link, &link.start, &link.end)
         }
     }
 
@@ -334,7 +355,7 @@ impl NavMesh2dQuery {
             match entry {
                 ArrivalId::Portal(edge) => portals.push(mesh.edge(edge).map(Vec2::as_dvec2)),
                 ArrivalId::Link(key) => {
-                    let (link, from, to) = self.crossing(key);
+                    let (link, from, to) = self.crossing(mesh, key);
                     funnel::append(&mut path.points, &portals, section_start, from.position);
                     path.links.push(NavPathLink2d {
                         id: key.id,

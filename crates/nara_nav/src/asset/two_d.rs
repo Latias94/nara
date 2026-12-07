@@ -1,14 +1,16 @@
 use std::sync::{Arc, OnceLock};
 
+use glam::DVec2;
 use nara_core::Vec2;
 
 use super::{
-    MAX_COORDINATE, NavMeshError, Topology, directed_edge, validate_counts, validate_navigation,
+    LinkBudget, LinkKey, MAX_COORDINATE, NavMeshError, Topology, directed_edge, link_error,
+    validate_counts, validate_navigation,
 };
 use crate::{
     NavAreaId, NavAreaMask, NavQueryError,
     query::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost},
-    query2d::surface::{Projection, SurfaceIndex},
+    query2d::surface::{AnchorFeature, SurfaceIndex, orient},
 };
 
 /// A directed crossing in world XY. Endpoints are projected within `max_snap_distance`.
@@ -23,11 +25,39 @@ pub struct OffMeshLink2d {
     pub tag: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct LinkAnchor2d {
+    pub(crate) position: DVec2,
+    pub(crate) faces: Arc<[u32]>,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) struct ResolvedLink2d {
     pub(crate) declaration: OffMeshLink2d,
-    pub(crate) start: Projection,
-    pub(crate) end: Projection,
+    pub(crate) start: LinkAnchor2d,
+    pub(crate) end: LinkAnchor2d,
+}
+
+impl ResolvedLink2d {
+    fn key(&self) -> LinkKey<2> {
+        LinkKey::new(
+            [&self.start, &self.end].map(|anchor| (anchor.faces[0], anchor.position.to_array())),
+            self.declaration.bidirectional,
+            self.declaration.cost_multiplier,
+            self.declaration.area,
+            self.declaration.tag,
+        )
+    }
+
+    fn incident_faces(&self) -> impl Iterator<Item = u32> + Clone {
+        self.start.faces.iter().copied().chain(
+            self.end
+                .faces
+                .iter()
+                .copied()
+                .filter(|face| self.start.faces.binary_search(face).is_err()),
+        )
+    }
 }
 
 /// A walkable triangle surface in XY. Shared indexed edges act as portals.
@@ -69,7 +99,7 @@ impl NavMesh2dAsset {
             let [Some(&a), Some(&b), Some(&c)] = triangle.map(|i| vertices.get(i as usize)) else {
                 return Err(NavMeshError::InvalidTriangle(index));
             };
-            let area = (b.as_dvec2() - a.as_dvec2()).perp_dot(c.as_dvec2() - a.as_dvec2());
+            let area = orient(a.as_dvec2(), b.as_dvec2(), c.as_dvec2());
             if area == 0.0 {
                 return Err(NavMeshError::InvalidTriangle(index));
             }
@@ -102,12 +132,23 @@ impl NavMesh2dAsset {
             &area_costs,
             links.len(),
         )?;
+        let vertex_faces = if links.is_empty() {
+            Vec::new()
+        } else {
+            self.vertex_faces()
+        };
+        let mut budget = LinkBudget::default();
         self.links = links
             .into_iter()
             .enumerate()
             .map(|(index, link)| {
-                self.resolve_link(link)
-                    .map_err(|source| NavMeshError::InvalidLink { index, source })
+                let link = self
+                    .resolve_link(link, &vertex_faces)
+                    .map_err(|err| link_error(index, err))?;
+                budget
+                    .insert(link.key(), link.incident_faces())
+                    .map_err(|err| link_error(index, err))?;
+                Ok::<_, NavMeshError>(link)
             })
             .collect::<Result<_, _>>()?;
         self.triangle_areas = triangle_areas.into();
@@ -115,7 +156,21 @@ impl NavMesh2dAsset {
         Ok(self)
     }
 
-    fn resolve_link(&self, link: OffMeshLink2d) -> Result<ResolvedLink2d, NavQueryError> {
+    fn vertex_faces(&self) -> Vec<Arc<[u32]>> {
+        let mut faces = vec![Vec::new(); self.vertices.len()];
+        for (id, triangle) in self.triangles.iter().enumerate() {
+            for &vertex in triangle {
+                faces[vertex as usize].push(id as u32);
+            }
+        }
+        faces.into_iter().map(Arc::from).collect()
+    }
+
+    fn resolve_link(
+        &self,
+        link: OffMeshLink2d,
+        vertex_faces: &[Arc<[u32]>],
+    ) -> Result<ResolvedLink2d, NavQueryError> {
         if !NavAreaMask::ALL.contains(link.area) {
             return Err(NavQueryError::InvalidArea(link.area));
         }
@@ -126,9 +181,28 @@ impl NavMesh2dAsset {
             return Err(NavQueryError::InvalidLinkEndpoints);
         }
         let snap = |point| {
-            self.surface_index()
-                .project(point, link.max_snap_distance, |_| Some(true))
-                .ok_or(NavQueryError::InvalidLinkEndpoints)
+            let (projection, feature) = self
+                .surface_index()
+                .project_anchor(point, link.max_snap_distance)
+                .ok_or(NavQueryError::InvalidLinkEndpoints)?;
+            let face = projection.triangle;
+            let faces: Arc<[u32]> = match feature {
+                AnchorFeature::Face => Arc::from([face]),
+                AnchorFeature::Vertex(vertex) => {
+                    Arc::clone(&vertex_faces[self.triangles[face as usize][vertex] as usize])
+                }
+                AnchorFeature::Edge(side) => self.portals(face)[side].map_or_else(
+                    || Arc::from([face]),
+                    |other| {
+                        let other = (other / 3) as u32;
+                        Arc::from([face.min(other), face.max(other)])
+                    },
+                ),
+            };
+            Ok(LinkAnchor2d {
+                position: projection.position,
+                faces,
+            })
         };
         Ok(ResolvedLink2d {
             declaration: link,

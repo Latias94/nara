@@ -1,18 +1,14 @@
 use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Tick},
-    prelude::{Entity, World},
-};
+use bevy_ecs::prelude::{Entity, World};
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_core::{Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
 use uuid::Uuid;
 
 use crate::{
     animation::{
-        AnimationClock, AnimationPlayer, AnimationTargetEntities, Easing, KeyframeValue,
-        PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode, PropertyTangents,
-        PropertyTrack,
+        AnimationTargetEntities, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
+        PropertyPlaybackMode, PropertyTangents, PropertyTrack,
     },
     timeline::{TimelineAsset, TimelineInterpolation, TimelineKeyframe, TimelineTrack},
 };
@@ -41,8 +37,7 @@ impl PoseDriver {
         owner: Entity,
         asset: &TimelineAsset,
         time: f64,
-        clock: AnimationClock,
-    ) -> Result<Tick, TimelinePlaybackError> {
+    ) -> Result<(), TimelinePlaybackError> {
         let mut bindings = BTreeMap::new();
         let mut tracks = Vec::with_capacity(asset.properties.len());
         for property in &*asset.properties {
@@ -79,46 +74,28 @@ impl PoseDriver {
         world
             .resource_mut::<Assets<PropertyAnimationClip>>()
             .insert(self.handle, clip);
-        let mut player = AnimationPlayer::new(self.handle);
-        player.clock = clock;
-        player
-            .set_speed(0.0)
-            .map_err(|_| TimelinePlaybackError::PoseRejected)?;
-        let mut entity = world
+        world
             .get_entity_mut(self.entity)
-            .map_err(|_| TimelinePlaybackError::PoseRejected)?;
-        entity.insert((player, AnimationTargetEntities::new(bindings)));
-        entity
-            .get_ref::<AnimationPlayer>()
-            .map(|player| player.last_changed())
-            .ok_or(TimelinePlaybackError::PoseRejected)
+            .map_err(|_| TimelinePlaybackError::PoseRejected)?
+            .insert(AnimationTargetEntities::new(bindings));
+        Ok(())
     }
 
-    pub(super) fn accept(
+    pub(super) fn commit(
         &self,
         world: &mut World,
-        launched: Tick,
+        is_current: impl Fn(&World) -> bool,
     ) -> Result<(), TimelinePlaybackError> {
-        let result = world
-            .get_entity(self.entity)
-            .ok()
-            .and_then(|entity| entity.get_ref::<AnimationPlayer>())
-            .filter(|player| player.clip() == self.handle)
-            .map_or(Err(TimelinePlaybackError::PoseRejected), |player| {
-                if let Some(error) = player.error() {
-                    Err(TimelinePlaybackError::PropertyWrite(error.to_string()))
-                } else if player.last_changed() == launched {
-                    Err(TimelinePlaybackError::PoseRejected)
-                } else {
-                    Ok(())
-                }
-            });
-        // A looping, zero-speed one-frame clip commits once without exposing animation markers.
-        // The animation system marks its player changed only when a write commits or errors.
-        if let Some(mut player) = world.get_mut::<AnimationPlayer>(self.entity) {
-            player.pause();
+        let clip = world
+            .resource::<Assets<PropertyAnimationClip>>()
+            .get(self.handle)
+            .cloned()
+            .ok_or(TimelinePlaybackError::PoseRejected)?;
+        match clip.commit_pose(world, self.entity, is_current) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(TimelinePlaybackError::PoseRejected),
+            Err(error) => Err(TimelinePlaybackError::PropertyWrite(error.to_string())),
         }
-        result
     }
 
     pub(super) fn remove(self, world: &mut World) {

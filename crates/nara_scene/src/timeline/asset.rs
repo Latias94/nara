@@ -14,6 +14,8 @@ pub const MAX_TIMELINE_KEYS_PER_TRACK: usize = 16_384;
 pub const MAX_TIMELINE_KEYS: usize = 65_536;
 pub const MAX_TIMELINE_COOKED_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
+#[cfg(feature = "runtime")]
+pub(super) const MAX_MESSAGE_BYTES_PER_UPDATE: usize = 16 * 1024 * 1024;
 
 /// Resolves relative to the entity carrying the timeline player.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +151,35 @@ impl TimelineTrack {
             Self::AudioCue { markers } => markers.len(),
             Self::Activation { intervals, .. } => intervals.len(),
             Self::CameraCut { markers } => markers.len(),
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl TimelineTrack {
+    pub(super) fn marker_message_bytes(&self, index: usize) -> usize {
+        use super::runtime::{TimelineAudioCueEvent, TimelineCameraCutEvent, TimelineSignalEvent};
+
+        let target_bytes = |target: &TimelineTarget| match target {
+            TimelineTarget::Named(name) => name.len(),
+            _ => 0,
+        };
+        match self {
+            Self::Signal { name, markers } => {
+                let marker = &markers[index];
+                size_of::<TimelineSignalEvent>()
+                    + name.len()
+                    + marker.name.len()
+                    + marker.payload.as_ref().map_or(0, String::len)
+            }
+            Self::AudioCue { markers } => {
+                let marker = &markers[index];
+                size_of::<TimelineAudioCueEvent>() + marker.bus.len() + target_bytes(&marker.target)
+            }
+            Self::CameraCut { markers } => {
+                size_of::<TimelineCameraCutEvent>() + target_bytes(&markers[index].camera)
+            }
+            _ => 0,
         }
     }
 }

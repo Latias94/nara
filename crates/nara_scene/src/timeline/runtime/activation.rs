@@ -3,13 +3,55 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use bevy_ecs::{
     entity::Entity,
     entity_disabling::Disabled,
-    world::{EntityWorldMut, World},
+    lifecycle::{Insert, Remove},
+    prelude::{On, ResMut, Resource, World},
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct Activation {
     pub active: bool,
     pub restore: bool,
+}
+
+// Bevy fires Insert for replacement as well as addition. A replacement from outside
+// Timeline takes ownership even if the entity already has Disabled.
+#[derive(Default, Resource)]
+pub(super) struct ActivationDisables(BTreeMap<Entity, DisableSource>);
+
+enum DisableSource {
+    Inserting(Entity),
+    Owned(Entity),
+}
+
+impl ActivationDisables {
+    fn owner(&self, entity: Entity) -> Option<Entity> {
+        match self.0.get(&entity) {
+            Some(DisableSource::Owned(owner)) => Some(*owner),
+            _ => None,
+        }
+    }
+
+    pub(super) fn suspends(world: &World, entity: Entity) -> bool {
+        world.get::<Disabled>(entity).is_some()
+            && world.resource::<Self>().owner(entity) != Some(entity)
+    }
+
+    pub(super) fn inserted(event: On<Insert<Disabled>>, mut sources: ResMut<Self>) {
+        if let Entry::Occupied(mut entry) = sources.0.entry(event.entity) {
+            match *entry.get() {
+                DisableSource::Inserting(owner) => {
+                    entry.insert(DisableSource::Owned(owner));
+                }
+                DisableSource::Owned(_) => {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    pub(super) fn removed(event: On<Remove<Disabled>>, mut sources: ResMut<Self>) {
+        sources.0.remove(&event.entity);
+    }
 }
 
 #[derive(Default)]
@@ -21,10 +63,34 @@ struct ActiveTarget {
 }
 
 impl ActiveTarget {
-    fn active(&self) -> bool {
-        self.owners
+    fn sync(&self, world: &mut World, target: Entity) {
+        let Ok(entity) = world.get_entity(target) else {
+            return;
+        };
+        let disabled = entity.contains::<Disabled>();
+        let (active, owner) = self
+            .owners
             .last_key_value()
-            .map_or(self.original, |(_, claim)| claim.active)
+            .map_or((self.original, None), |(&owner, claim)| {
+                (claim.active, Some(owner))
+            });
+        if active && disabled {
+            world.entity_mut(target).remove::<Disabled>();
+        } else if !active {
+            let mut sources = world.resource_mut::<ActivationDisables>();
+            if let Some(owner) = owner {
+                if !disabled {
+                    sources.0.insert(target, DisableSource::Inserting(owner));
+                } else if let Some(source) = sources.0.get_mut(&target) {
+                    *source = DisableSource::Owned(owner);
+                }
+            } else {
+                sources.0.remove(&target);
+            }
+            if !disabled {
+                world.entity_mut(target).insert(Disabled);
+            }
+        }
     }
 }
 
@@ -44,7 +110,7 @@ impl Activations {
         }
         current.clear();
         for (target, claim) in desired {
-            let Ok(entity) = world.get_entity_mut(target) else {
+            let Ok(entity) = world.get_entity(target) else {
                 continue;
             };
             let entry = self.0.entry(target).or_insert_with(|| ActiveTarget {
@@ -53,7 +119,7 @@ impl Activations {
             });
             entry.owners.insert(owner, claim);
             current.insert(target);
-            set_active(entity, entry.active());
+            entry.sync(world, target);
         }
     }
 
@@ -78,20 +144,20 @@ impl Activations {
         {
             state.original = claim.active;
         }
-        if let Ok(entity) = world.get_entity_mut(target) {
-            set_active(entity, state.active());
+        if world.get::<super::TimelinePlayer>(target).is_some()
+            && world.get::<Disabled>(target).is_some()
+            && world
+                .resource::<ActivationDisables>()
+                .owner(target)
+                .is_none()
+        {
+            // Preserve an external disable when releasing a TimelinePlayer's own claims.
+            state.original = false;
+        } else {
+            state.sync(world, target);
         }
         if state.owners.is_empty() {
             entry.remove();
         }
-    }
-}
-
-fn set_active(mut entity: EntityWorldMut<'_>, active: bool) {
-    let disabled = entity.contains::<Disabled>();
-    if disabled && active {
-        entity.remove::<Disabled>();
-    } else if !disabled && !active {
-        entity.insert(Disabled);
     }
 }

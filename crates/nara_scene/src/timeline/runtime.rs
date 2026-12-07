@@ -4,7 +4,7 @@ use std::{
 };
 
 use bevy_ecs::{
-    change_detection::{Mut, Tick},
+    change_detection::Mut,
     entity_disabling::Disabled,
     lifecycle::HookContext,
     prelude::{
@@ -25,21 +25,19 @@ use nara_core::EntityUuid;
 
 use crate::{
     LiveEntityAddress, SceneManager, SceneMember, SpatialSet,
-    animation::{
-        AnimationClock, AnimationHydrationSet, AnimationPlugin, AnimationSet, AnimationTargetScope,
-    },
+    animation::{AnimationHydrationSet, AnimationPlugin, AnimationSet, AnimationTargetScope},
 };
 
 use super::{
     AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset, TimelineError, TimelineTarget,
-    TimelineTrack,
+    TimelineTrack, asset::MAX_MESSAGE_BYTES_PER_UPDATE,
 };
 
 mod activation;
 mod clock;
 mod pose;
 
-use activation::{Activation, Activations};
+use activation::{Activation, ActivationDisables, Activations};
 use clock::{ClockStep, Crossing, CrossingKind, Cursor, active_at};
 use pose::PoseDriver;
 
@@ -161,6 +159,8 @@ pub enum TimelinePlaybackError {
     MissingTarget(TimelineTarget),
     #[error("the timeline step crosses too many events to publish in one update")]
     CrossingLimit,
+    #[error("timeline messages exceed the byte budget for one update")]
+    MessageByteLimit,
     #[error("the timeline property batch was not committed")]
     PoseRejected,
     #[error("timeline property write failed: {0}")]
@@ -177,7 +177,8 @@ struct Seek {
     fire_events: bool,
 }
 
-/// The sequencer runs even if its owner has `Disabled`, so self-activation can re-enable it.
+/// External `Disabled` suspends playback. A player's own activation track can disable and
+/// re-enable its entity while the timeline advances.
 #[derive(Component)]
 #[component(on_discard = discard_player)]
 pub struct TimelinePlayer {
@@ -319,7 +320,7 @@ pub struct TimelineFinished {
     pub time_secs: f64,
 }
 
-/// Timeline systems prepare pose batches before animation and publish committed state afterward.
+/// Timeline systems prepare samples before animation and commit the pose and state afterward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum TimelineUpdateSet {
     Prepare,
@@ -347,6 +348,9 @@ impl Plugin for TimelinePlugin {
         app.register_asset_loader(TimelineLoader)?
             .init_resource::<TimelineRuntime>()?
             .init_resource::<DiscardedPlayers>()?
+            .init_resource::<ActivationDisables>()?
+            .add_observer(ActivationDisables::inserted)?
+            .add_observer(ActivationDisables::removed)?
             .add_message::<TimelineSignalEvent>()?
             .add_message::<TimelineAudioCueEvent>()?
             .add_message::<TimelineCameraCutEvent>()?
@@ -410,10 +414,12 @@ struct TimelineRuntime {
     players: BTreeMap<Entity, RuntimePlayer>,
     activations: Activations,
     pending: Vec<PendingStep>,
+    message_frame: Option<u64>,
+    message_bytes: usize,
 }
 
-#[derive(Default)]
 struct RuntimePlayer {
+    timeline: Handle<TimelineAsset>,
     pose: Option<PoseDriver>,
     activations: BTreeSet<Entity>,
 }
@@ -448,7 +454,6 @@ struct PendingStep {
     revision: AssetSlotRevision,
     step: ClockStep,
     initial_activation: Option<f64>,
-    pose_tick: Option<Tick>,
 }
 
 impl PendingStep {
@@ -465,10 +470,6 @@ impl PendingStep {
         let revision = assets.slot_revision(player.timeline);
         let duration = f64::from(asset.duration());
         let first = player.cursor.is_none();
-        let initial_position = if player.speed < 0.0 { duration } else { 0.0 };
-        let mut cursor = player
-            .cursor
-            .unwrap_or_else(|| Cursor::new(initial_position));
         let published = player.cursor.map_or(0.0, |cursor| cursor.time as f32);
         let seek = player.seek.or_else(|| {
             (player.time_secs != published).then_some(Seek {
@@ -491,7 +492,16 @@ impl PendingStep {
         {
             return Err(TimelinePlaybackError::NonFiniteClock);
         }
-        if cursor.time > duration {
+        let mut cursor = player.cursor.unwrap_or_else(|| {
+            Cursor::new(if seek.is_some() {
+                player.position_secs()
+            } else if player.speed < 0.0 {
+                duration
+            } else {
+                0.0
+            })
+        });
+        if cursor.time > duration && seek.is_none_or(|seek| !seek.fire_events) {
             cursor.seek(duration);
         }
         let mut step = ClockStep::new(cursor);
@@ -522,8 +532,46 @@ impl PendingStep {
             revision,
             step,
             initial_activation,
-            pose_tick: None,
         }))
+    }
+
+    fn is_current(&self, world: &World) -> bool {
+        let assets = world.resource::<Assets<TimelineAsset>>();
+        world
+            .get::<TimelinePlayer>(self.entity)
+            .is_some_and(|player| player.sampling && Controls::from(player) == self.controls)
+            && !world
+                .resource::<DiscardedPlayers>()
+                .0
+                .contains(&self.entity)
+            && !ActivationDisables::suspends(world, self.entity)
+            && assets.slot_revision(self.controls.timeline) == self.revision
+    }
+
+    fn remaining_message_bytes(&self, available: usize) -> Option<usize> {
+        let initial = self.initial_activation.map_or(0, |_| {
+            self.asset
+                .tracks()
+                .iter()
+                .filter(|track| matches!(track, TimelineTrack::Activation { .. }))
+                .count()
+        });
+        let available = available.checked_sub(
+            initial * size_of::<TimelineActivationEvent>()
+                + usize::from(self.step.finished) * size_of::<TimelineFinished>(),
+        )?;
+        self.step
+            .crossings
+            .iter()
+            .try_fold(available, |remaining, crossing| {
+                let bytes = match crossing.kind {
+                    CrossingKind::Marker(index) => {
+                        self.asset.tracks()[crossing.track].marker_message_bytes(index)
+                    }
+                    CrossingKind::Activation(_) => size_of::<TimelineActivationEvent>(),
+                };
+                remaining.checked_sub(bytes)
+            })
     }
 }
 
@@ -531,7 +579,7 @@ type Players = QueryState<Entity, (With<TimelinePlayer>, Allow<Disabled>)>;
 
 fn prepare_fixed(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
     let delta = world.resource::<FixedTime>().delta().as_secs_f64();
-    prepare(world, query, scratch, AnimationClock::Fixed, |clock| {
+    prepare(world, query, scratch, |clock| {
         (clock == TimelineClock::Fixed).then_some(delta)
     });
 }
@@ -539,31 +587,29 @@ fn prepare_fixed(world: &mut World, query: &mut Players, scratch: Local<Vec<Enti
 fn prepare_frame(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
     let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
     let real_delta = world.resource::<RealTime>().delta.as_secs_f64();
-    prepare(
-        world,
-        query,
-        scratch,
-        AnimationClock::Virtual,
-        |clock| match clock {
-            TimelineClock::Virtual => Some(virtual_delta),
-            TimelineClock::Real => Some(real_delta),
-            TimelineClock::Fixed => None,
-        },
-    );
+    prepare(world, query, scratch, |clock| match clock {
+        TimelineClock::Virtual => Some(virtual_delta),
+        TimelineClock::Real => Some(real_delta),
+        TimelineClock::Fixed => None,
+    });
 }
 
 fn prepare(
     world: &mut World,
     query: &mut Players,
     mut scratch: Local<Vec<Entity>>,
-    animation_clock: AnimationClock,
     delta: impl Fn(TimelineClock) -> Option<f64>,
 ) {
     clean_up(world);
     scratch.clear();
     scratch.extend(query.iter(world));
     scratch.sort_unstable();
+    let frame = world.resource::<RealTime>().frame;
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
+        if runtime.message_frame != Some(frame) {
+            runtime.message_frame = Some(frame);
+            runtime.message_bytes = MAX_MESSAGE_BYTES_PER_UPDATE;
+        }
         for &entity in scratch.iter() {
             let Some(player) = world.get::<TimelinePlayer>(entity) else {
                 continue;
@@ -571,13 +617,14 @@ fn prepare(
             if !matches!(
                 player.state,
                 TimelinePlaybackState::Playing | TimelinePlaybackState::Paused
-            ) {
+            ) || ActivationDisables::suspends(world, entity)
+            {
                 continue;
             }
             let Some(delta) = delta(player.clock) else {
                 continue;
             };
-            let mut sample = match PendingStep::new(world, entity, player, delta) {
+            let sample = match PendingStep::new(world, entity, player, delta) {
                 Ok(Some(sample)) => sample,
                 Ok(None) => continue,
                 Err(error) => {
@@ -585,42 +632,45 @@ fn prepare(
                     continue;
                 }
             };
-            let entry = runtime.players.entry(entity).or_default();
+            let Some(remaining) = sample.remaining_message_bytes(runtime.message_bytes) else {
+                record_error(world, entity, TimelinePlaybackError::MessageByteLimit);
+                continue;
+            };
+            let entry = runtime
+                .players
+                .entry(entity)
+                .or_insert_with(|| RuntimePlayer {
+                    timeline: sample.controls.timeline,
+                    pose: None,
+                    activations: BTreeSet::new(),
+                });
             if sample.asset.properties.is_empty() {
                 if let Some(driver) = entry.pose.take() {
                     driver.remove(world);
                 }
-            } else {
-                let launch = (|| {
-                    if entry.pose.is_none() {
-                        entry.pose = Some(PoseDriver::new(world)?);
-                    }
-                    entry
-                        .pose
-                        .as_mut()
-                        .ok_or(TimelinePlaybackError::PoseRejected)?
-                        .launch(
-                            world,
-                            entity,
-                            &sample.asset,
-                            sample.step.cursor.time,
-                            animation_clock,
-                        )
-                })();
-                match launch {
-                    Ok(tick) => sample.pose_tick = Some(tick),
-                    Err(error) => {
-                        record_error(world, entity, error);
-                        continue;
-                    }
-                }
+            } else if let Err(error) = prepare_pose(world, entry, &sample) {
+                record_error(world, entity, error);
+                continue;
             }
+            runtime.message_bytes = remaining;
             if let Some(mut player) = world.get_mut::<TimelinePlayer>(entity) {
                 player.sampling = true;
             }
             runtime.pending.push(sample);
         }
     });
+}
+
+fn prepare_pose(
+    world: &mut World,
+    entry: &mut RuntimePlayer,
+    sample: &PendingStep,
+) -> Result<(), TimelinePlaybackError> {
+    let driver = match &mut entry.pose {
+        Some(driver) => driver,
+        slot => slot.insert(PoseDriver::new(world)?),
+    };
+    driver.launch(world, sample.entity, &sample.asset, sample.step.cursor.time)
 }
 
 fn commit(world: &mut World) {
@@ -630,19 +680,26 @@ fn commit(world: &mut World) {
             let Some(entry) = runtime.players.get_mut(&sample.entity) else {
                 continue;
             };
-            let pose = sample.pose_tick.map_or(Ok(()), |tick| {
+            if !sample.is_current(world) {
+                continue;
+            }
+            // Finish the pose and publish the clock in one exclusive operation. Each property
+            // setter can invalidate the live TimelinePlayer before the batch commits.
+            let pose = if sample.asset.properties.is_empty() {
+                Ok(())
+            } else {
                 entry
                     .pose
                     .as_ref()
-                    .ok_or(TimelinePlaybackError::PoseRejected)?
-                    .accept(world, tick)
-            });
+                    .ok_or(TimelinePlaybackError::PoseRejected)
+                    .and_then(|pose| pose.commit(world, |world| sample.is_current(world)))
+            };
+            if !sample.is_current(world) {
+                continue;
+            }
             let Some(mut player) = world.get_mut::<TimelinePlayer>(sample.entity) else {
                 continue;
             };
-            if !player.sampling || Controls::from(&*player) != sample.controls {
-                continue;
-            }
             player.sampling = false;
             if let Err(error) = pose {
                 player.error = Some(error);
@@ -673,14 +730,28 @@ fn clean_up(world: &mut World) {
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
         let runtime = &mut *runtime;
         runtime.players.retain(|&entity, entry| {
-            let current = world.get::<TimelinePlayer>(entity).is_some_and(|player| {
+            let playing = world.get::<TimelinePlayer>(entity).filter(|player| {
                 matches!(
                     player.state,
                     TimelinePlaybackState::Playing | TimelinePlaybackState::Paused
                 )
             });
-            if current && !discarded.contains(&entity) {
+            if playing.is_some_and(|player| {
+                player.timeline == entry.timeline
+                    && world
+                        .resource::<Assets<TimelineAsset>>()
+                        .get(player.timeline)
+                        .is_some()
+                    && !ActivationDisables::suspends(world, entity)
+            }) && !discarded.contains(&entity)
+            {
                 return true;
+            }
+            if playing.is_some()
+                && let Some(mut player) = world.get_mut::<TimelinePlayer>(entity)
+            {
+                // A paused player needs to sample again when its asset or entity becomes available.
+                player.revision = None;
             }
             if let Some(driver) = entry.pose.take() {
                 driver.remove(world);

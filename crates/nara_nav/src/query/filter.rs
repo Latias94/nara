@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::asset::MAX_LINKS_PER_FACE;
+
 pub(crate) const AREA_COUNT: usize = u64::BITS as usize;
 pub(crate) const DEFAULT_AREA_COSTS: [f32; AREA_COUNT] = [1.0; AREA_COUNT];
 
@@ -150,6 +152,12 @@ pub enum NavQueryError {
     InvalidCost,
     #[error("both navigation link endpoints must be finite and within snap distance of the mesh")]
     InvalidLinkEndpoints,
+    #[error("the off-mesh link duplicates a resolved crossing")]
+    DuplicateLink,
+    #[error(
+        "navigation triangle {0} supports at most {MAX_LINKS_PER_FACE} incident off-mesh links"
+    )]
+    LinkDegree(u32),
     #[error("navigation link identifiers are exhausted")]
     LinkLimit,
 }

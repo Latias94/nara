@@ -4,12 +4,15 @@ use glam::DVec2;
 use nara_core::Vec2;
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
-use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+use spade::{
+    ConstrainedDelaunayTriangulation, Point2, Triangulation, handles::FixedUndirectedEdgeHandle,
+};
 
 use crate::{
     NavAreaId, NavAreaMask, NavMesh2dAsset, NavMeshError, OffMeshLink2d,
     asset::{MAX_COORDINATE, MAX_ROWS},
     query::{AREA_COUNT, DEFAULT_AREA_COSTS},
+    query2d::surface::orient,
 };
 
 /// Polygon geometry in world XY. Rings may use either winding and may repeat their first
@@ -170,7 +173,7 @@ impl Contour {
         let corner = self.vertices[index];
         let previous = self.vertices[(index + count - 1) % count];
         let next = self.vertices[(index + 1) % count];
-        (next - corner).perp_dot(previous - corner)
+        orient(corner, next, previous)
     }
 }
 
@@ -255,7 +258,7 @@ impl Edge {
     }
 
     fn side_of(self, point: DVec2) -> f64 {
-        self.direction().perp_dot(point - self.start)
+        orient(self.start, self.end, point)
     }
 
     fn contains(self, point: DVec2) -> bool {
@@ -372,11 +375,11 @@ fn containing_contours(edges: &RTree<Edge>, point: DVec2, inside: &mut BTreeSet<
 fn validate_contours(contours: &[Contour], edges: &RTree<Edge>) -> Result<(), NavBake2dError> {
     for contour in contours {
         let origin = contour.vertices[0];
-        let baseline = contour.vertices[1] - origin;
+        let baseline = contour.vertices[1];
         if contour.sides().any(|[start, end]| start == end)
             || contour.vertices[2..]
                 .iter()
-                .all(|&point| baseline.perp_dot(point - origin) == 0.0)
+                .all(|&point| orient(origin, baseline, point) == 0.0)
         {
             return Err(NavBake2dError::DegenerateContour(contour.id));
         }
@@ -385,9 +388,8 @@ fn validate_contours(contours: &[Contour], edges: &RTree<Edge>) -> Result<(), Na
         let contour = &contours[edge.contour];
         let count = contour.vertices.len();
         let next_side = (edge.side + 1) % count;
-        let next = contour.vertices[(next_side + 1) % count] - edge.end;
-        let direction = edge.direction();
-        if direction.perp_dot(next) == 0.0 && direction.dot(next) < 0.0 {
+        let next = contour.vertices[(next_side + 1) % count];
+        if edge.side_of(next) == 0.0 && edge.direction().dot(next - edge.end) < 0.0 {
             return Err(NavBake2dError::SelfIntersectingContour(contour.id));
         }
         for other in edges.locate_in_envelope_intersecting(edge.envelope()) {
@@ -654,6 +656,56 @@ struct BakedSurface {
     areas: Vec<NavAreaId>,
 }
 
+type Cdt = ConstrainedDelaunayTriangulation<Point2<f64>>;
+type EdgeContours = BTreeMap<FixedUndirectedEdgeHandle, Vec<usize>>;
+
+fn classify_faces(
+    cdt: &Cdt,
+    contours: &[Contour],
+    edge_contours: &EdgeContours,
+) -> Vec<Option<NavAreaId>> {
+    let mut visited = vec![false; cdt.num_all_faces()];
+    let mut areas = vec![None; cdt.num_all_faces()];
+    visited[cdt.outer_face().index()] = true;
+    let mut pending = cdt
+        .convex_hull()
+        .map(|edge| (edge.rev(), false))
+        .collect::<Vec<_>>();
+    let mut walkable = false;
+    let mut regions = BTreeSet::new();
+    // Toggle the same constraints on descent and backtracking to keep one active contour set.
+    while let Some((edge, backtrack)) = pending.pop() {
+        let face = edge.face();
+        if !backtrack && std::mem::replace(&mut visited[face.index()], true) {
+            continue;
+        }
+        if let Some(indices) = edge_contours.get(&edge.as_undirected().fix()) {
+            for &index in indices {
+                if contours[index].id.is_boundary() {
+                    walkable = !walkable;
+                } else if !regions.insert(index) {
+                    regions.remove(&index);
+                }
+            }
+        }
+        if backtrack {
+            continue;
+        }
+        if walkable {
+            areas[face.index()] = Some(
+                regions
+                    .last()
+                    .map_or(NavAreaId::default(), |&index| contours[index].area),
+            );
+        }
+        if let Some(face) = face.as_inner() {
+            pending.push((edge, true));
+            pending.extend(face.adjacent_edges().map(|edge| (edge.rev(), false)));
+        }
+    }
+    areas
+}
+
 fn triangulate(contours: &[Contour], edges: &RTree<Edge>) -> Result<BakedSurface, NavBake2dError> {
     let points = contours
         .iter()
@@ -661,7 +713,7 @@ fn triangulate(contours: &[Contour], edges: &RTree<Edge>) -> Result<BakedSurface
         .map(|&point| vertex_key(point))
         .collect::<BTreeSet<_>>();
     // Give cocircular points and shared constraints a stable insertion order.
-    let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
+    let mut cdt = Cdt::new();
     let indices = points
         .into_iter()
         .map(|key| {
@@ -670,37 +722,34 @@ fn triangulate(contours: &[Contour], edges: &RTree<Edge>) -> Result<BakedSurface
                 .map(|index| (key, index))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let constraints = edges
-        .iter()
-        .map(|edge| {
-            let a = indices[&vertex_key(edge.start)];
-            let b = indices[&vertex_key(edge.end)];
-            [a.min(b), a.max(b)]
-        })
-        .collect::<BTreeSet<_>>();
-    for [a, b] in constraints {
-        if cdt.try_add_constraint(a, b).is_empty() {
+    let mut constraints = BTreeMap::new();
+    for edge in edges.iter() {
+        let a = indices[&vertex_key(edge.start)];
+        let b = indices[&vertex_key(edge.end)];
+        constraints
+            .entry([a.min(b), a.max(b)])
+            .or_insert_with(Vec::new)
+            .push(edge.contour);
+    }
+    let mut edge_contours = EdgeContours::new();
+    for ([a, b], contours) in constraints {
+        let segments = cdt.try_add_constraint(a, b);
+        if segments.is_empty() {
             return Err(NavBake2dError::ConstraintPrecision);
+        }
+        for segment in segments {
+            edge_contours
+                .entry(segment.as_undirected())
+                .or_default()
+                .extend(&contours);
         }
     }
 
-    let mut inside = BTreeSet::new();
+    let face_areas = classify_faces(&cdt, contours, &edge_contours);
     let mut faces = Vec::new();
     let mut used = vec![false; cdt.num_vertices()];
     for face in cdt.inner_faces() {
-        let [a, b, c] = face.positions().map(|point| DVec2::new(point.x, point.y));
-        containing_contours(edges, (a + b + c) / 3.0, &mut inside);
-        let mut walkable = false;
-        let mut blocked = false;
-        let mut area = NavAreaId::default();
-        for &id in &inside {
-            match contours[id].id {
-                NavBake2dContour::Walkable(_) => walkable = true,
-                NavBake2dContour::Hole(_) => blocked = true,
-                NavBake2dContour::Region(_) => area = contours[id].area,
-            }
-        }
-        if walkable && !blocked {
+        if let Some(area) = face_areas[face.index()] {
             if faces.len() == MAX_ROWS {
                 return Err(NavBake2dError::TooLarge);
             }
@@ -788,6 +837,23 @@ mod tests {
                 (b - a).perp_dot(c - a) * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn retains_an_ultra_thin_walkable_triangle_by_constraint_parity() {
+        let ring = polygon([[0.0, 0.0], [1e-20, 0.0], [1.0, 1.0]]);
+        let mesh = bake_nav_mesh_2d(
+            NavBake2dInput {
+                walkable: vec![ring.clone()],
+                ..Default::default()
+            },
+            NavBake2dSettings { agent_radius: 0.0 },
+        )
+        .unwrap();
+        assert_eq!(mesh.vertices().len(), 3);
+        assert!(ring.iter().all(|vertex| mesh.vertices().contains(vertex)));
+        assert_eq!(mesh.triangles().len(), 1);
+        assert_eq!(mesh.triangle_areas(), [NavAreaId(0)]);
     }
 
     #[test]

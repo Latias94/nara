@@ -13,7 +13,10 @@ mod query2d;
 mod steering;
 mod steering2d;
 
-pub use asset::{NavMesh2dAsset, NavMeshAsset, NavMeshError, OffMeshLink2d};
+pub use asset::{
+    NavMesh2dAsset, NavMeshAsset, NavMeshDimension, NavMeshError, OffMeshLink2d,
+    validate_cooked_nav_mesh,
+};
 pub use query::{
     NavAreaId, NavAreaMask, NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavQueryError,
     NavQueryFilter, NavRaycastHit, NavRaycastOutcome, NavReachability, OffMeshLink3d,
