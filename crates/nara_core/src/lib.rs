@@ -12,6 +12,7 @@ mod layers;
 pub mod limits;
 pub mod rng;
 pub mod source;
+pub mod spline;
 pub mod time;
 pub mod vfs;
 #[cfg(all(feature = "visual-verification", any(unix, windows)))]

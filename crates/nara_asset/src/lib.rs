@@ -7,6 +7,7 @@ pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
 mod database;
+pub mod dependency;
 pub mod fret;
 mod identity;
 pub mod image;

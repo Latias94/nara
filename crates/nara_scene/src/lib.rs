@@ -12,12 +12,16 @@ pub mod cook;
 pub mod cooked;
 mod lifecycle;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
+pub mod loc;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 mod prefab_identity;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "save")]
 pub mod save;
 pub mod spatial;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+pub mod table;
 
 pub use lifecycle::{DespawnAfter, Tags};
 #[cfg(feature = "runtime")]

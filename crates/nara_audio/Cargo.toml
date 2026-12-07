@@ -13,6 +13,7 @@ nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_reflect = { workspace = true, features = ["postcard"] }
 nara_scene.workspace = true
+ron = { workspace = true, optional = true }
 serde.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["ogg", "pcm", "vorbis", "wav"] }
 # The Ogg reader also parses FLAC metadata, a feature missing from its Symphonia 0.6 manifest.
@@ -54,7 +55,7 @@ web-sys = { version = "0.3.107", optional = true, features = [
 
 [features]
 default = []
-authoring = ["nara_asset/authoring", "cooked"]
+authoring = ["nara_asset/authoring", "cooked", "dep:ron"]
 cooked = ["nara_asset/cooked"]
 device = ["dep:kira", "dep:send_wrapper", "dep:wasm-bindgen", "dep:web-sys"]
 pipewire = ["device", "dep:cpal"]

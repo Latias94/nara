@@ -2523,6 +2523,7 @@ dependencies = [
  "nara_core",
  "nara_reflect",
  "nara_scene",
+ "ron",
  "send_wrapper",
  "serde",
  "symphonia",
