@@ -1,9 +1,31 @@
 use std::sync::Arc;
 
-use nara::ui::core::{
-    ActiveInputDevice, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
-    NavDirection, PointerButton, PointerId, PseudoState, SeatId, UiAction, Utf16Range,
-    layout::ViewportMetrics, text::Blob,
+use nara::{
+    app::App,
+    asset::AssetPlugin,
+    audio::{AudioBusId, AudioMixer, AudioPlugin},
+    ecs::bevy_ecs::{
+        message::Messages,
+        schedule::{IntoScheduleConfigs, Schedule},
+    },
+    input::InputPlugin,
+    ui::{
+        UiActionEvent, UiPlugin,
+        core::{
+            ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke,
+            Modifiers, NavDirection, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
+            UiAction, Utf16Range, layout::ViewportMetrics, semantics::SemanticsRole, text::Blob,
+        },
+    },
+};
+
+use crate::{
+    audio::{ARRIVAL_BUS, MENU_BUS, MenuSounds},
+    campaign::Campaign,
+    desktop::{
+        menu::{MenuFlow, MenuOrigin, Screen, route},
+        settings as game_settings,
+    },
 };
 
 use super::*;
@@ -15,16 +37,19 @@ fn prepare(document: &mut UiDocument) {
 }
 
 fn node(document: &UiDocument, key: &str) -> NodeId {
-    find_node(document.tree(), document.root(), key).unwrap_or_else(|| panic!("missing {key}"))
+    document
+        .tree()
+        .find_by_key(document.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
 }
 
-fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) {
+fn pointer_button(document: &UiDocument, key: &str, fraction: f32, pressed: bool) -> InputEvent {
     let bounds = document.tree().visual_bounds(node(document, key)).unwrap();
     let point = [
         bounds.x + bounds.width * fraction,
         bounds.y + bounds.height * 0.5,
     ];
-    let event = if pressed {
+    if pressed {
         InputEvent::PointerDown {
             id: PointerId::Mouse,
             point,
@@ -36,59 +61,137 @@ fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) {
             point,
             button: PointerButton::Primary,
         }
-    };
-    assert!(document.dispatch(event).consumed);
+    }
+}
+
+fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) -> bool {
+    let event = pointer_button(document, key, fraction, pressed);
+    document.dispatch(event).consumed
 }
 
 fn click(document: &mut UiDocument, key: &str, fraction: f32) {
-    button(document, key, fraction, true);
-    button(document, key, fraction, false);
+    assert!(button(document, key, fraction, true));
+    assert!(button(document, key, fraction, false));
+}
+
+fn gamepad_confirm(seat: SeatId) -> InputEvent {
+    InputEvent::Confirm {
+        device: ActiveInputDevice::Gamepad,
+        seat,
+    }
+}
+
+fn gamepad_cancel(seat: SeatId) -> InputEvent {
+    InputEvent::Cancel {
+        device: ActiveInputDevice::Gamepad,
+        seat,
+    }
+}
+
+fn gamepad_navigate(seat: SeatId, direction: NavDirection) -> InputEvent {
+    InputEvent::Navigate {
+        direction,
+        device: ActiveInputDevice::Gamepad,
+        seat,
+    }
+}
+
+fn key_down(key: KeyCode) -> InputEvent {
+    InputEvent::KeyDown {
+        stroke: KeyStroke::logical(key, Modifiers::default()),
+        repeat: false,
+    }
 }
 
 #[test]
-fn title_sector_picker_keeps_its_bounds_clicks_and_unlock_rule() {
-    let mut world = World::new();
-    world.insert_non_send(Ui::default());
-    let mut check = |unlocked, initial, results| {
+fn title_sector_picker_commits_only_unlocked_choices() {
+    for unlocked in [false, true] {
+        let mut world = World::new();
+        world.insert_non_send(Ui::default());
+        world.init_resource::<Campaign>();
+        if unlocked {
+            world.resource_mut::<Campaign>().progress.sector_one_best_ms = Some(3_175);
+        }
         let title = View::mount(
             &mut world,
             Page::Title,
             &Settings::default(),
             unlocked,
-            initial,
+            0,
             "",
         )
         .unwrap();
-        let picker = title.node(&world, "sector-picker").unwrap();
-        for (fraction, expected) in results {
-            let mut ui = world.non_send_mut::<Ui>();
-            let mut document = ui.document_mut(title.id()).unwrap();
-            prepare(&mut document);
-            assert_eq!(document.tree().visual_bounds(picker).unwrap().height, 38.0);
-            let disabled = document
-                .tree()
-                .pseudo_state(node(&document, "continue"))
-                .contains(PseudoState::DISABLED);
-            assert_eq!(disabled, !unlocked);
-            click(&mut document, "sector-picker", fraction);
-            assert_eq!(document.tree().focused(), Some(picker));
-            drop(document);
-            assert_eq!(title.selected_sector(&world), expected);
-        }
         let id = title.id();
-        title.unmount(&mut world);
+        let picker = title.node(&world, "sector-picker").unwrap();
+        let mut flow = MenuFlow::new();
+        flow.view = Some(title);
+        for (key, expected) in [
+            ("picker-next", usize::from(unlocked)),
+            ("picker-previous", 0),
+        ] {
+            let edits = {
+                let mut ui = world.non_send_mut::<Ui>();
+                let mut document = ui.document_mut(id).unwrap();
+                prepare(&mut document);
+                assert_eq!(document.tree().visual_bounds(picker).unwrap().height, 38.0);
+                assert_eq!(
+                    document.tree().semantic_node(picker).unwrap().role,
+                    SemanticsRole::ListBox
+                );
+                for key in ["continue", "picker-next"] {
+                    assert_eq!(
+                        document
+                            .tree()
+                            .pseudo_state(node(&document, key))
+                            .contains(PseudoState::DISABLED),
+                        !unlocked
+                    );
+                }
+                if key == "picker-next" && !unlocked {
+                    button(&mut document, key, 0.5, true);
+                    button(&mut document, key, 0.5, false);
+                    assert!(!document.drain_actions().iter().any(|action| {
+                        matches!(
+                            action,
+                            UiAction::SetPath {
+                                mode: EditMode::Absolute(UiValue::I64(1)),
+                                ..
+                            }
+                        )
+                    }));
+                    continue;
+                }
+                click(&mut document, key, 0.5);
+                assert_eq!(document.tree().focused(), Some(picker));
+                document.drain_actions()
+            };
+            for action in edits
+                .into_iter()
+                .filter(|action| matches!(action, UiAction::SetPath { .. }))
+            {
+                flow.action(
+                    &mut world,
+                    UiActionEvent {
+                        ui: id,
+                        name: Some(SECTOR_PATH.into()),
+                        action,
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                flow.view.as_ref().unwrap().selected_sector(&world),
+                expected
+            );
+        }
+        flow.view.take().unwrap().unmount(&mut world);
         assert!(world.non_send::<Ui>().document(id).is_none());
-    };
-    check(true, 0, [(0.9, 1), (0.1, 0)]);
-    check(false, 1, [(0.9, 0), (0.1, 0)]);
+    }
 }
 
 #[test]
 fn recovered_campaign_unlocks_continue_on_the_mounted_title() {
-    use crate::{
-        campaign::Campaign,
-        desktop::menu::{MenuFlow, sync_title_progress},
-    };
+    use crate::desktop::menu::sync_title_progress;
 
     let mut world = World::new();
     world.insert_non_send(Ui::default());
@@ -160,7 +263,7 @@ fn menu_confirmation_and_cancel_emit_the_page_actions() {
 }
 
 #[test]
-fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
+fn settings_commit_native_edits_and_preserve_scroll_on_sync() {
     let mut settings = Settings::default();
     let mut world = World::new();
     world.insert_non_send(Ui::default());
@@ -180,64 +283,86 @@ fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
     prepare(&mut document);
     let bounds = document.tree().visual_bounds(master).unwrap();
     assert!(bounds.width > 100.0);
-    button(&mut document, "master", 0.36, true);
+    let thumb = node(&document, "master-thumb");
+    assert_eq!(
+        document.tree().semantic_node(thumb).unwrap().role,
+        SemanticsRole::Slider
+    );
+    assert!(button(&mut document, "master", 0.36, true));
     document.dispatch(InputEvent::PointerMove {
         id: PointerId::Mouse,
         point: [bounds.x + bounds.width * 0.62, bounds.y - 50.0],
         delta: [30.0, -60.0],
     });
-    button(&mut document, "master", 0.49, false);
-    document.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Left), Modifiers::default()),
-        repeat: false,
-    });
-    assert!(
-        document
-            .dispatch(InputEvent::Confirm {
-                device: ActiveInputDevice::Gamepad,
-                seat: SeatId::PRIMARY,
-            })
-            .consumed
-    );
-    assert!(
-        document
-            .dispatch(InputEvent::Navigate {
-                direction: NavDirection::Up,
-                device: ActiveInputDevice::Gamepad,
-                seat: SeatId::PRIMARY,
-            })
-            .consumed
-    );
-    assert!(
-        document
-            .dispatch(InputEvent::Cancel {
-                device: ActiveInputDevice::Gamepad,
-                seat: SeatId::PRIMARY,
-            })
-            .consumed
-    );
-    assert_eq!(document.tree().focused(), Some(master));
-    click(&mut document, "window-mode", 0.94);
-    let muted = node(&document, "muted");
-    document.set_focus(Some(muted));
-    assert!(
-        document
-            .dispatch(InputEvent::Confirm {
-                device: ActiveInputDevice::Gamepad,
-                seat: SeatId::PRIMARY,
-            })
-            .consumed
-    );
-    let actions = host_edits(&mut document);
+    let mut drag = document.drain_actions();
+    assert!(drag.iter().any(|action| matches!(
+        action,
+        UiAction::SetPath {
+            phase: EditPhase::Live,
+            ..
+        }
+    )));
+    assert!(drag.iter().all(|action| !matches!(
+        action,
+        UiAction::SetPath {
+            phase: EditPhase::Commit,
+            ..
+        }
+    )));
+    assert!(button(&mut document, "master", 0.49, false));
+    drag.extend(document.drain_actions());
+    let transactions: Vec<_> = drag
+        .iter()
+        .filter_map(|action| match action {
+            UiAction::SetPath { phase, tx, .. } => Some((*phase, *tx)),
+            _ => None,
+        })
+        .collect();
+    let Some(&(EditPhase::Begin, tx)) = transactions.first() else {
+        panic!("slider published no Begin: {transactions:?}");
+    };
+    assert!(transactions.iter().all(|&(_, observed)| observed == tx));
     assert_eq!(
-        actions,
+        accept_edits(&mut document, drag),
+        [("settings.master".into(), UiValue::F64(0.5))]
+    );
+    assert_eq!(document.tree().focused(), Some(thumb));
+
+    assert!(
+        document
+            .dispatch(key_down(KeyCode::Arrow(NavDirection::Left)))
+            .consumed
+    );
+    assert_eq!(
+        host_edits(&mut document),
+        [("settings.master".into(), UiValue::F64(0.45))]
+    );
+    assert!(document.dispatch(gamepad_confirm(SeatId::PRIMARY)).consumed);
+    assert!(
+        document
+            .dispatch(gamepad_navigate(SeatId::PRIMARY, NavDirection::Up))
+            .consumed
+    );
+    assert_eq!(
+        host_edits(&mut document),
+        [("settings.master".into(), UiValue::F64(0.5))]
+    );
+    assert!(document.dispatch(gamepad_cancel(SeatId::PRIMARY)).consumed);
+    assert!(!has_trigger(&mut document, "back"));
+    assert_eq!(document.tree().focused(), Some(thumb));
+
+    click(&mut document, "picker-next", 0.5);
+    let muted = node(&document, "muted");
+    assert_eq!(
+        document.tree().semantic_node(muted).unwrap().role,
+        SemanticsRole::Switch
+    );
+    document.set_focus(Some(muted));
+    assert!(document.dispatch(gamepad_confirm(SeatId::PRIMARY)).consumed);
+    assert_eq!(
+        host_edits(&mut document),
         [
-            ("settings.master".into(), UiValue::F64(f64::from(0.35_f32))),
-            ("settings.master".into(), UiValue::F64(f64::from(0.60_f32))),
-            ("settings.master".into(), UiValue::F64(f64::from(0.50_f32))),
-            ("settings.master".into(), UiValue::F64(f64::from(0.45_f32))),
-            ("settings.master".into(), UiValue::F64(f64::from(0.50_f32))),
-            ("settings.window_mode".into(), UiValue::Bool(true)),
+            ("settings.window_mode".into(), UiValue::I64(1)),
             ("settings.muted".into(), UiValue::Bool(true)),
         ]
     );
@@ -262,6 +387,352 @@ fn settings_preserve_gesture_updates_and_retained_scroll_on_sync() {
     assert_eq!(node(&document, "settings-scroll"), scroll);
     assert!(
         matches!(value(document.data(), "bindings.pause_keyboard"), Some(UiValue::Str(label)) if label.as_ref() == "Press a key…")
+    );
+}
+
+#[test]
+fn gamepad_diagonals_route_spatially_until_a_seat_engages_a_control() {
+    let seat = SeatId(7);
+    let mut title = View::build(Page::Title, &Settings::default(), true, 0, "").unwrap();
+    prepare(&mut title);
+    let new_run = node(&title, "new-run");
+    title.set_focus(Some(new_run));
+    assert!(
+        title
+            .dispatch(gamepad_navigate(seat, NavDirection::DownLeft))
+            .consumed
+    );
+    assert_eq!(
+        title.tree().input_navigation(),
+        Some(NavDirection::DownLeft)
+    );
+    assert_ne!(title.tree().focused_for_seat(seat), Some(new_run));
+    assert!(host_edits(&mut title).is_empty());
+
+    use NavDirection::{DownLeft, DownRight, UpLeft, UpRight};
+    for (direction, expected) in [
+        (UpLeft, 0.45),
+        (DownLeft, 0.45),
+        (UpRight, 0.55),
+        (DownRight, 0.55),
+    ] {
+        let mut settings = Settings::default();
+        settings.master = 0.5;
+        let mut document = View::build(Page::Settings, &settings, false, 0, "").unwrap();
+        prepare(&mut document);
+        let thumb = node(&document, "master-thumb");
+        document.set_focus(Some(thumb));
+        assert!(document.dispatch(gamepad_confirm(seat)).consumed);
+        assert!(document.tree().gamepad_engaged_for_seat(seat));
+        assert!(host_edits(&mut document).is_empty());
+
+        assert!(
+            document
+                .dispatch(gamepad_navigate(seat, direction))
+                .consumed
+        );
+        assert_eq!(document.tree().focused_for_seat(seat), Some(thumb));
+        let actions = document.drain_actions();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, UiAction::SetPath {
+            seat: origin, surface, source_kind: ChangeSource::Gamepad, phase: EditPhase::Commit, ..
+        } if *origin == seat && surface.root == document.root()))
+        );
+        assert_eq!(
+            accept_edits(&mut document, actions),
+            [("settings.master".into(), UiValue::F64(expected))]
+        );
+        assert!(document.dispatch(gamepad_cancel(seat)).consumed);
+        assert!(!document.tree().gamepad_engaged_for_seat(seat));
+        assert!(!has_trigger(&mut document, "back"));
+        assert!(document.dispatch(gamepad_cancel(seat)).consumed);
+        assert!(has_trigger(&mut document, "back"));
+    }
+}
+
+#[test]
+fn diagonal_sector_selection_respects_the_locked_option() {
+    use NavDirection::{DownLeft, UpRight};
+
+    let seat = SeatId::PRIMARY;
+    for unlocked in [false, true] {
+        let mut document = View::build(Page::Title, &Settings::default(), unlocked, 0, "").unwrap();
+        prepare(&mut document);
+        let picker = node(&document, "sector-picker");
+        document.set_focus(Some(picker));
+        assert!(document.dispatch(gamepad_confirm(seat)).consumed);
+        assert!(document.tree().gamepad_engaged_for_seat(seat));
+        assert!(host_edits(&mut document).is_empty());
+
+        assert!(document.dispatch(gamepad_navigate(seat, UpRight)).consumed);
+        let edits = host_edits(&mut document);
+        if unlocked {
+            assert_eq!(edits, [(SECTOR_PATH.into(), UiValue::I64(1))]);
+            assert!(document.dispatch(gamepad_navigate(seat, DownLeft)).consumed);
+            assert_eq!(
+                host_edits(&mut document),
+                [(SECTOR_PATH.into(), UiValue::I64(0))]
+            );
+        } else {
+            assert!(edits.is_empty());
+        }
+        assert_eq!(document.tree().focused_for_seat(seat), Some(picker));
+    }
+}
+
+#[test]
+fn keyboard_volume_steps_from_a_saved_off_grid_value() {
+    let mut settings = Settings::default();
+    settings.master = 0.38;
+    let mut document = View::build(Page::Settings, &settings, false, 0, "").unwrap();
+    prepare(&mut document);
+    let thumb = node(&document, "master-thumb");
+    document.set_focus(Some(thumb));
+    assert!(
+        document
+            .dispatch(key_down(KeyCode::Arrow(NavDirection::Right)))
+            .consumed
+    );
+    assert_eq!(
+        host_edits(&mut document),
+        [("settings.master".into(), UiValue::F64(0.4))]
+    );
+    assert!(
+        document
+            .dispatch(key_down(KeyCode::Arrow(NavDirection::Down)))
+            .consumed
+    );
+    assert_ne!(document.tree().focused(), Some(thumb));
+    assert!(host_edits(&mut document).is_empty());
+}
+
+#[test]
+fn callsign_text_commits_in_the_same_batch_apply_in_order() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let commits = publish_input_batch(world, id, |document| {
+        scroll_settings(document, 1_000.0);
+        prepare(document);
+        click(document, "callsign", 0.5);
+        vec![
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(
+                    KeyCode::Character("a".into()),
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                ),
+                repeat: false,
+            },
+            InputEvent::TextCommit("NIGHT".into()),
+            InputEvent::TextCommit(" RELAY".into()),
+        ]
+    });
+    assert_eq!(
+        commits,
+        [
+            UiValue::Str("NIGHT".into()),
+            UiValue::Str("NIGHT RELAY".into())
+        ]
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().callsign, "NIGHT RELAY");
+    let mut ui = world.non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    prepare(&mut document);
+    assert_eq!(
+        document
+            .tree()
+            .text_edit(node(&document, "callsign"))
+            .unwrap()
+            .draft(),
+        "NIGHT RELAY"
+    );
+}
+
+#[test]
+fn volume_arrow_adjustments_in_the_same_batch_apply_in_order() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let commits = publish_input_batch(world, id, |document| {
+        document.set_focus(Some(node(document, "master-thumb")));
+        vec![key_down(KeyCode::Arrow(NavDirection::Right)); 2]
+    });
+    assert_eq!(commits, [UiValue::F64(0.55), UiValue::F64(0.60)]);
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().master, 0.60);
+    assert_volume(world, id, "master", &[AudioBusId::MASTER], 0.60, "60%");
+}
+
+#[test]
+fn volume_drag_previews_mixer_and_readout_then_restores_or_commits() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let buses = [
+        AudioBusId::SFX,
+        AudioBusId::new(ARRIVAL_BUS),
+        AudioBusId::new(MENU_BUS),
+    ];
+    assert_volume(world, id, "sfx", &buses, 0.5, "50%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.25, true)]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.25, "25%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            let bounds = document
+                .tree()
+                .visual_bounds(node(document, "sfx"))
+                .unwrap();
+            vec![InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                point: [
+                    bounds.x + bounds.width * 0.4,
+                    bounds.y + bounds.height * 0.5,
+                ],
+                delta: [bounds.width * 0.15, 0.0],
+            }]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.4, "40%");
+
+    assert!(
+        publish_input_batch(world, id, |_| {
+            vec![InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            }]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.5, "50%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.75, true)]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.75, "75%");
+
+    assert_eq!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.75, false)]
+        }),
+        [UiValue::F64(0.75)]
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.75);
+    assert_volume(world, id, "sfx", &buses, 0.75, "75%");
+}
+
+fn settings_menu() -> (App, UiId, Schedule) {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock(), InputPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<Campaign>();
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    for name in [ARRIVAL_BUS, MENU_BUS] {
+        mixer.add_bus(AudioBusId::new(name)).unwrap();
+    }
+    let sounds = MenuSounds::register(world).unwrap();
+    world.insert_resource(sounds);
+    game_settings::install(world, None).unwrap();
+    let mut settings = world.resource::<Settings>().clone();
+    settings.master = 0.5;
+    settings.sfx = 0.5;
+    world.insert_resource(settings.clone());
+    game_settings::apply(world).unwrap();
+    let view = View::mount(world, Page::Settings, &settings, false, 0, "").unwrap();
+    let id = view.id();
+    let mut flow = MenuFlow::new();
+    flow.screen = Screen::Settings(MenuOrigin::Title);
+    flow.view = Some(view);
+    world.insert_resource(flow);
+    let mut schedule = Schedule::default();
+    schedule.add_systems((route, game_settings::apply).chain());
+    (app, id, schedule)
+}
+
+fn publish_input_batch(
+    world: &mut World,
+    id: UiId,
+    inputs: impl FnOnce(&mut UiDocument) -> Vec<InputEvent>,
+) -> Vec<UiValue> {
+    let mut actions = Vec::new();
+    let mut commits = Vec::new();
+    {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(id).unwrap();
+        prepare(&mut document);
+        for event in inputs(&mut document) {
+            document.dispatch(event);
+            for action in document.drain_actions() {
+                let name = match &action {
+                    UiAction::SetPath {
+                        path, mode, phase, ..
+                    } => {
+                        if let (EditMode::Absolute(value), EditPhase::Commit) = (mode, phase) {
+                            commits.push(value.clone());
+                        }
+                        document.data().resolve_path(*path)
+                    }
+                    UiAction::Trigger { action, .. } => {
+                        document.data().action_interner().resolve(*action)
+                    }
+                    _ => None,
+                };
+                actions.push(UiActionEvent {
+                    ui: id,
+                    name: name.map(Into::into),
+                    action,
+                });
+            }
+        }
+    }
+    world
+        .resource_mut::<Messages<UiActionEvent>>()
+        .write_batch(actions);
+    commits
+}
+
+fn assert_volume(
+    world: &mut World,
+    id: UiId,
+    key: &str,
+    buses: &[AudioBusId],
+    gain: f32,
+    readout: &str,
+) {
+    let mixer = world.resource::<AudioMixer>();
+    for bus in buses {
+        assert_eq!(mixer.bus_settings(bus).unwrap().volume, gain);
+    }
+    let mut ui = world.non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    prepare(&mut document);
+    let tree = document.tree();
+    let row = tree.parent(node(&document, key)).unwrap();
+    let readout_node = tree.children(row).last().copied().unwrap();
+    assert!(
+        matches!(tree.kind(readout_node), Some(NodeKind::Text(text)) if text.as_str() == readout)
     );
 }
 
@@ -307,8 +778,10 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
         Some("PILOT")
     );
 
-    let committed = "夜航".repeat(12);
-    document.dispatch(InputEvent::TextCommit(format!("{committed}余り").into()));
+    let committed = "夜航".repeat(crate::desktop::settings::CALLSIGN_MAX_CHARS / 2);
+    document.dispatch(InputEvent::TextCommit(
+        format!("\u{7}{committed}\u{2028}余り").into(),
+    ));
     assert_eq!(document.tree().marked_range_utf16(callsign), None);
     assert_eq!(
         host_edits(&mut document),
@@ -321,20 +794,16 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
         text: "かな".into(),
         selection_utf16: Some(Utf16Range::new(2, 2)),
     });
-    document.dispatch(InputEvent::ImePreedit {
-        text: "".into(),
-        selection_utf16: None,
-    });
+    assert!(document.dispatch(key_down(KeyCode::Escape)).consumed);
+    assert!(!has_trigger(&mut document, "back"));
+    assert_eq!(document.tree().marked_range_utf16(callsign), None);
     assert_eq!(
         document.tree().text_edit(callsign).unwrap().draft(),
         committed
     );
     assert!(host_edits(&mut document).is_empty());
 
-    document.dispatch(InputEvent::KeyDown {
-        stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
-        repeat: false,
-    });
+    document.dispatch(key_down(KeyCode::Enter));
     assert!(has_trigger(&mut document, "callsign-submit"));
     assert!(document.tree().is_text_editing(callsign));
 }
@@ -360,8 +829,12 @@ fn scroll_settings(document: &mut UiDocument, y: f32) {
 }
 
 fn host_edits(document: &mut UiDocument) -> Vec<(String, UiValue)> {
-    document
-        .drain_actions()
+    let actions = document.drain_actions();
+    accept_edits(document, actions)
+}
+
+fn accept_edits(document: &mut UiDocument, actions: Vec<UiAction>) -> Vec<(String, UiValue)> {
+    actions
         .into_iter()
         .filter_map(|action| {
             let UiAction::SetPath {
@@ -369,14 +842,13 @@ fn host_edits(document: &mut UiDocument) -> Vec<(String, UiValue)> {
                 mode: EditMode::Absolute(value),
                 phase: EditPhase::Commit,
                 ..
-            } = action
+            } = &action
             else {
                 return None;
             };
-            Some((
-                document.data().resolve_path(path).unwrap().to_owned(),
-                value,
-            ))
+            let name = document.data().resolve_path(*path).unwrap().to_owned();
+            publish_write(document, &action, &name, value.clone());
+            Some((name, value.clone()))
         })
         .collect()
 }

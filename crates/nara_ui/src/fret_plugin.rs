@@ -30,7 +30,6 @@ impl Plugin for UiPlugin {
             .register_asset_loader(FretShaderAssetLoader)?
             .register_asset_loader(crate::FontFaceLoader)?
             .register_asset_loader(crate::mounted_asset::BundleLoader)?
-            .init_resource::<crate::binding::CommitOrigins>()?
             .add_message::<UiActionEvent>()?;
         crate::mounted_asset::install(app)?;
         crate::world_ui::install(app)?;

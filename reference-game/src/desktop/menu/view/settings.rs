@@ -1,4 +1,4 @@
-use nara::ui::{UiDocument, UiValue};
+use nara::ui::{UiValue, data::DataStore};
 
 use crate::desktop::settings::{BindDevice, BindingSlot, ControlAction, Settings};
 
@@ -17,19 +17,19 @@ pub(in crate::desktop) enum SettingControl {
 }
 
 impl SettingControl {
+    const ALL: [Self; 8] = [
+        Self::Master,
+        Self::Sfx,
+        Self::Muted,
+        Self::WindowMode,
+        Self::Bloom,
+        Self::Shake,
+        Self::Rumble,
+        Self::Callsign,
+    ];
+
     pub(super) fn from_path(name: &str) -> Option<Self> {
-        [
-            Self::Master,
-            Self::Sfx,
-            Self::Muted,
-            Self::WindowMode,
-            Self::Bloom,
-            Self::Shake,
-            Self::Rumble,
-            Self::Callsign,
-        ]
-        .into_iter()
-        .find(|control| control.path() == name)
+        Self::ALL.into_iter().find(|control| control.path() == name)
     }
 
     pub(super) const fn path(self) -> &'static str {
@@ -44,48 +44,83 @@ impl SettingControl {
             Self::Callsign => "settings.callsign",
         }
     }
+
+    pub(in crate::desktop::menu) const fn volume(self) -> Option<VolumeSetting> {
+        match self {
+            Self::Master => Some(VolumeSetting::Master),
+            Self::Sfx => Some(VolumeSetting::Sfx),
+            _ => None,
+        }
+    }
+
+    fn value(self, settings: &Settings) -> UiValue {
+        match self {
+            Self::Master => UiValue::F64(settings.master.into()),
+            Self::Sfx => UiValue::F64(settings.sfx.into()),
+            Self::Muted => UiValue::Bool(settings.muted),
+            Self::WindowMode => UiValue::I64(i64::from(settings.borderless)),
+            Self::Bloom => UiValue::Bool(settings.bloom),
+            Self::Shake => UiValue::Bool(settings.shake),
+            Self::Rumble => UiValue::Bool(settings.rumble),
+            Self::Callsign => UiValue::Str(settings.callsign.as_str().into()),
+        }
+    }
+
+    pub(in crate::desktop::menu) fn apply(
+        self,
+        settings: &mut Settings,
+        value: &UiValue,
+    ) -> Option<UiValue> {
+        match (self, value) {
+            (Self::Master, value) => settings.master = volume_gain(value)?,
+            (Self::Sfx, value) => settings.sfx = volume_gain(value)?,
+            (Self::Muted, UiValue::Bool(value)) => settings.muted = *value,
+            (Self::WindowMode, UiValue::I64(value @ (0 | 1))) => settings.borderless = *value == 1,
+            (Self::Bloom, UiValue::Bool(value)) => settings.bloom = *value,
+            (Self::Shake, UiValue::Bool(value)) => settings.shake = *value,
+            (Self::Rumble, UiValue::Bool(value)) => settings.rumble = *value,
+            (Self::Callsign, UiValue::Str(value)) => settings.set_callsign(value),
+            _ => return None,
+        }
+        Some(self.value(settings))
+    }
 }
 
-pub(super) const CALLSIGN_PLACEHOLDER: &str = "menu.callsign_placeholder";
+#[derive(Clone, Copy)]
+pub(in crate::desktop::menu) enum VolumeSetting {
+    Master,
+    Sfx,
+}
 
-pub(super) fn sync(document: &mut UiDocument, settings: &Settings, capture: Option<BindingSlot>) {
-    let callsign_focused = document.tree().focused().is_some_and(|node| {
-        document.tree().key(node) == Some("callsign") && document.tree().is_text_editing(node)
-    });
-    let data = document.data_mut();
-    for (control, value) in [
-        (SettingControl::Master, UiValue::F64(settings.master.into())),
-        (SettingControl::Sfx, UiValue::F64(settings.sfx.into())),
-        (SettingControl::Muted, UiValue::Bool(settings.muted)),
-        (
-            SettingControl::WindowMode,
-            UiValue::Bool(settings.borderless),
-        ),
-        (SettingControl::Bloom, UiValue::Bool(settings.bloom)),
-        (SettingControl::Shake, UiValue::Bool(settings.shake)),
-        (SettingControl::Rumble, UiValue::Bool(settings.rumble)),
-        (
-            SettingControl::Callsign,
-            UiValue::Str(settings.callsign.as_str().into()),
-        ),
-    ] {
-        set(data, control.path(), value);
+impl VolumeSetting {
+    pub(in crate::desktop::menu) const ALL: [Self; 2] = [Self::Master, Self::Sfx];
+
+    pub(super) const fn preview_path(self) -> &'static str {
+        match self {
+            Self::Master => "settings.master_preview",
+            Self::Sfx => "settings.sfx_preview",
+        }
     }
-    for (path, value) in [
-        ("settings.master_label", settings.master),
-        ("settings.sfx_label", settings.sfx),
-    ] {
-        set(
-            data,
-            path,
-            UiValue::Str(format!("{:.0}%", value * 100.0).into()),
-        );
+
+    pub(in crate::desktop::menu) const fn committed_gain(self, settings: &Settings) -> f32 {
+        match self {
+            Self::Master => settings.master,
+            Self::Sfx => settings.sfx,
+        }
     }
-    set(
-        data,
-        CALLSIGN_PLACEHOLDER,
-        UiValue::Bool(settings.callsign.is_empty() && !callsign_focused),
-    );
+}
+
+pub(in crate::desktop::menu) fn volume_gain(value: &UiValue) -> Option<f32> {
+    match value {
+        UiValue::F64(value) if value.is_finite() => Some(value.clamp(0.0, 1.0) as f32),
+        _ => None,
+    }
+}
+
+pub(super) fn sync(data: &mut DataStore, settings: &Settings, capture: Option<BindingSlot>) {
+    for control in SettingControl::ALL {
+        set(data, control.path(), control.value(settings));
+    }
     for action in ControlAction::ALL {
         for device in [BindDevice::Keyboard, BindDevice::Gamepad] {
             let slot = BindingSlot { action, device };

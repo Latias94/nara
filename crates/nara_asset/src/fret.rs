@@ -16,9 +16,7 @@ mod tests;
 
 pub use atlas::{FretAtlasAsset, FretAtlasPage, FretAtlasSprite};
 #[cfg(feature = "runtime")]
-pub use loader::{
-    FretAssetLoaderError, FretAtlasAssetLoader, FretDocumentAssetLoader, FretShaderAssetLoader,
-};
+pub use loader::{FretAssetLoaderError, FretAtlasAssetLoader, FretShaderAssetLoader};
 
 pub const MAX_FRET_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FRET_DOCUMENT_FILES: usize = 256;

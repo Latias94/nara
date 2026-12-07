@@ -3,7 +3,10 @@ use std::{
     time::Duration,
 };
 
-use fret_core::{ActionId, ChangeSource, CommitPolicy, NodeId, UiTree, ValueEdit};
+use fret_core::{
+    ActionId, ChangeReason, ChangeSource, CommitPolicy, InputEvent, KeyCode, KeyStroke,
+    PointerButton, PointerId, UiTree, ValueEdit, layout::ViewportMetrics,
+};
 use fret_data::{PathOrigin, UiValueCodec, parse_blueprint, patch::mount_blueprint};
 use nara_ecs::bevy_ecs::message::MessageReader;
 use nara_input::InputPlugin;
@@ -74,11 +77,15 @@ impl UiBindable for Dial {
 }
 
 fn mount(app: &mut App) -> UiId {
+    mount_source(app, "@fret(1)\ntemplate Hud { box }")
+}
+
+fn mount_source(app: &mut App, source: &str) -> UiId {
     let world = app.world_mut().unwrap();
     if world.get_non_send::<Ui>().is_none() {
         world.insert_non_send(Ui::default());
     }
-    let blueprint = parse_blueprint("template Hud { box; }").unwrap();
+    let blueprint = parse_blueprint(source).unwrap();
     let document = UiDocument::new(blueprint, "Hud").unwrap();
     world.non_send_mut::<Ui>().mount(
         document,
@@ -86,6 +93,47 @@ fn mount(app: &mut App) -> UiId {
             target: RenderTarget::PrimaryWindow,
         },
     )
+}
+
+fn dispatch_control(app: &mut App, ui: UiId, input: InputEvent) -> Vec<EditPhase> {
+    let world = app.world_mut().unwrap();
+    let (actions, generation) = {
+        let mut host = world.non_send_mut::<Ui>();
+        let generation = host.binding_generation(ui);
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 160.0]), 1.0, 0.0)
+            .unwrap();
+        document.dispatch(input);
+        (
+            document
+                .publish_actions()
+                .unwrap()
+                .into_actions()
+                .collect::<Vec<_>>(),
+            generation,
+        )
+    };
+    actions
+        .into_iter()
+        .filter_map(|action| {
+            let UiAction::SetPath { phase, .. } = &action else {
+                return None;
+            };
+            let phase = *phase;
+            let message = world
+                .write_message(UiActionEvent {
+                    ui,
+                    action,
+                    name: None,
+                })
+                .unwrap();
+            world
+                .resource_mut::<CommitOrigins>()
+                .record(message, generation);
+            Some(phase)
+        })
+        .collect()
 }
 
 fn value(app: &App, ui: UiId, name: &str) -> Option<UiValue> {
@@ -110,7 +158,7 @@ fn edit_event(app: &App, ui: UiId, name: &str, phase: EditPhase, value: UiValue)
         ui,
         name: Some(name.into()),
         action: edit_action(
-            document.root(),
+            document.tree().surface_origin(document.root()),
             document.data().find_path(name).unwrap(),
             phase,
             EditMode::Absolute(value),
@@ -118,14 +166,31 @@ fn edit_event(app: &App, ui: UiId, name: &str, phase: EditPhase, value: UiValue)
     }
 }
 
-fn edit_action(source: NodeId, path: PathId, phase: EditPhase, mode: EditMode) -> UiAction {
+fn edit_action(surface: SurfaceOrigin, path: PathId, phase: EditPhase, mode: EditMode) -> UiAction {
     UiAction::SetPath {
-        source,
+        source: surface.root,
         path,
         mode,
         phase,
         source_kind: ChangeSource::Keyboard,
+        reason: ChangeReason::Programmatic,
+        seat: SeatId::PRIMARY,
+        surface,
+        tx: TransactionId::allocate(),
+        channel: None,
     }
+}
+
+#[test]
+fn unsigned_codecs_preserve_the_full_unsigned_range() {
+    let wide = UiValue::U64(u64::MAX);
+    assert_eq!(u64::MAX.encode(), Some(wide.clone()));
+    assert_eq!(u64::decode(&wide), Some(u64::MAX));
+    assert_eq!(usize::decode(&wide), usize::try_from(u64::MAX).ok());
+    let native = UiValue::U64(usize::MAX as u64);
+    assert_eq!(usize::MAX.encode(), Some(native.clone()));
+    assert_eq!(usize::decode(&native), Some(usize::MAX));
+    assert_eq!(u64::decode(&UiValue::I64(1)), None);
 }
 
 #[test]
@@ -171,7 +236,7 @@ fn resource_projection_uses_ecs_changes_and_preserves_local_paths() {
             .resource::<Settings>()
             .projections
             .load(Ordering::Relaxed),
-        1
+        2
     );
 
     app.world_mut().unwrap().resource_mut::<Settings>().volume = 3;
@@ -183,8 +248,118 @@ fn resource_projection_uses_ecs_changes_and_preserves_local_paths() {
             .resource::<Settings>()
             .projections
             .load(Ordering::Relaxed),
-        2
+        3
     );
+}
+
+#[test]
+fn ecs_projects_readonly_externs_and_rejects_ui_edits_to_them() {
+    let mut app = App::new();
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern readonly volume: Int = "hud.audio.volume"
+template Hud { text(f"{volume}") }"#,
+    )
+    .unwrap();
+    let mut host = Ui::default();
+    let ui = host.mount(
+        UiDocument::new(blueprint, "Hud").unwrap(),
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    app.world_mut().unwrap().insert_non_send(host);
+    app.init_resource::<Settings>()
+        .unwrap()
+        .bind_ui_resource::<Settings>(ui, "hud")
+        .unwrap();
+
+    let path = "hud.audio.volume";
+    app.world_mut().unwrap().resource_mut::<Settings>().volume = 3;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(value(&app, ui, path), 3_i32.encode());
+
+    let event = edit_event(&app, ui, path, EditPhase::Commit, UiValue::I64(7));
+    app.world_mut().unwrap().write_message(event).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Settings>().volume, 3);
+    assert_eq!(value(&app, ui, path), 3_i32.encode());
+}
+
+#[test]
+fn base_switch_settles_each_ecs_commit_across_frames() {
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+extern enabled: Bool
+template Hud {
+    switch {
+        enter-activates: true
+        value <=> enabled
+        box @part(trigger) { key: "trigger"; width: 50px; height: 28px }
+    }
+}"#,
+    );
+    let entity = app.world_mut().unwrap().spawn(Dial(false)).id();
+    app.bind_ui_component::<Dial>(ui, entity, "").unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 160.0]), 1.0, 0.0)
+            .unwrap();
+        let trigger = document
+            .tree()
+            .find_by_key(document.root(), "trigger")
+            .unwrap();
+        document.set_focus(Some(trigger));
+    }
+    for expected in [true, false, true] {
+        let phases = dispatch_control(
+            &mut app,
+            ui,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                repeat: false,
+            },
+        );
+        assert!(phases.contains(&EditPhase::Commit));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().get::<Dial>(entity).unwrap().0, expected);
+        assert_eq!(value(&app, ui, "enabled"), expected.encode());
+    }
+}
+
+#[test]
+fn unbinding_clears_required_and_nullable_readonly_externs() {
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+extern readonly required: Bool = "required.enabled"
+extern readonly optional: Bool? = "optional.enabled"
+template Hud { box }"#,
+    );
+    let entity = app.world_mut().unwrap().spawn(Dial(true)).id();
+    app.bind_ui_component::<Dial>(ui, entity, "required")
+        .unwrap();
+    app.bind_ui_component::<Dial>(ui, entity, "optional")
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for path in ["required.enabled", "optional.enabled"] {
+        assert_eq!(value(&app, ui, path), true.encode());
+    }
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, None)
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(value(&app, ui, "required.enabled"), false.encode());
+    assert_eq!(value(&app, ui, "optional.enabled"), Some(UiValue::Null));
 }
 
 #[derive(Default, Resource)]
@@ -214,7 +389,10 @@ fn exact_step_applies_commits_in_message_order_and_exposes_all_actions() {
         .bind_ui_resource::<Settings>(second, "hud")
         .unwrap();
 
-    let source = app.world().non_send::<Ui>().document(first).unwrap().root();
+    let surface = {
+        let document = app.world().non_send::<Ui>().document(first).unwrap();
+        document.tree().surface_origin(document.root())
+    };
     let mut actions = vec![
         edit_event(&app, first, volume, EditPhase::Begin, UiValue::I64(1)),
         edit_event(&app, first, volume, EditPhase::Live, UiValue::I64(8)),
@@ -234,10 +412,15 @@ fn exact_step_applies_commits_in_message_order_and_exposes_all_actions() {
             ui: first,
             name: Some(volume.into()),
             action: UiAction::Trigger {
-                source,
+                source: surface.root,
                 action: ActionId(1),
                 payload: None,
                 source_kind: ChangeSource::Keyboard,
+                seat: SeatId::PRIMARY,
+                surface,
+                tx: TransactionId::allocate(),
+                point: None,
+                command_context: None,
             },
         },
     ];
@@ -380,23 +563,31 @@ fn stale_commit_is_rejected_after_rebinding_or_disabling_entity() {
 
     // Simulate a commit recorded against `original` before rebinding to `selected`.
     let commit = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(true));
-    let UiAction::SetPath { path, .. } = commit.action else {
-        panic!("expected SetPath commit");
-    };
+    let other = edit_event(&app, ui, field, EditPhase::Commit, UiValue::Bool(false));
     let origin_gen = app.world().non_send::<Ui>().binding_generation(ui);
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
     {
         let world = app.world_mut().unwrap();
+        world.write_message(other).unwrap();
+        let message = world.write_message(commit).unwrap();
         world
             .resource_mut::<CommitOrigins>()
-            .record(ui, path, origin_gen);
+            .record(message, origin_gen);
         assert!(
             world
                 .non_send_mut::<Ui>()
                 .set_bound_entity(ui, Some(selected))
         );
-        world.write_message(commit).unwrap();
     }
     app.update_with_delta(Duration::ZERO).unwrap();
+    let outcomes: Vec<_> = results
+        .read(app.world().resource::<Messages<UiBindingResult>>())
+        .map(|result| &result.outcome)
+        .collect();
+    assert_eq!(outcomes, [&Ok(false), &Err(UiCommitError::MissingSource)]);
     assert!(!app.world().get::<Dial>(original).unwrap().0);
     assert!(!app.world().get::<Dial>(selected).unwrap().0);
 
@@ -406,13 +597,205 @@ fn stale_commit_is_rejected_after_rebinding_or_disabling_entity() {
     {
         let world = app.world_mut().unwrap();
         world.entity_mut(selected).insert(Disabled);
+        let message = world.write_message(commit).unwrap();
         world
             .resource_mut::<CommitOrigins>()
-            .record(ui, path, current_gen);
-        world.write_message(commit).unwrap();
+            .record(message, current_gen);
     }
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(!app.world().get::<Dial>(selected).unwrap().0);
+}
+
+#[derive(Component)]
+struct ScalarSlider(f64);
+
+impl UiBindable for ScalarSlider {
+    const FIELDS: &'static [&'static str] = &["gain"];
+
+    fn ui_field(&self, _field: &str) -> Option<UiValue> {
+        self.0.encode()
+    }
+
+    fn set_ui_field(&mut self, _field: &str, value: &UiValue) -> bool {
+        let Some(value) = value.as_f64().filter(|value| *value != self.0) else {
+            return false;
+        };
+        self.0 = value;
+        true
+    }
+}
+
+#[test]
+fn scalar_slider_release_after_same_value_rebind_is_rejected_and_unlocks() {
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+extern gain: Number
+template Hud {
+    slider {
+        width: 240px; height: 30px
+        min: 0; max: 1; step: 0.05
+        value <=> gain
+        box @part(track) {
+            width: 240px; height: 30px
+            box @part(thumb) { key: "thumb"; width: 20px; height: 20px }
+        }
+    }
+}"#,
+    );
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(ScalarSlider(0.25)).id();
+    let selected = world.spawn(ScalarSlider(0.25)).id();
+    app.bind_ui_component::<ScalarSlider>(ui, original, "")
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    let point = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        document
+            .prepare(ViewportMetrics::new([300.0, 160.0]), 1.0, 0.0)
+            .unwrap();
+        let thumb = document
+            .tree()
+            .find_by_key(document.root(), "thumb")
+            .unwrap();
+        let bounds = document.tree().bounds(thumb).unwrap();
+        [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ]
+    };
+    let start = || InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        point,
+        button: PointerButton::Primary,
+    };
+    let end = || InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        point: [point[0] + 90.0, point[1]],
+        button: PointerButton::Primary,
+    };
+    assert!(dispatch_control(&mut app, ui, start()).contains(&EditPhase::Begin));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Bindings>().sessions.len(), 1);
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, Some(selected))
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(dispatch_control(&mut app, ui, end()).contains(&EditPhase::Commit));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(original).unwrap().0, 0.25);
+    assert_eq!(app.world().get::<ScalarSlider>(selected).unwrap().0, 0.25);
+    assert_eq!(
+        results
+            .read(app.world().resource::<Messages<UiBindingResult>>())
+            .next()
+            .unwrap()
+            .outcome,
+        Err(UiCommitError::MissingSource)
+    );
+
+    assert!(dispatch_control(&mut app, ui, start()).contains(&EditPhase::Begin));
+    assert!(dispatch_control(&mut app, ui, end()).contains(&EditPhase::Commit));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<ScalarSlider>(selected).unwrap().0 > 0.25);
+}
+
+#[test]
+fn resource_commit_ignores_component_rebind_after_delivery() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(Dial(false)).id();
+    let selected = world.spawn(Dial(false)).id();
+    app.bind_ui_component::<Dial>(ui, original, "selected")
+        .unwrap();
+    app.init_resource::<Settings>()
+        .unwrap()
+        .bind_ui_resource::<Settings>(ui, "global")
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let commit = edit_event(
+        &app,
+        ui,
+        "global.audio.volume",
+        EditPhase::Commit,
+        UiValue::I64(7),
+    );
+    let world = app.world_mut().unwrap();
+    let generation = world.non_send::<Ui>().binding_generation(ui);
+    let message = world.write_message(commit).unwrap();
+    world
+        .resource_mut::<CommitOrigins>()
+        .record(message, generation);
+    assert!(
+        world
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, Some(selected))
+    );
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Settings>().volume, 7);
+    assert_eq!(
+        value(&app, ui, "global.audio.volume"),
+        Some(UiValue::I64(7))
+    );
+}
+
+#[test]
+fn shared_binding_projections_prune_unmounted_documents_and_edits() {
+    let mut app = App::new();
+    let original = app.world_mut().unwrap().spawn(Dial(false)).id();
+    app.init_resource::<Settings>().unwrap();
+    let mounts = std::array::from_fn::<_, 6, _>(|_| {
+        let ui = mount(&mut app);
+        app.bind_ui_component::<Dial>(ui, original, "selected")
+            .unwrap();
+        app.bind_ui_resource::<Settings>(ui, "global").unwrap();
+        ui
+    });
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Bindings>().installed.len(), 2);
+    for (index, ui) in mounts.into_iter().enumerate() {
+        assert_eq!(value(&app, ui, "selected.enabled"), false.encode());
+        assert_eq!(value(&app, ui, "global.audio.volume"), 0_i32.encode());
+        let begin = edit_event(
+            &app,
+            ui,
+            "selected.enabled",
+            EditPhase::Begin,
+            UiValue::Bool(false),
+        );
+        app.world_mut().unwrap().write_message(begin).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Bindings>().sessions.len(), 1);
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .non_send_mut::<Ui>()
+                .unmount(ui)
+                .is_some()
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let bindings = app.world().resource::<Bindings>();
+        let remaining = mounts.len() - index - 1;
+        assert_eq!(bindings.documents.len(), remaining);
+        assert_eq!(
+            bindings.projected.values().map(Vec::len).sum::<usize>(),
+            remaining * 2
+        );
+        assert!(bindings.sessions.is_empty());
+        assert!(bindings.retired.is_empty());
+    }
+    assert!(app.world().resource::<Bindings>().projected.is_empty());
 }
 
 #[derive(Resource)]
@@ -437,7 +820,7 @@ impl UiBindable for Rows {
     }
 }
 
-fn row(id: &str, field: &str, value: impl Into<UiValue>) -> UiValue {
+fn row(id: impl Into<UiValue>, field: &str, value: impl Into<UiValue>) -> UiValue {
     UiValue::Object(Arc::new(
         [("id".into(), id.into()), (field.into(), value.into())].into(),
     ))
@@ -455,7 +838,7 @@ fn projected_edit_follows_the_row_key_and_rejects_a_deleted_row() {
     app.bind_ui_resource::<Rows>(ui, "hud").unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
 
-    let (source, path) = {
+    let (surface, path) = {
         let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
         let mut doc = host.document_mut(ui).unwrap();
         let store = doc.data_mut();
@@ -475,18 +858,12 @@ fn projected_edit_follows_the_row_key_and_rejects_a_deleted_row() {
                 }],
             })
         );
-        (doc.root(), path)
+        (doc.tree().surface_origin(doc.root()), path)
     };
     let edit = |mode| UiActionEvent {
         ui,
         name: Some("hud.rows".into()),
-        action: UiAction::SetPath {
-            source,
-            path,
-            mode,
-            phase: EditPhase::Commit,
-            source_kind: ChangeSource::Keyboard,
-        },
+        action: edit_action(surface, path, EditPhase::Commit, mode),
     };
     let apply = |app: &mut App, event, rows, expected| {
         let mut results = app
@@ -555,7 +932,7 @@ fn nested_row_edit_follows_both_keys_after_reordering() {
     app.bind_ui_resource::<Rows>(ui, "hud").unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
 
-    let (source, path) = {
+    let (surface, path) = {
         let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
         let mut doc = host.document_mut(ui).unwrap();
         let store = doc.data_mut();
@@ -590,7 +967,7 @@ fn nested_row_edit_follows_both_keys_after_reordering() {
                 ],
             })
         );
-        (doc.root(), path)
+        (doc.tree().surface_origin(doc.root()), path)
     };
     let world = app.world_mut().unwrap();
     world
@@ -598,7 +975,7 @@ fn nested_row_edit_follows_both_keys_after_reordering() {
             ui,
             name: None,
             action: edit_action(
-                source,
+                surface,
                 path,
                 EditPhase::Commit,
                 EditMode::Absolute("updated".into()),
@@ -617,6 +994,238 @@ fn nested_row_edit_follows_both_keys_after_reordering() {
     );
 }
 
+fn channel_edit(
+    surface: SurfaceOrigin,
+    path: PathId,
+    tx: TransactionId,
+    phase: EditPhase,
+    mode: EditMode,
+) -> UiAction {
+    let mut action = edit_action(surface, path, phase, mode);
+    if let UiAction::SetPath {
+        tx: id, channel, ..
+    } = &mut action
+    {
+        *id = tx;
+        *channel = Some(VectorChannel::X);
+    }
+    action
+}
+
+#[test]
+fn vector_channel_edits_use_begin_and_merge_into_the_current_keyed_row() {
+    let point = |position| row(u64::MAX, "point", UiValue::Vec3(position));
+    let peer = row(1_u64, "point", UiValue::Vec3([100.0; 3]));
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    app.world_mut()
+        .unwrap()
+        .insert_resource(Rows([point([2.0, 3.0, 4.0]), peer.clone()].into()));
+    app.bind_ui_resource::<Rows>(ui, "hud").unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let (surface, path) = {
+        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = host.document_mut(ui).unwrap();
+        let store = document.data_mut();
+        let list = store.find_path("hud.rows").unwrap();
+        let path = store
+            .project_row(list, "id", &ValueKey::U64(u64::MAX), 0, "point")
+            .unwrap();
+        (document.tree().surface_origin(document.root()), path)
+    };
+    let send = |app: &mut App, tx, phase, mode| {
+        let world = app.world_mut().unwrap();
+        let message = world
+            .write_message(UiActionEvent {
+                ui,
+                name: Some("hud.rows".into()),
+                action: channel_edit(surface, path, tx, phase, mode),
+            })
+            .unwrap();
+        let generation = world.non_send::<Ui>().binding_generation(ui);
+        world
+            .resource_mut::<CommitOrigins>()
+            .record(message, generation);
+    };
+    let check_result = |app: &App, results: &mut MessageCursor<UiBindingResult>, expected| {
+        let mut messages = results.read(app.world().resource::<Messages<UiBindingResult>>());
+        assert_eq!(messages.next().unwrap().outcome, expected);
+        assert!(messages.next().is_none());
+    };
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    let tx = TransactionId::allocate();
+    send(&mut app, tx, EditPhase::Begin, EditMode::RelativeDelta(0.0));
+    send(&mut app, tx, EditPhase::Live, EditMode::RelativeDelta(6.0));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Rows>().0[0], point([2.0, 3.0, 4.0]));
+    app.world_mut().unwrap().resource_mut::<Rows>().0 =
+        [peer.clone(), point([20.0, 30.0, 40.0])].into();
+    send(
+        &mut app,
+        tx,
+        EditPhase::Commit,
+        EditMode::RelativeDelta(7.0),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let committed = [peer, point([9.0, 30.0, 40.0])];
+    assert_eq!(app.world().resource::<Rows>().0.as_ref(), &committed);
+    check_result(&app, &mut results, Ok(true));
+
+    let tx = TransactionId::allocate();
+    send(&mut app, tx, EditPhase::Begin, EditMode::RelativeDelta(0.0));
+    send(
+        &mut app,
+        tx,
+        EditPhase::Cancel,
+        EditMode::RelativeDelta(0.0),
+    );
+    send(
+        &mut app,
+        tx,
+        EditPhase::Commit,
+        EditMode::RelativeDelta(100.0),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Rows>().0.as_ref(), &committed);
+    check_result(&app, &mut results, Err(UiCommitError::MissingEditBaseline));
+
+    let tx = TransactionId::allocate();
+    send(&mut app, tx, EditPhase::Begin, EditMode::RelativeDelta(0.0));
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, None)
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    send(
+        &mut app,
+        tx,
+        EditPhase::Commit,
+        EditMode::Absolute(UiValue::F64(15.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().resource::<Rows>().0[1],
+        point([15.0, 30.0, 40.0])
+    );
+    check_result(&app, &mut results, Ok(true));
+}
+
+#[derive(Component)]
+struct BoundPoint([f32; 3]);
+
+impl UiBindable for BoundPoint {
+    const FIELDS: &'static [&'static str] = &["point"];
+
+    fn ui_field(&self, _field: &str) -> Option<UiValue> {
+        Some(UiValue::Vec3(self.0))
+    }
+
+    fn set_ui_field(&mut self, _field: &str, value: &UiValue) -> bool {
+        let UiValue::Vec3(point) = value else {
+            return false;
+        };
+        if self.0 == *point {
+            return false;
+        }
+        self.0 = *point;
+        true
+    }
+}
+
+#[test]
+fn abandoned_vector_transactions_do_not_block_new_edits_or_apply_late_commits() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(BoundPoint([2.0, 3.0, 4.0])).id();
+    let selected = world.spawn(BoundPoint([2.0, 3.0, 4.0])).id();
+    app.bind_ui_component::<BoundPoint>(ui, original, "hud")
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let (surface, path) = {
+        let document = app.world().non_send::<Ui>().document(ui).unwrap();
+        let path = document.data().find_path("hud.point").unwrap();
+        (document.tree().surface_origin(document.root()), path)
+    };
+    let send = |app: &mut App, tx, phase, mode| {
+        app.world_mut()
+            .unwrap()
+            .write_message(UiActionEvent {
+                ui,
+                name: None,
+                action: channel_edit(surface, path, tx, phase, mode),
+            })
+            .unwrap();
+    };
+    let begin = |app: &mut App, tx| send(app, tx, EditPhase::Begin, EditMode::RelativeDelta(0.0));
+    let commit = |app: &mut App, tx, mode| send(app, tx, EditPhase::Commit, mode);
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    let abandoned = TransactionId::allocate();
+    begin(&mut app, abandoned);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Bindings>().sessions.len(), 1);
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, Some(selected))
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<Bindings>().sessions.is_empty());
+    assert_eq!(app.world().resource::<Bindings>().retired.len(), 1);
+
+    let relative = TransactionId::allocate();
+    begin(&mut app, relative);
+    commit(&mut app, abandoned, EditMode::Absolute(UiValue::F64(90.0)));
+    commit(&mut app, relative, EditMode::RelativeDelta(3.0));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<BoundPoint>(selected).unwrap().0,
+        [5.0, 3.0, 4.0]
+    );
+    assert_eq!(
+        app.world().get::<BoundPoint>(original).unwrap().0,
+        [2.0, 3.0, 4.0]
+    );
+    let outcomes = results
+        .read(app.world().resource::<Messages<UiBindingResult>>())
+        .map(|result| &result.outcome)
+        .collect::<Vec<_>>();
+    assert_eq!(outcomes, [&Err(UiCommitError::MissingSource), &Ok(true)]);
+
+    let superseded = TransactionId::allocate();
+    let absolute = TransactionId::allocate();
+    begin(&mut app, superseded);
+    begin(&mut app, absolute);
+    commit(&mut app, absolute, EditMode::Absolute(UiValue::F64(8.0)));
+    commit(
+        &mut app,
+        superseded,
+        EditMode::Absolute(UiValue::F64(100.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<BoundPoint>(selected).unwrap().0,
+        [8.0, 3.0, 4.0]
+    );
+    let outcomes = results
+        .read(app.world().resource::<Messages<UiBindingResult>>())
+        .map(|result| &result.outcome)
+        .collect::<Vec<_>>();
+    assert_eq!(outcomes, [&Ok(true), &Err(UiCommitError::MissingSource)]);
+}
+
 #[test]
 fn live_projections_report_duplicate_and_missing_rows_then_retire() {
     let mut tree = UiTree::new();
@@ -627,12 +1236,13 @@ fn live_projections_report_duplicate_and_missing_rows_then_retire() {
     assert!(store.set(list, UiValue::List([edited.clone(), peer.clone()].into())));
     let blueprint = parse_blueprint(
         r#"
+        @fret(1)
         template Hud {
-            for item="row" in="{rows}" key="id" {
-                text-input bind:value="{row.name}"
+            for row in (rows) key (row.id) {
+                text_input { value <=> row.name }
             }
         }
-    "#,
+        "#,
     )
     .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, blueprint, "Hud", None).unwrap();
@@ -678,7 +1288,9 @@ fn live_projections_report_duplicate_and_missing_rows_then_retire() {
 fn rejects_non_finite_edits_at_resolution_and_application() {
     let mut store = DataStore::new();
     let path = store.path("value");
-    let source = UiTree::new().spawn(fret_core::NodeKind::Box, Default::default());
+    let mut tree = UiTree::new();
+    let source = tree.spawn(fret_core::NodeKind::Box, Default::default());
+    let surface = tree.surface_origin(source);
     let target = UiEditTarget::Field("value".into());
     let invalid = [
         UiValue::F64(f64::NAN),
@@ -697,17 +1309,26 @@ fn rejects_non_finite_edits_at_resolution_and_application() {
             .into_iter()
             .map(EditMode::RelativeDelta),
     ) {
-        let action = edit_action(source, path, EditPhase::Commit, mode.clone());
+        let action = edit_action(surface, path, EditPhase::Commit, mode.clone());
         let commit = UiCommit {
             target: target.clone(),
             mode,
+            channel: None,
         };
         assert_eq!(
             UiCommit::resolve(&store, &action).unwrap_err(),
             UiCommitError::NonFiniteValue
         );
         assert_eq!(
-            UiCommitBatch::resolve(TransactionId(1), &store, [&action]).unwrap_err(),
+            UiCommitBatch::resolve(
+                match &action {
+                    UiAction::SetPath { tx, .. } => *tx,
+                    _ => unreachable!(),
+                },
+                &store,
+                [&action],
+            )
+            .unwrap_err(),
             UiCommitError::NonFiniteValue
         );
         assert_eq!(
@@ -718,7 +1339,7 @@ fn rejects_non_finite_edits_at_resolution_and_application() {
         world.insert_resource(Rows([row("7", "name", "old")].into()));
         let before = world.resource::<Rows>().0.clone();
         assert_eq!(
-            apply(world.resource_mut::<Rows>(), "rows", &commit),
+            apply(world.resource_mut::<Rows>(), "rows", &commit, None),
             Err(UiCommitError::NonFiniteValue)
         );
         assert_eq!(world.resource::<Rows>().0, before);
@@ -730,10 +1351,49 @@ fn rejects_non_finite_edits_at_resolution_and_application() {
 }
 
 #[test]
+fn commit_batch_rejects_mixed_transactions() {
+    let mut store = DataStore::new();
+    let path = store.path("value");
+    let mut tree = UiTree::new();
+    let source = tree.spawn(fret_core::NodeKind::Box, Default::default());
+    let surface = tree.surface_origin(source);
+    let action = |value| {
+        edit_action(
+            surface,
+            path,
+            EditPhase::Commit,
+            EditMode::Absolute(UiValue::I64(value)),
+        )
+    };
+    let first = action(1);
+    let second = action(2);
+    let (UiAction::SetPath { tx: expected, .. }, UiAction::SetPath { tx: actual, .. }) =
+        (&first, &second)
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        UiCommitBatch::resolve(*expected, &store, [&first])
+            .unwrap()
+            .commits()
+            .len(),
+        1
+    );
+    assert_eq!(
+        UiCommitBatch::resolve(*expected, &store, [&first, &second]).unwrap_err(),
+        UiCommitError::TransactionMismatch {
+            expected: *expected,
+            actual: *actual
+        }
+    );
+}
+
+#[test]
 fn relative_edit_rejects_type_mismatch_and_floating_point_overflow() {
     let edit = UiCommit {
         target: UiEditTarget::Field("value".into()),
         mode: EditMode::RelativeDelta(f64::MAX),
+        channel: None,
     };
     assert_eq!(
         edit.apply_to(&UiValue::Bool(true)),
@@ -750,6 +1410,32 @@ fn relative_edit_rejects_type_mismatch_and_floating_point_overflow() {
 }
 
 #[test]
+fn absolute_vector_edit_rejects_invalid_channels_and_preserves_other_components() {
+    let baseline = UiValue::Vec2([1.0, 2.0]);
+    let latest = UiValue::Vec2([3.0, 4.0]);
+    let mut commit = UiCommit {
+        target: UiEditTarget::Field("point".into()),
+        mode: EditMode::Absolute(UiValue::U64(9)),
+        channel: Some(VectorChannel::X),
+    };
+    assert_eq!(
+        commit.apply_to_latest(&baseline, &latest),
+        Ok(UiValue::Vec2([9.0, 4.0]))
+    );
+    commit.mode = EditMode::Absolute(UiValue::F64(f64::MAX));
+    assert_eq!(
+        commit.apply_to_latest(&baseline, &latest),
+        Err(UiCommitError::InvalidVectorChannel)
+    );
+    commit.mode = EditMode::Absolute(UiValue::F64(5.0));
+    commit.channel = Some(VectorChannel::Z);
+    assert_eq!(
+        commit.apply_to_latest(&baseline, &latest),
+        Err(UiCommitError::InvalidVectorChannel)
+    );
+}
+
+#[test]
 fn multi_edit_transaction_validates_every_target_before_publishing_one_undo() {
     struct Selection {
         values: [UiValue; 2],
@@ -757,25 +1443,63 @@ fn multi_edit_transaction_validates_every_target_before_publishing_one_undo() {
         undo: Vec<(TransactionId, [UiValue; 2])>,
     }
 
-    let mut app = App::new();
-    let ui = mount(&mut app);
-    for name in ["entity.a", "entity.b"] {
-        declare_path(&mut app, ui, name, PathOrigin::Host);
-    }
-    let mut actions = [
-        edit_event(&app, ui, "entity.a", EditPhase::Commit, UiValue::I64(10)).action,
-        edit_event(&app, ui, "entity.b", EditPhase::Commit, UiValue::I64(0)).action,
-    ];
-    if let UiAction::SetPath { mode, .. } = &mut actions[1] {
-        *mode = EditMode::RelativeDelta(4.0);
-    }
-    let id = TransactionId(12);
-    let host = app.world().non_send::<Ui>();
-    let doc = host.document(ui).unwrap();
-    let batch = UiCommitBatch::resolve(id, doc.data(), &actions).unwrap();
-    let before = [UiValue::I64(2), UiValue::I64(3)];
+    let mut tree = UiTree::new();
+    let source = tree.spawn(fret_core::NodeKind::Box, Default::default());
+    let surface = tree.surface_origin(source);
+    let mut store = DataStore::new();
+    let a = store.path("entity.a");
+    let b = store.path("entity.b");
+    let before = [UiValue::I64(2), UiValue::Vec3([3.0, 4.0, 5.0])];
+    assert!(store.set(a, before[0].clone()));
+    assert!(store.set(b, before[1].clone()));
+    let id = tree.with_input_origin(source, SeatId::PRIMARY, |tree| {
+        tree.emit_trigger(
+            source,
+            ActionId(1),
+            None,
+            ChangeSource::Keyboard,
+            SeatId::PRIMARY,
+        );
+        let Some(UiAction::Trigger { tx, .. }) = tree.pending_actions().last() else {
+            panic!("expected a trigger with an input transaction");
+        };
+        let tx = *tx;
+        tree.emit_path_edit(
+            source,
+            a,
+            EditMode::Absolute(UiValue::I64(10)),
+            EditPhase::Commit,
+            ChangeSource::Keyboard,
+        );
+        tree.emit_action(channel_edit(
+            surface,
+            b,
+            tx,
+            EditPhase::Begin,
+            EditMode::RelativeDelta(0.0),
+        ));
+        tree.emit_action(channel_edit(
+            surface,
+            b,
+            tx,
+            EditPhase::Commit,
+            EditMode::RelativeDelta(4.0),
+        ));
+        tx
+    });
+    tree.emit_path_edit(
+        source,
+        a,
+        EditMode::Absolute(UiValue::I64(99)),
+        EditPhase::Commit,
+        ChangeSource::Keyboard,
+    );
+    let publication = store.publish_frame(&mut tree, []).unwrap();
+    assert_eq!(publication.actions.len(), 5);
+    let batch = UiCommitBatch::from_publication(id, &store, &publication).unwrap();
+    let latest = [UiValue::I64(2), UiValue::Vec3([30.0, 40.0, 50.0])];
     let mut selection = Selection {
-        values: before.clone(),
+        values: latest.clone(),
         second_locked: true,
         undo: Vec::new(),
     };
@@ -792,7 +1516,7 @@ fn multi_edit_transaction_validates_every_target_before_publishing_one_undo() {
                         _ => return Err("entity is absent"),
                     };
                     staged[index] = edit
-                        .apply_to(&before[index])
+                        .apply_to_latest(&before[index], &staged[index])
                         .map_err(|_| "invalid edit mode")?;
                 }
                 Ok(staged)
@@ -814,13 +1538,16 @@ fn multi_edit_transaction_validates_every_target_before_publishing_one_undo() {
             reason: "entity B is locked"
         }
     );
-    assert_eq!(selection.values, before);
+    assert_eq!(selection.values, latest);
     assert!(selection.undo.is_empty());
 
     selection.second_locked = false;
     apply(batch, &mut selection).unwrap();
-    assert_eq!(selection.values, [UiValue::I64(10), UiValue::I64(7)]);
-    assert_eq!(selection.undo, [(id, before)]);
+    assert_eq!(
+        selection.values,
+        [UiValue::I64(10), UiValue::Vec3([7.0, 40.0, 50.0])]
+    );
+    assert_eq!(selection.undo, [(id, latest)]);
 }
 
 #[test]
@@ -831,6 +1558,7 @@ fn successful_apply_requires_ownership_of_the_batch() {
         vec![UiCommit {
             target: UiEditTarget::Field("value".into()),
             mode: EditMode::Absolute(UiValue::I64(2)),
+            channel: None,
         }],
     )
     .unwrap();
@@ -845,4 +1573,76 @@ fn successful_apply_requires_ownership_of_the_batch() {
     )
     .unwrap();
     assert_eq!(undo, [id]);
+}
+
+#[test]
+fn root_prefix_readonly_extern_string_updates_rendered_text_node() {
+    #[derive(Resource)]
+    struct HudText {
+        mode: String,
+    }
+    impl UiBindable for HudText {
+        const FIELDS: &'static [&'static str] = &["mode"];
+        fn ui_field(&self, field: &str) -> Option<UiValue> {
+            (field == "mode").then(|| UiValue::Str(self.mode.as_str().into()))
+        }
+        fn set_ui_field(&mut self, _field: &str, _value: &UiValue) -> bool {
+            false
+        }
+    }
+
+    let mut app = App::new();
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern readonly mode: String
+style (.hud-title) { font-size: 15px; font-weight: 700; color: #7be6ff }
+style (.hud-line) { font-size: 12px; color: #d7eaf6 }
+template Hud {
+    box {
+        text("STATIC") { class: "hud-title" }
+        text(mode) { class: "hud-line" }
+    }
+}"#,
+    )
+    .unwrap();
+    let mut host = Ui::default();
+    let ui = host.mount(
+        UiDocument::new(blueprint, "Hud").unwrap(),
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    app.world_mut().unwrap().insert_non_send(host);
+    app.insert_resource(HudText {
+        mode: "PRODUCTION PBR".into(),
+    })
+    .unwrap()
+    .bind_ui_resource::<HudText>(ui, "")
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut document = host.document_mut(ui).unwrap();
+    document
+        .prepare(
+            fret_core::layout::ViewportMetrics::new([400.0, 200.0]),
+            1.0,
+            0.0,
+        )
+        .unwrap();
+    let box_node = document.tree().children(document.root())[0];
+    let texts: Vec<_> = document
+        .tree()
+        .children(box_node)
+        .iter()
+        .map(|&id| document.tree().kind(id).cloned())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            Some(fret_core::NodeKind::Text("STATIC".into())),
+            Some(fret_core::NodeKind::Text("PRODUCTION PBR".into())),
+        ]
+    );
+    assert!(document.draw_list().glyphs().len() >= 18);
 }

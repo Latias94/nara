@@ -1,78 +1,158 @@
-extern "rate" "string"
-extern "draws" "string"
-extern "textures" "string"
-extern "samples" "list"
-extern "passes" "list"
-extern "colliders" "bool"
-extern "skeletons" "bool"
-extern "navigation" "bool"
-extern "shadows" "bool"
-extern "reload" "string"
+@fret(1)
 
-extern "has_hit" "bool"
-extern "node" "string"
-extern "rect" "string"
-extern "x" "float"
-extern "y" "float"
-extern "width" "float"
-extern "height" "float"
-
-style ".panel" {
-    position "absolute"
-    inset-top "safe-top+12"
-    max-width "90vw"
-    padding 12
-    gap 6
-    flex-direction "column"
-    color "#e0edf6"
-    bg "#152331f5"
-    border-width 1
-    border-color "#405b70"
-    radius 8
+export struct FrameSample {
+    id: Int
+    height: Number
 }
 
-style ".title" { font-size 15; font-weight 700; color "#edf7ff"; }
-style ".body" { font-size 13; color "#c4d7e5"; }
-style ".secondary" { font-size 12; color "#9fb7c7"; }
-style ".toggle" { padding 6; radius 4; bg "#233d51"; color "#e0edf6"; font-size 12; }
-style ".toggle:hover" { bg "#2d4f66"; }
-style ".toggle:focus-visible" { border-width 1; border-color "#8de7d8"; }
+export struct PassSample {
+    id: Int
+    label: String
+}
+
+extern readonly rate: String
+extern readonly draws: String
+extern readonly textures: String
+extern readonly samples: List<FrameSample>
+extern readonly passes: List<PassSample>
+extern readonly colliders: Bool
+extern readonly skeletons: Bool
+extern readonly navigation: Bool
+extern readonly shadows: Bool
+extern readonly reload: String
+
+extern readonly has_hit: Bool
+extern readonly node: String
+extern readonly rect: String
+extern readonly routing: String?
+extern readonly layout: String?
+extern readonly fret_work: String?
+extern readonly host_work: String?
+extern readonly x: Number
+extern readonly y: Number
+extern readonly width: Number
+extern readonly height: Number
+
+action toggle_colliders() = "debug.colliders"
+action toggle_skeletons() = "debug.skeletons"
+action toggle_navigation() = "debug.navigation"
+action toggle_shadows() = "debug.shadows"
+
+style (.panel) {
+    position: "absolute"
+    inset-top: "safe-top+12"
+    max-width: 90vw
+    padding: 12px
+    gap: 6px
+    flex-direction: "column"
+    color: #e0edf6
+    bg: #152331f5
+    border-width: 1
+    border-color: #405b70
+    radius: 8
+}
+
+style (.title) { font-size: 15px; font-weight: 700; color: #edf7ff }
+style (.body) { font-size: 13px; color: #c4d7e5 }
+style (.secondary) { font-size: 12px; color: #9fb7c7 }
+style (.toggle) { padding: 6px; radius: 4; bg: #233d51; color: #e0edf6; font-size: 12px }
+style (.toggle:hover) { bg: #2d4f66 }
+style (.toggle:focus-visible) { border-width: 1; border-color: #8de7d8 }
 
 template Metrics {
-    box id=frame-metrics class="panel" inset-start="safe-start+12" width=348 {
-        text class="title" value="Frame metrics (F3)"
-        text class="body" value="{rate}"
-        box height=30 align-items=end gap=2 pointer-events=none {
-            for item="sample" in="{samples}" key="id" {
-                box width=4 height="{sample.height}" bg="#78c9bd" pointer-events=none
+    box {
+        key: "frame-metrics"
+        class: "panel"
+        inset-start: "safe-start+12"
+        width: 348px
+        text("Frame metrics (F3)") { class: "title" }
+        text(rate) { class: "body" }
+        box {
+            height: 30px
+            align-items: "end"
+            gap: 2px
+            pointer-filter: "ignore-tree"
+            for sample in (samples) key (sample.id) {
+                box {
+                    width: 4px
+                    height: sample.height
+                    bg: #78c9bd
+                    pointer-filter: "ignore-tree"
+                }
             }
         }
-        text class="body" value="{draws}"
-        text class="secondary" value="{textures}"
-        text class="title" value="Render graph"
-        scroll_view height=132 flex-direction=column gap=2 {
-            for item="pass" in="{passes}" key="id" {
-                text class="secondary" value="{pass.label}" height=17 flex-shrink=0
+        text(draws) { class: "body" }
+        text(textures) { class: "secondary" }
+        text("Render graph") { class: "title" }
+        scroll_view {
+            height: 132px
+            flex-direction: "column"
+            gap: 2px
+            for pass in (passes) key (pass.id) {
+                text(pass.label) {
+                    class: "secondary"
+                    height: 17px
+                    flex-shrink: 0
+                }
             }
         }
-        box gap=4 flex-wrap=wrap {
-            button id=debug-colliders class="toggle" label="{colliders ? 'Colliders: On' : 'Colliders: Off'}" on-click="debug.colliders"
-            button class="toggle" label="{skeletons ? 'Skeletons: On' : 'Skeletons: Off'}" on-click="debug.skeletons"
-            button class="toggle" label="{navigation ? 'Navigation: On' : 'Navigation: Off'}" on-click="debug.navigation"
-            button class="toggle" label="{shadows ? 'Shadow frustums: On' : 'Shadow frustums: Off'}" on-click="debug.shadows"
+        box {
+            gap: 4px
+            flex-wrap: "wrap"
+            button {
+                key: "debug-colliders"
+                class: "toggle"
+                label: colliders == true ? "Colliders: On" : "Colliders: Off"
+                on click => emit toggle_colliders()
+            }
+            button {
+                class: "toggle"
+                label: skeletons == true ? "Skeletons: On" : "Skeletons: Off"
+                on click => emit toggle_skeletons()
+            }
+            button {
+                class: "toggle"
+                label: navigation == true ? "Navigation: On" : "Navigation: Off"
+                on click => emit toggle_navigation()
+            }
+            button {
+                class: "toggle"
+                label: shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off"
+                on click => emit toggle_shadows()
+            }
         }
-        if "{reload != ''}" { text class="body" value="{reload}"; }
+        if (reload != "") {
+            text(reload) { class: "body" }
+        }
     }
 }
 
 template Inspector {
-    if "{has_hit}" {
-        box id=selection position=absolute inset-left="{x}" inset-top="{y}" \
-            width="{width}" height="{height}" border-width=1 border-color="#8de7d8" pointer-events=none
+    if (has_hit == true) {
+        box {
+            key: "selection"
+            position: "absolute"
+            inset-left: x
+            inset-top: y
+            width: width
+            height: height
+            border-width: 1
+            border-color: #8de7d8
+            pointer-filter: "ignore-tree"
+        }
     }
-    box id=ui-inspector class="panel" inset-end="safe-end+12" width=270 pointer-events=none {
-        text class="title" value="UI inspector (F12)"
-        text class="body" value="{node}"
-        text class="secondary" value="{rect}"
+    box {
+        key: "ui-inspector"
+        class: "panel"
+        inset-end: "safe-end+12"
+        width: 440px
+        pointer-filter: "ignore-tree"
+        text("UI inspector (F12)") { class: "title" }
+        text(node) { class: "body" }
+        text(rect) { class: "secondary" }
+        text(routing ?? "") { class: "secondary" }
+        text(layout ?? "") { class: "secondary" }
+        text(fret_work ?? "") { class: "secondary" }
+        text(host_work ?? "") { class: "secondary" }
     }
 }

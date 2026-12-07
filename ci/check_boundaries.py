@@ -14,6 +14,8 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
+FRET_REVISION = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
+FRET_SOURCE = f"git+https://github.com/Latias94/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 
 
 def packages(*arguments, edges="normal,build"):
@@ -33,11 +35,23 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
 
 
 def check_game_ui(package, *features):
-    expected = {f"fret-{crate}" for crate in ("core", "data", "render", "wgpu", "widgets")}
+    expected = {f"fret-{crate}" for crate in ("base", "core", "data", "render", "syntax", "wgpu")}
     graph = packages("-p", package, *features, edges="normal")
     missing = sorted(expected - graph)
     if missing:
         raise SystemExit(f"{package} is missing hostless UI packages: {', '.join(missing)}")
+    check_dependencies(
+        package,
+        re.compile(r"^(?:fret-(?:host|widgets|ui-assets)|dockspace)(?:[-_]|$)|^serde_json$"),
+        *features,
+    )
+
+
+def check_fret_authoring():
+    check_dependencies(
+        "nara_ui", re.compile(r"^(?:wgpu|winit)$"),
+        "--no-default-features", "--features", "fret-authoring", "--target", "all",
+    )
 
 
 def check_play_features(*arguments, development=False):
@@ -76,6 +90,10 @@ def check_locked_versions():
         with Path(path).open("rb") as locked:
             entries = tomllib.load(locked)["package"]
         for entry in entries:
+            if entry["name"].startswith("fret-") and entry.get("source") != FRET_SOURCE:
+                raise SystemExit(
+                    f"{path} resolves {entry['name']} from {entry.get('source')!r}, expected {FRET_SOURCE}"
+                )
             if re.match(r"^nara(?:[-_]|$)", entry["name"]) and "source" not in entry:
                 if entry["version"] != release:
                     raise SystemExit(f"{path} has {entry['name']} {entry['version']}, expected {release}")
@@ -268,7 +286,6 @@ if __name__ == "__main__":
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
-        check_game_ui("nara", "--no-default-features", "--features", f"full-{profile}")
     for target in ((), wasm):
         check_dependencies("nara_scene", re.compile(r"^spade$"), *target,
                            "--no-default-features", "--features", "runtime")
@@ -283,6 +300,8 @@ if __name__ == "__main__":
                 forbidden += r"|^web-sys$"
             check_dependencies("nara", re.compile(forbidden), *options)
             check_play_features("-p", "nara", *options)
+            if profile in ("full-2d", "full-3d"):
+                check_game_ui("nara", *options)
             if profile in ("2d", "3d", "full-2d", "full-3d"):
                 check_dependencies("nara", shader_compiler, *options, edges="normal")
     navigation = packages("-p", "nara", "--no-default-features", "--features", "full-3d", edges="normal")
@@ -297,8 +316,8 @@ if __name__ == "__main__":
         package = f"nara-{game}"
         manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
         desktop = (*manifest, "--features", "desktop")
-        check_game_ui(package, *desktop)
         for target in ((), wasm):
+            check_game_ui(package, *desktop, *target)
             forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
             if game == "reference-game-3d":
                 forbidden += r"|^spade$"
@@ -338,6 +357,7 @@ if __name__ == "__main__":
         "nara-reference-game", shipping, "--manifest-path", "reference-game/Cargo.toml",
         "--features", "desktop",
     )
+    check_fret_authoring()
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
     check_dependencies(

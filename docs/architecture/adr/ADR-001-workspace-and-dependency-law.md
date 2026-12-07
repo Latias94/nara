@@ -18,7 +18,7 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.97.1`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.1"`, currently locked to `0.1.1`. |
 | `dockspace` | Use the crates.io `0.1.0` release as the docking session engine. `fret-host` integrates it directly for M15B. |
-| `fret` | Pin `fret-core`, `fret-data`, `fret-render`, `fret-wgpu`, and `fret-widgets` together at `5a5e2fbf` until Plan 13 and direct host docking are qualified. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `67a3b7a0eb0f47df4bad62a210c814cd2853d947` from `https://github.com/Latias94/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_render_data` owns GPU- and window-free rendering authoring
@@ -76,9 +76,10 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   host and `wasm32-unknown-unknown`, including both reference games' `desktop` configurations.
   These graphs also exclude development Play features and, where rendering is enabled, runtime
   WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
-  `web-sys`. The script enforces one registry WGPU identity per lockfile and aligned package
-  versions. `nara_render_data`, `nara_project`, and `nara_import_baozi` stay GPU- and window-free,
-  and `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo
+  `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin,
+  and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
+  `winit` across all targets. `nara_render_data`, `nara_project`, and `nara_import_baozi` stay GPU-
+  and window-free, and `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo
   stay free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache
   licenses, starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles'

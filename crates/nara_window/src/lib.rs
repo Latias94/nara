@@ -304,7 +304,8 @@ impl AppliedCursorGrab {
     }
 }
 
-/// A transient cursor shape requested by the presented UI. Visibility follows [`CursorOptions`].
+/// A transient cursor intent requested by the presented UI. [`CursorOptions`] controls the base
+/// shape, visibility, and grab mode. The UI can hide a visible cursor while interaction lasts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "runtime", derive(Component))]
 pub enum WindowCursorHint {
@@ -315,6 +316,8 @@ pub enum WindowCursorHint {
     Fallback(CursorIcon),
     /// Use this shape regardless of the shape requested by the game.
     Override(CursorIcon),
+    /// Hides the cursor without changing the application's grab mode or base visibility.
+    Hide,
 }
 
 /// An IME candidate exclusion area in logical pixels, relative to the client area's top left.

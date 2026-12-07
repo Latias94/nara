@@ -1,4 +1,4 @@
-use fret_core::{ActionId, ChangeSource, layout::ViewportMetrics};
+use fret_core::{ActionId, ChangeSource, PointerId, SeatId, layout::ViewportMetrics};
 use nara_asset::{AssetPlugin, AssetStates, Assets, Handle, add_asset};
 use nara_ecs::bevy_ecs::message::Messages;
 use nara_input::{InputEdge, InputPlugin, InputSeatId};
@@ -15,7 +15,8 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
         .unwrap();
     let world = app.world_mut().unwrap();
     let mut game = UiDocument::new(
-        parse_blueprint("template Game { box id=marker width=100 height=60 pointer-events=none; }")
+        parse_blueprint(r#"@fret(1)
+template Game { box { key: "marker"; width: 100px; height: 60px; pointer-filter: "ignore-tree" } }"#)
             .unwrap(),
         "Game",
     )
@@ -75,21 +76,63 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
         UiValue::Bool(false)
     );
 
-    let world = app.world_mut().unwrap();
-    world
+    assert!(
+        world
+            .non_send::<Ui>()
+            .document(game)
+            .is_some_and(|doc| { doc.tree().is_routing_trace_enabled(doc.root()) })
+    );
+    let action = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = ui.document_mut(game).unwrap();
+        document.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: point.to_array(),
+            delta: [1.0, 0.0],
+        });
+        document
+            .prepare(ViewportMetrics::new([640.0, 400.0]), 1.0, 0.0)
+            .unwrap();
+        let mut tree = UiTree::new();
+        let source = tree.spawn(NodeKind::Box, Default::default());
+        tree.emit_trigger(
+            source,
+            ActionId(0),
+            None,
+            ChangeSource::Mouse,
+            SeatId::PRIMARY,
+        );
+        tree.drain_actions().next().unwrap()
+    };
+    app.world_mut()
+        .unwrap()
         .resource_mut::<Messages<UiActionEvent>>()
         .write(UiActionEvent {
             ui: metrics,
             name: Some("debug.colliders".into()),
-            action: UiAction::Trigger {
-                source: node,
-                action: ActionId(0),
-                payload: None,
-                source_kind: ChangeSource::Mouse,
-            },
+            action,
         });
     app.update_with_delta(Duration::from_millis(130)).unwrap();
     assert!(app.world().resource::<DebugDrawLayers>().colliders);
+    let ui = app.world().non_send::<Ui>();
+    assert!(
+        read_value(ui, inspector, "routing")
+            .as_str()
+            .unwrap()
+            .starts_with("Input ")
+    );
+    assert!(
+        read_value(ui, inspector, "fret_work")
+            .as_str()
+            .unwrap()
+            .starts_with("Fret /")
+    );
+    assert!(
+        read_value(ui, inspector, "host_work")
+            .as_str()
+            .unwrap()
+            .contains("ECS")
+    );
     assert_eq!(
         read_value(app.world().non_send::<Ui>(), metrics, "colliders"),
         UiValue::Bool(true)
@@ -100,7 +143,38 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     assert!(app.world().non_send::<Ui>().document(metrics).is_none());
     assert!(app.world().non_send::<Ui>().document(inspector).is_some());
     send(&mut app, [release(KeyCode::F12), press(KeyCode::F12)]);
-    assert!(app.world().non_send::<Ui>().document(inspector).is_none());
+    let ui = app.world().non_send::<Ui>();
+    assert!(ui.document(inspector).is_none());
+    let document = ui.document(game).unwrap();
+    assert!(!document.tree().is_routing_trace_enabled(document.root()));
+    assert!(document.tree().observer().is_none());
+}
+
+#[test]
+fn detaching_inspection_releases_the_trace_and_preserves_host_observers() {
+    struct HostObserver;
+
+    impl UiObserver for HostObserver {
+        fn on_frame(&self, _: CoreFrameStats) {}
+    }
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, Default::default());
+    let previous: Arc<dyn UiObserver> = Arc::new(HostObserver);
+    tree.set_observer(Some(previous.clone()));
+
+    let inspection = InspectionObservation::attach(&mut tree, root);
+    assert!(tree.is_routing_trace_enabled(root));
+    inspection.detach(&mut tree);
+    assert!(!tree.is_routing_trace_enabled(root));
+    assert!(Arc::ptr_eq(tree.observer().unwrap(), &previous));
+
+    let inspection = InspectionObservation::attach(&mut tree, root);
+    let replacement: Arc<dyn UiObserver> = Arc::new(HostObserver);
+    tree.set_observer(Some(replacement.clone()));
+    inspection.detach(&mut tree);
+    assert!(!tree.is_routing_trace_enabled(root));
+    assert!(Arc::ptr_eq(tree.observer().unwrap(), &replacement));
 }
 
 #[test]

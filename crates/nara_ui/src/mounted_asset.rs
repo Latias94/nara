@@ -207,7 +207,7 @@ pub(crate) struct MountedAsset {
 }
 
 pub(crate) struct UiBundlePatch {
-    blueprint: UiBlueprint,
+    pub(crate) blueprint: UiBlueprint,
     pub(crate) resources: Arc<UiResources>,
 }
 
@@ -272,7 +272,10 @@ pub(crate) fn patch_bundles(
             resources: Arc::clone(&bundle.resources),
         };
         #[cfg(feature = "wgpu")]
-        if patch.resources.has_gpu_resources() || surface.document.resources().has_gpu_resources() {
+        if surface.document.has_consumed_extraction()
+            || patch.resources.has_gpu_resources()
+            || surface.document.resources().has_gpu_resources()
+        {
             surface.pending_patch = Some(patch);
             surface.reload_error = None;
             continue;
@@ -334,7 +337,10 @@ mod tests {
 
         let path = AssetSourcePath::new("panel.fret").unwrap();
         let asset = |text: &str| {
-            let source = format!(r#"template Terminal {{ button id=power label="{text}"; }}"#);
+            let source = format!(
+                r#"@fret(1)
+template Terminal {{ button {{ key: "power"; label: "{text}" }} }}"#
+            );
             UiDocumentAsset {
                 document: FretDocumentAsset::new(
                     path.clone(),
@@ -441,7 +447,8 @@ mod tests {
         let views = ExtractedViews::default();
         let bundle = |text: &str, resources| {
             let source = format!(
-                r##"template Hud {{ text value="{text}" color="#ffffff" width=112 height=32; }}"##
+                r#"@fret(1)
+template Hud {{ text("{text}") {{ color: #ffffff; width: 112px; height: 32px }} }}"#
             );
             let path = AssetSourcePath::new("hud.fret").unwrap();
             UiDocumentAsset {

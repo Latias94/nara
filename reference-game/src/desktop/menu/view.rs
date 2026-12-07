@@ -3,13 +3,16 @@ use std::cell::Ref;
 use nara::{
     ecs::{World, bevy_ecs::error::Result as SystemResult},
     render_core::RenderTarget,
-    ui::{Ui, UiDocument, UiId, UiSurfaceMode, UiValue, data::DataStore, parse_blueprint},
+    ui::{
+        FretAction, Ui, UiDocument, UiId, UiSurfaceMode, UiValue, base::WriteOutcome,
+        data::DataStore, parse_blueprint,
+    },
 };
 
 use crate::desktop::settings::{BindingSlot, Settings};
 
 #[cfg(test)]
-use nara::ui::core::{NodeId, UiTree};
+use nara::ui::core::NodeId;
 
 mod input;
 mod settings;
@@ -17,7 +20,7 @@ mod settings;
 mod tests;
 
 const MENU: &str = include_str!("view/menu.fret");
-const SECTOR_PATH: &str = "menu.sector";
+pub(super) const SECTOR_PATH: &str = "menu.sector";
 const UNLOCKED_PATH: &str = "menu.unlocked";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,7 @@ impl Page {
 }
 
 pub(super) use settings::SettingControl;
+pub(super) use settings::{VolumeSetting, volume_gain};
 
 pub(in crate::desktop) struct View {
     id: UiId,
@@ -76,11 +80,11 @@ impl View {
         note: &str,
     ) -> SystemResult<UiDocument> {
         let mut document = UiDocument::new(parse_blueprint(MENU)?, page.template())?;
-        document.set_input_handler(input::dispatch);
-        if page == Page::Settings {
-            settings::sync(&mut document, settings, None);
-        }
+        document.set_control_input_handler(input::dispatch);
         let data = document.data_mut();
+        if page == Page::Settings {
+            settings::sync(data, settings, None);
+        }
         set(data, "menu.note", UiValue::Str(note.into()));
         match page {
             Page::Title => {
@@ -112,7 +116,7 @@ impl View {
     #[cfg(test)]
     fn node(&self, world: &World, authored_id: &str) -> Option<NodeId> {
         let document = self.document(world)?;
-        find_node(document.tree(), document.root(), authored_id)
+        document.tree().find_by_key(document.root(), authored_id)
     }
 
     pub(super) fn setting(&self, name: &str) -> Option<SettingControl> {
@@ -135,7 +139,38 @@ impl View {
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(super) fn sync_title_unlock(&self, world: &mut World, unlocked: bool) {
         if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
-            set(document.data_mut(), UNLOCKED_PATH, UiValue::Bool(unlocked));
+            let data = document.data_mut();
+            set(data, UNLOCKED_PATH, UiValue::Bool(unlocked));
+            if !unlocked {
+                set(data, SECTOR_PATH, UiValue::I64(0));
+            }
+        }
+    }
+
+    pub(super) fn accept_write(
+        &self,
+        world: &mut World,
+        proposal: &FretAction,
+        path: &str,
+        canonical: UiValue,
+    ) {
+        if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
+            publish_write(&mut document, proposal, path, canonical);
+        }
+    }
+
+    pub(super) fn set_volume_preview(
+        &self,
+        world: &mut World,
+        volume: VolumeSetting,
+        gain: Option<f32>,
+    ) {
+        if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
+            set(
+                document.data_mut(),
+                volume.preview_path(),
+                gain.map_or(UiValue::Null, |gain| UiValue::F64(gain.into())),
+            );
         }
     }
 
@@ -150,22 +185,28 @@ impl View {
         let Some(mut document) = ui.document_mut(self.id) else {
             return Ok(());
         };
-        set(document.data_mut(), "menu.note", UiValue::Str(note.into()));
+        let data = document.data_mut();
+        set(data, "menu.note", UiValue::Str(note.into()));
         if self.page == Page::Settings {
-            settings::sync(&mut document, settings, capture);
+            settings::sync(data, settings, capture);
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
-fn find_node(tree: &UiTree, parent: NodeId, authored_id: &str) -> Option<NodeId> {
-    if tree.key(parent) == Some(authored_id) {
-        return Some(parent);
+fn publish_write(document: &mut UiDocument, proposal: &FretAction, name: &str, canonical: UiValue) {
+    let data = document.data_mut();
+    let path = data.path(name);
+    let _ = data.set(path, canonical.clone());
+    if let Some(revision) = data.revision(path) {
+        let _ = document.acknowledge_control_write(
+            proposal,
+            WriteOutcome::Accepted {
+                canonical,
+                revision,
+            },
+        );
     }
-    tree.children(parent)
-        .iter()
-        .find_map(|&child| find_node(tree, child, authored_id))
 }
 
 fn set(data: &mut DataStore, name: &str, value: UiValue) {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint,
+    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
 };
 use fret_data::atlas::ResourceMap;
 use fret_render::Rect;
@@ -45,7 +45,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v2.5a5e2fbf.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v3.67a3b7a0eb.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -65,7 +65,9 @@ impl AssetImporter for DocumentImporter {
         let source = context
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
-        let entry = AssetUri::new(source.entry_path()).map_err(ImportError::adapter)?;
+        let entry = crate::kit::package_roots()
+            .resolve(source.entry_path())
+            .map_err(ImportError::adapter)?;
         let entry_path = AssetSourcePath::new(entry.as_str()).map_err(ImportError::adapter)?;
         let mut provider = SourceDocuments {
             documents: BTreeMap::from([(entry_path.clone(), Arc::from(bytes))]),
@@ -84,7 +86,10 @@ impl AssetImporter for DocumentImporter {
                 "Fret document dependencies are pending",
             ));
         };
-        let manifest = document.extract_manifest().map_err(ImportError::adapter)?;
+        let module = document
+            .compile(fret_base::CONTROL_TAGS)
+            .map_err(ImportError::adapter)?;
+        let manifest = module.manifest_all().map_err(ImportError::adapter)?;
         let mut resources = BTreeMap::new();
         for asset in manifest.assets {
             let uri = asset.name.as_str();
@@ -122,6 +127,10 @@ struct SourceDocuments<'a> {
 }
 
 impl AssetProvider for SourceDocuments<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        crate::kit::package_roots()
+    }
+
     fn fetch(&mut self, uri: &str) -> AssetStatus {
         if let Some(bytes) = self.documents.get(uri) {
             return ready(bytes);

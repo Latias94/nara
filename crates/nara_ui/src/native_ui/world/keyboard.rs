@@ -118,7 +118,7 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
             {
                 let result = surface
                     .document
-                    .page_gamepad_focus(seat, stroke.modifiers.shift);
+                    .tab_focus_for_seat(seat, stroke.modifiers.shift);
                 output.drain(id, &mut surface.document, binding_generation, gamepad);
                 result
             } else {

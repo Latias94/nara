@@ -14,7 +14,7 @@ use nara::{
     prelude::*,
     ui::{
         FretAction, UiActionEvent, UiValue,
-        core::{EditMode, EditPhase},
+        core::{EditMode, EditPhase, TransactionId},
     },
 };
 
@@ -29,7 +29,7 @@ use super::settings::{self, BindingSlot, Settings};
 
 mod view;
 
-use view::{Page, SettingControl, View};
+use view::{Page, SECTOR_PATH, View, VolumeSetting, volume_gain};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuOrigin {
@@ -69,6 +69,7 @@ pub(super) struct MenuFlow {
     pub(super) pending: Option<PendingSector>,
     pub(super) capture: Option<BindingSlot>,
     note: String,
+    volume_previews: [Option<(TransactionId, f32)>; 2],
     #[cfg(target_arch = "wasm32")]
     settings_save_note: Option<String>,
     sync_view: bool,
@@ -83,6 +84,7 @@ impl MenuFlow {
             pending: None,
             capture: None,
             note: String::new(),
+            volume_previews: [None; 2],
             #[cfg(target_arch = "wasm32")]
             settings_save_note: None,
             sync_view: false,
@@ -99,6 +101,11 @@ impl MenuFlow {
             .page()
             .map(|page| View::mount(world, page, &settings, unlocked, selected, &note))
             .transpose()?;
+        for volume in VolumeSetting::ALL {
+            if self.volume_previews[volume as usize].take().is_some() {
+                set_mixer_gain(world, volume, volume.committed_gain(&settings))?;
+            }
+        }
         if let Some(previous) = self.view.take() {
             previous.unmount(world);
         }
@@ -224,22 +231,6 @@ impl MenuFlow {
         }
     }
 
-    fn apply_setting(&mut self, world: &mut World, control: SettingControl, value: UiValue) {
-        let mut settings = world.resource_mut::<Settings>();
-        match (control, value) {
-            (SettingControl::Master, UiValue::F64(value)) => settings.master = value as f32,
-            (SettingControl::Sfx, UiValue::F64(value)) => settings.sfx = value as f32,
-            (SettingControl::Muted, UiValue::Bool(value)) => settings.muted = value,
-            (SettingControl::WindowMode, UiValue::Bool(value)) => settings.borderless = value,
-            (SettingControl::Bloom, UiValue::Bool(value)) => settings.bloom = value,
-            (SettingControl::Shake, UiValue::Bool(value)) => settings.shake = value,
-            (SettingControl::Rumble, UiValue::Bool(value)) => settings.rumble = value,
-            (SettingControl::Callsign, UiValue::Str(value)) => settings.set_callsign(&value),
-            _ => return,
-        }
-        self.sync_view = true;
-    }
-
     fn action(&mut self, world: &mut World, event: UiActionEvent) -> SystemResult {
         let Some(view) = self.view.as_ref().filter(|view| view.id() == event.ui) else {
             return Ok(());
@@ -247,14 +238,48 @@ impl MenuFlow {
         let Some(action) = event.name.as_deref() else {
             return Ok(());
         };
-        match event.action {
+        match &event.action {
             FretAction::SetPath {
                 mode: EditMode::Absolute(value),
-                phase: EditPhase::Commit,
+                phase,
+                tx,
                 ..
             } => {
-                if let Some(control) = view.setting(action) {
-                    self.apply_setting(world, control, value);
+                if *phase == EditPhase::Commit
+                    && action == SECTOR_PATH
+                    && self.screen == Screen::Title
+                {
+                    let unlocked = world.resource::<Campaign>().latest_unlocked() == Sector::Two;
+                    let selected = i64::from(unlocked && *value == UiValue::I64(1));
+                    view.accept_write(world, &event.action, action, UiValue::I64(selected));
+                } else if let Some(control) = view.setting(action) {
+                    if *phase == EditPhase::Commit
+                        && let Some(canonical) =
+                            control.apply(&mut world.resource_mut::<Settings>(), value)
+                    {
+                        view.accept_write(world, &event.action, action, canonical);
+                        self.sync_view = true;
+                    }
+                    if let Some(volume) = control.volume() {
+                        let preview = &mut self.volume_previews[volume as usize];
+                        match phase {
+                            EditPhase::Live => {
+                                if let Some(gain) = volume_gain(value) {
+                                    *preview = Some((*tx, gain));
+                                    view.set_volume_preview(world, volume, Some(gain));
+                                }
+                            }
+                            EditPhase::Cancel | EditPhase::Commit
+                                if preview.is_some_and(|(active, _)| active == *tx) =>
+                            {
+                                *preview = None;
+                                let gain = volume.committed_gain(world.resource::<Settings>());
+                                set_mixer_gain(world, volume, gain)?;
+                                view.set_volume_preview(world, volume, None);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -354,6 +379,18 @@ impl MenuFlow {
         }
         Ok(())
     }
+
+    fn refresh_volume_previews(&self, world: &mut World) -> SystemResult {
+        if self.volume_previews.iter().any(Option::is_some) {
+            settings::apply(world)?;
+            for (volume, preview) in VolumeSetting::ALL.into_iter().zip(self.volume_previews) {
+                if let Some((_, gain)) = preview {
+                    set_mixer_gain(world, volume, gain)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn install(world: &mut World) -> SystemResult {
@@ -409,7 +446,8 @@ pub(super) fn route(world: &mut World, mut readers: Local<MenuReaders>) -> Syste
                 _ => {}
             }
         }
-        flow.refresh_view(world)
+        flow.refresh_view(world)?;
+        flow.refresh_volume_previews(world)
     })
 }
 
@@ -448,6 +486,29 @@ impl FlightClock {
         }
         Ok(())
     }
+}
+
+fn set_mixer_gain(world: &mut World, volume: VolumeSetting, gain: f32) -> SystemResult {
+    let Some(mut mixer) = world.get_resource_mut::<AudioMixer>() else {
+        return Ok(());
+    };
+    let buses = match volume {
+        VolumeSetting::Master => [Some(AudioBusId::MASTER), None, None],
+        VolumeSetting::Sfx => [
+            Some(AudioBusId::SFX),
+            Some(AudioBusId::new(ARRIVAL_BUS)),
+            Some(AudioBusId::new(MENU_BUS)),
+        ],
+    };
+    for bus in buses.into_iter().flatten() {
+        if mixer
+            .bus_settings(&bus)
+            .is_some_and(|old| old.volume != gain)
+        {
+            mixer.set_bus_volume(&bus, gain)?;
+        }
+    }
+    Ok(())
 }
 
 fn play_menu_sound(world: &mut World, confirm: bool) {

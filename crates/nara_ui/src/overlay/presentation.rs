@@ -82,6 +82,7 @@ impl FretOverlay {
 
 impl RenderPresentationHook for FretOverlay {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+        self.retire_unused_pass_states();
         let RenderFrameTarget::Window(window) = frame.target() else {
             return;
         };
@@ -156,6 +157,7 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+        self.retire_unused_pass_states();
         if matches!(self.kind, OverlayKind::World) {
             self.publish(frame);
         }

@@ -89,11 +89,13 @@ bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 encase = "=0.13.0"
-fret-core = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558", features = ["complex-scripts"] }
-fret-data = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
-fret-render = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
-fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
-fret-widgets = { git = "https://github.com/Latias94/fret", rev = "5a5e2fbf9a97d17be61e3597dd537e54cbf43558" }
+fret-a11y = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
+fret-base = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
+fret-core = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947", features = ["complex-scripts"] }
+fret-data = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
+fret-devtools = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
+fret-render = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
+fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4bad62a210c814cd2853d947" }
 glam = { version = "0.34", features = ["serde"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -35,6 +35,12 @@ mod world_ui;
 pub use debug_hud::UiDebugHudPlugin;
 #[cfg(feature = "font")]
 pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
+#[cfg(feature = "a11y")]
+pub use fret_a11y as a11y;
+#[cfg(any(feature = "runtime", feature = "fret-authoring"))]
+pub use fret_base as base;
+#[cfg(feature = "debug-hud")]
+pub use fret_devtools as devtools;
 #[cfg(feature = "fret-assets")]
 pub use {
     bundle::{FretBundleParseError, load_fret_blueprint},
@@ -46,7 +52,7 @@ pub use {
     font::FontFaceLoader,
     fret_core::{self as core, UiAction as FretAction},
     fret_plugin::{UI_PLUGIN_ID, UiPlugin},
-    fret_render as render, fret_widgets as widgets,
+    fret_render as render,
     mounted_asset::{UiAssetError, UiDocumentAsset, mount_ui_asset},
     nara_render_core::Extent2d,
     nara_render_data::RenderLayers,

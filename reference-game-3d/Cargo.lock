@@ -1178,7 +1178,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1337,18 +1337,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
+name = "fret-base"
+version = "0.2.0"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
+dependencies = [
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "rustc-hash 2.1.3",
+ "slotmap",
+ "smallvec",
+ "smol_str 0.3.7",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "fret-canvas"
+version = "0.2.0"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
+dependencies = [
+ "fret-core",
+ "fret-render",
+]
+
+[[package]]
 name = "fret-core"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/fret?rev=5a5e2fbf9a97d17be61e3597dd537e54cbf43558#5a5e2fbf9a97d17be61e3597dd537e54cbf43558"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
+ "icu_properties",
  "parley",
  "rustc-hash 2.1.3",
  "serde",
  "slotmap",
  "smallvec",
  "smol_str 0.3.7",
+ "swash",
  "taffy",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -1357,10 +1383,11 @@ dependencies = [
 [[package]]
 name = "fret-data"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/fret?rev=5a5e2fbf9a97d17be61e3597dd537e54cbf43558#5a5e2fbf9a97d17be61e3597dd537e54cbf43558"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 dependencies = [
  "fret-core",
  "fret-render",
+ "fret-syntax",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -1371,19 +1398,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-devtools"
+version = "0.2.0"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
+dependencies = [
+ "fret-base",
+ "fret-canvas",
+ "fret-core",
+ "fret-data",
+ "fret-render",
+ "smol_str 0.3.7",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fret-render"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/fret?rev=5a5e2fbf9a97d17be61e3597dd537e54cbf43558#5a5e2fbf9a97d17be61e3597dd537e54cbf43558"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 dependencies = [
  "bytemuck",
- "half",
  "serde",
+ "skrifa 0.44.0",
+ "smallvec",
+ "swash",
 ]
+
+[[package]]
+name = "fret-syntax"
+version = "0.2.0"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 
 [[package]]
 name = "fret-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/Latias94/fret?rev=5a5e2fbf9a97d17be61e3597dd537e54cbf43558#5a5e2fbf9a97d17be61e3597dd537e54cbf43558"
+source = "git+https://github.com/Latias94/fret?rev=67a3b7a0eb0f47df4bad62a210c814cd2853d947#67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -1392,18 +1440,6 @@ dependencies = [
  "swash",
  "thiserror 2.0.21",
  "wgpu",
-]
-
-[[package]]
-name = "fret-widgets"
-version = "0.2.0"
-source = "git+https://github.com/Latias94/fret?rev=5a5e2fbf9a97d17be61e3597dd537e54cbf43558#5a5e2fbf9a97d17be61e3597dd537e54cbf43558"
-dependencies = [
- "fret-core",
- "fret-data",
- "fret-render",
- "smol_str 0.3.7",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2819,11 +2855,12 @@ name = "nara_ui"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "fret-base",
  "fret-core",
  "fret-data",
+ "fret-devtools",
  "fret-render",
  "fret-wgpu",
- "fret-widgets",
  "naga",
  "nara_app",
  "nara_asset",
@@ -4080,7 +4117,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4566,7 +4603,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5353,7 +5390,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

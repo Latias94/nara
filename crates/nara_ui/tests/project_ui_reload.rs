@@ -34,13 +34,18 @@ const FONT: &[u8] = include_bytes!("../../../reference-game/assets/fonts/NotoSan
 
 fn hud(title: &str) -> String {
     format!(
-        r#"import "panels/status.fret" as=panel
-extern "callsign" "string"
+        r#"@fret(1)
+import "panels/status.fret" as panel
+extern callsign: String?
 template Hud {{
-    box id=panel width=280 height=140 flex-direction=column {{
-        text id=title height=24 value="{title}"
-        use "panel::Status"
-        text-input id=callsign width=240 height=36 bind:value="{{callsign}}"
+    box {{
+        key: "panel"
+        width: 280px
+        height: 140px
+        flex-direction: "column"
+        text("{title}") {{ key: "title"; height: 24px }}
+        panel::Status
+        text_input {{ key: "callsign"; width: 240px; height: 36px; value <=> callsign }}
     }}
 }}
 "#
@@ -48,7 +53,10 @@ template Hud {{
 }
 
 fn status(label: &str) -> String {
-    format!(r#"template Status {{ text id=status height=24 value="{label}"; }}"#)
+    format!(
+        r#"@fret(1)
+export template Status {{ text("{label}") {{ key: "status"; height: 24px }} }}"#
+    )
 }
 
 fn write_fixture(
@@ -272,7 +280,10 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
         painted = current;
     }
 
-    fs::write(assets.join(STATUS_FILE), "template Status { text id=")?;
+    fs::write(
+        assets.join(STATUS_FILE),
+        "@fret(1)\nexport template Status { text(",
+    )?;
     wait_for(
         &mut app,
         asset,
@@ -308,16 +319,17 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
                 .dispatch(InputEvent::TextCommit("航路".into()))
                 .consumed
         );
-        assert_eq!(
-            document.drain_actions(),
+        assert!(matches!(
+            document.drain_actions().as_slice(),
             [FretAction::SetPath {
-                source: ime.node,
-                path,
-                mode: EditMode::Absolute(UiValue::Str("Beaco航路n".into())),
+                source,
+                path: edited_path,
+                mode: EditMode::Absolute(UiValue::Str(value)),
                 phase: EditPhase::Commit,
                 source_kind: ChangeSource::Keyboard,
-            }]
-        );
+                ..
+            }] if *source == ime.node && *edited_path == path && value.as_ref() == "Beaco航路n"
+        ));
     }
     app.finish()?;
     Ok(())
@@ -339,8 +351,12 @@ fn project_watch_rebinds_an_imported_document_with_a_broken_previous_shader()
     return fret_target_color(vec4f(fret_clip_coverage(input, item.clip) * fret_material_opacity(item)));
 }
 "#;
-    let template =
-        |shader| format!(r#"template Hud {{ custom width=20 height=20 material="{shader}"; }}"#);
+    let template = |shader| {
+        format!(
+            r#"@fret(1)
+template Hud {{ custom {{ width: 20px; height: 20px; material: "{shader}" }} }}"#
+        )
+    };
     let project = tempfile::tempdir()?;
     let assets = project.path().join("assets");
     fs::create_dir(&assets)?;

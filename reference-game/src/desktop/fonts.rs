@@ -95,7 +95,7 @@ mod tests {
 
         for (sample, expected_font) in [("夜间中继", &sc), ("ひらがなカタカナ", &jp), ("𠮷", &jp)]
         {
-            let source = format!("template \"Test\" {{\n    text value=\"{sample}\"\n}}\n");
+            let source = format!("@fret(1)\ntemplate Test {{ text(\"{sample}\") }}\n");
             let mut document = UiDocument::new(parse_blueprint(&source).unwrap(), "Test").unwrap();
             for face in &cooked {
                 document.register_font_face(face);

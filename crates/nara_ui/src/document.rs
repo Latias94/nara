@@ -1,23 +1,28 @@
-use std::{mem, sync::Arc};
+use std::{mem, sync::Arc, time::Duration};
+
+#[cfg(any(feature = "wgpu", test))]
+use fret_base::ValuePort;
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 
 #[cfg(feature = "wgpu")]
-use fret_core::NodeKind;
+use fret_core::{AtlasRegion, NodeKind, TextureResolution, TextureResource};
 use fret_core::{
-    DirtyFlags, ImeQuery, InputEvent, InputResponse, NodeId, PointerButton, PointerEvents,
-    PointerId, SeatId, UiAction, UiCue, UiTree,
-    layout::{EdgeInsets, LayoutPass, Length, SafeEdge, ViewportMetrics},
-    paint::{PaintCache, extract_draw_list},
+    ChangeSource, DirtyFlags, FrameClockSample, ImeQuery, InputEvent, InputResponse, NodeId,
+    PointerButton, PointerFilter, PointerId, SeatId, UiAction, UiCue, UiTree,
+    layout::{EdgeInsets, Length, SafeEdge, ViewportMetrics},
+    paint::PaintCache,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
 use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
-    frame::SurfaceFrame,
-    patch::{MountOptions, MountedBlueprint, patch_blueprint},
+    frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput},
+    patch::{MountOptions, MountedBlueprint},
 };
+#[cfg(any(feature = "wgpu", test))]
+use fret_data::{ColorScheme, SurfaceEnvironment, UiValue, patch::EnvironmentScope};
 use fret_render::{DrawList, UiSurface};
 #[cfg(feature = "wgpu")]
-use fret_render::{FontResolver, FontSource, NineSliceInsets, TextureId, UvRect};
-use fret_widgets::{UiSurfaceRuntime, WIDGET_TAGS, Widgets};
+use fret_render::{FontResolver, FontSource, TextureId, UvRect};
 #[cfg(feature = "wgpu")]
 use std::collections::HashMap;
 
@@ -26,9 +31,25 @@ const FIRA_SANS: &[u8] = include_bytes!("../assets/FiraSans-Regular.ttf");
 use crate::mounted_asset::UiResources;
 
 type InputHandler = fn(&mut UiTree, &mut DataStore, NodeId, InputEvent) -> InputResponse;
+type ControlInputHandler =
+    fn(&mut UiTree, &mut DataStore, &mut BaseRuntime, NodeId, InputEvent) -> InputResponse;
+
+#[derive(Debug, Clone, Copy)]
+enum DocumentInputHandler {
+    Tree(InputHandler),
+    Controls(ControlInputHandler),
+}
 
 #[cfg(feature = "wgpu")]
-pub(crate) type AtlasRegions = HashMap<TextureId, (TextureId, nara_asset::fret::FretAtlasSprite)>;
+pub(crate) type AtlasRegions = HashMap<TextureId, (TextureId, AtlasRegion)>;
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug)]
+struct SpriteAtlasBinding {
+    texture: TextureId,
+    logical: TextureResource,
+    mapped: TextureResource,
+}
 
 /// A retained Fret template with its data, interaction state, and reusable paint commands.
 #[derive(Debug)]
@@ -36,20 +57,29 @@ pub struct UiDocument {
     tree: UiTree,
     data: DataStore,
     mounted: MountedBlueprint,
-    widgets: Widgets,
+    controls: BaseRuntime,
+    #[cfg(any(feature = "wgpu", test))]
+    template: Box<str>,
     text: TextLayoutCache,
     paint: PaintCache,
     draw_list: DrawList,
     scratch_draw_list: DrawList,
     draw_fingerprint: u64,
-    prepared: Option<(ViewportMetrics, f32, bool)>,
+    prepared: Option<SurfaceFrameInput>,
+    clock: FrameClockSample,
+    #[cfg(feature = "wgpu")]
+    consumed_extraction: Option<nara_render_core::RenderPresentationStamp>,
     prepared_revision: u64,
     layout_revision: u64,
     resources: Arc<UiResources>,
     registered_fonts: Vec<Blob<u8>>,
-    input_handler: Option<InputHandler>,
+    input_handler: Option<DocumentInputHandler>,
+    #[cfg(feature = "debug-hud")]
+    inspection: Option<crate::debug_hud::InspectionObservation>,
     #[cfg(feature = "wgpu")]
     atlas_regions: AtlasRegions,
+    #[cfg(feature = "wgpu")]
+    sprite_resources: HashMap<NodeId, SpriteAtlasBinding>,
 }
 
 impl UiDocument {
@@ -58,19 +88,18 @@ impl UiDocument {
         let mut tree = UiTree::new();
         tree.set_cue_capacity(1_024);
         let mut data = DataStore::new();
-        let mounted = blueprint.compile(WIDGET_TAGS)?.mount(
+        let mut controls = BaseRuntime::default();
+        let mounted = controls.mount(
             &mut tree,
             &mut data,
+            blueprint,
             template,
-            MountOptions {
-                track_changes: true,
-                ..Default::default()
-            },
+            MountOptions::default(),
         )?;
         tree.node_mut(mounted.root())
             .and_then(|mut root| {
                 root.edit_style(|style| {
-                    style.pointer_events = PointerEvents::BoxNone;
+                    style.pointer_filter = PointerFilter::IgnoreSelf;
                     style.padding = EdgeInsets {
                         left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
                         top: Length::SafeInset(SafeEdge::Top, 0.0),
@@ -95,26 +124,189 @@ impl UiDocument {
             tree,
             data,
             mounted,
-            widgets: Widgets::default(),
+            controls,
+            #[cfg(any(feature = "wgpu", test))]
+            template: template.into(),
             text,
             paint: PaintCache::new(),
             draw_fingerprint: draw_list.fingerprint(),
             draw_list,
             scratch_draw_list: DrawList::new(),
             prepared: None,
+            clock: FrameClockSample {
+                frame_epoch: 0,
+                dt_seconds: 0.0,
+                monotonic_ns: 0,
+            },
+            #[cfg(feature = "wgpu")]
+            consumed_extraction: None,
             prepared_revision: 0,
             layout_revision: 0,
             resources: Arc::default(),
             registered_fonts: Vec::new(),
             input_handler: None,
+            #[cfg(feature = "debug-hud")]
+            inspection: None,
             #[cfg(feature = "wgpu")]
             atlas_regions: AtlasRegions::new(),
+            #[cfg(feature = "wgpu")]
+            sprite_resources: HashMap::new(),
         })
     }
 
     /// Applies a validated blueprint in place, retaining state for surviving node identities.
     pub fn patch(&mut self, blueprint: UiBlueprint) -> Result<(), BlueprintError> {
-        patch_blueprint(&mut self.tree, &mut self.data, &mut self.mounted, blueprint)
+        self.controls
+            .reload(&mut self.tree, &mut self.data, &mut self.mounted, blueprint)
+    }
+
+    /// Builds an independent candidate for GPU resource admission.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn patch_candidate(&self, blueprint: UiBlueprint) -> Result<Self, BlueprintError> {
+        let mut candidate = self.detached()?;
+        candidate.patch(blueprint)?;
+        Ok(candidate)
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    pub(crate) fn detached(&self) -> Result<Self, BlueprintError> {
+        let snapshot = self.data.snapshot();
+        let mut tree = UiTree::new();
+        let mut data = DataStore::new();
+        data.hydrate(&snapshot);
+        let mut mounted = self.mounted.module().mount(
+            &mut tree,
+            &mut data,
+            &self.template,
+            MountOptions {
+                namespace: Some(self.mounted.namespace().clone()),
+                track_changes: true,
+                environment: self
+                    .live_environment()
+                    .map_or(EnvironmentScope::Surface, EnvironmentScope::Initial),
+                ..Default::default()
+            },
+        )?;
+        data.hydrate(&snapshot);
+        let mut controls = BaseRuntime::default();
+        controls.attach(&mut tree, &mut data, &mounted)?;
+        let root = mounted.root();
+        let mut nodes = vec![(self.root(), root)];
+        while let Some((live, copy)) = nodes.pop() {
+            nodes.extend(match_children(&self.tree, live, &tree, copy));
+            let Some(live) = self
+                .controls
+                .control(live)
+                .and_then(|id| self.controls.state(id))
+            else {
+                continue;
+            };
+            let Some(detached) = controls.control(copy).and_then(|id| controls.state(id)) else {
+                continue;
+            };
+            if matches!(live.port(), ValuePort::Local(_))
+                && matches!(detached.port(), ValuePort::Local(_))
+                && live.accepted_value() != detached.accepted_value()
+            {
+                let target = detached
+                    .parts()
+                    .iter()
+                    .find(|part| part.owner.part.0 == "input")
+                    .map_or(copy, |part| part.node);
+                if controls
+                    .handle(
+                        &mut tree,
+                        &mut data,
+                        root,
+                        ControlInput {
+                            target,
+                            source: ChangeSource::Programmatic,
+                            seat: SeatId::PRIMARY,
+                            event: ControlEvent::Commit(live.accepted_value().clone()),
+                        },
+                    )
+                    .is_none()
+                {
+                    return Err(BlueprintError::new(
+                        Default::default(),
+                        "cannot replay retained local control value",
+                    ));
+                }
+            }
+        }
+        controls.flush(&mut tree, &mut data, &mut mounted)?;
+        let draw_list = DrawList::new();
+        let mut candidate = Self {
+            tree,
+            data,
+            mounted,
+            controls,
+            template: self.template.clone(),
+            text: TextLayoutCache::new(),
+            paint: PaintCache::new(),
+            draw_fingerprint: draw_list.fingerprint(),
+            draw_list,
+            scratch_draw_list: DrawList::new(),
+            prepared: None,
+            clock: self.clock,
+            #[cfg(feature = "wgpu")]
+            consumed_extraction: self.consumed_extraction,
+            prepared_revision: 0,
+            layout_revision: 0,
+            resources: Arc::default(),
+            registered_fonts: self.registered_fonts.clone(),
+            input_handler: self.input_handler,
+            #[cfg(feature = "debug-hud")]
+            inspection: None,
+            #[cfg(feature = "wgpu")]
+            atlas_regions: self.atlas_regions.clone(),
+            #[cfg(feature = "wgpu")]
+            sprite_resources: HashMap::new(),
+        };
+        candidate.install_fonts(&self.resources);
+        candidate.resources = Arc::clone(&self.resources);
+        Ok(candidate)
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    fn live_environment(&self) -> Option<SurfaceEnvironment> {
+        let surface = self.mounted.presenting_surface();
+        let token = |name| {
+            self.data
+                .surface_environment_path(self.tree.id(), surface, name)
+                .and_then(|path| self.data.public_value(path))
+        };
+        let number = |name, default| {
+            token(name)
+                .and_then(UiValue::as_f64)
+                .map_or(default, |value| value as f32)
+        };
+        let flag = |name| token(name).and_then(UiValue::as_bool).unwrap_or_default();
+        let metrics = self.prepared.map(|input| input.viewport).or_else(|| {
+            token("$env.vw")?.as_f64()?;
+            Some(ViewportMetrics::new([0.0; 2]))
+        })?;
+        let mut environment =
+            SurfaceEnvironment::new(metrics, number("$env.dpi", 1.0), number("$env.scale", 1.0));
+        environment.viewport.size = [
+            number("$env.vw", metrics.size[0]),
+            number("$env.vh", metrics.size[1]),
+        ];
+        environment.viewport.safe_area.top = number("$env.safe-top", metrics.safe_area.top);
+        environment.viewport.safe_area.right = number("$env.safe-right", metrics.safe_area.right);
+        environment.viewport.safe_area.bottom =
+            number("$env.safe-bottom", metrics.safe_area.bottom);
+        environment.viewport.safe_area.left = number("$env.safe-left", metrics.safe_area.left);
+        environment.color_scheme = match token("$env.color-scheme").and_then(UiValue::as_str) {
+            Some("light") => Some(ColorScheme::Light),
+            Some("dark") => Some(ColorScheme::Dark),
+            _ => None,
+        };
+        environment.high_contrast = flag("$env.high-contrast");
+        environment.reduced_transparency = flag("$env.reduced-transparency");
+        environment.font_scale = number("$env.font-scale", 1.0);
+        environment.hdr_headroom = number("$env.hdr-headroom", 1.0);
+        Some(environment)
     }
 
     pub fn data(&self) -> &DataStore {
@@ -128,6 +320,21 @@ impl UiDocument {
     /// Borrows the live tree for queries such as [`UiTree::ime_query`] after preparation.
     pub fn tree(&self) -> &UiTree {
         &self.tree
+    }
+
+    #[cfg(feature = "debug-hud")]
+    pub(crate) fn inspection(&mut self) -> &mut crate::debug_hud::InspectionObservation {
+        let root = self.root();
+        self.inspection.get_or_insert_with(|| {
+            crate::debug_hud::InspectionObservation::attach(&mut self.tree, root)
+        })
+    }
+
+    #[cfg(feature = "debug-hud")]
+    pub(crate) fn clear_inspection(&mut self) {
+        if let Some(inspection) = self.inspection.take() {
+            inspection.detach(&mut self.tree);
+        }
     }
 
     /// Requests keyboard focus for a node in this document.
@@ -153,66 +360,11 @@ impl UiDocument {
     }
 
     #[cfg(feature = "wgpu")]
-    pub(crate) fn page_gamepad_focus(&mut self, seat: SeatId, backwards: bool) -> InputResponse {
-        use fret_core::behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus};
-
-        let root = self.root();
-        let mut pending: Vec<_> = self
-            .tree
-            .surface_layers(root)
-            .map(|layer| layer.root)
-            .collect();
-        pending.push(root);
-        let mut candidates = Vec::new();
-        while let Some(node) = pending.pop() {
-            if !self.tree.eligibility(node).is_focus_eligible() {
-                continue;
-            }
-            pending.extend(
-                self.tree
-                    .children(node)
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|&child| !self.tree.layers().is_layer_root(child)),
-            );
-            if let Some(style) = self.tree.style(node)
-                && style.tab_index.map_or(style.focusable, |index| index >= 0)
-                && self
-                    .tree
-                    .can_interact_for_seat(root, seat, node, Interaction::Focus)
-            {
-                candidates.push((
-                    style
-                        .tab_index
-                        .filter(|&index| index > 0)
-                        .unwrap_or(i32::MAX),
-                    node,
-                ));
-            }
-        }
-        candidates.sort_by_key(|(index, _)| *index);
-        let current = self.tree.focused_for_seat(seat);
-        let target = RovingFocus::step_index(
-            candidates.len(),
-            candidates
-                .iter()
-                .position(|(_, node)| Some(*node) == current),
-            FocusStep {
-                direction: if backwards {
-                    FocusDirection::Backward
-                } else {
-                    FocusDirection::Forward
-                },
-                wrap: false,
-            },
-        )
-        .map(|index| candidates[index].1);
-        let consumed =
-            target.is_some_and(|node| self.tree.navigate_focus_for_seat(root, seat, node));
+    pub(crate) fn tab_focus_for_seat(&mut self, seat: SeatId, backwards: bool) -> InputResponse {
+        let consumed = self.tree.tab_focus_for_seat(self.root(), seat, backwards);
         InputResponse {
             consumed,
-            target,
+            target: self.tree.focused_for_seat(seat).filter(|_| consumed),
             ..Default::default()
         }
     }
@@ -224,28 +376,32 @@ impl UiDocument {
 
     pub(crate) fn replace_resources(&mut self, resources: Arc<UiResources>) {
         if self.resources.fonts != resources.fonts {
-            self.text = TextLayoutCache::new();
-            let fonts = self.text.font_collection_mut();
-            let families = fonts.register_fonts(Blob::new(Arc::new(FIRA_SANS)), None);
-            fonts.set_generic_families(
+            self.install_fonts(&resources);
+        }
+        self.resources = resources;
+    }
+
+    fn install_fonts(&mut self, resources: &UiResources) {
+        self.text = TextLayoutCache::new();
+        let fonts = self.text.font_collection_mut();
+        let families = fonts.register_fonts(Blob::new(Arc::new(FIRA_SANS)), None);
+        fonts.set_generic_families(
+            GenericFamily::SansSerif,
+            families.into_iter().map(|(id, _)| id),
+        );
+        let extra = self.registered_fonts.iter().cloned().chain(
+            resources
+                .fonts
+                .values()
+                .map(|font| Blob::new(font.shared_bytes())),
+        );
+        for font in extra {
+            let families = fonts.register_fonts(font, None);
+            fonts.append_generic_families(
                 GenericFamily::SansSerif,
                 families.into_iter().map(|(id, _)| id),
             );
-            let extra = self.registered_fonts.iter().cloned().chain(
-                resources
-                    .fonts
-                    .values()
-                    .map(|font| Blob::new(font.shared_bytes())),
-            );
-            for font in extra {
-                let families = fonts.register_fonts(font, None);
-                fonts.append_generic_families(
-                    GenericFamily::SansSerif,
-                    families.into_iter().map(|(id, _)| id),
-                );
-            }
         }
-        self.resources = resources;
     }
 
     #[cfg(feature = "wgpu")]
@@ -256,8 +412,25 @@ impl UiDocument {
     #[cfg(feature = "wgpu")]
     pub(crate) fn set_atlas_regions(&mut self, regions: AtlasRegions) {
         if regions != self.atlas_regions {
+            restore_sprite_resources(&mut self.tree, &mut self.sprite_resources);
             self.atlas_regions = regions;
             self.tree.mark_dirty(self.root(), DirtyFlags::PAINT);
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn restore_atlas_bindings_for_flush(&mut self, refresh: bool) {
+        if !self.sprite_resources.is_empty()
+            && (refresh
+                || self.data.has_pending_publication(&self.tree)
+                || !self
+                    .mounted
+                    .pending_binding_nodes(&self.tree, &self.data, |_, property| {
+                        matches!(property, "texture" | "fallback-texture" | "fallback-color")
+                    })
+                    .is_empty())
+        {
+            restore_sprite_resources(&mut self.tree, &mut self.sprite_resources);
         }
     }
 
@@ -309,77 +482,153 @@ impl UiDocument {
         surface: UiSurface,
         elapsed_seconds: f32,
     ) -> Result<(), BlueprintError> {
-        UiSurfaceRuntime {
-            frame: SurfaceFrame {
-                tree: &mut self.tree,
+        self.advance_clock(elapsed_seconds);
+        self.present_surface(metrics, surface)
+    }
+
+    fn advance_clock(&mut self, seconds: f32) {
+        let delta = Duration::try_from_secs_f32(seconds).unwrap_or_default();
+        self.clock = FrameClockSample {
+            frame_epoch: self.clock.frame_epoch.wrapping_add(1),
+            dt_seconds: delta.as_secs_f32(),
+            monotonic_ns: self
+                .clock
+                .monotonic_ns
+                .saturating_add(u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX)),
+        };
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn prepare_render_frame(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+        elapsed_seconds: f32,
+        stamp: nara_render_core::RenderPresentationStamp,
+    ) -> Result<(), BlueprintError> {
+        let extraction = stamp.extracted();
+        if self.consumed_extraction != Some(extraction) {
+            self.consumed_extraction = Some(extraction);
+            self.advance_clock(elapsed_seconds);
+        }
+        self.present_surface(metrics, surface)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn has_consumed_extraction(&self) -> bool {
+        self.consumed_extraction.is_some()
+    }
+
+    fn present_surface(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+    ) -> Result<(), BlueprintError> {
+        let mut input = SurfaceFrameInput::new(
+            self.root(),
+            metrics,
+            surface.scale_factor(),
+            self.clock.dt_seconds,
+        )
+        .for_surface(surface);
+        let metrics_changed = self.prepared.is_none_or(|old| {
+            old.viewport != input.viewport
+                || old.scale_factor() != input.scale_factor()
+                || matches!(old.render_surface(), UiSurface::ScreenOverlay { .. })
+                    != matches!(surface, UiSurface::ScreenOverlay { .. })
+        });
+        let fonts_changed = self.draw_list.font_scope() != self.text.font_scope();
+        input.force_extract = metrics_changed || fonts_changed;
+        // The scratch list is only published when its content changes. Retain its font scope
+        // between extractions so an idle tick can reuse the current draw list.
+        self.scratch_draw_list
+            .set_font_scope(self.draw_list.font_scope());
+        let before = self.tree.settled_layout_revision();
+        #[cfg(feature = "wgpu")]
+        self.restore_atlas_bindings_for_flush(
+            metrics_changed || self.tree.has_dirty_surface_visuals(input.root),
+        );
+        #[cfg(feature = "wgpu")]
+        let mut atlas = ViewportAtlasRestore {
+            tree: &mut self.tree,
+            originals: Vec::new(),
+        };
+        #[cfg(feature = "wgpu")]
+        let tree = &mut *atlas.tree;
+        #[cfg(not(feature = "wgpu"))]
+        let tree = &mut self.tree;
+        let mut runtime = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree,
                 store: &mut self.data,
                 text: &mut self.text,
                 paint_cache: &mut self.paint,
                 draw_list: &mut self.scratch_draw_list,
             },
-            widgets: &mut self.widgets,
-        }
-        .flush([&mut self.mounted])?;
-        if self.tree.has_active_animations() {
-            let _ = self.tree.tick_animations(elapsed_seconds);
+            &mut self.controls,
+        )
+        .with_clock(self.clock);
+        runtime.advance(Duration::ZERO);
+        if metrics_changed {
+            runtime.refresh_for_input(input, [&mut self.mounted])?;
+        } else {
+            runtime.set_frame_metrics(input);
+            runtime.flush([&mut self.mounted])?;
         }
 
-        let scale = surface.scale_factor();
-        let inputs = (
-            metrics,
-            scale,
-            matches!(surface, UiSurface::ScreenOverlay { .. }),
+        let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
+        #[cfg(feature = "wgpu")]
+        let original_atlas_nodes = &mut atlas.originals;
+        #[cfg(feature = "wgpu")]
+        let sprite_resources = &mut self.sprite_resources;
+        let result = runtime.finish_with_context(
+            input,
+            (),
+            |(), input, tree, text| {
+                input.layout(tree, text);
+                geometry_dirty |= has_dirty_geometry(tree);
+                #[cfg(feature = "wgpu")]
+                if input.force_extract || tree.has_dirty_surface_visuals(input.root) {
+                    map_atlas_nodes(
+                        tree,
+                        input.root,
+                        &self.atlas_regions,
+                        sprite_resources,
+                        original_atlas_nodes,
+                    );
+                }
+            },
+            |()| None,
         );
-        let metrics_changed = self.prepared != Some(inputs);
-        let geometry_dirty = |tree: &UiTree| {
-            tree.dirty_nodes().iter().any(|&id| {
-                tree.dirty_flags(id)
-                    .intersects(DirtyFlags::LAYOUT | DirtyFlags::HIT)
-            })
-        };
-        let layout_dirty = geometry_dirty(&self.tree);
-        let fonts_changed = self.draw_list.font_scope() != self.text.font_scope();
-        if metrics_changed || layout_dirty || self.tree.has_dirty_visuals() || fonts_changed {
-            let root = self.root();
-            self.tree.layout(
-                LayoutPass::new(metrics)
-                    .for_surface(surface)
-                    .with_text(&mut self.text, scale),
-            );
-            self.widgets.sync_layout(&mut self.tree);
-            self.tree.reconcile_active_pointer_hover();
-            if metrics_changed || layout_dirty || fonts_changed || geometry_dirty(&self.tree) {
-                self.layout_revision = self.layout_revision.wrapping_add(1);
+        #[cfg(feature = "wgpu")]
+        {
+            let mapped = !atlas.originals.is_empty();
+            drop(atlas);
+            if mapped {
+                self.tree.clear_surface_visuals(input.root);
+                self.tree.clear_dirty();
             }
-            #[cfg(feature = "wgpu")]
-            let atlas_nodes = map_atlas_nodes(&mut self.tree, root, &self.atlas_regions);
-            extract_draw_list(
-                &self.tree,
-                root,
-                &mut self.text,
-                &mut self.paint,
-                scale,
-                &mut self.scratch_draw_list,
-            );
-            #[cfg(feature = "wgpu")]
-            for (id, original) in atlas_nodes {
-                self.tree
-                    .node_mut(id)
-                    .and_then(|mut node| node.set_kind(original))
-                    .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))?;
-            }
-            // Input can dirty paint even when the renderer would receive the same commands.
+        }
+        if metrics_changed
+            || fonts_changed
+            || geometry_dirty
+            || self.tree.settled_layout_revision() != before
+        {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        if result.repainted {
+            // Hover can dirty paint without changing the commands passed to the renderer.
             let fingerprint = self.scratch_draw_list.fingerprint();
             if self.draw_fingerprint != fingerprint
                 || self.draw_list.font_scope() != self.scratch_draw_list.font_scope()
             {
                 mem::swap(&mut self.draw_list, &mut self.scratch_draw_list);
                 self.draw_fingerprint = fingerprint;
+                self.scratch_draw_list = self.draw_list.clone();
             }
-            self.prepared = Some(inputs);
             self.prepared_revision = self.prepared_revision.wrapping_add(1);
         }
-        self.tree.clear_dirty();
+        self.prepared = Some(input);
         Ok(())
     }
 
@@ -411,7 +660,43 @@ impl UiDocument {
 
     /// Installs document-specific input handling. The handler may delegate to [`UiTree::dispatch`].
     pub fn set_input_handler(&mut self, handler: InputHandler) {
-        self.input_handler = Some(handler);
+        self.input_handler = Some(DocumentInputHandler::Tree(handler));
+    }
+
+    /// Installs document-specific input handling with access to the retained base controls.
+    pub fn set_control_input_handler(&mut self, handler: ControlInputHandler) {
+        self.input_handler = Some(DocumentInputHandler::Controls(handler));
+    }
+
+    /// Settles a published control proposal with the outcome of its host write.
+    pub fn acknowledge_control_write(
+        &mut self,
+        action: &UiAction,
+        outcome: fret_base::WriteOutcome,
+    ) -> bool {
+        let Some(key) = self.controls.edit_key_for_action(action) else {
+            return false;
+        };
+        self.controls
+            .acknowledge_write(&mut self.tree, &mut self.data, key, outcome)
+    }
+
+    pub(crate) fn cancel_rejected_control_edit(&mut self, action: &UiAction) {
+        let UiAction::SetPath { source, seat, .. } = *action else {
+            return;
+        };
+        let root = self.root();
+        self.controls.handle(
+            &mut self.tree,
+            &mut self.data,
+            root,
+            ControlInput {
+                target: source,
+                source: ChangeSource::Programmatic,
+                seat,
+                event: ControlEvent::Cancel,
+            },
+        );
     }
 
     /// Routes an input event in surface-local logical coordinates.
@@ -426,64 +711,228 @@ impl UiDocument {
         {
             let _ = self.tree.set_focus_for_seat(root, seat, node);
         }
-        match self.input_handler {
-            Some(handler) => handler(&mut self.tree, &mut self.data, root, event),
-            None => {
-                let unclaimed_press = match event {
-                    InputEvent::PointerDown { id, .. } if !self.captures_pointer(id) => Some(id),
-                    _ => None,
-                };
-                let response =
-                    self.widgets
-                        .dispatch(&mut self.tree, root, event, Default::default());
-                if !response.consumed
-                    && let Some(id) = unclaimed_press
-                    && !self.captures_pointer(id)
-                    && (response.target.is_none() || matches!(id, PointerId::Touch(_)))
-                {
-                    // A missed press has no owner. Keep hover on an unclaimed hit.
-                    let _ = self.widgets.dispatch(
-                        &mut self.tree,
-                        root,
-                        InputEvent::PointerCancel { id },
-                        Default::default(),
-                    );
-                }
-                response
-            }
+        if let Some(DocumentInputHandler::Tree(handler)) = self.input_handler {
+            return self.tree.with_input_origin(root, seat, |tree| {
+                handler(tree, &mut self.data, root, event)
+            });
         }
+        let unclaimed_press = match event {
+            InputEvent::PointerDown { id, .. } if !self.captures_pointer(id) => Some(id),
+            _ => None,
+        };
+        let response = match self.input_handler {
+            Some(DocumentInputHandler::Controls(handler)) => {
+                self.tree.with_input_origin(root, seat, |tree| {
+                    handler(tree, &mut self.data, &mut self.controls, root, event)
+                })
+            }
+            _ => self.controls.dispatch(
+                &mut self.tree,
+                &mut self.data,
+                root,
+                event,
+                Default::default(),
+            ),
+        };
+        if !response.consumed
+            && let Some(id) = unclaimed_press
+            && !self.captures_pointer(id)
+            && (response.target.is_none() || matches!(id, PointerId::Touch(_)))
+        {
+            // A missed press has no owner. Keep hover on an unclaimed hit.
+            let _ = self.controls.dispatch(
+                &mut self.tree,
+                &mut self.data,
+                root,
+                InputEvent::PointerCancel { id },
+                Default::default(),
+            );
+        }
+        response
     }
 
     pub(crate) fn captures_pointer(&self, id: PointerId) -> bool {
-        self.tree.pointer_capture(id).is_some()
-            || self
-                .tree
-                .drag_session()
-                .is_some_and(|drag| drag.pointer() == id)
+        self.tree.pointer_capture(id).is_some() || self.has_transfer(id)
+    }
+
+    fn has_transfer(&self, id: PointerId) -> bool {
+        self.tree
+            .active_transfer_drags()
+            .any(|drag| drag.key.pointer == id)
     }
 
     /// Returns the button that owns the current mouse capture or drag, if any.
     pub fn mouse_capture_button(&self) -> Option<PointerButton> {
-        if self
-            .tree
-            .drag_session()
-            .is_some_and(|drag| drag.pointer() == PointerId::Mouse)
-        {
-            Some(PointerButton::Primary)
-        } else {
-            self.tree
-                .pointer_capture(PointerId::Mouse)
-                .map(|capture| capture.button)
-        }
+        self.tree
+            .active_transfer_drags()
+            .find(|drag| drag.key.pointer == PointerId::Mouse)
+            .map(|drag| drag.key.button)
+            .or_else(|| {
+                self.tree
+                    .pointer_capture(PointerId::Mouse)
+                    .map(|capture| capture.button)
+            })
     }
 
-    /// Applies local data edits and drains host-owned edits and triggers in input order.
+    /// Publishes queued edits and returns host actions from the settled surface.
+    pub fn publish_actions(&mut self) -> Result<PublishedBatch, BlueprintError> {
+        let mut runtime = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.data,
+                text: &mut self.text,
+                paint_cache: &mut self.paint,
+                draw_list: &mut self.scratch_draw_list,
+            },
+            &mut self.controls,
+        )
+        .with_clock(self.clock);
+        runtime.publish([&mut self.mounted], |_, _, _, _| {})
+    }
+
+    /// Drains host edits and triggers, leaving a rejected publication pending for retry.
     pub fn drain_actions(&mut self) -> Vec<UiAction> {
-        self.data.drain_actions(&mut self.tree)
+        self.publish_actions()
+            .map(|batch| batch.into_actions().collect())
+            .unwrap_or_default()
+    }
+
+    /// Projects the prepared document for an active AccessKit adapter.
+    #[cfg(feature = "a11y")]
+    pub fn accessibility_updates(
+        &mut self,
+        accessibility: &mut fret_a11y::Accessibility,
+        target: fret_a11y::GraftTarget,
+    ) -> Vec<fret_a11y::accesskit::TreeUpdate> {
+        accessibility.update(&self.tree, self.root(), &mut self.text, target)
+    }
+
+    /// Routes an AccessKit action using the same retained control states as other input.
+    #[cfg(feature = "a11y")]
+    pub fn accessibility_action(
+        &mut self,
+        accessibility: &fret_a11y::Accessibility,
+        request: fret_a11y::accesskit::ActionRequest,
+    ) -> bool {
+        use fret_a11y::ActionResult;
+        let root = self.root();
+        match accessibility.action(&mut self.tree, request) {
+            ActionResult::Handled => true,
+            ActionResult::TextEdited(node) => {
+                self.controls.notify_text_edited(
+                    &mut self.tree,
+                    &mut self.data,
+                    root,
+                    node,
+                    fret_core::ChangeSource::Programmatic,
+                );
+                true
+            }
+            ActionResult::Widget(request) => {
+                use fret_core::semantics::SemanticsActions;
+                use fret_core::{ChangeSource, EventKind};
+
+                self.tree.with_input_origin(root, SeatId::PRIMARY, |tree| {
+                    let dispatch = self.controls.dispatch_semantic_detailed(
+                        tree,
+                        &mut self.data,
+                        root,
+                        SeatId::PRIMARY,
+                        request,
+                    );
+                    match request.action {
+                        SemanticsActions::ACTIVATE => {
+                            let triggered = !dispatch.consumed_activate
+                                && tree.activate_semantic(root, request.target);
+                            dispatch.handled || triggered
+                        }
+                        SemanticsActions::EXPAND | SemanticsActions::COLLAPSE
+                            if !dispatch.handled =>
+                        {
+                            let event = if request.action == SemanticsActions::EXPAND {
+                                EventKind::Expand
+                            } else {
+                                EventKind::Collapse
+                            };
+                            tree.trigger(request.target, &event, ChangeSource::Programmatic)
+                        }
+                        _ => dispatch.handled,
+                    }
+                })
+            }
+            _ => false,
+        }
     }
 
     pub fn drain_cues(&mut self) -> Vec<UiCue> {
         self.tree.drain_cues().collect()
+    }
+}
+
+fn has_dirty_geometry(tree: &UiTree) -> bool {
+    tree.dirty_nodes().iter().any(|&id| {
+        tree.dirty_flags(id)
+            .intersects(DirtyFlags::LAYOUT | DirtyFlags::HIT)
+    })
+}
+
+#[cfg(any(feature = "wgpu", test))]
+fn match_children(
+    live: &UiTree,
+    live_parent: NodeId,
+    copy: &UiTree,
+    copy_parent: NodeId,
+) -> Vec<(NodeId, NodeId)> {
+    let live_children = live.children(live_parent);
+    copy.children(copy_parent)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &node)| {
+            let peer = if let Some(key) = copy.key(node) {
+                live_children
+                    .iter()
+                    .copied()
+                    .find(|&child| live.key(child) == Some(key))?
+            } else {
+                *live_children.get(index)?
+            };
+            Some((peer, node))
+        })
+        .collect()
+}
+
+#[cfg(feature = "wgpu")]
+struct ViewportAtlasRestore<'a> {
+    tree: &'a mut UiTree,
+    originals: Vec<(NodeId, NodeKind, TextureResource)>,
+}
+
+#[cfg(feature = "wgpu")]
+impl Drop for ViewportAtlasRestore<'_> {
+    fn drop(&mut self) {
+        for (id, original, resource) in self.originals.drain(..) {
+            if let Ok(mut node) = self.tree.node_mut(id) {
+                let _ = node.set_kind(original);
+                let _ = self.tree.set_texture_resource(id, resource);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn restore_sprite_resources(
+    tree: &mut UiTree,
+    resources: &mut HashMap<NodeId, SpriteAtlasBinding>,
+) {
+    for (id, binding) in resources.drain() {
+        if let Some(NodeKind::Sprite { texture, .. }) = tree.kind(id)
+            && *texture == binding.texture
+            && let Some(mut resource) = tree.texture_resource(id).copied()
+            && resource.resolution == binding.mapped.resolution
+        {
+            resource.resolution = binding.logical.resolution;
+            let _ = tree.set_texture_resource(id, resource);
+        }
     }
 }
 
@@ -492,63 +941,99 @@ fn map_atlas_nodes(
     tree: &mut UiTree,
     root: NodeId,
     regions: &AtlasRegions,
-) -> Vec<(NodeId, NodeKind)> {
-    if regions.is_empty() {
-        return Vec::new();
-    }
-    // Resolve the atlas before Fret extracts its sprite paint, including fit and mirroring.
-    // Restore the logical texture IDs after extraction so bindings keep their original values.
-    let mut originals = Vec::new();
+    sprite_resources: &mut HashMap<NodeId, SpriteAtlasBinding>,
+    originals: &mut Vec<(NodeId, NodeKind, TextureResource)>,
+) {
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
         pending.extend_from_slice(tree.children(id));
-        let Some(original) = tree.kind(id) else {
-            continue;
-        };
-        let mut mapped = original.clone();
-        let (texture, uv, nine_slice) = match &mut mapped {
-            NodeKind::Sprite {
-                texture,
-                uv,
-                nine_slice,
-            } => (texture, uv, Some(nine_slice)),
-            NodeKind::Viewport { texture, uv, .. } => (texture, uv, None),
-            _ => continue,
-        };
-        let Some(&(page, region)) = regions.get(texture) else {
-            continue;
-        };
-        let [left, top, right, bottom] = region.uv;
-        if *uv == UvRect::FULL
-            && let Some(slice) = nine_slice.filter(|slice| slice.is_none())
-        {
-            *slice = region
-                .nine_slice
-                .map(|[left, right, top, bottom]| NineSliceInsets {
-                    left,
-                    right,
-                    top,
-                    bottom,
-                    inset_scale: 1.0,
-                });
-        }
-        let width = right - left;
-        let height = bottom - top;
-        *texture = page;
-        *uv = UvRect {
-            u0: left + uv.u0 * width,
-            v0: top + uv.v0 * height,
-            u1: left + uv.u1 * width,
-            v1: top + uv.v1 * height,
-        };
-        let original = original.clone();
-        if let Ok(mut node) = tree.node_mut(id)
-            && node.set_kind(mapped).is_ok()
-        {
-            originals.push((id, original));
+        let resource = tree.texture_resource(id).copied().unwrap_or_default();
+        match tree.kind(id) {
+            Some(NodeKind::Sprite { texture, .. }) => {
+                // The authored binding remains the logical sprite ID. Keep its resource
+                // resolution for the next binding settlement.
+                let texture = *texture;
+                let mut logical = resource;
+                if let Some(binding) = sprite_resources.get(&id)
+                    && binding.texture == texture
+                    && binding.mapped.resolution == resource.resolution
+                {
+                    logical.resolution = binding.logical.resolution;
+                }
+                if let Some((page, region)) = logical
+                    .effective_texture(Some(texture))
+                    .and_then(|texture| regions.get(&texture))
+                    .copied()
+                {
+                    let mapped = TextureResource {
+                        resolution: Some(TextureResolution::Ready(page)),
+                        ..logical
+                    };
+                    if tree.set_atlas_region(id, Some(region)).is_ok() {
+                        let _ = tree.set_texture_resource(id, mapped);
+                        sprite_resources.insert(
+                            id,
+                            SpriteAtlasBinding {
+                                texture,
+                                logical,
+                                mapped,
+                            },
+                        );
+                    }
+                } else {
+                    let _ = tree.set_atlas_region(id, None);
+                    let _ = tree.set_texture_resource(id, logical);
+                    sprite_resources.remove(&id);
+                }
+            }
+            Some(
+                original @ NodeKind::Viewport {
+                    texture,
+                    uv,
+                    fit,
+                    interactive,
+                },
+            ) => {
+                if originals.iter().any(|(mapped, _, _)| *mapped == id) {
+                    continue;
+                }
+                let Some((page, region)) = resource
+                    .effective_texture(*texture)
+                    .and_then(|texture| regions.get(&texture))
+                    .copied()
+                else {
+                    continue;
+                };
+                let original = original.clone();
+                let width = region.uv.u1 - region.uv.u0;
+                let height = region.uv.v1 - region.uv.v0;
+                let uv = UvRect {
+                    u0: region.uv.u0 + uv.u0 * width,
+                    v0: region.uv.v0 + uv.v0 * height,
+                    u1: region.uv.u0 + uv.u1 * width,
+                    v1: region.uv.v0 + uv.v1 * height,
+                };
+                let mapped = NodeKind::Viewport {
+                    texture: Some(page),
+                    uv,
+                    fit: *fit,
+                    interactive: *interactive,
+                };
+                if let Ok(mut node) = tree.node_mut(id) {
+                    originals.push((id, original, resource));
+                    let _ = node.set_kind(mapped);
+                    let _ = tree.set_texture_resource(
+                        id,
+                        TextureResource {
+                            resolution: Some(TextureResolution::Ready(page)),
+                            ..resource
+                        },
+                    );
+                }
+            }
+            _ => {}
         }
     }
-    originals
 }
 
 #[cfg(test)]

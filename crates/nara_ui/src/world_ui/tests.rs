@@ -20,7 +20,8 @@ fn app() -> App {
 
 fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
     let document = UiDocument::new(
-        parse_blueprint("template Panel { button width=40 height=40; }").unwrap(),
+        parse_blueprint("@fret(1)\ntemplate Panel { button { width: 40px; height: 40px } }")
+            .unwrap(),
         "Panel",
     )
     .unwrap();
@@ -53,7 +54,9 @@ fn cooked_panel_source(app: &mut App) -> (AssetProductRef, Handle<UiDocumentAsse
         [(
             path,
             Arc::from(
-                &b"template First { box id=other width=20 height=20; }\ntemplate Panel { box id=panel width=40 height=40; }"[..],
+                &b"@fret(1)
+template First { box { key: \"other\"; width: 20px; height: 20px } }
+template Panel { box { key: \"panel\"; width: 40px; height: 40px } }"[..],
             ),
         )]
         .into(),

@@ -342,10 +342,11 @@ fn wheel_preserves_event_position_and_ime_uses_utf16_selection() {
 
 #[test]
 fn all_fret_cursors_map_to_host_hint_layers() {
-    use WindowCursorHint::{Fallback, Inherit, Override};
+    use WindowCursorHint::{Fallback, Hide, Inherit, Override};
     let mut route = route_state();
     for (cursor, hint) in [
         (FretCursor::Default, Inherit),
+        (FretCursor::None, Hide),
         (FretCursor::Pointer, Fallback(CursorIcon::Pointer)),
         (FretCursor::Text, Override(CursorIcon::Text)),
         (FretCursor::Crosshair, Override(CursorIcon::Crosshair)),
@@ -358,6 +359,19 @@ fn all_fret_cursors_map_to_host_hint_layers() {
         (FretCursor::ColResize, Override(CursorIcon::ColResize)),
         (FretCursor::RowResize, Override(CursorIcon::RowResize)),
         (FretCursor::Move, Override(CursorIcon::Move)),
+        (FretCursor::NwResize, Override(CursorIcon::NwResize)),
+        (FretCursor::NeResize, Override(CursorIcon::NeResize)),
+        (FretCursor::SwResize, Override(CursorIcon::SwResize)),
+        (FretCursor::SeResize, Override(CursorIcon::SeResize)),
+        (FretCursor::NResize, Override(CursorIcon::NResize)),
+        (FretCursor::SResize, Override(CursorIcon::SResize)),
+        (FretCursor::EResize, Override(CursorIcon::EResize)),
+        (FretCursor::WResize, Override(CursorIcon::WResize)),
+        (FretCursor::Cell, Override(CursorIcon::Cell)),
+        (FretCursor::Alias, Override(CursorIcon::Alias)),
+        (FretCursor::NoDrop, Override(CursorIcon::NoDrop)),
+        (FretCursor::ContextMenu, Override(CursorIcon::ContextMenu)),
+        (FretCursor::AllScroll, Override(CursorIcon::AllScroll)),
         (FretCursor::NotAllowed, Override(CursorIcon::NotAllowed)),
         (FretCursor::Wait, Override(CursorIcon::Wait)),
         (FretCursor::Progress, Override(CursorIcon::Progress)),
@@ -426,4 +440,17 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
     }
     assert!(route_events(&mut route, &button_edge(GamepadButton::West, Pressed)).is_empty());
     assert_eq!(haptic_pulse(gamepad, HapticKind::None), None);
+}
+
+#[test]
+fn lock_modifiers_toggle_once_per_press_and_survive_blur() {
+    let mut state = ModifierState::default();
+    assert!(state.update(KeyCode::CapsLock, Pressed, false, false));
+    assert!(state.update(KeyCode::CapsLock, Pressed, false, false));
+    assert!(state.update(KeyCode::NumLock, Pressed, false, false));
+    state.clear_held();
+    assert!(state.current().caps_lock);
+    assert!(state.current().num_lock);
+    assert!(state.update(KeyCode::CapsLock, Pressed, false, false));
+    assert!(!state.current().caps_lock);
 }
