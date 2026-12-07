@@ -4,6 +4,8 @@ const SPRITE_HOOKS: &[&str] = &["material_fragment"];
 
 pub(super) const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("LIGHTING_2D", "render2d::lighting"),
+    BuiltinShader::stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
+    BuiltinShader::stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
     BuiltinShader::stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
     BuiltinShader::stock("SPRITE_QUAD", "render2d::quad"),
     BuiltinShader {

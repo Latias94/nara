@@ -1,21 +1,34 @@
 //! Fixed- or virtual-clock 2D particles with an emitter-owned pool and sprite-ready quads.
 
-use std::{mem, time::Duration};
+use std::{collections::HashSet, mem, time::Duration};
 
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, VirtualTime,
 };
-use nara_asset::{AssetServer, AssetStates, Assets, Handle};
+use nara_asset::{
+    AssetLoadSet, AssetServer, AssetStates, Assets, Handle, LoadState, RuntimeAssetSource,
+};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use nara_ecs::{
-    Commands, Component, DetectChanges, Entity, Query, Ref, Res, ResMut, SystemParam, With, Without,
+    Commands, Component, DetectChanges, Entity, Has, Local, Query, Ref, Res, ResMut, SystemParam,
+    With, Without,
+    bevy_ecs::{
+        self,
+        entity::Entities,
+        entity_disabling::Disabled,
+        query::{Allow, QueryData},
+    },
 };
 use nara_render_core::image::ImageAsset;
-use nara_scene::spatial::{GlobalTransform2d, SPATIAL_PLUGIN_ID, SpatialSet};
+use nara_scene::spatial::{ChildOf, GlobalTransform2d, SPATIAL_PLUGIN_ID, SpatialSet, Transform2d};
 
-use crate::{material::AlphaMode2d, sprite::TextureRegion};
+use crate::{
+    camera::{Camera2d, ParallaxLayer2d},
+    material::AlphaMode2d,
+    sprite::TextureRegion,
+};
 
 pub use nara_render_data::{
     EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d, ParticleEmitter2d,
@@ -36,6 +49,123 @@ pub struct ParticleRenderInstance {
     pub alpha_mode: AlphaMode2d,
     pub layer: i32,
     pub sort_key: i32,
+    parallax_anchor: Option<ParallaxAnchor2d>,
+}
+
+impl ParticleRenderInstance {
+    /// Returns the world-space birth anchor, including an identity anchor outside parallax layers.
+    /// Local-space particles return `None` and use the emitter's current parallax placement.
+    #[must_use]
+    pub const fn parallax_anchor(&self) -> Option<ParallaxAnchor2d> {
+        self.parallax_anchor
+    }
+}
+
+/// A sampled world-space translation and its response to the current view's camera center.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ParallaxAnchor2d {
+    offset: [f64; 2],
+    factor: [f64; 2],
+}
+
+impl ParallaxAnchor2d {
+    /// Applies the sampled parallax translation to a world-space point for one view.
+    #[must_use]
+    pub fn place(self, point: Vec2, camera_center: Vec2) -> Vec2 {
+        let place_axis = |point: f32, center: f32, offset: f64, factor: f64| {
+            (f64::from(point) + (offset + f64::from(center) * factor)) as f32
+        };
+        let placed = Vec2::new(
+            place_axis(point.x, camera_center.x, self.offset[0], self.factor[0]),
+            place_axis(point.y, camera_center.y, self.offset[1], self.factor[1]),
+        );
+        if placed.is_finite() { placed } else { point }
+    }
+}
+
+#[derive(QueryData)]
+struct ParallaxHistoryNode {
+    parent: Option<&'static ChildOf>,
+    global: Option<&'static GlobalTransform2d>,
+    local: Option<&'static Transform2d>,
+    layer: Option<&'static ParallaxLayer2d>,
+    camera: Has<Camera2d>,
+    disabled: Has<Disabled>,
+}
+
+struct Ancestor {
+    global: Affine2,
+    local: Option<Vec2>,
+    layer: Option<ParallaxLayer2d>,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct ParallaxHistory<'w, 's> {
+    layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
+    nodes: Query<'w, 's, ParallaxHistoryNode, Allow<Disabled>>,
+    entities: &'w Entities,
+    ancestry: Local<'s, Vec<Ancestor>>,
+}
+
+impl ParallaxHistory<'_, '_> {
+    pub(crate) fn capture(&mut self, entity: Entity) -> ParallaxAnchor2d {
+        self.capture_layered(entity).unwrap_or_default()
+    }
+
+    fn capture_layered(&mut self, entity: Entity) -> Option<ParallaxAnchor2d> {
+        if self.layers.is_empty() {
+            return None;
+        }
+        self.ancestry.clear();
+        let mut current = Some(entity);
+        let mut remaining = self.entities.len();
+        while let Some(node) = current.and_then(|entity| self.nodes.get(entity).ok()) {
+            remaining = remaining.checked_sub(1)?;
+            current = node.parent.map(ChildOf::parent);
+            if let Some(global) = node.global {
+                self.ancestry.push(Ancestor {
+                    global: global.affine(),
+                    local: node.local.map(|transform| transform.translation),
+                    layer: node
+                        .layer
+                        .filter(|_| !node.camera && !node.disabled)
+                        .copied(),
+                });
+            }
+        }
+
+        // Use the camera's parent-space placement rule and accumulate its camera terms in world space.
+        let authored = self.ancestry.first()?.global.translation;
+        let mut parent = Affine2::IDENTITY;
+        let mut origin = None;
+        let mut factor = Vec2::ZERO.as_dvec2();
+        for node in self.ancestry.iter().rev() {
+            let matrix = parent.matrix2.as_dmat2();
+            let determinant = matrix.determinant();
+            if let Some(layer) = node.layer.filter(|layer| {
+                parent.is_finite()
+                    && determinant.is_finite()
+                    && determinant != 0.0
+                    && node.local.is_some()
+                    && layer.offset.is_finite()
+                    && layer.factor.is_finite()
+            }) {
+                let parent_origin = origin.unwrap_or_else(|| parent.translation.as_dvec2());
+                origin = Some(parent_origin + matrix * layer.offset.as_dvec2());
+                factor += layer.factor.as_dvec2();
+            } else if let Some(origin) = &mut origin {
+                *origin += node.local.map_or_else(
+                    || node.global.translation.as_dvec2() - parent.translation.as_dvec2(),
+                    |local| matrix * local.as_dvec2(),
+                );
+            }
+            parent = node.global;
+        }
+        Some(ParallaxAnchor2d {
+            offset: (origin? - authored.as_dvec2()).to_array(),
+            factor: factor.to_array(),
+        })
+    }
 }
 
 /// Live pool, independent RNG and playback controls of a [`ParticleEmitter2d`].
@@ -140,8 +270,8 @@ impl ParticleEmitterState2d {
             .iter()
             .take(if self.valid { self.particles.len() } else { 0 })
             .map(move |particle| {
-                let (center, transform) = match &particle.spawn_transform {
-                    Some(spawn) => (particle.position, spawn),
+                let (center, transform) = match &particle.birth {
+                    Some(birth) => (particle.position, &birth.transform),
                     None => (global.transform_point(particle.position), global),
                 };
                 let progress = f64::from(particle.age.as_secs_f32() / particle.lifetime);
@@ -182,6 +312,7 @@ impl ParticleEmitterState2d {
                     alpha_mode: config.alpha_mode,
                     layer: config.layer,
                     sort_key: config.sort_key,
+                    parallax_anchor: particle.birth.map(|birth| birth.parallax_anchor),
                 }
             })
     }
@@ -191,6 +322,7 @@ impl ParticleEmitterState2d {
         config: &ParticleEmitterConfig,
         delta: Duration,
         global: &GlobalTransform2d,
+        capture_anchor: impl FnOnce() -> ParallaxAnchor2d,
     ) {
         let Some((_, random)) = &mut self.random else {
             return;
@@ -215,8 +347,14 @@ impl ParticleEmitterState2d {
         let requested = mem::take(&mut self.pending_burst).saturating_add(rate_count);
         let count =
             requested.min((config.max_particles as usize).saturating_sub(self.particles.len()));
-        let spawn_transform = (!config.local_space).then_some(*global);
-        let affine = spawn_transform.map_or(Affine2::IDENTITY, |transform| transform.affine());
+        if count == 0 {
+            return;
+        }
+        let birth = (!config.local_space).then(|| ParticleBirth {
+            transform: *global,
+            parallax_anchor: capture_anchor(),
+        });
+        let affine = birth.map_or(Affine2::IDENTITY, |birth| birth.transform.affine());
 
         for _ in 0..count {
             let lifetime = sample(config.lifetime_range, random);
@@ -227,7 +365,7 @@ impl ParticleEmitterState2d {
             self.particles.push(Particle {
                 position: affine.transform_point2(position),
                 velocity: affine.transform_vector2(Vec2::new(cos, sin) * speed),
-                spawn_transform,
+                birth,
                 age: Duration::ZERO,
                 lifetime,
                 rotation: sample_rotation(config.initial_rotation_range, random),
@@ -237,11 +375,17 @@ impl ParticleEmitterState2d {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ParticleBirth {
+    transform: GlobalTransform2d,
+    parallax_anchor: ParallaxAnchor2d,
+}
+
 #[derive(Debug)]
 struct Particle {
     position: Vec2,
     velocity: Vec2,
-    spawn_transform: Option<GlobalTransform2d>,
+    birth: Option<ParticleBirth>,
     age: Duration,
     lifetime: f32,
     rotation: f32,
@@ -382,6 +526,10 @@ impl Plugin for ParticlePlugin {
         .add_systems(
             CoreStage::PostUpdate,
             advance_virtual.in_set(ParticleUpdateSet),
+        )?
+        .add_systems(
+            CoreStage::TaskUpdate,
+            retry_deferred_particle_images.before(AssetLoadSet::Publish),
         )?;
         Ok(())
     }
@@ -417,6 +565,7 @@ struct Emitters<'w, 's> {
     server: Option<ResMut<'w, AssetServer>>,
     images: Option<Res<'w, Assets<ImageAsset>>>,
     asset_states: Option<Res<'w, AssetStates>>,
+    parallax: ParallaxHistory<'w, 's>,
     emitters: Query<'w, 's, EmitterItem>,
     orphans: Query<'w, 's, Entity, (With<ParticleEmitterState2d>, Without<ParticleEmitter2d>)>,
 }
@@ -450,11 +599,44 @@ impl Emitters<'_, '_> {
                     .ok()
             });
             if live.valid && !live.paused && !delta.is_zero() {
-                live.advance(config, delta, global);
+                live.advance(config, delta, global, || self.parallax.capture(entity));
             }
             if state.is_none() {
                 self.commands.entity(entity).try_insert(fallback);
             }
+        }
+    }
+}
+
+fn retry_deferred_particle_images(
+    server: Option<ResMut<AssetServer>>,
+    source: Option<Res<RuntimeAssetSource>>,
+    states: Option<Res<AssetStates>>,
+    images: Option<Res<Assets<ImageAsset>>>,
+    emitters: Query<&ParticleEmitter2d>,
+    mut checked: Local<HashSet<Handle<ImageAsset>>>,
+) {
+    let (Some(mut server), Some(source), Some(states), Some(images)) =
+        (server, source, states, images)
+    else {
+        return;
+    };
+    checked.clear();
+    for emitter in &emitters {
+        let Some(reference) = emitter.config.texture else {
+            continue;
+        };
+        let Some(handle) = server.get_product_handle::<ImageAsset>(reference) else {
+            continue;
+        };
+        if let Some(LoadState::NotResident { reference: missing }) =
+            states.state(handle.id()).map(|state| state.load_state())
+            && images.get(handle).is_none()
+            && checked.insert(handle)
+            && source.backend().read_resident(*missing, None).is_ok()
+        {
+            // The typed queue reuses the reserved slot. The resident read never starts a fetch.
+            let _ = server.load_product::<ImageAsset>(reference);
         }
     }
 }

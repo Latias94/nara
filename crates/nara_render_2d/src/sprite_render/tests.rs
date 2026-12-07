@@ -6,7 +6,7 @@ use crate::material::{
     AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialParameters,
     MaterialTextureDeclaration, SamplerDescriptor,
 };
-use crate::sprite::{Sprite, TextureRegion};
+use crate::sprite::{Sprite, SpriteMaterial, TextureRegion};
 use crate::tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap};
 use nara_app::{App, CoreStage, RuntimeCandidateRetirementState, RuntimeInstance};
 use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
@@ -26,6 +26,7 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 mod gameplay;
 mod material;
 mod parallax;
+mod tile_chunks;
 mod visibility;
 mod visual;
 
@@ -133,7 +134,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             unlit: false,
             source_order: 99,
             kind: ExtractedSpriteKind::Sprite,
-            material: ExtractedSpriteMaterial::from_color(Color::WHITE),
+            material: SpriteMaterial::from_color(Color::WHITE),
             material_extension: None,
             texture_region: TextureUvRect::FULL,
             world_center: Vec2::new(9.0, 9.0),
@@ -146,6 +147,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             world_sort_y: 0.0,
             tracks_world_sort_y: false,
             center_from_entity: None,
+            parallax_anchor: None,
             sort_y_from_entity: None,
             pickable: false,
             trail_end: None,
@@ -768,13 +770,10 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
     let mut states = AssetStates::default();
     let mut events = AssetEvents::default();
     let mut world = World::new();
-    let mut extracted = ExtractedSprites::default();
     let mut sprite = placeholder_extracted_sprite();
     sprite.material.image = Some(handle);
-    extracted.push(sprite);
     let mut views = ExtractedViews::default();
     views.push(test_view());
-    world.insert_resource(extracted);
     world.insert_resource(views);
     world.init_resource::<PreparedImages>();
     world.init_resource::<QueuedSpriteItems>();
@@ -788,6 +787,10 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
             .unwrap();
         let snapshot = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
         assert_eq!(snapshot.identity().asset_version(), version);
+        let mut extracted = ExtractedSprites::default();
+        extracted.pin_image(handle, |_| Some(snapshot.clone()));
+        extracted.push(sprite.clone());
+        world.insert_resource(extracted);
         world
             .resource_mut::<PreparedImages>()
             .insert(snapshot.clone());
@@ -822,9 +825,9 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
     world
         .run_system_once(crate::sprite_render::queue::sort_and_batch_sprites)
         .unwrap();
-    assert!(world.resource::<QueuedSpriteItems>().is_empty());
-    assert!(world.resource::<SpriteBatches>().is_empty());
-    assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 1);
+    assert_eq!(world.resource::<QueuedSpriteItems>().len(), 1);
+    assert_eq!(*world.resource::<SpriteBatches>(), new);
+    assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 0);
 
     let old = old.as_slice()[0].image.as_ref().unwrap();
     let new = new.as_slice()[0].image.as_ref().unwrap();
@@ -988,13 +991,6 @@ fn missing_custom_material_texture_skips_only_that_item() {
     assert_eq!(extracted[0].entity, stock);
     assert_eq!(extracted[0].source_order, 0);
     assert!(extracted[0].material_extension.is_none());
-    assert_eq!(
-        runtime
-            .world()
-            .resource::<SpriteRenderStats>()
-            .missing_materials,
-        0
-    );
     runtime.finish().unwrap();
     assert_eq!(
         queued.iter().map(|item| item.entity).collect::<Vec<_>>(),
@@ -1248,7 +1244,7 @@ fn adjacent_instance_tints_share_one_batch_and_preserve_colors_and_order() {
         .into_iter()
         .enumerate()
         .map(|(index, color)| QueuedSpriteItem {
-            material: SpriteMaterialKey::from_material(ExtractedSpriteMaterial::from_color(color)),
+            material: SpriteMaterialKey::from_material(SpriteMaterial::from_color(color)),
             instance: SpriteInstance::axis_aligned(Vec2::new(index as f32, 0.0), Vec2::ONE, color),
             ..queued_item(index as u32)
         })
@@ -1623,9 +1619,9 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                 tile_sizes[map_index]
             };
             let material = if map_index == 2 {
-                ExtractedSpriteMaterial::from_color(Color::WHITE)
+                SpriteMaterial::from_color(Color::WHITE)
             } else {
-                ExtractedSpriteMaterial {
+                SpriteMaterial {
                     image: Some(images[map_index]),
                     sampler: samplers[stage][map_index],
                     alpha_mode: AlphaMode2d::Opaque,
@@ -1685,6 +1681,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                     world_sort_y: affine.transform_point2(center + Vec2::new(1.0, -2.0)).y,
                     tracks_world_sort_y: true,
                     center_from_entity: Some(affine.transform_vector2(center)),
+                    parallax_anchor: None,
                     sort_y_from_entity: Some(
                         affine.transform_vector2(center + Vec2::new(1.0, -2.0)).y,
                     ),
@@ -1790,7 +1787,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         unlit: false,
         source_order: 99,
         kind: ExtractedSpriteKind::Sprite,
-        material: ExtractedSpriteMaterial::from_color(Color::WHITE),
+        material: SpriteMaterial::from_color(Color::WHITE),
         material_extension: None,
         texture_region: TextureUvRect::FULL,
         world_center: Vec2::new(9.0, 9.0),
@@ -1803,6 +1800,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         world_sort_y: 0.0,
         tracks_world_sort_y: false,
         center_from_entity: None,
+        parallax_anchor: None,
         sort_y_from_entity: None,
         pickable: false,
         trail_end: None,

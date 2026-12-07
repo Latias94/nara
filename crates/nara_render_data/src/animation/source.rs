@@ -36,7 +36,15 @@ struct FrameSource {
 impl SpriteAnimationSet {
     /// Parses a bounded `.flipbook.ron` document and admits its clips and frames.
     pub fn from_ron(source: &str) -> Result<Self, SpriteAnimationAssetError> {
-        validate_source_len(source.len())?;
+        Self::from_ron_bytes(source.as_bytes())
+    }
+
+    /// Parses UTF-8 source bytes, checking the byte limit before decoding or parsing the document.
+    pub fn from_ron_bytes(bytes: &[u8]) -> Result<Self, SpriteAnimationAssetError> {
+        if bytes.len() > MAX_SPRITE_ANIMATION_SOURCE_BYTES {
+            return Err(SpriteAnimationAssetError::SourceTooLarge);
+        }
+        let source = std::str::from_utf8(bytes).map_err(SpriteAnimationAssetError::SourceUtf8)?;
         let source: AnimationSource = ron::from_str(source)?;
         let mut clips = Vec::with_capacity(source.clips.0.len());
         for ClipSource { name, mode, frames } in source.clips.0 {
@@ -54,13 +62,6 @@ impl SpriteAnimationSet {
         }
         Ok(Self::new(clips)?)
     }
-}
-
-fn validate_source_len(len: usize) -> Result<(), SpriteAnimationAssetError> {
-    if len > MAX_SPRITE_ANIMATION_SOURCE_BYTES {
-        return Err(SpriteAnimationAssetError::SourceTooLarge);
-    }
-    Ok(())
 }
 
 struct BoundedList<T, const LIMIT: usize>(Vec<T>);
@@ -92,5 +93,49 @@ impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedL
         }
 
         deserializer.deserialize_seq(ListVisitor(PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation::ClipError;
+
+    #[test]
+    fn source_parser_checks_size_before_utf8_and_document_validation() {
+        let mut bytes = b"(clips: [])".to_vec();
+        bytes.resize(MAX_SPRITE_ANIMATION_SOURCE_BYTES, b' ');
+        let animation = SpriteAnimationSet::from_ron_bytes(&bytes).unwrap();
+        assert_eq!(animation.clips().len(), 0);
+        assert_eq!(
+            SpriteAnimationSet::from_ron(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+            animation
+        );
+
+        bytes.push(b' ');
+        assert!(matches!(
+            SpriteAnimationSet::from_ron(std::str::from_utf8(&bytes).unwrap()),
+            Err(SpriteAnimationAssetError::SourceTooLarge)
+        ));
+        bytes[0] = 0xff;
+        assert!(matches!(
+            SpriteAnimationSet::from_ron_bytes(&bytes),
+            Err(SpriteAnimationAssetError::SourceTooLarge)
+        ));
+        bytes.pop();
+        assert!(matches!(
+            SpriteAnimationSet::from_ron_bytes(&bytes),
+            Err(SpriteAnimationAssetError::SourceUtf8(_))
+        ));
+        assert!(matches!(
+            SpriteAnimationSet::from_ron_bytes(b"("),
+            Err(SpriteAnimationAssetError::Ron(_))
+        ));
+        assert!(matches!(
+            SpriteAnimationSet::from_ron_bytes(
+                br#"(clips: [(name: "walk", mode: loop, frames: [])])"#,
+            ),
+            Err(SpriteAnimationAssetError::Clip(ClipError::EmptyClip))
+        ));
     }
 }

@@ -12,9 +12,7 @@ pub use sprite_tile::SpriteTilePass;
 pub(crate) use sprite_tile::TILE_VIEW_BYTES;
 
 #[cfg(feature = "sprite-render")]
-use nara_render_core::gpu::{
-    RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError,
-};
+use nara_render_core::gpu::{RenderPassContext, RenderTargetView, WgpuRenderError};
 
 #[cfg(all(test, feature = "sprite-render", not(target_family = "wasm")))]
 pub(crate) mod tests;

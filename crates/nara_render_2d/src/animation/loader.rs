@@ -24,12 +24,12 @@ impl AssetLoader for SpriteAnimationLoader {
             RuntimeAssetMode::Cooked => Ok(SpriteAnimationSet::from_cooked(bytes)?),
             #[cfg(feature = "animation-authoring")]
             RuntimeAssetMode::Source => {
-                if bytes.len() > super::MAX_SPRITE_ANIMATION_SOURCE_BYTES {
-                    return Err(SpriteAnimationAssetError::SourceTooLarge.into());
-                }
-                let source =
-                    std::str::from_utf8(bytes).map_err(SpriteAnimationLoaderError::SourceUtf8)?;
-                Ok(SpriteAnimationSet::from_ron(source)?)
+                SpriteAnimationSet::from_ron_bytes(bytes).map_err(|error| match error {
+                    SpriteAnimationAssetError::SourceUtf8(error) => {
+                        SpriteAnimationLoaderError::SourceUtf8(error)
+                    }
+                    error => error.into(),
+                })
             }
             #[cfg(not(feature = "animation-authoring"))]
             RuntimeAssetMode::Source => Err(SpriteAnimationLoaderError::SourceDisabled),

@@ -120,8 +120,6 @@ fn source_loading_follows_the_animation_authoring_feature() {
 
     #[cfg(feature = "animation-authoring")]
     {
-        use nara_render_2d::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
-
         let animation = SpriteAnimationSet::from_ron(SOURCE).unwrap();
         let prepared = prepared.unwrap();
         assert_eq!(prepared.value(), &animation);
@@ -133,11 +131,6 @@ fn source_loading_follows_the_animation_authoring_feature() {
         let cooked = animation.encode_cooked().unwrap();
         assert_eq!(SpriteAnimationSet::from_cooked(&cooked).unwrap(), animation);
 
-        let oversized = " ".repeat(MAX_SPRITE_ANIMATION_SOURCE_BYTES + 1);
-        assert!(matches!(
-            SpriteAnimationSet::from_ron(&oversized),
-            Err(SpriteAnimationAssetError::SourceTooLarge)
-        ));
         assert!(SpriteAnimationSet::from_ron(&SOURCE.replace("nanos: 3", "nanos: 0")).is_err());
     }
     #[cfg(not(feature = "animation-authoring"))]
@@ -152,6 +145,42 @@ fn source_loading_follows_the_animation_authoring_feature() {
             Some(SpriteAnimationLoaderError::SourceDisabled)
         ));
     }
+}
+
+#[cfg(feature = "animation-authoring")]
+#[test]
+fn source_loader_preserves_byte_limit_and_utf8_error_order() {
+    use nara_render_2d::animation::{
+        MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationLoaderError,
+    };
+
+    let id = ANIMATION_ID.parse().unwrap();
+    let load_error = |bytes: &[u8]| {
+        let mut files = MemoryAssetSource::new();
+        files.insert(&asset_id_path(id), bytes).unwrap();
+        let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Source, files);
+        let Err(AssetLoadError::Decode { source, .. }) =
+            prepare_asset(&source, id, &SpriteAnimationLoader)
+        else {
+            panic!("expected a sprite animation decode error");
+        };
+        *source.downcast::<SpriteAnimationLoaderError>().unwrap()
+    };
+
+    let mut bytes = vec![0xff; MAX_SPRITE_ANIMATION_SOURCE_BYTES + 1];
+    assert!(matches!(
+        load_error(&bytes),
+        SpriteAnimationLoaderError::Asset(SpriteAnimationAssetError::SourceTooLarge)
+    ));
+    bytes.pop();
+    assert!(matches!(
+        load_error(&bytes),
+        SpriteAnimationLoaderError::SourceUtf8(_)
+    ));
+    assert!(matches!(
+        load_error(b"("),
+        SpriteAnimationLoaderError::Asset(SpriteAnimationAssetError::Ron(_))
+    ));
 }
 
 #[test]
@@ -346,6 +375,47 @@ fn fixed_playback_reports_crossed_loops_and_bounds_large_steps() {
         app.world().get::<Sprite>(entity).unwrap().texture_region,
         Some(region(1))
     );
+}
+
+#[test]
+fn playback_waits_for_a_missing_resident_clip_and_resamples_on_return() {
+    let mut app = animation_app();
+    let entity = spawn_animator(&mut app, "walk", SpriteAnimationClock::Virtual);
+    app.update_with_delta(Duration::from_nanos(3)).unwrap();
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        Some(region(1))
+    );
+    take_events(&mut app);
+
+    let handle = app.world().get::<SpriteAnimator>(entity).unwrap().set();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<SpriteAnimationSet>>()
+        .insert(handle, SpriteAnimationSet::new([]).unwrap());
+    app.update_with_delta(Duration::from_nanos(8)).unwrap();
+    let animator = app.world().get::<SpriteAnimator>(entity).unwrap();
+    assert!(!animator.is_playing());
+    assert_eq!(animator.elapsed(), Duration::from_nanos(3));
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        None
+    );
+    assert!(take_events(&mut app).is_empty());
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<SpriteAnimationSet>>()
+        .insert(handle, animation_set());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let animator = app.world().get::<SpriteAnimator>(entity).unwrap();
+    assert!(animator.is_playing());
+    assert_eq!(animator.elapsed(), Duration::from_nanos(3));
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        Some(region(1))
+    );
+    assert!(take_events(&mut app).is_empty());
 }
 
 #[cfg(feature = "animation-scene")]
@@ -667,6 +737,164 @@ fn paused_authoring_applies_frames_without_advancing_fixed_playback() {
         })
         .unwrap();
     check_frame(&mut runtime, 2);
+    runtime.finish().unwrap();
+}
+
+#[cfg(feature = "animation-scene")]
+#[test]
+fn paused_scene_animator_resamples_runtime_restart_swap_and_missing_clip() {
+    use nara_app::{FixedTime, RuntimeInstance};
+    use nara_asset::PreparedAsset;
+    use nara_scene::components::SpriteAnimatorSource;
+
+    let walk = marked_clip(PlaybackMode::Loop);
+    let alternate = Clip::new(
+        PlaybackMode::Loop,
+        [Frame::new(region(3), Duration::from_secs(1)).unwrap()],
+    )
+    .unwrap();
+    let set = SpriteAnimationSet::new([
+        ("walk".into(), walk.clone()),
+        ("alternate".into(), alternate),
+    ])
+    .unwrap();
+    let missing = SpriteAnimationSet::new([("walk".into(), walk)]).unwrap();
+    let id = ANIMATION_ID.parse().unwrap();
+    let bytes = set.encode_cooked().unwrap();
+    let mut app = animation_app();
+    app.set_asset_source(cooked_source(&[NpakInput::new(
+        id,
+        NpakEntryKind::SpriteAnimation,
+        &bytes,
+        NpakCompression::None,
+    )]))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<SpriteAnimationSet>(world, id).unwrap();
+    let entity = world
+        .spawn((
+            SpriteAnimatorSource {
+                set: id,
+                clip: "walk".into(),
+            },
+            SpriteAnimator::new(handle, "walk").with_clock(SpriteAnimationClock::Fixed),
+            Sprite::from_color(Vec2::ONE, Color::WHITE),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_nanos(3)).unwrap();
+    take_events(&mut app);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let check_frame = |runtime: &mut RuntimeInstance, expected, elapsed, playing, clip| {
+        let frame = runtime
+            .drive(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap()
+            .frame()
+            .unwrap();
+        assert!(frame.status.simulation_paused);
+        assert_eq!(frame.status.fixed_steps, 0);
+        let world = runtime.world();
+        assert_eq!(
+            world.get::<Sprite>(entity).unwrap().texture_region,
+            expected
+        );
+        let animator = world.get::<SpriteAnimator>(entity).unwrap();
+        assert_eq!(animator.elapsed(), elapsed);
+        assert_eq!(animator.is_playing(), playing);
+        assert_eq!(animator.clip(), clip);
+        assert_eq!(
+            world.get::<SpriteAnimatorSource>(entity).unwrap().clip,
+            "walk"
+        );
+        assert!(
+            world
+                .resource::<Messages<SpriteAnimationEvent>>()
+                .is_empty()
+        );
+    };
+    check_frame(
+        &mut runtime,
+        Some(region(1)),
+        Duration::from_nanos(3),
+        true,
+        "walk",
+    );
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            let mut animator = world.get_mut::<SpriteAnimator>(entity).unwrap();
+            animator.restart();
+            animator.pause();
+        })
+        .unwrap();
+    check_frame(&mut runtime, Some(region(0)), Duration::ZERO, false, "walk");
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world
+                .get_mut::<SpriteAnimator>(entity)
+                .unwrap()
+                .play("alternate");
+        })
+        .unwrap();
+    check_frame(
+        &mut runtime,
+        Some(region(3)),
+        Duration::ZERO,
+        true,
+        "alternate",
+    );
+
+    let replacement = PreparedAsset::from_value(missing.clone());
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            replacement.publish(world, handle).unwrap();
+        })
+        .unwrap();
+    check_frame(&mut runtime, None, Duration::ZERO, false, "alternate");
+    check_frame(&mut runtime, None, Duration::ZERO, false, "alternate");
+
+    let restored = PreparedAsset::from_value(set.clone());
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            restored.publish(world, handle).unwrap();
+        })
+        .unwrap();
+    check_frame(
+        &mut runtime,
+        Some(region(3)),
+        Duration::ZERO,
+        true,
+        "alternate",
+    );
+
+    // Explicitly pausing while the selected clip is absent holds playback after recovery.
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            PreparedAsset::from_value(missing)
+                .publish(world, handle)
+                .unwrap();
+        })
+        .unwrap();
+    check_frame(&mut runtime, None, Duration::ZERO, false, "alternate");
+    runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world.get_mut::<SpriteAnimator>(entity).unwrap().pause();
+            PreparedAsset::from_value(set)
+                .publish(world, handle)
+                .unwrap();
+        })
+        .unwrap();
+    check_frame(
+        &mut runtime,
+        Some(region(3)),
+        Duration::ZERO,
+        false,
+        "alternate",
+    );
     runtime.finish().unwrap();
 }
 

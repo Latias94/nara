@@ -228,6 +228,9 @@ pub enum SpriteAnimationAssetError {
     #[error("sprite animation source exceeds {MAX_SPRITE_ANIMATION_SOURCE_BYTES} bytes")]
     SourceTooLarge,
     #[cfg(feature = "authoring")]
+    #[error("sprite animation source is not UTF-8")]
+    SourceUtf8(#[source] std::str::Utf8Error),
+    #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
     #[error("could not allocate cooked sprite animation: {0}")]

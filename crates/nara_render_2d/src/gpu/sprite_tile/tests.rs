@@ -82,6 +82,58 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
 }
 
 #[test]
+fn recording_reuses_each_targets_planned_lighting() {
+    use crate::lighting::{Lighting2d, LightingDefaults2d};
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket,
+        build_image_render_frame_packet,
+    };
+
+    let mut world = World::new();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let make_target = || {
+        let extent = Extent2d::new(4, 4).unwrap();
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let packet = RenderImagePacket::new(image, extent).unwrap();
+        let view = view(
+            RenderTarget::Image(image),
+            0,
+            0,
+            ViewLoadOp::Clear(Color::BLACK),
+        );
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        build_image_render_frame_packet(generation, 1, &views, packet)
+            .unwrap()
+            .unwrap()
+    };
+    let first = make_target();
+    let second = make_target();
+    let update_ambient = |world: &mut World, ambient| {
+        world.insert_resource(LightingDefaults2d(Lighting2d { ambient }));
+    };
+    let capture =
+        |pass: &SpriteTilePass| pass.view_lighting[0].snapshot.as_ref().unwrap().ambient();
+    let mut pass = SpriteTilePass::default();
+    pass.begin_frame_extraction(&world, &[&first, &second], true);
+    for (packet, channel) in [(&first, 0.25), (&second, 0.5)] {
+        let mut batches = SpriteBatches::default();
+        batches.replace(vec![batch(&packet.views()[0], 0, Color::WHITE, None)]);
+        world.insert_resource(batches);
+        update_ambient(&mut world, Color::rgb(channel, 0.0, 0.0));
+        pass.prepare(&world, packet);
+        assert_eq!(capture(&pass).x, channel);
+    }
+    update_ambient(&mut world, Color::BLACK);
+    pass.begin_frame();
+    pass.prepare(&world, &first);
+    assert_eq!(capture(&pass).x, 0.25);
+    pass.prepare(&world, &second);
+    assert_eq!(capture(&pass).x, 0.5);
+    assert!(pass.planned_lighting.is_empty());
+}
+
+#[test]
 fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     let views = [
         view(
@@ -225,6 +277,8 @@ fn batch(
         tile_chunk,
     }
 }
+
+mod promotion;
 
 #[cfg(not(target_family = "wasm"))]
 mod native;

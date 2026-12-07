@@ -98,11 +98,11 @@ mod plugin {
     use std::collections::{BTreeMap, HashMap};
 
     use nara_app::{
-        App, CoreStage::First, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
-        PluginId,
+        App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory,
+        PluginDeclaration, PluginError, PluginId,
     };
     use nara_ecs::{
-        Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, SystemParam, With,
+        Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, With,
         bevy_ecs::{
             entity::Entities, entity_disabling::Disabled, message::MessageWriter, query::Allow,
         },
@@ -141,16 +141,49 @@ mod plugin {
         }
 
         fn build(&self, app: &mut App) -> Result<(), PluginError> {
-            app.init_resource::<StaleWindows2d>()?
+            app.init_resource::<PickWindows2d>()?
                 .add_message::<PointerPickEvent2d>()?
-                .add_systems(First, dispatch_2d_picks.in_set(InputSet::PickWorld))?
-                .add_systems(FrameIntent, dispatch_2d_picks.in_set(InputSet::PickWorld))?;
+                .add_systems(
+                    First,
+                    (
+                        capture_window_focus
+                            .before(FrameIngress)
+                            .before(InputSet::ProjectInput),
+                        dispatch_2d_picks.in_set(InputSet::PickWorld),
+                    ),
+                )?
+                .add_systems(
+                    FrameIntent,
+                    (
+                        capture_window_focus.before(InputSet::ProjectInput),
+                        dispatch_2d_picks.in_set(InputSet::PickWorld),
+                    ),
+                )?;
             Ok(())
         }
     }
 
     #[derive(Default, Resource)]
-    struct StaleWindows2d(BTreeMap<WindowId, RenderPresentationStamp>);
+    struct PickWindows2d {
+        focus: HashMap<WindowId, bool>,
+        stale: BTreeMap<WindowId, RenderPresentationStamp>,
+    }
+
+    fn capture_window_focus(
+        input: Res<InputFrame>,
+        windows: Query<&Window>,
+        mut state: ResMut<PickWindows2d>,
+    ) {
+        // Full frames dispatch in First. Exact fixed steps capture and dispatch in FrameIntent.
+        if input.is_resolved() {
+            return;
+        }
+        // Capture before window ingress applies the batch of focus changes.
+        state.focus.clear();
+        state
+            .focus
+            .extend(windows.iter().map(|window| (window.id, window.focused)));
+    }
 
     type PickableSpriteQuery<'w, 's> = Query<
         'w,
@@ -181,33 +214,30 @@ mod plugin {
     fn dispatch_2d_picks(
         input: Res<InputFrame>,
         pointer: WorldPointer<'_, '_>,
-        windows: Query<&Window>,
         sources: PickSources,
-        mut focus: Local<HashMap<WindowId, bool>>,
-        mut stale: ResMut<StaleWindows2d>,
+        mut state: ResMut<PickWindows2d>,
         mut events: MessageWriter<PointerPickEvent2d>,
     ) {
         if input.is_resolved() {
             return;
         }
-        stale
-            .0
+        state
+            .stale
             .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
-        focus.clear();
         for (index, edge) in input.edges().iter().enumerate() {
             let window = WindowId::new(edge.window.get());
             if let InputEdgeKind::Window(event) = edge.kind {
                 if geometry_retired(event)
                     && let Some(stamp) = pointer.presentation_stamp(window)
                 {
-                    stale.0.insert(window, stamp);
+                    state.stale.insert(window, stamp);
                 }
                 if let InputWindowEvent::Focused(value) = event {
-                    focus.insert(window, value);
+                    state.focus.insert(window, value);
                 }
                 continue;
             }
-            if input.is_consumed(index) || stale.0.contains_key(&window) {
+            if input.is_consumed(index) || state.stale.contains_key(&window) {
                 continue;
             }
             let logical_position = match edge.kind {
@@ -223,11 +253,7 @@ mod plugin {
                 } => position,
                 _ => continue,
             };
-            if !*focus.entry(window).or_insert_with(|| {
-                windows
-                    .iter()
-                    .any(|candidate| candidate.id == window && candidate.focused)
-            }) {
+            if !state.focus.get(&window).copied().unwrap_or(false) {
                 continue;
             }
             let Some(projected) = pointer.point_2d(window, logical_position) else {
@@ -347,7 +373,7 @@ mod tests {
 
     use nara_app::{App, CoreStage::First, RuntimeInstance};
     use nara_core::Vec2;
-    use nara_ecs::{IntoScheduleConfigs, ResMut, bevy_ecs::message::Messages};
+    use nara_ecs::{IntoScheduleConfigs, ResMut, World, bevy_ecs::message::Messages};
     use nara_input::{
         ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId,
         InputSeatId, InputSet, InputWindowEvent, InputWindowId, MouseButton, TouchPhase,
@@ -408,19 +434,20 @@ mod tests {
         }
     }
 
+    fn queue_inputs(world: &mut World, kinds: impl IntoIterator<Item = InputEdgeKind>) {
+        world.resource_mut::<Messages<InputEdge>>().write_batch(
+            kinds
+                .into_iter()
+                .map(|kind| InputEdge::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY, kind)),
+        );
+    }
+
     fn send(
         app: &mut App,
         exact: bool,
         kinds: impl IntoIterator<Item = InputEdgeKind>,
     ) -> Vec<PointerPickEvent2d> {
-        app.world_mut()
-            .unwrap()
-            .resource_mut::<Messages<InputEdge>>()
-            .write_batch(
-                kinds
-                    .into_iter()
-                    .map(|kind| InputEdge::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY, kind)),
-            );
+        queue_inputs(app.world_mut().unwrap(), kinds);
         if exact {
             app.step_fixed(Duration::from_millis(17)).unwrap();
         } else {
@@ -431,6 +458,129 @@ mod tests {
             .resource_mut::<Messages<PointerPickEvent2d>>()
             .drain()
             .collect()
+    }
+
+    #[test]
+    fn ray_pick_2d_replays_focus_from_the_start_of_the_frame() {
+        use nara_window::{PrimaryWindow, WindowEvent, WindowPlugin, push_window_driver_event};
+
+        for focused in [true, false] {
+            let window = Window {
+                resolution: WindowResolution::new(100, 100),
+                focused,
+                ..Default::default()
+            };
+            let mut app = App::new();
+            app.add_plugins((
+                WindowPlugin {
+                    primary_window: Some(window.clone()),
+                },
+                SpatialPlugin,
+                InputPlugin,
+                RayPick2dPlugin,
+            ))
+            .unwrap();
+            let world = app.world_mut().unwrap();
+            let window_entity = world
+                .query_filtered::<Entity, With<PrimaryWindow>>()
+                .single(world)
+                .unwrap();
+            let camera = world.spawn_empty().id();
+            let sprite = world
+                .spawn((
+                    Sprite::from_color(Vec2::splat(80.0), Color::WHITE),
+                    Transform2d::IDENTITY,
+                    Pickable2d,
+                ))
+                .id();
+            let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+            let mut views = ExtractedViews::default();
+            views.push(ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: camera,
+                target: RenderTarget::PrimaryWindow,
+                viewport,
+                mapping: mapping_2d(Vec2::ZERO, viewport).into(),
+                order: 0,
+                load: ViewLoadOp::Clear(Color::BLACK),
+            });
+            let mut runtime = RuntimeInstance::start(app).unwrap();
+            runtime.drive(Duration::ZERO).unwrap();
+            let packet = build_render_frame_packet_with_world_canvas(
+                runtime.generation(),
+                1,
+                Some(window.id),
+                [&window],
+                &views,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            runtime
+                .apply_command(move |world: &mut World| {
+                    publish_presented_world_frame(
+                        world,
+                        &packet,
+                        Some(WorldInputMapping2d::identity()),
+                    );
+                })
+                .unwrap();
+
+            let before = Vec2::new(45.0, 50.0);
+            let after = Vec2::new(55.0, 50.0);
+            let focus_edge = InputEdgeKind::Window(InputWindowEvent::Focused(!focused));
+            let kinds = if focused {
+                vec![press(before), focus_edge]
+            } else {
+                vec![
+                    press(before),
+                    release(before),
+                    focus_edge,
+                    press(after),
+                    release(after),
+                ]
+            };
+            runtime
+                .with_driver_scope(|scope| {
+                    scope.apply_command(move |world: &mut World| queue_inputs(world, kinds));
+                    push_window_driver_event(
+                        scope,
+                        WindowEvent::Focused {
+                            window_id: window.id,
+                            focused: !focused,
+                        },
+                    )
+                    .unwrap();
+                })
+                .unwrap();
+            runtime.drive(Duration::ZERO).unwrap();
+            assert_eq!(
+                runtime
+                    .world()
+                    .get::<Window>(window_entity)
+                    .unwrap()
+                    .focused,
+                !focused
+            );
+            let hits = runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        world
+                            .resource_mut::<Messages<PointerPickEvent2d>>()
+                            .drain()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .unwrap()
+                .output;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].entity, sprite);
+            assert_eq!(
+                hits[0].screen_position,
+                if focused { before } else { after }
+            );
+            runtime.finish().unwrap();
+        }
     }
 
     #[test]

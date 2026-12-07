@@ -1,13 +1,13 @@
 use std::{cmp::Reverse, sync::Arc};
 
 use crate::lighting::Unlit2d;
-use crate::material::{Material2dBinding, SamplerDescriptor};
+use crate::material::Material2dBinding;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
-use crate::sprite::{NineSlice, Sprite, SpriteScaleMode};
-use crate::tilemap::{TileCell, TileCoord, TileIndex, TileRotation, TileSet, Tilemap};
+use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode};
+use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dState};
 use nara_asset::{AssetStates, Assets, Handle};
-use nara_core::{Affine2, Color, Vec2};
+use nara_core::Vec2;
 use nara_ecs::{
     Entity, Has, Or, Query, Res, ResMut, Resource, SystemParam, With,
     bevy_ecs::{
@@ -22,9 +22,10 @@ use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
 use nara_render_data::{Pickable2d, RenderLayers};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
+use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
 use crate::sprite_render::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSpriteMaterial, ExtractedSprites,
-    PreparedMaterial2d, SpriteRenderStats, TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, SpriteRenderStats,
+    TextureUvRect,
 };
 
 #[derive(Debug, Default, Resource)]
@@ -33,6 +34,7 @@ pub(crate) struct ExtractedSpriteScratch {
     stats: SpriteRenderStats,
     branches: EntityHashSet,
     pending: Vec<Entity>,
+    tile_chunks: TileChunkCache,
 }
 
 #[derive(QueryData)]
@@ -68,8 +70,16 @@ struct SourceStyle {
     unlit: bool,
 }
 
-type SourceHierarchy<'w, 's> =
-    Query<'w, 's, (Option<&'static ChildOf>, Option<&'static Children>), Allow<Disabled>>;
+type SourceHierarchy<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static ChildOf>,
+        Option<&'static Children>,
+        Has<Tilemap>,
+    ),
+    Allow<Disabled>,
+>;
 
 #[derive(SystemParam)]
 pub(crate) struct SpriteAssets<'w> {
@@ -90,11 +100,9 @@ pub(crate) fn extract_sprites(
     hierarchy: SourceHierarchy,
     assets: SpriteAssets,
 ) -> Result<(), BevyError> {
-    let SpriteAssets {
-        tilesets,
-        states,
-        images,
-    } = assets;
+    let capture_image = |handle| {
+        PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)
+    };
     let scratch = &mut *scratch;
     scratch.sprites.clear();
     scratch.stats = SpriteRenderStats::default();
@@ -116,7 +124,7 @@ pub(crate) fn extract_sprites(
             let parent = hierarchy
                 .get(entity)
                 .ok()
-                .and_then(|(parent, _)| parent)
+                .and_then(|(parent, _, _)| parent)
                 .map(ChildOf::parent)
                 .filter(|parent| hierarchy.contains(*parent));
             let Some(parent) = parent else {
@@ -143,7 +151,7 @@ pub(crate) fn extract_sprites(
         if !scratch.branches.remove(&entity) {
             continue;
         }
-        if let Ok((_, Some(children))) = hierarchy.get(entity) {
+        if let Ok((_, Some(children), _)) = hierarchy.get(entity) {
             scratch.pending.extend(
                 children
                     .iter()
@@ -176,7 +184,15 @@ pub(crate) fn extract_sprites(
             unlit,
         };
         if let Some((emitter, state)) = emitter {
-            extract_particles(scratch, entity, emitter, state, global, style);
+            extract_particles(
+                scratch,
+                entity,
+                emitter,
+                state,
+                global,
+                style,
+                capture_image,
+            );
         }
         if let Some((trail, state)) = trail {
             extract_trail(scratch, entity, trail, state, global, style);
@@ -184,7 +200,7 @@ pub(crate) fn extract_sprites(
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
             let Ok(captured) = capture_material(binding.clone(), |handle| {
-                PreparedImageSnapshot::capture(handle, images.as_deref()?, states.as_deref()?)
+                scratch.sprites.pin_image(handle, capture_image).cloned()
             }) else {
                 scratch.stats.unprepared_textures =
                     scratch.stats.unprepared_textures.saturating_add(1);
@@ -197,11 +213,14 @@ pub(crate) fn extract_sprites(
             let mut extracted = extract_sprite(entity, sprite, global, style, source_order);
             extracted.pickable = pickable;
             extracted.material_extension = material.clone();
+            let extent = sprite.material.image.and_then(|handle| {
+                scratch
+                    .sprites
+                    .pin_image(handle, capture_image)
+                    .map(|image| image.resource().extent())
+            });
             if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
-                && let Some(image) = sprite
-                    .material
-                    .image
-                    .and_then(|id| images.as_deref()?.get(id))
+                && let Some(extent) = extent
                 && sprite.size.is_finite()
                 && sprite.size.cmpne(Vec2::ZERO).all()
                 && extracted.texture_region.is_valid()
@@ -210,7 +229,7 @@ pub(crate) fn extract_sprites(
                     &mut scratch.sprites,
                     extracted,
                     sprite.size,
-                    image.extent(),
+                    extent,
                     borders,
                 );
             } else {
@@ -222,36 +241,56 @@ pub(crate) fn extract_sprites(
         let Some(tilemap) = tilemap else {
             continue;
         };
-        let tileset = tilemap
-            .tileset
-            .and_then(|handle| tilesets.as_deref()?.get(handle))
-            .or_else(|| tilemap.authored_tileset());
+        let loaded_tileset = tilemap.tileset.and_then(|handle| {
+            let assets = assets.tilesets.as_deref()?;
+            Some((assets.get(handle)?, assets.slot_revision(handle)))
+        });
+        let (tileset, atlas_revision) = loaded_tileset.map_or_else(
+            || (tilemap.authored_tileset(), None),
+            |(tileset, revision)| (Some(tileset), Some(revision)),
+        );
         if tilemap.tileset.is_some() && tileset.is_none() {
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
         }
-        let first_cell = scratch.sprites.len();
-        let mut context = TilemapExtractionContext::new(entity, tilemap, tileset, global, style);
-        for (coord, cell) in tilemap.cells() {
-            let source_order = scratch.sprites.len() as u64;
-            let Some(mut extracted_cell) = context.extract_cell(coord, *cell, source_order) else {
-                scratch.stats.invalid_tile_regions =
-                    scratch.stats.invalid_tile_regions.saturating_add(1);
-                continue;
-            };
-            extracted_cell.material_extension = material.clone();
-            scratch.sprites.push(extracted_cell);
-            scratch.stats.extracted_tile_cells =
-                scratch.stats.extracted_tile_cells.saturating_add(1);
+        let chunks =
+            scratch
+                .tile_chunks
+                .capture(entity, tilemap, global.affine(), tileset, atlas_revision);
+        let value = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
+        if chunks.cell_count > chunks.invalid_texture_regions
+            && let Some(handle) = value.image
+        {
+            scratch.sprites.pin_image(handle, capture_image);
         }
-        scratch.sprites.capture_tile_chunks(
+        let first_sprite = scratch.sprites.len() as u64;
+        scratch.stats.invalid_tile_regions = scratch
+            .stats
+            .invalid_tile_regions
+            .saturating_add(u32::try_from(chunks.invalid_tile_regions).unwrap_or(u32::MAX));
+        scratch.stats.extracted_tile_cells = scratch
+            .stats
+            .extracted_tile_cells
+            .saturating_add(u32::try_from(chunks.cell_count).unwrap_or(u32::MAX));
+        scratch.sprites.push_tilemap(ExtractedTilemap {
             entity,
-            first_cell,
-            tilemap.chunk_revisions(),
-            &extracted,
-        );
+            layers: style.layers,
+            unlit: style.unlit,
+            first_sprite,
+            material: value,
+            material_extension: material,
+            layer: tilemap.layer.index,
+            world_z: global.z(),
+            sort_key: tilemap.sort_key,
+            chunks,
+        });
     }
 
+    scratch.tile_chunks.retain(|entity| {
+        sources
+            .get(entity)
+            .is_ok_and(|source| source.tilemap.is_some())
+    });
     std::mem::swap(&mut *extracted, &mut scratch.sprites);
     scratch.sprites.clear();
     *stats = scratch.stats;
@@ -279,8 +318,12 @@ fn extract_particles(
     state: &ParticleEmitterState2d,
     global: &GlobalTransform2d,
     style: SourceStyle,
+    capture_image: impl Fn(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
 ) {
-    let instances = state.render_instances(emitter, global);
+    let mut instances = state.render_instances(emitter, global).peekable();
+    if let Some(handle) = instances.peek().and_then(|particle| particle.texture) {
+        scratch.sprites.pin_image(handle, capture_image);
+    }
     scratch.stats.extracted_sprites = scratch
         .stats
         .extracted_sprites
@@ -292,11 +335,10 @@ fn extract_particles(
             unlit: style.unlit,
             source_order: scratch.sprites.len() as u64,
             kind: ExtractedSpriteKind::Sprite,
-            material: ExtractedSpriteMaterial {
+            material: SpriteMaterial {
                 image: particle.texture,
-                sampler: SamplerDescriptor::default(),
                 alpha_mode: particle.alpha_mode,
-                tint: particle.color,
+                ..SpriteMaterial::from_color(particle.color)
             },
             material_extension: None,
             texture_region: particle
@@ -312,6 +354,7 @@ fn extract_particles(
             world_sort_y: 0.0,
             tracks_world_sort_y: false,
             center_from_entity: None,
+            parallax_anchor: particle.parallax_anchor(),
             sort_y_from_entity: None,
             pickable: false,
             trail_end: None,
@@ -334,9 +377,9 @@ fn extract_trail(
             unlit: style.unlit,
             source_order: scratch.sprites.len() as u64,
             kind: ExtractedSpriteKind::Trail,
-            material: ExtractedSpriteMaterial {
+            material: SpriteMaterial {
                 alpha_mode: trail.alpha_mode,
-                ..ExtractedSpriteMaterial::from_color(start.color)
+                ..SpriteMaterial::from_color(start.color)
             },
             material_extension: None,
             texture_region: TextureUvRect::FULL,
@@ -350,6 +393,7 @@ fn extract_trail(
             world_sort_y: 0.0,
             tracks_world_sort_y: false,
             center_from_entity: None,
+            parallax_anchor: Some(start.parallax_anchor),
             sort_y_from_entity: None,
             pickable: false,
             trail_end: Some(end),
@@ -377,12 +421,7 @@ fn extract_sprite(
         unlit: style.unlit,
         source_order,
         kind: ExtractedSpriteKind::Sprite,
-        material: ExtractedSpriteMaterial {
-            image: sprite.material.image,
-            sampler: sprite.material.sampler,
-            alpha_mode: sprite.material.alpha_mode,
-            tint: sprite.material.tint,
-        },
+        material: sprite.material,
         material_extension: None,
         texture_region: sprite
             .texture_region
@@ -398,6 +437,7 @@ fn extract_sprite(
         world_sort_y: sprite.world_sort_y(global),
         tracks_world_sort_y: sprite.y_sort_anchor.is_some(),
         center_from_entity: Some(affine.transform_vector2(local_center)),
+        parallax_anchor: None,
         sort_y_from_entity: sprite
             .y_sort_anchor
             .map(|anchor| affine.transform_vector2(anchor).y),
@@ -499,134 +539,4 @@ fn split_axis([first, last]: [f64; 2], length: f64) -> [f64; 4] {
     } else {
         [0.0, first, length - last, length]
     }
-}
-
-struct TilemapExtractionContext<'a> {
-    entity: Entity,
-    style: SourceStyle,
-    tilemap: &'a Tilemap,
-    tileset: Option<&'a TileSet>,
-    affine: Affine2,
-    world_z: f32,
-    material: ExtractedSpriteMaterial,
-    world_x_axis: Vec2,
-    world_y_axis: Vec2,
-    cached_region: Option<(TileIndex, Option<TextureUvRect>)>,
-}
-
-impl<'a> TilemapExtractionContext<'a> {
-    fn new(
-        entity: Entity,
-        tilemap: &'a Tilemap,
-        tileset: Option<&'a TileSet>,
-        global: &GlobalTransform2d,
-        style: SourceStyle,
-    ) -> Self {
-        let material = tileset
-            .map(|tileset| {
-                let material = tileset.material();
-                ExtractedSpriteMaterial {
-                    image: material.image,
-                    sampler: material.sampler,
-                    alpha_mode: material.alpha_mode,
-                    tint: material.tint,
-                }
-            })
-            .unwrap_or_else(|| ExtractedSpriteMaterial::from_color(Color::WHITE));
-        let tile_size = tilemap.tile_size;
-        let local_x_axis = Vec2::new(tile_size.x * 0.5, 0.0);
-        let local_y_axis = Vec2::new(0.0, tile_size.y * 0.5);
-        let affine = global.affine();
-
-        Self {
-            entity,
-            style,
-            tilemap,
-            tileset,
-            affine,
-            world_z: global.z(),
-            material,
-            world_x_axis: affine.transform_vector2(local_x_axis),
-            world_y_axis: affine.transform_vector2(local_y_axis),
-            cached_region: None,
-        }
-    }
-
-    fn extract_cell(
-        &mut self,
-        coord: TileCoord,
-        cell: TileCell,
-        source_order: u64,
-    ) -> Option<ExtractedSprite> {
-        let TileCell {
-            tile,
-            color,
-            flip_x,
-            flip_y,
-            rotation,
-        } = cell;
-        let texture_region = match self.cached_region {
-            Some((cached_tile, region)) if cached_tile == tile => region,
-            _ => {
-                let region = self.tileset.and_then(|tileset| {
-                    tileset
-                        .normalized_region(tile)
-                        .map(|region| TextureUvRect::new(region.min, region.size))
-                });
-                self.cached_region = Some((tile, region));
-                region
-            }
-        };
-        if self.material.image.is_some() && texture_region.is_none() {
-            return None;
-        }
-        let local_center = self.tilemap.local_tile_center(coord);
-        let (x, y) = (self.world_x_axis, self.world_y_axis);
-        let (world_x_axis, world_y_axis) = match rotation {
-            TileRotation::None => (x, y),
-            TileRotation::Ccw90 => (y, -x),
-            TileRotation::Ccw180 => (-x, -y),
-            TileRotation::Ccw270 => (-y, x),
-        };
-
-        Some(ExtractedSprite {
-            entity: self.entity,
-            layers: self.style.layers,
-            unlit: self.style.unlit,
-            source_order,
-            kind: ExtractedSpriteKind::TilemapCell { coord, tile },
-            material: self.material,
-            material_extension: None,
-            texture_region: texture_region
-                .unwrap_or(TextureUvRect::FULL)
-                .flipped(flip_x, flip_y),
-            world_center: self.affine.transform_point2(local_center),
-            world_x_axis,
-            world_y_axis,
-            color: multiply_color(self.material.tint, color),
-            layer: self.tilemap.layer.index,
-            world_z: self.world_z,
-            sort_key: self.tilemap.sort_key,
-            world_sort_y: self.tilemap.y_sort_anchor.map_or(0.0, |anchor| {
-                self.affine.transform_point2(local_center + anchor).y
-            }),
-            tracks_world_sort_y: self.tilemap.y_sort_anchor.is_some(),
-            center_from_entity: Some(self.affine.transform_vector2(local_center)),
-            sort_y_from_entity: self
-                .tilemap
-                .y_sort_anchor
-                .map(|anchor| self.affine.transform_vector2(local_center + anchor).y),
-            pickable: false,
-            trail_end: None,
-        })
-    }
-}
-
-fn multiply_color(left: Color, right: Color) -> Color {
-    Color::rgba(
-        left.r * right.r,
-        left.g * right.g,
-        left.b * right.b,
-        left.a * right.a,
-    )
 }

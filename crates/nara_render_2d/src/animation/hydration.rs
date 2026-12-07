@@ -14,7 +14,9 @@ use nara_scene::{
     SceneUpdateSet, components::SpriteAnimatorSource, register_scene_dependency_validator,
 };
 
-use super::{SpriteAnimationSet, SpriteAnimator, validate_sprite_animation_clip};
+use super::{
+    SpriteAnimationSet, SpriteAnimator, animator::sync_clip_state, validate_sprite_animation_clip,
+};
 use crate::sprite::Sprite;
 
 /// Hydrates authored sprite animators and samples their regions in `TaskUpdate`.
@@ -161,21 +163,25 @@ fn hydrate_animators(
             request.applied_clip = Some(source.clip.clone());
             request.sampled_revision = None;
         }
-        if request.applied_clip.is_some()
-            && let Some(sprite) = sprite
-            && let Some(animator) = generated.as_ref().or(animator.as_deref())
-        {
-            let revision = assets.slot_revision(animator.set());
-            if (request.sampled_revision.as_ref() != Some(&revision) || sprite.is_added())
-                && let Some(clip) = assets
-                    .get(animator.set())
-                    .and_then(|set| set.get(animator.clip()))
-            {
-                // Synchronize the presented frame while playback schedules may be paused.
-                let region = clip.sample(animator.elapsed()).region;
-                sprite
-                    .map_unchanged(|sprite| &mut sprite.texture_region)
-                    .set_if_neq(Some(region));
+        if let Some(current) = generated.as_ref().or(animator.as_deref()) {
+            let revision = assets.slot_revision(current.set());
+            // Runtime clip changes and restarts can occur without either playback schedule running.
+            let resample = request.sampled_revision.as_ref() != Some(&revision)
+                || animator
+                    .as_ref()
+                    .is_some_and(|animator| animator.is_changed())
+                || sprite.as_ref().is_some_and(|sprite| sprite.is_added());
+            if resample && let Some(set) = assets.get(current.set()) {
+                let clip = set.get(current.clip());
+                let region = clip.map(|clip| clip.sample(current.elapsed()).region);
+                if let Some(animator) = animator.as_mut() {
+                    sync_clip_state(animator, clip.is_some());
+                }
+                if let Some(sprite) = sprite {
+                    sprite
+                        .map_unchanged(|sprite| &mut sprite.texture_region)
+                        .set_if_neq(region);
+                }
                 request.sampled_revision = Some(revision);
             }
         }

@@ -8,6 +8,7 @@ mod extract;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;
+mod tile_chunks;
 mod types;
 
 #[cfg(test)]
@@ -28,19 +29,20 @@ pub use crate::sprite_render::types::SpriteRenderStats;
 #[doc(hidden)]
 pub use crate::sprite_render::types::SpriteTileChunk;
 pub(crate) use crate::sprite_render::types::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSpriteMaterial, ExtractedSprites,
-    PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
-    SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem,
+    QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
+    SpriteMaterialKey, TextureUvRect,
 };
 use crate::{picking::PointerPickEvent2d, trail::record_trails};
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
 pub mod batching {
+    pub use crate::sprite::SpriteMaterial as ExtractedSpriteMaterial;
     pub use crate::sprite_render::types::{
-        ExtractedSprite, ExtractedSpriteKind, ExtractedSpriteMaterial, ExtractedSprites,
-        PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
-        SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
+        ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d,
+        QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+        SpriteInstance, SpriteMaterialKey, TextureUvRect,
     };
 }
 

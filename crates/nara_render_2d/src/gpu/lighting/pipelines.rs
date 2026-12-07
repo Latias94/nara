@@ -1,0 +1,583 @@
+use std::collections::HashMap;
+
+use nara_render_core::{
+    ViewportRect,
+    gpu::RenderPipelineCache,
+    shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D},
+};
+
+use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, tile_grid};
+use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, WgpuRenderError};
+
+pub(super) struct Pipelines {
+    pub(super) device: wgpu::Device,
+    binning: Option<ComputeKernel>,
+    shadows: Option<ShadowKernels>,
+    composite: CompositePipelines,
+}
+
+impl Pipelines {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            binning: None,
+            shadows: None,
+            composite: CompositePipelines::new(device),
+        }
+    }
+
+    pub(super) fn prune(&mut self, frame: u64) {
+        if let Some(kernel) = &mut self.binning {
+            kernel.groups.prune(frame);
+        }
+        if let Some(kernels) = &mut self.shadows {
+            for kernel in [&mut kernels.seed, &mut kernels.flood, &mut kernels.evaluate] {
+                kernel.groups.prune(frame);
+            }
+        }
+        self.composite.rgb_groups.prune(frame);
+        self.composite.alpha_groups.prune(frame);
+    }
+
+    pub(super) fn bin(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &GpuView,
+        viewport: ViewportRect,
+    ) -> Result<(), WgpuRenderError> {
+        if view.light_count() == 0 {
+            return Ok(());
+        }
+        let kernel = self.binning.get_or_insert_with(|| {
+            let shader = shader(ctx.device, "nara_2d_tile_lights", TILED_LIGHTS_2D);
+            let stage = wgpu::ShaderStages::COMPUTE;
+            ComputeKernel::new(
+                ctx.device,
+                &shader,
+                "bin_lights",
+                &[
+                    buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+                    storage_layout(3, stage, true),
+                    storage_layout(4, stage, false),
+                ],
+            )
+        });
+        let entries = [
+            view.uniform.binding(1)?,
+            view.lights.binding(3)?,
+            view.tiles.binding(4)?,
+        ];
+        kernel.dispatch(ctx, view.last_used, tile_grid(viewport), &entries);
+        Ok(())
+    }
+
+    pub(super) fn shadow(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &GpuView,
+        grid: ShadowGrid,
+        field: &ShadowViews,
+    ) -> Result<(), WgpuRenderError> {
+        let kernels = self.shadows.get_or_insert_with(|| ShadowKernels::new(ctx));
+        let groups = [
+            grid.extent.width.div_ceil(8),
+            grid.extent.height.div_ceil(8),
+        ];
+        let [a, b] = &field.seeds;
+        kernels.seed.dispatch(
+            ctx,
+            view.last_used,
+            groups,
+            &[
+                view.polygons.binding(0)?,
+                view.uniform.binding(1)?,
+                view.vertices.binding(2)?,
+                texture(3, a),
+            ],
+        );
+        let mut seeds = [a, b];
+        for step in grid.jumps() {
+            kernels.flood.dispatch(
+                ctx,
+                view.last_used,
+                groups,
+                &[
+                    view.uniform.binding(1)?,
+                    texture(3, seeds[1]),
+                    texture(4, seeds[0]),
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &kernels.jumps,
+                            offset: u64::from(step.ilog2()) * kernels.jump_stride,
+                            size: wgpu::BufferSize::new(4),
+                        }),
+                    },
+                ],
+            );
+            seeds.swap(0, 1);
+        }
+        kernels.evaluate.dispatch(
+            ctx,
+            view.last_used,
+            groups,
+            &[
+                view.uniform.binding(1)?,
+                texture(4, seeds[0]),
+                texture(6, &field.distance),
+            ],
+        );
+        Ok(())
+    }
+
+    pub(super) fn composite(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &GpuView,
+        viewport: ViewportRect,
+        load: wgpu::LoadOp<wgpu::Color>,
+        layers: &LightingLayers<'_>,
+        distance: Option<&wgpu::TextureView>,
+    ) -> Result<(), WgpuRenderError> {
+        let mode = if layers.separate_alpha {
+            CompositeMode::MixedRgb
+        } else if layers.unlit.is_some() {
+            CompositeMode::Mixed
+        } else {
+            CompositeMode::Lit
+        };
+        let pipeline = self.composite.get(ctx.target.format, mode)?;
+        let group = self.composite.rgb_groups.get(
+            ctx.device,
+            &self.composite.rgb_layout,
+            view.last_used,
+            &[
+                texture(0, layers.lit.view),
+                view.uniform.binding(1)?,
+                texture(2, layers.unlit.unwrap_or(layers.lit).view),
+                view.lights.binding(3)?,
+                view.tiles.binding(4)?,
+                texture(5, distance.unwrap_or(layers.lit.view)),
+            ],
+        );
+        composite_pass(ctx, viewport, load, &pipeline, &group);
+        if layers.separate_alpha {
+            let alpha = layers
+                .unlit
+                .ok_or(WgpuRenderError::InvalidTarget("missing 2D alpha layer"))?;
+            let pipeline = self
+                .composite
+                .get(ctx.target.format, CompositeMode::Alpha)?;
+            let group = self.composite.alpha_groups.get(
+                ctx.device,
+                &self.composite.alpha_layout,
+                view.last_used,
+                &[texture(6, alpha.view)],
+            );
+            composite_pass(ctx, viewport, wgpu::LoadOp::Load, &pipeline, &group);
+        }
+        Ok(())
+    }
+}
+
+struct ShadowKernels {
+    seed: ComputeKernel,
+    flood: ComputeKernel,
+    evaluate: ComputeKernel,
+    jumps: wgpu::Buffer,
+    jump_stride: u64,
+}
+
+impl ShadowKernels {
+    fn new(ctx: &mut RenderPassContext<'_>) -> Self {
+        let shader = shader(ctx.device, "nara_2d_shadow_field", SHADOW_FIELD_2D);
+        let stage = wgpu::ShaderStages::COMPUTE;
+        let params = buffer_layout(1, stage, wgpu::BufferBindingType::Uniform);
+        let dest = storage_texture_layout(3, SEED_FORMAT);
+        let source = texture_layout(4, stage);
+        let seed = ComputeKernel::new(
+            ctx.device,
+            &shader,
+            "seed",
+            &[
+                storage_layout(0, stage, true),
+                params,
+                storage_layout(2, stage, true),
+                dest,
+            ],
+        );
+        let flood = ComputeKernel::new(
+            ctx.device,
+            &shader,
+            "flood",
+            &[
+                params,
+                dest,
+                source,
+                buffer_layout(5, stage, wgpu::BufferBindingType::Uniform),
+            ],
+        );
+        let evaluate = ComputeKernel::new(
+            ctx.device,
+            &shader,
+            "evaluate",
+            &[params, source, storage_texture_layout(6, DISTANCE_FORMAT)],
+        );
+        let jump_stride = u64::from(ctx.device.limits().min_uniform_buffer_offset_alignment).max(4);
+        let size = jump_stride * u64::from(JUMP_COUNT);
+        let jumps = ctx.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_2d_jfa_steps"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bytes = vec![0; size as usize];
+        for exponent in 0..JUMP_COUNT {
+            let offset = (u64::from(exponent) * jump_stride) as usize;
+            bytes[offset..offset + 4].copy_from_slice(&(1_u32 << exponent).to_le_bytes());
+        }
+        ctx.write_buffer(&jumps, 0, &bytes);
+        Self {
+            seed,
+            flood,
+            evaluate,
+            jumps,
+            jump_stride,
+        }
+    }
+}
+
+struct ComputeKernel {
+    label: &'static str,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    groups: BindGroups,
+}
+
+impl ComputeKernel {
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        entry: &'static str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(entry),
+            entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            label: entry,
+            layout,
+            pipeline,
+            groups: BindGroups::default(),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        frame: u64,
+        [cols, rows]: [u32; 2],
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) {
+        let group = self.groups.get(ctx.device, &self.layout, frame, entries);
+        let mut pass = ctx
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.label),
+                timestamp_writes: None,
+            });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(cols, rows, 1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CompositeMode {
+    Lit,
+    Mixed,
+    MixedRgb,
+    Alpha,
+}
+
+struct CompositePipelines {
+    shader: wgpu::ShaderModule,
+    rgb_layout: wgpu::BindGroupLayout,
+    alpha_layout: wgpu::BindGroupLayout,
+    rgb_groups: BindGroups,
+    alpha_groups: BindGroups,
+    cache: RenderPipelineCache<(wgpu::TextureFormat, CompositeMode), ()>,
+    use_index: u64,
+}
+
+impl CompositePipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = shader(device, LABEL, LIGHTING_2D);
+        let stage = wgpu::ShaderStages::FRAGMENT;
+        let rgb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(LABEL),
+            entries: &[
+                texture_layout(0, stage),
+                buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+                texture_layout(2, stage),
+                storage_layout(3, stage, true),
+                storage_layout(4, stage, true),
+                texture_layout(5, stage),
+            ],
+        });
+        let alpha_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(LABEL),
+            entries: &[texture_layout(6, stage)],
+        });
+        Self {
+            shader,
+            rgb_layout,
+            alpha_layout,
+            rgb_groups: BindGroups::default(),
+            alpha_groups: BindGroups::default(),
+            cache: RenderPipelineCache::new(device, 16),
+            use_index: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        format: wgpu::TextureFormat,
+        mode: CompositeMode,
+    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+        self.use_index = self.use_index.saturating_add(1);
+        let (pipeline, ()) =
+            self.cache
+                .get_or_try_create((format, mode), self.use_index, |device| {
+                    let layout = if mode == CompositeMode::Alpha {
+                        &self.alpha_layout
+                    } else {
+                        &self.rgb_layout
+                    };
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(LABEL),
+                        bind_group_layouts: &[Some(layout)],
+                        immediate_size: 0,
+                    });
+                    let write_mask = match mode {
+                        CompositeMode::Lit | CompositeMode::Mixed => wgpu::ColorWrites::ALL,
+                        CompositeMode::MixedRgb => wgpu::ColorWrites::COLOR,
+                        CompositeMode::Alpha => wgpu::ColorWrites::ALPHA,
+                    };
+                    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(LABEL),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &self.shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &self.shader,
+                            entry_point: Some(match mode {
+                                CompositeMode::Lit => "fs_main",
+                                CompositeMode::Mixed | CompositeMode::MixedRgb => "fs_mixed",
+                                CompositeMode::Alpha => "fs_alpha",
+                            }),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                write_mask,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                    Ok((pipeline, ()))
+                })?;
+        Ok(pipeline)
+    }
+}
+
+fn composite_pass(
+    ctx: &mut RenderPassContext<'_>,
+    viewport: ViewportRect,
+    load: wgpu::LoadOp<wgpu::Color>,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+) {
+    let ViewportRect {
+        physical_x,
+        physical_y,
+        physical_width,
+        physical_height,
+    } = viewport;
+    let mut pass = ctx.begin_color_pass(LABEL, load);
+    pass.set_viewport(
+        physical_x as f32,
+        physical_y as f32,
+        physical_width as f32,
+        physical_height as f32,
+        0.0,
+        1.0,
+    );
+    pass.set_scissor_rect(physical_x, physical_y, physical_width, physical_height);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    ctx.record_draw_calls(1);
+}
+
+fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+const MAX_BIND_GROUPS: usize = 512;
+
+#[derive(PartialEq, Eq, Hash)]
+enum BindingKey {
+    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
+    Texture(wgpu::TextureView),
+}
+
+// Each cache serves one layout. Bound the lifetime so cached views cannot retain evicted
+// graph textures indefinitely.
+#[derive(Default)]
+struct BindGroups {
+    groups: HashMap<Vec<BindingKey>, (wgpu::BindGroup, u64)>,
+}
+
+impl BindGroups {
+    fn prune(&mut self, frame: u64) {
+        self.groups
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
+    }
+
+    fn get(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        frame: u64,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) -> wgpu::BindGroup {
+        let key = entries
+            .iter()
+            .map(|entry| match &entry.resource {
+                wgpu::BindingResource::Buffer(buffer) => Some(BindingKey::Buffer(
+                    buffer.buffer.clone(),
+                    buffer.offset,
+                    buffer.size,
+                )),
+                wgpu::BindingResource::TextureView(view) => {
+                    Some(BindingKey::Texture((*view).clone()))
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(key) = key {
+            if let Some((group, used)) = self.groups.get_mut(&key) {
+                *used = frame;
+                return group.clone();
+            }
+            let group = bind(device, layout, entries);
+            if self.groups.len() < MAX_BIND_GROUPS {
+                self.groups.insert(key, (group.clone(), frame));
+            }
+            group
+        } else {
+            bind(device, layout, entries)
+        }
+    }
+}
+
+fn bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindGroupEntry<'_>],
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(LABEL),
+        layout,
+        entries,
+    })
+}
+
+fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
+fn texture_layout(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    }
+}
+
+fn storage_texture_layout(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        count: None,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+    }
+}
+
+fn storage_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    read_only: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    buffer_layout(
+        binding,
+        visibility,
+        wgpu::BufferBindingType::Storage { read_only },
+    )
+}
+
+fn buffer_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+    }
+}

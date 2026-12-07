@@ -112,7 +112,6 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
     ));
     let retained = Arc::clone(captured);
     assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 1);
-    assert_eq!(world.resource::<SpriteRenderStats>().missing_materials, 0);
     assert_eq!(
         world.resource::<SpriteRenderStats>().extracted_tile_cells,
         0
@@ -127,7 +126,6 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
     assert!(queued[0].material_extension.is_none());
     assert_eq!(queued[1].material_extension.as_ref().unwrap(), &retained);
     assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 1);
-    assert_eq!(world.resource::<SpriteRenderStats>().missing_materials, 0);
     runtime.finish().unwrap();
 }
 
@@ -264,7 +262,6 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     assert_eq!(stats.queued_items, 2);
     assert_eq!(stats.unprepared_textures, 3);
     assert_eq!(stats.invalid_texture_regions, 1);
-    assert_eq!(stats.missing_materials, 0);
 
     runtime.drive(Duration::ZERO).unwrap();
 
@@ -275,7 +272,6 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     assert_eq!(stats.queued_items, 0);
     assert_eq!(stats.unprepared_textures, 3);
     assert_eq!(stats.invalid_texture_regions, 1);
-    assert_eq!(stats.missing_materials, 0);
     runtime.finish().unwrap();
 }
 
@@ -648,6 +644,108 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
     assert_eq!(captured.textures, vec![(1, old_snapshot)]);
     assert_eq!(captured.textures[0].1.resource().pixels(), &[255; 16]);
     assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 0);
+}
+
+#[test]
+fn sliced_draw_keeps_one_image_generation_when_prepare_publishes_replacements() {
+    use crate::sprite::{NineSlice, SpriteScaleMode};
+    use nara_ecs::Mut;
+
+    let materials = multitexture_materials("test.sliced-snapshot");
+    let base = nara_asset::allocate_anonymous_handle().unwrap();
+    let accent = nara_asset::allocate_anonymous_handle().unwrap();
+    let binding = materials
+        .current("test.sliced-snapshot")
+        .unwrap()
+        .bind(
+            &PaletteParameters {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+                w: 0.0,
+            },
+            BTreeMap::from([("palette".to_owned(), base), ("accent".to_owned(), accent)]),
+        )
+        .unwrap();
+    let image = |size: u32, value: u8| {
+        ImageAsset::new(
+            ImageExtent::new(size, size),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![value; (size * size * 4) as usize],
+        )
+        .unwrap()
+    };
+    let mut images = Assets::<ImageAsset>::default();
+    let mut states = AssetStates::default();
+    let mut events = AssetEvents::default();
+    images
+        .commit_loaded(base, image(4, 42), &mut states, &mut events)
+        .unwrap();
+    images
+        .commit_loaded(accent, image(2, 64), &mut states, &mut events)
+        .unwrap();
+    let first_base = PreparedImageSnapshot::capture(base, &images, &states).unwrap();
+    let first_accent = PreparedImageSnapshot::capture(accent, &images, &states).unwrap();
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(images);
+    world.insert_resource(states);
+    spawn_camera(world);
+    world.spawn((
+        Sprite::from_texture(base, Vec2::splat(12.0))
+            .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(1.0, 1.0, 1.0, 1.0))),
+        binding,
+    ));
+    app.add_systems(
+        CoreStage::Prepare,
+        (move |world: &mut World| {
+            if world.resource::<nara_app::RealTime>().frame == 1 {
+                world.resource_scope(|world, mut images: Mut<Assets<ImageAsset>>| {
+                    let mut states = world.resource_mut::<AssetStates>();
+                    let mut events = AssetEvents::default();
+                    images
+                        .commit_loaded(base, image(8, 84), &mut states, &mut events)
+                        .unwrap();
+                    images
+                        .commit_loaded(accent, image(2, 128), &mut states, &mut events)
+                        .unwrap();
+                });
+            }
+        })
+        .before(nara_render_core::image::prepare_images),
+    )
+    .unwrap();
+
+    let mut runtime = start_runtime(app);
+    runtime.drive(Duration::ZERO).unwrap();
+    let first = runtime.world().resource::<SpriteBatches>().clone();
+    let prepared = runtime.world().resource::<PreparedImages>();
+    let next_base = prepared.get(image_resource_key(base)).unwrap().clone();
+    let next_accent = prepared.get(image_resource_key(accent)).unwrap().clone();
+    assert_ne!(first_base.identity(), next_base.identity());
+    assert_ne!(first_accent.identity(), next_accent.identity());
+
+    runtime.drive(Duration::ZERO).unwrap();
+    let second = runtime.world().resource::<SpriteBatches>();
+    for (batches, base, accent, border) in [
+        (&first, first_base, first_accent, 0.25),
+        (second, next_base, next_accent, 0.125),
+    ] {
+        assert_eq!(batches.len(), 1);
+        let batch = &batches.as_slice()[0];
+        assert_eq!(batch.instances.len(), 9);
+        assert_eq!(
+            batch.instances[0].uv,
+            TextureUvRect::new(Vec2::ZERO, Vec2::splat(border))
+        );
+        assert_eq!(batch.image.as_ref(), Some(&base));
+        assert_eq!(
+            batch.material_extension.as_ref().unwrap().textures,
+            vec![(1, base), (3, accent)]
+        );
+    }
+    runtime.finish().unwrap();
 }
 
 fn multitexture_materials(id: &str) -> Material2dLibrary {

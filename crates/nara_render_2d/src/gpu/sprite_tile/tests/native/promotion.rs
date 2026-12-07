@@ -1,0 +1,207 @@
+use nara_app::App;
+use nara_render_core::{
+    RenderFrameBuilder, RenderFrameTarget, RenderImageTargets, RenderPlugin,
+    image::ImagePreparePlugin,
+};
+use nara_render_data::RenderLayers;
+use nara_scene::spatial::{SpatialPlugin, Transform2d};
+
+use crate::{
+    Camera2d, Camera2dPlugin, material::Material2dBinding, sprite::Sprite,
+    sprite_render::SpriteRenderPlugin,
+};
+
+use super::*;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_sibling() {
+    let mut harness = NativeSceneTest::new();
+    let sibling = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        harness.packet_target.extent(),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        SpatialPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    for (image, layers) in [
+        (harness.packet_target, RenderLayers::DEFAULT),
+        (sibling, RenderLayers::layer(1)),
+    ] {
+        world.resource_mut::<RenderImageTargets>().insert(image);
+        world.spawn((
+            Camera2d::default()
+                .with_target(RenderTarget::Image(image.image()))
+                .with_viewport_height(4.0)
+                .with_clear_color(Color::BLACK),
+            Transform2d::default(),
+            layers,
+        ));
+    }
+    world.spawn((
+        Sprite::from_color(Vec2::splat(4.0), Color::rgb(0.0, 0.0, 1.0)),
+        RenderLayers::layer(1),
+    ));
+
+    let mut images = Assets::default();
+    let mut states = AssetStates::default();
+    let base = nara_asset::allocate_anonymous_handle().unwrap();
+    let palette = nara_asset::allocate_anonymous_handle().unwrap();
+    for (handle, color) in [(base, [255; 4]), (palette, [255, 255, 0, 255])] {
+        publish_pixel(
+            &mut images,
+            &mut states,
+            handle,
+            ImageColorSpace::Linear,
+            color,
+        );
+    }
+    world.insert_resource(images);
+    world.insert_resource(states);
+
+    let mut library = Material2dLibrary::default();
+    let id = "test.2d-pipeline-promotion";
+    library
+        .declare(
+            Material2dDeclaration::from_parameters::<Tint>(
+                id,
+                1,
+                AlphaMode2d::Blend,
+                vec![MaterialTextureDeclaration::new("palette", "palette_image", 1).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let binding = |generation: &Material2dGeneration, rgba| {
+        generation
+            .bind(
+                &Tint { rgba },
+                BTreeMap::from([("palette".into(), palette)]),
+            )
+            .unwrap()
+    };
+    let previous = publish_material(
+        &mut library,
+        id,
+        "vec4f(sampled.rgb * textureLoad(palette_image, vec2i(0), 0).rgb * material_parameters.rgba.rgb, 1.0)",
+    );
+    let [left, right] = [
+        (-2.0, Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        (2.0, Vec4::new(0.0, 1.0, 0.0, 1.0)),
+    ]
+    .map(|(x, rgba)| {
+        world
+            .spawn((
+                Sprite::from_texture(base, Vec2::splat(4.0)),
+                Transform2d::from_xy(x, 0.0),
+                binding(&previous, rgba),
+            ))
+            .id()
+    });
+
+    let render = |harness: &mut NativeSceneTest, app: &mut App, index, batch_sizes: &[usize]| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let logical_target = harness.logical_target();
+        let instance_counts: Vec<_> = world
+            .resource::<SpriteBatches>()
+            .as_slice()
+            .iter()
+            .filter(|batch| batch.target == logical_target)
+            .map(|batch| batch.instances.len())
+            .collect();
+        assert_eq!(instance_counts.as_slice(), batch_sizes);
+        let mut builder =
+            RenderFrameBuilder::new(harness.source, index, world.resource::<ExtractedViews>());
+        builder.add_image(sibling);
+        builder.add_image(harness.packet_target);
+        builder.add_dependency(nara_render_core::RenderTargetDependency {
+            producer: sibling.image(),
+            consumer: logical_target,
+        });
+        let frame = builder.build().unwrap();
+        let output = harness.renderer.render_frame(world, &frame, &[]).unwrap();
+        let pixels = |target: RenderImagePacket| {
+            assert!(
+                output
+                    .report
+                    .includes_target(RenderFrameTarget::Image(target))
+            );
+            let (_, image) = output
+                .images
+                .iter()
+                .find(|(packet, _)| *packet == target)
+                .unwrap();
+            harness.read_pixels(image.native_texture().unwrap())
+        };
+        assert_pixel(pixels(sibling)[2][3], BLUE);
+        let row = pixels(harness.packet_target)[2];
+        harness.renderer.check_errors().unwrap();
+        [row[1], row[6]]
+    };
+    assert_eq!(render(&mut harness, &mut app, 1, &[1, 1]), [RED, GREEN]);
+
+    let rejected = publish_material(
+        &mut library,
+        id,
+        "vec4f((sampled.rgb * textureLoad(palette_image, vec2i(0), 0).rgb * material_parameters.rgba.rgb).brg, 1.0)",
+    );
+    let world = app.world_mut().unwrap();
+    let mut images = world.remove_resource::<Assets<ImageAsset>>().unwrap();
+    let mut states = world.remove_resource::<AssetStates>().unwrap();
+    for handle in [base, palette] {
+        publish_pixel(
+            &mut images,
+            &mut states,
+            handle,
+            ImageColorSpace::Linear,
+            BLUE,
+        );
+    }
+    world.insert_resource(images);
+    world.insert_resource(states);
+    let new_values = Vec4::new(0.0, 0.0, 1.0, 1.0);
+    world
+        .entity_mut(left)
+        .insert(binding(&rejected, new_values));
+    world
+        .entity_mut(right)
+        .insert(binding(&rejected, new_values));
+    harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+        .unwrap()
+        .native
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .pipelines
+        .next_custom_shader =
+        Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
+    // The two sprites now share one candidate batch. Its missing fragment entry point is a
+    // backend PSO error. Fallback must split the batch back into its two validated materials.
+    assert_eq!(render(&mut harness, &mut app, 2, &[2]), [RED, GREEN]);
+    let world = app.world_mut().unwrap();
+    world.entity_mut(right).remove::<Material2dBinding>();
+    assert_eq!(render(&mut harness, &mut app, 3, &[1, 1]), [RED, BLUE]);
+
+    let recovered = publish_material(
+        &mut library,
+        id,
+        "vec4f((sampled.rgb * textureLoad(palette_image, vec2i(0), 0).rgb * material_parameters.rgba.rgb).gbr, 1.0)",
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(left)
+        .insert(binding(&recovered, new_values));
+    assert_eq!(render(&mut harness, &mut app, 4, &[1, 1]), [GREEN, BLUE]);
+}

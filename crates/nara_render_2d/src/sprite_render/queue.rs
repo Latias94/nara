@@ -1,15 +1,19 @@
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
-use crate::{camera::CameraLayers2d, material::AlphaMode2d, sprite::PainterOrder};
+use crate::{
+    camera::CameraLayers2d,
+    material::AlphaMode2d,
+    sprite::{PainterOrder, SpriteMaterial},
+};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
-use nara_render_core::image::{
-    ImageAsset, PreparedImageSnapshot, PreparedImages, image_resource_key,
-};
+use nara_render_core::image::PreparedImageSnapshot;
 use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
 
 use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
+
+use super::tile_chunks::TileChunkGeometry;
 
 use crate::sprite_render::{
     ExtractedSprite, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems,
@@ -54,7 +58,6 @@ pub(super) fn queue_sprites(
     mut stats: ResMut<SpriteRenderStats>,
     mut cameras: SpriteViews,
     extracted: Res<ExtractedSprites>,
-    prepared_images: Option<Res<PreparedImages>>,
 ) {
     let SpriteViews {
         views,
@@ -84,7 +87,6 @@ pub(super) fn queue_sprites(
         &mut queued,
         &mut stats,
         &extracted,
-        prepared_images.as_deref(),
         visible,
         |view, entity, mapping| {
             if has_parallax {
@@ -106,100 +108,152 @@ fn queue_for_views(
     queued: &mut QueuedSpriteItems,
     stats: &mut SpriteRenderStats,
     extracted: &ExtractedSprites,
-    prepared_images: Option<&PreparedImages>,
     views: &[SpriteView],
     mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
     queued.clear();
     stats.invalid_texture_regions = 0;
-    for (index, sprite) in extracted.as_slice().iter().enumerate() {
-        let Some((material, image, material_extension)) =
-            resolve_sprite_material(sprite, prepared_images, stats)
-        else {
+    for sprite in extracted.sprites() {
+        if !sprite.texture_region.is_valid() {
+            stats.invalid_texture_regions = stats.invalid_texture_regions.saturating_add(1);
+            continue;
+        }
+        let Some(material) = resolve_sprite_material(
+            extracted,
+            sprite.material,
+            sprite.material_extension.as_ref(),
+            1,
+            stats,
+        ) else {
             continue;
         };
-        let chunk = extracted.tile_chunk(index, sprite);
-        for &SpriteView {
-            index: view_index,
-            view,
-            mapping,
-            layers,
-        } in views
+        for view in views
+            .iter()
+            .filter(|view| view.layers.intersects(sprite.layers))
         {
-            if !layers.intersects(sprite.layers) {
-                continue;
+            let pose = placement(view.view.id, sprite.entity, view.mapping);
+            if let Some(item) = queue_item(view, sprite, &material, pose, None) {
+                queued.push(item);
             }
-            let placement = placement(view.id, sprite.entity, mapping);
-            let instance = project_sprite(mapping, sprite, placement);
-            let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
-            let margin = if chunk.is_some() {
-                tile_projection_margin(mapping, sprite, translation)
-            } else {
-                Vec2::ZERO
-            };
-            // If the retained tile centers lost their offsets at the authored coordinates,
-            // use the CPU-projected stream to keep rasterization and picking in agreement.
-            let retain_tile = placement.is_none()
-                || (sprite.material_extension.is_none()
-                    && (margin
-                        * Vec2::new(
-                            view.viewport.physical_width as f32,
-                            view.viewport.physical_height as f32,
-                        ))
-                    .max_element()
-                        <= 0.125);
-            if !clip_quad_may_intersect(&instance, Vec2::ZERO)
-                && (chunk.is_none() || !retain_tile || !clip_quad_may_intersect(&instance, margin))
-            {
-                continue;
-            }
+        }
+    }
 
-            queued.push(QueuedSpriteItem {
-                entity: sprite.entity,
-                view_index,
-                view_order: view.order,
-                target: view.target,
-                kind: SpriteBatchKind::from_extracted(sprite.kind),
-                unlit: sprite.unlit,
-                layer: sprite.layer,
-                world_z: sprite.world_z,
-                sort_key: sprite.sort_key,
-                world_sort_y: if sprite.tracks_world_sort_y
-                    && let Some(pose) = placement
+    for map in extracted.tilemaps() {
+        let invalid = map.chunks.invalid_texture_regions;
+        stats.invalid_texture_regions = stats
+            .invalid_texture_regions
+            .saturating_add(saturating_u32(invalid));
+        let valid = map.chunks.cell_count - invalid;
+        if valid == 0 {
+            continue;
+        }
+        let Some(material) = resolve_sprite_material(
+            extracted,
+            map.material,
+            map.material_extension.as_ref(),
+            valid,
+            stats,
+        ) else {
+            continue;
+        };
+        for view in views
+            .iter()
+            .filter(|view| view.layers.intersects(map.layers))
+        {
+            let pose = placement(view.view.id, map.entity, view.mapping);
+            for chunk in map.chunks.entries.values() {
+                if !chunk
+                    .data
+                    .may_intersect(view.mapping, pose, material.extension.is_none())
                 {
-                    sprite.sort_y_from_entity.map_or_else(
-                        || {
-                            pose.place(Vec2::new(pose.authored.x, sprite.world_sort_y))
-                                .y
-                        },
-                        |offset| pose.presented.y + offset,
-                    )
-                } else {
-                    sprite.world_sort_y
-                },
-                material,
-                image: image.clone(),
-                material_extension: material_extension.clone(),
-                source_order: sprite.source_order,
-                instance,
-                // Custom fragments read the unshifted camera uniform. A shifted custom tile
-                // uses the clip-space stream so that uniform remains the camera's own mapping.
-                tile_chunk: chunk.filter(|_| retain_tile).map(
-                    |(&change, geometry, first_instance)| SpriteTileChunk {
-                        view: view.id,
-                        entity: sprite.entity,
-                        change,
-                        geometry: Arc::clone(geometry),
-                        first_instance,
-                        world_translation: translation,
-                    },
-                ),
-                pickable: sprite.pickable,
-            });
+                    continue;
+                }
+                for index in chunk.data.drawable_indices() {
+                    let sprite = map.sprite(chunk, index);
+                    if let Some(item) =
+                        queue_item(view, &sprite, &material, pose, Some((&chunk.data, index)))
+                    {
+                        queued.push(item);
+                    }
+                }
+            }
         }
     }
 
     stats.queued_items = saturating_u32(queued.len());
+}
+
+fn queue_item(
+    view: &SpriteView,
+    sprite: &ExtractedSprite,
+    material: &ResolvedMaterial<'_>,
+    placement: Option<ParallaxPlacement>,
+    chunk: Option<(&TileChunkGeometry, usize)>,
+) -> Option<QueuedSpriteItem> {
+    let mapping = view.mapping;
+    let instance = project_sprite(mapping, sprite, placement);
+    let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
+    let margin = chunk.map_or(Vec2::ZERO, |_| {
+        tile_projection_margin(mapping, sprite, translation)
+    });
+    // Large authored coordinates can lose the original tile offsets. Project on the CPU in
+    // that case and for shifted custom tiles, whose fragments use the camera's own uniform.
+    let viewport = view.view.viewport;
+    let retain = placement.is_none()
+        || (material.extension.is_none()
+            && (margin
+                * Vec2::new(
+                    viewport.physical_width as f32,
+                    viewport.physical_height as f32,
+                ))
+            .max_element()
+                <= 0.125);
+    if !clip_quad_may_intersect(&instance, Vec2::ZERO)
+        && (chunk.is_none() || !retain || !clip_quad_may_intersect(&instance, margin))
+    {
+        return None;
+    }
+
+    Some(QueuedSpriteItem {
+        entity: sprite.entity,
+        view_index: view.index,
+        view_order: view.view.order,
+        target: view.view.target,
+        kind: SpriteBatchKind::from_extracted(sprite.kind),
+        unlit: sprite.unlit,
+        layer: sprite.layer,
+        world_z: sprite.world_z,
+        sort_key: sprite.sort_key,
+        world_sort_y: if sprite.tracks_world_sort_y
+            && let Some(pose) = placement
+        {
+            sprite.sort_y_from_entity.map_or_else(
+                || {
+                    pose.place(Vec2::new(pose.authored.x, sprite.world_sort_y))
+                        .y
+                },
+                |offset| pose.presented.y + offset,
+            )
+        } else {
+            sprite.world_sort_y
+        },
+        material: material.key,
+        image: material.image.cloned(),
+        material_extension: material.extension.cloned(),
+        source_order: sprite.source_order,
+        instance,
+        tile_chunk: chunk
+            .filter(|_| retain)
+            .map(|(chunk, first_instance)| SpriteTileChunk {
+                view: view.view.id,
+                entity: sprite.entity,
+                change: chunk.change,
+                geometry: Arc::clone(&chunk.geometry),
+                first_instance,
+                world_translation: translation,
+            }),
+        pickable: sprite.pickable,
+    })
 }
 
 pub fn sort_and_batch_sprites(
@@ -273,7 +327,6 @@ impl SpriteBatches {
             &mut queued,
             &mut SpriteRenderStats::default(),
             extracted,
-            world.get_resource::<PreparedImages>(),
             &views,
             |view, entity, mapping| {
                 *placements.entry((view, entity)).or_insert_with(|| {
@@ -292,12 +345,16 @@ pub(super) fn project_sprite(
     sprite: &ExtractedSprite,
     placement: Option<ParallaxPlacement>,
 ) -> SpriteInstance {
-    let center = placement.map_or(sprite.world_center, |pose| {
-        sprite.center_from_entity.map_or_else(
-            || pose.place(sprite.world_center),
-            |offset| pose.presented + offset,
-        )
-    });
+    let center = if let Some(anchor) = sprite.parallax_anchor {
+        anchor.place(sprite.world_center, mapping.clip_to_world(Vec2::ZERO))
+    } else {
+        placement.map_or(sprite.world_center, |pose| {
+            sprite.center_from_entity.map_or_else(
+                || pose.place(sprite.world_center),
+                |offset| pose.presented + offset,
+            )
+        })
+    };
     let mut instance = world_to_clip_instance_with_uv(
         mapping,
         center,
@@ -307,8 +364,10 @@ pub(super) fn project_sprite(
         sprite.texture_region,
     );
     instance.trail_end = sprite.trail_end.map(|mut end| {
-        end.center =
-            mapping.world_to_clip(placement.map_or(end.center, |pose| pose.place(end.center)));
+        end.center = mapping.world_to_clip(
+            end.parallax_anchor
+                .place(end.center, mapping.clip_to_world(Vec2::ZERO)),
+        );
         end.offset = mapping.world_vector_to_clip(end.offset);
         end
     });
@@ -471,48 +530,41 @@ fn saturating_u32(value: usize) -> u32 {
     value.min(u32::MAX as usize) as u32
 }
 
-fn resolve_sprite_material(
-    sprite: &ExtractedSprite,
-    prepared_images: Option<&PreparedImages>,
-    stats: &mut SpriteRenderStats,
-) -> Option<(
-    SpriteMaterialKey,
-    Option<PreparedImageSnapshot>,
-    Option<Arc<PreparedMaterial2d>>,
-)> {
-    if !sprite.texture_region.is_valid() {
-        stats.invalid_texture_regions = stats.invalid_texture_regions.saturating_add(1);
-        return None;
-    }
-
-    let image = match sprite.material.image {
-        Some(texture) => Some(resolve_image(texture, prepared_images, stats)?),
-        None => None,
-    };
-    let material_extension = sprite.material_extension.clone();
-    let mut material = SpriteMaterialKey::from_material(sprite.material);
-    // An explicit additive sprite uses the bound shader with its own blend policy.
-    if let Some(extension) = &material_extension
-        && material.alpha_mode != AlphaMode2d::Additive
-    {
-        material.alpha_mode = extension.binding.generation().declaration().alpha_mode();
-    }
-    Some((material, image, material_extension))
+struct ResolvedMaterial<'a> {
+    key: SpriteMaterialKey,
+    image: Option<&'a PreparedImageSnapshot>,
+    extension: Option<&'a Arc<PreparedMaterial2d>>,
 }
 
-fn resolve_image(
-    texture: nara_asset::Handle<ImageAsset>,
-    prepared_images: Option<&PreparedImages>,
+fn resolve_sprite_material<'a>(
+    extracted: &'a ExtractedSprites,
+    value: SpriteMaterial,
+    extension: Option<&'a Arc<PreparedMaterial2d>>,
+    draws: usize,
     stats: &mut SpriteRenderStats,
-) -> Option<PreparedImageSnapshot> {
-    let key = image_resource_key(texture);
-    let Some(prepared_images) = prepared_images else {
-        stats.unprepared_textures = stats.unprepared_textures.saturating_add(1);
-        return None;
+) -> Option<ResolvedMaterial<'a>> {
+    let image = match value.image {
+        None => None,
+        Some(handle) => {
+            let Some(snapshot) = extracted.image(handle) else {
+                stats.unprepared_textures = stats
+                    .unprepared_textures
+                    .saturating_add(saturating_u32(draws));
+                return None;
+            };
+            Some(snapshot)
+        }
     };
-    let Some(snapshot) = prepared_images.get(key) else {
-        stats.unprepared_textures = stats.unprepared_textures.saturating_add(1);
-        return None;
-    };
-    Some(snapshot.clone())
+    let mut key = SpriteMaterialKey::from_material(value);
+    // An explicit additive sprite uses the bound shader with its own blend policy.
+    if let Some(extension) = extension
+        && key.alpha_mode != AlphaMode2d::Additive
+    {
+        key.alpha_mode = extension.binding.generation().declaration().alpha_mode();
+    }
+    Some(ResolvedMaterial {
+        key,
+        image,
+        extension,
+    })
 }

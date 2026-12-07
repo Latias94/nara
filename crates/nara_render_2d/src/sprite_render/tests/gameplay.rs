@@ -455,3 +455,69 @@ fn tile_centers_round_trip_and_cell_flags_reorient_atlas_uvs_in_place() {
     assert_eq!(chunk.geometry[0].x_axis, changed.world_x_axis);
     runtime.finish().unwrap();
 }
+
+#[test]
+fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors() {
+    use crate::camera::ParallaxLayer2d;
+
+    let mut app = sprite_app();
+    app.add_plugin(ParticlePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let parent = world.spawn(Transform2d::IDENTITY).id();
+    let layer = world
+        .spawn((
+            ChildOf(parent),
+            ParallaxLayer2d {
+                offset: Vec2::X,
+                factor: Vec2::splat(0.5),
+            },
+        ))
+        .id();
+    let [world_particle, local_particle] = [false, true].map(|local_space| {
+        world
+            .spawn((
+                ChildOf(layer),
+                ParticleEmitter2d::new(ParticleEmitterConfig {
+                    burst: 1,
+                    clock: ParticleClock2d::Virtual,
+                    local_space,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ))
+            .id()
+    });
+    let trail = world.spawn((ChildOf(layer), Trail2d::default())).id();
+    let mut runtime = start_runtime(app);
+    runtime.drive(Duration::from_millis(16)).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.get_mut::<Transform2d>(parent).unwrap().translation = Vec2::new(3.0, 0.0);
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::from_millis(16)).unwrap();
+    let world = runtime.world();
+    let mapping = world.resource::<ExtractedViews>().as_slice()[0]
+        .mapping_2d()
+        .unwrap();
+    let queued = world.resource::<QueuedSpriteItems>();
+    let instance = |entity| {
+        queued
+            .as_slice()
+            .iter()
+            .find(|item| item.entity == entity)
+            .unwrap()
+            .instance
+    };
+    let first = mapping.world_to_clip(Vec2::X);
+    let second = mapping.world_to_clip(Vec2::new(4.0, 0.0));
+    assert!(instance(world_particle).center.abs_diff_eq(first, 1e-5));
+    assert!(instance(local_particle).center.abs_diff_eq(second, 1e-5));
+    let segment = instance(trail);
+    assert!(segment.center.abs_diff_eq(first, 1e-5));
+    assert!(segment.trail_end.unwrap().center.abs_diff_eq(second, 1e-5));
+    runtime.finish().unwrap();
+}

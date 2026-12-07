@@ -1,0 +1,478 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use nara_asset::AssetSlotRevision;
+use nara_core::{Affine2, Color, Vec2};
+use nara_ecs::{Entity, bevy_ecs::entity::EntityHashMap};
+use nara_render_core::ViewMapping2d;
+use nara_render_data::RenderLayers;
+
+use crate::camera::parallax::ParallaxPlacement;
+use crate::sprite::{SpriteMaterial, compare_world_sort_y};
+use crate::tilemap::{
+    DEFAULT_CHUNK_SIZE, DirtyTileChunk, TileAtlasLayout, TileChunkCoord, TileCoord, TileIndex,
+    TileRotation, TileSet, Tilemap,
+};
+
+use super::{
+    ExtractedSprite, ExtractedSpriteKind, PreparedMaterial2d, SpriteInstance, TextureUvRect,
+};
+
+const CHUNK_WIDTH: usize = DEFAULT_CHUNK_SIZE as usize;
+
+#[derive(Debug, Default)]
+pub(super) struct TileChunkCache {
+    maps: EntityHashMap<CachedTilemap>,
+}
+
+impl TileChunkCache {
+    pub(super) fn retain(&mut self, mut exists: impl FnMut(Entity) -> bool) {
+        self.maps.retain(|&entity, _| exists(entity));
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        entity: Entity,
+        map: &Tilemap,
+        affine: Affine2,
+        tileset: Option<&TileSet>,
+        atlas_revision: Option<AssetSlotRevision>,
+    ) -> Arc<TilemapChunks> {
+        let material = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
+        let atlas = tileset
+            .and_then(TileSet::atlas)
+            .filter(|layout| layout.is_valid());
+        let key = ChunkGeometryKey {
+            affine: affine.to_cols_array().map(f32::to_bits),
+            tile_size: map.tile_size.to_array().map(f32::to_bits),
+            y_sort_anchor: map
+                .y_sort_anchor
+                .map(|anchor| anchor.to_array().map(f32::to_bits)),
+            tint: [
+                material.tint.r,
+                material.tint.g,
+                material.tint.b,
+                material.tint.a,
+            ]
+            .map(f32::to_bits),
+            textured: material.image.is_some(),
+            atlas,
+            atlas_revision,
+        };
+        let previous = self.maps.get(&entity);
+        let same_geometry = previous.is_some_and(|cached| {
+            Arc::ptr_eq(&cached.instance, map.instance()) && cached.key == key
+        });
+        if let Some(cached) = previous
+            && same_geometry
+            && cached.cell_revision == map.cell_revision()
+        {
+            return Arc::clone(&cached.chunks);
+        }
+
+        let entries = map
+            .chunk_revisions()
+            .map(|change| {
+                let prior = previous.and_then(|cached| cached.chunks.entries.get(&change.coord));
+                let data = match prior {
+                    Some(prior) if same_geometry && prior.data.change == change => {
+                        Arc::clone(&prior.data)
+                    }
+                    prior => Arc::new(TileChunkGeometry::build(
+                        change,
+                        map,
+                        affine,
+                        material,
+                        atlas,
+                        prior.map(|entry| &entry.data.geometry),
+                    )),
+                };
+                (
+                    change.coord,
+                    TileChunk {
+                        data,
+                        column_starts: [0; CHUNK_WIDTH],
+                    },
+                )
+            })
+            .collect();
+        let mut chunks = TilemapChunks {
+            entries,
+            ..TilemapChunks::default()
+        };
+        chunks.reindex();
+        let chunks = Arc::new(chunks);
+        self.maps.insert(
+            entity,
+            CachedTilemap {
+                instance: Arc::clone(map.instance()),
+                cell_revision: map.cell_revision(),
+                key,
+                chunks: Arc::clone(&chunks),
+            },
+        );
+        chunks
+    }
+}
+
+#[derive(Debug)]
+struct CachedTilemap {
+    instance: Arc<()>,
+    cell_revision: u64,
+    key: ChunkGeometryKey,
+    chunks: Arc<TilemapChunks>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ChunkGeometryKey {
+    affine: [u32; 6],
+    tile_size: [u32; 2],
+    y_sort_anchor: Option<[u32; 2]>,
+    tint: [u32; 4],
+    textured: bool,
+    atlas: Option<TileAtlasLayout>,
+    atlas_revision: Option<AssetSlotRevision>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct TilemapChunks {
+    pub(super) entries: BTreeMap<TileChunkCoord, TileChunk>,
+    pub(super) cell_count: usize,
+    pub(super) invalid_tile_regions: usize,
+    pub(super) invalid_texture_regions: usize,
+}
+
+impl TilemapChunks {
+    fn reindex(&mut self) {
+        // Authored cells are ordered by (x, y), so cells in different chunk rows interleave
+        // by column. Prefix sums recover the same tie-breaker without visiting every cell.
+        let mut columns = BTreeMap::<i32, [usize; CHUNK_WIDTH]>::new();
+        self.cell_count = 0;
+        self.invalid_tile_regions = 0;
+        self.invalid_texture_regions = 0;
+        for (&coord, chunk) in &self.entries {
+            self.cell_count += chunk.data.cells.len();
+            self.invalid_tile_regions += chunk.data.invalid_tile_regions;
+            self.invalid_texture_regions += chunk.data.invalid_texture_regions;
+            for (total, count) in columns
+                .entry(coord.x)
+                .or_default()
+                .iter_mut()
+                .zip(chunk.data.columns)
+            {
+                *total += usize::from(count);
+            }
+        }
+        let mut next = 0;
+        for totals in columns.values_mut() {
+            for count in totals {
+                let total = std::mem::replace(count, next);
+                next += total;
+            }
+        }
+        for (&coord, chunk) in &mut self.entries {
+            if let Some(starts) = columns.get_mut(&coord.x) {
+                chunk.column_starts = *starts;
+                for (start, count) in starts.iter_mut().zip(chunk.data.columns) {
+                    *start += usize::from(count);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct TileChunk {
+    pub(super) data: Arc<TileChunkGeometry>,
+    column_starts: [usize; CHUNK_WIDTH],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ExtractedTilemap {
+    pub(super) entity: Entity,
+    pub(super) layers: RenderLayers,
+    pub(super) unlit: bool,
+    pub(super) first_sprite: u64,
+    pub(super) material: SpriteMaterial,
+    pub(super) material_extension: Option<Arc<PreparedMaterial2d>>,
+    pub(super) layer: i32,
+    pub(super) world_z: f32,
+    pub(super) sort_key: i32,
+    pub(super) chunks: Arc<TilemapChunks>,
+}
+
+impl ExtractedTilemap {
+    pub(super) fn sprite(&self, chunk: &TileChunk, index: usize) -> ExtractedSprite {
+        let cell = &chunk.data.cells[index];
+        let instance = chunk.data.geometry[index];
+        let order = chunk.column_starts[column_index(cell.coord)] + usize::from(cell.column_offset);
+        ExtractedSprite {
+            entity: self.entity,
+            layers: self.layers,
+            unlit: self.unlit,
+            source_order: self.first_sprite + order as u64,
+            kind: ExtractedSpriteKind::TilemapCell {
+                coord: cell.coord,
+                tile: cell.tile,
+            },
+            material: self.material,
+            material_extension: self.material_extension.clone(),
+            texture_region: instance.uv,
+            world_center: instance.center,
+            world_x_axis: instance.x_axis,
+            world_y_axis: instance.y_axis,
+            color: instance.color,
+            layer: self.layer,
+            world_z: self.world_z,
+            sort_key: self.sort_key,
+            world_sort_y: cell.world_sort_y,
+            tracks_world_sort_y: cell.sort_y_from_entity.is_some(),
+            center_from_entity: Some(cell.center_from_entity),
+            parallax_anchor: None,
+            sort_y_from_entity: cell.sort_y_from_entity,
+            pickable: false,
+            trail_end: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct TileChunkGeometry {
+    pub(super) change: DirtyTileChunk,
+    pub(super) geometry: Arc<[SpriteInstance]>,
+    cells: Vec<ChunkCell>,
+    columns: [u8; CHUNK_WIDTH],
+    local_bounds: ChunkBounds,
+    world_bounds: ChunkBounds,
+    relative_bounds: ChunkBounds,
+    invalid_tile_regions: usize,
+    invalid_texture_regions: usize,
+}
+
+impl TileChunkGeometry {
+    fn build(
+        change: DirtyTileChunk,
+        map: &Tilemap,
+        affine: Affine2,
+        material: SpriteMaterial,
+        atlas: Option<TileAtlasLayout>,
+        old_geometry: Option<&Arc<[SpriteInstance]>>,
+    ) -> Self {
+        let [local_x, local_y] = [
+            Vec2::new(map.tile_size.x * 0.5, 0.0),
+            Vec2::new(0.0, map.tile_size.y * 0.5),
+        ];
+        let [world_x, world_y] = [
+            affine.transform_vector2(local_x),
+            affine.transform_vector2(local_y),
+        ];
+        let mut columns = [0; CHUNK_WIDTH];
+        let mut local_bounds = ChunkBounds::EMPTY;
+        let mut world_bounds = ChunkBounds::EMPTY;
+        let mut relative_bounds = ChunkBounds::EMPTY;
+        let mut invalid_tile_regions = 0;
+        let mut invalid_texture_regions = 0;
+        let mut tiles = Vec::new();
+        let mut cached_region = None;
+        for (coord, cell) in map.cells_in_chunk(change.coord) {
+            let uv = if material.image.is_some() {
+                let region = match cached_region {
+                    Some((tile, region)) if tile == cell.tile => region,
+                    _ => {
+                        let region = atlas
+                            .and_then(|atlas| atlas.normalized_region(cell.tile))
+                            .map(|region| TextureUvRect::new(region.min, region.size));
+                        cached_region = Some((cell.tile, region));
+                        region
+                    }
+                };
+                let Some(uv) = region else {
+                    invalid_tile_regions += 1;
+                    continue;
+                };
+                uv.flipped(cell.flip_x, cell.flip_y)
+            } else {
+                TextureUvRect::FULL.flipped(cell.flip_x, cell.flip_y)
+            };
+            let valid_uv = uv.is_valid();
+            invalid_texture_regions += usize::from(!valid_uv);
+            let local_center = map.local_tile_center(coord);
+            let center_from_entity = affine.transform_vector2(local_center);
+            let center = affine.transform_point2(local_center);
+            let (x_axis, y_axis) = match cell.rotation {
+                TileRotation::None => (world_x, world_y),
+                TileRotation::Ccw90 => (world_y, -world_x),
+                TileRotation::Ccw180 => (-world_x, -world_y),
+                TileRotation::Ccw270 => (-world_y, world_x),
+            };
+            // Quarter turns permute or negate the same two basis vectors.
+            local_bounds.include_quad(local_center, local_x, local_y);
+            world_bounds.include_quad(center, x_axis, y_axis);
+            relative_bounds.include_quad(center_from_entity, x_axis, y_axis);
+            let anchor = map.y_sort_anchor.map(|offset| local_center + offset);
+            let column_offset = &mut columns[column_index(coord)];
+            tiles.push((
+                ChunkCell {
+                    coord,
+                    tile: cell.tile,
+                    valid_uv,
+                    column_offset: *column_offset,
+                    world_sort_y: anchor.map_or(0.0, |anchor| affine.transform_point2(anchor).y),
+                    sort_y_from_entity: anchor.map(|anchor| affine.transform_vector2(anchor).y),
+                    center_from_entity,
+                },
+                SpriteInstance {
+                    center,
+                    x_axis,
+                    y_axis,
+                    color: multiply_color(material.tint, cell.color),
+                    uv,
+                    trail_end: None,
+                },
+            ));
+            *column_offset += 1;
+        }
+        tiles.sort_unstable_by(|(a, _), (b, _)| {
+            compare_world_sort_y(a.world_sort_y, b.world_sort_y).then_with(|| a.coord.cmp(&b.coord))
+        });
+        let (cells, instances): (Vec<_>, Vec<_>) = tiles.into_iter().unzip();
+        // A change in metadata can leave vertex bytes identical. Keep their GPU identity.
+        let geometry = match old_geometry.filter(|old| {
+            old.len() == instances.len()
+                && old
+                    .iter()
+                    .zip(&instances)
+                    .all(|(a, b)| a.vertex_bits() == b.vertex_bits())
+        }) {
+            Some(old) => Arc::clone(old),
+            None => instances.into(),
+        };
+        Self {
+            change,
+            geometry,
+            cells,
+            columns,
+            local_bounds,
+            world_bounds,
+            relative_bounds,
+            invalid_tile_regions,
+            invalid_texture_regions,
+        }
+    }
+
+    pub(super) fn drawable_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cell)| cell.valid_uv.then_some(index))
+    }
+
+    pub(super) fn may_intersect(
+        &self,
+        mapping: ViewMapping2d,
+        placement: Option<ParallaxPlacement>,
+        retain_shifted: bool,
+    ) -> bool {
+        if self.geometry.is_empty() {
+            return false;
+        }
+        if !self.local_bounds.is_finite() {
+            return true;
+        }
+        if let Some(pose) = placement {
+            // CPU projection uses entity-relative offsets. The retained GPU path applies
+            // the shift in the camera uniform to authored world-space vertices.
+            self.relative_bounds.may_intersect(mapping, pose.presented)
+                || (retain_shifted
+                    && self
+                        .world_bounds
+                        .may_intersect(mapping, pose.presented - pose.authored))
+        } else {
+            self.world_bounds.may_intersect(mapping, Vec2::ZERO)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct ChunkCell {
+    coord: TileCoord,
+    tile: TileIndex,
+    valid_uv: bool,
+    column_offset: u8,
+    world_sort_y: f32,
+    sort_y_from_entity: Option<f32>,
+    center_from_entity: Vec2,
+}
+
+fn column_index(coord: TileCoord) -> usize {
+    coord.x.rem_euclid(DEFAULT_CHUNK_SIZE) as usize
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChunkBounds {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl ChunkBounds {
+    const EMPTY: Self = Self {
+        min: Vec2::splat(f32::INFINITY),
+        max: Vec2::splat(f32::NEG_INFINITY),
+    };
+    const UNBOUNDED: Self = Self {
+        min: Vec2::splat(f32::NEG_INFINITY),
+        max: Vec2::splat(f32::INFINITY),
+    };
+
+    fn include_quad(&mut self, center: Vec2, x_axis: Vec2, y_axis: Vec2) {
+        let radius = x_axis.abs() + y_axis.abs();
+        let radius = Vec2::new(radius.x.next_up(), radius.y.next_up());
+        let min = center - radius;
+        let max = center + radius;
+        let min = Vec2::new(min.x.next_down(), min.y.next_down());
+        let max = Vec2::new(max.x.next_up(), max.y.next_up());
+        if !min.is_finite() || !max.is_finite() {
+            *self = Self::UNBOUNDED;
+        } else {
+            self.min = self.min.min(min);
+            self.max = self.max.max(max);
+        }
+    }
+
+    fn is_finite(self) -> bool {
+        self.min.is_finite() && self.max.is_finite()
+    }
+
+    fn may_intersect(self, mapping: ViewMapping2d, translation: Vec2) -> bool {
+        if !self.is_finite() {
+            return true;
+        }
+        let matrix = mapping.world_to_clip_matrix();
+        let x = matrix.x_axis.truncate();
+        let y = matrix.y_axis.truncate();
+        let min_x = x * self.min.x;
+        let max_x = x * self.max.x;
+        let min_y = y * self.min.y;
+        let max_y = y * self.max.y;
+        let origin = mapping.world_to_clip(translation);
+        let min = min_x.min(max_x) + min_y.min(max_y) + origin;
+        let max = min_x.max(max_x) + min_y.max(max_y) + origin;
+        // Cover rounding in the bounds, affine projection and per-vertex additions. Use
+        // magnitudes before cancellation, including for a camera at large coordinates.
+        let extent = self.min.abs().max(self.max.abs()) + translation.abs();
+        let magnitude = x.abs() * extent.x + y.abs() * extent.y + matrix.z_axis.truncate().abs();
+        let margin = (magnitude + Vec2::ONE) * (16.0 * f32::EPSILON);
+        !min.is_finite()
+            || !max.is_finite()
+            || !margin.is_finite()
+            || (min.cmple(Vec2::ONE + margin) & max.cmpge(-Vec2::ONE - margin)).all()
+    }
+}
+
+fn multiply_color(left: Color, right: Color) -> Color {
+    Color::rgba(
+        left.r * right.r,
+        left.g * right.g,
+        left.b * right.b,
+        left.a * right.a,
+    )
+}
