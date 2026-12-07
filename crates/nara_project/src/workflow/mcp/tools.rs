@@ -138,7 +138,12 @@ impl Tool {
         None
     }
 
-    pub(super) fn execute(self, project: &Path, args: Value) -> ToolOutput {
+    pub(super) fn execute(
+        self,
+        project: &Path,
+        editor_ipc_dir: Option<&Path>,
+        args: Value,
+    ) -> ToolOutput {
         match self {
             Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
             Self::InspectScene => with_args(args, |args| inspect_selected_scene(project, args)),
@@ -169,9 +174,15 @@ impl Tool {
                 "mcp",
                 "This tool requires a Nara CLI built with the delivery feature.",
             )),
-            Self::SubmitProposal => with_args(args, |args| editor::submit(project, args)),
-            Self::ProposalStatus => with_args(args, |args| editor::status(project, args)),
-            Self::LiveSnapshot => with_args(args, |args| editor::live(project, args)),
+            Self::SubmitProposal => {
+                with_args(args, |args| editor::submit(project, editor_ipc_dir, args))
+            }
+            Self::ProposalStatus => {
+                with_args(args, |args| editor::status(project, editor_ipc_dir, args))
+            }
+            Self::LiveSnapshot => {
+                with_args(args, |args| editor::live(project, editor_ipc_dir, args))
+            }
         }
     }
 }

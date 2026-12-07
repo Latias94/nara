@@ -43,7 +43,11 @@ struct Discovery {
     server_half_token_hex: String,
 }
 
-pub(super) fn submit(project: &Path, args: SubmitArgs) -> ToolOutput {
+pub(super) fn submit(
+    project: &Path,
+    editor_ipc_dir: Option<&Path>,
+    args: SubmitArgs,
+) -> ToolOutput {
     let proposal = args.proposal;
     if let Err(code) = proposal.validate_bounds() {
         return Failure::new(
@@ -55,6 +59,7 @@ pub(super) fn submit(project: &Path, args: SubmitArgs) -> ToolOutput {
     let proposal_id = proposal.proposal_id.clone();
     with_client(
         project,
+        editor_ipc_dir,
         args.expected_editor_boot_epoch,
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
@@ -73,13 +78,18 @@ pub(super) fn submit(project: &Path, args: SubmitArgs) -> ToolOutput {
     )
 }
 
-pub(super) fn status(project: &Path, args: StatusArgs) -> ToolOutput {
+pub(super) fn status(
+    project: &Path,
+    editor_ipc_dir: Option<&Path>,
+    args: StatusArgs,
+) -> ToolOutput {
     let proposal_id = args.proposal_id;
     if proposal_id.is_empty() || proposal_id.len() > MAX_PROPOSAL_ID_BYTES {
         return Failure::new(Code::InvalidRequest, "Invalid proposal ID length").into_output();
     }
     with_client(
         project,
+        editor_ipc_dir,
         args.expected_editor_boot_epoch,
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
@@ -103,7 +113,7 @@ pub(super) fn status(project: &Path, args: StatusArgs) -> ToolOutput {
     )
 }
 
-pub(super) fn live(project: &Path, args: LiveArgs) -> ToolOutput {
+pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs) -> ToolOutput {
     let max_bytes = args.max_bytes.unwrap_or(8 * 1024);
     if !(1..=MAX_LIVE_SNAPSHOT_BYTES).contains(&max_bytes) {
         return Failure::new(
@@ -114,6 +124,7 @@ pub(super) fn live(project: &Path, args: LiveArgs) -> ToolOutput {
     }
     with_client(
         project,
+        editor_ipc_dir,
         args.expected_editor_boot_epoch,
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
@@ -242,12 +253,13 @@ impl LiveArgs {
 
 fn with_client(
     project: &Path,
+    editor_ipc_dir: Option<&Path>,
     expected_boot_epoch: Option<u64>,
     expected_owner_nonce: Option<&str>,
     operation: impl FnOnce(&mut Client) -> Result<EditorControlResponse, Failure>,
 ) -> ToolOutput {
     let result = (|| {
-        let (directory, discovery) = discover(project)?;
+        let (directory, discovery) = discover(project, editor_ipc_dir)?;
         let boot_epoch = discovery.endpoint.boot_epoch;
         let owner_nonce = discovery.endpoint.owner_nonce.clone();
         if expected_boot_epoch.is_some_and(|expected| expected != boot_epoch)
@@ -269,9 +281,13 @@ fn with_client(
     result.unwrap_or_else(Failure::into_output)
 }
 
-fn discover(project: &Path) -> Result<(PathBuf, Discovery), Failure> {
-    let root = env::var_os(DISCOVERY_ENV)
-        .map(PathBuf::from)
+fn discover(
+    project: &Path,
+    editor_ipc_dir: Option<&Path>,
+) -> Result<(PathBuf, Discovery), Failure> {
+    let root = editor_ipc_dir
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os(DISCOVERY_ENV).map(PathBuf::from))
         .ok_or_else(|| {
             Failure::new(
                 Code::NotFound,

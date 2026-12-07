@@ -29,12 +29,23 @@ pub struct McpOptions {
 /// Editor calls additionally use `NARA_EDITOR_IPC_DIR`, the absolute runtime parent passed to
 /// the editor host. The host publishes discovery under its `nara-editor-control` subdirectory.
 pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
-    serve_io(project, options, io::stdin().lock(), io::stdout().lock())
+    serve_io(
+        project,
+        options,
+        None,
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
 }
 
-fn serve_io(
+/// Serves a single MCP session over caller-supplied streams.
+///
+/// When `editor_ipc_dir` is `Some`, editor tools read the private `nara-editor-control` discovery
+/// directory under that absolute runtime parent instead of `NARA_EDITOR_IPC_DIR`.
+pub fn serve_io(
     project: &Path,
     options: &McpOptions,
+    editor_ipc_dir: Option<&Path>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -47,6 +58,7 @@ fn serve_io(
     let mut session = Session {
         project,
         options,
+        editor_ipc_dir,
         lifecycle: Lifecycle::New,
         consecutive_errors: [0; Tool::ALL.len()],
     };
@@ -77,6 +89,7 @@ enum Lifecycle {
 struct Session<'a> {
     project: &'a Path,
     options: &'a McpOptions,
+    editor_ipc_dir: Option<&'a Path>,
     lifecycle: Lifecycle,
     consecutive_errors: [u8; Tool::ALL.len()],
 }
@@ -91,6 +104,7 @@ fn untrusted_calls_are_rejected_before_tool_execution() {
     let mut session = Session {
         project: Path::new("unopened-project"),
         options: &options,
+        editor_ipc_dir: None,
         lifecycle: Lifecycle::Ready,
         consecutive_errors: [0; Tool::ALL.len()],
     };
@@ -201,7 +215,7 @@ impl Session<'_> {
             blocked.value["reset_hint"] = json!(recovery);
             return blocked;
         }
-        let mut result = tool.execute(self.project, arguments);
+        let mut result = tool.execute(self.project, self.editor_ipc_dir, arguments);
         *errors = if result.ok { 0 } else { *errors + 1 };
         if *errors == ERROR_LIMIT {
             result.value["circuit_open"] = json!(true);
