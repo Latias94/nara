@@ -14,6 +14,7 @@ pub mod material;
 mod model_scene;
 #[cfg(feature = "interaction")]
 pub mod picking;
+mod pose;
 mod reflection_probe;
 mod render_feature;
 mod shadow;
@@ -54,6 +55,10 @@ pub use nara_render_data::{
 pub use nara_scene::components::MeshColliderMode;
 #[cfg(feature = "interaction")]
 pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
+pub use pose::{
+    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, POSE_POST_PROCESS_PLUGIN_ID,
+    PosePostProcessPlugin, PosePostProcessSet, TwoBoneIk3d,
+};
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
@@ -92,6 +97,7 @@ impl Plugin for Render3dPlugin {
         })?;
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
+        pose::install(app)?;
         camera::install(app)?;
         lod::install(app)?;
         vfx::install(app)?;
