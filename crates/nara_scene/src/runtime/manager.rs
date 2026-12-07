@@ -11,7 +11,7 @@ use bevy_ecs::{
     world::WorldId,
 };
 use nara_asset::{
-    AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetServer, Handle, NpakEntryKind,
+    AssetError, AssetLease, AssetLoadError, AssetProductRef, AssetServer, Handle, NpakEntryKind,
     RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
@@ -27,19 +27,26 @@ use crate::{
 
 use super::{SceneAsset, SceneAssetError, SceneRegistry};
 
+mod dependencies;
 mod prefab;
 mod preload;
 mod spawn;
+mod transition;
 
+use dependencies::{Prefetches, SceneDependencies};
 pub use prefab::{
     PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
     PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, instantiate_prefab_asset_sync,
     instantiate_prefab_sync,
 };
-use preload::{Preload, PreloadStamp, Progress, validate_resident_dependencies};
+use preload::{Preload, PreloadStamp, Progress};
 pub use spawn::{
     instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_sync,
+};
+pub use transition::{
+    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
+    SceneTransitionPhase, SceneTransitionRequest,
 };
 
 /// An instance identifier scoped to the current world. Persist only the authored UUIDs.
@@ -155,6 +162,17 @@ pub enum SceneError {
         scene_id: AssetId,
         reference: AssetProductRef,
     },
+    #[error("scene '{scene_id}' dependency '{reference}' changed its links during preparation")]
+    DependencyChanged {
+        scene_id: AssetId,
+        reference: AssetProductRef,
+    },
+    #[error("dependency '{reference}' has conflicting expected kinds {first:?} and {second:?}")]
+    ConflictingDependencyKinds {
+        reference: AssetProductRef,
+        first: NpakEntryKind,
+        second: NpakEntryKind,
+    },
     #[error(
         "scene '{scene_id}' entity {entity} SpriteSource.{field} refers to asset '{id}' of kind {actual:?}, expected {expected:?}"
     )]
@@ -237,6 +255,8 @@ pub enum SceneError {
     PreloadStale { scene_id: AssetId },
     #[error("preload for scene '{scene_id}' failed: {message}")]
     PreloadFailed { scene_id: AssetId, message: String },
+    #[error("a scene transition is already in progress")]
+    TransitionInProgress,
 }
 
 type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> + Send + Sync>;
@@ -244,10 +264,13 @@ type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> +
 #[derive(Default)]
 struct PendingScene {
     scene: Option<Handle<SceneAsset>>,
-    prepared: Option<(SceneAsset, Vec<(AssetProductRef, AssetHandleId)>)>,
+    prepared: Option<(SceneAsset, SceneDependencies)>,
+    root_pin: Option<AssetLease>,
+    prefetches: Prefetches,
     preload_source: Option<RuntimeAssetSource>,
     preload: Option<PreloadStamp>,
     validate: Option<SceneValidator>,
+    options: SceneInstantiateOptions,
 }
 
 struct Instance {
@@ -255,6 +278,7 @@ struct Instance {
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
+    lease: Option<AssetLease>,
 }
 
 #[derive(Default)]
@@ -336,6 +360,7 @@ impl SceneManager {
                 state: SceneLoadState::LoadingScene,
                 entities: BTreeMap::new(),
                 prefab_targets: None,
+                lease: None,
             },
         );
         instance
@@ -433,6 +458,12 @@ impl SceneManager {
     #[must_use]
     pub fn state(&self, instance: SceneInstanceId) -> Option<&SceneLoadState> {
         self.instances.get(&instance).map(|entry| &entry.state)
+    }
+
+    /// Returns the residency pins held by a committed scene or prefab instance.
+    #[must_use]
+    pub fn asset_lease(&self, instance: SceneInstanceId) -> Option<&AssetLease> {
+        self.instances.get(&instance)?.lease.as_ref()
     }
 
     #[must_use]
@@ -547,6 +578,7 @@ pub struct SceneSpawnOutcome {
 }
 
 pub(super) fn update_scenes(world: &mut World) {
+    transition::start_or_cancel(world);
     let retiring = std::mem::take(&mut world.resource_mut::<SceneManager>().unload);
     for instance in retiring {
         unload(world, instance);
@@ -586,7 +618,9 @@ pub(super) fn update_scenes(world: &mut World) {
                 }
             }
             Ok(Progress::Ready(asset)) => {
-                if let Err(error) = instantiate_pending(world, instance, scene_id, &asset, request)
+                let replace = world.resource::<SceneManager>().switching == Some(instance);
+                if let Err(error) =
+                    instantiate_pending(world, Some(instance), scene_id, &asset, request, replace)
                 {
                     fail(world, instance, scene_id, &error);
                 }
@@ -594,48 +628,94 @@ pub(super) fn update_scenes(world: &mut World) {
             Err(error) => fail(world, instance, scene_id, &error),
         }
     }
+    transition::advance(world);
 }
 
 fn instantiate_pending(
     world: &mut World,
-    instance: SceneInstanceId,
+    instance: Option<SceneInstanceId>,
     scene_id: AssetId,
     asset: &SceneAsset,
-    request: PendingScene,
-) -> Result<(), SceneError> {
+    mut request: PendingScene,
+    replace: bool,
+) -> Result<SceneInstanceId, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = world.resource::<SceneRegistry>().prepare(
-        &scene,
+    let prepared = spawn::prepare_scene(
+        world,
         scene_id,
-        world.get_resource::<RuntimeAssetSource>(),
+        &scene,
+        request.options,
         request.preload_source.as_ref(),
     )?;
-    validate_resident_dependencies(world, scene_id, &prepared)?;
-    if let Some(validate) = request.validate {
+    let (_, dependencies) = request
+        .prepared
+        .as_mut()
+        .ok_or(SceneError::ActivationCancelled { scene_id })?;
+    spawn::validate_activation(
+        world,
+        scene_id,
+        &prepared,
+        request.options.parent,
+        replace,
+        dependencies,
+    )?;
+    if let Some(validate) = request.validate.take() {
         validate(&prepared)
             .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
     }
-    commit_scene(world, instance, scene_id, prepared, None);
-    Ok(())
+    let instance = instance.unwrap_or_else(|| {
+        world
+            .resource_mut::<SceneManager>()
+            .reserve_instance(scene_id)
+    });
+    commit_scene(
+        world,
+        instance,
+        prepared,
+        request.options.parent,
+        replace,
+        dependencies,
+    )?;
+    Ok(instance)
+}
+
+struct Activation {
+    instance: SceneInstanceId,
+    scene_id: AssetId,
+    parent: Option<Entity>,
+    replace: bool,
+    lease: AssetLease,
 }
 
 fn commit_scene(
     world: &mut World,
     instance: SceneInstanceId,
-    scene_id: AssetId,
     prepared: PreparedScene<'_>,
     parent: Option<Entity>,
-) -> bool {
+    replace: bool,
+    dependencies: &mut SceneDependencies,
+) -> Result<(), SceneError> {
+    let scene_id = world.resource::<SceneManager>().instances[&instance].scene_id;
+    let source_generation = world.resource::<AssetServer>().runtime_source_generation();
+    let lease = dependencies.take_lease(world);
     commit_instance(
         world,
-        instance,
-        scene_id,
+        Activation {
+            instance,
+            scene_id,
+            parent,
+            replace,
+            lease,
+        },
         prepared,
-        parent,
         |_, _| {},
-        |_, _| Ok(()),
+        |world, _| {
+            if world.resource::<AssetServer>().runtime_source_generation() != source_generation {
+                return Err(SceneError::PreloadStale { scene_id });
+            }
+            dependencies.validate_ready(world)
+        },
     )
-    .is_ok()
 }
 
 fn membership(instance: SceneInstanceId, entity: EntityUuid) -> (SceneMember, SceneEntityIdentity) {
@@ -647,13 +727,18 @@ fn membership(instance: SceneInstanceId, entity: EntityUuid) -> (SceneMember, Sc
 
 fn commit_instance(
     world: &mut World,
-    instance: SceneInstanceId,
-    scene_id: AssetId,
+    activation: Activation,
     prepared: PreparedScene<'_>,
-    parent: Option<Entity>,
     initialize: impl FnOnce(&mut World, &[Entity]),
     validate: impl FnOnce(&World, &BTreeMap<EntityUuid, Entity>) -> Result<(), SceneError>,
 ) -> Result<(), SceneError> {
+    let Activation {
+        instance,
+        scene_id,
+        parent,
+        replace,
+        lease,
+    } = activation;
     let cancelled = || SceneError::ActivationCancelled { scene_id };
     let mut manager = world.resource_mut::<SceneManager>();
     if !manager.instances.contains_key(&instance) {
@@ -663,8 +748,9 @@ fn commit_instance(
         unload(world, instance);
         return Err(cancelled());
     }
-    let promotion = (manager.switching == Some(instance)).then_some(manager.main);
-    if promotion.is_some() {
+    let promotion = replace.then_some(manager.main);
+    let superseded = replace.then_some(manager.switching).flatten();
+    if superseded == Some(instance) {
         manager.switching = None;
     }
 
@@ -672,6 +758,7 @@ fn commit_instance(
         .rows()
         .map(|row| (row.id(), row.parent()))
         .collect();
+    let required_components = prepared.expected_components();
     let entities =
         prepared.spawn_with(world, parent, |uuid| membership(instance, uuid), initialize);
     world
@@ -684,12 +771,25 @@ fn commit_instance(
     let entry = manager.instances.get(&instance).ok_or_else(cancelled)?;
     let result = if manager.unload.contains(&instance)
         || promotion.is_some_and(|previous| manager.main != previous)
-        || spawn::validate_parent(world, scene_id, parent).is_err()
+        || spawn::validate_activation_parent(world, scene_id, parent, replace).is_err()
         || !parents.into_iter().all(|(entity, expected_parent)| {
             let live = entry.entities[&entity];
             let expected_parent = expected_parent.map(|uuid| entry.entities[&uuid]).or(parent);
             has_live_identity(world, LiveEntityAddress { instance, entity }, live)
                 && world.get::<ChildOf>(live).map(ChildOf::parent) == expected_parent
+        })
+        || !required_components.into_iter().all(|(uuid, component)| {
+            let Some(id) = world.components().get_id(component) else {
+                return false;
+            };
+            world.get_entity(entry.entities[&uuid]).is_ok_and(|entity| {
+                entity.contains_id(id)
+                    && world
+                        .get_required_components_by_id(id)
+                        .is_some_and(|required| {
+                            required.iter_ids().all(|id| entity.contains_id(id))
+                        })
+            })
         }) {
         Err(cancelled())
     } else {
@@ -702,15 +802,22 @@ fn commit_instance(
 
     // Publish the incoming instance before any retirement hook can run.
     let mut manager = world.resource_mut::<SceneManager>();
-    manager
+    let entry = manager
         .instances
         .get_mut(&instance)
-        .expect("validated instance")
-        .state = SceneLoadState::Ready;
+        .expect("validated instance");
+    entry.state = SceneLoadState::Ready;
+    entry.lease = Some(lease);
     manager.world = Some(world_id);
     manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);
     if promotion.is_some() {
+        if let Some(superseded) = superseded.filter(|&previous| previous != instance)
+            && manager.switching == Some(superseded)
+        {
+            manager.switching = None;
+            manager.despawn_scene(superseded);
+        }
         manager.main = Some(instance);
     }
     emit(world, SceneEvent::Ready { instance, scene_id });
@@ -819,7 +926,9 @@ fn despawn_members(
     owned.extend(world.iter_entities().filter_map(|entity| {
         (entity.get::<SceneMember>() == Some(&SceneMember(instance))).then_some(entity.id())
     }));
-    let (despawn, detach) = retirement_order(world, instance, &owned, &transferred_slots);
+    let committed = entry.state == SceneLoadState::Ready;
+    let (despawn, detach) =
+        retirement_order(world, instance, &owned, &transferred_slots, committed);
     let mut dependents: BTreeSet<_> = detach
         .iter()
         .filter_map(|&(_, dependent)| dependent)
@@ -884,7 +993,8 @@ fn despawn_members(
                             && owner != instance
                             && (!owned.contains(&child) || transferred(world, child))
                         {
-                            let dependent = (!transferred_slots.contains(&child)
+                            let dependent = (committed
+                                && !transferred_slots.contains(&child)
                                 && !transferred(world, child)
                                 && world.get::<PrefabParentUnloadPolicy>(child)
                                     == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
@@ -945,6 +1055,7 @@ fn retirement_order(
     instance: SceneInstanceId,
     entities: &BTreeSet<Entity>,
     transferred: &EntityHashSet,
+    committed: bool,
 ) -> (Vec<Entity>, DetachedInstances) {
     let mut visited = EntityHashSet::default();
     let mut despawn = Vec::new();
@@ -966,7 +1077,8 @@ fn retirement_order(
             && let Some(&SceneMember(child)) = world.get::<SceneMember>(entity)
             && child != instance
         {
-            let dependent = (!transferred.contains(&entity)
+            let dependent = (committed
+                && !transferred.contains(&entity)
                 && world.get::<PrefabParentUnloadPolicy>(entity)
                     == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
             .then_some(child);

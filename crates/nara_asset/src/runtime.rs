@@ -22,9 +22,10 @@ use nara_ecs::{
 ))]
 use crate::LoadState;
 use crate::{
-    ASSET_PLUGIN_ID, Asset, AssetError, AssetEvents, AssetHandleId, AssetPathError,
-    AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion, Assets, Handle,
-    NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, plugin::publish_asset_version,
+    ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEvents, AssetHandleId,
+    AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion,
+    Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+    plugin::publish_asset_version,
 };
 
 mod loader;
@@ -128,7 +129,7 @@ pub struct AssetLoadContext<'a> {
     reference: AssetProductRef,
     mode: RuntimeAssetMode,
     source: &'a RuntimeAssetSource,
-    dependencies: Vec<AssetProductRef>,
+    dependencies: Vec<AssetDependencyEdge>,
     active_decodes: Vec<AssetProductRef>,
     not_resident: Option<AssetProductRef>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -183,6 +184,7 @@ pub(crate) fn catch_asset_load<T>(
 pub struct PreparedAsset<T> {
     value: T,
     dependencies: Vec<AssetProductRef>,
+    dependency_edges: Vec<AssetDependencyEdge>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     project_inputs: ProjectImportObservations,
 }
@@ -193,6 +195,7 @@ impl<T: Asset> PreparedAsset<T> {
         Self {
             value,
             dependencies: Vec::new(),
+            dependency_edges: Vec::new(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project_inputs: ProjectImportObservations::default(),
         }
@@ -206,6 +209,11 @@ impl<T: Asset> PreparedAsset<T> {
     #[must_use]
     pub fn dependencies(&self) -> &[AssetProductRef] {
         &self.dependencies
+    }
+
+    #[must_use]
+    pub fn dependency_edges(&self) -> &[AssetDependencyEdge] {
+        &self.dependency_edges
     }
 
     /// Commits the value, load state, dependency edges, and asset event together.
@@ -225,6 +233,11 @@ impl<T: Asset> PreparedAsset<T> {
         world
             .resource_mut::<AssetStates>()
             .set_dependencies(handle.id(), self.dependencies);
+        if let Some(mut server) = world.get_resource_mut::<AssetServer>()
+            && let Some(owner) = server.product(handle.id())
+        {
+            server.set_dependencies(owner, self.dependency_edges);
+        }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         record_project_import_observations(world, handle.id(), self.project_inputs);
         previous
@@ -360,6 +373,7 @@ pub fn set_runtime_asset_source(
     if server.runtime.source.as_ref() == Some(&source) {
         return Ok(());
     }
+    source.backend().attach_lease_registry(server.leases());
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let clear_project_imports = {
         let previous_root = server
@@ -447,7 +461,51 @@ pub fn load_product_dependency_sync(
     })
 }
 
+/// Evicts an unleased product from typed storage. The lease check and removal share one
+/// reservation boundary, so concurrent lease acquisition cannot slip between them.
+pub fn evict_runtime_asset<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+) -> Result<Option<T>, AssetLoadError> {
+    publication_states(world)?;
+    let server = world
+        .get_resource::<AssetServer>()
+        .ok_or(AssetLoadError::MissingPlugin)?;
+    let Some(handle) = server.get_product_handle::<T>(reference) else {
+        return Ok(None);
+    };
+    let leases = server.leases().clone();
+    leases
+        .if_unleased(reference, || {
+            let removed = world
+                .try_resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
+                    if !assets.contains_id(handle.id()) {
+                        return Ok(None);
+                    }
+                    world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+                        assets.remove_with_state(
+                            handle,
+                            &mut states,
+                            &mut world.resource_mut::<AssetEvents>(),
+                        )
+                    })
+                })
+                .transpose()?
+                .flatten();
+            if removed.is_some() {
+                world
+                    .resource_mut::<AssetServer>()
+                    .dependency_graph_mut()
+                    .remove_owner(reference);
+            }
+            Ok(removed)
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
 /// Checks that a runtime load still has a usable state and a value in its typed asset storage.
+/// For source bytes, use [`RuntimeAssetSource::is_resident`].
 #[must_use]
 pub fn is_runtime_asset_resident(world: &World, id: AssetHandleId) -> bool {
     if world

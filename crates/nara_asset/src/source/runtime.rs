@@ -2,10 +2,16 @@
 use std::sync::{PoisonError, RwLock};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use nara_core::{AssetId, vfs::MemoryAssetSource};
+use nara_core::{
+    AssetId,
+    vfs::{AssetSource, MemoryAssetSource},
+};
 use nara_ecs::Resource;
 
-use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
+use crate::{
+    AssetError, AssetLeaseRegistry, AssetLoadError, AssetPath, AssetProductRef, ImportedProductId,
+    NpakEntryKind,
+};
 
 mod overlay;
 #[cfg(feature = "cooked")]
@@ -99,6 +105,25 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         self.read_product(reference, expected)
     }
 
+    /// Checks for locally available bytes of the requested kind without fetching them.
+    #[must_use]
+    fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
+        self.probe_resident(reference, expected).is_ok()
+    }
+
+    /// The detailed residency check. Indexed backends override this with a metadata lookup.
+    /// A cold product returns `NotResident` so overlays can distinguish it from an absent key.
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        self.read_resident(reference, expected).map(drop)
+    }
+
+    /// Associates a mounted asset server's pins with an evictable byte cache.
+    fn attach_lease_registry(&self, _leases: &AssetLeaseRegistry) {}
+
     /// Ensures a product is locally readable before invoking a synchronous loader.
     #[cfg(feature = "cooked")]
     fn request<'a>(
@@ -110,7 +135,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
             if cancel.is_cancelled() {
                 return Err(SegmentError::Cancelled.into());
             }
-            self.read_resident(reference, None).map(|_| ())
+            self.probe_resident(reference, None)
         })
     }
 
@@ -205,6 +230,11 @@ impl RuntimeAssetSource {
         self.backend.as_ref()
     }
 
+    #[must_use]
+    pub fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
+        self.backend.is_resident(reference, expected)
+    }
+
     /// Reserves upload bytes if the mounted backend tracks staging.
     pub fn reserve_gpu_staging(
         &self,
@@ -251,6 +281,7 @@ impl RuntimeAssetSource {
     ) -> Self {
         Self::new(MemoryBackend {
             mode,
+            entries: MemoryBackend::index(&files),
             files,
             kinds: kinds.into_iter().collect(),
         })
@@ -418,6 +449,32 @@ struct MemoryBackend {
     mode: RuntimeAssetMode,
     files: MemoryAssetSource,
     kinds: BTreeMap<AssetProductRef, NpakEntryKind>,
+    // UUID-named directories are tracked too, so an overlay only falls back for absent keys.
+    entries: BTreeMap<AssetProductRef, bool>,
+}
+
+impl MemoryBackend {
+    fn index(files: &MemoryAssetSource) -> BTreeMap<AssetProductRef, bool> {
+        files
+            .list_dir(&nara_core::vfs::AssetPath::ROOT)
+            .into_iter()
+            .flatten()
+            .filter_map(|path| {
+                let (source, product) = match path.as_str().split_once('.') {
+                    Some((source, product)) => {
+                        (source, ImportedProductId::parse_subproduct(product).ok()?)
+                    }
+                    None => (path.as_str(), ImportedProductId::PRIMARY),
+                };
+                let id: AssetId = source.parse().ok()?;
+                if id.as_uuid().hyphenated().encode_lower(&mut [0; 36]) != source {
+                    return None;
+                }
+                let is_file = files.list_dir(&path).is_err();
+                Some((AssetProductRef::from_asset_id(id, product), is_file))
+            })
+            .collect()
+    }
 }
 
 impl RuntimeAssetBackend for MemoryBackend {
@@ -457,12 +514,38 @@ impl RuntimeAssetBackend for MemoryBackend {
         Ok(self.kinds.get(&reference).copied())
     }
 
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        if reference.is_primary() {
+            check_read_kind(self, reference.source_id(), expected)?;
+        } else if let Some(expected) = expected {
+            self.validate_product_kind(reference, expected)?;
+        }
+        match self.entries.get(&reference) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                let source = std::io::ErrorKind::IsADirectory.into();
+                Err(if reference.is_primary() {
+                    AssetLoadError::Read {
+                        id: reference.source_id(),
+                        source,
+                    }
+                } else {
+                    AssetLoadError::ReadProduct { reference, source }
+                })
+            }
+            None => Err(AssetLoadError::NotFound { reference }),
+        }
+    }
+
     fn read_product(
         &self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        use nara_core::vfs::AssetSource;
         if reference.is_primary() {
             let bytes = self.read_asset(reference.source_id(), expected)?;
             return Ok(RuntimeAssetPayload::new(bytes, self.mode));
@@ -517,6 +600,18 @@ impl RuntimeAssetBackend for ArchiveBackend {
         Ok(self.0.entry_product(reference).map(|entry| entry.kind))
     }
 
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        let entry = self
+            .0
+            .entry_product(reference)
+            .ok_or(AssetLoadError::NotFound { reference })?;
+        check_resident_kind(reference, expected, entry.kind)
+    }
+
     fn read_product(
         &self,
         reference: AssetProductRef,
@@ -532,6 +627,23 @@ impl RuntimeAssetBackend for ArchiveBackend {
         })?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode()))
     }
+}
+
+#[cfg(feature = "cooked")]
+fn check_resident_kind(
+    reference: AssetProductRef,
+    expected: Option<NpakEntryKind>,
+    actual: NpakEntryKind,
+) -> Result<(), AssetLoadError> {
+    if let Some(expected) = expected.filter(|&kind| kind != actual) {
+        return Err(crate::cooked::NpakError::WrongKind {
+            reference,
+            expected,
+            actual,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn validate_product_kind(

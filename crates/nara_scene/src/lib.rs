@@ -31,10 +31,11 @@ pub use runtime::{
     RegisterSceneComponent, ResolveTilemapAssets, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
     SceneAssetLoader, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
     SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-    SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, SceneUpdateSet, TilemapAsset, bridge,
-    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
-    instantiate_scene_sync, register_scene_dependency_validator, switch_scene_asset_sync,
-    switch_scene_asset_sync_with_options, switch_scene_sync,
+    SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition, SceneTransitionClock,
+    SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+    SceneUpdateSet, TilemapAsset, bridge, instantiate_prefab_asset_sync, instantiate_prefab_sync,
+    instantiate_scene_asset_sync, instantiate_scene_sync, register_scene_dependency_validator,
+    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 

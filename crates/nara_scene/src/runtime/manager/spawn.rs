@@ -1,14 +1,13 @@
 use bevy_ecs::prelude::{Entity, Messages, World};
 use nara_asset::{
-    AssetError, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
-    is_runtime_asset_resident, load_asset_sync, load_product_dependency_sync,
+    AssetLease, AssetProductRef, AssetServer, Assets, RuntimeAssetSource, load_asset_sync,
 };
 use nara_core::AssetId;
 
 use super::{
-    CookedScene, PreparedScene, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneInstantiateOptions, SceneManager, SceneMember, SceneRegistry, SceneSpawnOptions,
-    SceneSpawnOutcome, ancestor_chain, commit_scene,
+    CookedScene, PreparedScene, SceneAsset, SceneDependencies, SceneError, SceneEvent,
+    SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember, SceneRegistry,
+    SceneSpawnOptions, SceneSpawnOutcome, ancestor_chain, commit_scene,
     preload::{resident_scene, validate_resident_dependencies},
 };
 use crate::spatial::{Transform2d, Transform3d};
@@ -20,9 +19,20 @@ pub fn switch_scene_sync(
     scene_id: AssetId,
 ) -> Result<SceneInstanceId, SceneError> {
     require_plugin(world)?;
+    let root_pin = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene_id));
     let handle = load_asset_sync::<SceneAsset>(world, scene_id)?;
     let asset = resident_scene(world, scene_id, handle)?;
-    switch_scene_asset_sync(world, scene_id, &asset)
+    activate_sync(
+        world,
+        scene_id,
+        &asset,
+        SceneInstantiateOptions::default(),
+        true,
+        root_pin,
+    )
+    .map(|outcome| outcome.instance)
 }
 
 /// Immediately activates a prepared scene, such as a supervised editor snapshot. Dependencies
@@ -65,9 +75,12 @@ pub fn instantiate_scene_sync(
     options: SceneInstantiateOptions,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
+    let root_pin = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene_id));
     let handle = load_asset_sync::<SceneAsset>(world, scene_id)?;
     let asset = resident_scene(world, scene_id, handle)?;
-    instantiate_scene_asset_sync(world, scene_id, &asset, options)
+    activate_sync(world, scene_id, &asset, options, false, root_pin)
 }
 
 /// Immediately instantiates an already-resident [`SceneAsset`] additively without replacing the
@@ -79,35 +92,10 @@ pub fn instantiate_scene_asset_sync(
     options: SceneInstantiateOptions,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
-    let scene = CookedScene::parse(asset.bytes())?;
-    let mut prepared = world.resource::<SceneRegistry>().prepare_with_policy(
-        &scene,
-        scene_id,
-        world.get_resource::<RuntimeAssetSource>(),
-        None,
-        options.unknown_components,
-    )?;
-    offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
-    let skipped_dependencies = load_dependencies(
-        world,
-        scene_id,
-        asset.asset_dependencies(),
-        options.skip_unregistered_dependencies,
-    )?;
-    validate_resident_dependencies(world, scene_id, &prepared)?;
-    validate_parent(world, scene_id, options.parent)?;
-    let skipped_components = prepared.skipped_components().to_vec();
-    let instance = world
-        .resource_mut::<SceneManager>()
-        .reserve_instance(scene_id);
-    if !commit_scene(world, instance, scene_id, prepared, options.parent) {
-        return Err(SceneError::ActivationCancelled { scene_id });
-    }
-    Ok(SceneSpawnOutcome {
-        instance,
-        skipped_components,
-        skipped_dependencies,
-    })
+    let root_pin = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene_id));
+    activate_sync(world, scene_id, asset, options, false, root_pin)
 }
 
 pub(super) fn offset_roots(
@@ -160,65 +148,133 @@ pub fn switch_scene_asset_sync_with_options(
     options: SceneSpawnOptions,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
-    let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = world.resource::<SceneRegistry>().prepare_with_policy(
-        &scene,
-        scene_id,
-        world.get_resource::<RuntimeAssetSource>(),
-        None,
-        options.unknown_components,
-    )?;
-    let skipped_dependencies = load_dependencies(
+    let root_pin = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene_id));
+    activate_sync(
         world,
         scene_id,
-        asset.asset_dependencies(),
-        options.skip_unregistered_dependencies,
-    )?;
-    validate_resident_dependencies(world, scene_id, &prepared)?;
-    let skipped_components = prepared.skipped_components().to_vec();
-    let mut manager = world.resource_mut::<SceneManager>();
-    let instance = manager.reserve_instance(scene_id);
-    manager.begin_switch(instance);
-    if commit_scene(world, instance, scene_id, prepared, None) {
-        Ok(SceneSpawnOutcome {
-            instance,
-            skipped_components,
-            skipped_dependencies,
-        })
-    } else {
-        Err(SceneError::ActivationCancelled { scene_id })
-    }
+        asset,
+        SceneInstantiateOptions {
+            unknown_components: options.unknown_components,
+            skip_unregistered_dependencies: options.skip_unregistered_dependencies,
+            ..SceneInstantiateOptions::default()
+        },
+        true,
+        root_pin,
+    )
 }
 
-pub(super) fn load_dependencies(
+fn activate_sync(
     world: &mut World,
     scene_id: AssetId,
-    dependencies: &[AssetProductRef],
-    skip_unregistered: bool,
-) -> Result<Vec<(AssetProductRef, NpakEntryKind)>, SceneError> {
-    let mut skipped_dependencies = Vec::new();
-    let mut handles = Vec::with_capacity(dependencies.len());
-    for &reference in dependencies {
-        let handle = match load_product_dependency_sync(world, reference) {
-            Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
-                if skip_unregistered =>
-            {
-                skipped_dependencies.push((reference, kind));
-                continue;
-            }
-            result => result?,
-        };
-        handles.push((reference, handle));
+    asset: &SceneAsset,
+    options: SceneInstantiateOptions,
+    replace: bool,
+    root_pin: AssetLease,
+) -> Result<SceneSpawnOutcome, SceneError> {
+    let scene = CookedScene::parse(asset.bytes())?;
+    let prepared = prepare_scene(world, scene_id, &scene, options, None)?;
+    let root = AssetProductRef::primary(scene_id);
+    let include_published_root =
+        is_published_snapshot(world, root, asset.bytes(), SceneAsset::bytes);
+    let mut dependencies = SceneDependencies::new(
+        world,
+        root,
+        asset.asset_dependencies(),
+        include_published_root,
+        options.skip_unregistered_dependencies,
+        root_pin,
+    )?;
+    dependencies.advance(world, None)?;
+    validate_activation(
+        world,
+        scene_id,
+        &prepared,
+        options.parent,
+        replace,
+        &dependencies,
+    )?;
+    let skipped_components = prepared.skipped_components().to_vec();
+    let skipped_dependencies = dependencies.skipped();
+    let instance = world
+        .resource_mut::<SceneManager>()
+        .reserve_instance(scene_id);
+    commit_scene(
+        world,
+        instance,
+        prepared,
+        options.parent,
+        replace,
+        &mut dependencies,
+    )?;
+    Ok(SceneSpawnOutcome {
+        instance,
+        skipped_components,
+        skipped_dependencies,
+    })
+}
+
+pub(super) fn is_published_snapshot<T: nara_asset::Asset>(
+    world: &World,
+    reference: AssetProductRef,
+    bytes: &[u8],
+    asset_bytes: fn(&T) -> &[u8],
+) -> bool {
+    world
+        .resource::<AssetServer>()
+        .get_product_handle::<T>(reference)
+        .and_then(|handle| world.resource::<Assets<T>>().get(handle))
+        .is_some_and(|asset| std::ptr::eq(asset_bytes(asset), bytes))
+}
+
+pub(super) fn prepare_scene<'a>(
+    world: &World,
+    scene_id: AssetId,
+    scene: &'a CookedScene<'_>,
+    options: SceneInstantiateOptions,
+    preload_source: Option<&RuntimeAssetSource>,
+) -> Result<PreparedScene<'a>, SceneError> {
+    let mut prepared = world.resource::<SceneRegistry>().prepare_with_policy(
+        scene,
+        scene_id,
+        world.get_resource::<RuntimeAssetSource>(),
+        preload_source,
+        options.unknown_components,
+    )?;
+    offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
+    Ok(prepared)
+}
+
+pub(super) fn validate_activation(
+    world: &World,
+    scene_id: AssetId,
+    prepared: &PreparedScene<'_>,
+    parent: Option<Entity>,
+    replace: bool,
+    dependencies: &SceneDependencies,
+) -> Result<(), SceneError> {
+    validate_activation_parent(world, scene_id, parent, replace)?;
+    dependencies.validate_ready(world)?;
+    validate_resident_dependencies(world, scene_id, prepared)
+}
+
+pub(super) fn validate_activation_parent(
+    world: &World,
+    scene_id: AssetId,
+    parent: Option<Entity>,
+    replace: bool,
+) -> Result<(), SceneError> {
+    validate_parent(world, scene_id, parent)?;
+    if replace
+        && let Some(parent) = parent
+        && let Some(main) = world.resource::<SceneManager>().main_instance()
+        && ancestor_chain(world, parent)
+            .any(|entity| world.get::<SceneMember>(entity) == Some(&SceneMember(main)))
+    {
+        return Err(SceneError::RetiringParent { scene_id, parent });
     }
-    for (reference, handle) in handles {
-        if !is_runtime_asset_resident(world, handle) {
-            return Err(SceneError::DependencyNotResident {
-                scene_id,
-                reference,
-            });
-        }
-    }
-    Ok(skipped_dependencies)
+    Ok(())
 }
 
 pub(super) fn require_plugin(world: &World) -> Result<(), SceneError> {

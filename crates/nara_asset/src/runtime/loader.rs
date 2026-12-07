@@ -6,8 +6,9 @@ use nara_core::AssetId;
 use nara_ecs::World;
 
 use crate::{
-    AssetError, AssetHandleId, AssetProductRef, AssetServer, Assets, Handle, NpakEntryKind,
-    RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetProductRef,
+    AssetServer, Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource, dependency::normalize_edges,
 };
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use crate::{AssetStates, LoadState};
@@ -116,8 +117,29 @@ impl AssetLoadContext<'_> {
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
         self.validate_product_dependency_kind(reference, expected)?;
-        self.dependencies.push(reference);
+        self.record_dependency(AssetDependencyEdge::new(
+            reference,
+            Some(expected),
+            AssetDependencyKind::Hard,
+        ));
         Ok(())
+    }
+
+    /// Declares a typed link for this publication. The caller can validate its kind separately.
+    /// These observations stay local to the candidate until its loader commits successfully.
+    pub fn record_dependency(&mut self, edge: AssetDependencyEdge) {
+        self.dependencies.push(edge);
+    }
+
+    fn record_import_dependencies(
+        &mut self,
+        references: impl IntoIterator<Item = AssetProductRef>,
+    ) {
+        self.dependencies.extend(
+            references.into_iter().map(|reference| {
+                AssetDependencyEdge::new(reference, None, AssetDependencyKind::Hard)
+            }),
+        );
     }
 
     pub fn read_dependency(
@@ -134,8 +156,11 @@ impl AssetLoadContext<'_> {
         expected_cooked_kind: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
         let payload = self.read_payload(reference, expected_cooked_kind)?;
-        self.dependencies.push(reference);
-        self.dependencies.extend(payload.dependencies);
+        self.record_dependency(AssetDependencyEdge::embedded(
+            reference,
+            expected_cooked_kind,
+        ));
+        self.record_import_dependencies(payload.dependencies);
         Ok(payload.bytes)
     }
 
@@ -155,9 +180,11 @@ impl AssetLoadContext<'_> {
                 limit: MAX_DEPENDENCY_DECODE_DEPTH,
             });
         }
-        let payload = self.read_payload(reference, loader.cooked_kind())?;
-        self.dependencies.push(reference);
-        self.dependencies.extend(payload.dependencies);
+        let kind = loader.cooked_kind();
+        let payload = self.read_payload(reference, kind)?;
+        let checkpoint = self.dependencies.len();
+        self.record_dependency(AssetDependencyEdge::embedded(reference, kind));
+        self.record_import_dependencies(payload.dependencies);
         let previous = std::mem::replace(&mut self.reference, reference);
         let previous_mode = std::mem::replace(&mut self.mode, payload.mode);
         self.active_decodes.push(previous);
@@ -169,6 +196,9 @@ impl AssetLoadContext<'_> {
         self.active_decodes.pop();
         self.reference = previous;
         self.mode = previous_mode;
+        if result.is_err() {
+            self.dependencies.truncate(checkpoint);
+        }
         result
     }
 
@@ -306,15 +336,21 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         #[cfg(not(all(feature = "authoring", feature = "hot-reload", any(unix, windows))))]
         let payload = context.read_payload(reference, kind)?;
         context.mode = payload.mode;
-        context.dependencies = payload.dependencies;
+        context.record_import_dependencies(payload.dependencies);
         let value = loader
             .load(&payload.bytes, &mut context)
             .map_err(|source| context.loader_error(reference, source))?;
-        context.dependencies.sort_unstable();
-        context.dependencies.dedup();
+        normalize_edges(&mut context.dependencies);
+        let mut dependencies: Vec<_> = context
+            .dependencies
+            .iter()
+            .map(|edge| edge.target)
+            .collect();
+        dependencies.dedup();
         Ok(PreparedAsset {
             value,
-            dependencies: context.dependencies,
+            dependencies,
+            dependency_edges: context.dependencies,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             project_inputs: ProjectImportObservations {
                 root: source
@@ -417,7 +453,11 @@ impl<L: AssetLoader> ErasedLoader for L {
         let root = reference.source_id();
         if let Some(state) = states.state(handle)
             && state.load_state() == &LoadState::Loaded
-            && state.dependencies() == prepared.dependencies()
+            && world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(reference)
+                == prepared.dependency_edges()
             && previous_inputs.tracks_import(root)
             && prepared.project_inputs.tracks_import(root)
             && let Some(previous) = world
