@@ -46,6 +46,7 @@ members = [
     "crates/nara_scene",
     "crates/nara_ui",
     "crates/nara_window",
+    "crates/nara_world_3d",
 ]
 
 [workspace.package]
@@ -80,6 +81,7 @@ nara_render_data = { path = "crates/nara_render_data" }
 nara_scene = { path = "crates/nara_scene" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
+nara_world_3d = { path = "crates/nara_world_3d" }
 
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }

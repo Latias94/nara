@@ -166,7 +166,7 @@ fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
         {
             view.load = ViewLoadOp::Clear(frame.clear_color.0);
         }
-        if let ViewLoadOp::Clear(color) = view.load
+        if let Some(color) = view.load.clear_color()
             && ![color.r, color.g, color.b, color.a]
                 .into_iter()
                 .all(f32::is_finite)

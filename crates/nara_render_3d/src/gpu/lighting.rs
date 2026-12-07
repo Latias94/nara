@@ -15,7 +15,7 @@ use super::{CachedQuery, local_shadows::LocalShadowLight};
 pub(super) struct LightData {
     position_range: [f32; 4],
     pub(super) direction_outer: [f32; 4],
-    radiance: [f32; 3],
+    pub(super) radiance: [f32; 3],
     kind: u32,
     inner: f32,
     // One-based atlas tile index. Point lights use six consecutive tiles.

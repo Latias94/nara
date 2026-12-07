@@ -355,11 +355,164 @@ impl From<ViewMapping3d> for ViewMapping {
     }
 }
 
-/// Color attachment operation. A clear affects the entire target, including outside the viewport.
+/// Normalized viewport rectangle in `[0, 1]` target coordinates with top-left origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NormalizedViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for NormalizedViewport {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+impl NormalizedViewport {
+    pub const FULL: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    /// Validates a nonempty normalized rectangle within `[0, 1]`.
+    #[must_use]
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Option<Self> {
+        let valid = x.is_finite()
+            && y.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && x >= 0.0
+            && y >= 0.0
+            && width > 0.0
+            && height > 0.0
+            && x + width <= 1.0 + 1e-6
+            && y + height <= 1.0 + 1e-6;
+        valid.then_some(Self {
+            x,
+            y,
+            width: width.min(1.0 - x),
+            height: height.min(1.0 - y),
+        })
+    }
+
+    /// Horizontal split-screen slice (`index` in `0..count`, left-to-right).
+    #[must_use]
+    pub fn horizontal_split(index: u32, count: u32) -> Option<Self> {
+        if count == 0 || index >= count {
+            return None;
+        }
+        let step = 1.0 / count as f32;
+        let x = index as f32 * step;
+        let end = if index + 1 == count {
+            1.0
+        } else {
+            (index + 1) as f32 * step
+        };
+        Self::new(x, 0.0, end - x, 1.0)
+    }
+
+    /// Vertical split-screen slice (`index` in `0..count`, top-to-bottom).
+    #[must_use]
+    pub fn vertical_split(index: u32, count: u32) -> Option<Self> {
+        if count == 0 || index >= count {
+            return None;
+        }
+        let step = 1.0 / count as f32;
+        let y = index as f32 * step;
+        let end = if index + 1 == count {
+            1.0
+        } else {
+            (index + 1) as f32 * step
+        };
+        Self::new(0.0, y, 1.0, end - y)
+    }
+
+    /// Four-player split-screen quadrant (`0` = top-left, `1` = top-right, `2` = bottom-left, `3` = bottom-right).
+    #[must_use]
+    pub const fn quadrant(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            }),
+            1 => Some(Self {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            }),
+            2 => Some(Self {
+                x: 0.0,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+            }),
+            3 => Some(Self {
+                x: 0.5,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Resolves this normalized rectangle to physical pixel coordinates inside `extent`.
+    #[must_use]
+    pub fn resolve(self, extent: Extent2d) -> Option<ViewportRect> {
+        if extent.is_empty() || Self::new(self.x, self.y, self.width, self.height).is_none() {
+            return None;
+        }
+        let w = extent.width as f64;
+        let h = extent.height as f64;
+        let x0 = (f64::from(self.x) * w).round().clamp(0.0, w) as u32;
+        let y0 = (f64::from(self.y) * h).round().clamp(0.0, h) as u32;
+        let x1 = ((f64::from(self.x) + f64::from(self.width)) * w)
+            .round()
+            .clamp(0.0, w) as u32;
+        let y1 = ((f64::from(self.y) + f64::from(self.height)) * h)
+            .round()
+            .clamp(0.0, h) as u32;
+        let pw = x1.saturating_sub(x0);
+        let ph = y1.saturating_sub(y0);
+        ViewportRect::new(x0, y0, pw, ph)
+    }
+}
+
+/// Color attachment operation.
+///
+/// [`Self::Clear`] affects the entire target, including outside the viewport.
+/// [`Self::ClearViewport`] preserves pixels outside the view's viewport and clears only inside it,
+/// enabling split-screen and picture-in-picture cameras with independent clear colors and MSAA.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewLoadOp {
     Clear(Color),
+    ClearViewport(Color),
     Load,
+}
+
+impl ViewLoadOp {
+    /// Returns whether pixels outside the view's viewport must be preserved across this view.
+    #[must_use]
+    pub const fn preserves_outside(self) -> bool {
+        matches!(self, Self::Load | Self::ClearViewport(_))
+    }
+
+    /// Returns the explicit clear color for full-target or viewport-scoped clears.
+    #[must_use]
+    pub const fn clear_color(self) -> Option<Color> {
+        match self {
+            Self::Clear(color) | Self::ClearViewport(color) => Some(color),
+            Self::Load => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

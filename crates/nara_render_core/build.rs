@@ -22,6 +22,8 @@ mod build_shaders {
     pub(super) mod render2d;
     #[path = "render3d.rs"]
     pub(super) mod render3d;
+    #[path = "world3d.rs"]
+    pub(super) mod world3d;
 
     use naga::valid::Capabilities;
 
@@ -70,6 +72,7 @@ mod build_shaders {
             .iter()
             .chain(render2d::SHADERS)
             .chain(render3d::SHADERS)
+            .chain(world3d::SHADERS)
     }
 }
 

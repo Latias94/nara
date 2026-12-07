@@ -41,6 +41,8 @@ pub(super) const HIZ_PASS_ONE: u8 = 24;
 pub(super) const CULL_RECOVER: u8 = 25;
 pub(super) const DEPTH_RECOVER: u8 = 26;
 pub(super) const HIZ_HISTORY: u8 = 27;
+pub(super) const CLEAR_VIEWPORT: u8 = 28;
+pub(super) const DEPTH_COPY: u8 = 29;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -52,13 +54,24 @@ pub(super) fn plan(
     let batches = renderer.draws.view(view.id)?;
     let settings = renderer.scene.views.get(&view.id);
     let background = settings.and_then(|settings| settings.background.as_ref());
-    let load = matches!(view.load, ViewLoadOp::Load);
+    let preserves_outside = view.load.preserves_outside();
+    let seed_prior = matches!(view.load, ViewLoadOp::Load)
+        || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
     let needs_gtao = needs_gtao(batches, settings);
     let needs_decals = has_decals(renderer, batches);
     let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = !renderer.after_opaque.is_empty();
     let after_transparent = !renderer.after_transparent.is_empty();
+    let feature_needs_scene_color = renderer
+        .after_transparent
+        .iter()
+        .any(|feature| feature.needs_scene_color());
+    let feature_needs_opaque_depth = renderer
+        .after_transparent
+        .iter()
+        .any(|feature| feature.needs_opaque_depth());
+    let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
     let continues_color = scene_color_opaque || transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
@@ -90,10 +103,24 @@ pub(super) fn plan(
         && !after_opaque
         && !after_transparent
     {
-        if matches!(view.load, ViewLoadOp::Clear(_)) {
-            let scene = graph.next_version(prior_scene);
-            graph.add_pass(PassId("3d.clear"), CLEAR, &[], &[scene]);
-            graph.set_scene_color(scene);
+        match view.load {
+            ViewLoadOp::Clear(_) => {
+                let scene = graph.next_version(prior_scene);
+                graph.add_pass(PassId("3d.clear"), CLEAR, &[], &[scene]);
+                graph.set_scene_color(scene);
+            }
+            ViewLoadOp::ClearViewport(_) => {
+                let scene = graph.next_version(prior_scene);
+                let reads = seed_prior.then_some(prior_scene);
+                graph.add_pass(
+                    PassId("3d.clear_viewport"),
+                    CLEAR_VIEWPORT,
+                    reads.as_slice(),
+                    &[scene],
+                );
+                graph.set_scene_color(scene);
+            }
+            ViewLoadOp::Load => {}
         }
         if needs_final_depth {
             let depth = plan_depth(
@@ -101,10 +128,10 @@ pub(super) fn plan(
                 MsaaSamples::Off,
                 publish_depth || publish_normal,
                 publish_depth,
-                load,
+                preserves_outside,
             )?;
             if publish_normal {
-                plan_normals(graph, depth, load)?;
+                plan_normals(graph, depth, preserves_outside)?;
             }
             if keep_depth {
                 graph.set_view_depth(depth);
@@ -163,10 +190,11 @@ pub(super) fn plan(
             || needs_gtao
             || needs_decals
             || needs_vfx
+            || feature_needs_opaque_depth
             || publish_depth
             || publish_normal,
         !multisampled && publish_depth,
-        load,
+        preserves_outside,
     )?;
     if indirect {
         graph.add_pass(PassId("3d.hiz_pass_one"), HIZ_PASS_ONE, &[depth], &[]);
@@ -187,7 +215,7 @@ pub(super) fn plan(
             depth,
             needs_gtao || !resolve_final && (publish_depth || publish_normal),
             publish_depth && !resolve_final,
-            load,
+            preserves_outside,
         )?
     } else {
         depth
@@ -210,17 +238,20 @@ pub(super) fn plan(
             "3d.msaa_color",
             msaa::color_descriptor(extent, graph.format()),
         );
-        if load {
+        if seed_prior {
             graph.add_pass(PassId("3d.msaa_seed"), MSAA_SEED, &[prior_scene], &[color]);
             (graph.next_version(color), Some(color))
         } else {
             (color, None)
         }
     } else {
-        (graph.next_version(prior_scene), load.then_some(prior_scene))
+        (
+            graph.next_version(prior_scene),
+            seed_prior.then_some(prior_scene),
+        )
     };
 
-    let scene_color_copy = (batches.uses_scene_color && continues_color).then(|| {
+    let scene_color_copy = (wants_scene_color && continues_color).then(|| {
         graph.transient(
             "3d.scene_color_copy",
             PooledTextureDescriptor::target(extent, graph.format()),
@@ -340,7 +371,7 @@ pub(super) fn plan(
     }
     if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
         let has_draws = !batches.outlines.is_empty();
-        let replace = load
+        let replace = preserves_outside
             && background.is_some_and(super::Background::is_opaque)
             && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
         if has_draws || replace {
@@ -381,6 +412,28 @@ pub(super) fn plan(
     if after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before
         // granting writable depth to features.
+        let feature_depth = feature_needs_opaque_depth.then(|| {
+            let snapshot = graph.transient(
+                "3d.feature_opaque_depth",
+                depth_descriptor(extent, MsaaSamples::Off, true),
+            );
+            if multisampled {
+                graph.add_pass(
+                    PassId("3d.feature_depth_resolve"),
+                    DEPTH_RESOLVE,
+                    &[raster_depth],
+                    &[snapshot],
+                );
+            } else {
+                graph.add_pass(
+                    PassId("3d.feature_depth_copy"),
+                    DEPTH_COPY,
+                    &[raster_depth],
+                    &[snapshot],
+                );
+            }
+            snapshot
+        });
         let color = graph.next_version(mesh_color);
         scene_color = if multisampled {
             graph.next_version(prior_scene)
@@ -397,10 +450,20 @@ pub(super) fn plan(
             },
             next_depth,
         ];
+        let mut after_reads = [raster_depth, mesh_color, raster_depth, raster_depth];
+        let mut after_read_count = 2;
+        if feature_needs_scene_color && let Some(copy) = scene_color_copy {
+            after_reads[after_read_count] = copy;
+            after_read_count += 1;
+        }
+        if let Some(depth_copy) = feature_depth {
+            after_reads[after_read_count] = depth_copy;
+            after_read_count += 1;
+        }
         graph.add_pass(
             PassId("3d.after_transparent"),
             AFTER_TRANSPARENT,
-            &[raster_depth, mesh_color],
+            &after_reads[..after_read_count],
             &writes[..2 + usize::from(multisampled)],
         );
         raster_depth = next_depth;
@@ -413,7 +476,7 @@ pub(super) fn plan(
             raster_depth,
             publish_depth || publish_normal,
             publish_depth,
-            load,
+            preserves_outside,
         )?
     } else if multisampled {
         resolved_depth
@@ -421,7 +484,7 @@ pub(super) fn plan(
         raster_depth
     };
     if publish_normal {
-        plan_normals(graph, final_depth, load)?;
+        plan_normals(graph, final_depth, preserves_outside)?;
     }
     if keep_depth {
         graph.set_view_depth(final_depth);
@@ -620,6 +683,11 @@ const fn depth_descriptor(
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
     if sampled {
         usage = usage.union(wgpu::TextureUsages::TEXTURE_BINDING);
+        if matches!(samples, MsaaSamples::Off) {
+            usage = usage
+                .union(wgpu::TextureUsages::COPY_SRC)
+                .union(wgpu::TextureUsages::COPY_DST);
+        }
     }
     PooledTextureDescriptor {
         usage,

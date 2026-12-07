@@ -265,7 +265,10 @@ fn declare_views(
         };
         if let Some(pass) = passes.view_renderer(view.dimension()) {
             pass.plan(&mut view_graph, view)?;
-        } else if matches!(view.load, ViewLoadOp::Clear(_)) {
+        } else if matches!(
+            view.load,
+            ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
+        ) {
             view_graph.clear();
         }
         if view_graph.replaced_scene {

@@ -27,7 +27,7 @@ share exact component identities without linking `wgpu` or `winit`; `headless` e
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
 `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 25 member crates under `crates/`.
+The root facade exposes `DefaultPlugins` and `prelude` alongside 26 member crates under `crates/`.
 The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).

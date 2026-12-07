@@ -502,10 +502,12 @@ fn validate_views(views: &[ExtractedView]) -> Result<(), RenderFramePacketError>
     }) {
         return Err(RenderFramePacketError::UnorderedViews);
     }
-    if views
-        .first()
-        .is_some_and(|first| !matches!(first.load, ViewLoadOp::Clear(_)))
-    {
+    if views.first().is_some_and(|first| {
+        !matches!(
+            first.load,
+            ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
+        )
+    }) {
         return Err(RenderFramePacketError::UninitializedTarget);
     }
     Ok(())

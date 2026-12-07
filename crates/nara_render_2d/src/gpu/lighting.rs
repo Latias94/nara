@@ -184,7 +184,7 @@ impl LightPass2d {
         }
         let load = match view.load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
-            ViewLoadOp::Load => wgpu::LoadOp::Load,
+            ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
         };
         pipelines.composite(
             context,

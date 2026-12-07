@@ -1,5 +1,6 @@
 @group(0) @binding(0) var prior_color: texture_2d<f32>;
 @group(0) @binding(1) var multisampled_depth: texture_depth_multisampled_2d;
+@group(0) @binding(2) var<uniform> clear_color_uniform: vec4f;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -10,6 +11,11 @@ fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f 
 @fragment
 fn fs_color(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return textureLoad(prior_color, vec2i(position.xy), 0);
+}
+
+@fragment
+fn fs_clear_color() -> @location(0) vec4f {
+    return clear_color_uniform;
 }
 
 @fragment

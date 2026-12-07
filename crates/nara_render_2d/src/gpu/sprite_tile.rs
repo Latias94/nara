@@ -459,7 +459,7 @@ impl RenderViewPass for SpriteTilePass {
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         let previous = graph.scene_color();
         let color = graph.next_version(previous);
-        let load = matches!(view.load, ViewLoadOp::Load);
+        let load = view.load.preserves_outside();
         let lighting = &self.view_lighting[graph.view_index()];
         self.stage_custom_pipelines(graph, lighting);
         if lighting.snapshot.is_some() {
@@ -1112,7 +1112,7 @@ fn draw_run(
         "nara_sprite_tile",
         match load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
-            ViewLoadOp::Load => wgpu::LoadOp::Load,
+            ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
         },
     );
     let ViewportRect {

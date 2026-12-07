@@ -341,6 +341,48 @@ impl Scene {
         fog.with_exposure(settings.exposure)
     }
 
+    pub(super) fn feature_lighting(&self, id: RenderViewId) -> crate::RenderFeature3dLighting {
+        let settings = self.views.get(&id);
+        let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.layers);
+        let lights = self.lighting(layers);
+        let (sun_direction, sun_radiance) = if lights.directional_count > 0 {
+            let sun = &lights.data[0];
+            (
+                Vec3::new(
+                    sun.direction_outer[0],
+                    sun.direction_outer[1],
+                    sun.direction_outer[2],
+                )
+                .normalize_or(Vec3::new(0.35, -0.85, -0.40).normalize()),
+                Vec3::from_array(sun.radiance),
+            )
+        } else {
+            (Vec3::new(0.35, -0.85, -0.40).normalize(), Vec3::ZERO)
+        };
+        let (sky_horizon, sky_zenith) = settings.and_then(|view| view.background.as_ref()).map_or(
+            (Vec3::ZERO, Vec3::ZERO),
+            |sky| {
+                if let Some(procedural) = sky.procedural {
+                    let h = sky_color(procedural.horizon);
+                    let z = sky_color(procedural.zenith);
+                    (Vec3::new(h[0], h[1], h[2]), Vec3::new(z[0], z[1], z[2]))
+                } else {
+                    let c = sky_color(sky.color);
+                    let rgb = Vec3::new(c[0], c[1], c[2]);
+                    (rgb, rgb)
+                }
+            },
+        );
+        crate::RenderFeature3dLighting {
+            sun_direction,
+            sun_radiance,
+            ambient_color: lights.ambient,
+            sky_horizon,
+            sky_zenith,
+            fog: settings.and_then(|view| view.fog),
+        }
+    }
+
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
         let settings = self.views.get(&view.id);
         let lights = self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.layers));

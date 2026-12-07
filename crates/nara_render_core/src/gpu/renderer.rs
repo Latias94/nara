@@ -637,7 +637,9 @@ impl Renderer {
                     FrameNode::Clear(view) => {
                         let view = view.map(|index| views[index]);
                         let clear = match view.map(|view| view.load) {
-                            Some(ViewLoadOp::Clear(clear)) => clear,
+                            Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => {
+                                clear
+                            }
                             _ => frame.clear,
                         };
                         context.set_node(pass.write(0)?.target, view, None, None);

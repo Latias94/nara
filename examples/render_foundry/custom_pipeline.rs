@@ -599,7 +599,9 @@ impl RenderViewPass for ToonCustomPipeline {
             });
 
         let color_load = match view.load {
-            ViewLoadOp::Clear(c) => wgpu::LoadOp::Clear(premultiplied_clear_color(c)),
+            ViewLoadOp::Clear(c) | ViewLoadOp::ClearViewport(c) => {
+                wgpu::LoadOp::Clear(premultiplied_clear_color(c))
+            }
             ViewLoadOp::Load => wgpu::LoadOp::Clear(wgpu::Color {
                 r: 0.025,
                 g: 0.042,

@@ -661,6 +661,40 @@ impl RenderViewPass for Gpu3dPass {
             );
             return Ok(());
         }
+        if step == schedule::CLEAR_VIEWPORT {
+            let Some(color) = view.load.clear_color() else {
+                return Ok(());
+            };
+            self.device_data(context.gpu_context());
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let preserve_outside = pass.read(0).is_ok();
+            return gpu
+                .msaa
+                .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                .clear_viewport_color(
+                    context,
+                    pass.write(0)?.target,
+                    view.viewport,
+                    color,
+                    preserve_outside,
+                    self.frame,
+                );
+        }
+        if step == schedule::DEPTH_COPY {
+            let source = pass.read(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+            let target = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+            let extent = pass.read(0)?.target.extent;
+            context.encoder.copy_texture_to_texture(
+                source.as_image_copy(),
+                target.as_image_copy(),
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
         if !self.selected_for_target {
             self.prewarm_startup(context.gpu_context())?;
             self.device_data(context.gpu_context());
@@ -682,11 +716,19 @@ impl RenderViewPass for Gpu3dPass {
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
         let after_transparent = !self.after_transparent.is_empty();
+        let feature_needs_scene_color = self
+            .after_transparent
+            .iter()
+            .any(|feature| feature.needs_scene_color());
+        let feature_needs_opaque_depth = self
+            .after_transparent
+            .iter()
+            .any(|feature| feature.needs_opaque_depth());
+        let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
         let continues_color =
             !batches.scene_color_opaque().is_empty() || transparent || after_transparent;
         if step == schedule::DECALS {
-            let resolve = (samples == MsaaSamples::X4
-                && (!continues_color || batches.uses_scene_color))
+            let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
                 .then(|| pass.write(1))
                 .transpose()?
                 .map(|output| output.target);
@@ -718,22 +760,51 @@ impl RenderViewPass for Gpu3dPass {
             return Ok(());
         }
 
+        let attachment_extent = context
+            .frame
+            .world_canvas()
+            .map_or(context.frame.target().extent(), |canvas| canvas.extent());
+        let inv = nara_core::Vec2::new(
+            attachment_extent.width as f32,
+            attachment_extent.height as f32,
+        )
+        .recip();
+        let vp_origin = nara_core::Vec2::new(
+            view.viewport.physical_x as f32,
+            view.viewport.physical_y as f32,
+        );
+        let vp_size = nara_core::Vec2::new(
+            view.viewport.physical_width as f32,
+            view.viewport.physical_height as f32,
+        );
+        let bounds_min = (vp_origin + 0.5) * inv;
+        let bounds_max = (vp_origin + vp_size - 0.5) * inv;
+        let scene_color_bounds =
+            nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
+        let feature_lighting = self.scene.feature_lighting(view.id);
         let background = settings.and_then(|view| view.background.as_ref());
-        let feature_view = |format| RenderFeature3dView {
+        let feature_view = |format, opaque_scene_color, opaque_depth| RenderFeature3dView {
             view,
             view_proj: batches.camera.mapping.world_to_clip_matrix(),
             inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
             camera_position: batches.camera.position(settings),
             viewport: view.viewport,
+            attachment_extent,
+            scene_color_bounds,
             color_format: format,
             depth_format: DEPTH_FORMAT,
             sample_count: samples.count(),
+            opaque_scene_color,
+            opaque_depth,
+            lighting: feature_lighting,
         };
         if step == schedule::AFTER_TRANSPARENT {
             return raster::record_after_transparent(
                 context,
                 pass,
                 samples,
+                feature_needs_scene_color,
+                feature_needs_opaque_depth,
                 feature_view,
                 &mut self.after_transparent,
             );
@@ -893,6 +964,14 @@ impl RenderViewPass for Gpu3dPass {
             ))
         .then(|| self.driven.indirect(context, view.id))
         .transpose()?;
+        let seed_prior = matches!(view.load, ViewLoadOp::Load)
+            || (matches!(view.load, ViewLoadOp::ClearViewport(_))
+                && context
+                    .frame
+                    .views()
+                    .iter()
+                    .position(|candidate| candidate.id == view.id)
+                    .is_some_and(|index| index > 0));
         let record = ViewRecord {
             indirect,
             pool: self.driven.cull_limits().map(|_| &self.driven.pool),
@@ -906,6 +985,8 @@ impl RenderViewPass for Gpu3dPass {
             decals,
             transparent,
             after_transparent,
+            feature_needs_scene_color,
+            seed_prior,
             frame: self.frame,
         };
         match step {
@@ -1239,12 +1320,16 @@ struct ViewRecord<'a> {
     decals: bool,
     transparent: bool,
     after_transparent: bool,
+    feature_needs_scene_color: bool,
+    seed_prior: bool,
     frame: u64,
 }
 
 fn color_load(load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
     match load {
-        ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
+        ViewLoadOp::Clear(color) | ViewLoadOp::ClearViewport(color) => {
+            wgpu::LoadOp::Clear(premultiplied_clear_color(color))
+        }
         ViewLoadOp::Load => wgpu::LoadOp::Load,
     }
 }

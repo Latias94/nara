@@ -66,8 +66,8 @@ pub use target::{
 pub use time::CapturedRenderTime;
 #[cfg(feature = "runtime")]
 pub use view::{
-    ExtractedView, ExtractedViews, ViewDimension, ViewLoadOp, ViewMapping, ViewMapping2d,
-    ViewMapping3d, viewport_clip_to_physical, viewport_physical_to_clip,
+    ExtractedView, ExtractedViews, NormalizedViewport, ViewDimension, ViewLoadOp, ViewMapping,
+    ViewMapping2d, ViewMapping3d, viewport_clip_to_physical, viewport_physical_to_clip,
 };
 pub use view_id::RenderViewId;
 #[cfg(feature = "runtime")]

@@ -1,9 +1,11 @@
-use nara_core::{Mat4, Vec3};
+use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, ViewportRect,
+    Extent2d, ExtractedView, RenderFramePacket, ViewportRect,
     gpu::{RenderPassContext, WgpuRenderError},
 };
+
+use crate::Fog3d;
 
 /// An insertion point for draws that can update scene color and reverse-Z depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,36 @@ pub enum RenderFeature3dStage {
     AfterTransparent,
 }
 
+/// Primary lighting and atmosphere summary for custom 3D render features.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderFeature3dLighting {
+    /// World-space unit direction of light travel from the dominant directional light.
+    pub sun_direction: Vec3,
+    /// Linear HDR sun radiance (`color * intensity`); zero when no directional light is active.
+    pub sun_radiance: Vec3,
+    /// Linear ambient illumination for the active camera layers.
+    pub ambient_color: Vec3,
+    /// Linear sky horizon color for reflection/atmosphere fallback.
+    pub sky_horizon: Vec3,
+    /// Linear sky zenith color for reflection/atmosphere fallback.
+    pub sky_zenith: Vec3,
+    /// Optional fog profile authored on the active camera.
+    pub fog: Option<Fog3d>,
+}
+
+impl Default for RenderFeature3dLighting {
+    fn default() -> Self {
+        Self {
+            sun_direction: Vec3::new(0.35, -0.85, -0.40).normalize(),
+            sun_radiance: Vec3::ZERO,
+            ambient_color: Vec3::ZERO,
+            sky_horizon: Vec3::ZERO,
+            sky_zenith: Vec3::ZERO,
+            fog: None,
+        }
+    }
+}
+
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderFeature3dView<'a> {
@@ -27,11 +59,24 @@ pub struct RenderFeature3dView<'a> {
     /// uses its near-plane center.
     pub camera_position: Vec3,
     pub viewport: ViewportRect,
+    /// Full physical dimensions of the color/depth attachments owning `viewport`.
+    pub attachment_extent: Extent2d,
+    /// Normalized `[min_u, min_v, max_u, max_v]` inset by half a texel for safe `opaque_scene_color`
+    /// and `opaque_depth` sampling without bleeding across split-screen viewports.
+    pub scene_color_bounds: Vec4,
     /// Linear HDR scene color (`Rgba16Float`), even on targets with post-processing disabled.
     pub color_format: wgpu::TextureFormat,
     /// `Depth32Float`, cleared to zero. Use `Greater` or `GreaterEqual` for reverse-Z tests.
     pub depth_format: wgpu::TextureFormat,
     pub sample_count: u32,
+    /// Single-sample opaque HDR scene color copy when an `AfterTransparent` feature requests
+    /// [`RenderFeature3d::needs_scene_color`].
+    pub opaque_scene_color: Option<&'a wgpu::TextureView>,
+    /// Single-sample reverse-Z opaque depth copy (including `AfterOpaque` features) when an
+    /// `AfterTransparent` feature requests [`RenderFeature3d::needs_opaque_depth`].
+    pub opaque_depth: Option<&'a wgpu::TextureView>,
+    /// Dominant sun, ambient, sky, and fog context for the active view.
+    pub lighting: RenderFeature3dLighting,
 }
 
 /// GPU services available before beginning the active raster pass.
@@ -79,6 +124,17 @@ impl RenderFeature3dPrepare<'_, '_> {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// Requests a single-sample opaque scene color snapshot for `AfterTransparent` features.
+    fn needs_scene_color(&self) -> bool {
+        false
+    }
+
+    /// Requests a single-sample reverse-Z opaque depth snapshot (including `AfterOpaque` draws)
+    /// for `AfterTransparent` features.
+    fn needs_opaque_depth(&self) -> bool {
+        false
+    }
+
     /// Captures ECS data for the target being prepared before GPU command recording.
     fn extract(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 

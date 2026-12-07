@@ -235,7 +235,7 @@ fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::
                     cache: None,
                 });
             let load = match view.load {
-                ViewLoadOp::Load => wgpu::LoadOp::Load,
+                ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
                 ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             };
             let (x, y) = (
