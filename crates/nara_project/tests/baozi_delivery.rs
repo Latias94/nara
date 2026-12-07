@@ -177,6 +177,8 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
         .unwrap();
     register_model_asset_loaders(&mut app).unwrap();
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    app.register_asset_loader(PropertyAnimationLoader).unwrap();
     app.set_asset_source(source.clone()).unwrap();
     let instance = switch_scene_sync(app.world_mut().unwrap(), scene.source_id()).unwrap();
     let authored = ROOT.parse().unwrap();

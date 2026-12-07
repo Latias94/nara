@@ -12,8 +12,9 @@ use bevy_ecs::{
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetLoadContext, AssetLoadSet, AssetLoader,
-    AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetEvents,
+    AssetLoadContext, AssetLoadSet, AssetLoader, AssetSlotRevision, Assets, Handle, NpakEntryKind,
+    RuntimeAssetMode,
 };
 
 use super::{
@@ -49,13 +50,21 @@ impl AssetLoader for DataTableAssetLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
-        match context.mode() {
-            RuntimeAssetMode::Cooked => Ok(DataTableAsset::from_cooked(bytes)?),
+        let table = match context.mode() {
+            RuntimeAssetMode::Cooked => DataTableAsset::from_cooked(bytes)?,
             #[cfg(feature = "authoring")]
-            RuntimeAssetMode::Source => Ok(super::DataTableSource::from_bytes(bytes)?.into_table()),
+            RuntimeAssetMode::Source => super::DataTableSource::from_bytes(bytes)?.into_table(),
             #[cfg(not(feature = "authoring"))]
-            RuntimeAssetMode::Source => Err(DataTableAssetLoaderError::SourceDisabled),
+            RuntimeAssetMode::Source => return Err(DataTableAssetLoaderError::SourceDisabled),
+        };
+        for &dependency in table.asset_dependencies() {
+            context.record_dependency(AssetDependencyEdge::new(
+                dependency,
+                None,
+                AssetDependencyKind::Weak,
+            ));
         }
+        Ok(table)
     }
 }
 

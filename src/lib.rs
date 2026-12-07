@@ -177,21 +177,24 @@ pub mod prelude {
         AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor,
     };
     pub use nara_asset::{
-        Asset, AssetAppExt, AssetHandleId, AssetServer, Assets, Handle, RuntimeAssetSource,
+        Asset, AssetAppExt, AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind,
+        AssetHandleId, AssetLease, AssetServer, Assets, Handle, RuntimeAssetSource,
         load_asset_sync,
     };
     #[cfg(feature = "audio")]
     pub use nara_audio::{
         AttenuationModel, AudioAttenuation, AudioBusId, AudioClip, AudioClipBank, AudioClipSource,
-        AudioClockMode, AudioCone3d, AudioFinished, AudioListener, AudioListener3d, AudioMixer,
-        AudioOcclusion, AudioPlayback, AudioPlayer, AudioStream, AudioStreamPlayback,
-        AudioStreamPlayer, AudioStreamSettings, BusDucking, OneShotOptions, SpatialAudio,
-        SpatialAudio3d, StreamPlayback, builtin_audio_schemas,
+        AudioClockMode, AudioCone3d, AudioFinished, AudioListener, AudioListener3d, AudioMixAsset,
+        AudioMixer, AudioOcclusion, AudioPlayback, AudioPlayer, AudioSendId, AudioStream,
+        AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings, BusDucking, BusEffectConfig,
+        LookaheadLimiterSettings, OneShotOptions, ReverbSendConfig, SpatialAudio, SpatialAudio3d,
+        StreamPlayback, builtin_audio_schemas,
     };
     #[cfg(feature = "scene-3d")]
-    pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d};
+    pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d, spline::Spline3d};
     pub use nara_core::{
         AssetId, Color, DeterministicRng, RenderLayerMask, Stopwatch, Timer, TimerMode, Vec2, Vec3,
+        spline::Spline2d,
     };
     pub use nara_ecs::{
         Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
@@ -362,9 +365,10 @@ pub mod prelude {
         PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
         RegisterSceneComponent, SceneAsset, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
         SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-        SceneRegistry, instantiate_prefab_asset_sync, instantiate_prefab_sync,
-        instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
-        switch_scene_sync,
+        SceneRegistry, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
+        SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+        instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+        instantiate_scene_sync, switch_scene_asset_sync, switch_scene_sync,
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
@@ -374,6 +378,11 @@ pub mod prelude {
             graph::{AnimationEvent, AnimationGraph, AnimationGraphPlayer, RootMotion3d},
         },
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
+        loc::{LocaleChanged, LocaleId, Localization, LocalizationCatalog, LocalizationPlugin},
+        table::{
+            DataTableAsset, DataTablePlugin, DataTableRegistry, DataTableReloaded, TableKey,
+            TableRow, TypedDataTable,
+        },
     };
     #[cfg(all(
         feature = "runtime-ui",

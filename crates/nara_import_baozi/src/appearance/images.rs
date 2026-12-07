@@ -232,12 +232,13 @@ impl ImageVariants<'_> {
                 std::mem::take(&mut pixels)
             };
             let asset = profile.bake(extent, pixels)?;
-            products.push(ImportedProduct::new(
-                reference,
-                NpakEntryKind::Image,
-                asset.encode_cooked()?,
-                Vec::new(),
-            ));
+            let cooked = asset.encode_cooked()?;
+            let compression =
+                ImageAsset::inspect_cooked(&cooked)?.recommended_product_compression();
+            products.push(
+                ImportedProduct::new(reference, NpakEntryKind::Image, cooked, Vec::new())
+                    .with_compression(compression),
+            );
         }
         Ok(())
     }

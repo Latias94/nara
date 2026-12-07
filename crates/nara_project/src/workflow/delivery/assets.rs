@@ -632,11 +632,25 @@ impl Cooker {
                     .shaders
                     .insert(reference, shader.compiled().into());
             }
-            NpakEntryKind::LocalizationCatalog
-            | NpakEntryKind::DataTable
-            | NpakEntryKind::Timeline
-            | NpakEntryKind::Mesh2d
-            | NpakEntryKind::AudioMix => {
+            NpakEntryKind::LocalizationCatalog => {
+                nara_scene::loc::LocalizationCatalog::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::DataTable => {
+                let table = nara_scene::table::DataTableAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                for &target in table.asset_dependencies() {
+                    if target == reference {
+                        return Err(asset.error(format!("product {reference} links to itself")));
+                    }
+                    dependencies.push(target);
+                }
+            }
+            NpakEntryKind::AudioMix => {
+                nara_audio::AudioMixAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Timeline | NpakEntryKind::Mesh2d => {
                 return Err(asset.error(format!(
                     "product kind '{kind}' does not yet have a delivery validator"
                 )));

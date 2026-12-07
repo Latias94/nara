@@ -57,6 +57,9 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     nara_ui::authoring::register_fret_importers(&mut importers)?;
     nara_nav::bake::register_nav_importers(&mut importers)?;
     register_audio_importer(&mut importers)?;
+    nara_audio::register_audio_mix_importer(&mut importers)?;
+    nara_scene::loc::register_localization_importer(&mut importers)?;
+    nara_scene::table::register_data_table_importer(&mut importers)?;
     register(
         &mut importers,
         FONT_IMPORTER,

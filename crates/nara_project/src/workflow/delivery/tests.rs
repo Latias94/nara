@@ -2543,3 +2543,186 @@ template Hud {
         assert!(message.contains("Ogg Vorbis"), "{message}");
     }
 }
+
+#[test]
+fn wave6_loc_table_audiomix_and_nimg_v2_cook_and_pack_end_to_end() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
+    };
+    use nara_audio::{AudioMixAsset, AudioPlugin};
+    use nara_scene::{
+        loc::{LocaleId, LocalizationCatalog, LocalizationPlugin},
+        table::{DataTableAsset, DataTablePlugin, TableKey},
+    };
+
+    const LOC_ID: &str = "0193a100-6666-7000-8000-000000000001";
+    const TABLE_ID: &str = "0193a100-6666-7000-8000-000000000002";
+    const MIX_ID: &str = "0193a100-6666-7000-8000-000000000003";
+    const ICON_ID: &str = "0193a100-6666-7000-8000-000000000004";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+
+    fs::write(
+        assets.join("icon.png"),
+        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("icon.png.meta"),
+        format!(r#"AssetMeta(id: "{ICON_ID}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("en.loc.ron"),
+        r#"(
+    version: 1,
+    locale: "en-US",
+    fallbacks: [],
+    entries: {
+        "ui.hello": Text("Hello, {name}!"),
+    },
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("en.loc.ron.meta"),
+        format!(r#"AssetMeta(id: "{LOC_ID}", importer: "nara.localization", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("items.table.ron"),
+        format!(
+            r#"(
+    version: 1,
+    table_id: "items",
+    primary_key: "id",
+    columns: [
+        (name: "id", kind: String),
+        (name: "icon", kind: AssetRef, required: true),
+    ],
+    rows: [
+        {{
+            "id": String("cell"),
+            "icon": AssetRef("{ICON_ID}"),
+        }},
+    ],
+)"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("items.table.ron.meta"),
+        format!(r#"AssetMeta(id: "{TABLE_ID}", importer: "nara.data-table", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("main.audiomix.ron"),
+        r#"AudioMixSource(
+    version: 1,
+    master_volume: 1.0,
+    master_limiter: Some((
+        ceiling_db: -0.5,
+        lookahead_ms: 5.0,
+        attack_ms: 2.0,
+        release_ms: 60.0,
+        enabled: true,
+    )),
+    master_effects: [],
+    sends: [
+        (name: "room", config: (feedback: 0.5, damping: 0.4, stereo_width: 1.0, pre_filter_hz: None, gain: 0.8)),
+    ],
+    buses: [
+        (name: "sfx", volume: 0.9, effects: [], send_levels: {"room": 0.25}, ducking: None),
+    ],
+    snapshots: {},
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("main.audiomix.ron.meta"),
+        format!(r#"AssetMeta(id: "{MIX_ID}", importer: "nara.audio-mix", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = \"Wave6Delivery\"\nversion = \"0.1.0\"\n[delivery]\nscenes = []\nassets = [\"{LOC_ID}\", \"{TABLE_ID}\", \"{MIX_ID}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    // Table pulls icon.png into the cooked archive automatically.
+    assert_eq!(report.assets, 4);
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let icon_bytes = archive
+        .read_kind(ICON_ID.parse().unwrap(), NpakEntryKind::Image)
+        .unwrap();
+    assert_eq!(&icon_bytes[..6], b"NIMG\x02\x00");
+
+    let loc_bytes = archive
+        .read_kind(LOC_ID.parse().unwrap(), NpakEntryKind::LocalizationCatalog)
+        .unwrap();
+    assert_eq!(&loc_bytes[..6], b"NLOC\x01\x00");
+    let loc = LocalizationCatalog::from_cooked(&loc_bytes).unwrap();
+    assert_eq!(loc.locale(), &LocaleId::parse("en-US").unwrap());
+
+    let mix_bytes = archive
+        .read_kind(MIX_ID.parse().unwrap(), NpakEntryKind::AudioMix)
+        .unwrap();
+    assert_eq!(&mix_bytes[..6], b"NAMX\x01\x00");
+    AudioMixAsset::from_cooked(&mix_bytes).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        LocalizationPlugin,
+        DataTablePlugin,
+        AudioPlugin::mock(),
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(archive.into()))
+        .unwrap();
+    let table_handle =
+        load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), TABLE_ID.parse().unwrap())
+            .unwrap();
+    let loc_handle =
+        load_asset_sync::<LocalizationCatalog>(app.world_mut().unwrap(), LOC_ID.parse().unwrap())
+            .unwrap();
+    let mix_handle =
+        load_asset_sync::<AudioMixAsset>(app.world_mut().unwrap(), MIX_ID.parse().unwrap())
+            .unwrap();
+    assert!(
+        app.world()
+            .resource::<Assets<LocalizationCatalog>>()
+            .get(loc_handle)
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .resource::<Assets<AudioMixAsset>>()
+            .get(mix_handle)
+            .is_some()
+    );
+    let table = app
+        .world()
+        .resource::<Assets<DataTableAsset>>()
+        .get(table_handle)
+        .unwrap();
+    assert!(table.get(&TableKey::String("cell".into())).is_some());
+    let deps = app
+        .world()
+        .resource::<AssetStates>()
+        .state(table_handle.id())
+        .unwrap()
+        .dependencies();
+    assert_eq!(deps, &[AssetProductRef::primary(ICON_ID.parse().unwrap())]);
+}

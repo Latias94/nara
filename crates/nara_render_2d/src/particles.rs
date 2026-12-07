@@ -642,9 +642,9 @@ fn retry_deferred_particle_images(
             states.state(handle.id()).map(|state| state.load_state())
             && images.get(handle).is_none()
             && checked.insert(handle)
-            && source.backend().read_resident(*missing, None).is_ok()
+            && source.backend().is_resident(*missing, None)
         {
-            // The typed queue reuses the reserved slot. The resident read never starts a fetch.
+            // The typed queue reuses the reserved slot. The resident probe never starts a fetch.
             let _ = server.load_product::<ImageAsset>(reference);
         }
     }
