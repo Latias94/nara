@@ -15,7 +15,7 @@ use nara_ecs::{
         component::RequiredComponentsError,
         error::FallbackErrorHandler,
         message::{Message, MessageRegistry, message_update_system},
-        observer::{IntoObserver, Observer},
+        observer::Observer,
         schedule::{InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, Schedules},
         system::ScheduleSystem,
         world::FromWorld,
@@ -38,7 +38,7 @@ mod states;
 pub mod tasks;
 mod time;
 
-pub use execution::{ExecutionProfile, ExecutionProfileError};
+pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use plugin::{
     AddPluginsError, Plugin, PluginCategory, PluginCommitError, PluginDeclaration,
     PluginDefinition, PluginDefinitionId, PluginDomainError, PluginDomainErrorError, PluginError,
@@ -50,8 +50,8 @@ pub use runtime::{
     RuntimeCandidateRetirementState, RuntimeCloseCause, RuntimeCloseContext,
     RuntimeCloseErrorDisposition, RuntimeCloseEvidence, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseParticipantPhase,
-    RuntimeClosePendingParticipant, RuntimeClosePolicy, RuntimeCloseProgress, RuntimeControl,
-    RuntimeControlFailure, RuntimeControlRejection, RuntimeControlRequestResult,
+    RuntimeClosePendingParticipant, RuntimeClosePolicy, RuntimeCloseProgress, RuntimeCommandsExt,
+    RuntimeControl, RuntimeControlFailure, RuntimeControlRejection, RuntimeControlRequestResult,
     RuntimeControlStatus, RuntimeControlTicket, RuntimeDriveError, RuntimeDriveOutcome,
     RuntimeDriverScope, RuntimeFault, RuntimeFaultDetail, RuntimeFaultDetailError,
     RuntimeFaultKind, RuntimeFaultReporter, RuntimeFrameKind, RuntimeGeneration, RuntimeInstance,
@@ -179,6 +179,8 @@ pub enum FixedUpdateSet {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScheduleGraphError {
+    #[error("required schedule {schedule:?} is missing")]
+    Missing { schedule: InternedScheduleLabel },
     #[error("schedule {schedule:?} failed to build: {message}")]
     BuildFailed {
         schedule: InternedScheduleLabel,
@@ -369,9 +371,13 @@ impl App {
         world.insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
 
         let mut schedules = Schedules::new();
+        let mut schedule_execution = HashMap::new();
         for label in built_in_schedules() {
             let mut schedule = Schedule::new(label);
-            ExecutionProfile::Serial.configure_executor(&mut schedule);
+            let execution = execution::ScheduleExecution::new(reporter.clone());
+            execution.protect_lifecycle();
+            ExecutionProfile::Serial.configure_executor(&mut schedule, execution.clone());
+            schedule_execution.insert(label, execution);
             schedules.insert(schedule);
         }
         schedules.configure_sets(
@@ -395,7 +401,7 @@ impl App {
         Self {
             close: runtime::Close::default(),
             plugins: Vec::new(),
-            schedule_execution: HashMap::new(),
+            schedule_execution,
             message_types: HashSet::new(),
             state_drivers: Vec::new(),
             validators: Vec::new(),
@@ -484,6 +490,20 @@ impl App {
 
     pub fn world_mut(&mut self) -> Result<&mut World, PluginError> {
         self.check_open()?;
+        let labels: Vec<_> = self
+            .world
+            .get_resource::<Schedules>()
+            .into_iter()
+            .flat_map(|schedules| {
+                schedules
+                    .iter()
+                    .filter(|(_, schedule)| schedule.is_changed())
+                    .map(|(_, schedule)| schedule.label())
+            })
+            .collect();
+        for label in labels {
+            self.prepare_schedule(label);
+        }
         Ok(&mut self.world)
     }
 
@@ -549,7 +569,6 @@ impl App {
         self.check_configuration()?;
         let label = schedule.intern();
         self.schedules_mut().add_systems(label, systems);
-        self.prepare_schedule(label);
         Ok(self)
     }
 
@@ -561,16 +580,16 @@ impl App {
         self.check_configuration()?;
         let label = schedule.intern();
         self.schedules_mut().configure_sets(label, sets);
-        self.prepare_schedule(label);
         Ok(self)
     }
 
     pub fn add_observer<M>(
         &mut self,
-        observer: impl IntoObserver<M>,
+        observer: impl IntoAppObserver<M>,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.observers.push(observer.into_observer());
+        self.observers
+            .push(observer.into_app_observer(self.reporter.clone()));
         Ok(self)
     }
 
@@ -626,7 +645,7 @@ impl App {
     }
 
     fn prepare_schedule(&mut self, label: InternedScheduleLabel) {
-        let lifecycle = self.is_state_schedule(label);
+        let lifecycle = is_built_in_schedule(label) || self.is_state_schedule(label);
         let execution = self
             .schedule_execution
             .entry(label)
@@ -638,6 +657,13 @@ impl App {
             && let Some(schedule) = schedules.get_mut(label)
         {
             execution.prepare(schedule);
+            if lifecycle {
+                self.execution_profile
+                    .configure_executor(schedule, execution.clone());
+                if let Some(&apply) = self.final_deferred.get(&label) {
+                    schedule.set_apply_final_deferred(apply);
+                }
+            }
         }
     }
 
@@ -782,6 +808,8 @@ impl App {
             result?;
         }
         self.execution_profile.validate()?;
+        self.world
+            .insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
         let _scope = self.reporter.scope();
         for stage in [CoreStage::FixedUpdate, CoreStage::Cleanup] {
             if !self
@@ -802,6 +830,7 @@ impl App {
             self.prepare_schedule(label);
             let managed = is_built_in_schedule(label) || self.is_state_schedule(label);
             let profile = self.execution_profile;
+            let execution = self.schedule_execution[&label].clone();
             let apply_deferred = if label == CoreStage::FixedUpdate.intern()
                 || label == CoreStage::Cleanup.intern()
             {
@@ -811,17 +840,26 @@ impl App {
             };
             if let Ok(initialized) = self.world.try_schedule_scope(label, |world, schedule| {
                 if managed {
-                    profile.configure_executor(schedule);
+                    profile.configure_executor(schedule, execution);
                     if let Some(apply) = apply_deferred {
                         schedule.set_apply_final_deferred(apply);
                     }
                 }
-                schedule
-                    .initialize(world)
-                    .map_err(|error| ScheduleGraphError::BuildFailed {
-                        schedule: label,
-                        message: error.to_string(schedule.graph(), world),
-                    })
+                let result =
+                    schedule
+                        .initialize(world)
+                        .map_err(|error| ScheduleGraphError::BuildFailed {
+                            schedule: label,
+                            message: error.to_string(schedule.graph(), world),
+                        });
+                if !world.contains_resource::<Schedules>() {
+                    world.init_resource::<Schedules>();
+                    self.reporter.record(RuntimeFault::engine(
+                        RuntimeFaultKind::RuntimeAuthority,
+                        "nara.app.schedules-removed",
+                    ));
+                }
+                result
             }) {
                 initialized?;
             }
@@ -891,22 +929,76 @@ impl App {
     }
 
     fn run_schedule(&mut self, schedule: impl ScheduleLabel) -> Result<(), RuntimeFault> {
+        self.run_schedule_with_tick(schedule, None)
+    }
+
+    fn run_schedule_with_tick(
+        &mut self,
+        schedule: impl ScheduleLabel,
+        tick: Option<&mut time::FrameTime>,
+    ) -> Result<(), RuntimeFault> {
         self.check_health()?;
         let label = schedule.intern();
         if self.get_schedule(label).is_some_and(Schedule::is_changed) {
             self.prepare_schedule(label);
         }
-        let lifecycle = self
-            .is_state_schedule(label)
+        let lifecycle = (is_built_in_schedule(label) || self.is_state_schedule(label))
             .then(|| self.schedule_execution.get(&label))
             .flatten();
         let _scope = self.reporter.scope();
-        let _ = self.world.try_schedule_scope(label, |world, schedule| {
+        let reporter = &self.reporter;
+        let validators = &self.validators;
+        let generation = self.generation;
+        let result = self.world.try_schedule_scope(label, |world, schedule| {
             let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
+            let initialized = schedule.initialize(world).map_err(|error| {
+                RuntimeFault::app(
+                    PluginError::from(ScheduleGraphError::BuildFailed {
+                        schedule: label,
+                        message: error.to_string(schedule.graph(), world),
+                    })
+                    .into(),
+                )
+            });
+            if !world.contains_resource::<Schedules>() {
+                world.init_resource::<Schedules>();
+                return Err(RuntimeFault::engine(
+                    RuntimeFaultKind::RuntimeAuthority,
+                    "nara.app.schedules-removed",
+                ));
+            }
+            initialized?;
+            if let Some(fault) = reporter.fault() {
+                return Err(fault);
+            }
+            for (_, validate) in validators {
+                validate(world, generation)?;
+            }
+            if let Some(time) = tick {
+                time.advance_fixed(world)
+                    .map_err(|error| RuntimeFault::app(error.into()))?;
+            }
             #[cfg(feature = "profiling")]
             let _profile = profiling::stage_span(world, label).entered();
             schedule.run(world);
+            if !world.contains_resource::<Schedules>() {
+                world.init_resource::<Schedules>();
+                return Err(RuntimeFault::engine(
+                    RuntimeFaultKind::RuntimeAuthority,
+                    "nara.app.schedules-removed",
+                ));
+            }
+            Ok(())
         });
+        match result {
+            Ok(Err(fault)) => return Err(self.reporter.record(fault)),
+            Err(_) if is_built_in_schedule(label) => {
+                return Err(self.reporter.record(RuntimeFault::app(
+                    PluginError::from(ScheduleGraphError::Missing { schedule: label }).into(),
+                )));
+            }
+            _ => {}
+        }
         self.check_health()
     }
 
@@ -981,8 +1073,8 @@ impl App {
                 {
                     break;
                 }
-                time.advance_fixed(&mut self.world)?;
-                self.frame_schedule(CoreStage::FixedUpdate)?;
+                self.run_schedule_with_tick(CoreStage::FixedUpdate, Some(time))
+                    .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
             }
             Ok::<(), AppRunError>(())
         })();

@@ -30,6 +30,7 @@ struct PendingWindowEvents(Vec<WindowEvent>);
 pub(crate) struct WindowResizeSync {
     id: WindowId,
     published_extent: (u32, u32),
+    published_insets: WindowSafeAreaInsets,
     #[cfg(feature = "winit")]
     deferred_extent: Option<(u32, u32)>,
 }
@@ -40,6 +41,7 @@ impl WindowResizeSync {
         Self {
             id: window.id,
             published_extent: window.resolution.physical_extent(),
+            published_insets: window.resolution.safe_area_insets,
             deferred_extent: None,
         }
     }
@@ -47,6 +49,12 @@ impl WindowResizeSync {
     pub(crate) fn requested_extent(&self, window: &Window) -> Option<(u32, u32)> {
         let extent = window.resolution.physical_extent();
         (window.id == self.id && extent != self.published_extent).then_some(extent)
+    }
+
+    pub(crate) fn requested_insets(&self, window: &Window) -> Option<WindowSafeAreaInsets> {
+        let insets = window.resolution.safe_area_insets;
+        (window.id == self.id && insets.is_valid() && insets != self.published_insets)
+            .then_some(insets)
     }
 
     #[cfg(feature = "winit")]
@@ -61,6 +69,7 @@ impl WindowResizeSync {
         deferred_extent: Option<(u32, u32)>,
     ) {
         self.published_extent = resolution.physical_extent();
+        self.published_insets = resolution.safe_area_insets;
         self.deferred_extent = deferred_extent;
     }
 
@@ -69,13 +78,20 @@ impl WindowResizeSync {
         window: &Window,
         resolution: WindowResolution,
     ) -> WindowResolution {
+        let insets = self
+            .requested_insets(window)
+            .unwrap_or(resolution.safe_area_insets);
+        self.published_insets = resolution.safe_area_insets;
         if self.requested_extent(window).is_some() {
             // A resize can arrive after the game writes a new extent but before the runner
             // consumes it. Keep the proposal while updating the OS-owned scale factor.
-            window.resolution.with_scale_factor(resolution.scale_factor)
+            window
+                .resolution
+                .with_scale_factor(resolution.scale_factor)
+                .with_safe_area_insets(insets)
         } else {
             self.published_extent = resolution.physical_extent();
-            resolution.with_safe_area_insets(window.resolution.safe_area_insets)
+            resolution.with_safe_area_insets(insets)
         }
     }
 }
@@ -88,11 +104,16 @@ pub enum WindowDriverEventError {
     Unavailable(RuntimeState),
     #[error("the bounded window driver event queue is full")]
     CapacityExceeded,
+    #[error("window safe area insets must be finite and non-negative")]
+    InvalidSafeAreaInsets,
     #[error(transparent)]
     Target(#[from] backend::WindowTargetError),
 }
 
 pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
+    if !valid_event_geometry(event) {
+        return;
+    }
     let _ = update_surface_lifecycle(world, event);
     let window_id = event.window_id();
     if matches!(event, WindowEvent::CloseRequested { .. }) {
@@ -175,7 +196,14 @@ fn update_surface_lifecycle(
     Ok(())
 }
 
+fn valid_event_geometry(event: &WindowEvent) -> bool {
+    !matches!(event, WindowEvent::Resized { resolution, .. } if !resolution.safe_area_insets.is_valid())
+}
+
 pub fn push_window_event(world: &mut World, event: WindowEvent) {
+    if !valid_event_geometry(&event) {
+        return;
+    }
     if !world.contains_resource::<WindowEvents>() {
         world.insert_resource(WindowEvents::default());
     }
@@ -188,6 +216,9 @@ pub fn push_window_driver_event(
     scope: &mut RuntimeDriverScope<'_>,
     event: WindowEvent,
 ) -> Result<(), WindowDriverEventError> {
+    if !valid_event_geometry(&event) {
+        return Err(WindowDriverEventError::InvalidSafeAreaInsets);
+    }
     let state = scope.state();
     if !matches!(state, RuntimeState::Running | RuntimeState::Paused) {
         return Err(WindowDriverEventError::Unavailable(state));

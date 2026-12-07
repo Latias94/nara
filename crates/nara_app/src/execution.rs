@@ -11,10 +11,13 @@ use nara_ecs::bevy_ecs::schedule::MultiThreadedExecutor;
 use nara_ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     schedule::{
-        ApplyDeferred, ConditionWithAccess, InternedSystemSet, Schedule, SingleThreadedExecutor,
-        SystemWithAccess,
+        ApplyDeferred, ConditionWithAccess, FixedBitSet, InternedSystemSet, Schedule,
+        SingleThreadedExecutor, SystemExecutor, SystemSchedule, SystemWithAccess,
     },
-    system::{IntoSystem, ReadOnlySystem, RunSystemError, System, SystemAccess, SystemStateFlags},
+    system::{
+        IntoSystem, ReadOnlySystem, RunSystemError, System, SystemAccess, SystemIn,
+        SystemStateFlags,
+    },
     utils::prelude::DebugName,
     world::{DeferredWorld, World, unsafe_world_cell::UnsafeWorldCell},
 };
@@ -60,13 +63,19 @@ impl ExecutionProfile {
         }
     }
 
-    pub(crate) fn configure_executor(self, schedule: &mut Schedule) {
+    pub(crate) fn configure_executor(self, schedule: &mut Schedule, execution: ScheduleExecution) {
         #[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
         if self == Self::Parallel {
-            schedule.set_executor(MultiThreadedExecutor::new());
+            schedule.set_executor(PermitExecutor {
+                inner: MultiThreadedExecutor::new(),
+                execution,
+            });
             return;
         }
-        schedule.set_executor(SingleThreadedExecutor::new());
+        schedule.set_executor(PermitExecutor {
+            inner: SingleThreadedExecutor::new(),
+            execution,
+        });
     }
 }
 
@@ -107,7 +116,10 @@ impl ScheduleExecution {
         for key in keys {
             let system = &mut graph.systems[key];
             let system_type = system.system_type();
-            if system_type != TypeId::of::<GuardedSystem<SystemWithAccess>>()
+            // Bevy keeps initialized access private; replacing an initialized node
+            // would erase its access and invalidate parallel scheduling.
+            if system.access().is_none()
+                && !system.flags().contains(GUARDED)
                 && system_type != TypeId::of::<ApplyDeferred>()
             {
                 let placeholder = SystemWithAccess::new(Box::new(IntoSystem::into_system(|| ())));
@@ -132,7 +144,7 @@ impl ScheduleExecution {
 
     fn prepare_conditions(&self, conditions: &mut [ConditionWithAccess]) {
         for condition in conditions {
-            if condition.system_type() != TypeId::of::<GuardedCondition>() {
+            if !condition.flags().contains(GUARDED) {
                 let placeholder = Box::new(IntoSystem::into_system(|| false));
                 condition.condition = Box::new(GuardedCondition {
                     inner: std::mem::replace(&mut condition.condition, placeholder),
@@ -141,6 +153,38 @@ impl ScheduleExecution {
                 });
             }
         }
+    }
+}
+
+// Preserve original system type identity. This private marker is outside Bevy's
+// currently assigned flag bits and does not change its access requirements.
+const GUARDED: SystemStateFlags = SystemStateFlags::from_bits_retain(1 << 7);
+
+struct PermitExecutor<E> {
+    inner: E,
+    execution: ScheduleExecution,
+}
+
+impl<E: SystemExecutor> SystemExecutor for PermitExecutor<E> {
+    fn init(&mut self, schedule: &SystemSchedule) {
+        self.inner.init(schedule);
+    }
+
+    fn run(
+        &mut self,
+        schedule: &mut SystemSchedule,
+        world: &mut World,
+        skip_systems: Option<&FixedBitSet>,
+        error_handler: nara_ecs::bevy_ecs::error::ErrorHandler,
+    ) {
+        if self.execution.can_run() {
+            let _scope = self.execution.reporter.scope();
+            self.inner.run(schedule, world, skip_systems, error_handler);
+        }
+    }
+
+    fn set_apply_final_deferred(&mut self, value: bool) {
+        self.inner.set_apply_final_deferred(value);
     }
 }
 
@@ -161,24 +205,28 @@ struct GuardedSystem<S: ?Sized> {
     kind: RuntimeFaultKind,
 }
 
-impl<S: System<In = ()> + ?Sized> System for GuardedSystem<S>
+impl<S: System + ?Sized> System for GuardedSystem<S>
 where
     S::Out: Default,
 {
-    type In = ();
+    type In = S::In;
     type Out = S::Out;
 
     fn name(&self) -> DebugName {
         self.inner.name()
     }
 
+    fn system_type(&self) -> TypeId {
+        self.inner.system_type()
+    }
+
     fn flags(&self) -> SystemStateFlags {
-        self.inner.flags()
+        self.inner.flags() | GUARDED
     }
 
     unsafe fn run_unsafe(
         &mut self,
-        (): (),
+        input: SystemIn<'_, Self>,
         world: UnsafeWorldCell,
     ) -> Result<Self::Out, RunSystemError> {
         if !self.execution.can_run() {
@@ -186,7 +234,7 @@ where
         }
         let _scope = self.execution.reporter.scope();
         // SAFETY: Initialization returns exactly the inner system's access.
-        match unsafe { self.inner.run_unsafe((), world) } {
+        match unsafe { self.inner.run_unsafe(input, world) } {
             Err(RunSystemError::Failed(error))
                 if self.execution.reporter.record_error(self.kind, &error) =>
             {
@@ -232,3 +280,75 @@ where
 
 // SAFETY: The inner system is read-only and the fault slot is outside the world.
 unsafe impl ReadOnlySystem for GuardedCondition {}
+
+/// An observer that can be registered with [`crate::App::add_observer`].
+/// Typed observer systems bind their fault handling and deferred buffers to the app.
+pub trait IntoAppObserver<M>: Send + 'static {
+    fn into_app_observer(
+        self,
+        reporter: RuntimeFaultReporter,
+    ) -> nara_ecs::bevy_ecs::observer::Observer;
+}
+
+impl IntoAppObserver<()> for nara_ecs::bevy_ecs::observer::Observer {
+    fn into_app_observer(self, reporter: RuntimeFaultReporter) -> Self {
+        self.run_if(move || reporter.fault_ref().is_none())
+    }
+}
+
+impl<E, M, O> IntoAppObserver<(E, M)> for O
+where
+    E: nara_ecs::bevy_ecs::event::EventPattern,
+    O: nara_ecs::bevy_ecs::system::IntoObserverSystem<E, M>,
+{
+    fn into_app_observer(
+        self,
+        reporter: RuntimeFaultReporter,
+    ) -> nara_ecs::bevy_ecs::observer::Observer {
+        nara_ecs::bevy_ecs::observer::Observer::new(GuardedSystem {
+            inner: Box::new(O::into_system(self)),
+            execution: ScheduleExecution::new(reporter),
+            kind: RuntimeFaultKind::Observer,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_ecs::schedule::{IntoScheduleConfigs, ScheduleLabel};
+    use nara_ecs::{ResMut, Resource};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ScheduleLabel)]
+    struct Test;
+    #[derive(Resource, Default)]
+    struct Counter(u32);
+
+    #[test]
+    fn guarding_preinitialized_graph_preserves_conflicting_access() {
+        let mut world = World::new();
+        world.init_resource::<Counter>();
+        let mut schedule = Schedule::new(Test);
+        schedule.add_systems(
+            (
+                |mut value: ResMut<Counter>| value.0 += 1,
+                |mut value: ResMut<Counter>| value.0 += 2,
+            )
+                .chain(),
+        );
+        schedule.graph_mut().initialize(&mut world);
+        let access = |schedule: &Schedule| {
+            schedule
+                .graph()
+                .systems
+                .iter()
+                .map(|(key, _, _)| schedule.graph().systems[key].access().clone())
+                .collect::<Vec<_>>()
+        };
+        let before = access(&schedule);
+        assert_eq!(before.len(), 2);
+        assert!(!before[0].is_compatible(&before[1]));
+        ScheduleExecution::new(RuntimeFaultReporter::new()).prepare(&mut schedule);
+        assert_eq!(before, access(&schedule));
+    }
+}

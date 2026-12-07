@@ -107,12 +107,22 @@ impl LoadedSaveSlot {
             return Ok(None);
         };
         let value = migrate(old)?;
+        let primary = self.primary().map(blake3::hash);
         let bytes = match source {
             SaveRecoverySource::Primary => self.primary,
             SaveRecoverySource::Backup => self.backup,
         }
         .ok_or(SaveError::NotFound(self.location))?;
-        SaveCommitRequest::from_migration(key, self.revision, operation_id, &value, bytes).map(Some)
+        SaveCommitRequest::from_migration(
+            key,
+            self.revision,
+            operation_id,
+            &value,
+            bytes,
+            source,
+            primary,
+        )
+        .map(Some)
     }
 
     fn select_copy<'a, T>(
@@ -390,6 +400,8 @@ impl<B: SaveBackend> SaveStore<B> {
         };
         if unchanged {
             Err(SaveError::Indeterminate { operation_id })
+        } else if let Some(receipt) = self.inspect_operation_async(key, operation_id).await? {
+            Ok(receipt)
         } else {
             Err(SaveError::Conflict { current_revision })
         }

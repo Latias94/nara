@@ -4,8 +4,8 @@ use nara_reflect::Schema;
 
 use super::{
     LoadedSaveSlot, MAX_SAVE_BYTES, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest,
-    SaveDurability, SaveError, SaveLocation, SaveMutation, SaveOperationId, SaveRevision,
-    SaveSlotKey,
+    SaveDurability, SaveError, SaveLocation, SaveMutation, SaveOperationId, SaveRecoverySource,
+    SaveRevision, SaveSlotKey,
     wire::{self, SaveFile, SaveSchema},
 };
 
@@ -15,6 +15,7 @@ const PREFIX_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
 const RECEIPT_BYTES: usize = 25;
 const RECEIPT_LIMIT: usize = 16;
+const MIGRATION_EVIDENCE_BYTES: usize = 2 + DIGEST_BYTES;
 
 impl SaveCommitRequest {
     pub fn new(
@@ -75,9 +76,21 @@ impl SaveCommitRequest {
         operation_id: SaveOperationId,
         value: &T,
         verified_source: Vec<u8>,
+        source: SaveRecoverySource,
+        primary: Option<blake3::Hash>,
     ) -> Result<Self, SaveError> {
         let mut request = Self::put(key, Some(expected_revision), operation_id, value)?;
-        request.initial_backup = Some(verified_source);
+        // Expected-revision backups are private migration evidence. Legacy import backups
+        // use no expected revision and contain a standalone NSAV envelope.
+        let mut evidence = Vec::with_capacity(MIGRATION_EVIDENCE_BYTES + verified_source.len());
+        evidence.push(u8::from(source == SaveRecoverySource::Backup));
+        evidence.push(u8::from(primary.is_some()));
+        let primary_digest = primary
+            .as_ref()
+            .map_or(&[0; DIGEST_BYTES], blake3::Hash::as_bytes);
+        evidence.extend_from_slice(primary_digest);
+        evidence.extend(verified_source);
+        request.initial_backup = Some(evidence);
         Ok(request)
     }
 
@@ -221,7 +234,7 @@ impl SaveSlotRecord {
         durability: SaveDurability,
         verified: Option<VerifiedSavePrimary>,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let request = prepared.0;
+        let mut request = prepared.0;
         let previous_revision = current.as_ref().map(Self::revision);
         let empty_revision = SaveRevision {
             incarnation,
@@ -235,13 +248,31 @@ impl SaveSlotRecord {
         if !matches {
             return Err(SaveError::Conflict { current_revision });
         }
-        if request.expected_revision.is_some()
-            && let Some(source) = &request.initial_backup
-            && !current.as_ref().is_some_and(|record| {
-                record.primary.as_ref() == Some(source) || record.backup.as_ref() == Some(source)
-            })
+        if let Some(evidence) = request.initial_backup.as_mut()
+            && evidence.first().is_some_and(|tag| *tag <= 1)
         {
-            return Err(SaveError::Conflict { current_revision });
+            if evidence.len() < MIGRATION_EVIDENCE_BYTES || request.expected_revision.is_none() {
+                return Err(SaveError::Conflict { current_revision });
+            }
+            let Some(record) = current.as_ref() else {
+                return Err(SaveError::Conflict { current_revision });
+            };
+            let primary = record.primary.as_deref().map(blake3::hash);
+            let same_primary = match primary {
+                Some(hash) => {
+                    evidence[1] == 1 && hash.as_bytes() == &evidence[2..MIGRATION_EVIDENCE_BYTES]
+                }
+                None => evidence[1] == 0,
+            };
+            let copy = if evidence[0] == 0 {
+                &record.primary
+            } else {
+                &record.backup
+            };
+            if !same_primary || copy.as_deref() != Some(&evidence[MIGRATION_EVIDENCE_BYTES..]) {
+                return Err(SaveError::Conflict { current_revision });
+            }
+            evidence.drain(..MIGRATION_EVIDENCE_BYTES);
         }
         let rotate = if let Some(verified) = verified {
             if previous_revision != Some(verified.revision)

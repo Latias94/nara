@@ -578,8 +578,19 @@ impl FrameTime {
         } else {
             real_delta
         };
-        let real = get::<RealTime>(world)?.advance(real_delta)?;
-        let virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
+        let mut real = get::<RealTime>(world)?.advance(real_delta)?;
+        let mut virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
+        // Validate the whole batch above, but only publish the first step for intent.
+        // Further elapsed time is published as the driver enters each fixed tick.
+        if let Some((step, count)) = exact
+            && count.get() > 1
+        {
+            let remaining = step * (count.get() - 1);
+            real.delta -= remaining;
+            real.elapsed -= remaining;
+            virtual_time.delta -= remaining;
+            virtual_time.elapsed -= remaining;
+        }
         get::<RenderTime>(world)?;
         get::<RuntimeFrameStatus>(world)?;
         get::<crate::AppExitRequests>(world)?;
@@ -608,6 +619,14 @@ impl FrameTime {
 
     pub(crate) fn advance_fixed(&mut self, world: &mut World) -> Result<(), TimeFrameError> {
         if let Some(step) = self.exact_step {
+            if self.fixed.steps_this_frame() > 0 {
+                self.real.delta += step;
+                self.real.elapsed += step;
+                self.virtual_time.delta += step;
+                self.virtual_time.elapsed += step;
+                *get_mut::<RealTime>(world)? = self.real;
+                *get_mut::<VirtualTime>(world)? = self.virtual_time;
+            }
             self.fixed.advance_tick(step);
         } else {
             self.fixed.consume_tick();
@@ -620,21 +639,13 @@ impl FrameTime {
         &mut self,
         world: &mut World,
     ) -> Result<RuntimeFrameStatus, TimeFrameError> {
-        if let Some(step) = self.exact_step {
-            let skipped = self.steps - self.fixed.steps_this_frame();
-            if skipped > 0 {
-                let skipped_real = if self.steps == 1 {
-                    self.real.delta
-                } else {
-                    step * skipped
-                };
-                self.real.delta -= skipped_real;
-                self.real.elapsed -= skipped_real;
-                self.virtual_time.delta -= step * skipped;
-                self.virtual_time.elapsed -= step * skipped;
-                *get_mut::<RealTime>(world)? = self.real;
-                *get_mut::<VirtualTime>(world)? = self.virtual_time;
-            }
+        if self.exact_step.is_some() && self.fixed.steps_this_frame() == 0 {
+            self.real.elapsed -= self.real.delta;
+            self.virtual_time.elapsed -= self.virtual_time.delta;
+            self.real.delta = Duration::ZERO;
+            self.virtual_time.delta = Duration::ZERO;
+            *get_mut::<RealTime>(world)? = self.real;
+            *get_mut::<VirtualTime>(world)? = self.virtual_time;
         }
         self.fixed.finish_frame(self.exact_step.is_some());
         *get_mut::<FixedTime>(world)? = self.fixed;

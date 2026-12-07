@@ -182,3 +182,51 @@ fn definition_round_trip_retains_limits_and_an_explicit_loader_can_tighten_them(
         })
     ));
 }
+
+#[test]
+fn loaded_override_that_matches_current_defaults_survives_future_default_changes() {
+    let id = BindingId::new("jump").unwrap();
+    let mut overrides = RebindOverrides::default();
+    overrides
+        .insert(
+            id.clone(),
+            BindingOverride::Input(InputBinding::Key(KeyCode::Space)),
+        )
+        .unwrap();
+    let current = defaults(&[("jump", KeyCode::Space)])
+        .compile_overrides(&overrides, InputLimits::default())
+        .unwrap();
+    assert_eq!(current.rebind_overrides().unwrap(), overrides);
+    let next = defaults(&[("jump", KeyCode::KeyJ)])
+        .compile_overrides(&current.rebind_overrides().unwrap(), InputLimits::default())
+        .unwrap();
+    assert_eq!(next.bindings()[0].input, InputBinding::Key(KeyCode::Space));
+    overrides.remove(&id);
+    let reset = next
+        .compile_overrides(&overrides, InputLimits::default())
+        .unwrap();
+    assert_eq!(reset.bindings()[0].input, InputBinding::Key(KeyCode::KeyJ));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn definition_decode_rejects_out_of_budget_vectors_and_invalid_default_inputs() {
+    let definition = defaults(&[("jump", KeyCode::Space), ("open", KeyCode::KeyE)]);
+    let value = serde_json::to_value(&definition).unwrap();
+    let text = value.to_string();
+    let mut deserializer = serde_json::Deserializer::from_str(&text);
+    let result = ActionMapDefinition::deserialize_with_limits(
+        &mut deserializer,
+        InputLimits::default().with_bindings(ItemLimit::ONE),
+    );
+    assert!(result.unwrap_err().to_string().contains("sequence exceeds"));
+    let mut invalid = value;
+    invalid["slots"][0]["default_input"] =
+        serde_json::to_value(InputBinding::MouseWheelAxis(nara_input::MouseAxis::Y)).unwrap();
+    assert!(
+        serde_json::from_value::<ActionMapDefinition>(invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("transform")
+    );
+}

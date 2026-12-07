@@ -29,8 +29,8 @@ pub use close::{
 };
 pub(crate) use fault::handle_execution_error;
 pub use fault::{
-    RuntimeFault, RuntimeFaultDetail, RuntimeFaultDetailError, RuntimeFaultKind,
-    RuntimeFaultReporter, RuntimeValidator,
+    RuntimeCommandsExt, RuntimeFault, RuntimeFaultDetail, RuntimeFaultDetailError,
+    RuntimeFaultKind, RuntimeFaultReporter, RuntimeValidator,
 };
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -551,11 +551,12 @@ impl RuntimeInstance {
         &mut self,
         delta: Duration,
     ) -> Result<RuntimeDriveOutcome, RuntimeDriveError> {
-        let was_paused = self
-            .app
-            .world
-            .get_resource::<RuntimeTimeSettings>()
-            .is_some_and(RuntimeTimeSettings::paused);
+        let was_paused = self.state == RuntimeState::Paused
+            || self
+                .app
+                .world
+                .get_resource::<RuntimeTimeSettings>()
+                .is_some_and(RuntimeTimeSettings::paused);
         self.drive_interval(delta, was_paused)
     }
 
@@ -599,7 +600,6 @@ impl RuntimeInstance {
             return Err(RuntimeDriveError::Faulted { fault });
         }
 
-        let mut resumed = false;
         if let Some((ticket, control)) = self.pending.take() {
             match control {
                 RuntimeControl::Stop | RuntimeControl::RetryClose => {
@@ -617,7 +617,6 @@ impl RuntimeInstance {
                         .map(|mut settings| settings.set_paused(paused))
                         .map_err(AppRunError::from);
                     self.finish_control(ticket, result)?;
-                    resumed = !paused;
                 }
                 RuntimeControl::StepFixedTick => {
                     let result = time::get::<FixedTime>(&self.app.world)
@@ -642,6 +641,12 @@ impl RuntimeInstance {
                 } else {
                     RuntimeState::Running
                 };
+                let resumed = state == RuntimeState::Paused
+                    && self
+                        .app
+                        .world
+                        .get_resource::<RuntimeTimeSettings>()
+                        .is_some_and(|settings| !settings.paused());
                 self.state = if resumed {
                     RuntimeState::Running
                 } else {

@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_ecs::{
-    Resource,
+    Commands, Resource, World,
     bevy_ecs::error::{BevyError, ErrorContext, Severity, match_severity},
 };
 use thiserror::Error;
@@ -223,5 +223,42 @@ pub(crate) fn handle_execution_error(error: BevyError, context: ErrorContext) {
     });
     if !recorded {
         match_severity(error, context);
+    }
+}
+
+/// Queues a fallible command that belongs to a managed world. Commands queued this
+/// way skip execution after the first fault, including within a single Bevy flush.
+pub trait RuntimeCommandsExt {
+    fn queue_runtime_command(
+        &mut self,
+        command: impl FnOnce(&mut World) -> Result<(), BevyError> + Send + 'static,
+    );
+}
+
+impl RuntimeCommandsExt for Commands<'_, '_> {
+    fn queue_runtime_command(
+        &mut self,
+        command: impl FnOnce(&mut World) -> Result<(), BevyError> + Send + 'static,
+    ) {
+        self.queue(move |world: &mut World| -> Result<(), BevyError> {
+            let reporter = world.get_resource::<RuntimeFaultReporter>().cloned();
+            if reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.fault_ref().is_some())
+            {
+                return Ok(());
+            }
+            let _scope = reporter.as_ref().map(RuntimeFaultReporter::scope);
+            match command(world) {
+                Err(error)
+                    if reporter.is_some_and(|reporter| {
+                        reporter.record_error(RuntimeFaultKind::Command, &error)
+                    }) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
+        });
     }
 }

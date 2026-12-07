@@ -299,7 +299,9 @@ impl WinitApp {
             .filter(|_| target == ClientResizeTarget::Windowed)
             .map(|extent| WindowSizeLimits::from(window).constrain(PhysicalSize::from(extent)))
             .filter(|size| *size != reported_size);
-        let insets = window.resolution.safe_area_insets;
+        let insets = sync
+            .requested_insets(window)
+            .unwrap_or(reported.safe_area_insets);
         // Some backends return the applied size immediately and never emit a resize event.
         let resized = request
             .and_then(request_inner_size)
@@ -319,7 +321,7 @@ impl WinitApp {
             }
             self.request_frame();
         }
-        if extent.is_none() {
+        if extent.is_none() && actual == reported {
             return Ok(());
         }
         let deferred = nonzero.filter(|_| target == ClientResizeTarget::AwaitingWindowed);

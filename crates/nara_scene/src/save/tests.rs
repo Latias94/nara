@@ -1131,3 +1131,76 @@ fn damage_primary_payload(path: &Path) {
 fn primary_offset(container: &[u8]) -> usize {
     64 + usize::from(container[7]) * 25
 }
+
+#[cfg(unix)]
+#[test]
+fn ancestor_sync_does_not_open_directories_above_storage_root() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let above = temp.path().canonicalize().unwrap();
+    let root = above.join("storage");
+    fs::create_dir(&root).unwrap();
+    let calls = Arc::new(AtomicUsize::new(1));
+    let mut backend = FileSaveBackend::in_dir(root.join("app/saves"));
+    backend.sync_fault = Some(super::file::SyncFault {
+        path: above,
+        remaining: calls.clone(),
+    });
+    let receipt = SaveStore::with_backend(backend)
+        .save("slot", &Progress { checkpoint: 1 })
+        .unwrap();
+    assert_eq!(receipt.durability, SaveDurability::Strict);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn oversized_future_legacy_primary_does_not_roll_back_to_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("slot.nsav");
+    fs::write(&primary, b"NSAV\x09\0").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(primary)
+        .unwrap()
+        .set_len(MAX_SAVE_BYTES as u64 + 1)
+        .unwrap();
+    fs::write(
+        temp.path().join("slot.nsav.bak"),
+        Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap(),
+    )
+    .unwrap();
+    let store = Store::in_dir(temp.path());
+    assert!(matches!(
+        store
+            .backend()
+            .import_legacy(&SaveSlotKey::new("slot").unwrap(), SaveOperationId(12)),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+}
+
+#[test]
+fn stale_backup_migration_cannot_replace_a_restored_primary() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let latest = store.save("slot", &Progress { checkpoint: 2 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let restored = fs::read(&path).unwrap();
+    damage_primary_payload(&path);
+    let result =
+        block_on(
+            store.commit_migration_async(&key, SaveOperationId(42), |old: Progress| {
+                assert_eq!(old.checkpoint, 1);
+                fs::write(&path, &restored).unwrap();
+                upgrade_progress(old)
+            }),
+        );
+    assert!(
+        matches!(result, Err(SaveError::Conflict { current_revision: Some(current) }) if current == latest.revision)
+    );
+    assert_eq!(fs::read(&path).unwrap(), restored);
+}

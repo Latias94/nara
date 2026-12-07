@@ -288,6 +288,8 @@ struct BindingSlot {
     id: Option<BindingId>,
     default_input: InputBinding,
     active: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    explicit_override: bool,
 }
 
 impl AsRef<ActionMapDefinition> for ActionMapDefinition {
@@ -343,7 +345,7 @@ impl ActionMapDefinition {
         {
             let change = if !slot.active {
                 BindingOverride::Unbound
-            } else if binding.input != slot.default_input {
+            } else if slot.explicit_override || binding.input != slot.default_input {
                 BindingOverride::Input(binding.input)
             } else {
                 continue;
@@ -375,6 +377,7 @@ impl ActionMapDefinition {
             let mut slot = slot.clone();
             let edit = slot.id.as_ref().and_then(|id| overrides.get(id));
             slot.active = edit != Some(BindingOverride::Unbound);
+            slot.explicit_override = edit.is_some();
             binding.input = match edit {
                 Some(BindingOverride::Input(input)) => input,
                 _ => slot.default_input,
@@ -464,8 +467,10 @@ impl ActionMapDefinition {
             if index == slot {
                 candidate.input = input;
                 entry.active = true;
+                entry.explicit_override = input != entry.default_input;
             } else if Some(index) == swap {
                 entry.active = self.is_binding_active(slot);
+                entry.explicit_override = true;
                 candidate.input = if entry.active {
                     selected.input
                 } else {
@@ -478,6 +483,7 @@ impl ActionMapDefinition {
             {
                 candidate.input = entry.default_input;
                 entry.active = false;
+                entry.explicit_override = true;
             }
             builder.bind_slot(candidate, entry)?;
         }
@@ -678,6 +684,7 @@ impl ActionMapBuilder {
                 id,
                 default_input,
                 active: true,
+                explicit_override: false,
             },
         )
     }
@@ -706,6 +713,25 @@ impl ActionMapBuilder {
             .any(|entry| entry.context == binding.context)
         {
             return Err(ActionMapError::UnknownContext(binding.context));
+        }
+        let mut default = binding.clone();
+        default.input = slot.default_input;
+        if !default.is_transform_valid() {
+            return Err(ActionMapError::InvalidTransform {
+                action: default.action,
+                context: default.context,
+                input: default.input,
+                transform: default.transform,
+            });
+        }
+        if (default.input.is_relative() && default.trigger().is_timed())
+            || default.trigger().modifiers().contains(&default.input)
+        {
+            return Err(ActionMapError::InvalidTrigger {
+                action: default.action,
+                context: default.context,
+                input: default.input,
+            });
         }
         if !binding.is_transform_valid() {
             return Err(ActionMapError::InvalidTransform {

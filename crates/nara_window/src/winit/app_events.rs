@@ -365,15 +365,26 @@ impl WinitApp {
             .map_or(1.0, |window| window.scale_factor());
         let resolution =
             WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
-        let resolution = self
-            .runtime
-            .world()
+        let world = self.runtime.world();
+        let window = world
             .iter_entities()
             .filter_map(|entity| entity.get::<Window>())
-            .find(|window| window.id == window_id)
-            .map_or(resolution, |window| {
-                resolution.with_safe_area_insets(window.resolution.safe_area_insets)
-            });
+            .find(|window| window.id == window_id);
+        let requested = window.and_then(|window| {
+            world
+                .get_resource::<WindowResizeSync>()?
+                .requested_insets(window)
+        });
+        let insets = requested
+            .or_else(|| {
+                self.backend_windows
+                    .surface_lifecycle(window_id)
+                    .map(|state| state.resolution.safe_area_insets)
+            })
+            .or_else(|| window.map(|window| window.resolution.safe_area_insets))
+            .filter(|insets| insets.is_valid())
+            .unwrap_or_default();
+        let resolution = resolution.with_safe_area_insets(insets);
         self.publish_window_resize(window_id, resolution)?;
         Ok(resolution)
     }

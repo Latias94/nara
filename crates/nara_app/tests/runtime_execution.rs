@@ -2,7 +2,8 @@ use std::{num::NonZeroU32, time::Duration};
 
 use nara_app::{
     App, AppExit, AppExitRequests, CoreStage, ExecutionProfile, FixedTime, FrameIntent, NextState,
-    OnEnter, OnExit, PluginError, RealTime, RuntimeFaultDetail, RuntimeFaultKind, RuntimeInstance,
+    OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RealTime,
+    RuntimeCommandsExt, RuntimeFaultDetail, RuntimeFaultKind, RuntimeInstance,
     RuntimeScheduleError, StateTransition, VirtualTime,
 };
 use nara_ecs::{
@@ -126,10 +127,29 @@ fn fail() -> Result<(), BevyError> {
     Err(detail().into_bevy_error())
 }
 
+struct IgnoreEcsErrors;
+
+impl Plugin for IgnoreEcsErrors {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            PluginId::new("test.ignore-ecs-errors"),
+            PluginCategory::Core,
+        );
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        use nara_ecs::bevy_ecs::error::{FallbackErrorHandler, ignore};
+        app.insert_resource(FallbackErrorHandler(ignore))?;
+        Ok(())
+    }
+}
+
 fn check_fault_stops_stage(profile: ExecutionProfile, kind: RuntimeFaultKind) {
     let mut app = App::new();
     app.init_resource::<Calls>().unwrap();
     app.set_execution_profile(profile).unwrap();
+    app.add_plugin(IgnoreEcsErrors).unwrap();
     app.add_systems(CoreStage::Update, mark("later stage"))
         .unwrap();
     match kind {
@@ -148,15 +168,22 @@ fn check_fault_stops_stage(profile: ExecutionProfile, kind: RuntimeFaultKind) {
         RuntimeFaultKind::Command => {
             let enqueue = |mut commands: Commands| {
                 commands.queue(|_: &mut World| fail());
-                commands.queue(|world: &mut World| {
-                    world.resource_mut::<Calls>().0.push("active flush")
+                commands.queue_runtime_command(|world: &mut World| {
+                    world.resource_mut::<Calls>().0.push("active flush");
+                    Ok(())
                 });
             };
             app.add_systems(CoreStage::PreUpdate, (enqueue, mark("dependent")).chain())
                 .unwrap();
         }
         RuntimeFaultKind::Observer => {
-            app.add_observer(|_: On<FaultEvent>| fail()).unwrap();
+            app.add_observer(|_: On<FaultEvent>, mut commands: Commands| {
+                commands.queue(|world: &mut World| {
+                    world.resource_mut::<Calls>().0.push("observer deferred")
+                });
+                fail()
+            })
+            .unwrap();
             let trigger = |mut commands: Commands| commands.trigger(FaultEvent);
             app.add_systems(CoreStage::PreUpdate, (trigger, mark("dependent")).chain())
                 .unwrap();
@@ -167,12 +194,7 @@ fn check_fault_stops_stage(profile: ExecutionProfile, kind: RuntimeFaultKind) {
     let error = runtime.drive(FixedTime::DEFAULT_TIMESTEP).unwrap_err();
     assert_eq!(error.fault().kind(), kind);
     assert_eq!(error.fault().detail(), Some(detail()));
-    let expected: &[_] = if kind == RuntimeFaultKind::Command {
-        &["active flush"]
-    } else {
-        &[]
-    };
-    assert_eq!(runtime.world().resource::<Calls>().0, expected);
+    assert!(runtime.world().resource::<Calls>().0.is_empty());
     assert_eq!(runtime.drive(Duration::ZERO).unwrap_err(), error);
     runtime.finish().unwrap();
 }
@@ -262,4 +284,133 @@ fn elapsed_and_exact_frames_advance_after_intent_and_settle_at_the_exit_tick() {
             expected_delta
         );
     }
+}
+
+#[test]
+fn native_commands_cannot_run_fixed_stage_outside_driver() {
+    let mut app = App::new();
+    app.init_resource::<Calls>().unwrap();
+    app.add_systems(CoreStage::FixedUpdate, mark("fixed"))
+        .unwrap();
+    app.add_systems(CoreStage::Update, |mut commands: Commands| {
+        commands.run_schedule(CoreStage::FixedUpdate)
+    })
+    .unwrap();
+    app.add_systems(CoreStage::First, |mut commands: Commands| {
+        commands.run_schedule(CoreStage::FixedUpdate)
+    })
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<Calls>().0.is_empty());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_app::RuntimeTimeSettings>()
+        .set_paused(true);
+    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(app.world().resource::<Calls>().0.is_empty());
+}
+
+#[test]
+fn missing_fixed_schedule_faults_without_counting_a_tick() {
+    let mut app = App::new();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_ecs::bevy_ecs::schedule::Schedules>()
+        .remove(CoreStage::FixedUpdate);
+    assert!(app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).is_err());
+    assert_eq!(app.world().resource::<FixedTime>().tick(), 0);
+}
+
+#[test]
+fn raw_world_trigger_reports_to_its_observer_owner_inside_another_app() {
+    let mut owner = App::new();
+    owner.add_observer(|_: On<FaultEvent>| fail()).unwrap();
+    owner.update_with_delta(Duration::ZERO).unwrap();
+    let mut other = RuntimeInstance::start(App::new()).unwrap();
+    other
+        .with_driver_scope(|_| owner.world_mut().unwrap().trigger(FaultEvent))
+        .unwrap();
+    assert!(other.fault().is_none());
+    assert_eq!(
+        owner
+            .world()
+            .resource::<nara_app::RuntimeFaultReporter>()
+            .fault()
+            .unwrap()
+            .kind(),
+        RuntimeFaultKind::Observer
+    );
+    other.finish().unwrap();
+}
+
+#[test]
+fn native_dispatch_skips_appended_and_prebuilt_lifecycle_systems() {
+    use nara_ecs::bevy_ecs::schedule::{Schedule, Schedules};
+    let mut app = App::new();
+    app.init_resource::<Calls>().unwrap();
+    app.init_state::<Flow>().unwrap();
+    let label = OnEnter(Flow::Started);
+    let world = app.world_mut().unwrap();
+    let mut schedule = Schedule::new(label.clone());
+    schedule.add_systems(mark("prebuilt"));
+    schedule.initialize(world).unwrap();
+    world.resource_mut::<Schedules>().insert(schedule);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Schedules>()
+        .add_systems(label.clone(), mark("appended"));
+    world.try_run_schedule(label).unwrap();
+    assert!(world.resource::<Calls>().0.is_empty());
+}
+
+#[test]
+fn runtime_graph_cycle_is_a_typed_fault_and_does_not_enter_fixed_tick() {
+    use nara_app::FixedUpdateSet;
+    use nara_ecs::bevy_ecs::schedule::Schedules;
+    let mut app = App::new();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Schedules>()
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            FixedUpdateSet::Finalize.before(FixedUpdateSet::Prepare),
+        );
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let error = runtime.drive(FixedTime::DEFAULT_TIMESTEP).unwrap_err();
+    assert!(error.fault().app_error().unwrap().plugin_error().is_some());
+    assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
+    runtime.finish().unwrap();
+}
+
+#[test]
+fn unpausing_through_a_command_settles_only_the_previous_interval_as_paused() {
+    use nara_app::{RuntimeState, RuntimeTimeSettings};
+    let mut app = App::new();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime
+        .apply_command(|world: &mut World| {
+            world
+                .resource_mut::<RuntimeTimeSettings>()
+                .set_paused(false);
+        })
+        .unwrap();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let settled = runtime.drive_elapsed(step).unwrap();
+    assert_eq!(settled.state(), RuntimeState::Paused);
+    assert_eq!(
+        settled.frame().unwrap().status.virtual_delta,
+        Duration::ZERO
+    );
+    let active = runtime.drive_elapsed(step).unwrap();
+    assert_eq!(active.state(), RuntimeState::Running);
+    assert_eq!(active.frame().unwrap().status.virtual_delta, step);
+    assert_eq!(active.frame().unwrap().status.fixed_steps, 1);
+    runtime.finish().unwrap();
 }

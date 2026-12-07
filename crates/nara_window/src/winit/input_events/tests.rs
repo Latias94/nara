@@ -187,8 +187,15 @@ fn cancelled_mouse_capture_suppresses_old_releases_but_allows_a_fresh_click() {
     app.set_native_resumed(true);
     let window = WindowId::PRIMARY;
     let device = DeviceId::dummy();
-    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
-        .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
     let old = app.window_input_state(window).lifecycle.capture().unwrap();
     app.handle_mapped_window_event(window, WinitWindowEvent::CursorLeft { device_id: device })
         .unwrap();
@@ -201,10 +208,24 @@ fn cancelled_mouse_capture_suppresses_old_releases_but_allows_a_fresh_click() {
     assert!(lock.begin_unlock(true, Some(old)));
     assert!(app.cancel_pointer_capture(window).unwrap());
     assert!(!app.cancel_pointer_capture(window).unwrap());
-    app.apply_mouse_release(window, old, MouseButton::Left)
-        .unwrap();
-    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
-        .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
     let active = app.window_input_state(window).lifecycle.capture().unwrap();
     assert_ne!(old, active);
     let (lost, _) = lock.lock_changed(false, Some(active));

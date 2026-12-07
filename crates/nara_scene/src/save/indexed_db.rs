@@ -98,6 +98,12 @@ impl IndexedDbSaveBackend {
                 .get_item(&key)
                 .map_err(|error| js_error(&location, error))?
                 .map(|value| {
+                    if let Some(prefix) = value.get(..super::wire::VERSION_PREFIX_BYTES * 2)
+                        && let Some(prefix) = decode_hex(prefix)
+                    {
+                        super::wire::check_version(&prefix)
+                            .map_err(|error| error.at(|| location.clone()))?;
+                    }
                     decode_hex(&value)
                         .ok_or_else(|| corrupt(&location, "invalid or oversized legacy NSAV hex"))
                 })

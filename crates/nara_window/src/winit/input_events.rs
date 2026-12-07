@@ -135,6 +135,9 @@ impl WinitApp {
             return Ok(());
         }
         let input = self.window_input_state(id);
+        // Winit delivers native button transitions sequentially on the event thread.
+        // Asynchronous capture completions must instead retain their original token
+        // and enter through apply_mouse_release/cancel_mouse_capture.
         if state == ElementState::Released {
             if let Some(token) = input
                 .mouse
@@ -435,6 +438,8 @@ impl WinitApp {
         Ok(())
     }
 
+    // Native touch events are delivered in contact order. Queued completions use
+    // apply_touch_sample with the token captured at the source.
     fn apply_touch(&mut self, id: WindowId, touch: Touch) -> Result<(), AppRunError> {
         let token = self
             .input_windows

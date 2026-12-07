@@ -43,8 +43,8 @@ use nara_ecs::{
 };
 
 use crate::{
-    ActionContext, ActionEdge, ActionId, ActionMaps, ActionState, ActionValue, INPUT_PLUGIN_ID,
-    InputSeatId, MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
+    ActionContext, ActionEdge, ActionId, ActionState, ActionValue, INPUT_PLUGIN_ID, InputSeatId,
+    MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
 };
 
 pub use report::{
@@ -496,6 +496,8 @@ pub enum ReplayError {
     CausalMismatch { tick: u64 },
     #[error("fixed input recording exceeded a log size limit at tick {tick}")]
     RecordingLimitExceeded { tick: u64 },
+    #[error("pending fixed input exceeded its event limit before tick {tick}")]
+    PendingInputLimitExceeded { tick: u64 },
     #[error("fixed input replay ran past the end of its log at tick {tick}")]
     Exhausted { tick: u64 },
     #[error(
@@ -544,7 +546,6 @@ impl Plugin for FixedInputReplayPlugin {
 
 fn capture(
     time: Res<FixedTime>,
-    maps: Res<ActionMaps>,
     mut live: ResMut<ActionState>,
     mut replay: ResMut<FixedInputReplay>,
     mut input: ResMut<FixedInput>,
@@ -552,7 +553,10 @@ fn capture(
     let live = live.bypass_change_detection();
     let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) = &replay.mode
     else {
-        input.0.load_recorded(&live.take_fixed_input(&maps));
+        let actions = live.take_fixed_input().ok_or_else(|| {
+            replay.fail(ReplayError::PendingInputLimitExceeded { tick: time.tick() })
+        })?;
+        input.0.load_recorded(&actions);
         return Ok(());
     };
     live.track_fixed_input(false);

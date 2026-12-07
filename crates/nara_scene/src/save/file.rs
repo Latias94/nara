@@ -32,6 +32,8 @@ pub(super) const READ_ATTEMPTS: usize = 3;
 pub struct FileSaveBackend {
     directory: PathBuf,
     pub(super) app_directory: Option<PathBuf>,
+    #[cfg(unix)]
+    storage_root: PathBuf,
     #[cfg(all(test, unix))]
     pub(super) sync_fault: Option<SyncFault>,
     #[cfg(all(test, unix))]
@@ -129,6 +131,8 @@ impl SaveStore<FileSaveBackend> {
             .join(app_id);
         Ok(Self::with_backend(FileSaveBackend {
             directory: app_directory.join("saves"),
+            #[cfg(unix)]
+            storage_root: storage_root(parent_directory(&app_directory)),
             app_directory: Some(app_directory),
             #[cfg(all(test, unix))]
             sync_fault: None,
@@ -149,8 +153,11 @@ impl SaveStore<FileSaveBackend> {
 impl FileSaveBackend {
     #[must_use]
     pub fn in_dir(path: impl Into<PathBuf>) -> Self {
+        let directory: PathBuf = path.into().components().collect();
         Self {
-            directory: path.into().components().collect(),
+            #[cfg(unix)]
+            storage_root: storage_root(&directory),
+            directory,
             app_directory: None,
             #[cfg(all(test, unix))]
             sync_fault: None,
@@ -199,7 +206,13 @@ impl FileSaveBackend {
     /// Flushes ancestor entries even when they were created by another process or a failed write.
     fn sync_ancestors(&self, path: &Path) -> Result<(), SaveError> {
         let absolute = fs::canonicalize(path).map_err(|error| path_error(path, error))?;
-        for parent in absolute.ancestors().skip(1) {
+        let root = fs::canonicalize(&self.storage_root)
+            .map_err(|error| path_error(&self.storage_root, error))?;
+        for parent in absolute
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(&root))
+        {
             self.sync_directory(parent, &open_directory(parent)?)?;
         }
         Ok(())
@@ -482,7 +495,7 @@ fn parent_directory(path: &Path) -> &Path {
 
 fn read_regular_file(
     path: &Path,
-    file: File,
+    mut file: File,
     metadata: &Metadata,
     max: usize,
 ) -> Result<Vec<u8>, SaveError> {
@@ -491,6 +504,13 @@ fn read_regular_file(
         reason,
     };
     if metadata.len() > max as u64 {
+        if max == MAX_SAVE_BYTES {
+            let mut prefix = [0; super::wire::VERSION_PREFIX_BYTES];
+            file.read_exact(&mut prefix)
+                .map_err(|error| path_error(path, error))?;
+            super::wire::check_version(&prefix)
+                .map_err(|error| error.at(|| SaveLocation::File(path.to_owned())))?;
+        }
         return Err(corrupt("file size exceeds the save limit"));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -526,6 +546,16 @@ fn absolute_env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+}
+
+#[cfg(unix)]
+fn storage_root(directory: &Path) -> PathBuf {
+    directory
+        .ancestors()
+        .find(|path| path.is_dir())
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_owned()
 }
 
 fn open_or_create_directory(

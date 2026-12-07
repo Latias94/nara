@@ -58,8 +58,72 @@ struct ActionEdges {
 #[cfg(feature = "replay")]
 #[derive(Debug, Default)]
 struct PendingFixedInput {
-    edges: Vec<ActionEdge>,
-    relative: RelativeInput,
+    events: Vec<PendingEvent>,
+    overflowed: bool,
+}
+
+#[cfg(feature = "replay")]
+#[derive(Debug)]
+enum PendingEvent {
+    Edge(ActionEdge),
+    Relative {
+        key: ActionKey,
+        control: Control,
+        binding: ActionBinding,
+        delta: Vec2,
+    },
+    Pulse {
+        key: ActionKey,
+        value: ActionValue,
+        binding: InputBinding,
+    },
+}
+
+#[cfg(feature = "replay")]
+impl PendingFixedInput {
+    fn push(&mut self, event: PendingEvent) {
+        if self.events.len() < crate::replay::ReplayLog::MAX_EDGES_PER_TICK {
+            self.events.push(event);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    fn record(
+        &mut self,
+        key: &ActionKey,
+        before: ActionValue,
+        value: ActionValue,
+        binding: Option<InputBinding>,
+    ) {
+        if let Some(edge) = action_edge(key, before, value, binding) {
+            self.push(PendingEvent::Edge(edge));
+        }
+    }
+
+    fn relative(&mut self, key: ActionKey, control: Control, binding: &ActionBinding, delta: Vec2) {
+        for event in &mut self.events {
+            if let PendingEvent::Relative {
+                key: existing,
+                control: source,
+                binding: previous,
+                delta: total,
+            } = event
+                && *existing == key
+                && *source == control
+                && previous == binding
+            {
+                *total += delta;
+                return;
+            }
+        }
+        self.push(PendingEvent::Relative {
+            key,
+            control,
+            binding: binding.clone(),
+            delta,
+        });
+    }
 }
 
 impl ActionState {
@@ -129,8 +193,10 @@ impl ActionState {
         }
         self.edges.frame.clone_from(&actions.edges);
         if let Some(pending) = &mut self.edges.pending {
-            pending.edges.clone_from(&actions.edges);
-            pending.relative = RelativeInput::default();
+            *pending = PendingFixedInput::default();
+            for edge in &actions.edges {
+                pending.push(PendingEvent::Edge(edge.clone()));
+            }
         }
     }
 
@@ -146,15 +212,18 @@ impl ActionState {
     #[cfg(feature = "replay")]
     pub(crate) fn clear_fixed_relative(&mut self, window: crate::InputWindowId, seat: InputSeatId) {
         if let Some(pending) = &mut self.edges.pending {
-            pending.relative.clear_endpoint(window, seat);
+            pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if (control.window, key.seat) == (window, seat)));
         }
     }
 
     #[cfg(feature = "replay")]
-    pub(crate) fn take_fixed_input(&mut self, maps: &ActionMaps) -> RecordedActions {
+    pub(crate) fn take_fixed_input(&mut self) -> Option<RecordedActions> {
         let pending = self.edges.pending.get_or_insert_default();
-        let mut edges = std::mem::take(&mut pending.edges);
-        let relative = std::mem::take(&mut pending.relative);
+        if pending.overflowed {
+            return None;
+        }
+        let mut edges = Vec::new();
+        let events = std::mem::take(&mut pending.events);
         let mut actions = BTreeMap::new();
         for (key, held) in &self.held {
             let scripted = held.contributions.is_empty();
@@ -167,39 +236,37 @@ impl ActionState {
                 (held.value.kind(), totals, scripted && held.visible),
             );
         }
-        for (seat, control, delta) in relative.controls(None) {
-            let Some(map) = maps.get(seat) else { continue };
-            for slot in map.binding_indices_for_input(control.binding) {
-                if map.binding_context_token(slot).is_none() {
+        for event in events {
+            let (key, value, binding) = match event {
+                PendingEvent::Edge(edge) => {
+                    edges.push(edge);
                     continue;
                 }
-                let binding = &map.bindings()[slot];
-                if !chord_held(&self.pressed_controls, binding, seat, control) {
-                    continue;
+                PendingEvent::Relative {
+                    key,
+                    control,
+                    binding,
+                    delta,
+                } => {
+                    let Some((value, _)) =
+                        ActionSample::Relative(delta).value(control, &binding, Vec2::ZERO)
+                    else {
+                        continue;
+                    };
+                    (key, value, control.binding)
                 }
-                let Some((value, _)) =
-                    ActionSample::Relative(delta).value(control, binding, Vec2::ZERO)
-                else {
-                    continue;
-                };
-                let key = ActionKey {
-                    seat,
-                    context: binding.context.clone(),
-                    action: binding.action.clone(),
-                };
-                let (kind, totals, _) = actions
-                    .entry(key.clone())
-                    .or_insert_with(|| (value.kind(), ActionTotals::default(), false));
-                let before = totals.value(*kind);
-                totals.add(value, 0.0);
-                record(
-                    &mut edges,
-                    &key,
-                    before,
-                    totals.value(*kind),
-                    Some(control.binding),
-                );
-            }
+                PendingEvent::Pulse {
+                    key,
+                    value,
+                    binding,
+                } => (key, value, binding),
+            };
+            let (kind, totals, _) = actions
+                .entry(key.clone())
+                .or_insert_with(|| (value.kind(), ActionTotals::default(), false));
+            let before = totals.value(*kind);
+            totals.add(value, 0.0);
+            record(&mut edges, &key, before, totals.value(*kind), Some(binding));
         }
         let mut snapshot = RecordedActions {
             edges,
@@ -220,7 +287,7 @@ impl ActionState {
                     .push((key.seat, key.action, key.context, totals.value(kind)));
             }
         }
-        snapshot
+        Some(snapshot)
     }
 
     #[must_use]
@@ -518,13 +585,7 @@ impl HeldAction {
         {
             let continuous = self.continuous_totals().value(kind);
             if let Some(pending) = &mut edges.pending {
-                record(
-                    &mut pending.edges,
-                    key,
-                    self.continuous_value,
-                    continuous,
-                    binding,
-                );
+                pending.record(key, self.continuous_value, continuous, binding);
             }
             self.continuous_value = continuous;
         }
@@ -534,7 +595,7 @@ impl HeldAction {
     fn continuous_totals(&self) -> ActionTotals {
         let mut totals = ActionTotals::default();
         for (control, contribution) in &self.contributions {
-            if !control.binding.is_relative() {
+            if !control.binding.is_relative() && !contribution.pulse {
                 totals.add(contribution.value, contribution.progress);
             }
         }
@@ -580,6 +641,8 @@ struct Contribution {
     timing: TriggerTiming,
     progress: f32,
     last_frame: u64,
+    #[cfg(feature = "replay")]
+    pulse: bool,
 }
 
 impl Contribution {
@@ -592,6 +655,8 @@ impl Contribution {
             timing: TriggerTiming::default(),
             progress: 0.0,
             last_frame: 0,
+            #[cfg(feature = "replay")]
+            pulse: false,
         }
     }
 
@@ -602,6 +667,13 @@ impl Contribution {
         input: ActionValue,
         chord_held: bool,
     ) {
+        #[cfg(feature = "replay")]
+        {
+            self.pulse = matches!(
+                trigger,
+                ActionTrigger::Tap { .. } | ActionTrigger::DoubleTap { .. }
+            );
+        }
         self.value = match trigger {
             ActionTrigger::Down => input,
             ActionTrigger::Chord { .. } => {
@@ -650,20 +722,31 @@ fn record(
     value: ActionValue,
     binding: Option<InputBinding>,
 ) {
+    if let Some(edge) = action_edge(key, before, value, binding) {
+        edges.push(edge);
+    }
+}
+
+fn action_edge(
+    key: &ActionKey,
+    before: ActionValue,
+    value: ActionValue,
+    binding: Option<InputBinding>,
+) -> Option<ActionEdge> {
     let phase = match (before.is_active(), value.is_active()) {
         (false, true) => ActionPhase::Started,
         (true, false) => ActionPhase::Released,
         (true, true) if before != value => ActionPhase::Changed,
-        _ => return,
+        _ => return None,
     };
-    edges.push(ActionEdge {
+    Some(ActionEdge {
         seat: key.seat,
         action: key.action.clone(),
         context: key.context.clone(),
         phase,
         value,
         binding,
-    });
+    })
 }
 
 fn matches_token(weak: &Weak<()>, live: &Arc<()>) -> bool {
@@ -738,13 +821,7 @@ impl ActionState {
                 record(&mut self.edges.frame, key, held.value, neutral, None);
                 #[cfg(feature = "replay")]
                 if let Some(pending) = &mut self.edges.pending {
-                    record(
-                        &mut pending.edges,
-                        key,
-                        held.continuous_value,
-                        neutral,
-                        None,
-                    );
+                    pending.record(key, held.continuous_value, neutral, None);
                 }
                 return false;
             };
@@ -889,6 +966,17 @@ impl ActionState {
                 value,
                 chord_held(&self.pressed_controls, binding, seat, source),
             );
+            #[cfg(feature = "replay")]
+            if contribution.pulse
+                && contribution.value.is_active()
+                && let Some(pending) = &mut self.edges.pending
+            {
+                pending.push(PendingEvent::Pulse {
+                    key: key.clone(),
+                    value: contribution.value,
+                    binding: source.binding,
+                });
+            }
             if !contribution.is_retained() {
                 held.contributions.remove(&source);
             }
@@ -931,6 +1019,8 @@ pub(crate) fn resolve_actions(
     state.track_fixed_input(replay.is_some_and(|replay| replay.accepts_live_input()));
     state.advance(&maps, clock.elapsed);
     let mut relative = RelativeInput::default();
+    #[cfg(feature = "replay")]
+    let raw = crate::relative::raw_pointers(&frame);
     for (index, edge) in frame.edges().iter().enumerate() {
         if let Some((control, sample)) = Control::sample(edge) {
             state.apply(
@@ -946,13 +1036,45 @@ pub(crate) fn resolve_actions(
             relative.apply_loss(loss);
             #[cfg(feature = "replay")]
             if let Some(pending) = &mut state.edges.pending {
-                pending.relative.apply_loss(loss);
+                pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
             }
         } else {
             relative.observe(&frame, index);
             #[cfg(feature = "replay")]
-            if let Some(pending) = &mut state.edges.pending {
-                pending.relative.observe(&frame, index);
+            {
+                let state = &mut *state;
+                if let Some(pending) = &mut state.edges.pending {
+                    for (seat, control, delta) in
+                        crate::relative::event_controls(&frame, index, &raw)
+                    {
+                        let Some(map) = maps.get(seat) else {
+                            continue;
+                        };
+                        for slot in map.binding_indices_for_input(control.binding) {
+                            if map.binding_context_token(slot).is_none() {
+                                continue;
+                            }
+                            let binding = &map.bindings()[slot];
+                            if !chord_held(&state.pressed_controls, binding, seat, control)
+                                || ActionSample::Relative(delta)
+                                    .value(control, binding, Vec2::ZERO)
+                                    .is_none()
+                            {
+                                continue;
+                            }
+                            pending.relative(
+                                ActionKey {
+                                    seat,
+                                    context: binding.context.clone(),
+                                    action: binding.action.clone(),
+                                },
+                                control,
+                                binding,
+                                delta,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

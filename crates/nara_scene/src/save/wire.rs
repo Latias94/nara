@@ -4,7 +4,7 @@ use super::{SaveError, SaveLocation};
 
 const MAGIC: &[u8; 4] = b"NSAV";
 const FORMAT_VERSION: u16 = 2;
-const VERSION_PREFIX_BYTES: usize = 6;
+pub(super) const VERSION_PREFIX_BYTES: usize = 6;
 const PREFIX_BYTES: usize = 32;
 pub(super) const HEADER_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -45,20 +45,13 @@ impl<'a> SaveFile<'a> {
         bytes: &'a [u8],
         location: impl FnOnce() -> SaveLocation,
     ) -> Result<Self, SaveError> {
+        if let Err(error) = check_version(bytes) {
+            return Err(error.at(location));
+        }
         let corrupt = |reason| SaveError::Corrupt {
             path: location(),
             reason,
         };
-        let Some(prefix) = bytes.first_chunk::<VERSION_PREFIX_BYTES>() else {
-            return Err(corrupt("truncated NSAV prefix"));
-        };
-        if &prefix[..4] != MAGIC {
-            return Err(corrupt("invalid NSAV magic"));
-        }
-        let format_version = u16::from_le_bytes([prefix[4], prefix[5]]);
-        if format_version != FORMAT_VERSION {
-            return Err(SaveError::UnsupportedFormatVersion(format_version));
-        }
         if !valid_size(bytes.len()) {
             return Err(corrupt("file size is outside the NSAV limits"));
         }
@@ -109,6 +102,37 @@ impl<'a> SaveFile<'a> {
             source,
         })
     }
+}
+
+pub(super) enum VersionError {
+    Corrupt(&'static str),
+    Unsupported(u16),
+}
+
+impl VersionError {
+    pub(super) fn at(self, location: impl FnOnce() -> SaveLocation) -> SaveError {
+        match self {
+            Self::Corrupt(reason) => SaveError::Corrupt {
+                path: location(),
+                reason,
+            },
+            Self::Unsupported(version) => SaveError::UnsupportedFormatVersion(version),
+        }
+    }
+}
+
+pub(super) fn check_version(bytes: &[u8]) -> Result<(), VersionError> {
+    let Some(prefix) = bytes.first_chunk::<VERSION_PREFIX_BYTES>() else {
+        return Err(VersionError::Corrupt("truncated NSAV prefix"));
+    };
+    if &prefix[..4] != MAGIC {
+        return Err(VersionError::Corrupt("invalid NSAV magic"));
+    }
+    let version = u16::from_le_bytes([prefix[4], prefix[5]]);
+    if version != FORMAT_VERSION {
+        return Err(VersionError::Unsupported(version));
+    }
+    Ok(())
 }
 
 pub(super) const fn valid_size(size: usize) -> bool {

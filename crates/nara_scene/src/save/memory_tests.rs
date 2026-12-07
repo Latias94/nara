@@ -611,3 +611,54 @@ fn slot_names_are_portable_and_leave_room_for_legacy_suffix() {
     assert!(SaveSlotKey::new(&"a".repeat(246)).is_ok());
     assert!(SaveSlotKey::new(&"a".repeat(247)).is_err());
 }
+
+#[test]
+fn receipt_recovery_rechecks_if_the_commit_lands_during_load() {
+    use std::sync::Mutex;
+    struct InFlight {
+        backend: MemorySaveBackend,
+        pending: Mutex<Option<SaveCommitRequest>>,
+    }
+    impl SaveBackend for InFlight {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.backend.capabilities()
+        }
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            Box::pin(async move {
+                let request = self.pending.lock().unwrap().take();
+                if let Some(request) = request {
+                    self.backend.commit(request).await?;
+                }
+                self.backend.load_slot(key).await
+            })
+        }
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.backend.commit(request)
+        }
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            operation: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            self.backend.inspect_operation(key, operation)
+        }
+    }
+    let key = SaveSlotKey::new("in-flight").unwrap();
+    let operation = SaveOperationId(42);
+    let store = SaveStore::with_backend(InFlight {
+        backend: MemorySaveBackend::default(),
+        pending: Mutex::new(Some(
+            SaveCommitRequest::put(key.clone(), None, operation, &Progress { checkpoint: 1 })
+                .unwrap(),
+        )),
+    });
+    let receipt = block_on(store.recover_commit_async(&key, None, operation)).unwrap();
+    assert_eq!(receipt.operation_id, operation);
+    assert_eq!(receipt.revision.revision, 1);
+}

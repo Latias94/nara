@@ -123,12 +123,7 @@ impl App {
     }
 
     pub(crate) fn transition_states(&mut self) -> Result<(), AppRunError> {
-        if self
-            .get_schedule(StateTransition)
-            .is_some_and(|schedule| schedule.systems_len() != 0)
-        {
-            self.frame_schedule(StateTransition)?;
-        }
+        self.frame_schedule(StateTransition)?;
         for index in 0..self.state_drivers.len() {
             (self.state_drivers[index].apply_pending)(self)?;
         }

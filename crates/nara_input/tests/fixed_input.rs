@@ -5,9 +5,10 @@ use nara_core::{ByteLimit, Vec2};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource, World};
 use nara_input::{
     ActionBinding, ActionContext, ActionEdge, ActionId, ActionMap, ActionMapBuilder,
-    ActionMapLimits, ActionMaps, ActionPhase, Axis2dBinding, AxisDeadZone, AxisValue,
-    ButtonTransitionPhase, GamepadAxis, GamepadInputKind, InputEdge, InputEdgeKind, InputPlugin,
-    InputPointerId, KeyCode, MouseAxis, MouseWheelUnit, RadialDeadZone, TouchPhase,
+    ActionMapLimits, ActionMaps, ActionPhase, ActionState, Axis2dBinding, AxisDeadZone, AxisValue,
+    ButtonTransitionPhase, GamepadAxis, GamepadInputKind, InputBinding, InputEdge, InputEdgeKind,
+    InputPlugin, InputPointerId, InputSeatId, KeyCode, MouseAxis, MouseWheelUnit, RadialDeadZone,
+    RebindPolicy, TouchPhase,
     replay::{
         FixedInput, FixedInputReplay, FixedInputReplayPlugin, RecordedActions, ReplayLog,
         ReplayObservation, ReplaySampleError, run_app_replay,
@@ -22,6 +23,7 @@ struct TickInput {
     tapped: bool,
     released: bool,
     held: bool,
+    pulses: [bool; 2],
     look: Vec2,
     wheel: f32,
     steer: f32,
@@ -86,6 +88,10 @@ fn fixture() -> App {
     )
     .unwrap();
 
+    app_with_map(map)
+}
+
+fn app_with_map(map: ActionMap) -> App {
     let mut app = App::new();
     app.add_plugins((InputPlugin, FixedInputReplayPlugin))
         .unwrap();
@@ -98,6 +104,7 @@ fn fixture() -> App {
                 tapped: input.just_pressed("tap"),
                 released: input.just_released("tap"),
                 held: input.button("held"),
+                pulses: [input.button("single"), input.button("double")],
                 look: input.axis_2d("look"),
                 wheel: input.axis("wheel"),
                 steer: input.axis("steer"),
@@ -291,4 +298,170 @@ fn recording_and_both_replay_drivers_round_trip_accumulated_input() {
         run_app_replay(&mut headless, log.clone(), log.metadata().clone(), observe).unwrap();
     assert_eq!(reproduced, log);
     assert_eq!(&headless.world().resource::<Seen>().0, expected);
+}
+
+fn key(key: KeyCode, phase: ButtonTransitionPhase) -> InputEdgeKind {
+    InputEdgeKind::Key { key, phase }
+}
+
+fn wheel_y(y: f32) -> InputEdgeKind {
+    InputEdgeKind::Wheel {
+        pointer: POINTER,
+        delta: Vec2::new(0.0, y),
+        unit: MouseWheelUnit::Lines,
+        phase: TouchPhase::Moved,
+        position: None,
+    }
+}
+
+#[test]
+fn pending_wheel_keeps_its_binding_and_precedes_a_later_digital_edge() {
+    let mut app = fixture();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .start_recording(observe);
+    send(&mut app, [wheel_y(0.75)]);
+    app.update_with_delta(STEP / 2).unwrap();
+    let mut maps = app.world_mut().unwrap().resource_mut::<ActionMaps>();
+    let map = maps.get_mut(InputSeatId::PRIMARY).unwrap();
+    let (slot, binding) = map
+        .bindings()
+        .iter()
+        .enumerate()
+        .find(|(_, binding)| binding.action.as_str() == "wheel")
+        .unwrap();
+    let binding = binding.clone();
+    map.rebind(
+        slot,
+        &binding,
+        InputBinding::MouseWheelAxis(MouseAxis::X),
+        RebindPolicy::Replace,
+    )
+    .unwrap();
+    send(
+        &mut app,
+        [
+            wheel_y(1.0),
+            key(KeyCode::Space, ButtonTransitionPhase::Pressed),
+        ],
+    );
+    app.update_with_delta(STEP - STEP / 2).unwrap();
+    let tick = &app.world().resource::<Seen>().0[0];
+    assert_eq!(tick.wheel, 0.75);
+    let live = tick.edges.clone();
+    let log = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .finish_recording()
+        .unwrap();
+    let mut recorded = ActionState::default();
+    log.ticks()[0].load_input(&mut recorded);
+    for edges in [live.as_slice(), recorded.edges()] {
+        assert!(
+            edges
+                .iter()
+                .map(|edge| edge.action.as_str())
+                .eq(["wheel", "tap"])
+        );
+        assert_eq!(
+            edges[0].binding,
+            Some(InputBinding::MouseWheelAxis(MouseAxis::Y))
+        );
+    }
+}
+
+#[test]
+fn pending_relative_chord_uses_the_modifier_state_at_arrival() {
+    let wheel = ActionBinding::mouse_wheel_axis(ActionId::new("wheel").unwrap(), MouseAxis::Y)
+        .with_chord(&[InputBinding::Key(KeyCode::ShiftLeft)]);
+    let mut app = app_with_map(ActionMap::from_bindings([wheel]).unwrap());
+    send(
+        &mut app,
+        [
+            key(KeyCode::ShiftLeft, ButtonTransitionPhase::Pressed),
+            wheel_y(0.25),
+        ],
+    );
+    app.update_with_delta(STEP / 2).unwrap();
+    send(
+        &mut app,
+        [
+            key(KeyCode::ShiftLeft, ButtonTransitionPhase::Released),
+            wheel_y(0.5),
+        ],
+    );
+    app.update_with_delta(STEP - STEP / 2).unwrap();
+    let tick = &app.world().resource::<Seen>().0[0];
+    assert_eq!(tick.wheel, 0.25);
+    assert!(
+        tick.edges
+            .iter()
+            .map(|edge| edge.action.as_str())
+            .eq(["wheel"])
+    );
+}
+
+#[test]
+fn cursor_delta_in_one_frame_survives_raw_motion_in_the_next() {
+    let mut app = fixture();
+    let position = |x| InputEdgeKind::PointerMoved {
+        pointer: POINTER,
+        position: Vec2::new(x, 0.0),
+    };
+    send(&mut app, [position(10.0), position(10.25)]);
+    app.update_with_delta(STEP / 2).unwrap();
+    send(
+        &mut app,
+        [
+            position(50.0),
+            InputEdgeKind::MouseMotion {
+                pointer: POINTER,
+                delta: Vec2::new(0.5, 0.0),
+            },
+        ],
+    );
+    app.update_with_delta(STEP - STEP / 2).unwrap();
+    assert_eq!(
+        app.world().resource::<Seen>().0[0].look,
+        Vec2::new(0.75, 0.0)
+    );
+}
+
+#[test]
+fn tap_and_double_tap_are_consumed_on_the_first_catch_up_tick() {
+    let single =
+        ActionBinding::key(ActionId::new("single").unwrap(), KeyCode::Space).with_tap(STEP * 4);
+    let double = ActionBinding::key(ActionId::new("double").unwrap(), KeyCode::KeyE)
+        .with_double_tap(STEP * 4, STEP * 4);
+    let mut app = app_with_map(ActionMap::from_bindings([single, double]).unwrap());
+    let tap = |code| {
+        [
+            key(code, ButtonTransitionPhase::Pressed),
+            key(code, ButtonTransitionPhase::Released),
+        ]
+    };
+    send(&mut app, tap(KeyCode::KeyE));
+    app.update_with_delta(STEP / 2).unwrap();
+    send(
+        &mut app,
+        tap(KeyCode::Space).into_iter().chain(tap(KeyCode::KeyE)),
+    );
+    app.update_with_delta(STEP * 3 - STEP / 2).unwrap();
+    let seen = &app.world().resource::<Seen>().0;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].pulses, [true, true]);
+    assert!(
+        seen[0]
+            .edges
+            .iter()
+            .map(|edge| edge.action.as_str())
+            .eq(["single", "double"])
+    );
+    assert!(
+        seen[1..]
+            .iter()
+            .all(|tick| tick.pulses == [false, false] && tick.edges.is_empty())
+    );
 }

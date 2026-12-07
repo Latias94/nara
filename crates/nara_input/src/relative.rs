@@ -24,12 +24,6 @@ struct Deltas {
 }
 
 impl RelativeInput {
-    #[cfg(feature = "replay")]
-    pub(crate) fn clear_endpoint(&mut self, window: InputWindowId, seat: InputSeatId) {
-        self.0
-            .retain(|&(owner, player, _), _| (owner, player) != (window, seat));
-    }
-
     pub(crate) fn apply_loss(&mut self, loss: ControlLoss) {
         self.0.retain(|&(window, seat, pointer), _| {
             !loss.affects_device(window, seat, Device::Pointer(pointer))
@@ -113,6 +107,55 @@ pub(crate) fn raw_pointers(frame: &InputFrame) -> BTreeSet<Pointer> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(feature = "replay")]
+pub(crate) fn event_controls(
+    frame: &InputFrame,
+    index: usize,
+    raw: &BTreeSet<Pointer>,
+) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> {
+    let edge = &frame.edges()[index];
+    let sample = if frame.is_consumed(index) {
+        None
+    } else {
+        match edge.kind {
+            InputEdgeKind::MouseMotion { pointer, delta } => Some((pointer, delta, true)),
+            InputEdgeKind::PointerMoved { pointer, .. }
+                if !raw.contains(&(edge.window, edge.seat, pointer)) =>
+            {
+                Some((pointer, frame.pointer_delta(index), true))
+            }
+            InputEdgeKind::Wheel {
+                pointer,
+                delta,
+                phase,
+                ..
+            } if phase != TouchPhase::Cancelled => Some((pointer, delta, false)),
+            _ => None,
+        }
+    };
+    sample
+        .into_iter()
+        .flat_map(move |(pointer, delta, motion)| {
+            [MouseAxis::X, MouseAxis::Y]
+                .into_iter()
+                .filter_map(move |axis| {
+                    (delta != Vec2::ZERO && delta.is_finite()).then_some((
+                        edge.seat,
+                        Control {
+                            window: edge.window,
+                            device: Device::Pointer(pointer),
+                            binding: if motion {
+                                InputBinding::MouseMotionAxis(axis)
+                            } else {
+                                InputBinding::MouseWheelAxis(axis)
+                            },
+                        },
+                        delta,
+                    ))
+                })
+        })
 }
 
 /// Returns a candidate for a capture without introducing a held input sample.

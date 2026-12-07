@@ -1156,3 +1156,43 @@ fn retiring_session_ignores_close_input_and_accepts_destroyed() {
         &WinitWindowEvent::CloseRequested
     ));
 }
+
+#[test]
+fn reported_insets_survive_stale_ecs_values_and_invalid_proposals() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let insets = WindowSafeAreaInsets::new(3.0, 4.0, 5.0, 6.0).unwrap();
+    let expected = WindowResolution::new(800, 600).with_safe_area_insets(insets);
+    state.publish_window_resize(id, expected).unwrap();
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("inset-only report")
+        })
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        expected
+    );
+    state
+        .runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world
+                .get_mut::<Window>(entity)
+                .unwrap()
+                .resolution
+                .safe_area_insets
+                .top = f32::NAN;
+        })
+        .unwrap();
+    let stamp = state.backend_windows.surface_lifecycle(id).unwrap();
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("invalid insets")
+        })
+        .unwrap();
+    assert_eq!(state.backend_windows.surface_lifecycle(id).unwrap(), stamp);
+    finish_unit_app(state);
+}
