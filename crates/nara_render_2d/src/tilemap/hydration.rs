@@ -49,6 +49,7 @@ impl Plugin for TilemapSourceHydrationPlugin {
 struct HydratedTilemap {
     image: Option<ImageRequest>,
     applied: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
+    rejected: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     grid_changed: bool,
     generated: Option<Arc<()>>,
 }
@@ -90,7 +91,7 @@ fn hydrate_tilemaps(
         let tracked = tracked
             .as_deref_mut()
             .unwrap_or_else(|| new.insert(HydratedTilemap::default()));
-        tracked.grid_changed |= source.is_changed();
+        tracked.grid_changed |= source.is_changed() || map.is_none();
         if let Some((handle, revision)) = asset.and_then(TilemapAsset::ready)
             && let Some(tileset) = tilesets.get(handle)
             && let Some(image) = request_image(
@@ -113,14 +114,15 @@ fn hydrate_tilemaps(
                 let new = new.take();
                 let revision = revision.clone();
                 let tileset_id = source.tileset;
-                commands
-                    .entity(entity)
-                    .queue_silenced(move |mut entity: EntityWorldMut| {
+                commands.entity(entity).queue_handled(
+                    move |mut entity: EntityWorldMut| {
                         if let Some(new) = new {
                             entity.insert_if_new(new);
                         }
-                        apply_hydration(entity, visual, handle, revision, tileset_id);
-                    });
+                        apply_hydration(entity, visual, handle, revision, tileset_id)
+                    },
+                    warn,
+                );
             }
         }
         if let Some(new) = new {
@@ -135,25 +137,69 @@ fn apply_hydration(
     handle: Handle<TileSetAsset>,
     revision: AssetSlotRevision,
     tileset_id: AssetId,
-) {
+) -> Result<(), BevyError> {
     let Some(source) = entity
         .get::<TilemapSource>()
         .filter(|source| source.tileset == tileset_id)
-        .cloned()
     else {
-        return;
+        return Ok(());
     };
+    let tracked = entity.get::<HydratedTilemap>();
+    let map = entity.get::<Tilemap>();
+    let grid_changed = map.is_none() || tracked.is_none_or(|tracked| tracked.grid_changed);
+    let tileset_changed = tracked
+        .and_then(|tracked| tracked.applied.as_ref())
+        .is_none_or(|(old, applied)| *old != handle || *applied != revision);
+    let tilesets = entity.world().resource::<Assets<TileSetAsset>>();
+    let Some(tileset) = tilesets
+        .get(handle)
+        .filter(|_| tilesets.slot_revision(handle) == revision)
+    else {
+        return Ok(());
+    };
+    // Validate and solve painted cells before changing the grid or its visual tileset.
+    let refresh = map
+        .filter(|map| tileset_changed && !map.terrains.is_empty())
+        .map(|map| map.prepare_terrain_refresh(tileset, map.terrain_seed))
+        .transpose();
+    let refresh = match refresh {
+        Ok(refresh) => refresh,
+        Err(error) => {
+            if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
+                if tracked
+                    .rejected
+                    .as_ref()
+                    .is_some_and(|(old, rejected)| *old == handle && *rejected == revision)
+                {
+                    return Ok(());
+                }
+                tracked.rejected = Some((handle, revision));
+            }
+            return Err(BevyError::warning(format!(
+                "tilemap source on {}: {error}",
+                entity.id()
+            )));
+        }
+    };
+    let source = grid_changed.then(|| source.clone());
     let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
-        sync_grid(&mut map, &source);
+        if let Some(refresh) = refresh {
+            map.apply_terrain_refresh(refresh);
+        }
+        if let Some(source) = &source {
+            sync_grid(&mut map, source);
+        }
         map.set_authored_tileset(visual);
         None
-    } else {
+    } else if let Some(source) = &source {
         let mut map = Tilemap::new(source.tile_size);
-        sync_grid(&mut map, &source);
+        sync_grid(&mut map, source);
         map.set_authored_tileset(visual);
         let instance = Arc::clone(map.instance());
         entity.insert(map);
         Some(instance)
+    } else {
+        return Ok(());
     };
     let instance = Arc::clone(entity.get::<Tilemap>().expect("hydrated map").instance());
     if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
@@ -164,8 +210,10 @@ fn apply_hydration(
                 .filter(|old| Arc::ptr_eq(old, &instance))
         });
         tracked.applied = Some((handle, revision));
+        tracked.rejected = None;
         tracked.grid_changed = false;
     }
+    Ok(())
 }
 
 fn remove_generated_map(mut entity: EntityWorldMut<'_>) {
@@ -234,6 +282,9 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
     let obsolete: Vec<_> = map
         .cells()
         .filter_map(|(coord, _)| {
+            if map.terrain_at(coord).is_some() {
+                return None;
+            }
             let x = i64::from(coord.x) - i64::from(source.origin_x);
             let y = i64::from(coord.y) - i64::from(source.origin_y);
             let occupied = (0..i64::from(source.width)).contains(&x)
@@ -254,6 +305,9 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
             && let Some((x, y)) = source.cell_coordinates(index)
         {
             let coord = TileCoord::new(x, y);
+            if map.terrain_at(coord).is_some() {
+                continue;
+            }
             let cell = TileCell::new(TileIndex::new(u32::from(tile)));
             if map.get_cell(coord) != Some(&cell) {
                 map.set_cell(coord, cell);

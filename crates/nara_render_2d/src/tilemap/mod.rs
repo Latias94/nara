@@ -4,9 +4,7 @@
 mod hydration;
 mod terrain;
 
-use std::collections::BTreeMap;
-#[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::material::{AlphaMode2d, SamplerDescriptor};
 use nara_asset::Handle;
@@ -18,6 +16,7 @@ use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
+use nara_asset::tilemap::TileRuleLookup;
 
 pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
@@ -263,6 +262,7 @@ pub struct Tilemap {
     cells: BTreeMap<TileCoord, TileCell>,
     terrains: BTreeMap<TileCoord, TileTerrainId>,
     terrain_seed: u64,
+    terrain_rules: Option<Arc<TileRuleLookup<'static>>>,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
     #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -282,6 +282,7 @@ impl Clone for Tilemap {
             cells: self.cells.clone(),
             terrains: self.terrains.clone(),
             terrain_seed: self.terrain_seed,
+            terrain_rules: self.terrain_rules.clone(),
             chunks: self.chunks.clone(),
             next_dirty_revision: self.next_dirty_revision,
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -301,6 +302,7 @@ impl PartialEq for Tilemap {
             && self.cells == other.cells
             && self.terrains == other.terrains
             && self.terrain_seed == other.terrain_seed
+            && self.terrain_rules == other.terrain_rules
             && self.next_dirty_revision == other.next_dirty_revision
             && self.dirty_chunks().eq(other.dirty_chunks())
     }
@@ -320,6 +322,7 @@ impl Tilemap {
             cells: BTreeMap::new(),
             terrains: BTreeMap::new(),
             terrain_seed: 0,
+            terrain_rules: None,
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -419,14 +422,28 @@ impl Tilemap {
         self.tile_size.is_finite() && self.tile_size.cmpgt(Vec2::ZERO).all()
     }
 
+    /// Writes a manual tile, replacing terrain ownership and refreshing its neighbors.
     pub fn set_cell(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
+        let previous = self.set_cell_value(coord, cell);
+        self.clear_terrain_ownership(coord);
+        previous
+    }
+
+    fn set_cell_value(&mut self, coord: TileCoord, cell: TileCell) -> Option<TileCell> {
         let previous = self.cells.insert(coord, cell);
         let chunk = self.mark_dirty(coord.chunk());
         chunk.cell_count += usize::from(previous.is_none());
         previous
     }
 
+    /// Erases a tile and its terrain ownership, refreshing affected neighbors.
     pub fn remove_cell(&mut self, coord: TileCoord) -> Option<TileCell> {
+        let previous = self.remove_cell_value(coord);
+        self.clear_terrain_ownership(coord);
+        previous
+    }
+
+    fn remove_cell_value(&mut self, coord: TileCoord) -> Option<TileCell> {
         let previous = self.cells.remove(&coord);
         if previous.is_some() {
             self.mark_dirty(coord.chunk()).cell_count -= 1;

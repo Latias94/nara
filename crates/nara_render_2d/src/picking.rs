@@ -1,4 +1,4 @@
-//! Geometry-based picking for sprites using the same layer and painter order as drawing.
+//! Geometry-based picking for sprites and meshes using their painter order.
 
 use nara_core::Vec2;
 use nara_ecs::{
@@ -55,7 +55,7 @@ impl RayPick2d {
         })
     }
 
-    /// Picks a quad from a successfully rendered 2D view, including an offscreen image.
+    /// Picks submitted geometry from a successfully rendered 2D view, including an offscreen image.
     /// Use the physical target and stamp from the render report or image lease, and pass
     /// pixels in the final output, including any canvas scale and letterboxing.
     #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
@@ -101,6 +101,7 @@ mod plugin {
         App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory,
         PluginDeclaration, PluginError, PluginId,
     };
+    use nara_asset::Assets;
     use nara_ecs::{
         Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, With,
         bevy_ecs::{
@@ -118,6 +119,8 @@ mod plugin {
 
     use crate::{
         camera::{CameraLayers2d, parallax::ParallaxScene},
+        mesh_picking::{self, MeshPickItem},
+        mesh2d::Mesh2dAsset,
         sprite::Sprite,
     };
 
@@ -215,6 +218,8 @@ mod plugin {
         camera_layers: Option<Res<'w, CameraLayers2d>>,
         render_layers: Query<'w, 's, &'static RenderLayers>,
         sprites: PickableSpriteQuery<'w, 's>,
+        meshes: Query<'w, 's, MeshPickItem<'static>, With<Pickable2d>>,
+        mesh_assets: Option<Res<'w, Assets<Mesh2dAsset>>>,
         parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
         children: Query<'w, 's, &'static Children, Allow<Disabled>>,
         entities: &'w Entities,
@@ -314,9 +319,8 @@ mod plugin {
             let max_depth = self.entities.len() as usize;
             let hierarchy =
                 |entity| hierarchy_order_queries(&self.parents, &self.children, max_depth, entity);
-            self.sprites
-                .iter()
-                .filter_map(|(entity, sprite, global, visibility, sprite_layers)| {
+            let sprite_hits = self.sprites.iter().filter_map(
+                |(entity, sprite, global, visibility, sprite_layers)| {
                     if visibility.is_some_and(|visibility| !visibility.get())
                         || !layers.intersects(sprite_layers.copied().unwrap_or_default())
                     {
@@ -327,7 +331,23 @@ mod plugin {
                         .flatten();
                     let order = hit_order(sprite, global, projected.world_position, pose)?;
                     Some((entity, order))
-                })
+                },
+            );
+            let mesh_hits = self.meshes.iter().filter_map(|item| {
+                mesh_picking::hit_order(
+                    self.mesh_assets.as_deref()?,
+                    item,
+                    projected.world_position,
+                    layers,
+                    |entity| {
+                        self.parallax
+                            .placement(entity, projected.mapping)
+                            .map(|pose| pose.presented)
+                    },
+                )
+            });
+            sprite_hits
+                .chain(mesh_hits)
                 .max_by(|(left, left_order), (right, right_order)| {
                     left_order.cmp(right_order).then_with(|| {
                         hierarchy(*left)
@@ -777,7 +797,7 @@ mod tests {
     }
 }
 
-/// Returns the topmost visible [`Pickable2d`] sprite containing a world point in its quad.
+/// Returns the topmost visible [`Pickable2d`] sprite or mesh containing a world point.
 /// Use after spatial propagation to query the completed transforms and inherited visibility.
 #[must_use]
 pub fn pick_2d(world: &World, world_position: Vec2, layers: RenderLayers) -> Option<Entity> {
@@ -793,35 +813,47 @@ fn pick_with_translation(
     if !world_position.is_finite() || layers.is_empty() {
         return None;
     }
-    let mut sprites = world.try_query_filtered::<(
-        Entity,
-        &Sprite,
-        &GlobalTransform2d,
-        Option<&InheritedVisibility>,
-    ), With<Pickable2d>>()?;
-    sprites
-        .iter(world)
-        .filter_map(|(entity, sprite, global, visibility)| {
-            if visibility.is_some_and(|visibility| !visibility.get())
-                || !layers.intersects(
-                    world
-                        .get::<RenderLayers>(entity)
-                        .copied()
-                        .unwrap_or_default(),
-                )
-            {
-                return None;
-            }
-            let order = hit_order(sprite, global, world_position, placement(entity))?;
-            Some((entity, order))
+    let compare = |(left, left_order): &(Entity, PainterOrder),
+                   (right, right_order): &(Entity, PainterOrder)| {
+        left_order.cmp(right_order).then_with(|| {
+            hierarchy_order(world, *left)
+                .cmp(&hierarchy_order(world, *right))
+                .then_with(|| left.index_u32().cmp(&right.index_u32()))
         })
-        .max_by(|(left, left_order), (right, right_order)| {
-            left_order.cmp(right_order).then_with(|| {
-                hierarchy_order(world, *left)
-                    .cmp(&hierarchy_order(world, *right))
-                    .then_with(|| left.index_u32().cmp(&right.index_u32()))
-            })
-        })
+    };
+    let sprite = world
+        .try_query_filtered::<(
+            Entity,
+            &Sprite,
+            &GlobalTransform2d,
+            Option<&InheritedVisibility>,
+        ), With<Pickable2d>>()
+        .and_then(|mut sprites| {
+            sprites
+                .iter(world)
+                .filter_map(|(entity, sprite, global, visibility)| {
+                    if visibility.is_some_and(|visibility| !visibility.get())
+                        || !layers.intersects(
+                            world
+                                .get::<RenderLayers>(entity)
+                                .copied()
+                                .unwrap_or_default(),
+                        )
+                    {
+                        return None;
+                    }
+                    let order = hit_order(sprite, global, world_position, placement(entity))?;
+                    Some((entity, order))
+                })
+                .max_by(compare)
+        });
+    let mesh = crate::mesh_picking::pick_mesh(world, world_position, layers, |entity| {
+        placement(entity).map(|pose| pose.presented)
+    });
+    sprite
+        .into_iter()
+        .chain(mesh)
+        .max_by(compare)
         .map(|(entity, _)| entity)
 }
 
@@ -854,9 +886,15 @@ fn hit_order(
     })
 }
 
-fn hierarchy_order(world: &World, mut entity: Entity) -> (u32, Vec<usize>) {
-    let initial = entity.index_u32();
+pub(crate) fn hierarchy_order(world: &World, entity: Entity) -> (u32, Vec<usize>) {
     let mut path = Vec::new();
+    let root = hierarchy_root(world, entity, &mut path);
+    (root, path)
+}
+
+pub(crate) fn hierarchy_root(world: &World, mut entity: Entity, path: &mut Vec<usize>) -> u32 {
+    let initial = entity.index_u32();
+    path.clear();
     while let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) {
         let Some(index) = world
             .get::<Children>(parent)
@@ -867,9 +905,10 @@ fn hierarchy_order(world: &World, mut entity: Entity) -> (u32, Vec<usize>) {
         path.push(index);
         entity = parent;
         if path.len() >= world.entities().len() as usize {
-            return (initial, Vec::new());
+            path.clear();
+            return initial;
         }
     }
     path.reverse();
-    (entity.index_u32(), path)
+    entity.index_u32()
 }

@@ -6,7 +6,7 @@ use nara_render_core::{
     image::{ImageAsset, PreparedImageSnapshot},
     runtime_integration::RenderExtractSet,
 };
-use nara_render_data::{RenderLayers, Unlit2d};
+use nara_render_data::{Pickable2d, RenderLayers, Unlit2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use super::{Mesh2d, Mesh2dAsset};
@@ -25,6 +25,7 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) z: f32,
     pub(crate) layers: RenderLayers,
     pub(crate) unlit: bool,
+    pub(crate) pickable: bool,
 }
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
@@ -43,6 +44,7 @@ type MeshInstances<'w, 's> = Query<
         Option<&'static InheritedVisibility>,
         Option<&'static RenderLayers>,
         Has<Unlit2d>,
+        Has<Pickable2d>,
     ),
 >;
 
@@ -55,7 +57,7 @@ fn extract(
 ) {
     extracted.0.clear();
     extracted.0.extend(entities.iter().filter_map(
-        |(entity, mesh, global, visible, layers, unlit)| {
+        |(entity, mesh, global, visible, layers, unlit, pickable)| {
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
                 return None;
             }
@@ -83,6 +85,7 @@ fn extract(
                 z,
                 layers: layers.copied().unwrap_or_default(),
                 unlit,
+                pickable,
             })
         },
     ));

@@ -3,20 +3,30 @@ use std::{
     sync::{RwLock, Weak},
 };
 
-use nara_core::Vec2;
+use nara_core::{Affine2, Vec2};
 use nara_ecs::{Entity, Resource, bevy_ecs::entity::Entities};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImageRegistration, RenderPresentationStamp,
-    RenderTarget, RenderViewId, ViewLoadOp, WorldCanvasFrame, viewport_physical_to_clip,
+    RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, WorldCanvasFrame,
+    viewport_physical_to_clip,
 };
 
-use crate::picking::{PointerPickEvent2d, in_viewport};
+use crate::{
+    mesh_picking,
+    mesh2d::Mesh2dAsset,
+    picking::{PointerPickEvent2d, in_viewport},
+};
+use nara_render_data::RenderLayers;
 
 use super::QueuedSpriteItem;
 
+/// Original batch and instance position, including instances omitted from picking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DrawPosition(pub(crate) usize, pub(crate) usize);
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PickQuad2d {
-    view_index: usize,
+    pub(crate) position: DrawPosition,
     entity: Entity,
     center: Vec2,
     x: Vec2,
@@ -24,9 +34,9 @@ pub(crate) struct PickQuad2d {
 }
 
 impl PickQuad2d {
-    pub(crate) fn from_item(item: &QueuedSpriteItem) -> Self {
+    pub(crate) fn from_item(item: &QueuedSpriteItem, position: DrawPosition) -> Self {
         Self {
-            view_index: item.view_index,
+            position,
             entity: item.entity,
             center: item.instance.center,
             x: item.instance.x_axis,
@@ -46,9 +56,45 @@ impl PickQuad2d {
     }
 }
 
+pub(crate) struct PickMesh2d {
+    pub(crate) entity: Entity,
+    pub(crate) geometry: Mesh2dAsset,
+    pub(crate) affine: Affine2,
+    pub(crate) layers: RenderLayers,
+}
+
+pub(crate) enum PresentedPick2d {
+    Quad(PickQuad2d),
+    Mesh(PickMesh2d),
+}
+
+impl PresentedPick2d {
+    fn entity(&self) -> Entity {
+        match self {
+            Self::Quad(quad) => quad.entity,
+            Self::Mesh(mesh) => mesh.entity,
+        }
+    }
+
+    fn contains(&self, clip: Vec2, mapping: ViewMapping2d, layers: RenderLayers) -> bool {
+        match self {
+            Self::Quad(quad) => quad.contains(clip),
+            Self::Mesh(mesh) => {
+                let affine = Affine2::from_cols(
+                    mapping.world_vector_to_clip(mesh.affine.matrix2.x_axis),
+                    mapping.world_vector_to_clip(mesh.affine.matrix2.y_axis),
+                    mapping.world_to_clip(mesh.affine.translation),
+                );
+                layers.intersects(mesh.layers) && mesh_picking::hit(&mesh.geometry, affine, clip)
+            }
+        }
+    }
+}
+
 struct PresentedView {
     view: ExtractedView,
-    quads: Vec<PickQuad2d>,
+    layers: RenderLayers,
+    picks: Vec<PresentedPick2d>,
 }
 
 pub(crate) type PickLiveness = dyn Fn() -> bool + Send + Sync;
@@ -62,13 +108,13 @@ pub(crate) struct PresentedTarget2d {
 }
 
 impl PresentedTarget2d {
-    pub(crate) fn capture(frame: &RenderFramePacket, quads: &[PickQuad2d]) -> Self {
+    pub(crate) fn capture(frame: &RenderFramePacket) -> Self {
         let first = frame
             .views()
             .iter()
             .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
             .unwrap_or(0);
-        let mut views: HashMap<_, _> = frame.views()[first..]
+        let views = frame.views()[first..]
             .iter()
             .filter(|view| view.mapping_2d().is_some())
             .map(|&view| {
@@ -76,18 +122,12 @@ impl PresentedTarget2d {
                     view.id,
                     PresentedView {
                         view,
-                        quads: Vec::new(),
+                        layers: RenderLayers::default(),
+                        picks: Vec::new(),
                     },
                 )
             })
             .collect();
-        for quad in quads {
-            if let Some(index) = frame.local_view_index(quad.view_index)
-                && let Some(view) = views.get_mut(&frame.views()[index].id)
-            {
-                view.quads.push(quad.clone());
-            }
-        }
         Self {
             stamp: frame.presentation_stamp(),
             registration: frame.image_registration().cloned(),
@@ -95,6 +135,16 @@ impl PresentedTarget2d {
             canvas: frame.world_canvas(),
             views,
         }
+    }
+
+    pub(crate) fn pick_list(
+        &mut self,
+        view: RenderViewId,
+        layers: RenderLayers,
+    ) -> Option<&mut Vec<PresentedPick2d>> {
+        let presented = self.views.get_mut(&view)?;
+        presented.layers = layers;
+        Some(&mut presented.picks)
     }
 
     pub(crate) fn set_producer_live(&mut self, live: Weak<PickLiveness>) {
@@ -199,13 +249,16 @@ impl PresentedTarget2d {
         let presented = self.views.get(&view)?;
         in_viewport(&presented.view, raster_position)?;
         let clip = viewport_physical_to_clip(presented.view.viewport, raster_position)?;
-        let world_position = presented.view.mapping_2d()?.clip_to_world(clip);
+        let mapping = presented.view.mapping_2d()?;
+        let world_position = mapping.clip_to_world(clip);
         let entity = presented
-            .quads
+            .picks
             .iter()
             .rev()
-            .find(|quad| entities.contains(quad.entity) && quad.contains(clip))?
-            .entity;
+            .find(|pick| {
+                entities.contains(pick.entity()) && pick.contains(clip, mapping, presented.layers)
+            })?
+            .entity();
         Some(PointerPickEvent2d {
             entity,
             camera: presented.view.camera_entity,
@@ -256,16 +309,17 @@ mod tests {
             builder.add_image_targets(&targets);
             let frame = builder.build().unwrap();
             let packet = &frame.packets()[0];
-            let mut capture = PresentedTarget2d::capture(
-                packet,
-                &[PickQuad2d {
-                    view_index: 0,
+            let mut capture = PresentedTarget2d::capture(packet);
+            capture
+                .pick_list(view.id, RenderLayers::default())
+                .unwrap()
+                .push(PresentedPick2d::Quad(PickQuad2d {
+                    position: DrawPosition(0, 0),
                     entity,
                     center: Vec2::ZERO,
                     x: Vec2::X,
                     y: Vec2::Y,
-                }],
-            );
+                }));
             let registration = capture.registration.clone().unwrap();
             capture.set_producer_live(Arc::downgrade(epoch));
             let stamp = packet.presentation_stamp();

@@ -8,7 +8,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
-use super::meshes::DrawPosition;
+use super::DrawPosition;
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteInstance};
 use crate::tilemap::TileChunkCoord;

@@ -1,6 +1,6 @@
 use nara_core::Vec2;
 
-use super::{Mesh2dAsset, Mesh2dError, Mesh2dVertex, validate_counts};
+use super::{Mesh2dAsset, Mesh2dError, Mesh2dVertex, validate_counts, validate_geometry};
 
 const MAGIC: &[u8; 4] = b"NMS2";
 pub(super) const VERSION: u16 = 1;
@@ -58,34 +58,40 @@ impl Mesh2dAsset {
             return Err(Mesh2dError::InvalidCooked("incorrect mesh data length"));
         }
         let (vertices, indices) = body.split_at(vertex_count * VERTEX_BYTES);
+        let vertices = vertices.as_chunks::<VERTEX_BYTES>().0;
+        let indices = indices.as_chunks::<4>().0;
+        let bounds = validate_geometry(
+            vertices.iter().map(decode_vertex),
+            indices.iter().copied().map(u32::from_le_bytes),
+            vertex_count,
+        )?;
         let mut decoded_vertices = Vec::new();
         decoded_vertices.try_reserve_exact(vertex_count)?;
-        for vertex in vertices.as_chunks::<VERTEX_BYTES>().0 {
-            let [x, y, u, v, r, g, b, a] = std::array::from_fn(|index| {
-                let offset = index * 4;
-                f32::from_le_bytes(
-                    vertex[offset..offset + 4]
-                        .try_into()
-                        .expect("fixed NMS2 vertex field"),
-                )
-            });
-            decoded_vertices.push(Mesh2dVertex {
-                position: Vec2::new(x, y),
-                uv: Vec2::new(u, v),
-                color: [r, g, b, a],
-            });
-        }
+        decoded_vertices.extend(vertices.iter().map(decode_vertex));
         let mut decoded_indices = Vec::new();
         decoded_indices.try_reserve_exact(index_count)?;
-        decoded_indices.extend(
-            indices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes),
-        );
-        Self::new(decoded_vertices, decoded_indices)
+        decoded_indices.extend(indices.iter().copied().map(u32::from_le_bytes));
+        Ok(Self::from_validated(
+            decoded_vertices,
+            decoded_indices,
+            bounds,
+        ))
+    }
+}
+
+fn decode_vertex(vertex: &[u8; VERTEX_BYTES]) -> Mesh2dVertex {
+    let [x, y, u, v, r, g, b, a] = std::array::from_fn(|index| {
+        let offset = index * 4;
+        f32::from_le_bytes(
+            vertex[offset..offset + 4]
+                .try_into()
+                .expect("fixed NMS2 vertex field"),
+        )
+    });
+    Mesh2dVertex {
+        position: Vec2::new(x, y),
+        uv: Vec2::new(u, v),
+        color: [r, g, b, a],
     }
 }
 

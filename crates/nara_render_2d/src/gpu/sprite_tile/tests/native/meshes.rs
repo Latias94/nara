@@ -90,3 +90,180 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     assert_no_native_creates(warm);
     runtime.finish().unwrap();
 }
+
+#[cfg(feature = "picking-input")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
+    use crate::{
+        Camera2d, Camera2dPlugin, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
+        sprite_render::SpriteRenderPlugin,
+    };
+    use nara_app::App;
+    use nara_ecs::bevy_ecs::message::Messages;
+    use nara_input::{
+        ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPlugin, InputPointerId, InputSeatId,
+        InputWindowId, MouseButton,
+    };
+    use nara_render_core::{
+        RenderFrameBuilder, RenderPlugin, WorldInputMapping2d, image::ImagePreparePlugin,
+        runtime_integration::publish_presented_world_frame,
+    };
+    use nara_render_data::Pickable2d;
+    use nara_scene::spatial::SpatialPlugin;
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+
+    let mut harness = NativeSceneTest::new();
+    let mut app = App::new();
+    app.add_plugins((
+        SpatialPlugin,
+        InputPlugin,
+        RayPick2dPlugin,
+        AssetPlugin,
+        ImagePlugin,
+        Mesh2dPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+    ))
+    .unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(8, 4),
+        focused: true,
+        ..Default::default()
+    };
+    let target = RenderTarget::Window(window.id);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(PrimaryWindowId(window.id));
+    world.spawn(window.clone());
+    world.spawn(Camera2d {
+        target,
+        viewport_height: 4.0,
+        clear_color: Some(Color::BLACK),
+        ..Default::default()
+    });
+    let bottom = world
+        .spawn((
+            Sprite::from_color(Vec2::new(8.0, 4.0), Color::rgb(1.0, 0.0, 0.0)),
+            Transform2d::IDENTITY.with_z(-1.0),
+            Pickable2d,
+        ))
+        .id();
+    let top = world
+        .spawn((
+            Sprite::from_color(Vec2::new(4.0, 4.0), Color::rgb(0.0, 0.0, 1.0)),
+            Transform2d::from_xy(2.0, 0.0).with_z(1.0),
+            Pickable2d,
+        ))
+        .id();
+    let geometry = nara_asset::allocate_anonymous_handle().unwrap();
+    world.resource_mut::<Assets<Mesh2dAsset>>().insert(
+        geometry,
+        Mesh2dAsset::convex_polygon(
+            &[
+                Vec2::new(-4.0, -2.0),
+                Vec2::new(4.0, -2.0),
+                Vec2::new(-4.0, 2.0),
+            ],
+            [0.0, 1.0, 0.0, 1.0],
+        )
+        .unwrap(),
+    );
+    let mesh = world
+        .spawn((
+            Mesh2d {
+                alpha_mode: AlphaMode2d::Opaque,
+                ..Mesh2d::new(geometry)
+            },
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let batches = world.resource::<SpriteBatches>();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches.total_instances(), 2);
+    let mut builder =
+        RenderFrameBuilder::new(harness.source, 1, world.resource::<ExtractedViews>());
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, false);
+    let frame = builder.build().unwrap();
+    let packet = &frame.packets()[0];
+    let report = harness
+        .renderer
+        .render_to_view(
+            world,
+            &RenderInput::capture(world, packet.clone()),
+            RenderTargetView {
+                view: &harness.view,
+                format: NativeSceneTest::FORMAT,
+                extent: harness.packet_target.extent(),
+            },
+        )
+        .unwrap();
+    let pixels = harness.read_pixels(&harness.target);
+    assert_eq!(pixels[2][1], GREEN);
+    assert_eq!(pixels[0][1], RED);
+    assert_eq!(pixels[3][5], BLUE);
+    let presented = report.presented_packet(packet.target()).unwrap();
+    let world = app.world_mut().unwrap();
+    harness
+        .renderer
+        .passes_mut()
+        .on_presented(world, presented)
+        .unwrap();
+    publish_presented_world_frame(world, presented, Some(WorldInputMapping2d::identity()));
+
+    let checks = [
+        (Vec2::new(1.5, 2.5), mesh),
+        (Vec2::new(1.5, 0.5), bottom),
+        (Vec2::new(5.5, 3.5), top),
+    ];
+    // The submitted mesh geometry remains authoritative after an asset and pose edit.
+    world
+        .resource_mut::<Assets<Mesh2dAsset>>()
+        .insert(geometry, Mesh2dAsset::quad(Vec2::ONE, [1.0; 4]).unwrap());
+    *world.get_mut::<Transform2d>(mesh).unwrap() = Transform2d::from_xy(100.0, 100.0);
+    for (position, entity) in checks {
+        assert_eq!(
+            RayPick2d::pick_presented_pointer(
+                world,
+                target,
+                presented.presentation_stamp(),
+                presented.views()[0].id,
+                position
+            )
+            .unwrap()
+            .entity,
+            entity
+        );
+        for phase in [
+            ButtonTransitionPhase::Pressed,
+            ButtonTransitionPhase::Released,
+        ] {
+            world
+                .resource_mut::<Messages<InputEdge>>()
+                .write(InputEdge::new(
+                    InputWindowId::PRIMARY,
+                    InputSeatId::PRIMARY,
+                    InputEdgeKind::PointerButton {
+                        pointer: InputPointerId::PRIMARY,
+                        button: MouseButton::Left,
+                        phase,
+                        position: Some(position),
+                    },
+                ));
+        }
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let hits: Vec<_> = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<PointerPickEvent2d>>()
+        .drain()
+        .map(|hit| hit.entity)
+        .collect();
+    assert_eq!(hits, checks.map(|(_, entity)| entity));
+}

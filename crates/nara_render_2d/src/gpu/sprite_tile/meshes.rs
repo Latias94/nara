@@ -11,21 +11,26 @@ use nara_render_core::{
 use nara_scene::spatial::GlobalTransform2d;
 
 use crate::{
-    camera::{CameraLayers2d, parallax},
+    camera::{CameraLayers2d, parallax::ParallaxScratch},
     material::SamplerDescriptor,
-    mesh_picking::hierarchy_order,
     mesh2d::{
         Mesh2dAsset,
         extract::{ExtractedMesh2d, ExtractedMeshes2d},
     },
+    picking::hierarchy_root,
     sprite::{PainterOrder, Sprite},
     sprite_render::batching::{
         QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
     },
+    sprite_render::presentation::PickMesh2d,
     tilemap::Tilemap,
 };
 
-use super::{Draw, DrawPipelineKey, DrawPipelines, NativeScene, Projection};
+use nara_render_data::RenderLayers;
+
+use super::{
+    Draw, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource, NativeScene, Projection,
+};
 
 // Adapts indexed mesh attributes to the stock sprite fragment interface.
 pub(super) const VERTEX_SHADER: &str = r"
@@ -50,15 +55,11 @@ fn vs_main(
 }
 ";
 
-/// Index of a source sprite batch and the instance before which to draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DrawPosition(pub(super) usize, pub(super) usize);
-
 #[derive(Clone)]
 pub(super) struct QueuedMesh {
     source: ExtractedMesh2d,
     transform: MeshInstance,
-    before: DrawPosition,
+    pub(super) before: DrawPosition,
 }
 
 impl QueuedMesh {
@@ -68,119 +69,237 @@ impl QueuedMesh {
     pub(super) fn alpha_mode(&self) -> crate::material::AlphaMode2d {
         self.source.instance.alpha_mode
     }
+
+    pub(super) fn pick(&self) -> Option<PickMesh2d> {
+        self.source.pickable.then(|| PickMesh2d {
+            entity: self.source.entity,
+            geometry: self.source.geometry.clone(),
+            affine: self.source.affine,
+            layers: self.source.layers,
+        })
+    }
 }
 
-pub(super) fn capture(
-    world: &World,
-    frame: &RenderFramePacket,
-    sprites: &SpriteBatches,
-) -> Vec<Vec<QueuedMesh>> {
-    let mut views: Vec<Vec<_>> = (0..frame.views().len()).map(|_| Vec::new()).collect();
-    let Some(meshes) = world
-        .get_resource::<ExtractedMeshes2d>()
-        .filter(|meshes| !meshes.0.is_empty())
-    else {
-        return views;
-    };
-    let camera_layers = world.get_resource::<CameraLayers2d>();
-    let mut hierarchy = HashMap::new();
-    for (view, queued) in frame.views().iter().zip(&mut views) {
-        let Some(mapping) = view.mapping_2d() else {
-            continue;
+#[derive(Default)]
+struct MeshView {
+    draws: Vec<QueuedMesh>,
+    layers: RenderLayers,
+    placed: usize,
+}
+
+/// Retains the per-view queues, ordering scratch and packed instance data across targets.
+#[derive(Default)]
+pub(super) struct MeshQueue {
+    views: Vec<MeshView>,
+    hierarchy: HierarchyOrders,
+    parallax: ParallaxScratch,
+    transforms: Vec<MeshInstance>,
+}
+
+impl MeshQueue {
+    pub(super) fn clear(&mut self) {
+        for view in &mut self.views {
+            view.draws.clear();
+            view.placed = 0;
+        }
+        self.hierarchy.indices.clear();
+        self.transforms.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.views.iter().all(|view| view.draws.is_empty())
+    }
+
+    pub(super) fn for_view(&self, index: usize) -> &[QueuedMesh] {
+        self.views.get(index).map_or(&[], |view| &view.draws)
+    }
+
+    pub(super) fn layers(&self, index: usize) -> RenderLayers {
+        self.views
+            .get(index)
+            .map_or(RenderLayers::default(), |view| view.layers)
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        sprites: &SpriteBatches,
+    ) {
+        self.clear();
+        let Some(meshes) = world
+            .get_resource::<ExtractedMeshes2d>()
+            .filter(|meshes| !meshes.0.is_empty())
+        else {
+            return;
         };
-        let layers =
-            CameraLayers2d::for_view(camera_layers, view, |entity| world.get(entity).copied());
-        for mesh in meshes
-            .0
-            .iter()
-            .filter(|mesh| layers.intersects(mesh.layers))
-        {
-            let mut affine = mesh.affine;
-            if let Some(pose) = parallax::world_placement(world, mesh.entity, mapping) {
-                affine.translation = pose.presented;
-            }
-            let Some(transform) = MeshInstance::project(mapping, affine, mesh) else {
+        let camera_layers = world.get_resource::<CameraLayers2d>();
+        let hierarchy = &mut self.hierarchy;
+        for (index, view) in frame.views().iter().enumerate() {
+            let Some(mapping) = view.mapping_2d() else {
                 continue;
             };
-            hierarchy
-                .entry(mesh.entity)
-                .or_insert_with(|| hierarchy_order(world, mesh.entity));
-            queued.push(QueuedMesh {
-                source: mesh.clone(),
-                transform,
-                before: DrawPosition(usize::MAX, 0),
-            });
-        }
-        queued.sort_by(|left, right| {
-            mesh_order(&left.source)
-                .cmp(&mesh_order(&right.source))
-                .then_with(|| hierarchy[&left.source.entity].cmp(&hierarchy[&right.source.entity]))
-        });
-    }
-    if views.iter().all(Vec::is_empty) {
-        return views;
-    }
-    let items = world
-        .get_resource::<QueuedSpriteItems>()
-        .map(QueuedSpriteItems::as_slice);
-    let owners = sprites.owners.as_deref();
-    let mut placed = vec![0; views.len()];
-    let mut start = 0;
-    for (index, batch) in sprites.as_slice().iter().enumerate() {
-        let count = batch.instances.len();
-        let range = start..start + count;
-        start = range.end;
-        let Some(view_index) = frame.local_view_index(batch.view_index) else {
-            continue;
-        };
-        let meshes = &mut views[view_index];
-        let cursor = &mut placed[view_index];
-        if *cursor == meshes.len() {
-            continue;
-        }
-        let entities = owners.and_then(|owners| owners.get(range.clone()));
-        // Normal frames share the sorted sprite queue. A retained/reprojected packet can
-        // rebuild different batches, so use that queue only when the instances still match.
-        let matching = items.and_then(|items| items.get(range)).filter(|items| {
-            items
+            let layers =
+                CameraLayers2d::for_view(camera_layers, view, |entity| world.get(entity).copied());
+            for mesh in meshes
+                .0
                 .iter()
-                .zip(&batch.instances)
-                .enumerate()
-                .all(|(i, (item, instance))| {
-                    item.view_index == batch.view_index
-                        && item.instance == *instance
-                        && entities.is_some_and(|entities| entities[i] == item.entity)
-                })
-        });
-        for instance in 0..count {
-            let entity = entities.map(|entities| entities[instance]);
-            let order = matching.map_or_else(
-                || sprite_order(world, &frame.views()[view_index], batch, instance, entity),
-                |items| queued_order(&items[instance]),
-            );
-            while let Some(mesh) = meshes.get_mut(*cursor) {
-                let mut compare = mesh_order(&mesh.source).cmp(&order);
-                if compare.is_eq()
-                    && let Some(entity) = entity
-                {
-                    hierarchy
-                        .entry(entity)
-                        .or_insert_with(|| hierarchy_order(world, entity));
-                    compare = hierarchy[&mesh.source.entity].cmp(&hierarchy[&entity]);
+                .filter(|mesh| layers.intersects(mesh.layers))
+            {
+                let mut affine = mesh.affine;
+                if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
+                    affine.translation = pose.presented;
                 }
-                // Existing sprites on the same entity paint before its mesh at equal depth.
-                if !compare.is_lt() {
+                let Some(transform) = MeshInstance::project(mapping, affine, mesh) else {
+                    continue;
+                };
+                hierarchy.capture(world, mesh.entity);
+                let mut source = mesh.clone();
+                source.affine = affine;
+                if self.views.len() <= index {
+                    self.views.resize_with(index + 1, MeshView::default);
+                }
+                let queued = &mut self.views[index];
+                queued.layers = layers;
+                queued.draws.push(QueuedMesh {
+                    source,
+                    transform,
+                    before: DrawPosition(usize::MAX, 0),
+                });
+            }
+            if let Some(queued) = self.views.get_mut(index) {
+                queued.draws.sort_unstable_by(|left, right| {
+                    mesh_order(&left.source)
+                        .cmp(&mesh_order(&right.source))
+                        .then_with(|| {
+                            hierarchy
+                                .order(left.source.entity)
+                                .cmp(hierarchy.order(right.source.entity))
+                        })
+                });
+            }
+        }
+        if self.is_empty() {
+            return;
+        }
+        let items = world
+            .get_resource::<QueuedSpriteItems>()
+            .map(QueuedSpriteItems::as_slice);
+        let owners = sprites.owners.as_deref();
+        let hierarchy = &mut self.hierarchy;
+        let mut start = 0;
+        for (index, batch) in sprites.as_slice().iter().enumerate() {
+            let count = batch.instances.len();
+            let range = start..start + count;
+            start = range.end;
+            let Some(view_index) = frame.local_view_index(batch.view_index) else {
+                continue;
+            };
+            let Some(view) = self.views.get_mut(view_index) else {
+                continue;
+            };
+            let meshes = &mut view.draws;
+            let cursor = &mut view.placed;
+            if *cursor == meshes.len() {
+                continue;
+            }
+            let entities = owners.and_then(|owners| owners.get(range.clone()));
+            // Retained packets can rebuild different batches. Only reuse the sorted queue
+            // when its instances still match this packet's geometry and owners.
+            let matching = items.and_then(|items| items.get(range)).filter(|items| {
+                items
+                    .iter()
+                    .zip(&batch.instances)
+                    .enumerate()
+                    .all(|(i, (item, instance))| {
+                        item.view_index == batch.view_index
+                            && item.instance == *instance
+                            && entities.is_some_and(|entities| entities[i] == item.entity)
+                    })
+            });
+            for instance in 0..count {
+                let entity = entities.map(|entities| entities[instance]);
+                let order = matching.map_or_else(
+                    || {
+                        sprite_order(
+                            world,
+                            &frame.views()[view_index],
+                            batch,
+                            instance,
+                            entity,
+                            &mut self.parallax,
+                        )
+                    },
+                    |items| queued_order(&items[instance]),
+                );
+                while let Some(mesh) = meshes.get_mut(*cursor) {
+                    let mut compare = mesh_order(&mesh.source).cmp(&order);
+                    if compare.is_eq()
+                        && let Some(entity) = entity
+                    {
+                        hierarchy.capture(world, entity);
+                        compare = hierarchy
+                            .order(mesh.source.entity)
+                            .cmp(hierarchy.order(entity));
+                    }
+                    // Existing sprites on the same entity paint before its mesh at equal depth.
+                    if !compare.is_lt() {
+                        break;
+                    }
+                    mesh.before = DrawPosition(index, instance);
+                    *cursor += 1;
+                }
+                if *cursor == meshes.len() {
                     break;
                 }
-                mesh.before = DrawPosition(index, instance);
-                *cursor += 1;
-            }
-            if *cursor == meshes.len() {
-                break;
             }
         }
     }
-    views
+
+    pub(super) fn prepare_transforms(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+    ) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
+        self.transforms.clear();
+        self.transforms.extend(
+            self.views
+                .iter()
+                .flat_map(|view| view.draws.iter().map(|mesh| mesh.transform)),
+        );
+        (!self.transforms.is_empty())
+            .then(|| {
+                ctx.upload_buffer(
+                    "nara_mesh2d_instances",
+                    wgpu::BufferUsages::VERTEX,
+                    bytemuck::cast_slice(&self.transforms),
+                )
+            })
+            .transpose()
+    }
+}
+
+#[derive(Default)]
+struct HierarchyOrders {
+    indices: HashMap<Entity, usize>,
+    paths: Vec<(u32, Vec<usize>)>,
+}
+
+impl HierarchyOrders {
+    fn capture(&mut self, world: &World, entity: Entity) {
+        let index = self.indices.len();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.indices.entry(entity) {
+            if index == self.paths.len() {
+                self.paths.push((0, Vec::new()));
+            }
+            let (root, path) = &mut self.paths[index];
+            *root = hierarchy_root(world, entity, path);
+            entry.insert(index);
+        }
+    }
+
+    fn order(&self, entity: Entity) -> &(u32, Vec<usize>) {
+        &self.paths[self.indices[&entity]]
+    }
 }
 
 fn mesh_order(mesh: &ExtractedMesh2d) -> PainterOrder {
@@ -207,6 +326,7 @@ fn sprite_order(
     batch: &SpriteBatch,
     instance: usize,
     owner: Option<Entity>,
+    parallax: &mut ParallaxScratch,
 ) -> PainterOrder {
     let mut order = PainterOrder {
         layer: batch.layer,
@@ -230,7 +350,8 @@ fn sprite_order(
             .get::<Sprite>(entity)
             .and_then(|sprite| sprite.y_sort_anchor)
             .map_or(0.0, |anchor| {
-                let translation = parallax::world_placement(world, entity, mapping)
+                let translation = parallax
+                    .world_placement(world, entity, mapping)
                     .map_or(affine.translation, |pose| pose.presented);
                 (affine.matrix2 * anchor + translation).y
             }),
@@ -414,25 +535,6 @@ fn upload(
     buffer
 }
 
-pub(super) fn prepare_transforms(
-    ctx: &mut RenderPassContext<'_>,
-    views: &[Vec<QueuedMesh>],
-) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
-    let transforms: Vec<_> = views
-        .iter()
-        .flat_map(|meshes| meshes.iter().map(|mesh| mesh.transform))
-        .collect();
-    (!transforms.is_empty())
-        .then(|| {
-            ctx.upload_buffer(
-                "nara_mesh2d_instances",
-                wgpu::BufferUsages::VERTEX,
-                bytemuck::cast_slice(&transforms),
-            )
-        })
-        .transpose()
-}
-
 impl NativeScene {
     pub(super) fn prepare_mesh(
         &mut self,
@@ -440,8 +542,9 @@ impl NativeScene {
         mesh: &QueuedMesh,
         transforms: &wgpu::Buffer,
         instance_index: u32,
+        mesh_index: usize,
         target: (wgpu::TextureFormat, bool, bool),
-    ) -> Result<(DrawPosition, Draw), WgpuRenderError> {
+    ) -> Result<Draw, WgpuRenderError> {
         let buffers = self.meshes.prepare(ctx, &mesh.source, self.frame)?;
         let key = DrawPipelineKey::new(target, mesh.alpha_mode(), Projection::Mesh, mesh.unlit());
         let DrawPipelines { color, coverage } =
@@ -453,60 +556,23 @@ impl NativeScene {
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
-        Ok((
-            mesh.before,
-            Draw {
-                pipeline: color,
-                coverage_pipeline: coverage,
-                unlit: mesh.unlit(),
-                projection: Projection::Mesh,
-                buffer: buffers.vertices,
-                instances: instance_index..instance_index + 1,
-                indexed: Some(Indices {
-                    buffer: buffers.indices,
-                    count: mesh.source.geometry.indices().len() as u32,
-                    transforms: transforms.clone(),
-                }),
-                texture,
-                material: None,
-                view_binding: None,
-                immediates: None,
-            },
-        ))
+        Ok(Draw {
+            source: DrawSource::Mesh(mesh_index),
+            pipeline: color,
+            coverage_pipeline: coverage,
+            unlit: mesh.unlit(),
+            projection: Projection::Mesh,
+            buffer: buffers.vertices,
+            instances: instance_index..instance_index + 1,
+            indexed: Some(Indices {
+                buffer: buffers.indices,
+                count: mesh.source.geometry.indices().len() as u32,
+                transforms: transforms.clone(),
+            }),
+            texture,
+            material: None,
+            view_binding: None,
+            immediates: None,
+        })
     }
-}
-
-/// Splits a batch only where meshes fall between its instances. The placement is relative to
-/// the original batch even if material promotion drops or splits a subset of the sprites.
-pub(super) fn interleave(
-    sprites: Vec<(DrawPosition, Draw)>,
-    meshes: Vec<(DrawPosition, Draw)>,
-) -> Vec<Draw> {
-    let mut merged = Vec::with_capacity(sprites.len() + meshes.len());
-    let mut meshes = meshes.into_iter().peekable();
-    for (start, mut sprite) in sprites {
-        let first = sprite.instances.start;
-        let count = sprite.instances.len();
-        let end = DrawPosition(start.0, start.1 + count);
-        while let Some((before, _)) = meshes.peek().filter(|(before, _)| *before < end) {
-            let split = if *before <= start {
-                first
-            } else {
-                first + (before.1 - start.1) as u32
-            };
-            if split > sprite.instances.start {
-                merged.push(Draw {
-                    instances: sprite.instances.start..split,
-                    ..sprite.clone()
-                });
-                sprite.instances.start = split;
-            }
-            if let Some((_, mesh)) = meshes.next() {
-                merged.push(mesh);
-            }
-        }
-        merged.push(sprite);
-    }
-    merged.extend(meshes.map(|(_, mesh)| mesh));
-    merged
 }

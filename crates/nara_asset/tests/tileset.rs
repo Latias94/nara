@@ -398,11 +398,18 @@ fn rule_tile_uses_priority_declaration_order_and_seeded_weights() {
         Some(TileIndex(1))
     );
     neighbors[0] = Some(FIELD);
+    let lookup = asset.rule_lookup().unwrap();
     let mut counts = [0; 3];
     let decoded = TileSetAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap();
+    let decoded_lookup = decoded.rule_lookup().unwrap();
     for seed in 0..1024 {
         let tile = asset.resolve_rule_tile(FIELD, neighbors, seed).unwrap();
         counts[tile.raw() as usize] += 1;
+        assert_eq!(lookup.resolve_rule_tile(FIELD, neighbors, seed), Some(tile));
+        assert_eq!(
+            decoded_lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            Some(tile)
+        );
         assert_eq!(
             decoded.resolve_rule_tile(FIELD, neighbors, seed),
             Some(tile)
@@ -414,6 +421,58 @@ fn rule_tile_uses_priority_declaration_order_and_seeded_weights() {
     assert_eq!(
         asset.resolve_rule_tile(FIELD, neighbors, 0),
         Some(TileIndex(1))
+    );
+}
+
+#[test]
+fn indexed_rules_isolate_terrains_and_preserve_priority_and_authored_ties() {
+    let mut asset = with_rules();
+    asset.rules.insert(
+        1,
+        TileAutotileRule {
+            terrain: WATER,
+            priority: i16::MAX,
+            neighbors: TileRuleNeighbors::default(),
+            candidates: vec![candidate(0, 1)],
+        },
+    );
+    let lookup = asset.rule_lookup().unwrap();
+    let mut neighbors = [None; 8];
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(0))
+    );
+    assert_eq!(
+        lookup.resolve_rule_tile(WATER, neighbors, 0),
+        Some(TileIndex(0))
+    );
+    assert_eq!(
+        lookup.resolve_rule_tile(TileTerrainId(2), neighbors, 0),
+        None
+    );
+    neighbors[2] = Some(WATER);
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(1))
+    );
+    neighbors[0] = Some(FIELD);
+    for seed in 0..32 {
+        assert_eq!(
+            lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            asset.resolve_rule_tile(FIELD, neighbors, seed)
+        );
+        assert_ne!(
+            lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            Some(TileIndex(2))
+        );
+    }
+    let retained = lookup.into_owned();
+    asset.rules.swap(2, 3);
+    let lookup = asset.rule_lookup().unwrap();
+    assert!(!retained.matches_tileset(&asset));
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(2))
     );
 }
 

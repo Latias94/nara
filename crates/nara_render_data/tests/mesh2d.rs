@@ -1,7 +1,39 @@
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
 use nara_core::Vec2;
 use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 
 const WHITE: [f32; 4] = [1.0; 4];
+
+thread_local! {
+    static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct CountingAllocator;
+
+// SAFETY: All allocation and deallocation requests are forwarded unchanged to System.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = DECODE_ALLOCATIONS.try_with(|allocations| {
+            if let Some(count) = allocations.get() {
+                allocations.set(Some(count.saturating_add(1)));
+            }
+        });
+        // SAFETY: The caller supplies a valid layout for this allocation.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The pointer and layout came from the allocator above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn cooked_geometry_round_trips_and_rejects_invalid_values() {
@@ -35,23 +67,41 @@ fn cooked_geometry_round_trips_and_rejects_invalid_values() {
         Mesh2dAsset::from_cooked(&wrong_count),
         Err(Mesh2dError::VertexCount { .. })
     ));
-    for offset in [14, 22, 30] {
-        let mut non_finite = cooked.clone();
-        non_finite[offset..offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        assert!(matches!(
-            Mesh2dAsset::from_cooked(&non_finite),
-            Err(Mesh2dError::NonFiniteVertex { index: 0 })
-        ));
-    }
-    let mut wrong_index = cooked;
-    wrong_index[14 + 4 * 32] = 4;
-    assert!(matches!(
-        Mesh2dAsset::from_cooked(&wrong_index),
-        Err(Mesh2dError::InvalidIndex { index: 4 })
-    ));
     assert!(matches!(
         Mesh2dAsset::new(mesh.vertices().to_vec(), vec![0, 1]),
         Err(Mesh2dError::IndexCount { count: 2 })
+    ));
+}
+
+#[test]
+fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating() {
+    let mesh = Mesh2dAsset::quad(Vec2::ONE, WHITE).unwrap();
+    let cooked = mesh.encode_cooked().unwrap();
+    let reject = |cooked: &[u8]| {
+        let (result, count) = DECODE_ALLOCATIONS.with(|allocations| {
+            allocations.set(Some(0));
+            let result = Mesh2dAsset::from_cooked(cooked);
+            (result, allocations.take().unwrap())
+        });
+        assert_eq!(count, 0, "invalid geometry allocated during preflight");
+        result.unwrap_err()
+    };
+    // The first vertex starts at byte 14. Check position, UV, and color independently.
+    for offset in [14, 22, 30, 42] {
+        let mut non_finite = cooked.clone();
+        non_finite[offset..offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(matches!(
+            reject(&non_finite),
+            Mesh2dError::NonFiniteVertex { index: 0 }
+        ));
+    }
+    let mut wrong_index = cooked;
+    let first_index = 14 + 4 * 32;
+    wrong_index[first_index] = 4;
+    wrong_index[first_index + 4] = 5;
+    assert!(matches!(
+        reject(&wrong_index),
+        Mesh2dError::InvalidIndex { index: 4 }
     ));
 }
 
@@ -88,6 +138,15 @@ fn procedural_geometry_has_expected_topology_and_rejects_degeneracy() {
     ] {
         assert!(Mesh2dAsset::polyline_ribbon(&points, 0.5, false, WHITE).is_err());
     }
+}
+
+#[test]
+fn closed_ribbon_rejects_folded_miter_segments() {
+    let points = [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(0.0, 0.25)];
+    assert!(matches!(
+        Mesh2dAsset::polyline_ribbon(&points, 0.25, true, WHITE),
+        Err(Mesh2dError::InvalidGeometry(_))
+    ));
 }
 
 #[cfg(feature = "authoring")]

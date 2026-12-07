@@ -1,8 +1,16 @@
-use nara_asset::tilemap::TILE_NEIGHBOR_OFFSETS;
+use std::sync::Arc;
+
+use nara_asset::tilemap::{TILE_NEIGHBOR_OFFSETS, TileRuleLookup};
 
 use super::{
     TileCell, TileCoord, TileIndex, TileSetAsset, TileSetAssetError, TileTerrainId, Tilemap,
 };
+
+pub(super) struct TerrainRefresh {
+    rules: Arc<TileRuleLookup<'static>>,
+    seed: u64,
+    tiles: Vec<(TileCoord, TileIndex)>,
+}
 
 impl Tilemap {
     /// Returns the painted terrain independently of the tile selected by its rules.
@@ -23,6 +31,13 @@ impl Tilemap {
         if let Some(terrain) = terrain {
             check_terrain(tileset, terrain)?;
         }
+        if self
+            .terrain_rules
+            .as_ref()
+            .is_none_or(|rules| !rules.matches_tileset(tileset))
+        {
+            self.refresh_terrain_tiles(tileset, self.terrain_seed)?;
+        }
         if self.terrain_at(coord) == terrain {
             return Ok(false);
         }
@@ -30,19 +45,32 @@ impl Tilemap {
             self.terrains.insert(coord, terrain);
         } else {
             self.terrains.remove(&coord);
-            self.remove_cell(coord);
+            self.remove_cell_value(coord);
         }
+        self.refresh_terrain_neighbors(coord);
+        Ok(true)
+    }
+
+    pub(super) fn clear_terrain_ownership(&mut self, coord: TileCoord) {
+        if self.terrains.remove(&coord).is_some() {
+            self.refresh_terrain_neighbors(coord);
+        }
+    }
+
+    fn refresh_terrain_neighbors(&mut self, coord: TileCoord) {
+        let Some(rules) = self.terrain_rules.clone() else {
+            return;
+        };
         let affected = std::iter::once(coord).chain(
             TILE_NEIGHBOR_OFFSETS
                 .into_iter()
                 .filter_map(|offset| offset_coord(coord, offset)),
         );
         for cell in affected {
-            if let Some(tile) = self.resolve_terrain_cell(cell, tileset, self.terrain_seed) {
+            if let Some(tile) = self.resolve_terrain_cell(cell, &rules, self.terrain_seed) {
                 self.apply_terrain_tile(cell, tile);
             }
         }
-        Ok(true)
     }
 
     /// Refreshes already painted cells after a tileset or layer seed change. The new tileset
@@ -52,33 +80,64 @@ impl Tilemap {
         tileset: &TileSetAsset,
         seed: u64,
     ) -> Result<(), TileSetAssetError> {
-        let mut changed = Vec::new();
+        let refresh = self.prepare_terrain_refresh(tileset, seed)?;
+        self.apply_terrain_refresh(refresh);
+        Ok(())
+    }
+
+    fn terrain_rules_for(
+        &self,
+        tileset: &TileSetAsset,
+    ) -> Result<Arc<TileRuleLookup<'static>>, TileSetAssetError> {
+        if let Some(rules) = self
+            .terrain_rules
+            .as_ref()
+            .filter(|rules| rules.matches_tileset(tileset))
+        {
+            return Ok(Arc::clone(rules));
+        }
+        Ok(Arc::new(tileset.rule_lookup()?.into_owned()))
+    }
+
+    pub(super) fn prepare_terrain_refresh(
+        &self,
+        tileset: &TileSetAsset,
+        seed: u64,
+    ) -> Result<TerrainRefresh, TileSetAssetError> {
+        let rules = self.terrain_rules_for(tileset)?;
+        let mut tiles = Vec::new();
         for (&coord, &terrain) in &self.terrains {
-            check_terrain(tileset, terrain)?;
-            if let Some(tile) = self.resolve_terrain_cell(coord, tileset, seed)
+            if !rules.contains_terrain(terrain) {
+                return Err(TileSetAssetError::UnknownTerrain(terrain));
+            }
+            if let Some(tile) = self.resolve_terrain_cell(coord, &rules, seed)
                 && self.get_cell(coord).is_none_or(|cell| cell.tile != tile)
             {
-                changed.try_reserve(1)?;
-                changed.push((coord, tile));
+                tiles.try_reserve(1)?;
+                tiles.push((coord, tile));
             }
         }
-        self.terrain_seed = seed;
-        for (coord, tile) in changed {
+        Ok(TerrainRefresh { rules, seed, tiles })
+    }
+
+    pub(super) fn apply_terrain_refresh(&mut self, refresh: TerrainRefresh) {
+        self.terrain_rules = Some(refresh.rules);
+        self.terrain_seed = refresh.seed;
+        for (coord, tile) in refresh.tiles {
             self.apply_terrain_tile(coord, tile);
         }
-        Ok(())
     }
 
     fn resolve_terrain_cell(
         &self,
         coord: TileCoord,
-        tileset: &TileSetAsset,
+        rules: &TileRuleLookup<'_>,
         seed: u64,
     ) -> Option<TileIndex> {
         let terrain = self.terrain_at(coord)?;
         let neighbors = TILE_NEIGHBOR_OFFSETS
             .map(|offset| offset_coord(coord, offset).and_then(|cell| self.terrain_at(cell)));
-        tileset.resolve_rule_tile_at(terrain, neighbors, (coord.x, coord.y), seed)
+        rules.resolve_rule_tile_at(terrain, neighbors, (coord.x, coord.y), seed)
     }
 
     fn apply_terrain_tile(&mut self, coord: TileCoord, tile: TileIndex) {
@@ -86,7 +145,7 @@ impl Tilemap {
         if current.is_none_or(|cell| cell.tile != tile) {
             let mut cell = current.unwrap_or_else(|| TileCell::new(tile));
             cell.tile = tile;
-            self.set_cell(coord, cell);
+            self.set_cell_value(coord, cell);
         }
     }
 }
@@ -155,11 +214,11 @@ mod tests {
             TileCoord::new(32, 31),
             TileCoord::new(-32, -32),
         ];
+        let tint = Color::rgb(0.3, 0.2, 0.1);
+        map.set_cell(previous, TileCell::new(TileIndex(0)).with_color(tint));
         for coord in std::iter::once(previous).chain(unchanged) {
             map.set_terrain(coord, Some(LAND), &tileset).unwrap();
         }
-        let tint = Color::rgb(0.3, 0.2, 0.1);
-        map.set_cell(previous, TileCell::new(TileIndex(0)).with_color(tint));
         map.clear_dirty_chunks();
         let collect = |map: &Tilemap| {
             map.dirty_chunks()
@@ -199,5 +258,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(map.terrain_at(edge), Some(SAND));
+    }
+
+    #[test]
+    fn manual_cell_edits_clear_terrain_and_refresh_across_chunk_borders() {
+        let mut map = Tilemap::default();
+        let tileset = tileset();
+        let cell = TileCoord::new(31, 31);
+        let southwest = TileCoord::new(30, 30);
+        let northeast = TileCoord::new(32, 32);
+        for coord in [southwest, cell, northeast] {
+            map.set_terrain(coord, Some(LAND), &tileset).unwrap();
+        }
+        assert_eq!(map.get_cell(cell).unwrap().tile, TileIndex(1));
+        assert_eq!(map.get_cell(southwest).unwrap().tile, TileIndex(1));
+
+        map.remove_cell(cell).unwrap();
+        assert_eq!(map.terrain_at(cell), None);
+        assert_eq!(map.get_cell(southwest).unwrap().tile, TileIndex(0));
+        map.set_terrain(northeast, None, &tileset).unwrap();
+        map.set_terrain(northeast, Some(LAND), &tileset).unwrap();
+        assert!(map.get_cell(cell).is_none());
+        assert!(map.set_terrain(cell, Some(LAND), &tileset).unwrap());
+        assert_eq!(map.get_cell(cell).unwrap().tile, TileIndex(1));
+        assert_eq!(map.get_cell(southwest).unwrap().tile, TileIndex(1));
+
+        let manual = TileCell::new(TileIndex(0)).with_color(Color::BLACK);
+        map.set_cell(cell, manual);
+        assert_eq!(map.terrain_at(cell), None);
+        assert_eq!(map.get_cell(southwest).unwrap().tile, TileIndex(0));
+        map.set_terrain(northeast, None, &tileset).unwrap();
+        map.set_terrain(northeast, Some(LAND), &tileset).unwrap();
+        assert_eq!(map.get_cell(cell), Some(&manual));
+        assert!(map.set_terrain(cell, Some(LAND), &tileset).unwrap());
+        assert_eq!(map.get_cell(cell).unwrap().tile, TileIndex(1));
     }
 }

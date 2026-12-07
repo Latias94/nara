@@ -571,8 +571,8 @@ fn assert_resident_parallax_draws(
         .passes_mut()
         .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
         .unwrap();
-    let prepared = pass.prepared.as_ref().unwrap();
-    assert_eq!(prepared.len(), frame.views().len());
+    assert!(pass.prepared_ready);
+    let prepared = &pass.prepared[..frame.views().len()];
     for (index, view) in prepared.iter().enumerate() {
         let extraction_index = frame.extraction_view_index(index).unwrap();
         let tile = pass

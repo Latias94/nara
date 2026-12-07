@@ -133,7 +133,7 @@ pub(super) struct RejectedPipelines {
     keys: HashSet<(Material2dGeneration, DrawPipelineKey)>,
 }
 
-use super::meshes::DrawPosition;
+use super::DrawPosition;
 
 pub(super) struct SelectedBatch<'a> {
     pub(super) view_index: usize,

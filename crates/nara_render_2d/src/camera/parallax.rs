@@ -55,31 +55,52 @@ pub(crate) fn world_placement(
     entity: Entity,
     mapping: ViewMapping2d,
 ) -> Option<ParallaxPlacement> {
-    placement(entity, mapping, world.entities().len() as usize, |entity| {
-        let node = world.get_entity(entity).ok()?;
-        Some(Node {
-            parent: node.get::<ChildOf>().map(ChildOf::parent),
-            global: node
-                .get::<GlobalTransform2d>()
-                .map(GlobalTransform2d::affine),
-            local: node
-                .get::<Transform2d>()
-                .map(|transform| transform.translation),
-            layer: (!node.contains::<Camera2d>() && !node.contains::<Disabled>())
-                .then(|| node.get::<ParallaxLayer2d>().copied())
-                .flatten(),
-        })
-    })
+    ParallaxScratch::default().world_placement(world, entity, mapping)
+}
+
+#[derive(Default)]
+pub(crate) struct ParallaxScratch(Vec<Node>);
+
+impl ParallaxScratch {
+    pub(crate) fn world_placement(
+        &mut self,
+        world: &World,
+        entity: Entity,
+        mapping: ViewMapping2d,
+    ) -> Option<ParallaxPlacement> {
+        placement(
+            entity,
+            mapping,
+            world.entities().len() as usize,
+            &mut self.0,
+            |entity| {
+                let node = world.get_entity(entity).ok()?;
+                Some(Node {
+                    parent: node.get::<ChildOf>().map(ChildOf::parent),
+                    global: node
+                        .get::<GlobalTransform2d>()
+                        .map(GlobalTransform2d::affine),
+                    local: node
+                        .get::<Transform2d>()
+                        .map(|transform| transform.translation),
+                    layer: (!node.contains::<Camera2d>() && !node.contains::<Disabled>())
+                        .then(|| node.get::<ParallaxLayer2d>().copied())
+                        .flatten(),
+                })
+            },
+        )
+    }
 }
 
 fn placement(
     entity: Entity,
     mapping: ViewMapping2d,
     mut remaining: usize,
+    ancestry: &mut Vec<Node>,
     read: impl Fn(Entity) -> Option<Node>,
 ) -> Option<ParallaxPlacement> {
     let center = mapping.clip_to_world(Vec2::ZERO);
-    let mut ancestry = Vec::new();
+    ancestry.clear();
     let mut current = Some(entity);
     let mut has_layer = false;
     while let Some(node) = current.and_then(&read) {
@@ -94,7 +115,7 @@ fn placement(
     let authored = ancestry.first()?.global?.translation;
     let mut parent = Affine2::IDENTITY;
     let mut presented = None;
-    for node in ancestry.into_iter().rev() {
+    for node in ancestry.iter().rev() {
         let Some(global) = node.global else { continue };
         let matrix = parent.matrix2.as_dmat2();
         let determinant = matrix.determinant();
@@ -171,16 +192,22 @@ mod ecs {
             entity: Entity,
             mapping: ViewMapping2d,
         ) -> Option<ParallaxPlacement> {
-            placement(entity, mapping, self.entities.len() as usize, |entity| {
-                let (parent, global, local, layer, camera, disabled) =
-                    self.nodes.get(entity).ok()?;
-                Some(Node {
-                    parent: parent.map(ChildOf::parent),
-                    global: global.map(GlobalTransform2d::affine),
-                    local: local.map(|transform| transform.translation),
-                    layer: layer.filter(|_| !camera && !disabled).copied(),
-                })
-            })
+            placement(
+                entity,
+                mapping,
+                self.entities.len() as usize,
+                &mut Vec::new(),
+                |entity| {
+                    let (parent, global, local, layer, camera, disabled) =
+                        self.nodes.get(entity).ok()?;
+                    Some(Node {
+                        parent: parent.map(ChildOf::parent),
+                        global: global.map(GlobalTransform2d::affine),
+                        local: local.map(|transform| transform.translation),
+                        layer: layer.filter(|_| !camera && !disabled).copied(),
+                    })
+                },
+            )
         }
     }
 }
@@ -200,7 +227,7 @@ mod tests {
             ViewMapping2d::from_orthographic_half_extents(nara_core::Mat3::IDENTITY, Vec2::ONE)
                 .unwrap();
         let node = |parent_affine: Affine2, layer: ParallaxLayer2d| {
-            placement(entity, mapping, 2, |id| {
+            placement(entity, mapping, 2, &mut Vec::new(), |id| {
                 Some(if id == entity {
                     Node {
                         parent: Some(parent),

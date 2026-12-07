@@ -61,26 +61,25 @@ struct Geometry {
 impl Mesh2dAsset {
     pub fn new(vertices: Vec<Mesh2dVertex>, indices: Vec<u32>) -> Result<Self, Mesh2dError> {
         validate_counts(vertices.len(), indices.len())?;
-        let mut bounds_min = Vec2::splat(f32::INFINITY);
-        let mut bounds_max = Vec2::splat(f32::NEG_INFINITY);
-        for (index, vertex) in vertices.iter().enumerate() {
-            if !vertex.is_finite() {
-                return Err(Mesh2dError::NonFiniteVertex { index });
-            }
-            bounds_min = bounds_min.min(vertex.position);
-            bounds_max = bounds_max.max(vertex.position);
-        }
-        for &index in &indices {
-            if index as usize >= vertices.len() {
-                return Err(Mesh2dError::InvalidIndex { index });
-            }
-        }
-        Ok(Self(Arc::new(Geometry {
+        let bounds = validate_geometry(
+            vertices.iter().copied(),
+            indices.iter().copied(),
+            vertices.len(),
+        )?;
+        Ok(Self::from_validated(vertices, indices, bounds))
+    }
+
+    fn from_validated(
+        vertices: Vec<Mesh2dVertex>,
+        indices: Vec<u32>,
+        (bounds_min, bounds_max): (Vec2, Vec2),
+    ) -> Self {
+        Self(Arc::new(Geometry {
             vertices,
             indices,
             bounds_min,
             bounds_max,
-        })))
+        }))
     }
 
     #[must_use]
@@ -166,4 +165,26 @@ fn validate_counts(vertex_count: usize, index_count: usize) -> Result<(), Mesh2d
         return Err(Mesh2dError::IndexCount { count: index_count });
     }
     Ok(())
+}
+
+fn validate_geometry(
+    vertices: impl IntoIterator<Item = Mesh2dVertex>,
+    indices: impl IntoIterator<Item = u32>,
+    vertex_count: usize,
+) -> Result<(Vec2, Vec2), Mesh2dError> {
+    let mut bounds_min = Vec2::splat(f32::INFINITY);
+    let mut bounds_max = Vec2::splat(f32::NEG_INFINITY);
+    for (index, vertex) in vertices.into_iter().enumerate() {
+        if !vertex.is_finite() {
+            return Err(Mesh2dError::NonFiniteVertex { index });
+        }
+        bounds_min = bounds_min.min(vertex.position);
+        bounds_max = bounds_max.max(vertex.position);
+    }
+    for index in indices {
+        if index as usize >= vertex_count {
+            return Err(Mesh2dError::InvalidIndex { index });
+        }
+    }
+    Ok((bounds_min, bounds_max))
 }

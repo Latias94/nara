@@ -134,6 +134,7 @@ impl Mesh2dAsset {
 
     /// Extrudes a polyline with butt ends and miter joins capped at four half-widths.
     /// U follows arc length. A closed ribbon repeats the first vertex pair for the UV seam.
+    /// Returns an error if a join folds a segment over itself.
     pub fn polyline_ribbon(
         points: &[Vec2],
         width: f32,
@@ -213,11 +214,23 @@ impl Mesh2dAsset {
                 vertices.push(vertex);
             }
         }
-        for segment in 0..segment_count as u32 {
-            let a = segment * 2;
+        for (segment, quad) in vertices.windows(4).step_by(2).enumerate() {
+            let [a, b, c, d] = [0, 1, 3, 2].map(|index| quad[index].position.as_dvec2());
+            let edges = [b - a, c - b, d - c, a - d];
+            // A strictly convex quad has positive area on both sides of either diagonal.
+            // Both ends stay on opposite sides of their shared join with the next segment.
+            if (0..4).any(|index| {
+                let area = edges[index].perp_dot(edges[(index + 1) % 4]);
+                !area.is_finite() || area <= 0.0
+            }) {
+                return Err(Mesh2dError::InvalidGeometry(
+                    "ribbon contains a folded segment",
+                ));
+            }
+            let a = segment as u32 * 2;
             indices.extend([a, a + 1, a + 2, a + 2, a + 1, a + 3]);
         }
-        procedural(vertices, indices)
+        Self::new(vertices, indices)
     }
 }
 

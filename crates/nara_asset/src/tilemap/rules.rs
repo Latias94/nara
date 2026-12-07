@@ -1,4 +1,4 @@
-use std::cmp::Reverse;
+use std::{borrow::Cow, cmp::Reverse};
 
 use nara_core::DeterministicRng;
 
@@ -180,9 +180,105 @@ impl TileAutotileRule {
     }
 }
 
+/// Indexed rule data for repeated solves against one tileset revision. The index preserves
+/// declaration order for equal priorities, even for code-authored, unsorted rule lists.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TileRuleLookup<'a> {
+    terrains: Cow<'a, [TileTerrain]>,
+    rules: Cow<'a, [TileAutotileRule]>,
+    order: Vec<usize>,
+    offsets: Vec<usize>,
+}
+
+impl TileRuleLookup<'_> {
+    /// Retains the rule data independently of the original asset slot.
+    #[must_use]
+    pub fn into_owned(self) -> TileRuleLookup<'static> {
+        TileRuleLookup {
+            terrains: Cow::Owned(self.terrains.into_owned()),
+            rules: Cow::Owned(self.rules.into_owned()),
+            order: self.order,
+            offsets: self.offsets,
+        }
+    }
+
+    /// Checks whether the indexed terrain definitions and rules still match this tileset.
+    #[must_use]
+    pub fn matches_tileset(&self, tileset: &TileSetAsset) -> bool {
+        self.terrains.as_ref() == tileset.terrains && self.rules.as_ref() == tileset.rules
+    }
+
+    #[must_use]
+    pub fn contains_terrain(&self, terrain: TileTerrainId) -> bool {
+        usize::from(terrain.0) < self.terrains.len()
+    }
+
+    #[must_use]
+    pub fn resolve_rule_tile(
+        &self,
+        terrain: TileTerrainId,
+        neighbors: [Option<TileTerrainId>; 8],
+        seed: u64,
+    ) -> Option<TileIndex> {
+        let index = usize::from(terrain.0);
+        let default = self.terrains.get(index)?.default_tile;
+        let rules = &self.order[self.offsets[index]..self.offsets[index + 1]];
+        Some(
+            rules
+                .iter()
+                .map(|&index| &self.rules[index])
+                .find(|rule| rule.neighbors.matches(terrain, neighbors))
+                .and_then(|rule| rule.choose(seed))
+                .unwrap_or(default),
+        )
+    }
+
+    #[must_use]
+    pub fn resolve_rule_tile_at(
+        &self,
+        terrain: TileTerrainId,
+        neighbors: [Option<TileTerrainId>; 8],
+        coordinate: (i32, i32),
+        layer_seed: u64,
+    ) -> Option<TileIndex> {
+        self.resolve_rule_tile(terrain, neighbors, coordinate_seed(coordinate, layer_seed))
+    }
+}
+
+fn coordinate_seed((x, y): (i32, i32), layer_seed: u64) -> u64 {
+    layer_seed ^ (u64::from(x as u32) << 32 | u64::from(y as u32))
+}
+
 impl TileSetAsset {
+    /// Builds a per-terrain index once for a batch of rule queries.
+    pub fn rule_lookup(&self) -> Result<TileRuleLookup<'_>, TileSetAssetError> {
+        validate_rule_counts(self.terrains.len(), self.rules.len())?;
+        let mut order = Vec::new();
+        order.try_reserve_exact(self.rules.len())?;
+        order.extend(0..self.rules.len());
+        order.sort_unstable_by_key(|&index| (self.rules[index].order(), index));
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(self.terrains.len() + 1)?;
+        offsets.resize(self.terrains.len() + 1, 0);
+        for rule in &self.rules {
+            if let Some(count) = offsets.get_mut(usize::from(rule.terrain.0) + 1) {
+                *count += 1;
+            }
+        }
+        for index in 1..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        Ok(TileRuleLookup {
+            terrains: Cow::Borrowed(&self.terrains),
+            rules: Cow::Borrowed(&self.rules),
+            order,
+            offsets,
+        })
+    }
+
     /// Resolves the highest-priority matching rule for a known terrain. Equal priorities
     /// use declaration order. Candidate order determines the weighted intervals.
+    /// For repeated queries, use [`Self::rule_lookup`].
     #[must_use]
     pub fn resolve_rule_tile(
         &self,
@@ -209,11 +305,10 @@ impl TileSetAsset {
         &self,
         terrain: TileTerrainId,
         neighbors: [Option<TileTerrainId>; 8],
-        (x, y): (i32, i32),
+        coordinate: (i32, i32),
         layer_seed: u64,
     ) -> Option<TileIndex> {
-        let coordinate = u64::from(x as u32) << 32 | u64::from(y as u32);
-        self.resolve_rule_tile(terrain, neighbors, layer_seed ^ coordinate)
+        self.resolve_rule_tile(terrain, neighbors, coordinate_seed(coordinate, layer_seed))
     }
 
     /// Resolves a row-major grid in increasing X and Y from `origin`. Positions beyond the
@@ -240,6 +335,7 @@ impl TileSetAsset {
         for terrain in cells.iter().flatten() {
             validate_terrain_id(*terrain, self.terrains.len())?;
         }
+        let rules = self.rule_lookup()?;
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(cells.len())?;
         for (index, &terrain) in cells.iter().enumerate() {
@@ -255,7 +351,7 @@ impl TileSetAsset {
                         None
                     }
                 });
-                self.resolve_rule_tile_at(
+                rules.resolve_rule_tile_at(
                     terrain,
                     neighbors,
                     (

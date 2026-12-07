@@ -184,7 +184,17 @@ fn ready<T: Asset>(
             return None;
         }
     }
-    let handle = match server.get_or_load_product(reference, Some(assets), Some(states)) {
+    // A published slot can be evicted without changing its load state, and a deferred
+    // remote product can become resident after prefetch. Explicitly requeue either case.
+    let reload = server.get_product_handle(reference).is_some_and(|handle| {
+        assets.get(handle).is_none() && states.missing_asset_load_version(handle.id()).is_some()
+    });
+    let requested = if reload {
+        server.load_product(reference)
+    } else {
+        server.get_or_load_product(reference, Some(assets), Some(states))
+    };
+    let handle = match requested {
         Ok(handle) => Some(handle),
         Err(nara_asset::AssetError::MissingRuntimeSource) => None,
         Err(error) => {
