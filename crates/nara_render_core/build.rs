@@ -15,8 +15,66 @@ mod lowering;
 #[path = "src/shader/uniformity.rs"]
 mod uniformity;
 
+mod build_shaders {
+    #[path = "core.rs"]
+    pub(super) mod core;
+    #[path = "render2d.rs"]
+    pub(super) mod render2d;
+    #[path = "render3d.rs"]
+    pub(super) mod render3d;
+
+    use naga::valid::Capabilities;
+
+    pub(super) const PBR_HOOKS: [&str; 3] =
+        ["vertex_displace", "surface_override", "lighting_custom"];
+
+    #[derive(Clone, Copy)]
+    pub(super) enum BuiltinCapabilities {
+        Default,
+        Empty,
+        Immediates,
+    }
+
+    impl BuiltinCapabilities {
+        pub(super) fn into_naga(self) -> Capabilities {
+            match self {
+                Self::Default => Capabilities::default(),
+                Self::Empty => Capabilities::empty(),
+                Self::Immediates => Capabilities::IMMEDIATES,
+            }
+        }
+    }
+
+    pub(super) struct BuiltinShader {
+        pub(super) name: &'static str,
+        pub(super) entry: &'static str,
+        pub(super) hooks: &'static [&'static str],
+        pub(super) features: &'static [(&'static str, bool)],
+        pub(super) capabilities: BuiltinCapabilities,
+    }
+
+    impl BuiltinShader {
+        pub(super) const fn stock(name: &'static str, entry: &'static str) -> Self {
+            Self {
+                name,
+                entry,
+                hooks: &[],
+                features: &[],
+                capabilities: BuiltinCapabilities::Default,
+            }
+        }
+    }
+
+    pub(super) fn all() -> impl Iterator<Item = &'static BuiltinShader> {
+        core::SHADERS
+            .iter()
+            .chain(render2d::SHADERS)
+            .chain(render3d::SHADERS)
+    }
+}
+
 const PUBLIC_HELPERS: [&str; 4] = ["core::color", "core::math", "pbr::brdf", "post::fullscreen"];
-const PBR_HOOKS: [&str; 3] = ["vertex_displace", "surface_override", "lighting_custom"];
+const PBR_HOOKS: [&str; 3] = build_shaders::PBR_HOOKS;
 
 fn main() -> ExitCode {
     match build() {
@@ -31,70 +89,24 @@ fn main() -> ExitCode {
 fn build() -> Result<(), Box<dyn Error>> {
     let shaders = Path::new("shaders");
     println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed=build_shaders");
     let resolver = FileResolver::new(shaders);
     let out = env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?;
     let out = Path::new(&out);
     let mut builtins = String::new();
-    for (name, entry) in [
-        ("CANVAS", "post::canvas"),
-        ("POST_PROCESS", "post::composite"),
-        ("POST_EFFECTS", "post::effects"),
-        ("DEBUG_LINES", "core::debug_lines"),
-        ("EDITOR_GIZMO", "core::editor_gizmo"),
-        ("EDITOR_GIZMO_3D", "core::editor_gizmo_3d"),
-        ("LIGHTING_2D", "render2d::lighting"),
-        ("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
-        ("SPRITE_QUAD", "render2d::quad"),
-        ("SPRITE_QUAD_MATERIAL", "render2d::quad"),
-        ("TILE_VERTEX_UNIFORM", "render2d::tile_vertex"),
-        ("TILE_VERTEX_IMMEDIATE", "render2d::tile_vertex"),
-        ("PBR", "pbr::mesh"),
-        ("PBR_MATERIAL_FULL", "pbr::mesh"),
-        ("PBR_MATERIAL_LEAN", "pbr::mesh"),
-        ("PBR_MATERIAL_UNLIT", "pbr::mesh"),
-        ("PBR_FALLBACK_FULL", "pbr::mesh"),
-        ("PBR_FALLBACK_LEAN", "pbr::mesh"),
-        ("PBR_FALLBACK_UNLIT", "pbr::mesh"),
-        ("IBL_BAKE", "pbr::ibl_bake"),
-        ("MSAA_DEPTH", "pbr::msaa"),
-        ("GTAO", "pbr::gtao"),
-        ("PBR_VFX", "pbr::vfx"),
-        ("PBR_VFX_MSAA", "pbr::vfx"),
-        ("DECALS", "pbr::decals"),
-        ("DECALS_MSAA", "pbr::decals"),
-    ] {
-        let hooks: &[&str] = match name {
-            "SPRITE_QUAD_MATERIAL" => &["material_fragment"],
-            "PBR_MATERIAL_FULL" | "PBR_MATERIAL_LEAN" | "PBR_MATERIAL_UNLIT" => &PBR_HOOKS,
-            _ => &[],
-        };
+    for shader in build_shaders::all() {
+        let name = shader.name;
+        let entry = shader.entry;
+        let hooks = shader.hooks;
         let mut options = compiler_options();
         options.mangler = ManglerKind::None;
         // Strip unreachable declarations from standalone stock shaders while keeping
         // documented helpers and constants available in custom material bases.
         options.strip = hooks.is_empty();
-        let capabilities = if entry == "render2d::tile_vertex" {
-            let immediate = name == "TILE_VERTEX_IMMEDIATE";
-            options.features.set("TILE_IMMEDIATE", immediate);
-            if immediate {
-                Capabilities::IMMEDIATES
-            } else {
-                Capabilities::empty()
-            }
-        } else {
-            if entry == "pbr::mesh" {
-                options
-                    .features
-                    .set("PBR_FULL", name == "PBR" || name.ends_with("_FULL"));
-                options.features.set("PBR_LIT", !name.ends_with("_UNLIT"));
-                options.features.set("CUSTOM_MATERIAL", name != "PBR");
-            } else if entry == "pbr::decals" {
-                options.features.set("DECAL_MSAA", name == "DECALS_MSAA");
-            } else if entry == "pbr::vfx" {
-                options.features.set("VFX_MSAA", name == "PBR_VFX_MSAA");
-            }
-            Capabilities::default()
-        };
+        for &(feature, enabled) in shader.features {
+            options.features.set(feature, enabled);
+        }
+        let capabilities = shader.capabilities.into_naga();
         let root = format!("package::{entry}").parse()?;
         let mut compiled = wesl::compile(&root, &options, &resolver)
             .map_err(|error| format!("{name}: {error}"))?;
