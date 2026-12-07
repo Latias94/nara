@@ -1,0 +1,133 @@
+use std::time::Duration;
+
+use crate::{
+    AudioBusId, AudioError, AudioMixer, BusEffectConfig, LookaheadLimiterHandle,
+    LookaheadLimiterSettings, MAX_EFFECTS_PER_BUS,
+    dsp::{EffectControl, validate_frequency, validate_mix},
+};
+
+use super::tween;
+
+pub(super) fn validate_chain(effects: &[BusEffectConfig]) -> Result<(), AudioError> {
+    if effects.len() > MAX_EFFECTS_PER_BUS {
+        return Err(AudioError::EffectCapacity);
+    }
+    for effect in effects {
+        effect.validate()?;
+    }
+    Ok(())
+}
+
+impl AudioMixer {
+    /// Adds a bus routed to master with its ordered DSP inserts.
+    pub fn add_bus_with_effects(
+        &mut self,
+        id: AudioBusId,
+        effects: &[BusEffectConfig],
+    ) -> Result<(), AudioError> {
+        self.create_sub_bus_with_effects(id, AudioBusId::MASTER, effects)
+    }
+
+    /// Installs or updates the final limiter after master gain. `None` removes its latency.
+    pub fn set_master_limiter(
+        &mut self,
+        settings: impl Into<Option<LookaheadLimiterSettings>>,
+    ) -> Result<(), AudioError> {
+        let settings = settings.into();
+        if let Some(settings) = settings {
+            settings.validate()?;
+        }
+        self.master_limiter.set_settings(settings);
+        Ok(())
+    }
+
+    /// Returns the final master limiter's meter and settings.
+    #[must_use]
+    pub fn master_limiter(&self) -> &LookaheadLimiterHandle {
+        &self.master_limiter
+    }
+
+    /// Looks up a limiter insert by its zero-based index in the bus chain.
+    #[must_use]
+    pub fn bus_limiter(&self, bus: &AudioBusId, index: usize) -> Option<&LookaheadLimiterHandle> {
+        self.mix(bus).ok()?.effects.controls.get(index)?.limiter()
+    }
+
+    /// Updates an installed limiter insert's parameters at the next audio buffer boundary.
+    /// Setting `enabled` also selects whether the insert is bypassed.
+    pub fn set_bus_limiter(
+        &mut self,
+        bus: &AudioBusId,
+        index: usize,
+        settings: LookaheadLimiterSettings,
+    ) -> Result<(), AudioError> {
+        settings.validate()?;
+        self.effect_control(bus, index)?
+            .set_limiter_settings(settings)
+            .ok_or_else(|| AudioError::NotALimiter {
+                bus: bus.clone(),
+                index,
+            })
+    }
+
+    /// Tweens an insert's dry/wet mix. For an EQ band, `mix` scales the configured gain in dB.
+    pub fn set_bus_effect_mix(
+        &mut self,
+        bus: &AudioBusId,
+        index: usize,
+        mix: f32,
+        fade: Duration,
+    ) -> Result<(), AudioError> {
+        validate_mix(mix)?;
+        self.effect_control(bus, index)?
+            .set_mix(Some(mix), None, tween(fade));
+        Ok(())
+    }
+
+    /// Fades to dry or back to the insert's current mix. A bypassed limiter retains its latency.
+    pub fn set_bus_effect_bypassed(
+        &mut self,
+        bus: &AudioBusId,
+        index: usize,
+        bypassed: bool,
+        fade: Duration,
+    ) -> Result<(), AudioError> {
+        self.effect_control(bus, index)?
+            .set_mix(None, Some(bypassed), tween(fade));
+        Ok(())
+    }
+
+    /// Tweens a filter insert's cutoff in Hz on the audio clock.
+    pub fn set_filter_cutoff(
+        &mut self,
+        bus: &AudioBusId,
+        index: usize,
+        cutoff_hz: f32,
+        fade: Duration,
+    ) -> Result<(), AudioError> {
+        validate_frequency("cutoff_hz", cutoff_hz)?;
+        self.effect_control(bus, index)?
+            .filter()
+            .ok_or_else(|| AudioError::NotAFilter {
+                bus: bus.clone(),
+                index,
+            })?
+            .set_cutoff(f64::from(cutoff_hz), tween(fade));
+        Ok(())
+    }
+
+    pub(super) fn effect_control(
+        &mut self,
+        bus: &AudioBusId,
+        index: usize,
+    ) -> Result<&mut EffectControl, AudioError> {
+        self.mix_mut(bus)?
+            .effects
+            .controls
+            .get_mut(index)
+            .ok_or_else(|| AudioError::UnknownBusEffect {
+                bus: bus.clone(),
+                index,
+            })
+    }
+}

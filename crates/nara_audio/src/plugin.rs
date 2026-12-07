@@ -6,11 +6,11 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, RuntimeTimeSettings, VirtualTime,
 };
-use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetServer, RuntimeAssetSource};
+use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoader, AssetServer, RuntimeAssetSource};
 use nara_scene::spatial::SpatialSet;
 
 use crate::{
-    AudioClip, AudioClipLoader, AudioClockMode, AudioMixer, AudioOcclusion, AudioStreamPlayer,
+    AudioClipLoader, AudioClockMode, AudioMixLoader, AudioMixer, AudioOcclusion, AudioStreamPlayer,
     player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
     setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
@@ -27,8 +27,8 @@ const DECLARATION: PluginDeclaration =
 /// The default runs with a deterministic mock clock. [`AudioPlugin::device`] selects the
 /// default output device when available and keeps mock playback available when it cannot open.
 /// In a browser, a user gesture resumes Web Audio when autoplay is blocked.
-/// When `AssetPlugin` is installed, it also registers the clip loader. Install `AssetPlugin`
-/// first to load clips synchronously during app setup.
+/// When `AssetPlugin` is installed, it also registers the clip and mix loaders. Install
+/// `AssetPlugin` first to load these assets synchronously during app setup.
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,7 +74,7 @@ impl Plugin for AudioPlugin {
             message: error.to_string(),
         })?;
         setup_audio(app.world_mut()?, mixer);
-        register_clip_loader(app)?;
+        register_loaders(app)?;
         register_schemas(app)?;
         #[cfg(feature = "scene-runtime")]
         if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
@@ -105,7 +105,7 @@ impl Plugin for AudioPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        register_clip_loader(app)?;
+        register_loaders(app)?;
         register_schemas(app)?;
         // Build registers the clip source when ScenePlugin was installed first.
         #[cfg(feature = "scene-runtime")]
@@ -169,14 +169,21 @@ fn register_clip_source(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn register_clip_loader(app: &mut App) -> Result<(), PluginError> {
-    if app.has_plugin(ASSET_PLUGIN_ID)
-        && !app
-            .world()
-            .get_resource::<AssetServer>()
-            .is_some_and(|server| server.loader_registry().contains::<AudioClip>())
+fn register_loaders(app: &mut App) -> Result<(), PluginError> {
+    if app.has_plugin(ASSET_PLUGIN_ID) {
+        ensure_loader(app, AudioClipLoader)?;
+        ensure_loader(app, AudioMixLoader)?;
+    }
+    Ok(())
+}
+
+fn ensure_loader<L: AssetLoader>(app: &mut App, loader: L) -> Result<(), PluginError> {
+    if !app
+        .world()
+        .get_resource::<AssetServer>()
+        .is_some_and(|server| server.loader_registry().contains::<L::Asset>())
     {
-        app.register_asset_loader(AudioClipLoader)?;
+        app.register_asset_loader(loader)?;
     }
     Ok(())
 }

@@ -8,9 +8,9 @@ use std::{convert::Infallible, sync::Mutex, time::Duration};
 #[cfg(all(feature = "device", not(target_family = "wasm")))]
 use kira::backend::cpal::CpalBackend as DeviceBackend;
 use kira::{
-    AudioManager, AudioManagerSettings, ResourceLimitReached,
+    AudioManager, AudioManagerSettings, Capacities, ResourceLimitReached,
     backend::{Backend as KiraBackend, Renderer},
-    track::{MainTrackBuilder, TrackBuilder, TrackHandle},
+    track::{MainTrackBuilder, SendTrackBuilder, SendTrackHandle, TrackBuilder, TrackHandle},
 };
 
 use crate::{AudioClockMode, AudioOutput};
@@ -51,12 +51,9 @@ impl OutputBackend {
             all(target_arch = "wasm32", target_os = "unknown")
         )
     ))]
-    pub(super) fn device(main_track_builder: MainTrackBuilder) -> Result<Self, String> {
-        let manager = AudioManager::<DeviceBackend>::new(AudioManagerSettings {
-            main_track_builder,
-            ..Default::default()
-        })
-        .map_err(|error| error.to_string())?;
+    pub(super) fn device(main: MainTrackBuilder, send_capacity: usize) -> Result<Self, String> {
+        let manager = AudioManager::<DeviceBackend>::new(settings(main, send_capacity))
+            .map_err(|error| error.to_string())?;
         #[cfg(target_family = "wasm")]
         let mut manager = manager;
         Ok(Self::Device {
@@ -71,15 +68,12 @@ impl OutputBackend {
         target_family = "wasm",
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
-    pub(super) fn device(_: MainTrackBuilder) -> Result<Self, String> {
+    pub(super) fn device(_: MainTrackBuilder, _: usize) -> Result<Self, String> {
         Err("audio device output is unavailable on this target".to_owned())
     }
 
-    pub(super) fn mock(main_track_builder: MainTrackBuilder) -> Self {
-        match AudioManager::new(AudioManagerSettings {
-            main_track_builder,
-            ..Default::default()
-        }) {
+    pub(super) fn mock(main: MainTrackBuilder, send_capacity: usize) -> Self {
+        match AudioManager::new(settings(main, send_capacity)) {
             Ok(manager) => Self::Mock(Box::new(manager)),
             Err(never) => match never {},
         }
@@ -117,9 +111,10 @@ impl OutputBackend {
     #[cfg(test)]
     pub(super) fn starting_web_audio(
         builder: MainTrackBuilder,
+        send_capacity: usize,
         failure: Arc<OnceLock<String>>,
     ) -> Self {
-        match Self::mock(builder) {
+        match Self::mock(builder, send_capacity) {
             Self::Mock(manager) => Self::StartingWebAudio(manager, failure),
             _ => unreachable!("mock constructor returns a mock mixer"),
         }
@@ -158,10 +153,48 @@ impl OutputBackend {
             Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed, clock),
         }
     }
+
+    pub(super) fn add_send_track(
+        &mut self,
+        builder: SendTrackBuilder,
+    ) -> Result<SendTrackHandle, ResourceLimitReached> {
+        match self {
+            #[cfg(all(
+                feature = "device",
+                any(
+                    not(target_family = "wasm"),
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
+            Self::Device { manager, .. } => manager.add_send_track(builder),
+            Self::Mock(manager) => manager.add_send_track(builder),
+            #[cfg(test)]
+            Self::StartingWebAudio(manager, _) => manager.add_send_track(builder),
+        }
+    }
+}
+
+fn settings<B: KiraBackend>(
+    main_track_builder: MainTrackBuilder,
+    send_track_capacity: usize,
+) -> AudioManagerSettings<B>
+where
+    B::Settings: Default,
+{
+    AudioManagerSettings {
+        capacities: Capacities {
+            sub_track_capacity: crate::mixer::MAX_AUDIO_BUSES,
+            send_track_capacity,
+            ..Default::default()
+        },
+        main_track_builder,
+        internal_buffer_size: BLOCK_FRAMES,
+        ..Default::default()
+    }
 }
 
 const MOCK_SAMPLE_RATE: u32 = 48_000;
-const BLOCK_FRAMES: usize = 128;
+pub(super) const BLOCK_FRAMES: usize = 128;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
 #[derive(Default)]
