@@ -125,6 +125,7 @@ pub(crate) struct ModelMorphWeights(pub(crate) Entity);
 pub struct ModelInstance3d {
     roots: Vec<Entity>,
     nodes: Vec<Entity>,
+    primitives: Vec<Entity>,
     by_id: BTreeMap<EntityUuid, Entity>,
     animation_root: Entity,
 }
@@ -133,6 +134,10 @@ impl ModelInstance3d {
     #[must_use]
     pub fn nodes(&self) -> &[Entity] {
         &self.nodes
+    }
+
+    pub(crate) fn skin_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.nodes.iter().chain(&self.primitives).copied()
     }
 
     #[must_use]

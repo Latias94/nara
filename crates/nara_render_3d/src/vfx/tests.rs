@@ -377,3 +377,55 @@ fn capture_admits_live_effects_only_on_active_layers() {
     scene.capture(&world, RenderLayers::NONE);
     assert!(!scene.has_layers(RenderLayers::ALL));
 }
+
+#[test]
+fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
+    use nara_scene::spatial::{ChildOf, SpatialPlugin};
+
+    use crate::{BoneSocket, BoneSocketTarget, LookAtIk3d, PosePostProcessPlugin};
+
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Spatial3dPlugin, PosePostProcessPlugin))
+        .unwrap();
+    install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    let bone = world.spawn(LookAtIk3d::new(Vec3::X)).id();
+    let socket = world
+        .spawn(BoneSocket {
+            local_offset: Transform3d::from_translation(Vec3::NEG_Z),
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+        })
+        .id();
+    let mut particles = emitter();
+    particles.settings.velocity = Vec3::ZERO;
+    let effect = world
+        .spawn((
+            ChildOf(socket),
+            Transform3d::from_translation(Vec3::NEG_Z),
+            particles,
+            Trail3d::default(),
+        ))
+        .id();
+    for direction in [Vec3::X, Vec3::NEG_X] {
+        let world = app.world_mut().unwrap();
+        world.get_mut::<LookAtIk3d>(bone).unwrap().target = direction;
+        world.get_mut::<ParticleEmitter3d>(effect).unwrap().burst(1);
+        app.update_with_delta(Duration::from_millis(100)).unwrap();
+        let world = app.world();
+        let expected = 2.0 * direction;
+        let particle = world
+            .get::<ParticleEmitter3d>(effect)
+            .unwrap()
+            .particles()
+            .last()
+            .unwrap();
+        assert!(particle.position.abs_diff_eq(expected, 1e-5));
+        let point = world
+            .get::<Trail3d>(effect)
+            .unwrap()
+            .points()
+            .back()
+            .unwrap();
+        assert!(point.position.abs_diff_eq(expected, 1e-5));
+    }
+}

@@ -6,6 +6,8 @@ use nara_core::{Color, Vec2};
 use nara_ecs::{Component, IntoScheduleConfigs, Query, Res};
 use nara_scene::spatial::{GlobalTransform3d, SpatialSet, Transform3d};
 
+use crate::PosePostProcessSet;
+
 mod curve;
 mod decal;
 mod particle;
@@ -81,7 +83,9 @@ impl Default for Billboard3d {
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::PostUpdate,
-        (advance_particles, record_trails).after(SpatialSet::PostUpdate),
+        (advance_particles, record_trails)
+            .after(SpatialSet::PostUpdate)
+            .after(PosePostProcessSet::SyncSockets),
     )?;
     Ok(())
 }
