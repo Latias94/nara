@@ -39,15 +39,15 @@ The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` exec
 | `headless` | Core simulation and replay with zero GPU, windowing, Fret, or native device dependencies. |
 | `2d` | 2D rendering and Rapier 2D with no desktop shell, UI, audio devices, or 3D renderer and physics. |
 | `3d` | 3D rendering, Rapier 3D, input, and `ScenePlugin` for cooked scene loading. The profile stays free of Winit, UI, audio, navigation, and 2D rendering and physics. |
-| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked loading, and `save`. |
+| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked loading, cooked 2D navigation, and `save`. |
 | `full-3d` | 3D plus the same presentation, delivery, and save services and cooked 3D navigation. |
 
 Keep editor, `nara_project`, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, and the development channel outside all five shipping profiles.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
-`2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-3d` lets `3d`
-games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link the Recast
-baker. Save storage is independent of cooked scene loading. The full profiles enable `save` on
+`2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-2d` and `nav-3d`
+let `2d` and `3d` games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link
+the Recast 3D and Spade CDT 2D bakers. Save storage is independent of cooked scene loading. The full profiles enable `save` on
 every target and provide `IndexedDbSaveBackend` on `wasm32-unknown-unknown`, where
 `nara_scene/web-save` links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
 avoid `zstd-sys`.

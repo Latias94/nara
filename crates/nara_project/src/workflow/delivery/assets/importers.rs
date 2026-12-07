@@ -60,6 +60,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     nara_audio::register_audio_mix_importer(&mut importers)?;
     nara_scene::loc::register_localization_importer(&mut importers)?;
     nara_scene::table::register_data_table_importer(&mut importers)?;
+    nara_scene::timeline::register_timeline_importer(&mut importers)?;
+    nara_render_data::mesh2d::register_mesh2d_importer(&mut importers)?;
     register(
         &mut importers,
         FONT_IMPORTER,
@@ -76,7 +78,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
         &mut importers,
         TILESET_IMPORTER,
         TILESET_EXTENSIONS,
-        "nara.tileset.ntls.v1",
+        "nara.tileset.ntls.v1.rules",
         MAX_TILESET_SOURCE_BYTES,
         NpakEntryKind::TileSet,
         |bytes, _| {

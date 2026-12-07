@@ -1358,6 +1358,8 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
                 ..Default::default()
             },
         ],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let mut files = MemoryAssetSource::new();
     files

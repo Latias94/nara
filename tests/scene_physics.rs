@@ -65,6 +65,8 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
             solid: true,
             ..Default::default()
         }],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let image = ImageAsset::new(
         ImageExtent::new(1, 1),
@@ -210,6 +212,8 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default()],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let image = ImageAsset::new(
         ImageExtent::new(1, 1),

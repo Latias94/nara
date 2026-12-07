@@ -12,7 +12,7 @@ use nara::{
     },
     ecs::{Single, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
     input::ActionPhase,
-    physics2d::{TILEMAP_ONE_WAY_GROUP, TilemapColliders2d},
+    physics2d::TilemapColliders2d,
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
 };
@@ -101,6 +101,8 @@ fn tile_assets() -> Result<RuntimeAssetSource, Box<dyn Error>> {
                 ..Default::default()
             },
         ],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let mut assets = MemoryAssetSource::new();
     assets.insert(&asset_id_path(atlas), a.encode_cooked()?)?;
@@ -170,7 +172,6 @@ fn setup(world: &mut World) -> SystemResult {
         },
         PlatformerConfig {
             snap_to_ground: Some(0.24),
-            one_way_layer: Some(TILEMAP_ONE_WAY_GROUP),
             ..Default::default()
         },
     )?;

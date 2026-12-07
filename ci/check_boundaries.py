@@ -277,12 +277,11 @@ if __name__ == "__main__":
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     profile_bans = {
         "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_nav|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
+        "nav-2d": shipping.pattern,
         "nav-3d": shipping.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
-        if profile == "2d":
-            opposite += r"|^nara_nav$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
@@ -292,7 +291,7 @@ if __name__ == "__main__":
         for profile, forbidden in profile_bans.items():
             options = (*target, "--no-default-features", "--features", profile)
             # Rapier 2D still uses Spade through Parry, independently of animation graphs.
-            if profile in ("headless", "3d", "full-3d"):
+            if profile in ("headless", "3d", "full-3d", "nav-2d", "nav-3d"):
                 forbidden += r"|^spade$"
             if target == wasm:
                 forbidden += r"|^zstd-sys$"
@@ -304,13 +303,14 @@ if __name__ == "__main__":
                 check_game_ui("nara", *options)
             if profile in ("2d", "3d", "full-2d", "full-3d"):
                 check_dependencies("nara", shader_compiler, *options, edges="normal")
-    navigation = packages("-p", "nara", "--no-default-features", "--features", "full-3d", edges="normal")
-    if "nara_nav" not in navigation:
-        raise SystemExit("full-3d must include cooked navigation")
+    for profile in ("full-2d", "full-3d"):
+        navigation = packages("-p", "nara", "--no-default-features", "--features", profile, edges="normal")
+        if "nara_nav" not in navigation:
+            raise SystemExit(f"{profile} must include cooked navigation")
     nav_presentation = rf"{fret}|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
     check_dependencies("nara_nav", re.compile(nav_presentation), "--all-features")
     check_dependencies("nara_nav", re.compile(
-        rf"{nav_presentation}|^(?:rerecast|polyanya|geo|rayon|ron|serde|nara_physics3d|zstd-sys)$"
+        rf"{nav_presentation}|^(?:rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics3d|zstd-sys)$"
     ))
     for game in ("reference-game", "reference-game-3d"):
         package = f"nara-{game}"

@@ -31,7 +31,7 @@ use nara_render_core::{
     shader::validate_post_process_wgsl,
 };
 use nara_render_data::{
-    LodGroup3d, ParticleEmitter2d, SpriteMaterialData, WorldUi3d, WorldUiSource,
+    LodGroup3d, Mesh2dSource, ParticleEmitter2d, SpriteMaterialData, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -558,7 +558,7 @@ impl Cooker {
                 );
             }
             NpakEntryKind::NavMesh => {
-                nara_nav::NavMeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                nara_nav::validate_cooked_nav_mesh(&bytes).map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::Mesh => {
                 let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
@@ -650,10 +650,19 @@ impl Cooker {
                 nara_audio::AudioMixAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
             }
-            NpakEntryKind::Timeline | NpakEntryKind::Mesh2d => {
-                return Err(asset.error(format!(
-                    "product kind '{kind}' does not yet have a delivery validator"
-                )));
+            NpakEntryKind::Timeline => {
+                let timeline = nara_scene::timeline::TimelineAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                linked.extend(
+                    timeline
+                        .asset_dependencies()
+                        .iter()
+                        .map(|&clip| (clip, NpakEntryKind::Audio)),
+                );
+            }
+            NpakEntryKind::Mesh2d => {
+                nara_render_data::mesh2d::Mesh2dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
             }
         }
         for (target, expected) in linked {
@@ -868,6 +877,7 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
         .and_then(|registry| registry.register::<AudioClipSource>())
         .and_then(|registry| registry.register::<AudioStreamPlayer>())
         .and_then(|registry| registry.register::<LodGroup3d>())
+        .and_then(|registry| registry.register::<Mesh2dSource>())
         .and_then(|registry| registry.register::<WorldUi3d>())
         .and_then(|registry| registry.register::<ParticleEmitter2d>())
         .map_err(|error| asset.error(error))?;
@@ -948,6 +958,16 @@ fn record_component_links(
             links
                 .product_kinds
                 .push((owner, texture, NpakEntryKind::Image, true));
+        }
+        if let Some(mesh) = row.get::<Mesh2dSource>() {
+            links
+                .product_kinds
+                .push((owner, mesh.mesh, NpakEntryKind::Mesh2d, true));
+            if let Some(texture) = mesh.texture {
+                links
+                    .product_kinds
+                    .push((owner, texture, NpakEntryKind::Image, true));
+            }
         }
         if let Some(map) = row.get::<TilemapSource>() {
             map.validate().map_err(|error| {

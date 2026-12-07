@@ -71,6 +71,8 @@ fn repeated_scene_switches_release_unused_native_textures() {
                     layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
                     sampler: SamplerDescriptor::NEAREST_CLAMP,
                     tiles: vec![TileDefinition::default()],
+                    terrains: Vec::new(),
+                    rules: Vec::new(),
                 }
                 .encode_cooked()
                 .unwrap(),
