@@ -272,11 +272,23 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     {
         batches.views = queued.views.clone();
         batches.owners = Some(queued.as_slice().iter().map(|item| item.entity).collect());
-        batches.picks = queued
+        use crate::sprite_render::presentation::{DrawPosition, PickQuad2d};
+        let mut items = queued.as_slice();
+        batches.picks = batches
             .as_slice()
             .iter()
-            .filter(|item| item.pickable)
-            .map(crate::sprite_render::presentation::PickQuad2d::from_item)
+            .enumerate()
+            .flat_map(|(batch_index, batch)| {
+                let (current, remaining) = items.split_at(batch.instances.len());
+                items = remaining;
+                current
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.pickable)
+                    .map(move |(index, item)| {
+                        PickQuad2d::from_item(item, DrawPosition(batch_index, index))
+                    })
+            })
             .collect();
     }
 }

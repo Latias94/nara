@@ -19,6 +19,7 @@ use nara_render_core::{
 
 use super::*;
 
+mod meshes;
 mod parallax;
 mod promotion;
 mod visual;
@@ -362,6 +363,12 @@ impl TestFrame {
         let mut snapshot = World::new();
         if let Some(batches) = world.get_resource::<SpriteBatches>() {
             snapshot.insert_resource(batches.clone());
+        }
+        if let Some(meshes) = world.get_resource::<crate::mesh2d::extract::ExtractedMeshes2d>() {
+            snapshot.insert_resource(meshes.clone());
+            if let Some(queue) = world.get_resource::<crate::sprite_render::QueuedSpriteItems>() {
+                snapshot.insert_resource(queue.clone());
+            }
         }
         Self {
             input,

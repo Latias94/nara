@@ -22,6 +22,7 @@ const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
 pub(super) enum Projection {
     Clip,
     Trail,
+    Mesh,
     TileUniform,
     TileImmediate,
 }
@@ -71,6 +72,22 @@ pub(super) struct DrawPipelineKey {
 }
 
 impl DrawPipelineKey {
+    pub(super) fn new(
+        (format, mixed, split_alpha): (wgpu::TextureFormat, bool, bool),
+        alpha: AlphaMode2d,
+        projection: Projection,
+        unlit: bool,
+    ) -> Self {
+        Self {
+            format,
+            mixed,
+            preserve_additive_alpha: (split_alpha && alpha == AlphaMode2d::Additive)
+                .then_some(unlit),
+            alpha,
+            projection,
+        }
+    }
+
     fn targets(self) -> (DrawTarget, Option<DrawTarget>) {
         (
             DrawTarget {
@@ -128,6 +145,7 @@ pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
     tile_vertex: Option<wgpu::ShaderModule>,
     trail_vertex: Option<wgpu::ShaderModule>,
+    mesh_vertex: Option<wgpu::ShaderModule>,
     stock_shader: Option<wgpu::ShaderModule>,
     stock: Option<RenderPipelineCache<PipelineKey>>,
     custom: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
@@ -269,6 +287,9 @@ impl Pipelines {
             Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
                 create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D)
             })),
+            Projection::Mesh => Some(&*self.mesh_vertex.get_or_insert_with(|| {
+                create_shader(device, "nara_mesh2d_vertex", super::meshes::VERTEX_SHADER)
+            })),
             Projection::TileImmediate | Projection::TileUniform => Some(
                 &*self
                     .tile_vertex
@@ -312,21 +333,23 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     vertex: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
+    let quad_buffer = [Some(vertex_layout())];
+    let trail_buffer = [Some(trail_vertex_layout())];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_sprite_tile"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: vertex.unwrap_or(shader),
             entry_point: Some(match key.projection {
-                Projection::Clip | Projection::Trail => "vs_main",
+                Projection::Clip | Projection::Trail | Projection::Mesh => "vs_main",
                 Projection::TileImmediate | Projection::TileUniform => "vs_tile",
             }),
             compilation_options: Default::default(),
-            buffers: &[Some(if key.projection == Projection::Trail {
-                trail_vertex_layout()
-            } else {
-                vertex_layout()
-            })],
+            buffers: match key.projection {
+                Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
+                Projection::Trail => &trail_buffer,
+                _ => &quad_buffer,
+            },
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,

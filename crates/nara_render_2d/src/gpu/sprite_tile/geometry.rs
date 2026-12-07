@@ -8,6 +8,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
+use super::DrawPosition;
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteInstance};
 use crate::tilemap::TileChunkCoord;
@@ -108,6 +109,7 @@ pub(super) struct ViewGeometry<'a> {
 
 pub(super) struct BatchGeometry<'a> {
     pub(super) batch: &'a SpriteBatch,
+    pub(super) position: DrawPosition,
     pub(super) instances: Range<u32>,
     pub(super) uniform_offset: Option<u64>,
     pub(super) shifted_view_offset: Option<u64>,
@@ -116,14 +118,14 @@ pub(super) struct BatchGeometry<'a> {
 impl<'a> FrameGeometry<'a> {
     pub(super) fn collect(
         views: &[ExtractedView],
-        batches: impl IntoIterator<Item = (usize, &'a SpriteBatch)>,
+        batches: impl IntoIterator<Item = (usize, DrawPosition, &'a SpriteBatch)>,
     ) -> Result<Self, WgpuRenderError> {
         let mut frame = Self {
             views: (0..views.len()).map(|_| ViewGeometry::default()).collect(),
             dynamic: Vec::new(),
             trails: Vec::new(),
         };
-        for (view_index, batch) in batches {
+        for (view_index, position, batch) in batches {
             let trail = batch.kind == SpriteBatchKind::Trail;
             let valid = views.get(view_index).is_some_and(|view| {
                 view.mapping_2d().is_some()
@@ -176,6 +178,7 @@ impl<'a> FrameGeometry<'a> {
             }
             frame.views[view_index].batches.push(BatchGeometry {
                 batch,
+                position,
                 instances: start..end,
                 uniform_offset: None,
                 shifted_view_offset: None,

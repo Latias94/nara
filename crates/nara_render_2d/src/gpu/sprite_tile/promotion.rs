@@ -133,8 +133,11 @@ pub(super) struct RejectedPipelines {
     keys: HashSet<(Material2dGeneration, DrawPipelineKey)>,
 }
 
+use super::DrawPosition;
+
 pub(super) struct SelectedBatch<'a> {
     pub(super) view_index: usize,
+    pub(super) position: DrawPosition,
     pub(super) batch: Cow<'a, SpriteBatch>,
     pub(super) material: Option<Rc<BoundMaterial>>,
 }
@@ -257,6 +260,7 @@ impl NativeScene {
             let Some(capture) = &batch.material_extension else {
                 selected.push(SelectedBatch {
                     view_index,
+                    position: DrawPosition(index, 0),
                     batch: Cow::Borrowed(batch),
                     material: None,
                 });
@@ -294,6 +298,7 @@ impl NativeScene {
                 }
                 selected.push(SelectedBatch {
                     view_index,
+                    position: DrawPosition(index, 0),
                     batch: Cow::Borrowed(batch),
                     material: Some(ready),
                 });
@@ -315,6 +320,7 @@ impl NativeScene {
                         if active.is_some() || !skip_stock {
                             selected.push(fallback_batch(
                                 view_index,
+                                index,
                                 batch,
                                 start..instance,
                                 active,
@@ -328,6 +334,7 @@ impl NativeScene {
             if active.is_some() || !skip_stock {
                 selected.push(fallback_batch(
                     view_index,
+                    index,
                     batch,
                     start..batch.instances.len(),
                     active,
@@ -449,6 +456,7 @@ fn same_material(left: &Option<Rc<BoundMaterial>>, right: &Option<Rc<BoundMateri
 
 fn fallback_batch(
     view_index: usize,
+    batch_index: usize,
     batch: &SpriteBatch,
     range: std::ops::Range<usize>,
     active: Option<Rc<BoundMaterial>>,
@@ -478,6 +486,7 @@ fn fallback_batch(
     }
     SelectedBatch {
         view_index,
+        position: DrawPosition(batch_index, start),
         batch: Cow::Owned(batch),
         material: active,
     }
@@ -521,7 +530,7 @@ mod tests {
                 .collect(),
         };
         let split: Vec<_> = (0..COUNT)
-            .map(|index| fallback_batch(0, &batch, index..index + 1, None))
+            .map(|index| fallback_batch(0, 0, &batch, index..index + 1, None))
             .collect();
         for (segment, original) in split.iter().zip(&batch.instances) {
             assert_eq!(

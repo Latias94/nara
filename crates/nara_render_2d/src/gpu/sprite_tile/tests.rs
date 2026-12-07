@@ -48,7 +48,10 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     ];
     let geometry = FrameGeometry::collect(
         &views,
-        batches.iter().map(|batch| (batch.view_index, batch)),
+        batches
+            .iter()
+            .enumerate()
+            .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
     )
     .unwrap();
     let first = &geometry.views[0].batches;
@@ -70,13 +73,16 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     foreign_chunk.view_index = 1;
     foreign_chunk.view_order = views[1].order;
     assert!(matches!(
-        FrameGeometry::collect(&views, [(foreign_chunk.view_index, &foreign_chunk)]),
+        FrameGeometry::collect(
+            &views,
+            [(foreign_chunk.view_index, DrawPosition(0, 0), &foreign_chunk)]
+        ),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
     let mut overrun = batches[3].clone();
     overrun.instances.push(world_quads[0]);
     assert!(matches!(
-        FrameGeometry::collect(&views, [(overrun.view_index, &overrun)]),
+        FrameGeometry::collect(&views, [(overrun.view_index, DrawPosition(0, 0), &overrun)]),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
 }
@@ -183,7 +189,10 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     }
     let mut geometry = FrameGeometry::collect(
         &views,
-        batches.iter().map(|batch| (batch.view_index, batch)),
+        batches
+            .iter()
+            .enumerate()
+            .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
     )
     .unwrap();
     let bytes = pack_uniforms(&mut geometry, &views, None, Projection::TileImmediate, 256).unwrap();

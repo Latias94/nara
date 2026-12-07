@@ -13,9 +13,16 @@ pub mod lighting;
 #[cfg(feature = "material")]
 pub mod material;
 #[cfg(feature = "sprites")]
+pub mod mesh2d;
+#[cfg(feature = "sprites")]
+#[path = "picking/mesh.rs"]
+mod mesh_picking;
+#[cfg(feature = "sprites")]
 pub mod particles;
 #[cfg(feature = "sprites")]
 pub mod picking;
+#[cfg(feature = "sprites")]
+pub use mesh_picking::{pick_mesh_2d, pick_mesh_pointer_2d};
 #[cfg(feature = "sprites")]
 pub mod sprite;
 #[cfg(feature = "sprite-render")]

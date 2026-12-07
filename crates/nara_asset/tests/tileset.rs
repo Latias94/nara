@@ -1,7 +1,10 @@
 use nara_asset::{
     image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     tilemap::{
-        MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset, TileSetAssetError,
+        MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES,
+        MAX_TILESET_TERRAINS, MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition,
+        TileIndex, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSetAsset,
+        TileSetAssetError, TileTerrain, TileTerrainId,
     },
 };
 use nara_core::{AssetId, Vec2};
@@ -43,6 +46,8 @@ fn fixture() -> TileSetAsset {
             },
             TileDefinition::default(),
         ],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     }
 }
 
@@ -53,8 +58,9 @@ fn cooked_tileset_matches_the_wire_and_reencodes_identically() {
     assert_eq!(&bytes[..12], b"NTLS\x01\0\0\x01\x02\x01\x02\x10");
     assert_eq!(&bytes[12..28], asset.image.as_uuid().as_bytes());
     assert_eq!(&bytes[60..64], &3u32.to_le_bytes());
+    assert_eq!(&bytes[64..68], &[0; 4]);
     assert_eq!(
-        &bytes[64..],
+        &bytes[68..],
         &[1, 0, 0, 0, 0, 2, 0, 0, 0, 0x80, 0, 0, 0, 0, 0]
     );
     let decoded = TileSetAsset::from_cooked(&bytes).unwrap();
@@ -85,7 +91,7 @@ fn cooked_tileset_rejects_short_trailing_and_malformed_data() {
         (44, (-1.0f32).to_le_bytes().to_vec()),
         (52, f32::INFINITY.to_le_bytes().to_vec()),
         (60, 7u32.to_le_bytes().to_vec()),
-        (64, vec![4]),
+        (68, vec![4]),
     ];
     for (offset, replacement) in mutations {
         let mut broken = bytes.clone();
@@ -136,6 +142,8 @@ fn source_reads_a_minimal_tileset_and_cooks_its_defaults() {
     assert_eq!(asset.image, IMAGE_ID.parse::<AssetId>().unwrap());
     assert_eq!(asset.layout, TileAtlasLayout::grid(Vec2::ONE, 1, 1));
     assert_eq!(asset.sampler, SamplerDescriptor::LINEAR_CLAMP);
+    assert!(asset.terrains.is_empty());
+    assert!(asset.rules.is_empty());
     assert_eq!(
         asset.tiles,
         vec![TileDefinition {
@@ -327,4 +335,267 @@ fn project_discovery_loads_a_tileset_by_its_generated_kind() {
         prepare_asset(&source, id, &TileSetLoader),
         Err(AssetLoadError::Read { source, .. }) if source.kind() == io::ErrorKind::FileTooLarge,
     ));
+}
+
+const FIELD: TileTerrainId = TileTerrainId(0);
+const WATER: TileTerrainId = TileTerrainId(1);
+
+fn candidate(tile: u32, weight: u16) -> TileRuleCandidate {
+    TileRuleCandidate {
+        tile: TileIndex(tile),
+        weight,
+    }
+}
+
+fn with_rules() -> TileSetAsset {
+    use TileNeighborMatch::{Any, Empty, SameTerrain, Terrain};
+    let mut asset = fixture();
+    asset.terrains = vec![
+        TileTerrain {
+            name: "field".into(),
+            default_tile: TileIndex(0),
+        },
+        TileTerrain {
+            name: "湖".into(),
+            default_tile: TileIndex(2),
+        },
+    ];
+    asset.rules = vec![
+        TileAutotileRule {
+            terrain: FIELD,
+            priority: -1,
+            neighbors: TileRuleNeighbors::cardinal(Any, Terrain(WATER), Any, Any),
+            candidates: vec![candidate(1, 1)],
+        },
+        TileAutotileRule {
+            terrain: FIELD,
+            priority: 5,
+            neighbors: TileRuleNeighbors::cardinal(SameTerrain, Any, Empty, Any),
+            candidates: vec![candidate(0, 1), candidate(1, 9)],
+        },
+        TileAutotileRule {
+            terrain: FIELD,
+            priority: 5,
+            neighbors: TileRuleNeighbors::cardinal(SameTerrain, Any, Empty, Any),
+            candidates: vec![candidate(2, 1)],
+        },
+    ];
+    asset
+}
+
+#[test]
+fn rule_tile_uses_priority_declaration_order_and_seeded_weights() {
+    let asset = with_rules();
+    let none = [None; 8];
+    assert_eq!(asset.resolve_rule_tile(FIELD, none, 0), Some(TileIndex(0)));
+    assert_eq!(asset.resolve_rule_tile(WATER, none, 0), Some(TileIndex(2)));
+    assert_eq!(asset.resolve_rule_tile(TileTerrainId(2), none, 0), None);
+
+    let mut neighbors = none;
+    neighbors[2] = Some(WATER);
+    assert_eq!(
+        asset.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(1))
+    );
+    neighbors[0] = Some(FIELD);
+    let lookup = asset.rule_lookup().unwrap();
+    let mut counts = [0; 3];
+    let decoded = TileSetAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap();
+    let decoded_lookup = decoded.rule_lookup().unwrap();
+    for seed in 0..1024 {
+        let tile = asset.resolve_rule_tile(FIELD, neighbors, seed).unwrap();
+        counts[tile.raw() as usize] += 1;
+        assert_eq!(lookup.resolve_rule_tile(FIELD, neighbors, seed), Some(tile));
+        assert_eq!(
+            decoded_lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            Some(tile)
+        );
+        assert_eq!(
+            decoded.resolve_rule_tile(FIELD, neighbors, seed),
+            Some(tile)
+        );
+    }
+    assert!((50..150).contains(&counts[0]), "counts: {counts:?}");
+    assert_eq!(counts[2], 0);
+    neighbors[4] = Some(WATER);
+    assert_eq!(
+        asset.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(1))
+    );
+}
+
+#[test]
+fn indexed_rules_isolate_terrains_and_preserve_priority_and_authored_ties() {
+    let mut asset = with_rules();
+    asset.rules.insert(
+        1,
+        TileAutotileRule {
+            terrain: WATER,
+            priority: i16::MAX,
+            neighbors: TileRuleNeighbors::default(),
+            candidates: vec![candidate(0, 1)],
+        },
+    );
+    let lookup = asset.rule_lookup().unwrap();
+    let mut neighbors = [None; 8];
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(0))
+    );
+    assert_eq!(
+        lookup.resolve_rule_tile(WATER, neighbors, 0),
+        Some(TileIndex(0))
+    );
+    assert_eq!(
+        lookup.resolve_rule_tile(TileTerrainId(2), neighbors, 0),
+        None
+    );
+    neighbors[2] = Some(WATER);
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(1))
+    );
+    neighbors[0] = Some(FIELD);
+    for seed in 0..32 {
+        assert_eq!(
+            lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            asset.resolve_rule_tile(FIELD, neighbors, seed)
+        );
+        assert_ne!(
+            lookup.resolve_rule_tile(FIELD, neighbors, seed),
+            Some(TileIndex(2))
+        );
+    }
+    let retained = lookup.into_owned();
+    asset.rules.swap(2, 3);
+    let lookup = asset.rule_lookup().unwrap();
+    assert!(!retained.matches_tileset(&asset));
+    assert_eq!(
+        lookup.resolve_rule_tile(FIELD, neighbors, 0),
+        Some(TileIndex(2))
+    );
+}
+
+#[test]
+fn blob_rules_ignore_unsupported_diagonals_and_grid_uses_world_coordinates() {
+    let mut asset = with_rules();
+    // Connected North and East with a disconnected North-East inner corner.
+    asset.rules = vec![TileAutotileRule {
+        terrain: FIELD,
+        priority: 0,
+        neighbors: TileRuleNeighbors::blob(0b0000_0101),
+        candidates: vec![candidate(1, 1), candidate(2, 2)],
+    }];
+    let cells = [Some(FIELD), Some(FIELD), Some(FIELD), None];
+    let origin = (-8, 15);
+    let seed = 27;
+    let neighbors = [Some(FIELD), None, Some(FIELD), None, None, None, None, None];
+    let expected = asset.resolve_rule_tile_at(FIELD, neighbors, origin, seed);
+    assert_eq!(
+        asset
+            .resolve_terrain_grid(&cells, 2, 2, origin, seed)
+            .unwrap(),
+        [expected, Some(TileIndex(0)), Some(TileIndex(0)), None]
+    );
+    assert!(expected.is_some_and(|tile| tile != TileIndex(0)));
+    let mut ignored = neighbors;
+    ignored[5] = Some(FIELD);
+    assert_eq!(
+        asset.resolve_rule_tile_at(FIELD, ignored, origin, seed),
+        expected
+    );
+    ignored[1] = Some(FIELD);
+    assert_eq!(
+        asset.resolve_rule_tile_at(FIELD, ignored, origin, seed),
+        Some(TileIndex(0))
+    );
+    assert!(
+        asset
+            .resolve_terrain_grid(&cells, 2, 2, (i32::MAX, 0), seed)
+            .is_err()
+    );
+    assert!(
+        asset
+            .resolve_terrain_grid(&cells, 3, 2, origin, seed)
+            .is_err()
+    );
+}
+
+#[test]
+fn terrain_rules_have_canonical_wire_order_and_strict_record_validation() {
+    let asset = with_rules();
+    let bytes = asset.encode_cooked().unwrap();
+    let mut reordered = asset.clone();
+    reordered.rules.rotate_left(1);
+    assert_eq!(reordered.encode_cooked().unwrap(), bytes);
+    let decoded = TileSetAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded.terrains, asset.terrains);
+    assert_eq!(decoded.rules, reordered.rules);
+    assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+    for end in 68..bytes.len() {
+        assert!(
+            TileSetAsset::from_cooked(&bytes[..end]).is_err(),
+            "end {end}"
+        );
+    }
+    // The first name begins after the fixed prefix, tile rows, default tile and length.
+    const FIRST_TERRAIN: usize = 68 + 3 * 5;
+    const FIRST_RULE: usize = FIRST_TERRAIN + 3 + 5 + 3 + 3;
+    for (offset, replacement) in [
+        (64, (MAX_TILESET_TERRAINS as u16 + 1).to_le_bytes().to_vec()),
+        (66, (MAX_TILESET_RULES as u16 + 1).to_le_bytes().to_vec()),
+        (FIRST_TERRAIN, vec![3]),
+        (
+            FIRST_TERRAIN + 2,
+            vec![MAX_TILE_TERRAIN_NAME_BYTES as u8 + 1],
+        ),
+        (FIRST_TERRAIN + 3, vec![0xff]),
+        (FIRST_RULE, vec![2]),
+        (FIRST_RULE + 2, (-2i16).to_le_bytes().to_vec()),
+        (FIRST_RULE + 4, vec![5]),
+        (FIRST_RULE + 4, vec![4, 2, 0]),
+        (FIRST_RULE + 28, vec![0]),
+        (FIRST_RULE + 28, vec![MAX_TILE_RULE_CANDIDATES as u8 + 1]),
+        (FIRST_RULE + 30, vec![3]),
+        (FIRST_RULE + 32, vec![0]),
+    ] {
+        let mut damaged = bytes.clone();
+        damaged[offset..offset + replacement.len()].copy_from_slice(&replacement);
+        assert!(
+            TileSetAsset::from_cooked(&damaged).is_err(),
+            "offset {offset}"
+        );
+    }
+
+    let mut invalid = asset;
+    invalid.rules[0].candidates[0].weight = 0;
+    assert!(invalid.encode_cooked().is_err());
+    invalid.rules.clear();
+    invalid.terrains[0].name.clear();
+    assert!(invalid.encode_cooked().is_err());
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn authored_rules_admit_optional_neighbors_and_validate_ids() {
+    let authored = SOURCE.replace(
+        "tiles:",
+        r#"
+        terrains: [(name: "field", default_tile: (0))],
+        rules: [(terrain: (0), priority: 2, neighbors: (n: Empty),
+                 candidates: [(tile: (0), weight: 10)])],
+        tiles:"#,
+    );
+    let asset = TileSetAsset::from_ron(&authored).unwrap();
+    assert_eq!(asset.rules[0].neighbors.n, TileNeighborMatch::Empty);
+    assert_eq!(asset.rules[0].neighbors.ne, TileNeighborMatch::Any);
+    assert_eq!(
+        asset.resolve_rule_tile(FIELD, [None; 8], 0),
+        Some(TileIndex(0))
+    );
+    assert_eq!(
+        TileSetAsset::from_cooked(&asset.encode_cooked().unwrap()).unwrap(),
+        asset
+    );
+    assert!(TileSetAsset::from_ron(&authored.replace("terrain: (0)", "terrain: (1)")).is_err());
 }

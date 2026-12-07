@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
 use nara_core::Vec2;
 use serde::{
@@ -9,8 +9,9 @@ use serde::{
 use crate::image::SamplerDescriptor;
 
 use super::{
-    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset,
-    TileSetAssetError, validate_layout_and_count,
+    MAX_TILE_RULE_CANDIDATES, MAX_TILESET_RULES, MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TERRAINS,
+    MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition, TileRuleCandidate,
+    TileSetAsset, TileSetAssetError, TileTerrain, validate_layout_and_count,
 };
 
 #[derive(Deserialize)]
@@ -23,6 +24,13 @@ struct TileSetSource {
     sampler: SamplerDescriptor,
     #[serde(deserialize_with = "read_tiles")]
     tiles: Vec<TileDefinition>,
+    #[serde(
+        default,
+        deserialize_with = "bounded_list::<_, _, MAX_TILESET_TERRAINS>"
+    )]
+    terrains: Vec<TileTerrain>,
+    #[serde(default, deserialize_with = "bounded_list::<_, _, MAX_TILESET_RULES>")]
+    rules: Vec<TileAutotileRule>,
 }
 
 #[derive(Deserialize)]
@@ -48,12 +56,17 @@ impl TileSetAsset {
         validate_source_len(source.len())?;
         let source: TileSetSource = ron::from_str(source)?;
         validate_layout_and_count(source.layout, source.tiles.len())?;
-        Ok(Self {
+        let mut asset = Self {
             image: source.image.parse()?,
             layout: source.layout,
             sampler: source.sampler,
             tiles: source.tiles,
-        })
+            terrains: source.terrains,
+            rules: source.rules,
+        };
+        asset.validate_rule_data()?;
+        asset.rules.sort_by_key(TileAutotileRule::order);
+        Ok(asset)
     }
 }
 
@@ -93,4 +106,38 @@ fn read_tiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<TileDefi
     }
 
     deserializer.deserialize_seq(Tiles)
+}
+
+pub(super) fn read_candidates<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<TileRuleCandidate>, D::Error> {
+    bounded_list::<_, _, MAX_TILE_RULE_CANDIDATES>(deserializer)
+}
+
+fn bounded_list<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct List<T, const LIMIT: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for List<T, LIMIT> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a list of at most {LIMIT} entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Vec<T>, A::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = sequence.next_element()? {
+                if values.len() == LIMIT {
+                    return Err(A::Error::invalid_length(LIMIT + 1, &self));
+                }
+                values.try_reserve(1).map_err(A::Error::custom)?;
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_seq(List::<T, LIMIT>(PhantomData))
 }

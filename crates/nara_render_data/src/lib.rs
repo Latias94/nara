@@ -12,6 +12,7 @@ mod components3d;
 mod layers;
 mod lighting2d;
 mod material;
+pub mod mesh2d;
 mod particles;
 mod sprite;
 mod world_ui;
@@ -27,6 +28,7 @@ pub use components3d::{
 pub use layers::RenderLayers;
 pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
 pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
+pub use mesh2d::Mesh2dSource;
 pub use nara_core::RenderLayerMask;
 pub use particles::{
     EmissionShape2d, MAX_PARTICLES_PER_EMITTER_2D, ParticleClock2d, ParticleColorRamp2d,
@@ -54,6 +56,7 @@ macro_rules! render_components {
             CameraRig2d,
             CameraShake2d,
             ParticleEmitter2d,
+            Mesh2dSource,
             LodGroup3d,
             LodSettings3d,
             Outline3d,

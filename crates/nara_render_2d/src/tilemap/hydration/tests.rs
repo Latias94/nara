@@ -12,7 +12,143 @@ use nara_scene::ScenePlugin;
 
 use super::*;
 use crate::material::SamplerDescriptor;
-use crate::tilemap::{TileAtlasLayout, TileDefinition};
+use crate::tilemap::{
+    TileAtlasLayout, TileAutotileRule, TileDefinition, TileRuleCandidate, TileRuleNeighbors,
+    TileTerrain, TileTerrainId,
+};
+
+#[test]
+fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
+    let tileset_id = "0193f100-2222-7000-8000-000000000032".parse().unwrap();
+    let image_id = "0193f100-2222-7000-8000-000000000033".parse().unwrap();
+    let terrain = TileTerrainId(0);
+    let tileset = TileSetAsset {
+        image: image_id,
+        layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        tiles: vec![TileDefinition::default(); 2],
+        terrains: vec![TileTerrain {
+            name: "land".into(),
+            default_tile: TileIndex(0),
+        }],
+        rules: vec![TileAutotileRule {
+            terrain,
+            priority: 0,
+            neighbors: TileRuleNeighbors::default(),
+            candidates: vec![TileRuleCandidate {
+                tile: TileIndex(0),
+                weight: 1,
+            }],
+        }],
+    };
+    let image = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255; 8],
+    )
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(&asset_id_path(tileset_id), tileset.encode_cooked().unwrap())
+        .unwrap();
+    files
+        .insert(&asset_id_path(image_id), image.encode_cooked().unwrap())
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ImagePlugin,
+        ScenePlugin,
+        TilemapSourceHydrationPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Cooked,
+        files,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
+    load_asset_sync::<ImageAsset>(world, image_id).unwrap();
+    let entity = world
+        .spawn(TilemapSource {
+            tileset: tileset_id,
+            tile_size: Vec2::ONE,
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: vec![1, 0].into(),
+        })
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let painted = TileCoord::new(1, 0);
+    let authored = TileCoord::new(0, 0);
+    let manual = TileCoord::new(2, 0);
+    let mut map = app.world_mut().unwrap().get_mut::<Tilemap>(entity).unwrap();
+    assert!(map.get_cell(painted).is_none());
+    assert!(map.set_terrain(painted, Some(terrain), &tileset).unwrap());
+    assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(0));
+    map.set_cell(manual, TileCell::new(TileIndex(0)));
+    map.clear_dirty_chunks();
+
+    let mut reloaded = tileset.clone();
+    reloaded.rules[0].candidates[0].tile = TileIndex(1);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, reloaded.clone());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.terrain_at(painted), Some(terrain));
+    assert_eq!(
+        map.get_cell(painted).map(|cell| cell.tile),
+        Some(TileIndex(1))
+    );
+    assert_eq!(map.get_cell(authored).unwrap().tile, TileIndex(0));
+    assert_eq!(map.get_cell(manual).unwrap().tile, TileIndex(0));
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<TilemapSource>(entity)
+        .unwrap()
+        .cells = vec![0, 1].into();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert!(map.get_cell(authored).is_none());
+    assert!(map.get_cell(manual).is_none());
+    assert_eq!(map.terrain_at(painted), Some(terrain));
+    assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(1));
+
+    let mut invalid = reloaded.clone();
+    invalid.terrains.clear();
+    invalid.rules.clear();
+    invalid.sampler = SamplerDescriptor::LINEAR_CLAMP;
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, invalid);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(1));
+    assert_eq!(map.terrain_at(painted), Some(terrain));
+    assert_eq!(
+        map.authored_tileset().unwrap().material().sampler,
+        tileset.sampler
+    );
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, tileset);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(0));
+}
 
 #[test]
 fn removing_a_tilemap_source_only_removes_the_generated_instance() {
@@ -23,6 +159,8 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default()],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let image = ImageAsset::new(
         ImageExtent::new(1, 1),
