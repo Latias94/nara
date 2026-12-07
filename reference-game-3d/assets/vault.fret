@@ -261,7 +261,7 @@ template VaultHud {
             box {
                 key: "run-menu"
                 class: "menu-scrim"
-                pointer-filter: "pass"
+                pointer-filter: "stop"
                 box {
                     class: "menu"
                     text(won ? "Vault cleared" : "Paused") { class: "menu-title" }

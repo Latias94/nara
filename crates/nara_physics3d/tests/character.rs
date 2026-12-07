@@ -281,3 +281,77 @@ fn jumps_use_coyote_and_buffer_windows_once() {
     assert!(!timers.tick(step * 3, false, true));
     assert!(!timers.tick(step * 3, true, false));
 }
+
+#[test]
+fn grounded_capsule_walks_smoothly_across_flat_trimesh_with_gravity() {
+    let mut app = app();
+    let (x, y, z) = (3.6_f32, 0.2_f32, 6.5_f32);
+    app.world_mut().unwrap().spawn((
+        Collider3d::TriMesh {
+            vertices: [
+                Vec3::new(-x, y, -z),
+                Vec3::new(x, y, -z),
+                Vec3::new(x, y, z),
+                Vec3::new(-x, y, z),
+            ]
+            .into(),
+            indices: [[0, 2, 1], [0, 3, 2]].into(),
+        },
+        Transform3d::from_xyz(0.0, -y, 0.0),
+    ));
+    app.step_fixed(STEP).unwrap();
+    let capsule = Collider3d::CapsuleY {
+        half_height: 0.55,
+        radius: 0.29,
+    };
+    let controller = CharacterController3d::new(
+        &capsule,
+        CharacterConfig3d {
+            snap_to_ground: Some(0.06),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let dt = STEP.as_secs_f32();
+    let mut position = Vec3::new(0.0, 0.86, 4.5);
+    let mut vertical_speed = 0.0_f32;
+    for tick in 0..60 {
+        vertical_speed -= 18.0 * dt;
+        let horizontal = if tick >= 17 {
+            Vec3::NEG_Z * 4.5
+        } else {
+            Vec3::ZERO
+        };
+        let movement = physics
+            .move_character(
+                &controller,
+                PhysicsPose3d::new(position, Quat::IDENTITY),
+                (horizontal + Vec3::Y * vertical_speed) * dt,
+                STEP,
+                PhysicsQueryFilter3d::default(),
+            )
+            .unwrap();
+        position += movement.translation;
+        if movement.grounded {
+            vertical_speed = 0.0;
+        }
+        if (8..17).contains(&tick) {
+            assert_eq!(
+                movement.translation,
+                Vec3::ZERO,
+                "idle capsule drifted on flat TriMesh on tick {tick}: {movement:?} at {position:?}"
+            );
+        }
+        if tick >= 17 {
+            assert!(
+                movement.grounded,
+                "lost ground on tick {tick}: {movement:?}"
+            );
+            assert!(
+                -movement.translation.z >= 4.5 * dt * 0.95,
+                "stalled on flat TriMesh on tick {tick}: {movement:?} at {position:?}"
+            );
+        }
+    }
+}

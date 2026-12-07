@@ -173,7 +173,7 @@ mod tests {
     #[cfg(any(feature = "material", feature = "shader-wesl"))]
     #[test]
     fn strip_preserves_all_lighting_trail_and_gizmo_entry_points() {
-        use naga::ShaderStage::{Fragment, Vertex};
+        use naga::ShaderStage::{Compute, Fragment, Vertex};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
         for (name, source, entries) in [
@@ -184,7 +184,18 @@ mod tests {
                     (Vertex, "vs_main"),
                     (Fragment, "fs_main"),
                     (Fragment, "fs_mixed"),
+                    (Fragment, "fs_alpha"),
                 ][..],
+            ),
+            (
+                "TILED_LIGHTS_2D",
+                builtin::TILED_LIGHTS_2D,
+                &[(Compute, "bin_lights")][..],
+            ),
+            (
+                "SHADOW_FIELD_2D",
+                builtin::SHADOW_FIELD_2D,
+                &[(Compute, "seed"), (Compute, "flood"), (Compute, "evaluate")][..],
             ),
             (
                 "TRAIL_VERTEX_2D",

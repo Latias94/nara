@@ -64,6 +64,7 @@ pub struct WindowPresentationStamp {
     pub surface: WindowSurfaceStamp,
     pub gpu_epoch: NonZeroU64,
     pub frame_index: u64,
+    pub presentation_sequence: u64,
     pub external_texture_revision: Option<u64>,
 }
 
@@ -227,15 +228,6 @@ impl WindowSurfaceLease {
                 .entries
                 .get(&self.window_id)
                 .is_some_and(|entry| entry.admits_presentation(stamp))
-    }
-
-    pub fn report_occluded(&self) {
-        let mut registry = self.authority.lock();
-        if let Some(entry) = registry.entries.get_mut(&self.window_id)
-            && entry.binding == self.generation
-        {
-            entry.set_occluded(true);
-        }
     }
 
     pub fn retirement_requested(&self) -> Result<bool, WindowTargetError> {
@@ -441,8 +433,15 @@ impl BackendWindowEntry {
     fn admits_presentation(&self, stamp: WindowPresentationStamp) -> bool {
         let current = self.lifecycle(stamp.surface.window);
         let ordered = self.presented.as_ref().is_none_or(|previous| {
-            (stamp.gpu_epoch, stamp.frame_index)
-                > (previous.stamp.gpu_epoch, previous.stamp.frame_index)
+            (
+                stamp.gpu_epoch,
+                stamp.frame_index,
+                stamp.presentation_sequence,
+            ) > (
+                previous.stamp.gpu_epoch,
+                previous.stamp.frame_index,
+                previous.stamp.presentation_sequence,
+            )
         });
         current.state == WindowSurfaceState::Ready && current.stamp == stamp.surface && ordered
     }

@@ -29,6 +29,7 @@ pub struct DesktopSurface {
     handle: wgpu::Surface<'static>,
     lease: WindowSurfaceLease,
     configured: Option<ConfiguredSurface>,
+    next_presentation_sequence: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub enum SurfaceAcquisition<'surface> {
 pub struct SurfaceFrame<'surface> {
     texture: wgpu::SurfaceTexture,
     configured: ConfiguredSurface,
+    presentation_sequence: u64,
     _surface: &'surface wgpu::Surface<'static>,
     lease: &'surface WindowSurfaceLease,
     _image: super::work::SurfaceImageLease,
@@ -123,24 +125,6 @@ impl SurfaceFrame<'_> {
         context: &GpuContext,
         frame_index: u64,
     ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
-        self.present_inner(context, frame_index, None)
-    }
-
-    pub(super) fn present_on_desktop(
-        self,
-        context: &GpuContext,
-        frame_index: u64,
-        handles: &BackendWindowHandles,
-    ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
-        self.present_inner(context, frame_index, Some(handles))
-    }
-
-    fn present_inner(
-        self,
-        context: &GpuContext,
-        frame_index: u64,
-        handles: Option<&BackendWindowHandles>,
-    ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
         let owner = context.owner()?;
         context.collect(&owner)?;
         let _operation = self.lease.lock_operations();
@@ -148,19 +132,10 @@ impl SurfaceFrame<'_> {
             surface: self.configured.surface,
             gpu_epoch: self.configured.epoch.nonzero(),
             frame_index,
+            presentation_sequence: self.presentation_sequence,
             external_texture_revision: None,
         };
-        if self.configured.epoch != context.epoch() {
-            return Ok(None);
-        }
-        // A targeted redraw can replace the geometry of the same App frame. The renderer's
-        // submission stamp still distinguishes the two presentations for picking.
-        if handles.is_some_and(|handles| {
-            handles.current_presentation(stamp.surface.window) == Some(stamp)
-        }) {
-            self.lease.invalidate_presentation();
-        }
-        if !self.lease.admits_presentation(stamp) {
+        if self.configured.epoch != context.epoch() || !self.lease.admits_presentation(stamp) {
             return Ok(None);
         }
         context.queue().present(self.texture);
@@ -206,6 +181,7 @@ impl DesktopSurface {
             handle: instance.create_surface(source)?,
             lease,
             configured: None,
+            next_presentation_sequence: 1,
         })
     }
 
@@ -316,9 +292,12 @@ impl DesktopSurface {
             }
             CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
         };
+        let presentation_sequence = self.next_presentation_sequence;
+        self.next_presentation_sequence = presentation_sequence.saturating_add(1);
         Ok(SurfaceAcquisition::Ready(SurfaceFrame {
             texture,
             configured,
+            presentation_sequence,
             _surface: &self.handle,
             lease: &self.lease,
             _image: owner.track_surface_image(),

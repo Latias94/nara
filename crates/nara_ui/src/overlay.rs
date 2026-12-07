@@ -87,13 +87,44 @@ struct SurfaceGpu {
     renderer: WgpuUiRenderer,
     states: Vec<UiPassState>,
     prepared_targets: usize,
+    target_slots: Vec<(RenderTarget, usize)>,
     resources: RenderResources,
     backdrop_fallback: BackdropFallback,
 }
 
 impl SurfaceGpu {
-    fn retire_unused_pass_states(&mut self) {
-        self.states.truncate(self.prepared_targets);
+    fn retire_unused_pass_states(&mut self, target: Option<RenderTarget>) {
+        if let Some(target) = target {
+            if self.prepared_targets == 0 {
+                self.target_slots.retain(|(entry, _)| *entry != target);
+            } else if let Some((_, slots)) = self
+                .target_slots
+                .iter_mut()
+                .find(|(entry, _)| *entry == target)
+            {
+                *slots = self.prepared_targets;
+            } else {
+                self.target_slots.push((target, self.prepared_targets));
+            }
+        }
+        let retained = self
+            .target_slots
+            .iter()
+            .map(|&(_, slots)| slots)
+            .max()
+            .unwrap_or(0);
+        self.states.truncate(retained);
+    }
+
+    fn retire_target_pass_states(&mut self, target: RenderTarget) {
+        self.target_slots.retain(|(entry, _)| *entry != target);
+        let retained = self
+            .target_slots
+            .iter()
+            .map(|&(_, slots)| slots)
+            .max()
+            .unwrap_or(0);
+        self.states.truncate(retained);
     }
 
     fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Result<Self, WgpuRenderError> {
@@ -103,6 +134,7 @@ impl SurfaceGpu {
             renderer,
             states: Vec::new(),
             prepared_targets: 0,
+            target_slots: Vec::new(),
             resources: RenderResources::default(),
             backdrop_fallback: BackdropFallback::default(),
         })
@@ -197,7 +229,7 @@ impl RenderPass for FretOverlay {
 
     fn abort_frame(&mut self) {
         self.recorded.clear();
-        self.retire_unused_pass_states();
+        self.retire_unused_pass_states(None);
         let mut surfaces = self.surfaces.borrow_mut();
         for id in self.touched.drain(..) {
             if matches!(self.kind, OverlayKind::Screen)
@@ -446,9 +478,15 @@ impl RenderPass for FretOverlay {
 }
 
 impl FretOverlay {
-    fn retire_unused_pass_states(&mut self) {
+    fn retire_unused_pass_states(&mut self, target: Option<RenderTarget>) {
         for gpu in self.gpu.values_mut() {
-            gpu.retire_unused_pass_states();
+            gpu.retire_unused_pass_states(target);
+        }
+    }
+
+    fn retire_target_pass_states(&mut self, target: RenderTarget) {
+        for gpu in self.gpu.values_mut() {
+            gpu.retire_target_pass_states(target);
         }
     }
 }

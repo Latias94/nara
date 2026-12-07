@@ -397,10 +397,27 @@ fn inset_only_changes_publish_presentable_geometry_even_with_a_deferred_resize()
             surface: lease.ready().unwrap().stamp,
             gpu_epoch: NonZeroU64::MIN,
             frame_index: 1,
+            presentation_sequence: 1,
             external_texture_revision: None,
         };
         let unavailable = Arc::new(AtomicBool::new(false));
         assert!(lease.publish_presented(previous, &unavailable));
+        let same_frame_redraw = WindowPresentationStamp {
+            presentation_sequence: 2,
+            ..previous
+        };
+        assert!(lease.admits_presentation(same_frame_redraw));
+        assert!(lease.publish_presented(same_frame_redraw, &unavailable));
+        assert_eq!(
+            state.backend_windows.current_presentation(id),
+            Some(same_frame_redraw)
+        );
+        assert_ne!(
+            state.backend_windows.current_presentation(id),
+            Some(previous)
+        );
+        assert!(!lease.admits_presentation(previous));
+        assert!(!lease.publish_presented(previous, &unavailable));
 
         state
             .runtime

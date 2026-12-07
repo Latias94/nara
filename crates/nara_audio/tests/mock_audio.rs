@@ -5,7 +5,10 @@ use bevy_ecs::{
     entity_disabling::Disabled,
     prelude::{Entity, Mut, On, Query, ResMut, Resource, Schedule, World},
 };
-use nara_app::{App, RuntimeTimeSettings, VirtualTime};
+use nara_app::{
+    App, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance, RuntimeState,
+    RuntimeTimeSettings, VirtualTime,
+};
 use nara_asset::{
     AssetAppExt, AssetEvents, AssetPlugin, AssetReferenceDemand, AssetStates, Assets, Handle,
     NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, allocate_anonymous_handle,
@@ -1096,6 +1099,67 @@ fn moving_a_live_realtime_voice_to_gameplay_holds_while_virtual_time_is_paused()
     app.update_with_delta(STEP * 2).unwrap();
     assert!(position(&app) > before);
     assert_eq!(state(app.world(), entity), PlaybackState::Playing);
+}
+
+#[test]
+fn realtime_players_continue_under_managed_host_pause() {
+    let mut app = App::new();
+    app.add_plugins(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 1_000);
+    let gameplay = world.spawn(AudioPlayer::new(clip)).id();
+    let ui = world
+        .spawn(AudioPlayer {
+            bus: AudioBusId::VOICE,
+            ..AudioPlayer::new(clip).with_clock_mode(AudioClockMode::Realtime)
+        })
+        .id();
+
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    assert_eq!(runtime.drive(STEP).unwrap().state(), RuntimeState::Running);
+    assert_eq!(runtime.drive(STEP).unwrap().state(), RuntimeState::Running);
+    let gameplay_before = runtime
+        .world()
+        .get::<AudioPlayback>(gameplay)
+        .unwrap()
+        .position();
+    let ui_before = runtime
+        .world()
+        .get::<AudioPlayback>(ui)
+        .unwrap()
+        .position()
+        .unwrap();
+
+    assert!(matches!(
+        runtime.request_control(RuntimeControl::Pause),
+        RuntimeControlRequestResult::Accepted(_)
+    ));
+    assert_eq!(
+        runtime.drive_elapsed(STEP * 2).unwrap().state(),
+        RuntimeState::Paused
+    );
+    assert_eq!(
+        runtime.drive_elapsed(STEP * 2).unwrap().state(),
+        RuntimeState::Paused
+    );
+    let world = runtime.world();
+    assert_eq!(state(world, gameplay), PlaybackState::Paused);
+    assert_eq!(
+        world.get::<AudioPlayback>(gameplay).unwrap().position(),
+        gameplay_before
+    );
+    assert_eq!(state(world, ui), PlaybackState::Playing);
+    assert!(
+        world
+            .get::<AudioPlayback>(ui)
+            .unwrap()
+            .position()
+            .unwrap()
+            .saturating_sub(ui_before)
+            .abs_diff(STEP * 4)
+            < Duration::from_millis(1)
+    );
+    runtime.finish().unwrap();
 }
 
 #[test]

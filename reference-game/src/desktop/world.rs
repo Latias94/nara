@@ -1,15 +1,18 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
-    ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter},
+    ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
     prelude::*,
     render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
     render2d::{
         camera::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
+        lighting::{
+            LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d,
+        },
         material::{AlphaMode2d, SamplerDescriptor},
         particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d},
     },
-    scene::components::{Camera2dSource, SpriteSource},
+    scene::components::{Camera2dSource, ColliderSource, SpriteSource},
 };
 
 use super::settings::Settings;
@@ -82,13 +85,46 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         decorate_actor(world, owner, entity, &source, pose, role);
         match role {
             Actor::Pilot => {
+                world.entity_mut(entity).insert((
+                    PointLight2d {
+                        color: Color::rgb(0.32, 0.90, 1.0),
+                        intensity: 1.05,
+                        radius: 190.0,
+                    },
+                    LightShadow2d {
+                        casts_shadows: true,
+                        source_radius: 10.0,
+                    },
+                ));
                 effects.pilot = Some(entity);
                 effects.tail = Some(spawn_tail(world, owner, entity)?);
             }
             Actor::Cell(index) => {
+                world.entity_mut(entity).insert((
+                    PointLight2d {
+                        color: Color::rgb(1.0, 0.78, 0.34),
+                        intensity: 0.95,
+                        radius: 130.0,
+                    },
+                    LightShadow2d {
+                        casts_shadows: true,
+                        source_radius: 7.0,
+                    },
+                ));
                 effects.cells[index] = Some(spawn_cell_sparks(world, owner, pose, index)?);
             }
             Actor::Gate => {
+                world.entity_mut(entity).insert((
+                    PointLight2d {
+                        color: Color::rgb(0.18, 0.95, 0.65),
+                        intensity: 1.0,
+                        radius: 165.0,
+                    },
+                    LightShadow2d {
+                        casts_shadows: true,
+                        source_radius: 11.0,
+                    },
+                ));
                 effects.gate = Some(entity);
                 if effects.powered {
                     if let Some(mut transform) = world.get_mut::<Transform2d>(entity) {
@@ -99,9 +135,22 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                     }
                 }
             }
-            Actor::Drone(_) => {}
+            Actor::Drone(_) => {
+                world.entity_mut(entity).insert((
+                    PointLight2d {
+                        color: Color::rgb(1.0, 0.25, 0.32),
+                        intensity: 0.85,
+                        radius: 110.0,
+                    },
+                    LightShadow2d {
+                        casts_shadows: false,
+                        source_radius: 0.0,
+                    },
+                ));
+            }
         }
     }
+    attach_wall_occluders(world, owner)?;
 
     effects.camera = world
         .query::<(Entity, &SceneMember, &Camera2dSource)>()
@@ -122,6 +171,9 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
             bounds,
             CameraShake2d::default(),
             CameraShake2dState::default(),
+            Lighting2d {
+                ambient: Color::rgb(0.62, 0.68, 0.78),
+            },
         ));
         if let Some(pilot) = effects.pilot {
             camera.insert(CameraTarget2d(pilot));
@@ -164,6 +216,43 @@ pub(super) fn update_fade(
             effects.screen_fade = None;
         }
     }
+}
+
+fn attach_wall_occluders(world: &mut World, owner: SceneMember) -> SystemResult {
+    let walls = world
+        .query_filtered::<(Entity, &SceneMember, &SpriteSource, &ColliderSource), Without<SceneActor>>()
+        .iter(world)
+        .filter(|(_, member, _, _)| **member == owner)
+        .map(|(entity, _, sprite, _)| (entity, sprite.size * 0.5))
+        .collect::<Vec<_>>();
+    let mut polygon_assigned = false;
+    for (entity, half_extents) in walls {
+        if half_extents.x <= 0.0 || half_extents.y <= 0.0 {
+            continue;
+        }
+        let mut entity_mut = world.entity_mut(entity);
+        entity_mut.insert(LightOccluder2d { half_extents });
+        if !polygon_assigned
+            && half_extents.x.min(half_extents.y) >= 12.0
+            && half_extents.x.max(half_extents.y) <= 72.0
+        {
+            let chamfer = (half_extents.x.min(half_extents.y) * 0.35).clamp(4.0, 10.0);
+            let (hx, hy) = (half_extents.x, half_extents.y);
+            let shape = LightOccluderShape2d::polygon(vec![
+                Vec2::new(-hx + chamfer, -hy),
+                Vec2::new(hx - chamfer, -hy),
+                Vec2::new(hx, -hy + chamfer),
+                Vec2::new(hx, hy - chamfer),
+                Vec2::new(hx - chamfer, hy),
+                Vec2::new(-hx + chamfer, hy),
+                Vec2::new(-hx, hy - chamfer),
+                Vec2::new(-hx, -hy + chamfer),
+            ])?;
+            entity_mut.insert(shape);
+            polygon_assigned = true;
+        }
+    }
+    Ok(())
 }
 
 fn decorate_actor(

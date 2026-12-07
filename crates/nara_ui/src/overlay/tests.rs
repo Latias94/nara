@@ -260,12 +260,28 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
 fn shrunk_view_count_releases_unused_pass_states() {
     let context = ui_gpu();
     let mut gpu = SurfaceGpu::new(context.device(), context.adapter()).unwrap();
+    let window = RenderTarget::Window(WindowId::PRIMARY);
+    let mask = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     gpu.states
         .resize_with(3, || gpu.renderer.create_pass_state());
+    gpu.prepared_targets = 3;
+    gpu.retire_unused_pass_states(Some(window));
+    assert_eq!(gpu.states.len(), 3);
+
+    // An unrelated target submission (such as an offscreen mask pass) must keep warm pass states.
+    gpu.prepared_targets = 0;
+    gpu.retire_unused_pass_states(Some(mask));
+    assert_eq!(gpu.states.len(), 3);
+
+    // Shrinking the active target's view count retires the excess pass states immediately.
     gpu.prepared_targets = 1;
-    gpu.retire_unused_pass_states();
+    gpu.retire_unused_pass_states(Some(window));
     assert_eq!(gpu.states.len(), 1);
     assert_eq!(gpu.prepared_targets, 1);
+
+    // Invalidating the last active target releases its remaining pass state.
+    gpu.retire_target_pass_states(window);
+    assert!(gpu.states.is_empty());
 }
 
 #[cfg(not(target_family = "wasm"))]

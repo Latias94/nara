@@ -93,6 +93,11 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                 }
             }
             if Instant::now() >= deadline {
+                eprintln!(
+                    "Relay Vault window steady timeout: warm_frames={warm_frames}, last={last:?}, hud={:?}, terminal={:?}",
+                    surfaces.hud.and_then(|id| ui.presentation(id)),
+                    ui.presentation(surfaces.terminal),
+                );
                 exit.request_exit();
             }
         },
@@ -263,12 +268,36 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             if frame_index == 17 {
                 rest_joints = pose;
             } else if frame_index == 31 {
-                // The cooked run stride bends a knee well beyond the idle cycle's range.
-                let stride = rest_joints.iter().zip(&pose).any(|(rest, running)| {
-                    rest.rotation.dot(running.rotation).abs() < 10_f32.to_radians().cos()
-                });
+                let max_angle = rest_joints
+                    .iter()
+                    .zip(&pose)
+                    .map(|(rest, running)| {
+                        rest.rotation
+                            .dot(running.rotation)
+                            .abs()
+                            .clamp(0.0, 1.0)
+                            .acos()
+                            .to_degrees()
+                    })
+                    .fold(0.0_f32, f32::max);
+                let stride = max_angle > 10.0;
                 if state != "Run" || !stride {
-                    return Err("the cooked pilot did not sample its Run stride before Jump".into());
+                    let run = world.resource::<Run>();
+                    let pos = world
+                        .get::<Transform3d>(run.actors.player)
+                        .map(|t| t.translation);
+                    let fwd_fixed = world
+                        .resource::<nara::input::replay::FixedInput>()
+                        .button("move-forward");
+                    let fwd_live = world
+                        .resource::<nara::input::ActionState>()
+                        .button("move-forward");
+                    let fixed_tick = world.resource::<FixedTime>().tick();
+                    return Err(format!(
+                        "the cooked pilot did not sample its Run stride before Jump (state={state:?}, elapsed={age:?}, running={}, grounded={}, pos={pos:?}, fwd_fixed={fwd_fixed}, fwd_live={fwd_live}, tick={fixed_tick}, max_angle_deg={max_angle:.2})",
+                        run.running, run.grounded
+                    )
+                    .into());
                 }
             } else {
                 pose_changes = rest_joints

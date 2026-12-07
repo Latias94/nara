@@ -76,6 +76,7 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
                 surface: current.stamp,
                 gpu_epoch: epoch.nonzero(),
                 frame_index,
+                presentation_sequence: frame_index,
                 external_texture_revision: Some(frame_index),
             });
         }
@@ -427,6 +428,7 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
         surface: stamp,
         gpu_epoch: GpuEpoch::next().unwrap().nonzero(),
         frame_index: 1,
+        presentation_sequence: 1,
         external_texture_revision: None,
     };
     let available = Arc::new(AtomicBool::new(false));

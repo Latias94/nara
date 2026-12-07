@@ -82,7 +82,7 @@ impl FretOverlay {
 
 impl RenderPresentationHook for FretOverlay {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.retire_unused_pass_states();
+        self.retire_unused_pass_states(Some(frame.target().logical_id()));
         let RenderFrameTarget::Window(window) = frame.target() else {
             return;
         };
@@ -157,7 +157,7 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.retire_unused_pass_states();
+        self.retire_unused_pass_states(Some(frame.target().logical_id()));
         if matches!(self.kind, OverlayKind::World) {
             self.publish(frame);
         }
@@ -169,6 +169,7 @@ impl RenderPresentationHook for FretOverlay {
         image: Handle<RenderImage2d>,
         stamp: Option<RenderPresentationStamp>,
     ) {
+        self.retire_target_pass_states(RenderTarget::Image(image));
         if matches!(self.kind, OverlayKind::World) {
             for surface in self.surfaces.borrow_mut().values_mut() {
                 if stamp.is_none_or(|stamp| {
@@ -184,6 +185,7 @@ impl RenderPresentationHook for FretOverlay {
     }
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        self.retire_target_pass_states(RenderTarget::Window(window));
         self.pending.retain(|(target, _), _| *target != window);
         for surface in self
             .surfaces

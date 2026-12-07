@@ -389,6 +389,7 @@ impl SurfaceGpu {
             self.renderer = renderer;
             self.states.clear();
             self.prepared_targets = 0;
+            self.target_slots.clear();
             self.resources.install(&mut self.renderer, document, staged);
             return Ok(());
         }

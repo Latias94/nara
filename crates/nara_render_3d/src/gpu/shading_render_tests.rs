@@ -153,6 +153,8 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         let lit_draws = lit_report.draw_calls(RenderFrameTarget::Image(probe.image));
 
         set_shading(&mut world, left_camera, CameraShading3d::Unlit);
+        // Settle temporal Hi-Z history for this MSAA mode before comparing steady-state writes.
+        let _ = probe.read(&world, [left]);
         let (unlit, unlit_report) = probe.read(&world, [left]);
         assert_color(probe.at(&unlit, left, ground_open), base);
         let unlit_draws = unlit_report.draw_calls(RenderFrameTarget::Image(probe.image));

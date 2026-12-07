@@ -138,7 +138,12 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
         let report = pass
             .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
             .unwrap();
-        assert_eq!((report.failed, report.skipped), (8, 4), "{report:?}");
+        let expected_failed = 8 + 4 * usize::from(pass.driven.supports_indirect());
+        assert_eq!(
+            (report.failed, report.skipped),
+            (expected_failed, 4),
+            "{report:?}"
+        );
         assert_eq!((report.compiled, report.cache_hits), (0, 0), "{report:?}");
         Renderer::new(gpu.clone()).check_errors().unwrap();
     }

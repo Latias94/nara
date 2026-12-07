@@ -84,23 +84,36 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         let position = active.world_to_viewport_3d(Vec3::new(x, 0.0, z)).unwrap();
         pixel(position.x as u32, position.y as u32)
     };
-    let (warmup, report) = render(&mut renderer, &world, 0);
+    let mut frame = 0u64;
+    let mut next_frame = || {
+        let current = frame;
+        frame += 1;
+        current
+    };
+    let (warmup, report) = render(&mut renderer, &world, next_frame());
     assert_eq!(report.work.dirty_draw_slots, 2);
     drop(warmup);
     wait_for_submission(&gpu, report.submission);
     let neighbors = -3..=3;
-    for (frame, msaa) in [(1, MsaaSamples::Off), (3, MsaaSamples::X4)] {
+    for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
         world
             .get_mut::<Camera3d>(active.camera_entity)
             .unwrap()
             .msaa = msaa;
-        let (base, base_report) = render(&mut renderer, &world, frame);
+        // Settle temporal Hi-Z history and cached cull parameters for this MSAA mode before
+        // measuring the steady-state buffer-write delta added by GTAO.
+        for _ in 0..2 {
+            let (settle, settle_report) = render(&mut renderer, &world, next_frame());
+            drop(settle);
+            wait_for_submission(&gpu, settle_report.submission);
+        }
+        let (base, base_report) = render(&mut renderer, &world, next_frame());
         let base = read_image(&gpu, &base);
         world.entity_mut(active.camera_entity).insert(GtaoSettings {
             radius: 1.25,
             intensity: 1.0,
         });
-        let (lit, lit_report) = render(&mut renderer, &world, frame + 1);
+        let (lit, lit_report) = render(&mut renderer, &world, next_frame());
         assert_eq!(base_report.work.draw_data_uploaded_bytes, 0);
         assert_eq!(lit_report.work.draw_data_uploaded_bytes, 0);
         assert_eq!(
@@ -133,8 +146,8 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
                 .remove::<GtaoSettings>();
         }
     }
-    for frame in 5..=12 {
-        let (output, report) = render(&mut renderer, &world, frame);
+    for _ in 0..8 {
+        let (output, report) = render(&mut renderer, &world, next_frame());
         drop(output);
         wait_for_submission(&gpu, report.submission);
         assert_eq!(report.work.created_buffer_calls, 0);

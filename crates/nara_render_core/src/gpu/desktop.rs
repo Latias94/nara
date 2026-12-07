@@ -539,7 +539,7 @@ impl DesktopPresentationDriver {
                         continue;
                     };
                     let mode = acquired.present_mode();
-                    match acquired.present_on_desktop(&context, index, handles) {
+                    match acquired.present(&context, index) {
                         Ok(Some(stamp)) => presented.push((id, extent, mode, stamp)),
                         outcome => {
                             renderer.passes_mut().discard_window_submission(id, stamp);

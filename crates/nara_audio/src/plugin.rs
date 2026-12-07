@@ -22,7 +22,7 @@ const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime);
 
 /// Installs the shared mixer. Gameplay clip players run in fixed-step finalization.
-/// Realtime clip players continue in frame updates when virtual time is paused.
+/// Realtime clip players continue in late frame updates (`CoreStage::Last`) while paused.
 ///
 /// The default runs with a deterministic mock clock. [`AudioPlugin::device`] selects the
 /// default output device when available and keeps mock playback available when it cannot open.
@@ -98,7 +98,7 @@ impl Plugin for AudioPlugin {
                 .in_set(FixedUpdateSet::Finalize),
         )?;
         app.add_systems(
-            CoreStage::Update,
+            CoreStage::Last,
             (advance_realtime_clock, update_realtime_players).chain(),
         )?;
         Ok(())

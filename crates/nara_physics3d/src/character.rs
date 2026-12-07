@@ -315,18 +315,52 @@ impl CharacterController3d {
         };
 
         let starting_ground = self.ground(&queries, &pose, None);
-        let swept = sweep_segment(&queries, &pose, desired);
-        let end = Pose::from_translation(swept.translation) * pose;
+        let vertical = up * desired.dot(up);
+        let horizontal = desired - vertical;
+        let non_slip_ground = starting_ground
+            .filter(|support| support.normal.dot(up) >= self.native.min_slope_slide_angle.cos());
+        // On a non-slip walkable support, sweep horizontal travel before downward gravity settling.
+        // Combining both into one Rapier move_shape call against a flat TriMesh can trigger
+        // `handle_slopes`' anti-slip branch on sub-milliradian GJK normal noise and zero out the
+        // horizontal stride.
+        let split_grounded_sweep =
+            non_slip_ground.is_some() && desired.dot(up) < 0.0 && horizontal.length_squared() > 0.0;
+        let (swept_translation, mut sliding) = if split_grounded_sweep {
+            let first = sweep_segment(&queries, &pose, horizontal);
+            let mid = Pose::from_translation(first.translation) * pose;
+            let second = sweep_segment(&queries, &mid, vertical);
+            (
+                first.translation + second.translation,
+                first.is_sliding_down_slope || second.is_sliding_down_slope,
+            )
+        } else {
+            let swept = sweep_segment(&queries, &pose, desired);
+            // When standing idle at rest within the skin of a non-slip walkable surface under
+            // pure downward gravity, keep the collision query (for dynamic-body impulses and
+            // moving-platform carry) but suppress sub-millimeter GJK normal-nudge drift.
+            let settled_idle = horizontal.length_squared() == 0.0
+                && desired.dot(up) < 0.0
+                && !swept.is_sliding_down_slope
+                && non_slip_ground.is_some_and(|support| {
+                    support.distance >= 0.0 && support.distance <= self.margin + 1.0e-4
+                });
+            let translation = if settled_idle {
+                Vector::ZERO
+            } else {
+                swept.translation
+            };
+            (translation, swept.is_sliding_down_slope)
+        };
+        let end = Pose::from_translation(swept_translation) * pose;
         let separation_axis = starting_ground.map_or(up, |support| support.normal);
         let taking_off = desired.dot(separation_axis) > 0.0
-            && swept.translation.dot(separation_axis) > self.margin * 0.1;
+            && swept_translation.dot(separation_axis) > self.margin * 0.1;
         let mut ground = if taking_off {
             None
         } else {
             self.ground(&queries, &end, None)
         };
         let mut carry = Vector::ZERO;
-        let mut sliding = swept.is_sliding_down_slope;
         if let Some(support) = starting_ground
             && ground.is_none_or(|ground| ground.collider == support.collider)
         {
@@ -354,7 +388,7 @@ impl CharacterController3d {
                 }
             }
         }
-        movement.translation = scene_vector(swept.translation + carry);
+        movement.translation = scene_vector(swept_translation + carry);
         movement.sliding = sliding;
         movement.ground_carry = scene_vector(carry);
         movement.grounded = ground.is_some();

@@ -47,6 +47,7 @@ pub enum RenderTarget {
 }
 
 impl RenderTarget {
+    #[cfg(feature = "runtime")]
     pub(crate) fn canonical(self, primary: Option<WindowId>) -> Self {
         if self == Self::PrimaryWindow {
             Self::Window(primary.unwrap_or(WindowId::PRIMARY))
