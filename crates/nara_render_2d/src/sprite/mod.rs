@@ -10,6 +10,8 @@ use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
+pub use crate::material::SpriteMaterial;
+
 #[cfg(feature = "sprite-source-hydration")]
 mod hydration;
 #[cfg(feature = "sprite-source-hydration")]
@@ -44,60 +46,6 @@ pub struct Sprite {
     /// Local point used for descending world-Y order within the sort group.
     /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
     pub y_sort_anchor: Option<Vec2>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpriteMaterial {
-    pub image: Option<Handle<ImageAsset>>,
-    pub sampler: SamplerDescriptor,
-    pub alpha_mode: AlphaMode2d,
-    pub tint: Color,
-}
-
-impl SpriteMaterial {
-    #[must_use]
-    pub fn from_color(tint: Color) -> Self {
-        Self {
-            image: None,
-            sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
-            tint,
-        }
-    }
-
-    #[must_use]
-    pub fn from_image(image: Handle<ImageAsset>) -> Self {
-        Self {
-            image: Some(image),
-            sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
-            tint: Color::WHITE,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_sampler(mut self, sampler: SamplerDescriptor) -> Self {
-        self.sampler = sampler;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
-        self.alpha_mode = alpha_mode;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_tint(mut self, tint: Color) -> Self {
-        self.tint = tint;
-        self
-    }
-}
-
-impl Default for SpriteMaterial {
-    fn default() -> Self {
-        Self::from_color(Color::WHITE)
-    }
 }
 
 impl Sprite {

@@ -16,6 +16,8 @@ mod shader;
 mod shader_import;
 #[cfg(feature = "material")]
 mod sprite_asset;
+#[cfg(any(feature = "sprites", feature = "tiles"))]
+mod sprite_value;
 
 #[cfg(feature = "material")]
 pub use declaration::{Material2dDeclaration, MaterialTextureDeclaration};
@@ -51,6 +53,8 @@ pub use shader::{
 pub use shader_import::register_wesl_importers;
 #[cfg(feature = "material")]
 pub use sprite_asset::{SpriteMaterialAsset, SpriteMaterialAssetError};
+#[cfg(any(feature = "sprites", feature = "tiles"))]
+pub use sprite_value::SpriteMaterial;
 
 #[cfg(feature = "material")]
 fn hash_string(hasher: &mut blake3::Hasher, value: &str) {

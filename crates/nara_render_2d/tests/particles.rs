@@ -7,6 +7,7 @@ use nara_asset::allocate_anonymous_handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::schedule::IntoScheduleConfigs;
 use nara_ecs::{Entity, Query, Res};
+use nara_render_2d::camera::ParallaxLayer2d;
 use nara_render_2d::material::AlphaMode2d;
 use nara_render_2d::particles::{
     EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
@@ -160,6 +161,166 @@ fn reserved_particle_image_is_requested_and_becomes_resident() {
         instances(&app, entity).next().unwrap().texture,
         Some(handle)
     );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn completed_segment_prefetch_recovers_particle_images_on_the_same_handle() {
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, AssetStates, Assets, LoadState,
+        NpakEntryKind, RuntimeAssetSource, SegmentBudgetConfig, SegmentCancellation, SegmentError,
+        SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+        cooked::{
+            AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct, NpakCompression,
+            NpakInput, SegmentId, encode_npak,
+        },
+        image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
+
+    struct PackTransport(Vec<u8>);
+
+    impl SegmentTransport for PackTransport {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            assert_eq!(request.segment, SegmentId(1));
+            sink.response(SegmentHttpResponse::Full)?;
+            for chunk in self.0.chunks(request.max_chunk_bytes) {
+                sink.push(chunk)?;
+            }
+            sink.complete(Ok(()));
+            Ok(Box::new(()))
+        }
+    }
+
+    let reference =
+        AssetProductRef::primary("5a254b7e-9e12-4eb6-b41b-12464c673c82".parse().unwrap());
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255, 64, 0, 255],
+    )
+    .unwrap();
+    let bytes = image.encode_cooked().unwrap();
+    let pack = encode_npak(&[NpakInput::for_product(
+        reference,
+        NpakEntryKind::Image,
+        &bytes,
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let descriptor = |bytes: &[u8], product_count| AssetSegmentDescriptor {
+        byte_len: bytes.len() as u64,
+        digest: blake3::hash(bytes),
+        product_count,
+        dependencies: Vec::new(),
+    };
+    let manifest = AssetBuildManifest::new(
+        descriptor(&encode_npak(&[]).unwrap(), 0),
+        vec![descriptor(&pack, 1)],
+        [(
+            reference,
+            AssetSegmentProduct {
+                segment: SegmentId(1),
+                kind: NpakEntryKind::Image,
+            },
+        )]
+        .into(),
+    )
+    .unwrap();
+    let backend = SegmentedAssetBackend::new(
+        manifest,
+        PackTransport(pack),
+        SegmentBudgetConfig::default(),
+    );
+    let mut app = particle_app();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .register_asset_loader(ImageAssetLoader)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(backend))
+        .unwrap();
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(reference)
+        .unwrap();
+    let emitters = [(); 2].map(|()| {
+        spawn_emitter(
+            &mut app,
+            ParticleEmitterConfig {
+                burst: 1,
+                clock: ParticleClock2d::Virtual,
+                texture: Some(reference),
+                ..Default::default()
+            },
+        )
+    });
+
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let load_state = |app: &App| {
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .map(|state| state.load_state().clone())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let deferred = Some(LoadState::NotResident { reference });
+    while load_state(&app) != deferred {
+        assert!(
+            Instant::now() < deadline,
+            "particle image did not defer its load"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    assert!(
+        app.world()
+            .resource::<Assets<ImageAsset>>()
+            .get(handle)
+            .is_none()
+    );
+
+    let mut prefetch = std::pin::pin!(
+        app.world()
+            .resource::<AssetServer>()
+            .prefetch_product(reference, SegmentCancellation::default())
+    );
+    assert!(matches!(
+        prefetch
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(load_state(&app), deferred);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while load_state(&app) != Some(LoadState::Loaded) {
+        assert!(
+            Instant::now() < deadline,
+            "prefetched particle image did not load"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        app.world().resource::<Assets<ImageAsset>>().get(handle),
+        Some(&image)
+    );
+    for emitter in emitters {
+        assert_eq!(
+            instances(&app, emitter).next().unwrap().texture,
+            Some(handle)
+        );
+    }
 }
 
 #[test]
@@ -381,6 +542,12 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     assert_eq!(world[0].world_x_axis, Vec2::new(3.0, 0.0));
     assert_eq!(world[0].world_y_axis, Vec2::new(0.0, 4.5));
     assert_eq!(world[0].world_z, 7.0);
+    let anchor = world[0].parallax_anchor().unwrap();
+    assert_eq!(
+        anchor.place(world[0].world_center, Vec2::splat(20.0)),
+        world[0].world_center
+    );
+    assert_eq!(local[0].parallax_anchor(), None);
     assert!(
         local[0]
             .world_center
@@ -407,6 +574,104 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
                 .abs_diff_eq(Vec2::new(76.0, 44.0), 1e-5)
         );
         assert_eq!(particle.world_z, 0.0);
+    }
+}
+
+#[test]
+fn world_particle_birth_anchors_keep_nested_camera_response_after_the_parent_moves() {
+    for clock in [ParticleClock2d::Fixed, ParticleClock2d::Virtual] {
+        let mut app = particle_app();
+        let world = app.world_mut().unwrap();
+        let parent_pose = Transform2d::from_xy(10.0, 20.0).with_scale(Vec2::new(2.0, -3.0));
+        let parent = world.spawn(parent_pose).id();
+        let outer_layer = ParallaxLayer2d {
+            offset: Vec2::new(3.0, -2.0),
+            factor: Vec2::new(0.5, 0.25),
+        };
+        let outer = world
+            .spawn((
+                ChildOf(parent),
+                outer_layer,
+                Transform2d::from_xy(100.0, 200.0),
+            ))
+            .id();
+        let pass_through = world.spawn(ChildOf(outer)).id();
+        let inner_layer = ParallaxLayer2d {
+            offset: Vec2::new(-1.0, 1.0),
+            factor: Vec2::new(-0.25, 0.5),
+        };
+        let inner = world.spawn((ChildOf(pass_through), inner_layer)).id();
+        let local_pose = Transform2d::from_xy(1.0, 2.0);
+        let [world_emitter, local_emitter] = [false, true].map(|local_space| {
+            world
+                .spawn((
+                    ChildOf(inner),
+                    local_pose,
+                    ParticleEmitter2d::new(ParticleEmitterConfig {
+                        burst: 1,
+                        clock,
+                        local_space,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .id()
+        });
+        let advance = |app: &mut App| {
+            let delta = Duration::from_millis(16);
+            match clock {
+                ParticleClock2d::Fixed => app.step_fixed(delta),
+                ParticleClock2d::Virtual => app.update_with_delta(delta),
+            }
+            .unwrap();
+        };
+        advance(&mut app);
+        let born = instances(&app, world_emitter).next().unwrap();
+        let local_born = instances(&app, local_emitter).next().unwrap();
+
+        let moved_pose = Transform2d {
+            translation: Vec2::new(50.0, -10.0),
+            ..parent_pose
+        };
+        let world = app.world_mut().unwrap();
+        world.entity_mut(parent).insert(moved_pose);
+        world.entity_mut(inner).remove::<ParallaxLayer2d>();
+        world
+            .get_mut::<ParticleEmitterState2d>(world_emitter)
+            .unwrap()
+            .burst(1);
+        advance(&mut app);
+
+        let mut particles = instances(&app, world_emitter);
+        let old = particles.next().unwrap();
+        let new = particles.next().unwrap();
+        let local = instances(&app, local_emitter).next().unwrap();
+        assert_eq!(old.world_center, born.world_center);
+        assert_eq!(old.parallax_anchor(), born.parallax_anchor());
+        assert_eq!(local.parallax_anchor(), None);
+        assert_eq!(local.world_center, new.world_center);
+        assert_ne!(local.world_center, local_born.world_center);
+
+        let birth_origin = parent_pose
+            .affine()
+            .transform_point2(outer_layer.offset + inner_layer.offset + local_pose.translation);
+        let moved_origin = moved_pose
+            .affine()
+            .transform_point2(outer_layer.offset + local_pose.translation);
+        for center in [Vec2::new(12.0, -8.0), Vec2::new(-4.0, 8.0)] {
+            assert_eq!(
+                old.parallax_anchor()
+                    .unwrap()
+                    .place(old.world_center, center),
+                birth_origin + center * (outer_layer.factor + inner_layer.factor)
+            );
+            assert_eq!(
+                new.parallax_anchor()
+                    .unwrap()
+                    .place(new.world_center, center),
+                moved_origin + center * outer_layer.factor
+            );
+        }
     }
 }
 

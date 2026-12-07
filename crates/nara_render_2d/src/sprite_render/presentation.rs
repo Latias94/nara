@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{RwLock, Weak},
+};
 
 use nara_core::Vec2;
 use nara_ecs::{Entity, Resource, bevy_ecs::entity::Entities};
@@ -48,9 +51,12 @@ struct PresentedView {
     quads: Vec<PickQuad2d>,
 }
 
+pub(crate) type PickLiveness = dyn Fn() -> bool + Send + Sync;
+
 pub(crate) struct PresentedTarget2d {
     stamp: RenderPresentationStamp,
     registration: Option<RenderImageRegistration>,
+    producer_live: Option<Weak<PickLiveness>>,
     canvas: Option<WorldCanvasFrame>,
     views: HashMap<RenderViewId, PresentedView>,
 }
@@ -85,9 +91,14 @@ impl PresentedTarget2d {
         Self {
             stamp: frame.presentation_stamp(),
             registration: frame.image_registration().cloned(),
+            producer_live: None,
             canvas: frame.world_canvas(),
             views,
         }
+    }
+
+    pub(crate) fn set_producer_live(&mut self, live: Weak<PickLiveness>) {
+        self.producer_live = Some(live);
     }
 }
 
@@ -168,6 +179,10 @@ impl PresentedTarget2d {
         self.registration
             .as_ref()
             .is_none_or(RenderImageRegistration::is_live)
+            && self
+                .producer_live
+                .as_ref()
+                .is_none_or(|live| live.upgrade().is_some_and(|live| live()))
     }
 
     fn matches(&self, stamp: RenderPresentationStamp) -> bool {
@@ -198,5 +213,79 @@ impl PresentedTarget2d {
             screen_position,
             world_position,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Mat3;
+    use nara_ecs::World;
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderImageTargets, ViewMapping2d, ViewportRect,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn registered_image_picks_are_revoked_with_their_producer_epoch() {
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let camera = world.spawn_empty().id();
+        let extent = Extent2d::new(8, 8).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let target = RenderTarget::Image(image.image());
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let view = ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            target,
+            viewport,
+            ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
+            0,
+            Some(nara_core::Color::BLACK),
+        );
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        let mut targets = RenderImageTargets::default();
+        targets.insert(image);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let snapshot = |index, epoch: &Arc<PickLiveness>| {
+            let mut builder = RenderFrameBuilder::new(source, index, &views);
+            builder.add_image_targets(&targets);
+            let frame = builder.build().unwrap();
+            let packet = &frame.packets()[0];
+            let mut capture = PresentedTarget2d::capture(
+                packet,
+                &[PickQuad2d {
+                    view_index: 0,
+                    entity,
+                    center: Vec2::ZERO,
+                    x: Vec2::X,
+                    y: Vec2::Y,
+                }],
+            );
+            let registration = capture.registration.clone().unwrap();
+            capture.set_producer_live(Arc::downgrade(epoch));
+            let stamp = packet.presentation_stamp();
+            (packet.clone(), capture, stamp, registration)
+        };
+        let picks = PresentedSpritePicks2d::default();
+        let pick = |stamp| {
+            picks.pick_target_pixel(target, stamp, view.id, Vec2::splat(4.0), world.entities())
+        };
+        let epoch: Arc<PickLiveness> = Arc::new(|| true);
+        let (packet, capture, old_stamp, registration) = snapshot(1, &epoch);
+        picks.publish(&packet, Some(capture));
+        assert_eq!(pick(old_stamp).unwrap().entity, entity);
+        drop(epoch);
+        assert!(registration.is_live());
+        assert!(pick(old_stamp).is_none());
+        let epoch: Arc<PickLiveness> = Arc::new(|| true);
+        let (packet, capture, new_stamp, _) = snapshot(2, &epoch);
+        picks.publish(&packet, Some(capture));
+        assert!(pick(old_stamp).is_none());
+        assert_eq!(pick(new_stamp).unwrap().entity, entity);
     }
 }

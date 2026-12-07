@@ -1,15 +1,20 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use crate::material::{AlphaMode2d, Material2dBinding, SamplerDescriptor};
-use crate::sprite::TextureRegion;
-use crate::tilemap::{DirtyTileChunk, TileChunkCoord, TileCoord, TileIndex};
-use crate::trail::TrailVertex;
-use nara_asset::Handle;
+use crate::sprite::{SpriteMaterial, TextureRegion};
+use crate::tilemap::{DirtyTileChunk, TileCoord, TileIndex};
+use crate::trail::{ProjectedTrailEnd, TrailVertex};
+use nara_asset::{AssetHandleId, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
 use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
 use nara_render_core::{RenderTarget, RenderViewId};
 use nara_render_data::RenderLayers;
+
+use super::tile_chunks::ExtractedTilemap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {
@@ -43,7 +48,7 @@ pub struct ExtractedSprite {
     pub unlit: bool,
     pub source_order: u64,
     pub kind: ExtractedSpriteKind,
-    pub material: ExtractedSpriteMaterial,
+    pub material: SpriteMaterial,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     pub texture_region: TextureUvRect,
     pub world_center: Vec2,
@@ -57,29 +62,11 @@ pub struct ExtractedSprite {
     pub world_sort_y: f32,
     pub(crate) tracks_world_sort_y: bool,
     pub(crate) center_from_entity: Option<Vec2>,
+    pub(crate) parallax_anchor: Option<crate::particles::ParallaxAnchor2d>,
     pub(crate) sort_y_from_entity: Option<f32>,
     pub(crate) pickable: bool,
-    pub(crate) trail_end: Option<TrailVertex>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExtractedSpriteMaterial {
-    pub image: Option<Handle<ImageAsset>>,
-    pub sampler: SamplerDescriptor,
-    pub alpha_mode: AlphaMode2d,
-    pub tint: Color,
-}
-
-impl ExtractedSpriteMaterial {
-    #[must_use]
-    pub fn from_color(tint: Color) -> Self {
-        Self {
-            image: None,
-            sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
-            tint,
-        }
-    }
+    pub(crate) trail: Option<[TrailVertex; 2]>,
+    pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,106 +126,97 @@ impl TextureUvRect {
     }
 }
 
-type CapturedTileChunks =
-    BTreeMap<(Entity, TileChunkCoord), (DirtyTileChunk, Arc<[SpriteInstance]>)>;
-
-#[derive(Debug, Default, Clone, PartialEq, Resource)]
+#[derive(Debug, Default, Clone, Resource)]
 pub struct ExtractedSprites {
     sprites: Vec<ExtractedSprite>,
-    tile_chunks: CapturedTileChunks,
-    tile_offsets: Vec<usize>,
+    tilemaps: Vec<ExtractedTilemap>,
+    tile_cells: usize,
+    images: BTreeMap<AssetHandleId, Option<PreparedImageSnapshot>>,
+    flattened: OnceLock<Arc<[ExtractedSprite]>>,
+}
+
+impl PartialEq for ExtractedSprites {
+    fn eq(&self, other: &Self) -> bool {
+        self.sprites == other.sprites
+            && self.tilemaps == other.tilemaps
+            && self.images == other.images
+    }
 }
 
 impl ExtractedSprites {
     pub(crate) fn push(&mut self, sprite: ExtractedSprite) {
+        self.flattened.take();
         self.sprites.push(sprite);
+    }
+
+    pub(super) fn push_tilemap(&mut self, map: ExtractedTilemap) {
+        if map.chunks.cell_count > 0 {
+            self.flattened.take();
+            self.tile_cells += map.chunks.cell_count;
+            self.tilemaps.push(map);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.sprites.clear();
-        self.tile_chunks.clear();
-        self.tile_offsets.clear();
+        self.tilemaps.clear();
+        self.tile_cells = 0;
+        self.images.clear();
+        self.flattened.take();
     }
 
-    pub(super) fn capture_tile_chunks(
+    pub(super) fn pin_image(
         &mut self,
-        entity: Entity,
-        start: usize,
-        revisions: impl Iterator<Item = DirtyTileChunk>,
-        previous: &Self,
-    ) {
-        if start == self.sprites.len() {
-            return;
-        }
-        self.tile_offsets.resize(self.sprites.len(), 0);
-        let mut cells = BTreeMap::<TileChunkCoord, Vec<usize>>::new();
-        for (offset, sprite) in self.sprites[start..].iter().enumerate() {
-            if let ExtractedSpriteKind::TilemapCell { coord, .. } = sprite.kind {
-                cells.entry(coord.chunk()).or_default().push(start + offset);
-            }
-        }
-        for change in revisions {
-            let Some(mut indices) = cells.remove(&change.coord) else {
-                continue;
-            };
-            // A visible run can use a single instance range whenever its cells stay adjacent
-            // in painter order. Each cell in this chunk has the same layer, Z and sort key.
-            indices.sort_unstable_by(|&left, &right| {
-                crate::sprite::compare_world_sort_y(
-                    self.sprites[left].world_sort_y,
-                    self.sprites[right].world_sort_y,
-                )
-                .then_with(|| left.cmp(&right))
-            });
-            for (offset, &index) in indices.iter().enumerate() {
-                self.tile_offsets[index] = offset;
-            }
-            let instances = indices
-                .iter()
-                .map(|&index| SpriteInstance::from_world(&self.sprites[index]));
-            let key = (entity, change.coord);
-            // Local revisions can repeat on replacement and do not track transforms or atlas
-            // changes. Reuse the immutable geometry identity while the world vertices agree.
-            let geometry = previous
-                .tile_chunks
-                .get(&key)
-                .filter(|(_, geometry)| {
-                    geometry.len() == indices.len()
-                        && geometry
-                            .iter()
-                            .zip(instances.clone())
-                            .all(|(old, new)| old.vertex_bits() == new.vertex_bits())
-                })
-                .map_or_else(|| instances.collect(), |(_, geometry)| Arc::clone(geometry));
-            self.tile_chunks.insert(key, (change, geometry));
-        }
+        handle: Handle<ImageAsset>,
+        capture: impl FnOnce(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
+    ) -> Option<&PreparedImageSnapshot> {
+        self.images
+            .entry(handle.id())
+            .or_insert_with(|| capture(handle))
+            .as_ref()
     }
 
-    pub(super) fn tile_chunk(
-        &self,
-        index: usize,
-        sprite: &ExtractedSprite,
-    ) -> Option<(&DirtyTileChunk, &Arc<[SpriteInstance]>, usize)> {
-        let ExtractedSpriteKind::TilemapCell { coord, .. } = sprite.kind else {
-            return None;
-        };
-        let (change, geometry) = self.tile_chunks.get(&(sprite.entity, coord.chunk()))?;
-        Some((change, geometry, self.tile_offsets[index]))
+    pub(super) fn image(&self, handle: Handle<ImageAsset>) -> Option<&PreparedImageSnapshot> {
+        self.images.get(&handle.id())?.as_ref()
     }
 
+    pub(super) fn sprites(&self) -> &[ExtractedSprite] {
+        &self.sprites
+    }
+
+    pub(super) fn tilemaps(&self) -> &[ExtractedTilemap] {
+        &self.tilemaps
+    }
+
+    /// Materializes the authored extraction order for inspection. Queue traverses chunks directly.
     #[must_use]
     pub fn as_slice(&self) -> &[ExtractedSprite] {
-        &self.sprites
+        if self.tilemaps.is_empty() {
+            return &self.sprites;
+        }
+        self.flattened.get_or_init(|| {
+            let mut sprites = Vec::with_capacity(self.len());
+            sprites.extend_from_slice(&self.sprites);
+            for map in &self.tilemaps {
+                for chunk in map.chunks.entries.values() {
+                    sprites.extend(
+                        (0..chunk.data.geometry.len()).map(|index| map.sprite(chunk, index)),
+                    );
+                }
+            }
+            sprites.sort_unstable_by_key(|sprite| sprite.source_order);
+            sprites.into()
+        })
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.sprites.len()
+        self.sprites.len() + self.tile_cells
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.sprites.is_empty()
+        self.len() == 0
     }
 }
 
@@ -249,22 +227,19 @@ pub struct SpriteInstance {
     pub y_axis: Vec2,
     pub color: Color,
     pub uv: TextureUvRect,
-    pub(crate) trail_end: Option<TrailVertex>,
+    pub(crate) trail_end: Option<ProjectedTrailEnd>,
+    pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
 impl SpriteInstance {
-    fn from_world(sprite: &ExtractedSprite) -> Self {
-        Self {
-            center: sprite.world_center,
-            x_axis: sprite.world_x_axis,
-            y_axis: sprite.world_y_axis,
-            color: sprite.color,
-            uv: sprite.texture_region,
-            trail_end: sprite.trail_end,
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn retarget_slice_uv(&mut self, extent: nara_render_core::image::ImageExtent) {
+        if let Some(slice) = self.slice_uv {
+            self.uv = slice.region(extent);
         }
     }
 
-    fn vertex_bits(self) -> [u32; 14] {
+    pub(super) fn vertex_bits(self) -> [u32; 14] {
         [
             self.center.x,
             self.center.y,
@@ -293,6 +268,7 @@ impl SpriteInstance {
             color,
             uv: TextureUvRect::FULL,
             trail_end: None,
+            slice_uv: None,
         }
     }
 
@@ -346,7 +322,7 @@ impl SpriteTileChunk {
     }
 }
 
-/// One material binding and its exact Image versions frozen during Extract.
+/// One material binding and its auxiliary Image versions frozen during Extract.
 ///
 /// The immutable value is shared across Sprite, Tilemap cells, Views and batches. Queue never
 /// resolves its original texture handles against a later Image preparation cache.
@@ -365,7 +341,7 @@ pub struct SpriteMaterialKey {
 
 impl SpriteMaterialKey {
     #[must_use]
-    pub fn from_material(material: ExtractedSpriteMaterial) -> Self {
+    pub fn from_material(material: SpriteMaterial) -> Self {
         Self {
             sampler: material.sampler,
             alpha_mode: material.alpha_mode,
@@ -434,6 +410,8 @@ pub struct SpriteBatches {
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
     pub(crate) picks: Arc<[crate::sprite_render::presentation::PickQuad2d]>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) owners: Option<Arc<[Entity]>>,
 }
 
 impl SpriteBatches {
@@ -447,6 +425,7 @@ impl SpriteBatches {
         {
             self.views = None;
             self.picks = Arc::default();
+            self.owners = None;
         }
     }
 
@@ -481,7 +460,6 @@ impl SpriteBatches {
 pub struct SpriteRenderStats {
     pub extracted_sprites: u32,
     pub extracted_tile_cells: u32,
-    pub missing_materials: u32,
     pub missing_tilesets: u32,
     pub invalid_tile_regions: u32,
     pub unprepared_textures: u32,

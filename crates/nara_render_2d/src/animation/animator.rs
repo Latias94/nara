@@ -4,9 +4,9 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
-use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, Assets, Handle};
+use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoadSet, Assets, Handle};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemSet,
+    Component, Entity, IntoScheduleConfigs, Mut, Query, Res, ResMut, SystemSet,
     bevy_ecs::message::{Message, Messages},
 };
 use thiserror::Error;
@@ -28,14 +28,16 @@ pub enum SpriteAnimationClock {
 enum PlaybackState {
     Playing,
     Paused,
+    WaitingForClip,
     Completed,
 }
 
 /// Samples a named sprite animation and applies its region to the same entity's [`Sprite`].
 ///
-/// Playback waits for the sprite and the requested clip to be available. A paused or completed
-/// animator holds its elapsed time. Looping and ping-pong elapsed time accumulates across cycles
-/// up to [`Duration::MAX`].
+/// Playback waits for the sprite and its animation set to be available. If a resident set
+/// lacks the selected clip, the region is cleared and active playback waits for its return.
+/// A paused or completed animator holds its elapsed time. Looping and ping-pong elapsed time
+/// accumulates across cycles up to [`Duration::MAX`].
 #[derive(Debug, Clone, Component)]
 pub struct SpriteAnimator {
     set: Handle<SpriteAnimationSet>,
@@ -126,7 +128,10 @@ impl SpriteAnimator {
 
     /// Holds the current playback time.
     pub fn pause(&mut self) {
-        if self.is_playing() {
+        if matches!(
+            self.state,
+            PlaybackState::Playing | PlaybackState::WaitingForClip
+        ) {
             self.state = PlaybackState::Paused;
         }
     }
@@ -275,14 +280,52 @@ impl Plugin for SpriteAnimationPlugin {
                 FrameCleanup,
                 |mut events: ResMut<Messages<SpriteAnimationEvent>>| events.update(),
             )?;
+        let resample = resample_animations.after(AssetLoadSet::Publish);
         #[cfg(feature = "animation-scene")]
-        super::hydration::install(app)?;
+        let resample = {
+            super::hydration::install(app)?;
+            resample.after(super::hydration::SpriteAnimationHydrationSet)
+        };
+        #[cfg(feature = "sprite-source-hydration")]
+        let resample = resample.after(crate::sprite::SpriteSourceHydrationSet);
+        app.add_systems(CoreStage::TaskUpdate, resample)?;
         Ok(())
+    }
+}
+
+fn sync_clip_state(animator: &mut Mut<'_, SpriteAnimator>, available: bool) {
+    let state = match (animator.state, available) {
+        (PlaybackState::Playing, false) => PlaybackState::WaitingForClip,
+        (PlaybackState::WaitingForClip, true) => PlaybackState::Playing,
+        (state, _) => state,
+    };
+    if animator.state != state {
+        animator.state = state;
     }
 }
 
 type AnimatedSprites<'w, 's> =
     Query<'w, 's, (Entity, &'static mut SpriteAnimator, &'static mut Sprite)>;
+
+fn resample_animations(
+    assets: Res<Assets<SpriteAnimationSet>>,
+    mut animators: Query<(&mut SpriteAnimator, Option<&mut Sprite>)>,
+) {
+    for (mut animator, sprite) in &mut animators {
+        // A resident set can remove a clip. An evicted set can still be reloading.
+        let Some(set) = assets.get(animator.set) else {
+            continue;
+        };
+        let clip = set.get(&animator.clip);
+        sync_clip_state(&mut animator, clip.is_some());
+        if let Some(mut sprite) = sprite {
+            let region = clip.map(|clip| clip.sample(animator.elapsed()).region);
+            if sprite.texture_region != region {
+                sprite.texture_region = region;
+            }
+        }
+    }
+}
 
 fn advance_virtual(
     time: Res<VirtualTime>,
@@ -325,19 +368,21 @@ fn advance_animations(
         if animator.clock != clock {
             continue;
         }
-        let Some(clip) = assets
-            .get(animator.set)
-            .and_then(|set| set.get(&animator.clip))
-        else {
+        let Some(set) = assets.get(animator.set) else {
             continue;
         };
-        let sample = if animator.is_playing() {
-            animator.advance(clip, entity, delta, events)
-        } else {
-            clip.sample(animator.elapsed())
-        };
-        if sprite.texture_region != Some(sample.region) {
-            sprite.texture_region = Some(sample.region);
+        let clip = set.get(&animator.clip);
+        sync_clip_state(&mut animator, clip.is_some());
+        let region = clip.map(|clip| {
+            let sample = if animator.is_playing() {
+                animator.advance(clip, entity, delta, events)
+            } else {
+                clip.sample(animator.elapsed())
+            };
+            sample.region
+        });
+        if sprite.texture_region != region {
+            sprite.texture_region = region;
         }
     }
 }

@@ -222,7 +222,6 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     assert_eq!(stats.unprepared_textures, 2);
     assert_eq!(stats.invalid_texture_regions, 1);
     assert_eq!(stats.queued_items, 6);
-    assert_eq!(stats.missing_materials, 0);
     let queued = world.resource::<QueuedSpriteItems>().as_slice();
     assert_eq!(
         queued
@@ -253,7 +252,6 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
     let stats = world.resource::<SpriteRenderStats>();
     assert_eq!(stats.unprepared_textures, 2);
     assert_eq!(stats.invalid_texture_regions, 1);
-    assert_eq!(stats.missing_materials, 0);
     runtime.finish().unwrap();
 }
 
@@ -358,8 +356,15 @@ fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
         0
     );
     let extracted = runtime.world().resource::<ExtractedSprites>();
-    let (&replacement_revision, replacement_geometry, _) =
-        extracted.tile_chunk(0, &extracted.as_slice()[0]).unwrap();
+    let chunk = &extracted.tilemaps()[0]
+        .chunks
+        .entries
+        .values()
+        .next()
+        .unwrap()
+        .data;
+    let replacement_revision = chunk.change;
+    let replacement_geometry = &chunk.geometry;
     assert_eq!(replacement_geometry[0].center, Vec2::new(10.5, 0.5));
     let replacement_geometry = Arc::clone(replacement_geometry);
 

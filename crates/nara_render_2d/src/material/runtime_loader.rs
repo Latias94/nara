@@ -1,7 +1,8 @@
 use nara_asset::{AssetLoadContext, AssetLoadError, AssetLoader, NpakEntryKind, RuntimeAssetMode};
 use nara_core::AssetId;
+use nara_render_data::SpriteMaterialData;
 
-use super::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialAssetError};
+use super::{Material2dBinding, SpriteMaterialAssetError, sprite_asset::bind_sprite_material};
 
 /// A sprite material with its WGSL dependency validated and bound to the stock quad interface.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,11 +26,14 @@ impl AssetLoader for SpriteMaterialLoader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<SpriteMaterialBindingAsset, Self::Error> {
         let material = match context.mode() {
-            RuntimeAssetMode::Cooked => SpriteMaterialAsset::from_cooked(bytes)?,
+            RuntimeAssetMode::Cooked => {
+                SpriteMaterialData::from_cooked(bytes).map_err(SpriteMaterialAssetError::from)?
+            }
             #[cfg(feature = "material-authoring")]
-            RuntimeAssetMode::Source => SpriteMaterialAsset::from_ron(
+            RuntimeAssetMode::Source => SpriteMaterialData::from_ron(
                 std::str::from_utf8(bytes).map_err(SpriteMaterialLoaderError::SourceUtf8)?,
-            )?,
+            )
+            .map_err(SpriteMaterialAssetError::from)?,
             #[cfg(not(feature = "material-authoring"))]
             RuntimeAssetMode::Source => return Err(SpriteMaterialLoaderError::SourceDisabled),
         };
@@ -37,7 +41,9 @@ impl AssetLoader for SpriteMaterialLoader {
         let shader = context.read_dependency(id, Some(NpakEntryKind::Shader))?;
         let shader = std::str::from_utf8(&shader)
             .map_err(|source| SpriteMaterialLoaderError::ShaderUtf8 { id, source })?;
-        Ok(SpriteMaterialBindingAsset(material.bind(shader)?))
+        Ok(SpriteMaterialBindingAsset(bind_sprite_material(
+            material, shader,
+        )?))
     }
 }
 

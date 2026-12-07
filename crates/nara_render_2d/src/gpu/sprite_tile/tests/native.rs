@@ -20,6 +20,7 @@ use nara_render_core::{
 use super::*;
 
 mod parallax;
+mod promotion;
 mod visual;
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -89,6 +90,7 @@ fn native_sprite_tile_bindings_expire_on_empty_frames() {
             .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
             .unwrap()
             .native
+            .get_mut()
             .as_ref()
             .unwrap();
         (native.textures.len(), native.uniforms.len())

@@ -8,6 +8,7 @@ mod extract;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;
+mod tile_chunks;
 mod types;
 
 #[cfg(test)]
@@ -19,6 +20,8 @@ use nara_render_core::runtime_integration::RenderExtractSet;
 
 use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
+#[cfg(feature = "wgpu")]
+pub(crate) use crate::sprite_render::extract::retains_tile_geometry;
 #[cfg(test)]
 use crate::sprite_render::queue::{
     build_sprite_batches, compare_queued_sprite_items, world_to_clip_instance,
@@ -28,19 +31,20 @@ pub use crate::sprite_render::types::SpriteRenderStats;
 #[doc(hidden)]
 pub use crate::sprite_render::types::SpriteTileChunk;
 pub(crate) use crate::sprite_render::types::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSpriteMaterial, ExtractedSprites,
-    PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
-    SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem,
+    QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
+    SpriteMaterialKey, TextureUvRect,
 };
 use crate::{picking::PointerPickEvent2d, trail::record_trails};
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
 pub mod batching {
+    pub use crate::sprite::SpriteMaterial as ExtractedSpriteMaterial;
     pub use crate::sprite_render::types::{
-        ExtractedSprite, ExtractedSpriteKind, ExtractedSpriteMaterial, ExtractedSprites,
-        PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
-        SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
+        ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d,
+        QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+        SpriteInstance, SpriteMaterialKey, TextureUvRect,
     };
 }
 
@@ -87,6 +91,7 @@ impl Plugin for SpriteRenderPlugin {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
             app.init_resource::<crate::sprite_render::presentation::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;
+            app.init_resource::<crate::gpu::MaterialDrawDiagnostics2d>()?;
             let world = app.world_mut()?;
             let mut requirements = world.get_resource_or_init::<GpuDeviceRequirements>();
             requirements.optional_immediate_size = requirements

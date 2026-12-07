@@ -3,8 +3,9 @@
 #[cfg(feature = "tilemap-source-hydration")]
 mod hydration;
 
-// Bevy derives resolve this path; Nara's ECS facade remains the actual dependency.
 use std::collections::BTreeMap;
+#[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
+use std::sync::Arc;
 
 use crate::material::{AlphaMode2d, SamplerDescriptor};
 use nara_asset::Handle;
@@ -13,6 +14,7 @@ use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
+pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
 
@@ -155,60 +157,6 @@ pub struct TileSet {
     atlas: Option<TileAtlasLayout>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TileSetMaterial {
-    pub image: Option<Handle<ImageAsset>>,
-    pub sampler: SamplerDescriptor,
-    pub alpha_mode: AlphaMode2d,
-    pub tint: Color,
-}
-
-impl TileSetMaterial {
-    #[must_use]
-    pub fn from_color(tint: Color) -> Self {
-        Self {
-            image: None,
-            sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
-            tint,
-        }
-    }
-
-    #[must_use]
-    pub fn from_image(image: Handle<ImageAsset>) -> Self {
-        Self {
-            image: Some(image),
-            sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
-            tint: Color::WHITE,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_sampler(mut self, sampler: SamplerDescriptor) -> Self {
-        self.sampler = sampler;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
-        self.alpha_mode = alpha_mode;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_tint(mut self, tint: Color) -> Self {
-        self.tint = tint;
-        self
-    }
-}
-
-impl Default for TileSetMaterial {
-    fn default() -> Self {
-        Self::from_color(Color::WHITE)
-    }
-}
-
 impl TileSet {
     #[must_use]
     pub fn new(tile_size: Vec2) -> Self {
@@ -296,7 +244,7 @@ struct TileChunkState {
     dirty: bool,
 }
 
-#[derive(Debug, Clone, Component)]
+#[derive(Debug, Component)]
 #[require(Transform2d)]
 pub struct Tilemap {
     pub tileset: Option<Handle<TileSet>>,
@@ -312,6 +260,27 @@ pub struct Tilemap {
     cells: BTreeMap<TileCoord, TileCell>,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
+    #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
+    instance: Arc<()>,
+}
+
+impl Clone for Tilemap {
+    fn clone(&self) -> Self {
+        Self {
+            tileset: self.tileset,
+            #[cfg(feature = "tilemap-source-hydration")]
+            authored_tileset: self.authored_tileset.clone(),
+            tile_size: self.tile_size,
+            layer: self.layer,
+            sort_key: self.sort_key,
+            y_sort_anchor: self.y_sort_anchor,
+            cells: self.cells.clone(),
+            chunks: self.chunks.clone(),
+            next_dirty_revision: self.next_dirty_revision,
+            #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
+            instance: Arc::new(()),
+        }
+    }
 }
 
 impl PartialEq for Tilemap {
@@ -342,7 +311,20 @@ impl Tilemap {
             cells: BTreeMap::new(),
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
+            #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
+            instance: Arc::new(()),
         }
+    }
+
+    /// Identifies one runtime instance across in-place edits. A cloned map has its own identity.
+    #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
+    pub(crate) fn instance(&self) -> &Arc<()> {
+        &self.instance
+    }
+
+    #[cfg(feature = "sprite-render")]
+    pub(crate) const fn cell_revision(&self) -> u64 {
+        self.next_dirty_revision
     }
 
     #[must_use]
@@ -448,6 +430,27 @@ impl Tilemap {
 
     pub fn cells(&self) -> impl Iterator<Item = (TileCoord, &TileCell)> + '_ {
         self.cells.iter().map(|(coord, cell)| (*coord, cell))
+    }
+
+    #[cfg(feature = "sprite-render")]
+    pub(crate) fn cells_in_chunk(
+        &self,
+        chunk: TileChunkCoord,
+    ) -> impl Iterator<Item = (TileCoord, TileCell)> + '_ {
+        let origin = chunk
+            .x
+            .checked_mul(DEFAULT_CHUNK_SIZE)
+            .zip(chunk.y.checked_mul(DEFAULT_CHUNK_SIZE));
+        origin.into_iter().flat_map(move |(x, y)| {
+            // The fixed chunk size divides the i32 domain, including the two end chunks.
+            let last = DEFAULT_CHUNK_SIZE - 1;
+            (x..=x + last)
+                .flat_map(move |x| {
+                    self.cells
+                        .range(TileCoord::new(x, y)..=TileCoord::new(x, y + last))
+                })
+                .map(|(&coord, &cell)| (coord, cell))
+        })
     }
 
     #[must_use]

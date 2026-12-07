@@ -46,11 +46,7 @@ impl SpriteMaterialAsset {
     /// Validates a WGSL `material_fragment` and binds this material to its generation.
     /// The fragment can read the linear RGBA multiplier through `material_parameters.color`.
     pub fn bind(self, shader: &str) -> Result<Material2dBinding, SpriteMaterialAssetError> {
-        let generation = Material2dGeneration::from_shader_source(Self::declaration()?, shader)?;
-        Ok(generation.bind_values(
-            BTreeMap::from([("color".into(), MaterialParameterValue::Vec4(self.0.color()))]),
-            BTreeMap::new(),
-        )?)
+        bind_sprite_material(self.0, shader)
     }
 
     #[cfg(all(
@@ -61,28 +57,43 @@ impl SpriteMaterialAsset {
     pub(super) fn validate_lowered_shader(
         shader: &nara_render_core::shader::LoweredWesl,
     ) -> Result<(), SpriteMaterialAssetError> {
-        Material2dGeneration::from_lowered_wesl(Self::declaration()?, shader)?;
+        Material2dGeneration::from_lowered_wesl(sprite_material_declaration()?, shader)?;
         Ok(())
     }
+}
 
-    fn declaration() -> Result<Material2dDeclaration, MaterialDeclarationError> {
-        let layout = MaterialParameterLayout::new(
-            vec![MaterialUniformField::new(
-                "color",
-                "color",
-                MaterialParameterKind::Vec4,
-                0,
-            )?],
-            16,
-        )?;
-        Material2dDeclaration::new(
-            "nara.sprite-material",
-            1,
-            AlphaMode2d::Blend,
-            layout,
-            Vec::new(),
-        )
-    }
+pub(super) fn bind_sprite_material(
+    material: SpriteMaterialData,
+    shader: &str,
+) -> Result<Material2dBinding, SpriteMaterialAssetError> {
+    let generation =
+        Material2dGeneration::from_shader_source(sprite_material_declaration()?, shader)?;
+    Ok(generation.bind_values(
+        BTreeMap::from([(
+            "color".into(),
+            MaterialParameterValue::Vec4(material.color()),
+        )]),
+        BTreeMap::new(),
+    )?)
+}
+
+fn sprite_material_declaration() -> Result<Material2dDeclaration, MaterialDeclarationError> {
+    let layout = MaterialParameterLayout::new(
+        vec![MaterialUniformField::new(
+            "color",
+            "color",
+            MaterialParameterKind::Vec4,
+            0,
+        )?],
+        16,
+    )?;
+    Material2dDeclaration::new(
+        "nara.sprite-material",
+        1,
+        AlphaMode2d::Blend,
+        layout,
+        Vec::new(),
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
