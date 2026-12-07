@@ -394,17 +394,69 @@ fn maintenance_without_a_native_surface_cannot_publish_a_frame() {
 }
 
 #[test]
-fn surface_retry_waits_through_earlier_callbacks_and_new_frames() {
+fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
+    use crate::gpu::{GpuEpoch, surface::transient_occlusion};
+    use nara_window::backend::WindowHandleProvider;
+    use std::sync::atomic::AtomicBool;
+
+    struct FakeWindow;
+    impl wgpu::rwh::HasWindowHandle for FakeWindow {
+        fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+    impl wgpu::rwh::HasDisplayHandle for FakeWindow {
+        fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+
     let now = Instant::now();
-    let retry_at = now + SURFACE_RETRY_INTERVAL;
-    let slot = SurfaceSlot {
-        retry_at: Some(retry_at),
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert_with_resolution(
+            id,
+            WindowHandleProvider::new(Arc::new(FakeWindow)),
+            WindowResolution::new(64, 64),
+        )
+        .unwrap();
+    let (_owner, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let stamp = lease.ready().unwrap().stamp;
+    let presentation = WindowPresentationStamp {
+        surface: stamp,
+        gpu_epoch: GpuEpoch::next().unwrap().nonzero(),
+        frame_index: 1,
+        external_texture_revision: None,
+    };
+    let available = Arc::new(AtomicBool::new(false));
+    assert!(lease.publish_presented(presentation, &available));
+    assert!(matches!(
+        transient_occlusion(&lease),
+        SurfaceAcquisition::Occluded
+    ));
+    assert_eq!(handles.current_presentation(id), None);
+    assert_eq!(lease.ready().unwrap().stamp, stamp);
+
+    let mut slot = SurfaceSlot {
+        retry: SurfaceRetry::after_attempt(stamp, now),
         ..Default::default()
     };
-    assert!(!slot.is_due(true, now));
-    assert!(!slot.is_due(false, retry_at - Duration::from_millis(1)));
-    assert!(slot.is_due(false, retry_at));
-    assert!(SurfaceSlot::default().is_due(true, now));
+    let deadline = now + SURFACE_RETRY_INTERVAL;
+    assert!(!slot.take_attempt(stamp, true, true, now));
+    assert!(!slot.take_attempt(stamp, true, false, deadline - Duration::from_millis(1)));
+    assert!(slot.take_attempt(stamp, true, false, deadline));
+    assert!(lease.publish_presented(presentation, &available));
+    assert!(!slot.take_attempt(stamp, true, false, deadline));
+
+    slot.retry = SurfaceRetry::after_attempt(stamp, now);
+    handles
+        .update_geometry(id, WindowResolution::new(96, 64))
+        .unwrap();
+    let resized = lease.ready().unwrap().stamp;
+    assert!(!slot.take_attempt(resized, false, false, deadline));
+    assert!(slot.retry.is_none());
+    assert!(slot.take_attempt(resized, true, true, deadline));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use nara_window::WindowId;
 
 use crate::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d,
-    gpu::{GraphPass, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
+    gpu::{GpuContext, GraphPass, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
 };
 
 use super::RenderPassContext;
@@ -53,6 +53,9 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// Supplies the current GPU before frame extraction.
+    fn prepare_device(&mut self, _gpu: &GpuContext) {}
+
     /// Starts CPU extraction before target planning. A complete batch lists all destinations,
     /// including windows waiting for an attachment. A single-target submission only updates
     /// the views of its destination.

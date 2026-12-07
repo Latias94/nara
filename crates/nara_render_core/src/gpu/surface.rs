@@ -123,6 +123,24 @@ impl SurfaceFrame<'_> {
         context: &GpuContext,
         frame_index: u64,
     ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
+        self.present_inner(context, frame_index, None)
+    }
+
+    pub(super) fn present_on_desktop(
+        self,
+        context: &GpuContext,
+        frame_index: u64,
+        handles: &BackendWindowHandles,
+    ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
+        self.present_inner(context, frame_index, Some(handles))
+    }
+
+    fn present_inner(
+        self,
+        context: &GpuContext,
+        frame_index: u64,
+        handles: Option<&BackendWindowHandles>,
+    ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
         let owner = context.owner()?;
         context.collect(&owner)?;
         let _operation = self.lease.lock_operations();
@@ -132,7 +150,17 @@ impl SurfaceFrame<'_> {
             frame_index,
             external_texture_revision: None,
         };
-        if self.configured.epoch != context.epoch() || !self.lease.admits_presentation(stamp) {
+        if self.configured.epoch != context.epoch() {
+            return Ok(None);
+        }
+        // A targeted redraw can replace the geometry of the same App frame. The renderer's
+        // submission stamp still distinguishes the two presentations for picking.
+        if handles.is_some_and(|handles| {
+            handles.current_presentation(stamp.surface.window) == Some(stamp)
+        }) {
+            self.lease.invalidate_presentation();
+        }
+        if !self.lease.admits_presentation(stamp) {
             return Ok(None);
         }
         context.queue().present(self.texture);
@@ -275,10 +303,7 @@ impl DesktopSurface {
                 return Ok(SurfaceAcquisition::Reconfigure);
             }
             CurrentSurfaceTexture::Timeout => return Ok(SurfaceAcquisition::Retry),
-            CurrentSurfaceTexture::Occluded => {
-                self.lease.report_occluded();
-                return Ok(SurfaceAcquisition::Occluded);
-            }
+            CurrentSurfaceTexture::Occluded => return Ok(transient_occlusion(&self.lease)),
             CurrentSurfaceTexture::Outdated => {
                 self.configured = None;
                 self.lease.invalidate_presentation();
@@ -309,6 +334,11 @@ impl DesktopSurface {
         drop(self.handle);
         self.lease.confirm_owner_dropped()
     }
+}
+
+pub(super) fn transient_occlusion(lease: &WindowSurfaceLease) -> SurfaceAcquisition<'static> {
+    lease.invalidate_presentation();
+    SurfaceAcquisition::Occluded
 }
 
 pub(super) fn configuration_boundary<'hub>(

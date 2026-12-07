@@ -106,7 +106,7 @@ impl DeviceData {
                 self.shadow_commands
                     .try_reserve(1)
                     .map_err(|_| WgpuRenderError::Capacity("3D shadow draw commands"))?;
-                let draw = self.command(context, record, index, DrawPass::Shadow, None)?;
+                let draw = self.command(context, record, index, DrawPass::Shadow, None, false)?;
                 self.shadow_commands
                     .push(ShadowCommand { draw, visible_in });
             }

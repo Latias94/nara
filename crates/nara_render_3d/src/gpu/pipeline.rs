@@ -39,6 +39,7 @@ pub(super) struct MeshPipeline {
     pub(super) dithered: bool,
     pub(super) double_sided: bool,
     pub(super) reflected: bool,
+    pub(super) indirect: bool,
 }
 
 impl MeshPipeline {
@@ -48,6 +49,7 @@ impl MeshPipeline {
             dithered: draw.dithered,
             double_sided: draw.double_sided,
             reflected: draw.reflected,
+            indirect: false,
             topology: Self::topology(draw.mesh.0.topology()),
         }
     }
@@ -116,6 +118,7 @@ impl PassPipeline {
                     dithered: key.dithered,
                     double_sided: true,
                     reflected: false,
+                    indirect: false,
                 },
                 format,
                 samples,
@@ -554,7 +557,18 @@ impl Pipelines {
                 None,
             ),
         };
-        let mesh_buffers = [Some(Vertex::LAYOUT)];
+        let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..) if key.indirect);
+        let vertex = if indirect { "vs_mesh_indirect" } else { vertex };
+        let mesh_buffers = [
+            Some(Vertex::LAYOUT),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![8 => Uint32],
+            }),
+        ];
+        let vertex_count =
+            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect);
         let has_color = target.is_some();
         let targets = [target];
         let samples = match kind {
@@ -593,7 +607,7 @@ impl Pipelines {
                 module: shader,
                 entry_point: Some(vertex),
                 compilation_options: Default::default(),
-                buffers: if sky { &[] } else { &mesh_buffers },
+                buffers: &mesh_buffers[..vertex_count],
             },
             primitive,
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -800,6 +814,7 @@ mod tests {
             let info = validate_wgsl(&module, source).unwrap();
             let mut expected = expected.to_vec();
             if source == PBR {
+                expected.push(("vs_mesh_indirect", ShaderStage::Vertex));
                 expected.extend([
                     ("vs_sky", ShaderStage::Vertex),
                     ("fs_sky", ShaderStage::Fragment),
@@ -818,7 +833,10 @@ mod tests {
                     entry.name,
                 );
                 assert_pbr_entry_budget(&module, entry, entry_info);
-                if matches!(entry.name.as_str(), "vs_mesh" | "vs_shadow") {
+                if matches!(
+                    entry.name.as_str(),
+                    "vs_mesh" | "vs_mesh_indirect" | "vs_shadow"
+                ) {
                     let output = entry.function.result.as_ref().unwrap();
                     let position = Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }));
                     match &module.types[output.ty].inner {

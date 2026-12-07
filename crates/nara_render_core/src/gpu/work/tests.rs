@@ -339,3 +339,19 @@ fn replaced_wake_and_deferred_gpu_owners_drop_outside_their_locks() {
     hub.owner().unwrap().collect().unwrap();
     assert!(checked.load(Ordering::Acquire));
 }
+
+#[test]
+fn validation_wake_selects_only_the_targets_waiting_for_its_pipeline() {
+    let hub = GpuCallbackHub::new(GpuEpoch::next().unwrap());
+    let redraw = ValidationRedraw::default();
+    let window = RenderTarget::Window(nara_window::WindowId::PRIMARY);
+    let image = RenderTarget::Image(crate::RenderImage2d::allocate_handle().unwrap());
+    redraw.insert(window);
+    let waker = redraw.waker(&hub);
+    redraw.insert(image);
+    waker.wake_by_ref();
+    assert_eq!(hub.take_redraws(), (false, HashSet::from([window, image])));
+    drop(redraw);
+    waker.wake();
+    assert_eq!(hub.take_redraws(), (false, HashSet::new()));
+}

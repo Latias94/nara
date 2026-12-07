@@ -295,6 +295,30 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
     let queue = context.queue();
     let (direct, offscreen, extent) = frame(true);
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let multisampled = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("invalid external multisampled target"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let multisampled_view = multisampled.create_view(&Default::default());
+    assert!(matches!(
+        renderer.render_to_view(
+            &World::new(),
+            &direct,
+            RenderTargetView {
+                view: &multisampled_view,
+                format,
+                extent,
+            },
+        ),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    renderer.check_errors().unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: size(extent),

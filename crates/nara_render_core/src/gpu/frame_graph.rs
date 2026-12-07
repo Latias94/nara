@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView,
-    TextureLease, WgpuImageOutput, WgpuRenderError,
+    GpuContext, PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry,
+    RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
     post_process::{BloomMode, CompositeDestination, HdrSettings, PostProcessStep, SceneComposite},
 };
 
@@ -51,7 +51,7 @@ impl FrameDeclaration {
     pub fn new(
         world: &World,
         frame: &RenderInput,
-        device: &wgpu::Device,
+        gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
         passes: &mut RenderPassRegistry,
     ) -> Result<(Self, Option<HdrSettings>), WgpuRenderError> {
@@ -59,7 +59,7 @@ impl FrameDeclaration {
         let target_extent = packet.target().extent();
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
-        let candidates = plan_effects(world, packet, extent, device, passes);
+        let candidates = plan_effects(world, packet, extent, gpu, passes);
         let mut shared_consumers: Vec<_> = candidates
             .iter()
             .flat_map(|effect| effect.labels.iter().copied())
@@ -79,7 +79,7 @@ impl FrameDeclaration {
             declare_views(
                 world,
                 packet,
-                device,
+                gpu.device(),
                 target_format,
                 linear,
                 passes,
@@ -329,7 +329,7 @@ fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
     extent: Extent2d,
-    device: &wgpu::Device,
+    gpu: &GpuContext,
     passes: &RenderPassRegistry,
 ) -> Vec<EffectCandidate> {
     if packet.post_process_mode() != PostProcessMode::Inherit {
@@ -338,7 +338,7 @@ fn plan_effects(
     passes
         .post_processes()
         .filter_map(|(index, id, stage, pass)| {
-            let scratch = pass.plan(world, packet, extent, device).transpose()?;
+            let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
             Some(EffectCandidate {
                 index,
                 id,

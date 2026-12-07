@@ -36,6 +36,11 @@ pub(super) const AFTER_TRANSPARENT: u8 = 19;
 pub(super) const DECAL_EXCLUSIONS: u8 = 20;
 pub(super) const SCENE_COLOR_COPY: u8 = 21;
 pub(super) const SCENE_COLOR_OPAQUE: u8 = 22;
+pub(super) const CULL_MAIN: u8 = 23;
+pub(super) const HIZ_PASS_ONE: u8 = 24;
+pub(super) const CULL_RECOVER: u8 = 25;
+pub(super) const DEPTH_RECOVER: u8 = 26;
+pub(super) const HIZ_HISTORY: u8 = 27;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -145,10 +150,15 @@ pub(super) fn plan(
         && needs_final_depth
         && (after_opaque || scene_color_opaque || after_transparent);
     let resolve_early = multisampled && (needs_gtao || needs_final_depth && !resolve_final);
-    let depth = plan_depth(
+    let indirect = batches.indirect_arguments != 0;
+    if indirect {
+        graph.add_pass(PassId("3d.cull_main"), CULL_MAIN, &[], &[]);
+    }
+    let mut depth = plan_depth(
         graph,
         samples,
-        resolve_early
+        indirect
+            || resolve_early
             || resolve_final
             || needs_gtao
             || needs_decals
@@ -158,6 +168,19 @@ pub(super) fn plan(
         !multisampled && publish_depth,
         load,
     )?;
+    if indirect {
+        graph.add_pass(PassId("3d.hiz_pass_one"), HIZ_PASS_ONE, &[depth], &[]);
+        graph.add_pass(PassId("3d.cull_recover"), CULL_RECOVER, &[], &[]);
+        let recovered = graph.next_version(depth);
+        graph.add_pass(
+            PassId("3d.depth_recover"),
+            DEPTH_RECOVER,
+            &[depth],
+            &[recovered],
+        );
+        depth = recovered;
+        graph.add_pass(PassId("3d.hiz_history"), HIZ_HISTORY, &[depth], &[]);
+    }
     let resolved_depth = if resolve_early {
         plan_depth_resolve(
             graph,

@@ -111,9 +111,9 @@ impl<'a> RenderPassContext<'a> {
         if !self.frame.image_inputs().contains(&image) {
             return None;
         }
-        self.frame_images
-            .iter()
-            .find_map(|(packet, output)| (packet.image() == image).then_some(output))
+        self.frame_images.iter().find_map(|(packet, output)| {
+            (packet.image() == image && output.0.is_live_on(self.gpu)).then_some(output)
+        })
     }
 
     pub fn sampled_image(

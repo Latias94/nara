@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
-    frame_graph::FrameNode, premultiplied_clear_color,
+    GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
+    WgpuRenderError, frame_graph::FrameNode, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
 use effects_2d::{nonnegative, unit};
@@ -66,6 +66,17 @@ pub trait PostProcessPass: Any {
         _device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         Ok(Some(Vec::new()))
+    }
+
+    /// Plans the effect with access to the current GPU and its host wake route.
+    fn plan_with_gpu(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        extent: Extent2d,
+        gpu: &GpuContext,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        self.plan(world, frame, extent, gpu.device())
     }
 
     /// Advances renderer-local state once per submission, including skipped targets.

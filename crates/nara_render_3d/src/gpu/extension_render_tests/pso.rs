@@ -411,7 +411,10 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             (id == reference).then_some(&shader)
         })
         .unwrap();
-    assert_eq!(first.compiled, 62);
+    assert_eq!(
+        first.compiled,
+        62 + 16 * usize::from(pass.driven.supports_indirect())
+    );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
@@ -557,7 +560,10 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         let report = pass
             .prewarm_pso_manifest(gpu, &manifest, &targets(), |_| None)
             .unwrap();
-        assert_eq!(report.compiled, 46);
+        assert_eq!(
+            report.compiled,
+            46 + 16 * usize::from(pass.driven.supports_indirect())
+        );
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
     };
@@ -581,11 +587,12 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .and_then(PersistentPipelineCache::pipeline_cache)
             .is_some()
     );
+    let report = pass
+        .prewarm_pso_manifest(&next, &manifest, &targets(), |_| None)
+        .unwrap();
     assert_eq!(
-        pass.prewarm_pso_manifest(&next, &manifest, &targets(), |_| None)
-            .unwrap()
-            .compiled,
-        46
+        report.compiled,
+        46 + 16 * usize::from(pass.driven.supports_indirect())
     );
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());

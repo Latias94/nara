@@ -44,8 +44,9 @@ impl WgpuImageOutput {
         Some(&self.1.get()?.ticket)
     }
 
-    /// Identifies the exact rendering held by this lease for presented input queries.
+    /// Identifies the exact rendering held by a live lease for presented input queries.
     pub fn presentation_stamp(&self) -> Option<RenderPresentationStamp> {
+        self.native_texture()?;
         Some(self.1.get()?.stamp)
     }
 

@@ -185,6 +185,7 @@ impl GeometryBindings {
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
+    instances: Binding,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) shadow_camera: Option<wgpu::BindGroup>,
@@ -372,7 +373,7 @@ impl FrameData {
 
         let (buffer, residency) = context.upload_buffer_with_residency(
             "nara_3d_frame",
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
             bytes,
         )?;
         let geometry = geometry.get(
@@ -400,11 +401,18 @@ impl FrameData {
         });
         Ok(Self {
             buffer,
+            instances,
             views,
             shadow_views,
             shadow_camera,
             geometry,
         })
+    }
+
+    pub(super) fn draw_slot(&self, position: u32) -> wgpu::BufferSlice<'_> {
+        let stride = size_of::<u32>() as u64;
+        let offset = self.instances.offset + u64::from(position) * stride;
+        self.buffer.slice(offset..offset + stride)
     }
 
     pub(super) fn view(

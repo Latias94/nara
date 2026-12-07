@@ -13,16 +13,27 @@ use super::{
 #[path = "raster_tests.rs"]
 mod tests;
 
+pub(super) enum DepthPhase<'a> {
+    Main(Option<&'a wgpu::RenderPipeline>),
+    Recovery,
+    DecalExclusions,
+}
+
 impl DeviceData {
     pub(super) fn record_depth(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
-        clear: Option<&wgpu::RenderPipeline>,
-        exclusions_only: bool,
+        phase: DepthPhase<'_>,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.opaque();
+        let recovery = matches!(phase, DepthPhase::Recovery);
+        let exclusions_only = matches!(phase, DepthPhase::DecalExclusions);
+        let clear = match phase {
+            DepthPhase::Main(clear) => clear,
+            _ => None,
+        };
         let depth = graph.write(0)?.target;
         let view = record.data.uniform_view(
             context.device,
@@ -38,14 +49,19 @@ impl DeviceData {
                 record.batches.shading == CameraShading3d::Wireframe,
             ),
             None,
+            recovery,
         )?;
-        let load = if clear.is_some() {
+        let load = if clear.is_some() || recovery {
             wgpu::LoadOp::Load
         } else {
             wgpu::LoadOp::Clear(0.0)
         };
-        let mut pass =
-            begin_depth_pass_with_load(context.encoder, "nara_3d_depth_prepass", depth.view, load);
+        let label = if recovery {
+            "nara_3d_depth_recover"
+        } else {
+            "nara_3d_depth_prepass"
+        };
+        let mut pass = begin_depth_pass_with_load(context.encoder, label, depth.view, load);
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
         if let Some(pipeline) = clear {
@@ -55,7 +71,10 @@ impl DeviceData {
         }
         pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
-        for (command, batch) in self.commands.iter().zip(batches) {
+        let recorded = batches
+            .iter()
+            .filter(|batch| !recovery || batch.indirect.is_some());
+        for (command, batch) in self.commands.iter().zip(recorded) {
             if exclusions_only {
                 let slots = &record.draw_indices
                     [batch.instances.start as usize..batch.instances.end as usize];
@@ -70,7 +89,7 @@ impl DeviceData {
                     start = end;
                 }
             } else {
-                draws += command.draw(&mut pass, record.scene, batch.instances.clone());
+                draws += command.draw_batch(&mut pass, record, batch, recovery);
             }
         }
         drop(pass);
@@ -109,6 +128,7 @@ impl DeviceData {
             batches,
             DrawPass::Outline(record.samples),
             scene_color,
+            false,
         )?;
         let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
         set_viewport(&mut pass, record.view.viewport);
@@ -343,7 +363,7 @@ impl DeviceData {
         } else {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
-        self.prepare_commands(context, record, batches, draw_pass, scene_color)?;
+        self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
         if let Some((features, view)) = &mut features {
             prepare_features(context, view, features)?;
         }
@@ -381,7 +401,7 @@ impl DeviceData {
                 pass.set_bind_group(0, view, &[]);
                 bound_view = Some(command.unlit_view);
             }
-            draws += command.draw(&mut pass, record.scene, batch.instances.clone());
+            draws += command.draw_batch(&mut pass, record, batch, false);
         }
         let vfx_instances = if let ColorLayer::Transparent(Some(vfx), _) = &mut layer {
             draws += vfx.draw_before(&mut pass, f32::NEG_INFINITY);

@@ -109,13 +109,15 @@ fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
         );
         let selected_target = RenderFrameTarget::Image(selected);
         let skipped_target = RenderFrameTarget::Image(out_of_view);
-        let selected_draws = rendered.report.draw_calls(selected_target);
-        let skipped_draws = rendered.report.draw_calls(skipped_target);
+        let mut selected_draws = 0;
+        let mut skipped_draws = 0;
         drop(rendered);
         for _ in 0..8 {
             let rendered = renderer.render_frame(&world, &frame, &[]).unwrap();
             assert_eq!(rendered.report.work.created_buffer_calls, 0, "{samples:?}");
             assert_eq!(rendered.report.work.created_texture_calls, 0, "{samples:?}");
+            selected_draws = rendered.report.draw_calls(selected_target);
+            skipped_draws = rendered.report.draw_calls(skipped_target);
             let submission = rendered.report.submission.clone();
             drop(rendered);
             wait_for_submission(&gpu, submission);

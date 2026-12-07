@@ -242,6 +242,7 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
     let gpu = request_gpu();
     let (skipped, enabled) = (image_target(32, 32), image_target(32, 32));
     let mut world = scene_world();
+    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     spawn_quad(
         &mut world,
         Vec2::splat(0.9),

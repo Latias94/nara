@@ -1,0 +1,220 @@
+use nara_core::{Aabb3d, Vec2, Vec3};
+use nara_render_core::RenderImage2d;
+use nara_scene::spatial::Frustum;
+
+use super::*;
+
+#[test]
+fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
+    let mut limits = wgpu::Limits::default();
+    let flags = wgpu::DownlevelFlags::all();
+    let supported = CullLimits::new(&limits, flags, HIZ_USAGE);
+    assert_eq!(
+        active_mode(GpuDrivenConfig::default().mode, supported),
+        GpuDrivenMode::Indirect
+    );
+    assert_eq!(
+        active_mode(GpuDrivenMode::Indirect, supported),
+        GpuDrivenMode::Indirect
+    );
+    assert_eq!(
+        active_mode(GpuDrivenMode::CpuDirect, supported),
+        GpuDrivenMode::CpuDirect
+    );
+    let no_compute = CullLimits::new(
+        &limits,
+        flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
+        HIZ_USAGE,
+    );
+    assert_eq!(
+        active_mode(GpuDrivenMode::Indirect, no_compute),
+        GpuDrivenMode::CpuDirect
+    );
+    assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING).is_none());
+    limits.max_storage_buffers_per_shader_stage = 3;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Auto,
+            CullLimits::new(&limits, flags, HIZ_USAGE)
+        ),
+        GpuDrivenMode::CpuDirect
+    );
+}
+
+#[test]
+fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d {
+        width: 7,
+        height: 9,
+    };
+    let key = HistoryKey {
+        source,
+        camera: Entity::PLACEHOLDER,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        extent,
+        samples: MsaaSamples::Off,
+    };
+    let stamp = RenderPresentationStamp {
+        source_generation: source,
+        frame_index: 1,
+        submission_id: None,
+    };
+    let pending = Some((
+        stamp,
+        History {
+            key,
+            clip: Mat4::IDENTITY,
+        },
+    ));
+    let target = || RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let first = target();
+    let second = target();
+    let id = RenderViewId::try_acquire().unwrap();
+    let mut renderer = GpuDriven::default();
+    for target in [first, second] {
+        let entry = renderer.views.entry((target, id)).or_default();
+        entry.history.pending = pending;
+        assert_eq!(entry.history.previous_clip(key), None);
+        entry.history.publish(stamp);
+        assert_eq!(entry.history.previous_clip(key), Some(Mat4::IDENTITY));
+        assert_eq!(
+            entry.history.previous_clip(HistoryKey {
+                extent: Extent2d { width: 8, ..extent },
+                ..key
+            }),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(HistoryKey {
+                samples: MsaaSamples::X4,
+                ..key
+            }),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(HistoryKey {
+                source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                ..key
+            }),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(HistoryKey {
+                viewport: ViewportRect {
+                    physical_x: 1,
+                    ..key.viewport
+                },
+                ..key
+            }),
+            None
+        );
+    }
+    renderer.reset_history(first, id);
+    assert_eq!(
+        renderer.views[&(first, id)].history.previous_clip(key),
+        None
+    );
+    assert_eq!(
+        renderer.views[&(second, id)].history.previous_clip(key),
+        Some(Mat4::IDENTITY)
+    );
+    let entry = renderer.views.get_mut(&(second, id)).unwrap();
+    entry.history.pending = pending;
+    entry.history.publish(RenderPresentationStamp {
+        frame_index: 2,
+        ..stamp
+    });
+    assert_eq!(entry.history.previous_clip(key), None);
+}
+
+// Each level represents a partition of the base pixels. An odd tail belongs to
+// the final cell even when the next level has already shrunk to one texel.
+fn reduce(base: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let out = (width / 2).max(1);
+    let rows = (height / 2).max(1);
+    (0..rows)
+        .flat_map(|y| {
+            (0..out).map(move |x| {
+                let end_x = if x + 1 == out { width } else { 2 * x + 2 };
+                let end_y = if y + 1 == rows { height } else { 2 * y + 2 };
+                (2 * y..end_y)
+                    .flat_map(|row| &base[row * width + 2 * x..row * width + end_x])
+                    .copied()
+                    .fold(1.0, f32::min)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn reverse_z_mips_never_drop_an_odd_edge_or_one_pixel_axis() {
+    for (width, height) in [(7, 5), (1, 9), (13, 1), (6, 9)] {
+        for low in 0..width * height {
+            let mut mip = vec![0.9; width * height];
+            mip[low] = 0.0;
+            let (mut w, mut h) = (width, height);
+            let (mut x, mut y) = (low % w, low / w);
+            while w > 1 || h > 1 {
+                mip = reduce(&mip, w, h);
+                (w, h) = ((w / 2).max(1), (h / 2).max(1));
+                (x, y) = ((x / 2).min(w - 1), (y / 2).min(h - 1));
+                assert_eq!(mip[y * w + x], 0.0);
+                assert_eq!(mip.iter().filter(|&&depth| depth == 0.0).count(), 1);
+            }
+        }
+    }
+}
+
+fn project_bounds(clip: Mat4, aabb: Aabb3d) -> Option<(Vec2, Vec2, f32)> {
+    let mut lower = Vec2::ONE;
+    let mut upper = Vec2::ZERO;
+    let mut closest = 0.0f32;
+    let (min, max) = (aabb.min().to_array(), aabb.max().to_array());
+    for corner in 0..8 {
+        let corner = Vec3::from_array(std::array::from_fn(|axis| {
+            if corner & (1 << axis) == 0 {
+                min[axis]
+            } else {
+                max[axis]
+            }
+        }));
+        let p = clip * corner.extend(1.0);
+        if p.w <= 1e-6 || p.z >= p.w * (1.0 - 1e-6) {
+            return None;
+        }
+        let ndc = p.truncate() / p.w;
+        let uv = ndc.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5);
+        if !uv.cmpge(Vec2::ZERO).all() || !uv.cmple(Vec2::ONE).all() {
+            return None;
+        }
+        lower = lower.min(uv);
+        upper = upper.max(uv);
+        closest = closest.max(ndc.z);
+    }
+    Some((lower, upper, closest))
+}
+
+#[test]
+fn frustum_and_reverse_z_bounds_are_conservative_at_clip_edges() {
+    let clip = nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 0.1);
+    let frustum = Frustum::from_clip_matrix(clip).unwrap();
+    let bounds = |x: f32, z_min: f32, z_max: f32| {
+        Aabb3d::new(
+            Vec3::new(x - 0.1, -0.1, z_min),
+            Vec3::new(x + 0.1, 0.1, z_max),
+        )
+        .unwrap()
+    };
+    let centered = bounds(0.0, -4.0, -2.0);
+    assert!(frustum.intersects_aabb(centered));
+    assert!(!frustum.intersects_aabb(bounds(100.0, -4.0, -2.0)));
+    let (lower, upper, closest) = project_bounds(clip, centered).unwrap();
+    assert!((lower + upper - Vec2::ONE).length() < 1e-6);
+    assert!((closest - 0.05).abs() < 1e-6);
+    assert!(closest + 1e-6 < 0.09);
+    assert!(closest + 1e-6 >= 0.0);
+    assert!(project_bounds(clip, bounds(0.0, -1.0, -0.05)).is_none());
+    assert!(project_bounds(clip, bounds(0.0, 0.2, 0.3)).is_none());
+    assert!(project_bounds(clip, bounds(1.1, -4.0, -2.0)).is_none());
+}

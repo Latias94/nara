@@ -161,6 +161,7 @@ fn unrequested_depth_and_normals_allocate_no_attachments_or_draws() {
     let gpu = request_gpu();
     let image = image_target(32, 32);
     let mut world = scene_world();
+    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     spawn_quad(
         &mut world,
         Vec2::splat(0.9),

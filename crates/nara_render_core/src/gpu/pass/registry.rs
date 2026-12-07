@@ -9,11 +9,11 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderPresentationStamp,
-    ViewDimension,
+    ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderImageRegistration,
+    RenderPresentationStamp, ViewDimension,
     gpu::{
-        GraphPass, PostProcessPass, PostProcessStage, TextureCache, TextureLease, WgpuImageOutput,
-        WgpuRenderError,
+        GpuContext, GraphPass, PostProcessPass, PostProcessStage, TextureCache, TextureLease,
+        WgpuImageOutput, WgpuRenderError,
     },
     graph::{GraphError, PassId},
 };
@@ -22,10 +22,16 @@ use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPas
 
 const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
 
-struct LeasedImagePresentation {
+struct ImagePresentation {
     image: Handle<RenderImage2d>,
     stamp: RenderPresentationStamp,
-    lease: Weak<TextureLease>,
+    lifetime: ImagePresentationLifetime,
+}
+
+enum ImagePresentationLifetime {
+    Registered(RenderImageRegistration),
+    Leased(Weak<TextureLease>),
+    External,
 }
 
 /// Device-local world renderers, post-process effects, and overlays.
@@ -40,7 +46,7 @@ pub struct RenderPassRegistry {
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
     windows: HashMap<WindowId, VecDeque<RenderPresentationStamp>>,
-    image_outputs: VecDeque<LeasedImagePresentation>,
+    image_outputs: VecDeque<ImagePresentation>,
 }
 
 impl RenderPassRegistry {
@@ -270,7 +276,7 @@ impl RenderPassRegistry {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        device: &wgpu::Device,
+        gpu: &GpuContext,
         mut read: impl FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         let extent = frame
@@ -280,7 +286,7 @@ impl RenderPassRegistry {
             frame.post_process_mode() == crate::PostProcessMode::Inherit
                 && self.post_process.iter().any(|(_, _, pass)| {
                     pass.required_view_transients().contains(&label)
-                        && !matches!(pass.plan(world, frame, extent, device), Ok(None))
+                        && !matches!(pass.plan_with_gpu(world, frame, extent, gpu), Ok(None))
                 })
         };
         for (dimension, pass) in &mut self.views {
@@ -289,7 +295,7 @@ impl RenderPassRegistry {
                 .iter()
                 .any(|view| view.dimension() == *dimension)
             {
-                pass.frame_image_reads(world, frame, device, &has_consumer, &mut read)?;
+                pass.frame_image_reads(world, frame, gpu.device(), &has_consumer, &mut read)?;
             }
         }
         Ok(())
@@ -312,11 +318,13 @@ impl RenderPassRegistry {
 
     pub(in crate::gpu) fn begin_frame_extraction(
         &mut self,
+        gpu: &GpuContext,
         world: &World,
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
         for pass in self.views.values_mut() {
+            pass.prepare_device(gpu);
             pass.begin_frame_extraction(world, frames, complete);
         }
     }
@@ -392,7 +400,7 @@ impl RenderPassRegistry {
 
     pub fn clear_caches(&mut self) {
         self.windows.clear();
-        self.image_outputs.clear();
+        // Published images remain tracked until the owner can withdraw their snapshots from World.
         for pass in self.views.values_mut() {
             pass.clear_caches();
         }
@@ -478,23 +486,29 @@ impl RenderPassRegistry {
                     return;
                 }
                 let image = image.image();
-                self.image_outputs
-                    .retain(|presented| presented.image != image);
-                if registration.is_none()
-                    && let Some(output) = output
-                {
-                    self.image_outputs.push_back(LeasedImagePresentation {
-                        image,
-                        stamp: frame.presentation_stamp(),
-                        lease: Arc::downgrade(&output.0),
-                    });
-                }
+                self.image_outputs.retain(|presented| {
+                    presented.image != image
+                        && !matches!(&presented.lifetime,
+                            ImagePresentationLifetime::Registered(registration) if !registration.is_live())
+                });
+                let lifetime = if let Some(registration) = registration {
+                    ImagePresentationLifetime::Registered(registration.clone())
+                } else if let Some(output) = output {
+                    ImagePresentationLifetime::Leased(Arc::downgrade(&output.0))
+                } else {
+                    ImagePresentationLifetime::External
+                };
+                self.image_outputs.push_back(ImagePresentation {
+                    image,
+                    stamp: frame.presentation_stamp(),
+                    lifetime,
+                });
                 // A lease still held by a producer, sampler, or host can still be displayed.
                 while self.image_outputs.len() > TextureCache::MAX_ACTIVE
-                    && let Some(index) = self
-                        .image_outputs
-                        .iter()
-                        .position(|presented| presented.lease.strong_count() == 0)
+                    && let Some(index) = self.image_outputs.iter().position(|presented| {
+                        matches!(&presented.lifetime,
+                            ImagePresentationLifetime::Leased(lease) if lease.strong_count() == 0)
+                    })
                 {
                     let abandoned = self
                         .image_outputs
@@ -535,9 +549,15 @@ impl RenderPassRegistry {
         }
     }
 
+    pub(in crate::gpu) fn revoke_image_presentations(&mut self, world: &mut World) {
+        for presented in std::mem::take(&mut self.image_outputs) {
+            self.notify_image_invalidated(world, presented.image, Some(presented.stamp));
+        }
+    }
+
     pub fn on_surface_detached(&mut self, world: &mut World) {
         self.windows.clear();
-        self.image_outputs.clear();
+        self.revoke_image_presentations(world);
         for hook in self.hooks() {
             hook.on_surface_detached(world);
         }

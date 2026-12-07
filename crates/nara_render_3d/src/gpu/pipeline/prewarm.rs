@@ -44,6 +44,7 @@ impl Pipelines {
         target: &PsoPrewarmTarget,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
         frame: u64,
+        indirect: bool,
     ) -> PsoPrewarmReport {
         let mut groups = HashMap::<MaterialPipelineKey, WarmGroup<'_>>::new();
         let mut report = PsoPrewarmReport::default();
@@ -51,7 +52,7 @@ impl Pipelines {
             return report;
         }
         for entry in manifest.entries() {
-            let passes = expand(entry, target);
+            let passes = expand(entry, target, indirect);
             let fallback = MaterialPipelineKey {
                 tier: entry.tier,
                 custom: None,
@@ -143,7 +144,11 @@ impl Pipelines {
     }
 }
 
-fn expand(entry: &PsoManifestEntry, target: &PsoPrewarmTarget) -> HashSet<PassPipeline> {
+fn expand(
+    entry: &PsoManifestEntry,
+    target: &PsoPrewarmTarget,
+    indirect: bool,
+) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
         topology: MeshPipeline::topology(entry.topology),
         alpha: match entry.alpha {
@@ -154,6 +159,7 @@ fn expand(entry: &PsoManifestEntry, target: &PsoPrewarmTarget) -> HashSet<PassPi
         dithered: false,
         reflected: false,
         double_sided: entry.double_sided,
+        indirect: false,
     };
     let mut variants = HashSet::new();
     for reflected in [false, true] {
@@ -193,6 +199,28 @@ fn expand(entry: &PsoManifestEntry, target: &PsoPrewarmTarget) -> HashSet<PassPi
                 }
             }
         }
+    }
+    if indirect
+        && entry.tier == super::MaterialLayoutTier::FullPbr
+        && entry.custom_shader.is_none()
+        && !entry.uses_scene_color
+        && mesh.alpha != Alpha::Blend
+    {
+        let indirect_variants: Vec<_> = variants
+            .iter()
+            .filter_map(|pass| match *pass {
+                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque) => {
+                    mesh.indirect = true;
+                    Some(PassPipeline::Mesh(mesh, format, samples, DrawLayer::Opaque))
+                }
+                PassPipeline::Depth(mut mesh, samples, false) => {
+                    mesh.indirect = true;
+                    Some(PassPipeline::Depth(mesh, samples, false))
+                }
+                _ => None,
+            })
+            .collect();
+        variants.extend(indirect_variants);
     }
     variants
 }

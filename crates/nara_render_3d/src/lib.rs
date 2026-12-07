@@ -31,7 +31,8 @@ pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::{
-    Gpu3dPass, PsoPrewarmReport, PsoPrewarmTarget, Render3dShared, configure_pso_prewarm,
+    Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
+    Render3dShared, configure_pso_prewarm,
 };
 #[cfg(any(unix, windows))]
 pub use gpu::{open_archive_with_pso, read_pso_manifest};
@@ -95,6 +96,7 @@ impl Plugin for Render3dPlugin {
         lod::install(app)?;
         vfx::install(app)?;
         app.init_resource::<ShadowConfig3d>()?;
+        app.init_resource::<GpuDrivenConfig>()?;
         #[cfg(feature = "interaction")]
         app.init_resource::<gpu::presentation::PresentedMeshes3d>()?;
         let world = app.world_mut()?;
