@@ -1,5 +1,6 @@
 #![cfg(feature = "cooked")]
 
+use nara_asset::ProductCompression;
 use nara_asset::image::{
     CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags,
     ImageFormat, NimgCompression, NimgEncodeOptions, NimgPayloadCodec,
@@ -80,6 +81,14 @@ fn formats_codecs_and_flags_round_trip_with_raw_tail_levels() {
             let base = header.mip(0).unwrap();
             assert_eq!(base.is_compressed(), codec != NimgPayloadCodec::Raw);
             assert!(!header.mips().last().unwrap().is_compressed());
+            assert_eq!(
+                header.recommended_product_compression(),
+                if base.is_compressed() {
+                    ProductCompression::None
+                } else {
+                    ProductCompression::Auto
+                }
+            );
             assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), image);
         }
     }
@@ -250,10 +259,45 @@ fn compressed_mip_output_length_is_checked_independently_of_the_directory() {
     frame.push(0);
     replace_single_mip(&mut bytes, &frame);
     assert!(ImageAsset::decode_cooked_mip(&bytes, 0).is_err());
-    // The frame advertises a 256 MiB window for a 4 KiB mip.
-    let oversized_window = b"\x28\xb5\x2f\xfd\x40\x90\x00\x0f\x03\x80\x00\x03";
+    // The per-mip limit still applies to windows below the absolute decoder budget.
+    let oversized_window = b"\x28\xb5\x2f\xfd\x40\x50\x00\x0f";
     replace_single_mip(&mut bytes, oversized_window);
-    assert!(ImageAsset::decode_cooked_mip(&bytes, 0).is_err());
+    assert!(matches!(
+        ImageAsset::decode_cooked_mip(&bytes, 0),
+        Err(CookedImageError::Decode { level: 0, codec: NimgPayloadCodec::Zstd, message })
+            if message == "Zstd window exceeds the mip limit"
+    ));
+}
+
+#[test]
+fn rejects_zstd_windows_exceeding_the_budget_even_when_they_fit_the_mip() {
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![3; 4],
+    )
+    .unwrap();
+    let mut bytes = encode(&image, NimgCompression::Zstd);
+    let dimension = 2048u32;
+    let decoded_len = 4 * dimension * dimension;
+    bytes[12..16].copy_from_slice(&dimension.to_le_bytes());
+    bytes[16..20].copy_from_slice(&dimension.to_le_bytes());
+    bytes[HEADER + 12..HEADER + ROW].copy_from_slice(&decoded_len.to_le_bytes());
+    // Both headers declare 16 MiB of output. One carries a window descriptor and the
+    // single-segment frame uses its content size as the window.
+    for frame in [
+        b"\x28\xb5\x2f\xfd\x80\x70\x00\x00\x00\x01".as_slice(),
+        b"\x28\xb5\x2f\xfd\xa0\x00\x00\x00\x01".as_slice(),
+    ] {
+        replace_single_mip(&mut bytes, frame);
+        assert!(ImageAsset::inspect_cooked(&bytes).is_ok());
+        assert!(matches!(
+            ImageAsset::decode_cooked_mip(&bytes, 0),
+            Err(CookedImageError::Decode { level: 0, codec: NimgPayloadCodec::Zstd, message })
+                if message == "Zstd window exceeds the NIMG 8 MiB limit"
+        ));
+    }
 }
 
 fn replace_single_mip(bytes: &mut Vec<u8>, data: &[u8]) {
@@ -266,7 +310,7 @@ fn replace_single_mip(bytes: &mut Vec<u8>, data: &[u8]) {
 mod png {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
     use nara_asset::{
-        AssetMeta, ImportContext, ImporterRegistry, ProductCompression,
+        AssetMeta, ImportContext, ImporterRegistry,
         cook::{IMAGE_IMPORTER_VERSION, cook_png, register_png_importer},
         image::{ImageImportError, decode_png_source},
     };
@@ -363,15 +407,48 @@ mod png {
     }
 
     #[test]
-    fn importer_declares_container_codec_and_skips_archive_recompression() {
-        let source = png(32, 32, &[77; 4096]);
+    fn importer_sets_archive_compression_from_the_mip_directory() {
+        let compressible = png(32, 32, &[77; 4096]);
+        let tiny = png(1, 1, &[123, 87, 11, 35]);
         let mut registry = ImporterRegistry::default();
         register_png_importer(&mut registry).unwrap();
-        for (settings, codec) in [
-            ("Auto", NimgPayloadCodec::Lz4),
-            ("None", NimgPayloadCodec::Raw),
-            ("Lz4", NimgPayloadCodec::Lz4),
-            ("Zstd", NimgPayloadCodec::Zstd),
+        for (source, settings, codec, expected) in [
+            (
+                &compressible,
+                "Auto",
+                NimgPayloadCodec::Lz4,
+                ProductCompression::None,
+            ),
+            (
+                &compressible,
+                "None",
+                NimgPayloadCodec::Raw,
+                ProductCompression::Auto,
+            ),
+            (
+                &compressible,
+                "Lz4",
+                NimgPayloadCodec::Lz4,
+                ProductCompression::None,
+            ),
+            (
+                &compressible,
+                "Zstd",
+                NimgPayloadCodec::Zstd,
+                ProductCompression::None,
+            ),
+            (
+                &tiny,
+                "Lz4",
+                NimgPayloadCodec::Lz4,
+                ProductCompression::Auto,
+            ),
+            (
+                &tiny,
+                "Zstd",
+                NimgPayloadCodec::Zstd,
+                ProductCompression::Auto,
+            ),
         ] {
             let meta = sidecar(&format!("(container_compression: {settings})"));
             assert_eq!(
@@ -379,11 +456,16 @@ mod png {
                 IMAGE_IMPORTER_VERSION
             );
             let bundle = registry
-                .import(&source, &ImportContext::new(&meta, "test"))
+                .import(source, &ImportContext::new(&meta, "test"))
                 .unwrap();
-            assert_eq!(bundle.primary().compression, ProductCompression::None);
+            assert_eq!(bundle.primary().compression, expected);
             let header = ImageAsset::inspect_cooked(&bundle.primary().bytes).unwrap();
             assert_eq!(header.payload_codec(), codec);
+            assert_eq!(header.recommended_product_compression(), expected);
+            assert_eq!(
+                header.mip(0).unwrap().is_compressed(),
+                expected == ProductCompression::None
+            );
         }
     }
 }

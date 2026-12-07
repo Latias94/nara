@@ -113,14 +113,15 @@ impl Spline2d {
 
     #[must_use]
     pub fn sample_at_distance_frame(&self, distance: f32) -> SplineSample2d {
-        let t = self.distance_to_t(distance);
-        let tangent = self.sample_tangent(t);
+        let (index, local) = self.curve.parameter_at_distance(distance);
+        let cubic = self.curve.segments[index].cubic;
+        let tangent = to_vec2(cubic.tangent(local));
         SplineSample2d {
-            position: self.sample_position(t),
+            position: to_vec2(cubic.position(local)),
             tangent,
             normal: tangent.perp(),
-            distance: self.t_to_distance(t),
-            t,
+            distance: self.curve.distance_at_parameter(index, local),
+            t: self.curve.combine_parameter(index, local),
         }
     }
 

@@ -18,8 +18,8 @@ pub use cache::{
 
 use crate::{
     AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
-    ImporterRegistry, NpakEntryKind, ProductCompression,
-    image::{MAX_PNG_BYTES, NimgEncodeOptions, decode_png_with_settings},
+    ImporterRegistry, NpakEntryKind,
+    image::{ImageAsset, MAX_PNG_BYTES, NimgEncodeOptions, decode_png_with_settings},
 };
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
@@ -62,14 +62,17 @@ pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), Imp
                 ));
             }
             let cooked = cook_png(bytes, context.meta()).map_err(ImportError::adapter)?;
+            let compression = ImageAsset::inspect_cooked(&cooked)
+                .map_err(ImportError::adapter)?
+                .recommended_product_compression();
             let primary = ImportedProduct::new(
                 AssetProductRef::primary(context.source_id()),
                 NpakEntryKind::Image,
                 cooked,
                 Vec::new(),
-            );
-            // NIMG already chooses compression per mip. Preserve direct access within NPAK.
-            ImportedBundle::new(primary.with_compression(ProductCompression::None), Vec::new())
+            )
+            .with_compression(compression);
+            ImportedBundle::new(primary, Vec::new())
         },
     )
 }

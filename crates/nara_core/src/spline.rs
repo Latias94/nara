@@ -38,7 +38,9 @@ pub enum SplineError {
     DuplicateConsecutivePoints { first: usize, second: usize },
     #[error("spline segment {segment} has zero arc length")]
     ZeroLengthSegment { segment: usize },
-    #[error("the spline's geometry, derivatives, or arc length exceed the finite f32 range")]
+    #[error(
+        "the spline's geometry, derivatives, or arc length cannot be represented at f32 precision"
+    )]
     OutOfRange,
 }
 

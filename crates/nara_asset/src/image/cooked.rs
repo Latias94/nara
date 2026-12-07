@@ -1,5 +1,7 @@
 use std::{collections::TryReserveError, io};
 
+use crate::{ProductCompression, cooked::MAX_NPAK_LZ4_BYTES};
+
 use super::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat,
     MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, mip_byte_len, payload_byte_len,
@@ -9,6 +11,8 @@ const MAGIC: &[u8; 4] = b"NIMG";
 const VERSION: u16 = 2;
 const HEADER_BYTES: usize = 24;
 const MIP_ENTRY_BYTES: usize = 16;
+const MAX_NIMG_LZ4_BYTES: usize = MAX_NPAK_LZ4_BYTES;
+const MAX_NIMG_ZSTD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Selects container compression independently of the image's GPU pixel format.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +116,17 @@ impl<'a> CookedImageHeader<'a> {
             .map(|(level, entry)| self.describe_mip(level as u32, entry))
     }
 
+    /// Selects the outer NPAK compression hint from the mip directory without decoding pixels.
+    /// Returns `None` when any mip is compressed and `Auto` when every mip is stored raw.
+    #[must_use]
+    pub fn recommended_product_compression(&self) -> ProductCompression {
+        if self.mips().any(CookedImageMip::is_compressed) {
+            ProductCompression::None
+        } else {
+            ProductCompression::Auto
+        }
+    }
+
     /// Decodes just this level using the already-validated directory.
     pub fn decode_mip(&self, level: u32) -> Result<Vec<u8>, CookedImageError> {
         let mip = self
@@ -185,8 +200,8 @@ impl ImageAsset {
     }
 
     /// Encodes the 24-byte NIMG v2 header, 16-byte directory rows, and contiguous mip data.
-    /// The codec is applied independently, and a level is stored raw when compression cannot
-    /// shrink it. All integer fields are little-endian.
+    /// The codec is applied independently. A level is stored raw when compression cannot
+    /// shrink it within the codec's size limits. All integer fields are little-endian.
     pub fn encode_cooked_with(
         &self,
         options: NimgEncodeOptions,
@@ -291,6 +306,15 @@ impl ImageAsset {
             if payload_codec == NimgPayloadCodec::Raw && stored_len != uncompressed_len {
                 return Err(invalid("raw payload codec requires raw mip bytes"));
             }
+            if payload_codec == NimgPayloadCodec::Lz4 && stored_len < uncompressed_len {
+                // Bound length accumulation in lz4_flex's 32-bit checked decoder.
+                if stored_len as usize > MAX_NIMG_LZ4_BYTES {
+                    return Err(invalid("stored LZ4 length exceeds the block limit"));
+                }
+                if u64::from(uncompressed_len) > u64::from(stored_len) * 255 {
+                    return Err(invalid("decoded length exceeds the LZ4 expansion limit"));
+                }
+            }
             if offset != end {
                 return Err(invalid("noncontiguous mip data offset"));
             }
@@ -374,11 +398,13 @@ impl NimgPayloadCodec {
                 scratch.len()
             }
         };
-        Ok(if len < input.len() {
-            &scratch[..len]
-        } else {
-            input
-        })
+        Ok(
+            if len < input.len() && (self != Self::Lz4 || len <= MAX_NIMG_LZ4_BYTES) {
+                &scratch[..len]
+            } else {
+                input
+            },
+        )
     }
 }
 
@@ -439,6 +465,7 @@ fn validate_extent(extent: ImageExtent) -> Result<(), CookedImageError> {
 #[cfg(not(target_family = "wasm"))]
 fn encode_zstd(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut compressor = zstd::bulk::Compressor::new(3)?;
+    compressor.window_log(MAX_NIMG_ZSTD_WINDOW_BYTES.ilog2())?;
     compressor.include_checksum(true)?;
     compressor.compress(input)
 }
@@ -477,7 +504,10 @@ fn decode_portable_zstd(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> 
     let window = zstd_frame_window(encoded, output.len())?;
     let mut decoder =
         StreamingDecoder::new_with_max_window_size(encoded, window).map_err(io::Error::other)?;
-    decoder.read_exact(output)?;
+    // Drain output in chunks so the portable decoder keeps a bounded history buffer.
+    for chunk in output.chunks_mut(64 * 1024) {
+        decoder.read_exact(chunk)?;
+    }
     if decoder.read(&mut [0])? != 0 {
         return Err(invalid_zstd("Zstd output exceeds the mip size"));
     }
@@ -538,6 +568,9 @@ fn zstd_frame_window(encoded: &[u8], expected: usize) -> io::Result<u64> {
         }
     }
     let window = window.unwrap_or(expected as u64);
+    if window > MAX_NIMG_ZSTD_WINDOW_BYTES {
+        return Err(invalid_zstd("Zstd window exceeds the NIMG 8 MiB limit"));
+    }
     // The portable writer uses a 128 KiB window even for shorter levels.
     if window > expected.max(128 * 1024) as u64 {
         return Err(invalid_zstd("Zstd window exceeds the mip limit"));
@@ -552,6 +585,89 @@ fn invalid_zstd(message: &'static str) -> io::Error {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_lz4_directory_lengths_outside_the_decoder_limits() {
+        let mut bytes = [0; HEADER_BYTES + MIP_ENTRY_BYTES];
+        bytes[..4].copy_from_slice(MAGIC);
+        bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[6] = ImageFormat::Rgba8.tag();
+        bytes[7] = ImageColorSpace::Linear.tag();
+        bytes[10] = NimgPayloadCodec::Lz4 as u8;
+        bytes[12..16].copy_from_slice(&2048u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&2048u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let decoded_len = 2048u32 * 2048 * 4;
+        bytes[HEADER_BYTES + 12..].copy_from_slice(&decoded_len.to_le_bytes());
+        for (stored_len, expected) in [
+            (
+                MAX_NIMG_LZ4_BYTES as u32 + 1,
+                "stored LZ4 length exceeds the block limit",
+            ),
+            (
+                decoded_len.div_ceil(255) - 1,
+                "decoded length exceeds the LZ4 expansion limit",
+            ),
+        ] {
+            bytes[HEADER_BYTES + 8..HEADER_BYTES + 12].copy_from_slice(&stored_len.to_le_bytes());
+            assert!(matches!(
+                ImageAsset::inspect_cooked(&bytes),
+                Err(CookedImageError::InvalidMip { level: 0, reason }) if reason == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn stores_a_mip_raw_when_its_lz4_block_would_exceed_the_limit() {
+        let mut pixels = vec![0; 16 * 1024 * 1024];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut pixels[..MAX_NIMG_LZ4_BYTES]);
+        let compressed_len = lz4_flex::block::compress(&pixels).len();
+        assert!(compressed_len > MAX_NIMG_LZ4_BYTES && compressed_len < pixels.len());
+        let image = ImageAsset::new(
+            ImageExtent::new(2048, 2048),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let bytes = image
+            .encode_cooked_with(NimgEncodeOptions {
+                compression: NimgCompression::Lz4,
+                ..NimgEncodeOptions::default()
+            })
+            .unwrap();
+        let header = ImageAsset::inspect_cooked(&bytes).unwrap();
+        assert_eq!(header.payload_codec(), NimgPayloadCodec::Lz4);
+        let mip = header.mip(0).unwrap();
+        assert!(!mip.is_compressed());
+        assert_eq!(mip.bytes, image.pixels());
+    }
+
+    #[test]
+    fn large_zstd_mips_keep_the_encoder_window_within_the_budget() {
+        let pixels = vec![31; 16 * 1024 * 1024];
+        let native = encode_zstd(&pixels).unwrap();
+        let portable = encode_portable_zstd(&pixels);
+        let mut decoded = vec![0; pixels.len()];
+        for frame in [&native, &portable] {
+            assert!(frame.len() < pixels.len());
+            assert!(zstd_frame_window(frame, pixels.len()).unwrap() <= MAX_NIMG_ZSTD_WINDOW_BYTES);
+            assert_eq!(
+                decode_portable_zstd(frame, &mut decoded).unwrap(),
+                pixels.len()
+            );
+            assert_eq!(decoded, pixels);
+        }
+        let oversized_window = b"\x28\xb5\x2f\xfd\x80\x70\x00\x00\x00\x01";
+        assert_eq!(
+            decode_portable_zstd(oversized_window, &mut decoded)
+                .unwrap_err()
+                .to_string(),
+            "Zstd window exceeds the NIMG 8 MiB limit"
+        );
+    }
 
     #[test]
     fn native_and_portable_zstd_frames_interoperate() {

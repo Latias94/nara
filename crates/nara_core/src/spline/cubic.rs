@@ -2,30 +2,63 @@ use glam::DVec3;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Cubic {
-    pub(super) points: [DVec3; 4],
+    pub(super) start: DVec3,
+    pub(super) end: DVec3,
+    // Bézier control-edge deltas preserve the endpoint derivatives at any world position.
+    edges: [DVec3; 3],
 }
 
 impl Cubic {
-    pub(super) const fn new(points: [DVec3; 4]) -> Self {
-        Self { points }
+    pub(super) fn bezier([start, outgoing, incoming, end]: [DVec3; 4]) -> Self {
+        Self {
+            start,
+            end,
+            edges: [outgoing - start, incoming - outgoing, end - incoming],
+        }
+    }
+
+    pub(super) fn hermite(
+        start: DVec3,
+        end: DVec3,
+        start_velocity: DVec3,
+        end_velocity: DVec3,
+    ) -> Self {
+        let first = start_velocity / 3.0;
+        let last = end_velocity / 3.0;
+        Self {
+            start,
+            end,
+            edges: [first, (end - start) - (first + last), last],
+        }
     }
 
     pub(super) fn position(self, t: f64) -> DVec3 {
-        self.split(t).0.points[3]
+        // Evaluate the displacement in local coordinates before adding the nearer endpoint.
+        let s = 1.0 - t;
+        let chord = self.end - self.start;
+        let [first, _, last] = self.edges;
+        let handles = (s * first - t * last) * (3.0 * s * t);
+        if t <= 0.5 {
+            self.start + (chord * (t * t * (1.0 + 2.0 * s)) + handles)
+        } else {
+            self.end + (handles - chord * (s * s * (1.0 + 2.0 * t)))
+        }
     }
 
-    fn differences(self) -> [DVec3; 3] {
-        let [a, b, c, d] = self.points;
-        [b - a, c - b, d - c]
+    pub(super) fn chord(self, start: f64, end: f64) -> DVec3 {
+        // Simpson's rule integrates the quadratic velocity exactly in local coordinates.
+        let middle = start.midpoint(end);
+        (self.velocity(start) + 4.0 * self.velocity(middle) + self.velocity(end))
+            * ((end - start) / 6.0)
     }
 
     pub(super) fn velocity(self, t: f64) -> DVec3 {
-        let [a, b, c] = self.differences();
+        let [a, b, c] = self.edges;
         3.0 * a.lerp(b, t).lerp(b.lerp(c, t), t)
     }
 
     pub(super) fn acceleration(self, t: f64) -> DVec3 {
-        let [a, b, c] = self.differences();
+        let [a, b, c] = self.edges;
         6.0 * (b - a).lerp(c - b, t)
     }
 
@@ -40,7 +73,7 @@ impl Cubic {
             self.acceleration(t)
         };
         second.try_normalize().unwrap_or_else(|| {
-            let [a, b, c] = self.differences();
+            let [a, b, c] = self.edges;
             (c - 2.0 * b + a)
                 .try_normalize()
                 .or_else(|| [a, b, c].into_iter().find_map(DVec3::try_normalize))
@@ -50,38 +83,50 @@ impl Cubic {
 
     pub(super) fn fits_f32(self, segment_count: f64) -> bool {
         let fits = |point: DVec3| point.abs().max_element() <= f64::from(f32::MAX);
-        let [a, b, c] = self.differences();
-        self.points.into_iter().all(fits)
-            && [a, b, c]
+        let [a, b, c] = self.edges;
+        let velocity_scale = 3.0 * segment_count;
+        self.control_points().into_iter().all(fits)
+            && self.edges.into_iter().all(|v| fits(v * velocity_scale))
+            && [a, c]
                 .into_iter()
-                .all(|v| fits(v * (3.0 * segment_count)))
+                .all(|v| v == DVec3::ZERO || (v * velocity_scale).as_vec3() != glam::Vec3::ZERO)
             && [b - a, c - b]
                 .into_iter()
                 .all(|a| fits(a * (6.0 * segment_count * segment_count)))
     }
 
     pub(super) fn is_constant(self) -> bool {
-        self.points[1..]
-            .iter()
-            .all(|point| *point == self.points[0])
+        self.edges == [DVec3::ZERO; 3]
     }
 
     pub(super) fn split(self, t: f64) -> (Self, Self) {
-        let [a, b, c, d] = self.points;
+        let [a, b, c] = self.edges;
         let ab = a.lerp(b, t);
         let bc = b.lerp(c, t);
-        let cd = c.lerp(d, t);
-        let abc = ab.lerp(bc, t);
-        let bcd = bc.lerp(cd, t);
-        let middle = abc.lerp(bcd, t);
+        let center_edge = ab.lerp(bc, t);
+        let middle = self.position(t);
+        let s = 1.0 - t;
         (
-            Self::new([a, ab, abc, middle]),
-            Self::new([middle, bcd, cd, d]),
+            Self {
+                start: self.start,
+                end: middle,
+                edges: [a * t, ab * t, center_edge * t],
+            },
+            Self {
+                start: middle,
+                end: self.end,
+                edges: [center_edge * s, bc * s, c * s],
+            },
         )
     }
 
+    fn control_points(self) -> [DVec3; 4] {
+        let [a, _, c] = self.edges;
+        [self.start, self.start + a, self.end - c, self.end]
+    }
+
     pub(super) fn hull_bounds(self) -> (DVec3, DVec3) {
-        let [a, b, c, d] = self.points;
+        let [a, b, c, d] = self.control_points();
         (a.min(b).min(c).min(d), a.max(b).max(c).max(d))
     }
 
@@ -98,11 +143,10 @@ impl Cubic {
     /// The distance to a finite chord is convex, so its maximum over the control hull
     /// is attained at a control point. A coincident chord uses the common endpoint.
     pub(super) fn chord_error_squared(self) -> f64 {
-        let [a, b, c, d] = self.points;
-        let chord = d - a;
+        let [first, _, last] = self.edges;
+        let chord = self.end - self.start;
         let length_squared = chord.length_squared();
-        let error = |point: DVec3| {
-            let relative = point - a;
+        let error = |relative: DVec3| {
             if length_squared == 0.0 {
                 relative.length_squared()
             } else {
@@ -110,14 +154,17 @@ impl Cubic {
                 (relative - chord * t).length_squared()
             }
         };
-        error(b).max(error(c))
+        error(first).max(error(chord - last))
     }
 
     /// Sign changes in the degree-five Bernstein coefficients of the squared-distance
     /// derivative bound the number of stationary points in the interior of the span.
     pub(super) fn distance_derivative_variations(self, query: DVec3) -> usize {
-        let [p, q, r, s] = self.points.map(|point| point - query);
-        let [a, b, c] = self.differences();
+        let p = self.start - query;
+        let s = self.end - query;
+        let [a, b, c] = self.edges;
+        let q = p + a;
+        let r = s - c;
         // Multiply the cubic position and quadratic velocity bases. Binomial denominators
         // and the common derivative scale are positive, so they do not affect the signs.
         let coefficients = [
@@ -141,7 +188,7 @@ impl Cubic {
     pub(super) fn speed_extrema(self) -> [f64; 3] {
         // If v = at² + bt + c, the slope of squared speed is proportional to v · v′.
         // Its cubic has up to two turning points, which bracket every speed extremum.
-        let [c, middle, last] = self.differences();
+        let [c, middle, last] = self.edges;
         let a = c - 2.0 * middle + last;
         let b = 2.0 * (middle - c);
         let turning_points = quadratic_roots(

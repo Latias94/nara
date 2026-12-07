@@ -159,6 +159,81 @@ fn catmull_rom_kinds_match_the_nonuniform_reference_curve() {
 }
 
 #[test]
+fn centripetal_spline_preserves_tangents_at_a_high_contrast_knot() {
+    let small = Vec2::new(1.0, 1.0e-18);
+    let spline = Spline2d::catmull_rom(
+        [small, Vec2::X, Vec2::ZERO],
+        CatmullRomKind::Centripetal,
+        false,
+    )
+    .unwrap();
+    let before = spline.sample_tangent(0.5_f32.next_down());
+    let at = spline.sample_tangent(0.5);
+    assert!(before.dot(at) > 0.99999, "{before:?} and {at:?}");
+    near(at.distance(Vec2::splat(-1.0).normalize()), 0.0, 1.0e-6);
+
+    assert!(matches!(
+        Spline2d::catmull_rom(
+            [Vec2::ZERO, Vec2::X, small],
+            CatmullRomKind::Centripetal,
+            false,
+        ),
+        Err(SplineError::OutOfRange)
+    ));
+}
+
+#[test]
+fn arc_length_rejects_a_segment_too_short_to_advance_the_total() {
+    // Adding one unit is lost in f64 at 1e17 and only in f32 at 1e8.
+    for span in [1.0e17, 1.0e8] {
+        let knots = [Vec2::new(-span, 0.0), Vec2::ZERO, Vec2::X].map(|position| BezierKnot2d {
+            position,
+            handle_in: position,
+            handle_out: position,
+        });
+        assert!(matches!(
+            Spline2d::bezier(knots, false),
+            Err(SplineError::OutOfRange)
+        ));
+    }
+}
+
+#[test]
+fn distance_frame_keeps_the_incoming_tangent_when_t_rounds_to_the_corner() {
+    let corner = Vec2::new(3.0, 0.0);
+    let end = corner + 3.0 * Vec2::Y;
+    let spline = Spline2d::bezier(
+        [
+            BezierKnot2d {
+                position: Vec2::ZERO,
+                handle_in: Vec2::ZERO,
+                handle_out: Vec2::ZERO,
+            },
+            BezierKnot2d {
+                position: corner,
+                handle_in: Vec2::ZERO,
+                handle_out: corner + Vec2::Y,
+            },
+            BezierKnot2d {
+                position: end,
+                handle_in: end - Vec2::Y,
+                handle_out: end,
+            },
+        ],
+        false,
+    )
+    .unwrap();
+    let distance = 3.0_f32.next_down();
+    let frame = spline.sample_at_distance_frame(distance);
+    assert_eq!(frame.t, 0.5);
+    assert_eq!(frame.distance, distance);
+    assert_eq!(frame.position, Vec2::new(distance, 0.0));
+    assert_eq!(frame.tangent, Vec2::X);
+    assert_eq!(frame.normal, Vec2::Y);
+    assert_eq!(spline.sample_at_distance_frame(3.0).tangent, Vec2::Y);
+}
+
+#[test]
 fn circle_approximation_matches_analytic_length_curvature_and_uniform_chords() {
     let radius = 3.0;
     let spline = circle(radius);
@@ -308,6 +383,26 @@ fn parallel_transport_stays_smooth_across_an_inflection_and_up_hint_seeds_the_no
 }
 
 #[test]
+fn parallel_transport_stays_continuous_across_a_nearly_returning_chord() {
+    let eps = 1.0e-14;
+    let spline = cubic_3d([
+        Vec3::ZERO,
+        Vec3::new(-1.0 / 16.0, 0.0, eps),
+        Vec3::new(7.0 / 8.0, -1.0, 2.0 * eps),
+        Vec3::new(45.0 / 16.0, 45.0, 3.0 * eps),
+    ])
+    .with_up_hint(Vec3::Z)
+    .unwrap();
+    let t = 1.0_f32 / 16.0;
+    let before = spline.sample_frame(t.next_down());
+    let at = spline.sample_frame(t);
+    assert_frame(before);
+    assert_frame(at);
+    assert!(before.tangent.dot(at.tangent) > 0.99999);
+    assert!(before.normal.dot(at.normal) > 0.95, "{before:?} and {at:?}");
+}
+
+#[test]
 fn closed_nonplanar_frames_distribute_twist_and_match_at_the_seam() {
     let points = std::array::from_fn::<_, 19, _>(|i| {
         let t = TAU * i as f32 / 19.0;
@@ -424,6 +519,23 @@ fn closest_points_match_or_improve_a_dense_scan_and_report_arc_length() {
             0.0,
             2.0e-6,
         );
+    }
+}
+
+#[test]
+fn closest_points_resolve_small_offsets_from_distant_queries() {
+    let planar =
+        Spline2d::catmull_rom([Vec2::ZERO, Vec2::X], CatmullRomKind::default(), false).unwrap();
+    let spatial =
+        Spline3d::catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false).unwrap();
+    for x in [1.0, 0.37] {
+        let query = Vec2::new(x, 1.0e8);
+        let nearest = planar.closest_point(query);
+        let nearest3d = spatial.closest_point(query.extend(0.0));
+        near(nearest.t, x, 1.0e-7);
+        near(nearest3d.t, x, 1.0e-7);
+        assert_eq!(nearest.distance_squared, 1.0e16);
+        assert_eq!(nearest3d.distance_squared, 1.0e16);
     }
 }
 
