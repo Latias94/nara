@@ -12,8 +12,11 @@ use nara_scene::spatial::Frustum;
 use crate::{CameraShading3d, Material3d};
 
 use super::{
+    gpu_driven::CullLimits,
     local_shadows::LocalShadows,
     material::Alpha,
+    mesh::index_ranges,
+    mesh_pool::MeshPool,
     pipeline::FrameMaterial,
     scene::{Camera, Scene},
     shadows::{Cascades, casts_shadow},
@@ -36,6 +39,12 @@ impl DrawLayer {
     }
 }
 
+pub(super) struct CullAdmission<'a> {
+    pub(super) limits: CullLimits,
+    pub(super) pool: &'a mut MeshPool,
+    pub(super) frame: u64,
+}
+
 #[derive(Default)]
 pub(super) struct ViewDraws {
     views: HashMap<RenderViewId, usize>,
@@ -47,14 +56,24 @@ pub(super) struct ViewDraws {
 }
 
 impl ViewDraws {
-    pub(super) fn prepare(&mut self, scene: &Scene, frame: &RenderFramePacket) {
+    pub(super) fn prepare(
+        &mut self,
+        scene: &Scene,
+        frame: &RenderFramePacket,
+        culling: Option<CullAdmission<'_>>,
+    ) {
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
-        self.capacity_error = self.capture(scene, frame).err();
+        self.capacity_error = self.capture(scene, frame, culling).err();
     }
 
-    fn capture(&mut self, scene: &Scene, frame: &RenderFramePacket) -> Result<(), &'static str> {
+    fn capture(
+        &mut self,
+        scene: &Scene,
+        frame: &RenderFramePacket,
+        mut culling: Option<CullAdmission<'_>>,
+    ) -> Result<(), &'static str> {
         if let Some(error) = scene.instances.capacity_error {
             return Err(error);
         }
@@ -83,8 +102,10 @@ impl ViewDraws {
                     outlines: Vec::new(),
                     scene_color_opaque: 0,
                     transparent: 0,
+                    indirect_arguments: 0,
                     uses_scene_color: false,
                     has_pbr: false,
+                    has_visible_pbr: false,
                     has_unlit: false,
                     cascades: OnceCell::new(),
                     local_shadows: OnceCell::new(),
@@ -107,6 +128,7 @@ impl ViewDraws {
                     camera,
                     frustum,
                     layers,
+                    culling.as_mut(),
                 ),
                 shading == CameraShading3d::Wireframe,
                 &mut self.instances,
@@ -116,20 +138,23 @@ impl ViewDraws {
             if scene.has_outlines && index >= scene.first_outline_view {
                 outline_batches(
                     scene,
+                    &frustum,
                     &batches.batches,
                     &self.instances,
                     &mut batches.outlines,
                 )?;
             }
-            batches.partition_layers();
+            batches.partition_layers(scene);
             batches.uses_scene_color = false;
             batches.has_pbr = false;
             batches.has_unlit = false;
-            for &(index, _, _) in &self.scratch.visible {
+            batches.has_visible_pbr = false;
+            for &(index, _, _, _, in_frustum) in &self.scratch.visible {
                 let route = scene.instances.draws[index].route;
                 batches.uses_scene_color |= route.scene_color;
                 batches.has_unlit |= route.unlit;
                 batches.has_pbr |= route.pbr;
+                batches.has_visible_pbr |= route.pbr && in_frustum;
             }
             self.views
                 .try_reserve(1)
@@ -182,13 +207,24 @@ impl ViewDraws {
                 .visible
                 .try_reserve(indices.len())
                 .map_err(|_| "3D visible draws")?;
-            self.scratch.visible.extend(indices.iter().map(|&index| {
-                let index = index as usize;
-                let draw = &scene.instances.draws[index];
-                let material = scene.instances.materials.get(draw.material);
-                let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
-                (index, layer, view.camera.distance(draw.center))
-            }));
+            for batch in &view.batches {
+                let slots =
+                    &self.instances[batch.instances.start as usize..batch.instances.end as usize];
+                self.scratch.visible.extend(slots.iter().map(|&index| {
+                    let index = index as usize;
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
+                    (
+                        index,
+                        layer,
+                        view.camera.distance(draw.center),
+                        batch.indirect.is_some(),
+                        draw.bounds
+                            .is_none_or(|bounds| view.frustum.intersects_aabb(bounds)),
+                    )
+                }));
+            }
             self.scratch.append_visible(
                 scene,
                 &select,
@@ -198,9 +234,15 @@ impl ViewDraws {
             )?;
             if !view.outlines.is_empty() {
                 view.outlines.clear();
-                outline_batches(scene, &view.batches, &self.instances, &mut view.outlines)?;
+                outline_batches(
+                    scene,
+                    &view.frustum,
+                    &view.batches,
+                    &self.instances,
+                    &mut view.outlines,
+                )?;
             }
-            view.partition_layers();
+            view.partition_layers(scene);
         }
         Ok(())
     }
@@ -259,24 +301,58 @@ pub(super) struct ViewBatches {
     pub(super) has_decal_exclusions: bool,
     pub(super) uses_scene_color: bool,
     pub(super) has_pbr: bool,
+    has_visible_pbr: bool,
     pub(super) has_unlit: bool,
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
     scene_color_opaque: usize,
     transparent: usize,
+    pub(super) indirect_arguments: u32,
     cascades: OnceCell<Option<Cascades>>,
     local_shadows: OnceCell<Option<LocalShadows>>,
     shadow_casters: bool,
 }
 
 impl ViewBatches {
-    fn partition_layers(&mut self) {
+    fn partition_layers(&mut self, scene: &Scene) {
         self.scene_color_opaque = self
             .batches
             .partition_point(|batch| batch.layer == DrawLayer::Opaque);
         self.transparent = self
             .batches
             .partition_point(|batch| batch.layer != DrawLayer::Transparent);
+        self.indirect_arguments = 0;
+        let mut instances = 0;
+        for batch in &mut self.batches[..self.scene_color_opaque] {
+            if let Some(indirect) = &mut batch.indirect {
+                *indirect = IndirectBatch {
+                    argument: self.indirect_arguments,
+                    instance_base: instances,
+                };
+                let mesh = &scene.instances.draws[batch.draw].mesh.0;
+                self.indirect_arguments += index_ranges(mesh).count() as u32;
+                instances += batch.instances.end - batch.instances.start;
+            }
+        }
+    }
+
+    pub(super) fn direct_draws(&self, scene: &Scene) -> usize {
+        self.batches
+            .iter()
+            .filter(|batch| batch.indirect.is_none())
+            .map(|batch| {
+                let mesh = &scene.instances.draws[batch.draw].mesh.0;
+                if mesh.indices().is_empty() {
+                    0
+                } else if self.shading == CameraShading3d::Wireframe
+                    && mesh.topology() == nara_asset::model::MeshTopology::TriangleList
+                {
+                    1
+                } else {
+                    index_ranges(mesh).count()
+                }
+            })
+            .sum()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -284,7 +360,7 @@ impl ViewBatches {
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.shading == CameraShading3d::Lit && self.has_pbr
+        self.shading == CameraShading3d::Lit && self.has_visible_pbr
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
@@ -353,11 +429,20 @@ impl ViewBatches {
 pub(super) struct DrawBatch {
     pub(super) draw: usize,
     pub(super) instances: Range<u32>,
+    /// Offsets of this batch’s submesh commands and compacted instance stream.
+    pub(super) indirect: Option<IndirectBatch>,
     layer: DrawLayer,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct IndirectBatch {
+    pub(super) argument: u32,
+    pub(super) instance_base: u32,
 }
 
 fn outline_batches(
     scene: &Scene,
+    frustum: &Frustum,
     batches: &[DrawBatch],
     instances: &[u32],
     outlines: &mut Vec<DrawBatch>,
@@ -365,7 +450,13 @@ fn outline_batches(
     for batch in batches {
         let mut start = batch.instances.start;
         let indices = &instances[start as usize..batch.instances.end as usize];
-        let outlined = |index: u32| scene.outline(index as usize);
+        let outlined = |index: u32| {
+            let draw = &scene.instances.draws[index as usize];
+            scene.outline(index as usize).filter(|_| {
+                draw.bounds
+                    .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+            })
+        };
         for run in indices.chunk_by(|&first, &second| outlined(first) == outlined(second)) {
             let end = start + run.len() as u32;
             if outlined(run[0]).is_some() {
@@ -373,6 +464,7 @@ fn outline_batches(
                 outlines.push(DrawBatch {
                     draw: run[0] as usize,
                     instances: start..end,
+                    indirect: None,
                     layer: batch.layer,
                 });
             }
@@ -391,11 +483,12 @@ struct BatchKey {
     double_sided: bool,
     reflected: bool,
     dithered: bool,
+    indirect: bool,
 }
 
 #[derive(Default)]
 struct BatchScratch {
-    visible: Vec<(usize, DrawLayer, f32)>,
+    visible: Vec<(usize, DrawLayer, f32, bool, bool)>,
     groups: HashMap<BatchKey, usize>,
     members: Vec<(usize, u32)>,
 }
@@ -404,12 +497,13 @@ impl BatchScratch {
     fn append_view(
         &mut self,
         scene: &Scene,
-        (target, view, camera, frustum, layers): (
+        (target, view, camera, frustum, layers, culling): (
             RenderTarget,
             RenderViewId,
             Camera,
             Frustum,
             RenderLayers,
+            Option<&mut CullAdmission<'_>>,
         ),
         wireframe: bool,
         draw_indices: &mut Vec<u32>,
@@ -418,26 +512,55 @@ impl BatchScratch {
         self.visible.clear();
         let mut shadow_casters = false;
         let mut decal_exclusions = false;
+        let mut culling = culling;
+        let mut remaining = culling
+            .as_ref()
+            .map_or(0, |admission| admission.limits.arguments);
         for (index, draw) in scene.instances.draws.iter().enumerate() {
             if !layers.intersects(draw.layers) {
                 continue;
             }
             shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
-            if !scene.instances.shows(target, view, draw)
-                || draw
-                    .bounds
-                    .is_some_and(|bounds| !frustum.intersects_aabb(bounds))
-            {
+            if !scene.instances.shows(target, view, draw) {
+                continue;
+            }
+            let material = scene.instances.materials.get(draw.material);
+            let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
+            let mesh = &draw.mesh.0;
+            let indirect = remaining != 0
+                && !wireframe
+                && layer == DrawLayer::Opaque
+                && material.custom.is_none()
+                // Frame-image reads must be proven visible while planning target dependencies.
+                && material.images.render_image.is_none()
+                && draw.bounds.is_some()
+                && index_ranges(mesh).count() <= remaining;
+            let indirect = if indirect && let Some(admission) = &mut culling {
+                admission
+                    .pool
+                    .admit(&draw.mesh, admission.limits.pool, admission.frame)?
+            } else {
+                false
+            };
+            let in_frustum = draw
+                .bounds
+                .is_none_or(|bounds| frustum.intersects_aabb(bounds));
+            if indirect {
+                remaining -= index_ranges(mesh).count();
+            } else if !in_frustum {
                 continue;
             }
             self.visible
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
-            let material = scene.instances.materials.get(draw.material);
-            let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
-            decal_exclusions |= layer == DrawLayer::Opaque && draw.no_decal_receiver;
-            self.visible
-                .push((index, layer, camera.distance(draw.center)));
+            decal_exclusions |= in_frustum && layer == DrawLayer::Opaque && draw.no_decal_receiver;
+            self.visible.push((
+                index,
+                layer,
+                camera.distance(draw.center),
+                indirect,
+                in_frustum,
+            ));
         }
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D draw instances")?;
         self.append_visible(
@@ -459,9 +582,11 @@ impl BatchScratch {
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(), &'static str> {
         self.visible.sort_unstable_by(
-            |&(first, first_layer, first_distance), &(second, second_layer, second_distance)| {
+            |&(first, first_layer, first_distance, _, first_visible),
+             &(second, second_layer, second_distance, _, second_visible)| {
                 first_layer
                     .cmp(&second_layer)
+                    .then_with(|| second_visible.cmp(&first_visible))
                     .then_with(|| {
                         if first_layer == DrawLayer::Transparent {
                             second_distance.total_cmp(&first_distance)
@@ -477,7 +602,7 @@ impl BatchScratch {
             },
         );
         append_batches(
-            self.visible.iter().map(|&(index, layer, _)| {
+            self.visible.iter().map(|&(index, layer, _, indirect, _)| {
                 let draw = &scene.instances.draws[index];
                 let material = scene.instances.materials.get(draw.material);
                 let key = (layer != DrawLayer::Transparent
@@ -493,6 +618,7 @@ impl BatchScratch {
                     double_sided: draw.double_sided,
                     reflected: draw.reflected,
                     dithered: draw.dithered,
+                    indirect,
                 });
                 (index, layer, key)
             }),
@@ -527,6 +653,7 @@ fn append_batches(
         draw_indices.resize(end as usize, 0);
     }
     for (draw, layer, key) in visible {
+        let indirect = key.as_ref().is_some_and(|key| key.indirect);
         let next = batches.len();
         let index = if let Some(key) = key {
             groups.try_reserve(1).map_err(|_| CAPACITY)?;
@@ -539,6 +666,7 @@ fn append_batches(
             batches.push(DrawBatch {
                 draw,
                 instances: 0..0,
+                indirect: indirect.then(IndirectBatch::default),
                 layer,
             });
         }
@@ -590,6 +718,7 @@ mod tests {
                 double_sided: false,
                 reflected: false,
                 dithered: false,
+                indirect: false,
             })
         };
         let mut allocation = None;
@@ -668,7 +797,7 @@ mod tests {
         assert_eq!(scene.instances.draws.len(), 2);
         let mut draws = ViewDraws::default();
         for _ in 0..2 {
-            draws.prepare(&scene, &frame);
+            draws.prepare(&scene, &frame, None);
             assert_eq!(draws.instances.len(), 1);
             let selections = Cell::new(0);
             draws.select_materials(&scene, |entity, material| {
@@ -750,7 +879,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
         let mut draws = ViewDraws::default();
-        draws.prepare(&scene, &frame);
+        draws.prepare(&scene, &frame, None);
         for (id, entities) in expected {
             let view = draws.view(id).unwrap();
             let drawn: Vec<_> = view

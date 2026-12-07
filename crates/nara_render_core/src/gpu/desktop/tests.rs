@@ -394,17 +394,81 @@ fn maintenance_without_a_native_surface_cannot_publish_a_frame() {
 }
 
 #[test]
-fn surface_retry_waits_through_earlier_callbacks_and_new_frames() {
+fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
+    use crate::gpu::{GpuEpoch, surface::transient_occlusion};
+    use nara_window::backend::WindowHandleProvider;
+    use std::sync::atomic::AtomicBool;
+
+    struct FakeWindow;
+    impl wgpu::rwh::HasWindowHandle for FakeWindow {
+        fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+    impl wgpu::rwh::HasDisplayHandle for FakeWindow {
+        fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+            Err(wgpu::rwh::HandleError::NotSupported)
+        }
+    }
+
     let now = Instant::now();
-    let retry_at = now + SURFACE_RETRY_INTERVAL;
-    let slot = SurfaceSlot {
-        retry_at: Some(retry_at),
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert_with_resolution(
+            id,
+            WindowHandleProvider::new(Arc::new(FakeWindow)),
+            WindowResolution::new(64, 64),
+        )
+        .unwrap();
+    let (_owner, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let stamp = lease.ready().unwrap().stamp;
+    let presentation = WindowPresentationStamp {
+        surface: stamp,
+        gpu_epoch: GpuEpoch::next().unwrap().nonzero(),
+        frame_index: 1,
+        external_texture_revision: None,
+    };
+    let available = Arc::new(AtomicBool::new(false));
+    assert!(lease.publish_presented(presentation, &available));
+    assert!(matches!(
+        transient_occlusion(&lease),
+        SurfaceAcquisition::Occluded
+    ));
+    assert_eq!(handles.current_presentation(id), None);
+    assert_eq!(lease.ready().unwrap().stamp, stamp);
+
+    let mut slot = SurfaceSlot {
+        retry: SurfaceRetry::after_attempt(stamp, now),
         ..Default::default()
     };
-    assert!(!slot.is_due(true, now));
-    assert!(!slot.is_due(false, retry_at - Duration::from_millis(1)));
-    assert!(slot.is_due(false, retry_at));
-    assert!(SurfaceSlot::default().is_due(true, now));
+    let deadline = now + SURFACE_RETRY_INTERVAL;
+    assert!(!slot.take_attempt(stamp, true, true, now));
+    assert!(!slot.take_attempt(stamp, true, false, deadline - Duration::from_millis(1)));
+    // A healthy Poll window and a pending RTT continue to produce work before the retry.
+    let sibling = WindowSurfaceStamp {
+        window: WindowId::new(2),
+        ..stamp
+    };
+    let mut healthy = SurfaceSlot::default();
+    for offset in 0..SURFACE_RETRY_INTERVAL.as_millis() as u64 {
+        let tick = now + Duration::from_millis(offset);
+        assert!(healthy.take_attempt(sibling, true, true, tick));
+        assert!(!slot.take_attempt(stamp, true, true, tick));
+    }
+    assert!(healthy.take_attempt(sibling, true, true, deadline));
+    assert!(slot.take_attempt(stamp, true, false, deadline));
+    assert!(lease.publish_presented(presentation, &available));
+    assert!(!slot.take_attempt(stamp, true, false, deadline));
+
+    slot.retry = SurfaceRetry::after_attempt(stamp, now);
+    handles
+        .update_geometry(id, WindowResolution::new(96, 64))
+        .unwrap();
+    let resized = lease.ready().unwrap().stamp;
+    assert!(!slot.take_attempt(resized, false, false, deadline));
+    assert!(slot.retry.is_none());
+    assert!(slot.take_attempt(resized, true, true, deadline));
 }
 
 #[test]
@@ -484,4 +548,54 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
             .overlay_ids()
             .eq([id])
     );
+}
+
+#[test]
+fn wait_redraw_propagates_from_an_image_through_consumers_only() {
+    let image = || {
+        RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(16, 16).unwrap(),
+        )
+        .unwrap()
+    };
+    let (source, intermediate) = (image(), image());
+    let (first, sibling) = (WindowId::PRIMARY, WindowId::new(2));
+    let window = |id| Window {
+        id,
+        resolution: WindowResolution::new(16, 16),
+        ..Default::default()
+    };
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_window(&window(first), true);
+    builder.add_window(&window(sibling), true);
+    let mut targets = RenderImageTargets::default();
+    targets.insert(source);
+    targets.insert(intermediate);
+    targets.add_dependency(RenderTargetDependency {
+        producer: source.image(),
+        consumer: RenderTarget::Image(intermediate.image()),
+    });
+    targets.add_dependency(RenderTargetDependency {
+        producer: intermediate.image(),
+        consumer: RenderTarget::Window(first),
+    });
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    let mut changed = HashSet::from([RenderTarget::Image(source.image())]);
+    propagate_image_redraws(frame.packets(), &mut changed);
+    assert_eq!(
+        changed,
+        HashSet::from([
+            RenderTarget::Image(source.image()),
+            RenderTarget::Image(intermediate.image()),
+            RenderTarget::Window(first),
+        ])
+    );
+    assert!(!changed.contains(&RenderTarget::Window(sibling)));
 }

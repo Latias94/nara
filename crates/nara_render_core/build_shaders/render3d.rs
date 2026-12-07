@@ -80,6 +80,8 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader::stock("IBL_BAKE", "pbr::ibl_bake"),
     BuiltinShader::stock("MSAA_DEPTH", "pbr::msaa"),
+    BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
+    BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader {
         name: "PBR_VFX",

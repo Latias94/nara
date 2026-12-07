@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -6,14 +7,14 @@ use std::{
     },
 };
 
-use nara_asset::RuntimeAssetSource;
+use nara_asset::{Handle, RuntimeAssetSource};
 use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
     ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
-    RenderFrameTarget, RenderImagePacket, RenderPresentationStamp, RenderTargetDependency,
-    ViewDimension, ViewLoadOp, frame::order_target_dependencies,
+    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPresentationStamp, RenderTarget,
+    RenderTargetDependency, ViewDimension, ViewLoadOp, frame::order_target_dependencies,
 };
 
 use super::{
@@ -148,11 +149,10 @@ struct TargetReport {
     packet: RenderFramePacket,
     image_output: bool,
     views: usize,
-    pass_count: usize,
     world_instances: usize,
     draw_calls: usize,
-    #[cfg(feature = "render-diagnostics")]
-    passes: Option<Arc<[crate::graph::PassId]>>,
+    passes: Arc<[crate::graph::PassId]>,
+    shared_outputs: Arc<[&'static str]>,
 }
 
 /// Facts returned after successfully submitting the frame.
@@ -162,6 +162,8 @@ pub struct RenderReport {
     pub submission: wgpu::SubmissionIndex,
     pub work: WgpuNativeWorkStats,
     targets: Vec<TargetReport>,
+    #[cfg(feature = "winit")]
+    pub(super) needs_fresh_extraction: HashSet<RenderTarget>,
 }
 
 impl RenderReport {
@@ -187,7 +189,7 @@ impl RenderReport {
 
     /// Returns the number of graph passes executed for a successfully recorded destination.
     pub fn pass_count(&self, target: RenderFrameTarget) -> usize {
-        self.target(target).map_or(0, |report| report.pass_count)
+        self.target(target).map_or(0, |report| report.passes.len())
     }
 
     /// Returns the world instance count recorded by the passes drawing this destination.
@@ -201,12 +203,23 @@ impl RenderReport {
         self.target(target).map_or(0, |report| report.draw_calls)
     }
 
+    /// Ordered pass IDs from the compiled graph for this submission.
+    pub fn pass_ids(&self, target: RenderFrameTarget) -> &[crate::graph::PassId] {
+        self.target(target).map_or(&[], |report| &report.passes)
+    }
+
+    /// Shared view transients published by the graph for this target.
+    pub fn shared_outputs(&self, target: RenderFrameTarget) -> &[&'static str] {
+        self.target(target)
+            .map_or(&[], |report| &report.shared_outputs)
+    }
+
     #[cfg(feature = "render-diagnostics")]
     pub(super) fn active_passes(
         &self,
         target: RenderFrameTarget,
     ) -> Option<&Arc<[crate::graph::PassId]>> {
-        self.target(target)?.passes.as_ref()
+        Some(&self.target(target)?.passes)
     }
 
     fn target(&self, target: RenderFrameTarget) -> Option<&TargetReport> {
@@ -357,8 +370,10 @@ impl Renderer {
         input: &RenderInput,
         target: RenderTargetView<'_>,
     ) -> Result<RenderReport, WgpuRenderError> {
-        self.validate_extent(input, target.extent)?;
-        Ok(self.submit(world, &[(input, Some(target))], None)?.report)
+        self.validate_attachment(input, target)?;
+        Ok(self
+            .submit(world, &[(input, Some(target))], None, None)?
+            .report)
     }
 
     /// Draws into a leased sRGB image for sampling on the same queue, using caller-prepared overlays.
@@ -375,7 +390,7 @@ impl Renderer {
         };
         self.validate_extent(input, image.extent())?;
         let RenderFrameOutput { report, mut images } =
-            self.submit(world, &[(input, None)], None)?;
+            self.submit(world, &[(input, None)], None, None)?;
         let (_, output) = images
             .pop()
             .ok_or(WgpuRenderError::InvalidTarget("missing rendered image"))?;
@@ -390,7 +405,7 @@ impl Renderer {
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.render_window_batch(world, frame, windows, true)
+        self.render_window_batch(world, frame, windows, None)
     }
 
     #[cfg(feature = "winit")]
@@ -399,8 +414,30 @@ impl Renderer {
         world: &World,
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
+        images: &HashSet<Handle<RenderImage2d>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.render_window_batch(world, frame, windows, false)
+        self.render_window_batch(world, frame, windows, Some(images))
+    }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn redraw_packets(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+    ) -> Result<Option<Vec<RenderFramePacket>>, WgpuRenderError> {
+        let context = self.context.clone();
+        let _owner = context.owner()?;
+        let frames: Vec<_> = frame.packets().iter().collect();
+        self.passes
+            .begin_frame_extraction(&context, world, &frames, true);
+        Ok(self
+            .resolve_frame_image_order(world, frames.iter().copied())?
+            .map(|ordered| {
+                ordered
+                    .into_iter()
+                    .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
+                    .collect()
+            }))
     }
 
     fn render_window_batch(
@@ -408,7 +445,7 @@ impl Renderer {
         world: &World,
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
-        require_all: bool,
+        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         let inputs: Vec<_> = frame
             .packets()
@@ -418,28 +455,41 @@ impl Renderer {
             .collect();
         let mut jobs = Vec::with_capacity(inputs.len());
         for input in &inputs {
-            let (target, extent) = match input.packet.target() {
+            let target = match input.packet.target() {
                 RenderFrameTarget::Window(window) => {
                     let Some(target) = windows
                         .iter()
                         .find(|(id, _)| *id == window.id)
                         .map(|(_, target)| *target)
                     else {
-                        if require_all {
+                        if selected_images.is_none() {
                             return Err(WgpuRenderError::InvalidTarget(
                                 "missing window attachment for frame",
                             ));
                         }
                         continue;
                     };
-                    (Some(target), target.extent)
+                    self.validate_attachment(input, target)?;
+                    Some(target)
                 }
-                RenderFrameTarget::Image(image) => (None, image.extent()),
+                RenderFrameTarget::Image(_) => None,
             };
-            self.validate_extent(input, extent)?;
             jobs.push((input, target));
         }
-        self.submit(world, &jobs, Some(frame))
+        self.submit(world, &jobs, Some(frame), selected_images)
+    }
+
+    fn validate_attachment(
+        &self,
+        input: &RenderInput,
+        target: RenderTargetView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if target.view.texture().sample_count() != 1 {
+            return Err(WgpuRenderError::InvalidTarget(
+                "external render attachments must be single-sampled",
+            ));
+        }
+        self.validate_extent(input, target.extent)
     }
 
     fn validate_extent(
@@ -471,13 +521,8 @@ impl Renderer {
         frame: &RenderInput,
         format: wgpu::TextureFormat,
     ) -> Result<TargetPlan, WgpuRenderError> {
-        let (declaration, hdr) = FrameDeclaration::new(
-            world,
-            frame,
-            self.context.device(),
-            format,
-            &mut self.passes,
-        )?;
+        let (declaration, hdr) =
+            FrameDeclaration::new(world, frame, &self.context, format, &mut self.passes)?;
         if let Some(plan) = self
             .plans
             .iter()
@@ -669,6 +714,7 @@ impl Renderer {
         world: &World,
         jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
         frame: Option<&RenderFrame>,
+        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
         let submission_id = next_presentation_id()?;
@@ -681,8 +727,19 @@ impl Renderer {
             |frame| frame.packets().iter().collect(),
         );
         self.passes
-            .begin_frame_extraction(world, &frames, frame.is_some());
-        let ordered_inputs = self.resolve_frame_images(world, jobs)?;
+            .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
+        let order =
+            self.resolve_frame_image_order(world, jobs.iter().map(|(input, _)| input.packet()))?;
+        let ordered_inputs = order.map(|order| {
+            order
+                .into_iter()
+                .map(|(index, images)| {
+                    let mut input = jobs[index].0.clone();
+                    input.packet = input.packet.with_image_inputs(images);
+                    (index, input)
+                })
+                .collect::<Vec<_>>()
+        });
         let reordered_jobs;
         let jobs = if let Some(inputs) = &ordered_inputs {
             reordered_jobs = inputs
@@ -693,6 +750,19 @@ impl Renderer {
         } else {
             jobs
         };
+        let filtered_jobs;
+        let mut needs_fresh_extraction = HashSet::new();
+        let jobs = if let Some(selected_images) = selected_images {
+            filtered_jobs = retry_jobs(world, jobs, selected_images, &mut needs_fresh_extraction);
+            &filtered_jobs
+        } else {
+            jobs
+        };
+        for (input, target) in jobs {
+            if target.is_none() {
+                self.validate_extent(input, input.packet.target().extent())?;
+            }
+        }
         let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
         if outputs > TextureCache::MAX_ACTIVE {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -781,12 +851,18 @@ impl Renderer {
                 }
                 let mut frame = frame.clone();
                 frame.packet.submission_id = Some(submission_id);
+                frame.packet.presentation_epoch = Some(crate::frame::PresentationEpoch(
+                    Arc::downgrade(context.unavailable_signal()),
+                ));
                 if frame.packet.image_registration.is_none()
                     && let RenderFrameTarget::Image(image) = frame.packet.target()
                 {
                     frame.packet.image_registration = world
                         .get_resource::<crate::RenderImageTargets>()
                         .and_then(|targets| targets.registration(image));
+                }
+                if let Some(registration) = &mut frame.packet.image_registration {
+                    registration.bind_presentation_to_epoch(context.unavailable_signal());
                 }
                 if prepare_overlays {
                     self.passes.prepare(world, frame.packet());
@@ -836,11 +912,10 @@ impl Renderer {
                     views: frame.packet.views().len(),
                     packet: frame.packet,
                     image_output: target.is_none(),
-                    pass_count: plan.frame.graph.passes().len(),
                     world_instances,
                     draw_calls,
-                    #[cfg(feature = "render-diagnostics")]
-                    passes: profile_passes.then(|| Arc::clone(&plan.frame.pass_ids)),
+                    passes: Arc::clone(&plan.frame.pass_ids),
+                    shared_outputs: Arc::clone(&plan.frame.shared_outputs),
                 });
                 Ok(())
             });
@@ -896,6 +971,8 @@ impl Renderer {
                 submission,
                 work,
                 targets,
+                #[cfg(feature = "winit")]
+                needs_fresh_extraction,
             })
         })();
         self.resources.end_frame(
@@ -931,17 +1008,16 @@ impl Renderer {
         Ok(RenderFrameOutput { report, images })
     }
 
-    fn resolve_frame_images(
+    fn resolve_frame_image_order<'a>(
         &mut self,
         world: &World,
-        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
-    ) -> Result<Option<Vec<(usize, RenderInput)>>, WgpuRenderError> {
+        packets: impl Iterator<Item = &'a RenderFramePacket> + Clone,
+    ) -> Result<Option<FrameImageOrder>, WgpuRenderError> {
         let mut reads = Vec::new();
-        for (input, _) in jobs {
-            let frame = input.packet();
+        for frame in packets.clone() {
             let consumer = frame.target().logical_id();
             self.passes
-                .frame_image_reads(world, frame, self.context.device(), |producer| {
+                .frame_image_reads(world, frame, &self.context, |producer| {
                     let dependency = RenderTargetDependency { producer, consumer };
                     if !reads.contains(&dependency) {
                         reads.push(dependency);
@@ -951,21 +1027,62 @@ impl Renderer {
         if reads.is_empty() {
             return Ok(None);
         }
-        let order = order_target_dependencies(
-            jobs.iter().map(|(input, _)| input.packet()),
+        Ok(Some(order_target_dependencies(
+            packets,
             reads.into_iter().map(Ok),
-        )?;
-        Ok(Some(
-            order
-                .into_iter()
-                .map(|(index, images)| {
-                    let mut input = jobs[index].0.clone();
-                    input.packet = input.packet.with_image_inputs(images);
-                    (index, input)
-                })
-                .collect(),
-        ))
+        )?))
     }
+}
+
+type FrameImageOrder = Vec<(usize, Vec<RenderImagePacket>)>;
+
+fn retry_jobs<'a, 'view>(
+    world: &World,
+    jobs: &[(&'a RenderInput, Option<RenderTargetView<'view>>)],
+    selected_images: &HashSet<Handle<RenderImage2d>>,
+    needs_fresh_extraction: &mut HashSet<RenderTarget>,
+) -> Vec<(&'a RenderInput, Option<RenderTargetView<'view>>)> {
+    let registry = world.get_resource::<crate::RenderImageTargets>();
+    let mut live = HashSet::new();
+    let mut ready = Vec::with_capacity(jobs.len());
+    // The inputs are producer-first. Exclude an entire dependency chain as soon as a
+    // captured producer is no longer part of the current registration generation.
+    for &(input, attachment) in jobs {
+        let packet = input.packet();
+        if !packet
+            .image_inputs()
+            .iter()
+            .all(|image| live.contains(image))
+        {
+            needs_fresh_extraction.insert(packet.target().logical_id());
+            continue;
+        }
+        if let RenderFrameTarget::Image(image) = packet.target() {
+            let captured = packet.image_registration();
+            if captured.is_some_and(|registration| !registration.is_live())
+                || registry
+                    .is_some_and(|registry| registry.registration(image).as_ref() != captured)
+            {
+                needs_fresh_extraction.insert(packet.target().logical_id());
+                continue;
+            }
+            live.insert(image.image());
+        }
+        ready.push((input, attachment));
+    }
+    let mut required = selected_images.clone();
+    ready.reverse();
+    ready.retain(|(input, _)| {
+        if let RenderFrameTarget::Image(image) = input.packet.target()
+            && !required.contains(&image.image())
+        {
+            return false;
+        }
+        required.extend(input.packet.image_inputs().iter().copied());
+        true
+    });
+    ready.reverse();
+    ready
 }
 
 fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {

@@ -482,11 +482,22 @@ impl TextureLease {
     }
 
     pub fn texture(&self) -> Option<&wgpu::Texture> {
-        (!self.unavailable.load(Ordering::Acquire) && !self.discarded.load(Ordering::Acquire))
+        self.is_live()
             .then(|| &self.cached.as_ref().expect("texture lease is live").texture)
     }
 
+    fn is_live(&self) -> bool {
+        !self.unavailable.load(Ordering::Acquire) && !self.discarded.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_live_on(&self, context: &GpuContext) -> bool {
+        Arc::ptr_eq(&self.unavailable, context.unavailable_signal()) && self.is_live()
+    }
+
     pub(super) fn weak_residency(&self) -> Weak<()> {
+        if !self.is_live() {
+            return Weak::new();
+        }
         let entry = self.cached.as_ref().expect("texture lease is live");
         Arc::downgrade(entry.residency.get_or_init(|| Arc::new(())))
     }
@@ -506,8 +517,7 @@ impl Drop for TextureLease {
         if let Some(cache) = self.cache.upgrade() {
             let mut idle = cache.lock().unwrap_or_else(|error| error.into_inner());
             idle.active -= 1;
-            if !self.unavailable.load(Ordering::Acquire)
-                && !self.discarded.load(Ordering::Acquire)
+            if self.is_live()
                 && let Some(remaining) = idle
                     .idle_budget_bytes
                     .checked_sub(texture.as_ref().unwrap().estimated_bytes)

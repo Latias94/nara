@@ -116,6 +116,8 @@ pub struct RenderFramePacket {
     pub(crate) submission_id: Option<NonZeroU64>,
     pub(crate) target: RenderFrameTarget,
     pub(crate) image_registration: Option<RenderImageRegistration>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) presentation_epoch: Option<PresentationEpoch>,
     logical_target: RenderTarget,
     adapted_from_window: Option<WindowId>,
     views: Arc<[ExtractedView]>,
@@ -126,6 +128,28 @@ pub struct RenderFramePacket {
     image_input_packets: Arc<[RenderImagePacket]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
+}
+
+/// A presentation lease that expires when its submitting GPU epoch is retired.
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Debug)]
+pub struct PresentationEpoch(pub(crate) std::sync::Weak<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "wgpu")]
+impl PartialEq for PresentationEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl PresentationEpoch {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|signal| !signal.load(Ordering::Acquire))
+    }
 }
 
 impl RenderFramePacket {
@@ -167,6 +191,13 @@ impl RenderFramePacket {
     #[must_use]
     pub const fn image_registration(&self) -> Option<&RenderImageRegistration> {
         self.image_registration.as_ref()
+    }
+
+    /// Returns the GPU lifetime attached when the packet was submitted.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn presentation_epoch(&self) -> Option<&PresentationEpoch> {
+        self.presentation_epoch.as_ref()
     }
     /// The captured destination before any physical image-target adaptation.
     #[must_use]
@@ -292,6 +323,8 @@ impl RenderFramePacket {
         Ok(Self {
             target: RenderFrameTarget::Image(target),
             image_registration: None,
+            #[cfg(feature = "wgpu")]
+            presentation_epoch: None,
             adapted_from_window: Some(window.id),
             submission_id: None,
             ..self.clone()
@@ -316,6 +349,8 @@ pub fn build_window_overlay_frame_packet(
         submission_id: None,
         target: RenderFrameTarget::Window(window),
         image_registration: None,
+        #[cfg(feature = "wgpu")]
+        presentation_epoch: None,
         logical_target: RenderTarget::Window(window.id),
         adapted_from_window: None,
         views: Arc::default(),
@@ -435,6 +470,8 @@ pub fn build_render_frame_packet_for_source<'a>(
         submission_id: None,
         target,
         image_registration,
+        #[cfg(feature = "wgpu")]
+        presentation_epoch: None,
         logical_target: first.target,
         adapted_from_window: None,
         views: Arc::from(views),

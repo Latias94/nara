@@ -6,8 +6,8 @@ use nara_ecs::World;
 use crate::{
     Extent2d, RenderFramePacket,
     gpu::{
-        GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPipelineCache,
-        WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+        GpuCallbackHub, GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext,
+        RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
     },
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
     shader::{PostProcessShaderAsset, builtin},
@@ -21,6 +21,8 @@ use super::{
 
 #[cfg(not(target_family = "wasm"))]
 use crate::gpu::validate_custom_pipeline;
+#[cfg(target_family = "wasm")]
+use crate::gpu::work::ValidationRedraw;
 
 const LABEL: &str = "nara_custom_post_process";
 const PIPELINE_CAPACITY: usize = 8;
@@ -163,17 +165,15 @@ impl CustomPostProcess {
         }
         Ok(())
     }
-}
 
-impl PostProcessPass for CustomPostProcess {
-    fn plan(
+    fn plan_effect(
         &self,
         world: &World,
-        frame: &RenderFramePacket,
-        _extent: Extent2d,
+        packet: &RenderFramePacket,
         device: &wgpu::Device,
+        callbacks: Option<&GpuCallbackHub>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        if !accepts_target(self.filter.as_deref(), frame) {
+        if !accepts_target(self.filter.as_deref(), packet) {
             return Ok(None);
         }
         let state = &mut *self.state.borrow_mut();
@@ -215,7 +215,16 @@ impl PostProcessPass for CustomPostProcess {
             state.rejected = None;
             let result = self
                 .validate_parameters(shader.parameter_layout(), device)
-                .and_then(|()| state.admit(device, shader, self.parameters.as_ref(), frame));
+                .and_then(|()| {
+                    state.admit(
+                        device,
+                        shader,
+                        self.parameters.as_ref(),
+                        frame,
+                        packet.target().logical_id(),
+                        callbacks,
+                    )
+                });
             match result {
                 Ok(admitted) => admitted,
                 Err(error) => {
@@ -241,6 +250,28 @@ impl PostProcessPass for CustomPostProcess {
             gpu.reuse_pipeline(active, frame)?;
         }
         Ok(state.active.is_some().then(Vec::new))
+    }
+}
+
+impl PostProcessPass for CustomPostProcess {
+    fn plan(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        _extent: Extent2d,
+        device: &wgpu::Device,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        self.plan_effect(world, frame, device, None)
+    }
+
+    fn plan_with_gpu(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        _extent: Extent2d,
+        gpu: &GpuContext,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        self.plan_effect(world, frame, gpu.device(), Some(gpu.callbacks()))
     }
 
     fn begin_frame(&mut self) {
@@ -337,6 +368,8 @@ impl CustomState {
         shader: &PostProcessShaderAsset,
         parameters: Option<&Parameters>,
         frame: u64,
+        target: crate::RenderTarget,
+        callbacks: Option<&GpuCallbackHub>,
     ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
         let key = pipeline_key(shader);
@@ -351,7 +384,7 @@ impl CustomState {
                 }
                 Some(gpu.reuse_pipeline(active, frame)?)
             } else {
-                gpu.plan_pipeline(device, shader, frame)?
+                gpu.plan_pipeline(device, shader, frame, target, callbacks)?
             }
         } else {
             #[cfg(target_family = "wasm")]
@@ -369,7 +402,7 @@ impl CustomState {
                 .pending
                 .as_mut()
                 .expect("initialized pipeline candidate");
-            let pipeline = gpu.plan_pipeline(device, shader, frame)?;
+            let pipeline = gpu.plan_pipeline(device, shader, frame, target, callbacks)?;
             if pipeline.is_some() {
                 self.gpu = self.pending.take();
             }
@@ -469,6 +502,8 @@ impl CustomGpu {
         _: &wgpu::Device,
         shader: &PostProcessShaderAsset,
         frame: u64,
+        _: crate::RenderTarget,
+        _: Option<&GpuCallbackHub>,
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         let key = pipeline_key(shader);
         let (pipeline, ()) = self.pipelines.get_or_try_create(key, frame, |device| {
@@ -493,6 +528,8 @@ impl CustomGpu {
         device: &wgpu::Device,
         shader: &PostProcessShaderAsset,
         frame: u64,
+        target: crate::RenderTarget,
+        callbacks: Option<&GpuCallbackHub>,
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         use std::task::{Context, Poll, Waker};
 
@@ -517,14 +554,23 @@ impl CustomGpu {
                     key,
                     pipeline,
                     error: Box::pin(scope.pop()),
+                    redraw: ValidationRedraw::default(),
+                    waker: None,
                 }
             });
-        // The browser resolves the error scope asynchronously. Schedule the effect only when
-        // validation completes. The next render tick polls the same pipeline.
+        validation.redraw.insert(target);
+        if let Some(callbacks) = callbacks {
+            validation
+                .waker
+                .get_or_insert_with(|| validation.redraw.waker(callbacks));
+        }
+        // Every destination using this candidate can retry when the browser settles the scope.
+        // A direct call to plan with only a wgpu::Device can still poll the result manually.
+        let waker = validation.waker.as_ref().unwrap_or_else(|| Waker::noop());
         match validation
             .error
             .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
+            .poll(&mut Context::from_waker(waker))
         {
             Poll::Pending => {
                 self.validation = Some(validation);
@@ -596,6 +642,8 @@ struct BrowserValidation {
     key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
     error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
+    redraw: ValidationRedraw,
+    waker: Option<std::task::Waker>,
 }
 
 fn create_pipeline(

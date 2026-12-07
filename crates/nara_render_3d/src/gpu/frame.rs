@@ -372,7 +372,7 @@ impl FrameData {
 
         let (buffer, residency) = context.upload_buffer_with_residency(
             "nara_3d_frame",
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
             bytes,
         )?;
         let geometry = geometry.get(

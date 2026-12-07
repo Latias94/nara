@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView,
-    TextureLease, WgpuImageOutput, WgpuRenderError,
+    GpuContext, PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry,
+    RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
     post_process::{BloomMode, CompositeDestination, HdrSettings, PostProcessStep, SceneComposite},
 };
 
@@ -43,15 +43,15 @@ pub(super) struct FrameDeclaration {
 pub(super) struct FramePlan {
     pub declaration: FrameDeclaration,
     pub graph: CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
-    #[cfg(feature = "render-diagnostics")]
     pub pass_ids: Arc<[PassId]>,
+    pub shared_outputs: Arc<[&'static str]>,
 }
 
 impl FrameDeclaration {
     pub fn new(
         world: &World,
         frame: &RenderInput,
-        device: &wgpu::Device,
+        gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
         passes: &mut RenderPassRegistry,
     ) -> Result<(Self, Option<HdrSettings>), WgpuRenderError> {
@@ -59,7 +59,7 @@ impl FrameDeclaration {
         let target_extent = packet.target().extent();
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
-        let candidates = plan_effects(world, packet, extent, device, passes);
+        let candidates = plan_effects(world, packet, extent, gpu, passes);
         let mut shared_consumers: Vec<_> = candidates
             .iter()
             .flat_map(|effect| effect.labels.iter().copied())
@@ -79,7 +79,7 @@ impl FrameDeclaration {
             declare_views(
                 world,
                 packet,
-                device,
+                gpu.device(),
                 target_format,
                 linear,
                 passes,
@@ -185,8 +185,13 @@ impl FrameDeclaration {
             .graph
             .compile_with_reuse(PooledTextureDescriptor::can_alias)?;
         Ok(FramePlan {
+            shared_outputs: self
+                .shared_transients
+                .iter()
+                .filter(|shared| !shared.writers.is_empty())
+                .map(|shared| shared.label)
+                .collect(),
             declaration: self,
-            #[cfg(feature = "render-diagnostics")]
             pass_ids: graph.passes().iter().map(|pass| pass.id).collect(),
             graph,
         })
@@ -329,7 +334,7 @@ fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
     extent: Extent2d,
-    device: &wgpu::Device,
+    gpu: &GpuContext,
     passes: &RenderPassRegistry,
 ) -> Vec<EffectCandidate> {
     if packet.post_process_mode() != PostProcessMode::Inherit {
@@ -338,7 +343,7 @@ fn plan_effects(
     passes
         .post_processes()
         .filter_map(|(index, id, stage, pass)| {
-            let scratch = pass.plan(world, packet, extent, device).transpose()?;
+            let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
             Some(EffectCandidate {
                 index,
                 id,
@@ -714,6 +719,14 @@ impl<'a> GraphPass<'a> {
                     .find(|entry| entry.resource == *resource)
             })
             .map_or(&[], |entry| entry.writers.as_slice())
+    }
+
+    /// Tracks the backing allocation of a pooled read across graph submissions.
+    /// The token expires when the texture pool retires the allocation.
+    pub fn read_residency(self, index: usize) -> Option<std::sync::Weak<()>> {
+        let id = *self.reads.get(index)?;
+        let slot = self.bindings.plan.graph.slot(id)?;
+        Some(self.bindings.slots.get(slot)?.weak_residency())
     }
 
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {

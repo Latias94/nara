@@ -11,7 +11,7 @@ pub struct WgpuNativeWorkStats {
     pub dirty_draw_slots: usize,
 }
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
@@ -23,6 +23,7 @@ use std::{
 use std::sync::atomic::AtomicUsize;
 
 use super::WgpuRenderError;
+use crate::RenderTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GpuEpoch(NonZeroU64);
@@ -216,6 +217,7 @@ struct Inbox {
     events: Vec<GpuEvent>,
     error: Option<(u64, String)>,
     wake: Option<WakeHook>,
+    target_redraws: HashSet<RenderTarget>,
 }
 
 #[derive(Default)]
@@ -251,6 +253,58 @@ impl std::task::Wake for RedrawWake {
             if let Some(wake) = wake {
                 wake();
             }
+        }
+    }
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Default)]
+pub(super) struct ValidationRedraw(Arc<Mutex<HashSet<RenderTarget>>>);
+
+#[cfg(any(test, target_family = "wasm"))]
+impl ValidationRedraw {
+    pub(super) fn insert(&self, target: RenderTarget) {
+        lock(&self.0).insert(target);
+    }
+
+    pub(super) fn waker(&self, hub: &GpuCallbackHub) -> std::task::Waker {
+        std::task::Waker::from(Arc::new(ValidationWake {
+            ingress: Arc::downgrade(&hub.ingress),
+            targets: Arc::downgrade(&self.0),
+        }))
+    }
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+struct ValidationWake {
+    ingress: std::sync::Weak<CallbackIngress>,
+    targets: std::sync::Weak<Mutex<HashSet<RenderTarget>>>,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl std::task::Wake for ValidationWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let (Some(ingress), Some(targets)) = (self.ingress.upgrade(), self.targets.upgrade())
+        else {
+            return;
+        };
+        let wake = {
+            let mut inbox = lock(&ingress.inbox);
+            if ingress.unavailable.load(Ordering::Acquire) {
+                return;
+            }
+            let was_empty = inbox.target_redraws.is_empty();
+            inbox.target_redraws.extend(lock(&targets).iter().copied());
+            (was_empty && !inbox.target_redraws.is_empty())
+                .then(|| inbox.wake.clone())
+                .flatten()
+        };
+        if let Some(wake) = wake {
+            wake();
         }
     }
 }
@@ -428,7 +482,14 @@ impl GpuCallbackHub {
 
     /// Acknowledges a redraw request at the host's presentation boundary.
     pub fn take_redraw_request(&self) -> bool {
-        self.ingress.redraw.swap(false, Ordering::AcqRel)
+        let (all, targets) = self.take_redraws();
+        all || !targets.is_empty()
+    }
+
+    pub(super) fn take_redraws(&self) -> (bool, HashSet<RenderTarget>) {
+        let all = self.ingress.redraw.swap(false, Ordering::AcqRel);
+        let targets = std::mem::take(&mut lock(&self.ingress.inbox).target_redraws);
+        (all, targets)
     }
 
     pub fn is_lost(&self) -> bool {

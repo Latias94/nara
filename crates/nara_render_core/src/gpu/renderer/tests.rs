@@ -295,6 +295,30 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
     let queue = context.queue();
     let (direct, offscreen, extent) = frame(true);
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let multisampled = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("invalid external multisampled target"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let multisampled_view = multisampled.create_view(&Default::default());
+    assert!(matches!(
+        renderer.render_to_view(
+            &World::new(),
+            &direct,
+            RenderTargetView {
+                view: &multisampled_view,
+                format,
+                extent,
+            },
+        ),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    renderer.check_errors().unwrap();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: size(extent),
@@ -895,4 +919,69 @@ fn read_pixels(
         .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
         .map(|pixel| pixel.try_into().unwrap())
         .collect()
+}
+
+#[test]
+fn same_frame_retry_skips_consumers_of_replaced_or_retired_images() {
+    let mut world = World::new();
+    let image = |size| {
+        RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(size, size).unwrap(),
+        )
+        .unwrap()
+    };
+    let (producer, consumer, unrelated) = (image(8), image(8), image(8));
+    let mut targets = crate::RenderImageTargets::default();
+    for target in [producer, consumer, unrelated] {
+        targets.insert(target);
+    }
+    targets.add_dependency(RenderTargetDependency {
+        producer: producer.image(),
+        consumer: RenderTarget::Image(consumer.image()),
+    });
+    world.insert_resource(targets);
+    let views = ExtractedViews::default();
+    let mut builder = crate::RenderFrameBuilder::new(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image_targets(world.resource::<crate::RenderImageTargets>());
+    let frame = builder.build().unwrap();
+    let inputs: Vec<_> = frame
+        .packets()
+        .iter()
+        .map(|packet| RenderInput::capture(&world, packet.clone()))
+        .collect();
+    let jobs: Vec<_> = inputs.iter().map(|input| (input, None)).collect();
+    let selected = HashSet::from([consumer.image(), unrelated.image()]);
+    assert_eq!(
+        retry_jobs(&world, &jobs, &selected, &mut HashSet::new()).len(),
+        3
+    );
+    world
+        .resource_mut::<crate::RenderImageTargets>()
+        .remove(producer.image());
+    for replace in [false, true] {
+        if replace {
+            world
+                .resource_mut::<crate::RenderImageTargets>()
+                .insert(producer);
+        }
+        let mut deferred = HashSet::new();
+        let ready = retry_jobs(&world, &jobs, &selected, &mut deferred);
+        assert_eq!(
+            deferred,
+            HashSet::from([
+                RenderTarget::Image(producer.image()),
+                RenderTarget::Image(consumer.image())
+            ])
+        );
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].0.packet().target(),
+            RenderFrameTarget::Image(unrelated)
+        );
+    }
 }

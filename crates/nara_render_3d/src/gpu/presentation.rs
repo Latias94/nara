@@ -8,7 +8,7 @@ use nara_core::{Affine3A, Vec2};
 use nara_ecs::{Entity, Resource, World};
 use nara_render_core::{
     PresentedRay3d, RenderFramePacket, RenderImageRegistration, RenderPresentationStamp,
-    RenderTarget, RenderViewId, ViewLoadOp,
+    RenderTarget, RenderViewId, ViewLoadOp, frame::PresentationEpoch,
 };
 use nara_render_data::RenderLayers;
 
@@ -44,13 +44,16 @@ struct TargetMeshes {
     stamp: RenderPresentationStamp,
     views: ViewDraws,
     registration: Option<RenderImageRegistration>,
+    epoch: Option<PresentationEpoch>,
 }
 
 impl TargetMeshes {
     fn is_live(&self) -> bool {
-        self.registration
-            .as_ref()
-            .is_none_or(RenderImageRegistration::is_live)
+        self.epoch.as_ref().is_none_or(PresentationEpoch::is_live)
+            && self
+                .registration
+                .as_ref()
+                .is_none_or(RenderImageRegistration::is_live)
     }
 }
 
@@ -140,6 +143,7 @@ impl MeshPresentation {
             stamp: frame.presentation_stamp(),
             views,
             registration: frame.image_registration().cloned(),
+            epoch: frame.presentation_epoch().cloned(),
         }
     }
 

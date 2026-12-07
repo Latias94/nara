@@ -21,6 +21,8 @@ static NEXT_IMAGE_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 pub struct RenderImageRegistration {
     generation: u64,
     live: Weak<AtomicBool>,
+    #[cfg(feature = "wgpu")]
+    epoch_unavailable: Option<Weak<AtomicBool>>,
 }
 
 impl RenderImageRegistration {
@@ -31,9 +33,22 @@ impl RenderImageRegistration {
 
     #[must_use]
     pub fn is_live(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if self.epoch_unavailable.as_ref().is_some_and(|unavailable| {
+            unavailable
+                .upgrade()
+                .is_none_or(|signal| signal.load(Ordering::Acquire))
+        }) {
+            return false;
+        }
         self.live
             .upgrade()
             .is_some_and(|live| live.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn bind_presentation_to_epoch(&mut self, unavailable: &Arc<AtomicBool>) {
+        self.epoch_unavailable = Some(Arc::downgrade(unavailable));
     }
 }
 
@@ -61,6 +76,8 @@ impl RegisteredImage {
         let registration = RenderImageRegistration {
             generation,
             live: Arc::downgrade(&live),
+            #[cfg(feature = "wgpu")]
+            epoch_unavailable: None,
         };
         Self {
             packet,
@@ -278,6 +295,8 @@ impl<'a> RenderFrameBuilder<'a> {
                 submission_id: None,
                 target,
                 image_registration: destination.image_registration,
+                #[cfg(feature = "wgpu")]
+                presentation_epoch: None,
                 logical_target,
                 adapted_from_window: None,
                 views: views.into(),
@@ -404,6 +423,31 @@ mod tests {
         assert!(current.is_live());
         assert!(current.generation() > registration.generation());
         assert!(!build(&captured).image_registration().unwrap().is_live());
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn image_presentation_loses_its_epoch_without_retiring_the_logical_registration() {
+        let mut images = RenderImageTargets::default();
+        let handle = RenderImage2d::allocate_handle().unwrap();
+        let image = RenderImagePacket::new(handle, Extent2d::new(8, 8).unwrap()).unwrap();
+        images.insert(image);
+        let registration = images.registration(image).unwrap();
+        let mut old = registration.clone();
+        let old_epoch = Arc::new(AtomicBool::new(false));
+        old.bind_presentation_to_epoch(&old_epoch);
+        assert!(old.is_live());
+        old_epoch.store(true, Ordering::Release);
+        assert!(!old.is_live());
+        assert!(registration.is_live());
+
+        let new_epoch = Arc::new(AtomicBool::new(false));
+        let mut new = images.registration(image).unwrap();
+        new.bind_presentation_to_epoch(&new_epoch);
+        assert_eq!(new.generation(), old.generation());
+        assert!(new.is_live());
+        drop(new_epoch);
+        assert!(!new.is_live());
     }
 
     #[test]

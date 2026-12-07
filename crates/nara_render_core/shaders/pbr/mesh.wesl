@@ -29,6 +29,12 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
     return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip);
 }
 
+@if(!CUSTOM_MATERIAL)
+@vertex
+fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32) -> Varyings {
+    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip);
+}
+
 @vertex
 fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
     return mesh_varyings(base, vertex_index, instance, shadow_camera);
