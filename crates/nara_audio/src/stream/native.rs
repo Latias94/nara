@@ -43,7 +43,7 @@ pub(super) struct NativeWindow {
 
 struct Batch {
     generation: u64,
-    pcm: Result<Pcm, AudioStreamError>,
+    pcm: Result<Pcm, Box<AudioStreamError>>,
 }
 
 struct Pcm {
@@ -76,7 +76,7 @@ impl Pcm {
 }
 
 impl NativeWindow {
-    fn frame(&mut self, offset: u64) -> Result<Option<Frame>, AudioStreamError> {
+    fn frame(&mut self, offset: u64) -> Result<Option<Frame>, Box<AudioStreamError>> {
         if self.request.range.exhausted(offset) {
             return Ok(Some(Frame::ZERO));
         }
@@ -147,7 +147,11 @@ impl SampleWindow for NativeWindow {
         self.requests.write(self.request);
     }
 
-    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, AudioStreamError> {
+    fn sample(
+        &mut self,
+        offset: u64,
+        fraction: f32,
+    ) -> Result<Option<Frame>, Box<AudioStreamError>> {
         let offsets = [
             offset.checked_sub(1),
             Some(offset),
@@ -199,7 +203,7 @@ fn prefetch(
             pending = None;
         }
         if pending.is_none() && !ended {
-            let pcm = Pcm::read(&mut window, offset);
+            let pcm = Pcm::read(&mut window, offset).map_err(Box::new);
             let len = pcm.as_ref().map_or(0, |pcm| pcm.len);
             offset += len as u64;
             ended = len < BATCH_FRAMES;

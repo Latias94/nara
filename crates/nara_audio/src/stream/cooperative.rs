@@ -127,7 +127,11 @@ impl SampleWindow for CooperativeWindow {
         self.samples = None;
     }
 
-    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, AudioStreamError> {
+    fn sample(
+        &mut self,
+        offset: u64,
+        fraction: f32,
+    ) -> Result<Option<Frame>, Box<AudioStreamError>> {
         let (current, next) = match self.samples {
             Some((cached, current, next)) if cached == offset => (current, next),
             _ => {

@@ -1,13 +1,13 @@
 use std::{
     marker::PhantomData,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
 
 use kira::{
-    Decibels, Easing, Frame, Parameter, PlaybackRate, Tween, Tweenable,
+    Decibels, Easing, Frame, Parameter, PlaybackRate, Tween,
     command::ValueChangeCommand,
     info::Info,
     sound::{Sound, SoundData},
@@ -15,6 +15,8 @@ use kira::{
 
 use crate::{
     PlaybackState,
+    dsp::set_parameter,
+    handoff::OwnedSlot,
     mixer::{decibels, tween},
 };
 
@@ -80,18 +82,14 @@ impl StreamSoundHandle {
     }
 
     pub(super) fn pop_error(&mut self) -> Option<AudioStreamError> {
-        self.shared
-            .error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.shared.error.take().map(|error| *error)
     }
 }
 
 struct Shared {
     position: AtomicU64,
     state: AtomicU8,
-    error: Mutex<Option<AudioStreamError>>,
+    error: OwnedSlot<AudioStreamError>,
 }
 
 /// Translates sequential offsets in the current read into source frames, including loop wraps.
@@ -126,7 +124,11 @@ pub(super) trait SampleWindow: Send + 'static {
     fn reset(&mut self, range: ReadRange);
 
     /// Returns `None` while waiting for samples from the native decoder.
-    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, AudioStreamError>;
+    fn sample(
+        &mut self,
+        offset: u64,
+        fraction: f32,
+    ) -> Result<Option<Frame>, Box<AudioStreamError>>;
 
     fn stop(&self) {}
 }
@@ -169,7 +171,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
         let shared = Arc::new(Shared {
             position: AtomicU64::new((range.start as f64 / rate).to_bits()),
             state: AtomicU8::new(phase.state() as u8),
-            error: Mutex::default(),
+            error: OwnedSlot::new(),
         });
         let volume = decibels(settings.volume);
         let pitch = PlaybackRate(f64::from(settings.pitch));
@@ -293,13 +295,7 @@ impl<W: SampleWindow> StreamSound<W> {
     }
 
     fn fade_to(&mut self, target: Decibels, tween: Tween) {
-        set_parameter(
-            &mut self.fade,
-            ValueChangeCommand {
-                target: target.into(),
-                tween,
-            },
-        );
+        set_parameter(&mut self.fade, target.into(), tween);
     }
 
     fn seek_or_set_looping(&mut self) {
@@ -329,10 +325,10 @@ impl<W: SampleWindow> Sound for StreamSound<W> {
             return;
         }
         if let Some(command) = self.commands.volume.read() {
-            set_parameter(&mut self.volume, command);
+            set_parameter(&mut self.volume, command.target, command.tween);
         }
         if let Some(command) = self.commands.pitch.read() {
-            set_parameter(&mut self.pitch, command);
+            set_parameter(&mut self.pitch, command.target, command.tween);
         }
         if let Some(paused) = self.commands.pause.read() {
             self.pause(paused);
@@ -361,11 +357,9 @@ impl<W: SampleWindow> Sound for StreamSound<W> {
                 }
                 Ok(None) => (),
                 Err(error) => {
-                    *self
-                        .shared
-                        .error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                    // The decoder supplies an owned error. This voice stops on its first error.
+                    let previous = self.shared.error.replace(error);
+                    debug_assert!(previous.is_none());
                     self.set_phase(Phase::Ended(PlaybackState::Failed));
                     break;
                 }
@@ -397,13 +391,5 @@ impl<W: SampleWindow> Drop for StreamSound<W> {
         if !matches!(self.phase, Phase::Ended(_)) {
             self.set_phase(Phase::Ended(PlaybackState::Stopped));
         }
-    }
-}
-
-fn set_parameter<T: Tweenable>(parameter: &mut Parameter<T>, command: ValueChangeCommand<T>) {
-    if command.tween.duration.is_zero() {
-        *parameter = Parameter::new(command.target, parameter.value());
-    } else {
-        parameter.set(command.target, command.tween);
     }
 }
