@@ -16,14 +16,15 @@ use nara_scene::{
 };
 
 use crate::{
-    CollisionGroups2d, CompoundBox2d, CompoundCollider2d, PhysicsError, merge_solid_grid_rects,
+    CollisionGroups2d, CompoundBox2d, CompoundCollider2d, OneWayCollider2d, PhysicsError,
+    merge_solid_grid_rects,
 };
 
 const CHUNK_SIDE: i32 = 32;
 
 /// Default membership for solid tiles whose definition omits a collision group.
 pub const TILEMAP_SOLID_GROUP: u32 = 1;
-/// Default membership for one-way tiles. Pass this bit to the platformer controller.
+/// Default collision layer for one-way tiles whose definition omits a collision group.
 pub const TILEMAP_ONE_WAY_GROUP: u32 = 1 << 31;
 
 /// Generated static collider entities for a hydrated tilemap. Collision layers come from the
@@ -94,15 +95,20 @@ pub(super) fn hydrate_tilemap_colliders(
         let entities = match build_colliders(&source, tileset, scale) {
             Ok(colliders) => colliders
                 .into_iter()
-                .map(|(position, memberships, collider)| {
-                    commands
-                        .spawn((
-                            ChildOf(entity),
-                            Transform2d::from_translation(position),
-                            CollisionGroups2d::new(memberships, u32::MAX),
-                            collider,
-                        ))
-                        .id()
+                .map(|built| {
+                    let mut child = commands.spawn((
+                        ChildOf(entity),
+                        Transform2d::from_translation(built.position),
+                        CollisionGroups2d::new(built.memberships, u32::MAX),
+                        built.collider,
+                    ));
+                    if built.one_way {
+                        child.insert(OneWayCollider2d {
+                            normal: Vec2::Y * scale.y.signum(),
+                            ..Default::default()
+                        });
+                    }
+                    child.id()
                 })
                 .collect(),
             Err(error) => {
@@ -155,11 +161,18 @@ struct ChunkLayer {
     one_way_row: Option<i32>,
 }
 
+struct TileCollider {
+    position: Vec2,
+    memberships: u32,
+    collider: CompoundCollider2d,
+    one_way: bool,
+}
+
 fn build_colliders(
     source: &TilemapSource,
     tileset: &TileSetAsset,
     scale: Vec2,
-) -> Result<Vec<(Vec2, u32, CompoundCollider2d)>, PhysicsError> {
+) -> Result<Vec<TileCollider>, PhysicsError> {
     let mut chunks = BTreeMap::<ChunkLayer, Vec<(u32, u32)>>::new();
     for (index, &cell) in source.cells.0.iter().enumerate() {
         let Some(tile) = cell
@@ -215,7 +228,12 @@ fn build_colliders(
                 .collect();
             let position = Vec2::new((chunk.x * CHUNK_SIDE) as f32, (chunk.y * CHUNK_SIDE) as f32)
                 * source.tile_size;
-            Ok((position, chunk.memberships, CompoundCollider2d::new(parts)?))
+            Ok(TileCollider {
+                position,
+                memberships: chunk.memberships,
+                collider: CompoundCollider2d::new(parts)?,
+                one_way: chunk.one_way_row.is_some(),
+            })
         })
         .collect()
 }

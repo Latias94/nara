@@ -10,10 +10,12 @@ use rapier2d::{
 };
 
 use crate::{
-    CharacterMovement, Collider2d, ColliderShape2d, CollisionGroups2d, PhysicsError, PhysicsPose2d,
-    PhysicsWorld2d,
+    CharacterMovement, Collider2d, ColliderShape2d, CollisionGroups2d, OneWayPassThrough2d,
+    PhysicsError, PhysicsPose2d, PhysicsWorld2d,
     character::{sweep_character, top_down_controller},
-    native_vector, positive_finite, scene_vector, validate_shape_pose,
+    native_vector,
+    one_way::CharacterPath,
+    positive_finite, scene_vector, validate_shape_pose,
 };
 
 /// Selects colliders from the latest fixed-step state.
@@ -70,8 +72,9 @@ pub struct ShapeHit2d {
 /// before moving if the character could start in penetration.
 #[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
-    shape: SharedShape,
-    controller: KinematicCharacterController,
+    pub(super) shape: SharedShape,
+    pub(super) controller: KinematicCharacterController,
+    pub(super) margin: f32,
 }
 
 impl TopDownCharacter {
@@ -87,6 +90,7 @@ impl TopDownCharacter {
         Ok(Self {
             shape,
             controller: top_down_controller(margin),
+            margin,
         })
     }
 }
@@ -281,15 +285,61 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
     ) -> Result<CharacterMovement, PhysicsError> {
+        self.sweep_top_down(character, pose, displacement, delta, filter, None)
+            .map(|(movement, _)| movement)
+    }
+
+    /// Sweeps and slides with optional drop-through state and records the executed path.
+    ///
+    /// Set `filter.exclude` to the character entity, pass its [`OneWayPassThrough2d`], and
+    /// apply the result once. The next fixed step consumes completed named requests on that entity.
+    pub fn move_top_down_character_with_pass(
+        &mut self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<CharacterMovement, PhysicsError> {
+        let (movement, path) =
+            self.sweep_top_down(character, pose, displacement, delta, filter, pass)?;
+        self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
+        Ok(movement)
+    }
+
+    fn sweep_top_down(
+        &self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<(CharacterMovement, CharacterPath), PhysicsError> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
+        if self.one_way.has_surfaces() {
+            return Ok(self.sweep_directional_top_down(
+                character,
+                pose,
+                displacement,
+                delta.as_secs_f32(),
+                filter,
+                pass,
+            ));
+        }
         let queries = self.queries(filter);
-        Ok(sweep_character(
-            &character.controller,
-            &queries,
-            character.shape.as_ref(),
-            &pose,
-            displacement,
-            delta.as_secs_f32(),
+        Ok((
+            sweep_character(
+                &character.controller,
+                &queries,
+                character.shape.as_ref(),
+                &pose,
+                displacement,
+                delta.as_secs_f32(),
+                |_| {},
+            ),
+            CharacterPath::default(),
         ))
     }
 

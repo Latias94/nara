@@ -18,7 +18,7 @@ use rapier3d::{
 };
 
 use super::PhysicsWorld3d;
-use crate::{CollisionEvent, SensorEvent, scene_vector};
+use crate::{CollisionEvent, PhysicsAreaEvent3d, SensorEvent, scene_vector};
 
 /// Representative geometry for a touching pair from the last fixed step. The point is in world
 /// space, the normal points from `a` to `b`, and penetration is a nonnegative depth. A zero normal
@@ -234,15 +234,15 @@ pub(crate) struct ContactMessages<'w> {
     sensors: ResMut<'w, Messages<SensorEvent>>,
     contacts: ResMut<'w, Messages<ContactEvent3d>>,
     forces: ResMut<'w, Messages<ContactForceEvent3d>>,
+    pub(super) areas: ResMut<'w, Messages<PhysicsAreaEvent3d>>,
 }
 
 impl RapierEvents {
-    pub(super) fn step(
-        &mut self,
-        physics: &mut PhysicsWorld3d,
-        messages: &mut ContactMessages<'_>,
-    ) {
-        physics.native.step_with_events(&(), &self.collector);
+    pub(super) fn handler(&self) -> &impl EventHandler {
+        &self.collector
+    }
+
+    pub(super) fn publish(&mut self, physics: &PhysicsWorld3d, messages: &mut ContactMessages<'_>) {
         for (event, geometry) in self.collision_recv.try_iter() {
             let is_sensor = event.sensor();
             let Some(mut pair) =
@@ -310,10 +310,12 @@ pub(crate) fn advance_contact_events(
     time: Res<FixedTime>,
     mut contacts: ResMut<Messages<ContactEvent3d>>,
     mut forces: ResMut<Messages<ContactForceEvent3d>>,
+    mut areas: ResMut<Messages<PhysicsAreaEvent3d>>,
 ) {
     if time.steps_this_frame() == 1 {
         contacts.update();
         forces.update();
+        areas.update();
     }
 }
 
@@ -392,7 +394,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            events.step(&mut physics, &mut messages);
+            events.publish(&physics, &mut messages);
         }
 
         assert_eq!(

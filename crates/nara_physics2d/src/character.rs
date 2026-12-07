@@ -38,6 +38,7 @@ pub(super) fn sweep_character(
     pose: &Pose,
     displacement: Vec2,
     seconds: f32,
+    mut on_hit: impl FnMut(Pose),
 ) -> CharacterMovement {
     let mut collision_count = 0;
     let movement = controller.move_shape(
@@ -46,8 +47,9 @@ pub(super) fn sweep_character(
         shape,
         pose,
         native_vector(displacement),
-        |_| {
+        |collision| {
             collision_count += 1;
+            on_hit(collision.character_pos);
         },
     );
     CharacterMovement {
