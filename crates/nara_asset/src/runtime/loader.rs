@@ -136,9 +136,9 @@ impl AssetLoadContext<'_> {
         references: impl IntoIterator<Item = AssetProductRef>,
     ) {
         self.dependencies.extend(
-            references.into_iter().map(|reference| {
-                AssetDependencyEdge::new(reference, None, AssetDependencyKind::Hard)
-            }),
+            references
+                .into_iter()
+                .map(|reference| AssetDependencyEdge::embedded(reference, None)),
         );
     }
 
@@ -407,13 +407,20 @@ pub(super) trait ErasedLoader: Send + Sync {
         previous_inputs: &ProjectImportObservations,
     ) -> Result<StagedProjectReload, AssetLoadError>;
     fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool;
+    fn slot_revision(
+        &self,
+        world: &World,
+        handle: AssetHandleId,
+    ) -> Option<crate::AssetSlotRevision>;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn published_slot_matches(
         &self,
         world: &World,
         handle: AssetHandleId,
         slot: &crate::AssetSlotRevision,
-    ) -> bool;
+    ) -> bool {
+        self.slot_revision(world, handle).as_ref() == Some(slot)
+    }
 }
 
 impl<L: AssetLoader> ErasedLoader for L {
@@ -485,15 +492,14 @@ impl<L: AssetLoader> ErasedLoader for L {
             .is_some_and(|assets| assets.contains_id(handle))
     }
 
-    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn published_slot_matches(
+    fn slot_revision(
         &self,
         world: &World,
         handle: AssetHandleId,
-        slot: &crate::AssetSlotRevision,
-    ) -> bool {
-        world
-            .get_resource::<Assets<L::Asset>>()
-            .is_some_and(|assets| &assets.slot_revision(Handle::new(handle)) == slot)
+    ) -> Option<crate::AssetSlotRevision> {
+        let assets = world.get_resource::<Assets<L::Asset>>()?;
+        assets
+            .contains_id(handle)
+            .then(|| assets.slot_revision(Handle::new(handle)))
     }
 }

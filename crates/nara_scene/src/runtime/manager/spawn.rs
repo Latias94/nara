@@ -5,9 +5,9 @@ use nara_asset::{
 use nara_core::AssetId;
 
 use super::{
-    CookedScene, PreparedScene, SceneAsset, SceneDependencies, SceneError, SceneEvent,
-    SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember, SceneRegistry,
-    SceneSpawnOptions, SceneSpawnOutcome, ancestor_chain, commit_scene,
+    Activation, ActivationKind, CookedScene, PreparedScene, SceneAsset, SceneDependencies,
+    SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember,
+    SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, ancestor_chain, commit_scene,
     preload::{resident_scene, validate_resident_dependencies},
 };
 use crate::spatial::{Transform2d, Transform3d};
@@ -19,6 +19,7 @@ pub fn switch_scene_sync(
     scene_id: AssetId,
 ) -> Result<SceneInstanceId, SceneError> {
     require_plugin(world)?;
+    world.resource::<SceneManager>().record_switch();
     let root_pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(scene_id));
@@ -29,7 +30,7 @@ pub fn switch_scene_sync(
         scene_id,
         &asset,
         SceneInstantiateOptions::default(),
-        true,
+        ActivationKind::Replace,
         root_pin,
     )
     .map(|outcome| outcome.instance)
@@ -80,7 +81,14 @@ pub fn instantiate_scene_sync(
         .acquire_lease(AssetProductRef::primary(scene_id));
     let handle = load_asset_sync::<SceneAsset>(world, scene_id)?;
     let asset = resident_scene(world, scene_id, handle)?;
-    activate_sync(world, scene_id, &asset, options, false, root_pin)
+    activate_sync(
+        world,
+        scene_id,
+        &asset,
+        options,
+        ActivationKind::Additive,
+        root_pin,
+    )
 }
 
 /// Immediately instantiates an already-resident [`SceneAsset`] additively without replacing the
@@ -95,7 +103,14 @@ pub fn instantiate_scene_asset_sync(
     let root_pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(scene_id));
-    activate_sync(world, scene_id, asset, options, false, root_pin)
+    activate_sync(
+        world,
+        scene_id,
+        asset,
+        options,
+        ActivationKind::Additive,
+        root_pin,
+    )
 }
 
 pub(super) fn offset_roots(
@@ -148,6 +163,7 @@ pub fn switch_scene_asset_sync_with_options(
     options: SceneSpawnOptions,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
+    world.resource::<SceneManager>().record_switch();
     let root_pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(scene_id));
@@ -160,7 +176,7 @@ pub fn switch_scene_asset_sync_with_options(
             skip_unregistered_dependencies: options.skip_unregistered_dependencies,
             ..SceneInstantiateOptions::default()
         },
-        true,
+        ActivationKind::Replace,
         root_pin,
     )
 }
@@ -170,7 +186,7 @@ fn activate_sync(
     scene_id: AssetId,
     asset: &SceneAsset,
     options: SceneInstantiateOptions,
-    replace: bool,
+    kind: ActivationKind,
     root_pin: AssetLease,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
@@ -192,7 +208,7 @@ fn activate_sync(
         scene_id,
         &prepared,
         options.parent,
-        replace,
+        kind.replaces_main(),
         &dependencies,
     )?;
     let skipped_components = prepared.skipped_components().to_vec();
@@ -202,10 +218,15 @@ fn activate_sync(
         .reserve_instance(scene_id);
     commit_scene(
         world,
-        instance,
+        Activation {
+            instance,
+            scene_id,
+            parent: options.parent,
+            kind,
+            preload: None,
+            retain_on_failure: false,
+        },
         prepared,
-        options.parent,
-        replace,
         &mut dependencies,
     )?;
     Ok(SceneSpawnOutcome {

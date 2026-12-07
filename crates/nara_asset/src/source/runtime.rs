@@ -105,7 +105,9 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         self.read_product(reference, expected)
     }
 
-    /// Checks for locally available bytes of the requested kind without fetching them.
+    /// Checks local availability without fetching. Indexed backends use metadata and do not
+    /// verify payload readability. The fallback reads resident bytes. Project mounts also use
+    /// metadata for indexed files when no import is needed to resolve the product or kind.
     #[must_use]
     fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
         self.probe_resident(reference, expected).is_ok()
@@ -121,8 +123,9 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         self.read_resident(reference, expected).map(drop)
     }
 
-    /// Associates a mounted asset server's pins with an evictable byte cache.
-    fn attach_lease_registry(&self, _leases: &AssetLeaseRegistry) {}
+    /// Associates a mount's pins with an evictable cache. Keep a weak reference so replacing
+    /// the mounted source expires the registration even if the byte cache is retained.
+    fn attach_lease_registry(&self, _leases: &Arc<AssetLeaseRegistry>) {}
 
     /// Ensures a product is locally readable before invoking a synchronous loader.
     #[cfg(feature = "cooked")]
@@ -135,7 +138,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
             if cancel.is_cancelled() {
                 return Err(SegmentError::Cancelled.into());
             }
-            self.probe_resident(reference, None)
+            self.read_resident(reference, None).map(drop)
         })
     }
 
@@ -722,6 +725,36 @@ impl RuntimeAssetBackend for ProjectBackend {
         };
         let bytes = self.read_source(&database, id, limit as u64)?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode()))
+    }
+
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        let database = self.database();
+        let id = reference.source_id();
+        let record = database
+            .record_for_stable_id(id.into())
+            .ok_or(AssetLoadError::NotFound { reference })?;
+        let uses_importer = self
+            .imports
+            .as_ref()
+            .is_some_and(|imports| imports.handles(record));
+        if uses_importer && (!reference.is_primary() || expected.is_some()) {
+            return self.read_resident(reference, expected).map(drop);
+        }
+        if !reference.is_primary() {
+            return Err(AssetLoadError::NotFound { reference });
+        }
+        if let Some(expected) = expected {
+            Self::validate_primary_kind(&database, id, expected, Self::source_kind(&database, id))
+                .map_err(read_kind_error)?;
+        }
+        super::ProjectAssetSource::new(&self.directory, &database)
+            .open_asset(id)
+            .map(drop)
+            .map_err(|source| AssetLoadError::Read { id, source })
     }
 
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {

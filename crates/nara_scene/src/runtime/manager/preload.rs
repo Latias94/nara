@@ -7,9 +7,9 @@ use nara_core::AssetId;
 
 use super::super::SceneDependencyValidators;
 use super::{
-    PendingScene, PreparedScene, SceneAsset, SceneDependencies, SceneError, SceneInstanceId,
-    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, ScenePreloadId,
-    SceneValidator, dependencies::load_state, instantiate_pending,
+    ActivationKind, PendingScene, PreparedScene, SceneAsset, SceneDependencies, SceneError,
+    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
+    ScenePreloadId, SceneValidator, dependencies::load_state, instantiate_pending,
 };
 
 impl SceneLoadProgress {
@@ -27,7 +27,22 @@ impl SceneLoadProgress {
 
 pub(super) struct PreloadStamp {
     source_generation: u64,
-    scene_revision: Option<AssetSlotRevision>,
+    scene_slot: Option<(Handle<SceneAsset>, AssetSlotRevision)>,
+}
+
+impl PreloadStamp {
+    pub(super) fn validate(&self, world: &World, scene_id: AssetId) -> Result<(), SceneError> {
+        if world.resource::<AssetServer>().runtime_source_generation() != self.source_generation
+            || self.scene_slot.as_ref().is_some_and(|(handle, revision)| {
+                world
+                    .get_resource::<Assets<SceneAsset>>()
+                    .is_none_or(|assets| assets.slot_revision(*handle) != *revision)
+            })
+        {
+            return Err(SceneError::PreloadStale { scene_id });
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Preload {
@@ -43,7 +58,7 @@ impl Preload {
         };
         request.preload.get_or_insert(PreloadStamp {
             source_generation,
-            scene_revision: None,
+            scene_slot: None,
         });
         let result = if self.progress == SceneLoadProgress::Ready {
             request
@@ -205,7 +220,14 @@ pub(super) fn activate_preload(
         .take_preloaded(preload)?;
     let asset = request.ready_preload(world, scene_id)?.clone();
     let previous = world.resource::<SceneManager>().main_instance();
-    let instance = instantiate_pending(world, None, scene_id, &asset, request, true)?;
+    let instance = instantiate_pending(
+        world,
+        None,
+        scene_id,
+        &asset,
+        request,
+        ActivationKind::Transition,
+    )?;
     Ok((previous, instance))
 }
 
@@ -216,21 +238,9 @@ pub(super) enum Progress {
 
 impl PendingScene {
     fn check_preload(&self, world: &World, scene_id: AssetId) -> Result<(), SceneError> {
-        let Some(preload) = &self.preload else {
-            return Ok(());
-        };
-        let source_generation = world.resource::<AssetServer>().runtime_source_generation();
-        if source_generation != preload.source_generation
-            || self
-                .scene
-                .zip(preload.scene_revision.as_ref())
-                .is_some_and(|(handle, revision)| {
-                    world.resource::<Assets<SceneAsset>>().slot_revision(handle) != *revision
-                })
-        {
-            return Err(SceneError::PreloadStale { scene_id });
-        }
-        Ok(())
+        self.preload
+            .as_ref()
+            .map_or(Ok(()), |stamp| stamp.validate(world, scene_id))
     }
 
     pub(super) fn ready_preload(
@@ -286,8 +296,10 @@ impl PendingScene {
             }
             let asset = resident_scene(world, scene_id, handle)?;
             if let Some(preload) = &mut self.preload {
-                preload.scene_revision =
-                    Some(world.resource::<Assets<SceneAsset>>().slot_revision(handle));
+                preload.scene_slot = Some((
+                    handle,
+                    world.resource::<Assets<SceneAsset>>().slot_revision(handle),
+                ));
             }
             self.preload_source = world.get_resource::<RuntimeAssetSource>().cloned();
             let dependencies = SceneDependencies::new(

@@ -7,9 +7,9 @@ use std::{
 use bevy_ecs::prelude::World;
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetLease,
-    AssetLoadError, AssetProductRef, AssetServer, AssetStates, LoadState, NpakEntryKind,
-    RuntimeAssetRequest, RuntimeAssetSource, SegmentCancellation, is_runtime_asset_resident,
-    load_product_dependency_sync,
+    AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, LoadState,
+    NpakEntryKind, RuntimeAssetRequest, RuntimeAssetSource, SegmentCancellation,
+    is_runtime_asset_resident, load_product_dependency_sync, runtime_asset_slot_revision,
 };
 use nara_core::AssetId;
 
@@ -59,6 +59,7 @@ struct Requirement {
     expected: Option<NpakEntryKind>,
     linked: bool,
     handle: Option<AssetHandleId>,
+    slot_revision: Option<AssetSlotRevision>,
     skipped: Option<NpakEntryKind>,
     expanded: Option<Vec<AssetDependencyEdge>>,
 }
@@ -66,6 +67,7 @@ struct Requirement {
 /// Required products from one scene snapshot and the successful versions of its linked assets.
 pub(super) struct SceneDependencies {
     root: AssetProductRef,
+    direct: Vec<AssetProductRef>,
     required: BTreeMap<AssetProductRef, Requirement>,
     pins: Vec<AssetLease>,
     skip_unregistered: bool,
@@ -83,6 +85,7 @@ impl SceneDependencies {
         let server = world.resource::<AssetServer>();
         let mut dependencies = Self {
             root,
+            direct: Vec::new(),
             required: BTreeMap::new(),
             pins: vec![root_pin],
             skip_unregistered,
@@ -102,6 +105,9 @@ impl SceneDependencies {
         {
             dependencies.add_edge(world, edge)?;
         }
+        dependencies
+            .direct
+            .extend(dependencies.required.keys().copied());
         Ok(dependencies)
     }
 
@@ -220,10 +226,14 @@ impl SceneDependencies {
                 .dependencies_of(reference)
                 .iter()
                 .filter(|edge| edge.kind.is_required());
-            if !requirement
-                .expanded
-                .as_ref()
-                .is_some_and(|edges| edges.iter().eq(current))
+            let slot_changed = requirement.handle.is_some_and(|handle| {
+                runtime_asset_slot_revision(world, handle) != requirement.slot_revision
+            });
+            if slot_changed
+                || !requirement
+                    .expanded
+                    .as_ref()
+                    .is_some_and(|edges| edges.iter().eq(current))
             {
                 return Err(SceneError::DependencyChanged {
                     scene_id,
@@ -234,13 +244,18 @@ impl SceneDependencies {
         Ok(())
     }
 
-    pub(super) fn take_lease(&mut self, world: &World) -> AssetLease {
-        let lease = world
-            .resource::<AssetServer>()
+    pub(super) fn take_lease(&mut self, world: &World) -> SceneLease {
+        let server = world.resource::<AssetServer>();
+        let lease = server
             .leases()
             .acquire_products(std::iter::once(self.root).chain(self.required.keys().copied()));
         self.pins.clear();
-        lease
+        SceneLease {
+            lease,
+            root: self.root,
+            direct: std::mem::take(&mut self.direct),
+            graph_revision: server.dependency_graph().revision(),
+        }
     }
 
     pub(super) fn progress_total(&self) -> usize {
@@ -254,6 +269,28 @@ impl SceneDependencies {
                 requirement.skipped.map(|kind| (reference, kind))
             })
             .collect()
+    }
+}
+
+pub(super) struct SceneLease {
+    pub(super) lease: AssetLease,
+    root: AssetProductRef,
+    direct: Vec<AssetProductRef>,
+    graph_revision: u64,
+}
+
+impl SceneLease {
+    pub(super) fn refresh(&mut self, server: &AssetServer) {
+        let graph = server.dependency_graph();
+        if self.graph_revision != graph.revision() {
+            // The current scene still has the direct links from its instantiated snapshot.
+            let next =
+                server
+                    .leases()
+                    .acquire_closure_with_dependencies(self.root, &self.direct, graph);
+            self.lease = next;
+            self.graph_revision = graph.revision();
+        }
     }
 }
 
@@ -319,7 +356,8 @@ impl Requirement {
             }
         };
         if is_runtime_asset_resident(world, handle) {
-            return Ok(true);
+            self.slot_revision = runtime_asset_slot_revision(world, handle);
+            return Ok(self.slot_revision.is_some());
         }
         match load_state(world, reference, handle)? {
             Some(LoadState::Loaded | LoadState::Removed) if !just_requested => {

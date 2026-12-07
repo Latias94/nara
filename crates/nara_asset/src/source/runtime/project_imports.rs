@@ -101,6 +101,12 @@ impl ProjectImports {
             .map_err(|source| AssetLoadError::ImportProduct { reference, source })
     }
 
+    pub(super) fn handles(&self, record: &crate::AssetRecord) -> bool {
+        record
+            .meta()
+            .is_some_and(|meta| self.registry.get(meta.importer()).is_some())
+    }
+
     fn slot(&self, id: AssetId) -> BundleSlot {
         const MAX_RESIDENT_BUNDLES: usize = 16;
         let mut slots = self.bundles.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,11 +156,7 @@ impl ProjectBackend {
         };
         let Some(record) = database
             .record_for_stable_id(reference.source())
-            .filter(|record| {
-                record
-                    .meta()
-                    .is_some_and(|meta| imports.registry.get(meta.importer()).is_some())
-            })
+            .filter(|record| imports.handles(record))
         else {
             return Ok(None);
         };

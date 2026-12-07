@@ -22,10 +22,10 @@ use nara_ecs::{
 ))]
 use crate::LoadState;
 use crate::{
-    ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEvents, AssetHandleId,
-    AssetPathError, AssetProductRef, AssetServer, AssetStateError, AssetStates, AssetVersion,
-    Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
-    plugin::publish_asset_version,
+    ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEventKind, AssetEvents,
+    AssetHandleId, AssetPathError, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetStateError, AssetStates, AssetVersion, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+    RuntimeAssetSource,
 };
 
 mod loader;
@@ -229,7 +229,39 @@ impl<T: Asset> PreparedAsset<T> {
         handle: Handle<T>,
         version: AssetVersion,
     ) -> Option<T> {
-        let previous = publish_asset_version(world, handle, self.value, version);
+        world.init_resource::<Assets<T>>();
+        // Process queued changes before the store is scoped out. Reinsertion hooks can still
+        // publish another value, so capture this insertion's identity inside the scope.
+        world.flush();
+        let id = handle.id();
+        let (previous, slot) =
+            world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
+                if world
+                    .resource::<AssetStates>()
+                    .version(id)
+                    .is_some_and(|current| current >= version)
+                {
+                    return None;
+                }
+                let previous = assets.insert(handle, self.value);
+                let slot = assets.slot_revision(handle);
+                let kind = if previous.is_some() {
+                    AssetEventKind::Modified
+                } else {
+                    AssetEventKind::Added
+                };
+                world
+                    .resource_mut::<AssetStates>()
+                    .set_loaded(id, version, slot.clone());
+                world.resource_mut::<AssetEvents>().push(id, version, kind);
+                Some((previous, slot))
+            })?;
+        if world
+            .get_resource::<Assets<T>>()
+            .is_none_or(|assets| assets.slot_revision(handle) != slot)
+        {
+            return previous;
+        }
         world
             .resource_mut::<AssetStates>()
             .set_dependencies(handle.id(), self.dependencies);
@@ -373,7 +405,9 @@ pub fn set_runtime_asset_source(
     if server.runtime.source.as_ref() == Some(&source) {
         return Ok(());
     }
-    source.backend().attach_lease_registry(server.leases());
+    let mount_leases = Arc::new(server.leases().clone());
+    source.backend().attach_lease_registry(&mount_leases);
+    server.mount_leases = Some(mount_leases);
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let clear_project_imports = {
         let previous_root = server
@@ -467,6 +501,7 @@ pub fn evict_runtime_asset<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Result<Option<T>, AssetLoadError> {
+    world.flush();
     publication_states(world)?;
     let server = world
         .get_resource::<AssetServer>()
@@ -474,30 +509,29 @@ pub fn evict_runtime_asset<T: Asset>(
     let Some(handle) = server.get_product_handle::<T>(reference) else {
         return Ok(None);
     };
+    let id = handle.id();
+    if !world
+        .get_resource::<Assets<T>>()
+        .is_some_and(|assets| assets.contains_id(id))
+    {
+        return Ok(None);
+    }
     let leases = server.leases().clone();
+    // Direct resource access does not run ECS commands or lifecycle hooks while pinned counts
+    // are locked. The removed value is returned to the caller and drops outside the lock.
     leases
         .if_unleased(reference, || {
-            let removed = world
-                .try_resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
-                    if !assets.contains_id(handle.id()) {
-                        return Ok(None);
-                    }
-                    world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
-                        assets.remove_with_state(
-                            handle,
-                            &mut states,
-                            &mut world.resource_mut::<AssetEvents>(),
-                        )
-                    })
-                })
-                .transpose()?
-                .flatten();
-            if removed.is_some() {
-                world
-                    .resource_mut::<AssetServer>()
-                    .dependency_graph_mut()
-                    .remove_owner(reference);
-            }
+            let mut states = world.resource_mut::<AssetStates>();
+            let version = states.next_version(id)?;
+            states.set_removed(id, version)?;
+            let removed = world.resource_mut::<Assets<T>>().remove(handle);
+            world
+                .resource_mut::<AssetEvents>()
+                .push(id, version, AssetEventKind::Removed);
+            world
+                .resource_mut::<AssetServer>()
+                .dependency_graph_mut()
+                .remove_owner(reference);
             Ok(removed)
         })
         .transpose()
@@ -519,14 +553,23 @@ pub fn is_runtime_asset_resident(world: &World, id: AssetHandleId) -> bool {
     runtime_storage_contains(world, id)
 }
 
+/// Returns the exact current typed storage revision, including direct store mutations.
+#[must_use]
+pub fn runtime_asset_slot_revision(world: &World, id: AssetHandleId) -> Option<AssetSlotRevision> {
+    loader_for_handle(world, id)?.0.slot_revision(world, id)
+}
+
 fn runtime_storage_contains(world: &World, id: AssetHandleId) -> bool {
-    let Some(server) = world.get_resource::<AssetServer>() else {
-        return false;
-    };
+    loader_for_handle(world, id).is_some_and(|loader| loader.0.is_resident(world, id))
+}
+
+fn loader_for_handle(world: &World, id: AssetHandleId) -> Option<&RegisteredLoader> {
+    let server = world.get_resource::<AssetServer>()?;
     server
-        .claimed_type(id)
-        .and_then(|asset_type| server.runtime.registry.loaders.get(&asset_type))
-        .is_some_and(|loader| loader.0.is_resident(world, id))
+        .runtime
+        .registry
+        .loaders
+        .get(&server.claimed_type(id)?)
 }
 
 /// Asset publication in `CoreStage::TaskUpdate`.

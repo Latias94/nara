@@ -47,8 +47,8 @@ impl AssetDependencyEdge {
         }
     }
 
-    /// True when a loader consumes the product's bytes as part of the owning asset. These
-    /// dependencies require resident source bytes but no separate typed asset slot.
+    /// True when the loader or importer depends on the product's bytes. These dependencies
+    /// require resident source bytes without a separate typed asset slot.
     #[must_use]
     pub const fn is_embedded(self) -> bool {
         self.embedded
@@ -83,12 +83,19 @@ pub(crate) fn normalize_edges(edges: &mut Vec<AssetDependencyEdge>) {
 pub struct AssetDependencyGraph {
     forward: BTreeMap<AssetProductRef, Vec<AssetDependencyEdge>>,
     reverse: BTreeMap<AssetProductRef, BTreeSet<AssetProductRef>>,
+    revision: u64,
 }
 
 impl AssetDependencyGraph {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Advances whenever a product's outgoing edges change.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn set_dependencies(
@@ -98,13 +105,17 @@ impl AssetDependencyGraph {
     ) {
         let mut edges: Vec<_> = edges.into_iter().collect();
         normalize_edges(&mut edges);
-        self.remove_owner(owner);
+        if self.dependencies_of(owner) == edges {
+            return;
+        }
+        self.remove_edges(owner);
         if !edges.is_empty() {
             for edge in &edges {
                 self.reverse.entry(edge.target).or_default().insert(owner);
             }
             self.forward.insert(owner, edges);
         }
+        self.revision = self.revision.saturating_add(1);
     }
 
     #[must_use]
@@ -140,7 +151,16 @@ impl AssetDependencyGraph {
 
     /// Removes the owner's outgoing edges. Other owners' links to this product remain valid.
     pub fn remove_owner(&mut self, owner: AssetProductRef) {
-        for edge in self.forward.remove(&owner).into_iter().flatten() {
+        if self.remove_edges(owner) {
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    fn remove_edges(&mut self, owner: AssetProductRef) -> bool {
+        let Some(edges) = self.forward.remove(&owner) else {
+            return false;
+        };
+        for edge in edges {
             if let Entry::Occupied(mut entry) = self.reverse.entry(edge.target) {
                 entry.get_mut().remove(&owner);
                 if entry.get().is_empty() {
@@ -148,6 +168,7 @@ impl AssetDependencyGraph {
                 }
             }
         }
+        true
     }
 
     fn walk_dependencies(
@@ -203,6 +224,31 @@ impl AssetLeaseRegistry {
         graph: &AssetDependencyGraph,
     ) -> AssetLease {
         let mut products = graph.walk_dependencies(root, AssetDependencyKind::is_required);
+        products.insert(root);
+        self.pin(products.into_iter().collect())
+    }
+
+    /// Pins a prepared snapshot's root and direct products, following the current required edges
+    /// below those products. A cycle back to the root keeps using the snapshot's direct links.
+    pub fn acquire_closure_with_dependencies(
+        &self,
+        root: AssetProductRef,
+        direct: &[AssetProductRef],
+        graph: &AssetDependencyGraph,
+    ) -> AssetLease {
+        let mut products = walk(root, |owner| {
+            let (direct, edges): (&[_], &[_]) = if owner == root {
+                (direct, &[])
+            } else {
+                (&[], graph.dependencies_of(owner))
+            };
+            direct.iter().copied().chain(
+                edges
+                    .iter()
+                    .filter(|edge| edge.kind.is_required())
+                    .map(|edge| edge.target),
+            )
+        });
         products.insert(root);
         self.pin(products.into_iter().collect())
     }

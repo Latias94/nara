@@ -16,7 +16,6 @@ use crate::{
         AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
         staged_decode_workspace, staged_entries,
     },
-    dependency::LeaseCounts,
 };
 
 use super::{
@@ -466,7 +465,7 @@ struct ResidentSegment {
 struct Storage {
     inflight: BTreeMap<SegmentId, Flight>,
     resident: BTreeMap<SegmentId, ResidentSegment>,
-    leases: Vec<Weak<LeaseCounts>>,
+    leases: Vec<Weak<AssetLeaseRegistry>>,
 }
 
 struct Inner {
@@ -614,12 +613,15 @@ impl SegmentedAssetBackend {
             if !storage.resident.contains_key(&id) {
                 return false;
             }
-            let registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
-            // Hold every registry's read guard through removal so an acquisition cannot race
-            // the residency mutation. Shared backends lock their registries in pointer order.
+            storage.leases.retain(|mount| mount.strong_count() != 0);
+            let mut registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
+            // Mounts may overlap while replacing an overlay. Lock each distinct registry once
+            // in pointer order and hold the guards through removal.
+            registries.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
+            registries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
             let counts: Vec<_> = registries
                 .iter()
-                .map(|registry| registry.read().unwrap_or_else(PoisonError::into_inner))
+                .map(|registry| registry.0.read().unwrap_or_else(PoisonError::into_inner))
                 .collect();
             if self
                 .0
@@ -828,7 +830,7 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         RuntimeAssetMode::Cooked
     }
 
-    fn attach_lease_registry(&self, leases: &AssetLeaseRegistry) {
+    fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
         let mut storage = self
             .0
             .storage
@@ -836,7 +838,7 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
             .unwrap_or_else(PoisonError::into_inner);
         let registries = &mut storage.leases;
         registries.retain(|registry| registry.strong_count() != 0);
-        let registry = Arc::downgrade(&leases.0);
+        let registry = Arc::downgrade(leases);
         if let Err(index) = registries.binary_search_by_key(&registry.as_ptr(), Weak::as_ptr) {
             registries.insert(index, registry);
         }

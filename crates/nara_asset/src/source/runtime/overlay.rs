@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nara_core::AssetId;
 
@@ -104,7 +104,7 @@ impl RuntimeAssetBackend for ProductOverlay {
         self.primary.backend().mode()
     }
 
-    fn attach_lease_registry(&self, leases: &AssetLeaseRegistry) {
+    fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
         self.primary.backend().attach_lease_registry(leases);
         if let Some(fallback) = &self.fallback {
             fallback.backend().attach_lease_registry(leases);

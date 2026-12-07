@@ -17,8 +17,8 @@ use crate::{
 };
 
 use super::{
-    Activation, SceneDependencies, SceneError, SceneEvent, SceneInstanceId, SceneManager,
-    SceneRegistry, commit_instance, emit,
+    Activation, ActivationKind, SceneDependencies, SceneError, SceneEvent, SceneInstanceId,
+    SceneManager, SceneRegistry, commit_instance, emit,
     preload::validate_resident_dependencies,
     spawn::{is_published_snapshot, offset_roots, require_plugin, validate_parent},
 };
@@ -227,17 +227,18 @@ fn instantiate_prefab_asset(
             )
         })
         .collect();
-    let lease = dependencies.take_lease(world);
     commit_instance(
         world,
         Activation {
             instance,
             scene_id: prefab_id,
             parent: options.parent,
-            replace: false,
-            lease,
+            kind: ActivationKind::Additive,
+            preload: None,
+            retain_on_failure: false,
         },
         prepared,
+        &mut dependencies,
         |world, spawned| {
             world.insert_batch([(
                 spawned[root_slot],
@@ -277,7 +278,7 @@ fn instantiate_prefab_asset(
                     scene_id: prefab_id,
                 });
             }
-            dependencies.validate_ready(world)
+            Ok(())
         },
     )?;
     let entities = world

@@ -106,18 +106,27 @@ impl AssetLoader for SceneAssetLoader {
             #[cfg(not(feature = "cook"))]
             RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
         };
-        for (references, kind) in [
-            (asset.asset_dependencies(), AssetDependencyKind::Hard),
-            (
-                asset.deferred_asset_dependencies(),
-                AssetDependencyKind::Weak,
-            ),
-        ] {
-            for &reference in references {
-                context.record_dependency(AssetDependencyEdge::new(reference, None, kind));
-            }
-        }
+        record_scene_dependencies(
+            context,
+            asset.asset_dependencies(),
+            asset.deferred_asset_dependencies(),
+        );
         Ok(asset)
+    }
+}
+
+fn record_scene_dependencies(
+    context: &mut AssetLoadContext<'_>,
+    required: &[AssetProductRef],
+    deferred: &[AssetProductRef],
+) {
+    for (references, kind) in [
+        (required, AssetDependencyKind::Hard),
+        (deferred, AssetDependencyKind::Weak),
+    ] {
+        for &reference in references {
+            context.record_dependency(AssetDependencyEdge::new(reference, None, kind));
+        }
     }
 }
 
@@ -552,13 +561,18 @@ impl Plugin for ScenePlugin {
                 #[cfg(feature = "cook")]
                 loader,
             })?
-            .init_resource::<SceneManager>()?
-            .init_resource::<SceneTransition>()?
+            .init_resource::<SceneManager>()?;
+        let transitions = app
+            .world()
+            .resource::<SceneManager>()
+            .transition_controller();
+        app.insert_resource(transitions)?
             .init_resource::<Messages<SceneEvent>>()?
             .init_resource::<Messages<SceneTransitionEvent>>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                manager::update_scenes
+                (manager::refresh_scene_leases, manager::update_scenes)
+                    .chain()
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish),
             )?

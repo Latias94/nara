@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use bevy_ecs::prelude::{Message, Messages, Resource, World};
 use nara_app::{RealTime, VirtualTime};
@@ -6,7 +12,7 @@ use nara_core::AssetId;
 
 use super::{
     SceneError, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneManager,
-    ScenePreloadId, preload::activate_preload,
+    ScenePreloadId, next_switch_epoch, preload::activate_preload,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +126,7 @@ pub enum SceneTransitionEvent {
 struct ActiveTransition {
     request: SceneTransitionRequest,
     step: TransitionStep,
+    switch_epoch: u64,
     elapsed: Duration,
     cancelled: bool,
 }
@@ -128,7 +135,8 @@ struct ActiveTransition {
 enum TransitionStep {
     Queued,
     Preloading(ScenePreloadId),
-    Committing,
+    Staging,
+    Published,
     Entering(SceneInstanceId),
 }
 
@@ -137,11 +145,19 @@ enum TransitionStep {
 /// provides current progress between those messages.
 #[derive(Default, Resource)]
 pub struct SceneTransition {
+    switch_epoch: Arc<AtomicU64>,
     phase: SceneTransitionPhase,
     active: Option<ActiveTransition>,
 }
 
 impl SceneTransition {
+    pub(super) fn with_epoch(switch_epoch: Arc<AtomicU64>) -> Self {
+        Self {
+            switch_epoch,
+            ..Self::default()
+        }
+    }
+
     pub fn begin_transition(&mut self, request: SceneTransitionRequest) -> Result<(), SceneError> {
         if self.active.is_some() {
             return Err(SceneError::TransitionInProgress);
@@ -149,6 +165,7 @@ impl SceneTransition {
         self.active = Some(ActiveTransition {
             request,
             step: TransitionStep::Queued,
+            switch_epoch: next_switch_epoch(&self.switch_epoch),
             elapsed: Duration::ZERO,
             cancelled: false,
         });
@@ -157,12 +174,12 @@ impl SceneTransition {
     }
 
     /// Requests cancellation and releases the preload at the next scene update boundary.
-    /// Returns false once the commit has begun.
+    /// Staging hooks can cancel until the incoming instance is published.
     pub fn cancel_transition(&mut self) -> bool {
         if let Some(active) = &mut self.active
             && matches!(
                 active.step,
-                TransitionStep::Queued | TransitionStep::Preloading(_)
+                TransitionStep::Queued | TransitionStep::Preloading(_) | TransitionStep::Staging
             )
             && !active.cancelled
         {
@@ -170,6 +187,10 @@ impl SceneTransition {
             return true;
         }
         false
+    }
+
+    fn cancelled(&self, active: &ActiveTransition) -> bool {
+        active.cancelled || active.switch_epoch != self.switch_epoch.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -188,6 +209,23 @@ impl SceneTransition {
     }
 }
 
+pub(super) fn staging_cancelled(world: &World) -> bool {
+    let transition = world.resource::<SceneTransition>();
+    transition
+        .active
+        .as_ref()
+        .is_none_or(|active| transition.cancelled(active))
+}
+
+pub(super) fn mark_published(world: &mut World) {
+    world
+        .resource_mut::<SceneTransition>()
+        .active
+        .as_mut()
+        .expect("staging transition")
+        .step = TransitionStep::Published;
+}
+
 pub(super) fn start_or_cancel(world: &mut World) {
     let transition = world.resource::<SceneTransition>();
     let Some(active) = &transition.active else {
@@ -195,7 +233,10 @@ pub(super) fn start_or_cancel(world: &mut World) {
     };
     let request = active.request;
     let scene_id = request.scene_id;
-    let cancelled = active.cancelled;
+    let cancelled = matches!(
+        active.step,
+        TransitionStep::Queued | TransitionStep::Preloading(_)
+    ) && transition.cancelled(active);
     if matches!(active.step, TransitionStep::Queued) {
         let phase = transition.phase;
         emit(world, SceneTransitionEvent::Started { scene_id });
@@ -227,12 +268,12 @@ pub(super) fn advance(world: &mut World) {
     };
     if matches!(
         active.step,
-        TransitionStep::Queued | TransitionStep::Committing
+        TransitionStep::Queued | TransitionStep::Staging | TransitionStep::Published
     ) {
         return;
     }
     let request = active.request;
-    if active.cancelled {
+    if matches!(active.step, TransitionStep::Preloading(_)) && transition.cancelled(active) {
         finish(
             world,
             SceneTransitionEvent::Cancelled {
@@ -286,15 +327,9 @@ pub(super) fn advance(world: &mut World) {
         if !ready || active.elapsed < hold {
             return;
         }
-        active.step = TransitionStep::Committing;
+        active.step = TransitionStep::Staging;
         match activate_preload(world, preload) {
             Ok((old_instance, new_instance)) => {
-                world
-                    .resource_mut::<SceneTransition>()
-                    .active
-                    .as_mut()
-                    .expect("committing transition")
-                    .step = TransitionStep::Entering(new_instance);
                 emit(
                     world,
                     SceneTransitionEvent::Committed {
@@ -303,6 +338,16 @@ pub(super) fn advance(world: &mut World) {
                         scene_id,
                     },
                 );
+                if !is_current_instance(world, new_instance) {
+                    finish(world, SceneTransitionEvent::Cancelled { scene_id });
+                    return;
+                }
+                world
+                    .resource_mut::<SceneTransition>()
+                    .active
+                    .as_mut()
+                    .expect("published transition")
+                    .step = TransitionStep::Entering(new_instance);
                 change_phase(
                     world,
                     scene_id,
@@ -313,21 +358,29 @@ pub(super) fn advance(world: &mut World) {
             }
             Err(error) => {
                 world.resource_mut::<SceneManager>().cancel_preload(preload);
-                finish(
-                    world,
+                let event = if staging_cancelled(world) {
+                    SceneTransitionEvent::Cancelled { scene_id }
+                } else {
                     SceneTransitionEvent::Failed {
                         scene_id,
                         message: error.to_string(),
-                    },
-                );
+                    }
+                };
+                finish(world, event);
                 return;
             }
         }
     }
 
-    let mut transition = world.resource_mut::<SceneTransition>();
-    let active = transition.active.as_mut().expect("entering transition");
+    let transition = world.resource_mut::<SceneTransition>();
+    let active = transition.active.as_ref().expect("entering transition");
     if let TransitionStep::Entering(instance) = active.step {
+        if !is_current_instance(world, instance) {
+            finish(world, SceneTransitionEvent::Cancelled { scene_id });
+            return;
+        }
+        let mut transition = world.resource_mut::<SceneTransition>();
+        let active = transition.active.as_mut().expect("entering transition");
         active.elapsed = active.elapsed.saturating_add(delta);
         if active.elapsed >= enter {
             finish(
@@ -340,6 +393,22 @@ pub(super) fn advance(world: &mut World) {
             };
         }
     }
+}
+
+fn is_current_instance(world: &World, instance: SceneInstanceId) -> bool {
+    let manager = world.resource::<SceneManager>();
+    manager.main_instance() == Some(instance)
+        && manager.entities(instance).is_some_and(|entities| {
+            entities.is_empty()
+                || entities.iter().any(|(&entity, &live)| {
+                    super::has_live_identity(
+                        world,
+                        super::LiveEntityAddress { instance, entity },
+                        live,
+                    )
+                })
+        })
+        && !manager.unload.contains(&instance)
 }
 
 fn loading_phase(

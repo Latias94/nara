@@ -17,25 +17,27 @@ use bevy_ecs::{
 use nara_app::{App, RuntimeTimeSettings, VirtualTime};
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetLoadContext, AssetLoadError,
-    AssetLoader, AssetPlugin, AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetMode,
-    RuntimeAssetSource, SegmentBudgetConfig, SegmentError, SegmentGet, SegmentHttpResponse,
-    SegmentMemory, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+    AssetLoader, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
+    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    SegmentBudgetConfig, SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink,
+    SegmentTransport, SegmentedAssetBackend,
     cooked::{
         AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct, NpakCompression,
         NpakInput, SegmentId, encode_npak,
     },
-    load_asset_sync, prepare_asset_product,
+    evict_runtime_asset, load_asset_sync, prepare_asset_product,
     source::{MemoryAssetSource, asset_product_path},
 };
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    RegisterSceneComponent, SceneAsset, SceneError, SceneInstanceId, SceneLoadState, SceneManager,
-    SceneMember, ScenePlugin, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
-    SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+    PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
+    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, SceneTransition,
+    SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
+    SceneTransitionRequest,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
-    cook::cook_scene,
-    switch_scene_sync,
+    cook::{cook_prefab, cook_scene},
+    register_scene_dependency_validator, switch_scene_sync,
 };
 
 const A: u128 = 1;
@@ -47,6 +49,8 @@ const LEAF: u128 = 6;
 const OPTIONAL: u128 = 7;
 const EMBEDDED: u128 = 8;
 const EMBEDDED_LEAF: u128 = 9;
+const RELOADED_LEAF: u128 = 10;
+const PREFAB: u128 = 11;
 
 fn asset(id: u128) -> AssetId {
     AssetId::try_from_uuid(uuid::Uuid::from_u128(id)).unwrap()
@@ -70,7 +74,19 @@ struct Sector {
     number: u32,
 }
 
-struct ImageLoader(Option<AssetProductRef>);
+struct ImageLoader {
+    embedded: Option<AssetProductRef>,
+    preload: Option<AssetProductRef>,
+}
+
+impl Default for ImageLoader {
+    fn default() -> Self {
+        Self {
+            embedded: None,
+            preload: Some(product(LEAF)),
+        }
+    }
+}
 
 impl AssetLoader for ImageLoader {
     type Asset = Vec<u8>;
@@ -85,14 +101,16 @@ impl AssetLoader for ImageLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
-        if let Some(reference) = self.0 {
+        if let Some(reference) = self.embedded {
             context.read_product_dependency(reference, Some(NpakEntryKind::Raw))?;
         }
-        context.record_dependency(AssetDependencyEdge::new(
-            product(LEAF),
-            Some(NpakEntryKind::Raw),
-            AssetDependencyKind::Preload,
-        ));
+        if let Some(reference) = self.preload {
+            context.record_dependency(AssetDependencyEdge::new(
+                reference,
+                Some(NpakEntryKind::Raw),
+                AssetDependencyKind::Preload,
+            ));
+        }
         context.record_dependency(AssetDependencyEdge::new(
             product(OPTIONAL),
             Some(NpakEntryKind::Audio),
@@ -164,6 +182,7 @@ fn memory_source() -> RuntimeAssetSource {
         (LEAF, NpakEntryKind::Raw, vec![3]),
         (EMBEDDED, NpakEntryKind::Raw, vec![4]),
         (EMBEDDED_LEAF, NpakEntryKind::Raw, vec![5]),
+        (RELOADED_LEAF, NpakEntryKind::Raw, vec![6]),
     ];
     let mut files = MemoryAssetSource::new();
     let kinds = entries.map(|(id, kind, bytes)| {
@@ -180,7 +199,7 @@ fn app(source: RuntimeAssetSource, register_hooks: impl FnOnce(&mut World)) -> A
     app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
         .unwrap();
     app.register_scene_component::<Sector>().unwrap();
-    app.register_asset_loader(ImageLoader(None)).unwrap();
+    app.register_asset_loader(ImageLoader::default()).unwrap();
     app.register_asset_loader(RawLoader).unwrap();
     app.register_asset_loader(MaterialLoader).unwrap();
     app.set_asset_source(source).unwrap();
@@ -325,7 +344,10 @@ fn scene_closure_follows_registered_edges_of_an_embedded_product() {
     prepare_asset_product(
         &source,
         product(SHARED),
-        &ImageLoader(Some(product(EMBEDDED))),
+        &ImageLoader {
+            embedded: Some(product(EMBEDDED)),
+            ..ImageLoader::default()
+        },
     )
     .unwrap()
     .publish(world, handle)
@@ -358,6 +380,360 @@ fn scene_closure_follows_registered_edges_of_an_embedded_product() {
             .get_product_handle::<usize>(product(EMBEDDED))
             .is_none()
     );
+}
+
+#[test]
+fn reloading_a_resident_dependency_refreshes_the_active_scene_lease() {
+    let source = memory_source();
+    let mut app = app(source.clone(), |_| {});
+    let world = app.world_mut().unwrap();
+    let instance = switch_scene_sync(world, asset(A)).unwrap();
+    let snapshot = world
+        .resource::<SceneManager>()
+        .entities(instance)
+        .unwrap()
+        .clone();
+    let handle = load_asset_sync::<Vec<u8>>(world, asset(SHARED)).unwrap();
+    load_asset_sync::<usize>(world, asset(RELOADED_LEAF)).unwrap();
+    assert_eq!(
+        leases(world, [A, SHARED, LEAF, RELOADED_LEAF]),
+        [1, 1, 1, 0]
+    );
+
+    prepare_asset_product(
+        &source,
+        product(SHARED),
+        &ImageLoader {
+            preload: Some(product(RELOADED_LEAF)),
+            ..ImageLoader::default()
+        },
+    )
+    .unwrap()
+    .publish(world, handle)
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), Some(instance));
+    assert_eq!(manager.entities(instance), Some(&snapshot));
+    assert_eq!(
+        manager.asset_lease(instance).unwrap().products(),
+        [A, SHARED, A_ONLY, RELOADED_LEAF].map(product)
+    );
+    assert_eq!(
+        leases(world, [A, SHARED, LEAF, RELOADED_LEAF]),
+        [1, 1, 0, 1]
+    );
+    assert_eq!(
+        evict_runtime_asset::<usize>(world, product(RELOADED_LEAF)).unwrap(),
+        None
+    );
+    assert_eq!(
+        evict_runtime_asset::<usize>(world, product(LEAF)).unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_ready_preload_rejects_root_and_dependency_slot_changes_during_staging() {
+    #[derive(Resource, Clone, Copy)]
+    enum ReplaceSlot {
+        Root,
+        Dependency,
+    }
+
+    for slot in [ReplaceSlot::Root, ReplaceSlot::Dependency] {
+        let mut app = app(memory_source(), |world| {
+            world.insert_resource(slot);
+            world
+                .register_component_hooks::<Sector>()
+                .on_add(|mut world, hook| {
+                    if world.get::<Sector>(hook.entity).unwrap().number != B as u32 {
+                        return;
+                    }
+                    let slot = *world.resource::<ReplaceSlot>();
+                    world.commands().queue(move |world: &mut World| match slot {
+                        ReplaceSlot::Root => {
+                            let handle = world
+                                .resource::<AssetServer>()
+                                .get_product_handle(product(B))
+                                .unwrap();
+                            let replacement = SceneAsset::from_cooked(scene(A)).unwrap();
+                            world
+                                .resource_mut::<Assets<SceneAsset>>()
+                                .insert(handle, replacement);
+                        }
+                        ReplaceSlot::Dependency => {
+                            let handle = world
+                                .resource::<AssetServer>()
+                                .get_product_handle(product(SHARED))
+                                .unwrap();
+                            world
+                                .resource_mut::<Assets<Vec<u8>>>()
+                                .get_mut(handle)
+                                .unwrap()
+                                .clear();
+                        }
+                    });
+                });
+        });
+        register_scene_dependency_validator::<Sector>(&mut app, |world, _, sector| {
+            if sector.number == B as u32 {
+                let handle = world
+                    .resource::<AssetServer>()
+                    .get_product_handle(product(SHARED))
+                    .unwrap();
+                if world
+                    .resource::<Assets<Vec<u8>>>()
+                    .get(handle)
+                    .unwrap()
+                    .is_empty()
+                {
+                    return Err("the image must have bytes".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let original = switch_scene_sync(world, asset(A)).unwrap();
+        load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+        let manager = world.resource::<SceneManager>();
+        let snapshot = manager.entities(original).unwrap().clone();
+        let revision = manager.revision();
+        let entity_count = world.iter_entities().count();
+        let preload = world.resource_mut::<SceneManager>().preload_scene(asset(B));
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let world = app.world_mut().unwrap();
+        let mut manager = world.resource_mut::<SceneManager>();
+        assert_eq!(
+            manager.preload_progress(preload),
+            Some(&SceneLoadProgress::Ready)
+        );
+        let candidate = manager.switch_to_preloaded_scene(preload).unwrap();
+        let mut cursor = world
+            .resource::<Messages<SceneEvent>>()
+            .get_cursor_current();
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let world = app.world();
+        let message = match slot {
+            ReplaceSlot::Root => SceneError::PreloadStale { scene_id: asset(B) },
+            ReplaceSlot::Dependency => SceneError::DependencyChanged {
+                scene_id: asset(B),
+                reference: product(SHARED),
+            },
+        }
+        .to_string();
+        assert_eq!(
+            world.resource::<SceneManager>().state(candidate),
+            Some(&SceneLoadState::Failed(message.clone()))
+        );
+        assert_eq!(
+            cursor
+                .read(world.resource::<Messages<SceneEvent>>())
+                .cloned()
+                .collect::<Vec<_>>(),
+            [SceneEvent::Failed {
+                instance: candidate,
+                scene_id: asset(B),
+                message,
+            }]
+        );
+        assert_original(world, original, &snapshot, revision, entity_count);
+    }
+}
+
+#[test]
+fn rollback_and_unload_reclaim_members_created_by_removal_hooks() {
+    #[derive(Resource, Default)]
+    struct LateMembers(Vec<Entity>);
+
+    let mut app = app(memory_source(), |world| {
+        world.init_resource::<LateMembers>();
+        world
+            .register_component_hooks::<Sector>()
+            .on_add(remove_required_marker)
+            .on_remove(|mut world, hook| {
+                let member = *world.get::<SceneMember>(hook.entity).unwrap();
+                world.commands().queue(move |world: &mut World| {
+                    let late = world.spawn(member).id();
+                    world.resource_mut::<LateMembers>().0.push(late);
+                });
+            });
+    });
+    let world = app.world_mut().unwrap();
+    let original = switch_scene_sync(world, asset(A)).unwrap();
+    load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+    let manager = world.resource::<SceneManager>();
+    let snapshot = manager.entities(original).unwrap().clone();
+    let revision = manager.revision();
+    let entity_count = world.iter_entities().count();
+    let candidate = world.resource_mut::<SceneManager>().switch_scene(asset(B));
+    let mut cursor = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    assert_original(world, original, &snapshot, revision, entity_count);
+    let message = SceneError::ActivationCancelled { scene_id: asset(B) }.to_string();
+    assert_eq!(
+        world.resource::<SceneManager>().state(candidate),
+        Some(&SceneLoadState::Failed(message.clone()))
+    );
+    assert_eq!(
+        cursor
+            .read(world.resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [SceneEvent::Failed {
+            instance: candidate,
+            scene_id: asset(B),
+            message,
+        }]
+    );
+    assert_eq!(world.resource::<LateMembers>().0.len(), 1);
+    for &late in &world.resource::<LateMembers>().0 {
+        assert!(world.get_entity(late).is_err());
+    }
+
+    world.resource_mut::<SceneManager>().despawn_scene(original);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(world.resource::<SceneManager>().state(original), None);
+    assert_eq!(world.resource::<LateMembers>().0.len(), 2);
+    assert!(
+        world
+            .iter_entities()
+            .all(|entity| !entity.contains::<SceneMember>())
+    );
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .leased_products()
+            .is_empty()
+    );
+}
+
+struct ImportPayloadSource(RuntimeAssetSource);
+
+impl RuntimeAssetBackend for ImportPayloadSource {
+    fn mode(&self) -> RuntimeAssetMode {
+        self.0.backend().mode()
+    }
+
+    fn read_asset(
+        &self,
+        id: AssetId,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<Vec<u8>, AssetLoadError> {
+        self.read_product(AssetProductRef::primary(id), expected)
+            .map(|payload| payload.bytes)
+    }
+
+    fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let mut payload = self.0.backend().read_product(reference, expected)?;
+        if reference == product(SHARED) {
+            payload.dependencies.push(product(EMBEDDED));
+        }
+        Ok(payload)
+    }
+
+    fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+        self.0.backend().kind(id)
+    }
+}
+
+#[test]
+fn an_imported_raw_companion_is_pinned_without_a_raw_loader() {
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    app.register_scene_component::<Sector>().unwrap();
+    app.register_asset_loader(ImageLoader {
+        embedded: None,
+        preload: None,
+    })
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(
+        ImportPayloadSource(memory_source()),
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let instance = switch_scene_sync(world, asset(B)).unwrap();
+    let server = world.resource::<AssetServer>();
+    assert_eq!(
+        server.dependency_graph().dependents_of(product(EMBEDDED)),
+        [product(SHARED)]
+    );
+    assert_eq!(
+        world
+            .resource::<SceneManager>()
+            .asset_lease(instance)
+            .unwrap()
+            .products(),
+        [B, SHARED, EMBEDDED].map(product)
+    );
+    assert!(!world.contains_resource::<Assets<usize>>());
+}
+
+#[test]
+fn a_loaded_prefab_indexes_hard_and_weak_edges_and_leases_only_required_products() {
+    #[derive(Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "fixture.DeferredPrefabLink", version = 1)]
+    struct DeferredPrefabLink {
+        #[schema(asset_demand = deferred)]
+        target: AssetId,
+    }
+
+    let mut document =
+        SceneDocument::new(DocumentId::try_from_uuid(uuid::Uuid::from_u128(PREFAB)).unwrap());
+    let mut root = SceneEntity::new(entity(21), "Prefab root");
+    root.set(&SpriteSource {
+        image: Some(asset(SHARED)),
+        ..Default::default()
+    })
+    .unwrap();
+    root.set(&DeferredPrefabLink {
+        target: asset(OPTIONAL),
+    })
+    .unwrap();
+    document.entities.push(root);
+    let schemas =
+        ComponentSchemaCatalog::from_components([DeferredPrefabLink::type_schema().unwrap()])
+            .unwrap();
+    let cooked = cook_prefab(asset(PREFAB), &document, &schemas, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    let source = memory_source().with_product_overrides(
+        [(product(PREFAB), NpakEntryKind::Prefab, cooked.bytes)],
+        None,
+    );
+    let mut app = app(source, |_| {});
+    let world = app.world_mut().unwrap();
+    load_asset_sync::<PrefabAsset>(world, asset(PREFAB)).unwrap();
+    let server = world.resource::<AssetServer>();
+    let graph = server.dependency_graph();
+    assert_eq!(
+        graph.dependencies_of(product(PREFAB)),
+        [
+            AssetDependencyEdge::new(product(SHARED), None, AssetDependencyKind::Hard),
+            AssetDependencyEdge::new(product(OPTIONAL), None, AssetDependencyKind::Weak),
+        ]
+    );
+    assert_eq!(graph.dependents_of(product(SHARED)), [product(PREFAB)]);
+    assert_eq!(graph.dependents_of(product(OPTIONAL)), [product(PREFAB)]);
+    let lease = server.acquire_lease_closure(product(PREFAB));
+    assert_eq!(lease.products(), [SHARED, PREFAB].map(product));
 }
 
 fn begin(
@@ -611,6 +987,179 @@ fn transitions_report_preload_and_commit_failures_and_release_all_incoming_pins(
         );
         assert_eq!(leases(app.world(), [target]), [0]);
         assert_original(app.world(), original, &snapshot, revision, entity_count);
+    }
+}
+
+#[test]
+fn a_staging_hook_can_cancel_the_transition_before_it_publishes() {
+    let mut app = app(memory_source(), |world| {
+        world
+            .register_component_hooks::<Sector>()
+            .on_add(|mut world, hook| {
+                if world.get::<Sector>(hook.entity).unwrap().number == B as u32 {
+                    assert_eq!(
+                        world.resource::<SceneManager>().ready_instances().count(),
+                        1
+                    );
+                    assert!(world.resource_mut::<SceneTransition>().cancel_transition());
+                }
+            });
+    });
+    let world = app.world_mut().unwrap();
+    let original = switch_scene_sync(world, asset(A)).unwrap();
+    load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+    let manager = world.resource::<SceneManager>();
+    let snapshot = manager.entities(original).unwrap().clone();
+    let revision = manager.revision();
+    let entity_count = world.iter_entities().count();
+    let mut cursor = begin(
+        world,
+        SceneTransitionRequest::new(asset(B), SceneTransitionKind::Immediate),
+    );
+    let mut events = Vec::new();
+    step(&mut app, 0, &mut cursor, &mut events);
+    progress(&app, SceneTransitionPhase::Idle, 0.0);
+    assert_eq!(
+        events.last(),
+        Some(&SceneTransitionEvent::Cancelled { scene_id: asset(B) })
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SceneTransitionEvent::Committed { .. } | SceneTransitionEvent::Failed { .. }
+    )));
+    assert_original(app.world(), original, &snapshot, revision, entity_count);
+}
+
+#[test]
+fn retirement_that_unloads_the_published_main_ends_the_transition() {
+    let mut app = app(memory_source(), |world| {
+        world
+            .register_component_hooks::<Sector>()
+            .on_remove(|mut world, hook| {
+                if world.get::<Sector>(hook.entity).unwrap().number == A as u32 {
+                    let mut manager = world.resource_mut::<SceneManager>();
+                    let incoming = manager.main_instance().unwrap();
+                    assert_eq!(manager.state(incoming), Some(&SceneLoadState::Ready));
+                    manager.despawn_scene(incoming);
+                    assert!(!world.resource_mut::<SceneTransition>().cancel_transition());
+                }
+            });
+    });
+    let world = app.world_mut().unwrap();
+    let original = switch_scene_sync(world, asset(A)).unwrap();
+    load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+    let request = SceneTransitionRequest::new(
+        asset(B),
+        SceneTransitionKind::Custom {
+            out_duration: Duration::ZERO,
+            in_duration: Duration::from_millis(100),
+        },
+    );
+    let mut cursor = begin(world, request);
+    let mut events = Vec::new();
+    step(&mut app, 0, &mut cursor, &mut events);
+    progress(&app, SceneTransitionPhase::Idle, 0.0);
+    step(&mut app, 200, &mut cursor, &mut events);
+    let incoming = events
+        .iter()
+        .find_map(|event| match event {
+            SceneTransitionEvent::Committed {
+                old_instance,
+                new_instance,
+                scene_id,
+            } => {
+                assert_eq!(*old_instance, Some(original));
+                assert_eq!(*scene_id, asset(B));
+                Some(*new_instance)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        events.last(),
+        Some(&SceneTransitionEvent::Cancelled { scene_id: asset(B) })
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SceneTransitionEvent::Completed { .. }
+            | SceneTransitionEvent::PhaseChanged {
+                phase: SceneTransitionPhase::Entering { .. },
+                ..
+            }
+    )));
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), None);
+    assert_eq!(manager.state(incoming), None);
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .leased_products()
+            .is_empty()
+    );
+}
+
+#[test]
+fn direct_switches_supersede_older_transitions_during_exit_or_loading() {
+    for synchronous in [false, true] {
+        let mut app = app(memory_source(), |_| {});
+        let world = app.world_mut().unwrap();
+        let original = switch_scene_sync(world, asset(A)).unwrap();
+        load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+        let request = SceneTransitionRequest::new(
+            asset(B),
+            SceneTransitionKind::Fade {
+                out_duration: Duration::from_millis(100),
+                hold_min_duration: Duration::from_millis(100),
+                in_duration: Duration::from_millis(100),
+            },
+        );
+        let mut cursor = begin(world, request);
+        let mut events = Vec::new();
+        step(
+            &mut app,
+            if synchronous { 100 } else { 25 },
+            &mut cursor,
+            &mut events,
+        );
+        if synchronous {
+            progress(
+                &app,
+                SceneTransitionPhase::Loading {
+                    progress: 1.0,
+                    loaded: 3,
+                    total: 3,
+                },
+                1.0,
+            );
+        } else {
+            progress(&app, SceneTransitionPhase::Exiting { progress: 0.25 }, 0.25);
+        }
+        assert_eq!(leases(app.world(), [B, SHARED]), [1, 2]);
+        let world = app.world_mut().unwrap();
+        let winner = if synchronous {
+            switch_scene_sync(world, asset(A)).unwrap()
+        } else {
+            world.resource_mut::<SceneManager>().switch_scene(asset(A))
+        };
+        step(&mut app, 300, &mut cursor, &mut events);
+        assert_ne!(winner, original);
+        assert_eq!(
+            app.world().resource::<SceneManager>().main_instance(),
+            Some(winner)
+        );
+        assert_eq!(leases(app.world(), [A, B, SHARED]), [1, 0, 1]);
+        progress(&app, SceneTransitionPhase::Idle, 0.0);
+        assert_eq!(
+            events.last(),
+            Some(&SceneTransitionEvent::Cancelled { scene_id: asset(B) })
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SceneTransitionEvent::Committed { .. }))
+        );
     }
 }
 

@@ -28,13 +28,19 @@ fn graph_indexes_exact_products_and_replaces_outgoing_edges() {
     assert_eq!(graph.dependents_of(b), [a, d]);
     assert_eq!(graph.dependents_of(auxiliary), [a]);
     assert_eq!(graph.dependents_of(c), [a]);
+    let revision = graph.revision();
+    graph.set_dependencies(a, [hard(auxiliary), hard(c), preload]);
+    graph.remove_owner(c);
+    assert_eq!(graph.revision(), revision);
 
     graph.set_dependencies(a, [hard(d)]);
+    assert_eq!(graph.revision(), revision + 1);
     assert_eq!(graph.dependents_of(b), [d]);
     assert!(graph.dependents_of(auxiliary).is_empty());
     assert!(graph.dependents_of(c).is_empty());
     assert_eq!(graph.dependents_of(d), [a]);
     graph.remove_owner(d);
+    assert_eq!(graph.revision(), revision + 2);
     assert!(graph.dependencies_of(d).is_empty());
     assert!(graph.dependents_of(b).is_empty());
     assert_eq!(graph.dependents_of(d), [a]);
@@ -116,12 +122,14 @@ mod runtime {
     use super::*;
     use nara_app::App;
     use nara_asset::{
-        AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin, AssetServer,
-        AssetStates, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
-        RuntimeAssetSource, evict_runtime_asset, load_asset_product_sync, prepare_asset_product,
-        reload_asset_product_sync,
+        AssetAppExt, AssetLease, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
+        AssetServer, AssetStates, Assets, Handle, PreparedAsset, RuntimeAssetBackend,
+        RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource, evict_runtime_asset,
+        load_asset_product_sync, prepare_asset_product, reload_asset_product_sync,
         source::{MemoryAssetSource, asset_product_path},
     };
+
+    use nara_ecs::{Resource, World};
 
     struct PayloadBackend {
         owner: AssetProductRef,
@@ -214,12 +222,15 @@ mod runtime {
         );
 
         let handle = load_asset_product_sync::<u8>(app.world_mut().unwrap(), owner).unwrap();
-        let imported_edge = AssetDependencyEdge::new(imported, None, AssetDependencyKind::Hard);
         let server = app.world().resource::<AssetServer>();
-        assert_eq!(
-            server.dependency_graph().dependencies_of(owner),
-            [imported_edge, edge]
-        );
+        let [imported_edge, explicit] = server.dependency_graph().dependencies_of(owner) else {
+            panic!("expected an importer edge and a typed edge");
+        };
+        assert_eq!(imported_edge.target, imported);
+        assert_eq!(imported_edge.kind, AssetDependencyKind::Hard);
+        assert!(imported_edge.is_embedded());
+        assert_eq!(*explicit, edge);
+        let imported_edge = *imported_edge;
         assert_eq!(
             app.world()
                 .resource::<AssetStates>()
@@ -246,6 +257,92 @@ mod runtime {
                 .dependents_of(imported)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn eviction_flushes_lease_acquisition_before_checking_the_registry() {
+        #[derive(Resource)]
+        struct HeldLease(AssetLease);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let [owner, other] = [1, 2].map(product);
+            let mut app = App::new();
+            app.add_plugin(AssetPlugin).unwrap();
+            app.register_asset_loader(Loader(hard(other))).unwrap();
+            app.set_asset_source(RuntimeAssetSource::new(PayloadBackend {
+                owner,
+                imported: other,
+                reject: false,
+            }))
+            .unwrap();
+            let world = app.world_mut().unwrap();
+            load_asset_product_sync::<u8>(world, owner).unwrap();
+            world.commands().queue(move |world: &mut World| {
+                let lease = world.resource::<AssetServer>().acquire_lease(other);
+                world.insert_resource(HeldLease(lease));
+            });
+            assert_eq!(evict_runtime_asset::<u8>(world, owner).unwrap(), Some(7));
+            assert_eq!(world.resource::<HeldLease>().0.products(), [other]);
+            assert!(world.resource::<AssetServer>().leases().is_leased(other));
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("eviction blocked while flushing a lease acquisition");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_publication_keeps_the_newest_slot_and_its_edges() {
+        #[derive(Resource)]
+        struct ReplaceOnAdd(Option<(Handle<u8>, PreparedAsset<u8>)>);
+
+        let [owner, original, outer, inner] = [1, 2, 3, 4].map(product);
+        let source = |imported| {
+            RuntimeAssetSource::new(PayloadBackend {
+                owner,
+                imported,
+                reject: false,
+            })
+        };
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        app.world_mut()
+            .unwrap()
+            .register_component_hooks::<Assets<u8>>()
+            .on_add(|mut world, _| {
+                let replace = world
+                    .get_resource_mut::<ReplaceOnAdd>()
+                    .and_then(|mut pending| pending.0.take());
+                if let Some((handle, asset)) = replace {
+                    world
+                        .commands()
+                        .queue(move |world: &mut World| asset.publish(world, handle).unwrap());
+                }
+            });
+        app.register_asset_loader(Loader(hard(original))).unwrap();
+        app.set_asset_source(source(original)).unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_product_sync::<u8>(world, owner).unwrap();
+        let inner_candidate =
+            prepare_asset_product(&source(inner), owner, &Loader(hard(inner))).unwrap();
+        world.insert_resource(ReplaceOnAdd(Some((handle, inner_candidate))));
+        let outer_candidate =
+            prepare_asset_product(&source(outer), owner, &Loader(hard(outer))).unwrap();
+        outer_candidate.publish(world, handle).unwrap();
+
+        let states = world.resource::<AssetStates>();
+        let state = states.state(handle.id()).unwrap();
+        assert_eq!(state.version().raw(), 3);
+        assert_eq!(state.dependencies(), [inner]);
+        assert_eq!(
+            states.published_slot_revision(handle.id()),
+            Some(&world.resource::<Assets<u8>>().slot_revision(handle))
+        );
+        let graph = world.resource::<AssetServer>().dependency_graph();
+        assert_eq!(graph.dependents_of(inner), [owner]);
+        assert!(graph.dependents_of(outer).is_empty());
+        assert!(graph.dependents_of(original).is_empty());
     }
 
     #[test]
@@ -336,6 +433,12 @@ mod cooked {
         assert!(!source.is_resident(key, Some(NpakEntryKind::Audio)));
         assert!(!source.is_resident(product(2), None));
         assert!(source.backend().read_resident(key, None).is_err());
+        let cancel = SegmentCancellation::default();
+        let request = pin!(source.request_product(key, &cancel));
+        assert!(matches!(
+            request.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(_))
+        ));
     }
 
     struct InMemoryTransport {
@@ -368,11 +471,13 @@ mod cooked {
         }
     }
 
-    #[test]
-    fn cold_probes_never_fetch_or_stage_and_pins_block_pack_eviction() {
-        let [boot, later, absent] = [1, 2, 3].map(product);
+    fn two_segments(
+        boot: AssetProductRef,
+        later: AssetProductRef,
+        bytes: &[u8],
+    ) -> (SegmentedAssetBackend, Vec<u8>, Arc<AtomicUsize>) {
         let boot_pack = pack(boot, b"boot", NpakCompression::None);
-        let later_pack = pack(later, &vec![3; 256 * 1024], NpakCompression::Lz4);
+        let later_pack = pack(later, bytes, NpakCompression::Lz4);
         let segment = SegmentId(1);
         let manifest = AssetBuildManifest::new(
             descriptor(&boot_pack),
@@ -405,6 +510,50 @@ mod cooked {
             },
             SegmentBudgetConfig::default(),
         );
+        (backend, boot_pack, gets)
+    }
+
+    fn fetch(source: &RuntimeAssetSource, key: AssetProductRef) {
+        let cancel = SegmentCancellation::default();
+        let request = pin!(source.request_product(key, &cancel));
+        assert!(matches!(
+            request.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn lease_registration_expires_with_the_mount_even_when_the_backend_is_retained() {
+        let [boot, later] = [1, 2].map(product);
+        let segment = SegmentId(1);
+        let (old, _, _) = two_segments(boot, later, b"previous mount");
+        let (new, _, _) = two_segments(boot, later, b"current mount");
+        let old_source = RuntimeAssetSource::new(old.clone());
+        let new_source = RuntimeAssetSource::new(new.clone());
+        fetch(&old_source, later);
+        fetch(&new_source, later);
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        app.set_asset_source(old_source.clone().with_product_overrides([], None))
+            .unwrap();
+        let old_pin = app.world().resource::<AssetServer>().acquire_lease(later);
+        assert!(!old.evict_segment(segment));
+        drop(old_pin);
+
+        app.set_asset_source(new_source).unwrap();
+        let pin = app.world().resource::<AssetServer>().acquire_lease(later);
+        assert!(old.evict_segment(segment));
+        assert!(!old_source.is_resident(later, None));
+        assert!(!new.evict_segment(segment));
+        drop(pin);
+        assert!(new.evict_segment(segment));
+    }
+
+    #[test]
+    fn cold_probes_never_fetch_or_stage_and_pins_block_pack_eviction() {
+        let [boot, later, absent] = [1, 2, 3].map(product);
+        let segment = SegmentId(1);
+        let (backend, boot_pack, gets) = two_segments(boot, later, &vec![3; 256 * 1024]);
         let fallback = RuntimeAssetSource::from_npak_bytes(boot_pack)
             .unwrap()
             .with_product_overrides(
@@ -434,12 +583,7 @@ mod cooked {
         app.add_plugin(AssetPlugin).unwrap();
         app.set_asset_source(source.clone()).unwrap();
         let lease = app.world().resource::<AssetServer>().acquire_lease(later);
-        let cancel = SegmentCancellation::default();
-        let request = pin!(source.request_product(later, &cancel));
-        assert!(matches!(
-            request.poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(()))
-        ));
+        fetch(&source, later);
         assert_eq!(gets.load(Ordering::Relaxed), 1);
         let output = backend.budget_used(SegmentMemory::ResidentOutput);
         assert!(output >= 256 * 1024);

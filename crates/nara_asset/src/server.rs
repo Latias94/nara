@@ -207,6 +207,8 @@ pub struct AssetServer {
     leases: AssetLeaseRegistry,
     #[cfg(feature = "runtime")]
     pub(crate) runtime: crate::runtime::RuntimeLoading,
+    #[cfg(feature = "runtime")]
+    pub(crate) mount_leases: Option<std::sync::Arc<AssetLeaseRegistry>>,
 }
 
 // Residency pins belong to the shared registry, independently of the catalogue snapshot.
@@ -246,6 +248,8 @@ impl AssetServer {
             leases: AssetLeaseRegistry::default(),
             #[cfg(feature = "runtime")]
             runtime: crate::runtime::RuntimeLoading::default(),
+            #[cfg(feature = "runtime")]
+            mount_leases: None,
         }
     }
 
