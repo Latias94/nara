@@ -1,7 +1,11 @@
 use std::{mem, sync::Arc, time::Duration};
 
-use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime, ValuePort};
+#[cfg(any(feature = "wgpu", test))]
+use fret_base::ValuePort;
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 
+#[cfg(feature = "wgpu")]
+use fret_core::{AtlasRegion, NodeKind, TextureResolution, TextureResource};
 use fret_core::{
     ChangeSource, DirtyFlags, FrameClockSample, ImeQuery, InputEvent, InputResponse, NodeId,
     PointerButton, PointerFilter, PointerId, SeatId, UiAction, UiCue, UiTree,
@@ -9,16 +13,16 @@ use fret_core::{
     paint::PaintCache,
     text::{Blob, GenericFamily, TextLayoutCache},
 };
-#[cfg(feature = "wgpu")]
-use fret_core::{NodeKind, TextureResolution, TextureResource};
 use fret_data::{
-    BlueprintError, ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint, UiValue,
+    BlueprintError, DataStore, UiBlueprint,
     frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput},
-    patch::{EnvironmentScope, MountOptions, MountedBlueprint},
+    patch::{MountOptions, MountedBlueprint},
 };
+#[cfg(any(feature = "wgpu", test))]
+use fret_data::{ColorScheme, SurfaceEnvironment, UiValue, patch::EnvironmentScope};
 use fret_render::{DrawList, UiSurface};
 #[cfg(feature = "wgpu")]
-use fret_render::{FontResolver, FontSource, NineSliceInsets, TextureId, UvRect};
+use fret_render::{FontResolver, FontSource, TextureId, UvRect};
 #[cfg(feature = "wgpu")]
 use std::collections::HashMap;
 
@@ -37,7 +41,15 @@ enum DocumentInputHandler {
 }
 
 #[cfg(feature = "wgpu")]
-pub(crate) type AtlasRegions = HashMap<TextureId, (TextureId, nara_asset::fret::FretAtlasSprite)>;
+pub(crate) type AtlasRegions = HashMap<TextureId, (TextureId, AtlasRegion)>;
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug)]
+struct SpriteAtlasBinding {
+    texture: TextureId,
+    logical: TextureResource,
+    mapped: TextureResource,
+}
 
 /// A retained Fret template with its data, interaction state, and reusable paint commands.
 #[derive(Debug)]
@@ -46,6 +58,7 @@ pub struct UiDocument {
     data: DataStore,
     mounted: MountedBlueprint,
     controls: BaseRuntime,
+    #[cfg(any(feature = "wgpu", test))]
     template: Box<str>,
     text: TextLayoutCache,
     paint: PaintCache,
@@ -65,6 +78,8 @@ pub struct UiDocument {
     inspection: Option<crate::debug_hud::InspectionObservation>,
     #[cfg(feature = "wgpu")]
     atlas_regions: AtlasRegions,
+    #[cfg(feature = "wgpu")]
+    sprite_resources: HashMap<NodeId, SpriteAtlasBinding>,
 }
 
 impl UiDocument {
@@ -110,6 +125,7 @@ impl UiDocument {
             data,
             mounted,
             controls,
+            #[cfg(any(feature = "wgpu", test))]
             template: template.into(),
             text,
             paint: PaintCache::new(),
@@ -133,32 +149,26 @@ impl UiDocument {
             inspection: None,
             #[cfg(feature = "wgpu")]
             atlas_regions: AtlasRegions::new(),
+            #[cfg(feature = "wgpu")]
+            sprite_resources: HashMap::new(),
         })
     }
 
     /// Applies a validated blueprint in place, retaining state for surviving node identities.
     pub fn patch(&mut self, blueprint: UiBlueprint) -> Result<(), BlueprintError> {
-        self.patch_candidate(blueprint.clone())?;
-        self.apply_validated_patch(blueprint)
-    }
-
-    pub(crate) fn apply_validated_patch(
-        &mut self,
-        blueprint: UiBlueprint,
-    ) -> Result<(), BlueprintError> {
-        // NOTE(upstream-fret): reload has no rollback after reconciliation. Detached validation
-        // covers public source values and replayable local controls, but cannot clone private
-        // values, host attachments, or in-flight interaction state through the public API.
         self.controls
             .reload(&mut self.tree, &mut self.data, &mut self.mounted, blueprint)
     }
 
+    /// Builds an independent candidate for GPU resource admission.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn patch_candidate(&self, blueprint: UiBlueprint) -> Result<Self, BlueprintError> {
         let mut candidate = self.detached()?;
-        candidate.apply_validated_patch(blueprint)?;
+        candidate.patch(blueprint)?;
         Ok(candidate)
     }
 
+    #[cfg(any(feature = "wgpu", test))]
     pub(crate) fn detached(&self) -> Result<Self, BlueprintError> {
         let snapshot = self.data.snapshot();
         let mut tree = UiTree::new();
@@ -250,12 +260,15 @@ impl UiDocument {
             inspection: None,
             #[cfg(feature = "wgpu")]
             atlas_regions: self.atlas_regions.clone(),
+            #[cfg(feature = "wgpu")]
+            sprite_resources: HashMap::new(),
         };
         candidate.install_fonts(&self.resources);
         candidate.resources = Arc::clone(&self.resources);
         Ok(candidate)
     }
 
+    #[cfg(any(feature = "wgpu", test))]
     fn live_environment(&self) -> Option<SurfaceEnvironment> {
         let surface = self.mounted.presenting_surface();
         let token = |name| {
@@ -399,8 +412,25 @@ impl UiDocument {
     #[cfg(feature = "wgpu")]
     pub(crate) fn set_atlas_regions(&mut self, regions: AtlasRegions) {
         if regions != self.atlas_regions {
+            restore_sprite_resources(&mut self.tree, &mut self.sprite_resources);
             self.atlas_regions = regions;
             self.tree.mark_dirty(self.root(), DirtyFlags::PAINT);
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn restore_atlas_bindings_for_flush(&mut self, refresh: bool) {
+        if !self.sprite_resources.is_empty()
+            && (refresh
+                || self.data.has_pending_publication(&self.tree)
+                || !self
+                    .mounted
+                    .pending_binding_nodes(&self.tree, &self.data, |_, property| {
+                        matches!(property, "texture" | "fallback-texture" | "fallback-color")
+                    })
+                    .is_empty())
+        {
+            restore_sprite_resources(&mut self.tree, &mut self.sprite_resources);
         }
     }
 
@@ -515,7 +545,11 @@ impl UiDocument {
             .set_font_scope(self.draw_list.font_scope());
         let before = self.tree.settled_layout_revision();
         #[cfg(feature = "wgpu")]
-        let mut atlas = AtlasRestore {
+        self.restore_atlas_bindings_for_flush(
+            metrics_changed || self.tree.has_dirty_surface_visuals(input.root),
+        );
+        #[cfg(feature = "wgpu")]
+        let mut atlas = ViewportAtlasRestore {
             tree: &mut self.tree,
             originals: Vec::new(),
         };
@@ -545,6 +579,8 @@ impl UiDocument {
         let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
         #[cfg(feature = "wgpu")]
         let original_atlas_nodes = &mut atlas.originals;
+        #[cfg(feature = "wgpu")]
+        let sprite_resources = &mut self.sprite_resources;
         let result = runtime.finish_with_context(
             input,
             (),
@@ -552,10 +588,14 @@ impl UiDocument {
                 input.layout(tree, text);
                 geometry_dirty |= has_dirty_geometry(tree);
                 #[cfg(feature = "wgpu")]
-                if original_atlas_nodes.is_empty()
-                    && (input.force_extract || tree.has_dirty_surface_visuals(input.root))
-                {
-                    map_atlas_nodes(tree, input.root, &self.atlas_regions, original_atlas_nodes);
+                if input.force_extract || tree.has_dirty_surface_visuals(input.root) {
+                    map_atlas_nodes(
+                        tree,
+                        input.root,
+                        &self.atlas_regions,
+                        sprite_resources,
+                        original_atlas_nodes,
+                    );
                 }
             },
             |()| None,
@@ -716,24 +756,22 @@ impl UiDocument {
     }
 
     fn has_transfer(&self, id: PointerId) -> bool {
-        // NOTE(upstream-fret): remove once upstream exposes a per-pointer transfer ownership query.
-        // Ordinary Fret pointer dispatch registers TransferDrag against the primary press.
         self.tree
-            .pointer_gesture(self.root(), id, PointerButton::Primary)
-            .and_then(|gesture| self.tree.gesture_arena().sequence(gesture))
-            .and_then(|sequence| self.tree.transfer_drag(sequence.key))
-            .is_some_and(|drag| drag.is_live())
+            .active_transfer_drags()
+            .any(|drag| drag.key.pointer == id)
     }
 
     /// Returns the button that owns the current mouse capture or drag, if any.
     pub fn mouse_capture_button(&self) -> Option<PointerButton> {
-        if self.has_transfer(PointerId::Mouse) {
-            Some(PointerButton::Primary)
-        } else {
-            self.tree
-                .pointer_capture(PointerId::Mouse)
-                .map(|capture| capture.button)
-        }
+        self.tree
+            .active_transfer_drags()
+            .find(|drag| drag.key.pointer == PointerId::Mouse)
+            .map(|drag| drag.key.button)
+            .or_else(|| {
+                self.tree
+                    .pointer_capture(PointerId::Mouse)
+                    .map(|capture| capture.button)
+            })
     }
 
     /// Publishes queued edits and returns host actions from the settled surface.
@@ -749,7 +787,6 @@ impl UiDocument {
             &mut self.controls,
         )
         .with_clock(self.clock);
-        runtime.flush([&mut self.mounted])?;
         runtime.publish([&mut self.mounted], |_, _, _, _| {})
     }
 
@@ -839,6 +876,7 @@ fn has_dirty_geometry(tree: &UiTree) -> bool {
     })
 }
 
+#[cfg(any(feature = "wgpu", test))]
 fn match_children(
     live: &UiTree,
     live_parent: NodeId,
@@ -864,13 +902,13 @@ fn match_children(
 }
 
 #[cfg(feature = "wgpu")]
-struct AtlasRestore<'a> {
+struct ViewportAtlasRestore<'a> {
     tree: &'a mut UiTree,
     originals: Vec<(NodeId, NodeKind, TextureResource)>,
 }
 
 #[cfg(feature = "wgpu")]
-impl Drop for AtlasRestore<'_> {
+impl Drop for ViewportAtlasRestore<'_> {
     fn drop(&mut self) {
         for (id, original, resource) in self.originals.drain(..) {
             if let Ok(mut node) = self.tree.node_mut(id) {
@@ -882,79 +920,118 @@ impl Drop for AtlasRestore<'_> {
 }
 
 #[cfg(feature = "wgpu")]
+fn restore_sprite_resources(
+    tree: &mut UiTree,
+    resources: &mut HashMap<NodeId, SpriteAtlasBinding>,
+) {
+    for (id, binding) in resources.drain() {
+        if let Some(NodeKind::Sprite { texture, .. }) = tree.kind(id)
+            && *texture == binding.texture
+            && let Some(mut resource) = tree.texture_resource(id).copied()
+            && resource.resolution == binding.mapped.resolution
+        {
+            resource.resolution = binding.logical.resolution;
+            let _ = tree.set_texture_resource(id, resource);
+        }
+    }
+}
+
+#[cfg(feature = "wgpu")]
 fn map_atlas_nodes(
     tree: &mut UiTree,
     root: NodeId,
     regions: &AtlasRegions,
+    sprite_resources: &mut HashMap<NodeId, SpriteAtlasBinding>,
     originals: &mut Vec<(NodeId, NodeKind, TextureResource)>,
 ) {
-    if regions.is_empty() {
-        return;
-    }
-    // Resolve the atlas before Fret extracts its sprite paint, including fit and mirroring.
-    // Restore the logical texture IDs after extraction so bindings keep their original values.
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
         pending.extend_from_slice(tree.children(id));
-        let Some(original) = tree.kind(id) else {
-            continue;
-        };
-        let mut mapped = original.clone();
-        let (texture, uv, nine_slice) = match &mut mapped {
-            NodeKind::Sprite {
-                texture,
-                uv,
-                nine_slice,
-            } => (Some(*texture), uv, Some(nine_slice)),
-            NodeKind::Viewport { texture, uv, .. } => (*texture, uv, None),
-            _ => continue,
-        };
         let resource = tree.texture_resource(id).copied().unwrap_or_default();
-        let Some((page, region)) = resource
-            .effective_texture(texture)
-            .and_then(|texture| regions.get(&texture))
-            .copied()
-        else {
-            continue;
-        };
-        let [left, top, right, bottom] = region.uv;
-        if *uv == UvRect::FULL
-            && let Some(slice) = nine_slice.filter(|slice| slice.is_none())
-        {
-            *slice = region
-                .nine_slice
-                .map(|[left, right, top, bottom]| NineSliceInsets {
-                    left,
-                    right,
-                    top,
-                    bottom,
-                    inset_scale: 1.0,
-                });
-        }
-        let width = right - left;
-        let height = bottom - top;
-        *uv = UvRect {
-            u0: left + uv.u0 * width,
-            v0: top + uv.v0 * height,
-            u1: left + uv.u1 * width,
-            v1: top + uv.v1 * height,
-        };
-        match &mut mapped {
-            NodeKind::Sprite { texture, .. } => *texture = page,
-            NodeKind::Viewport { texture, .. } => *texture = Some(page),
-            _ => unreachable!(),
-        }
-        let original = original.clone();
-        if let Ok(mut node) = tree.node_mut(id) {
-            originals.push((id, original, resource));
-            let _ = node.set_kind(mapped);
-            let _ = tree.set_texture_resource(
-                id,
-                TextureResource {
-                    resolution: Some(TextureResolution::Ready(page)),
-                    ..resource
+        match tree.kind(id) {
+            Some(NodeKind::Sprite { texture, .. }) => {
+                // The authored binding remains the logical sprite ID. Keep its resource
+                // resolution for the next binding settlement.
+                let texture = *texture;
+                let mut logical = resource;
+                if let Some(binding) = sprite_resources.get(&id)
+                    && binding.texture == texture
+                    && binding.mapped.resolution == resource.resolution
+                {
+                    logical.resolution = binding.logical.resolution;
+                }
+                if let Some((page, region)) = logical
+                    .effective_texture(Some(texture))
+                    .and_then(|texture| regions.get(&texture))
+                    .copied()
+                {
+                    let mapped = TextureResource {
+                        resolution: Some(TextureResolution::Ready(page)),
+                        ..logical
+                    };
+                    if tree.set_atlas_region(id, Some(region)).is_ok() {
+                        let _ = tree.set_texture_resource(id, mapped);
+                        sprite_resources.insert(
+                            id,
+                            SpriteAtlasBinding {
+                                texture,
+                                logical,
+                                mapped,
+                            },
+                        );
+                    }
+                } else {
+                    let _ = tree.set_atlas_region(id, None);
+                    let _ = tree.set_texture_resource(id, logical);
+                    sprite_resources.remove(&id);
+                }
+            }
+            Some(
+                original @ NodeKind::Viewport {
+                    texture,
+                    uv,
+                    fit,
+                    interactive,
                 },
-            );
+            ) => {
+                if originals.iter().any(|(mapped, _, _)| *mapped == id) {
+                    continue;
+                }
+                let Some((page, region)) = resource
+                    .effective_texture(*texture)
+                    .and_then(|texture| regions.get(&texture))
+                    .copied()
+                else {
+                    continue;
+                };
+                let original = original.clone();
+                let width = region.uv.u1 - region.uv.u0;
+                let height = region.uv.v1 - region.uv.v0;
+                let uv = UvRect {
+                    u0: region.uv.u0 + uv.u0 * width,
+                    v0: region.uv.v0 + uv.v0 * height,
+                    u1: region.uv.u0 + uv.u1 * width,
+                    v1: region.uv.v0 + uv.v1 * height,
+                };
+                let mapped = NodeKind::Viewport {
+                    texture: Some(page),
+                    uv,
+                    fit: *fit,
+                    interactive: *interactive,
+                };
+                if let Ok(mut node) = tree.node_mut(id) {
+                    originals.push((id, original, resource));
+                    let _ = node.set_kind(mapped);
+                    let _ = tree.set_texture_resource(
+                        id,
+                        TextureResource {
+                            resolution: Some(TextureResolution::Ready(page)),
+                            ..resource
+                        },
+                    );
+                }
+            }
+            _ => {}
         }
     }
 }

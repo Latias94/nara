@@ -64,6 +64,7 @@ const DOCUMENTS: &[(&str, &[u8])] = documents! {
         "components/toggle.fret",
         "components/toolbar.fret",
         "components/tooltip.fret",
+        "core.fret",
         "index.fret",
         "themes/comfortable.fret",
         "themes/dark.fret",

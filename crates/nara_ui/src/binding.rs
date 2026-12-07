@@ -91,7 +91,7 @@ impl UiEditTarget {
             .ok_or(UiCommitError::UnknownPath(path))?;
         hops.reverse();
         if !matches!(
-            WriterAuthority::for_path(store, path, None),
+            store.writer_authority(path),
             WriterAuthority::HostPath(_) | WriterAuthority::ProjectedHostPath { .. }
         ) {
             if !hops.is_empty() && store.is_host_source(source) {

@@ -150,6 +150,47 @@ template Hud {
 }
 
 #[test]
+fn secondary_transfer_reports_its_actual_capture_button() -> Result<(), BlueprintError> {
+    use fret_core::input::{DragKindId, DragPayload};
+    use fret_core::{InputDeviceId, PhysicalSequenceId, PointerSequenceKey};
+
+    let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let root = document.root();
+    let node = document.tree.find_by_key(root, "pulse").unwrap();
+    let point = center(&document, node);
+    document
+        .tree
+        .set_drag_source(node, Some(DragPayload::new(DragKindId(1), 1)));
+    let key = PointerSequenceKey {
+        device: InputDeviceId(1),
+        pointer: PointerId::Mouse,
+        button: PointerButton::Secondary,
+        sequence: PhysicalSequenceId(1),
+    };
+    let gesture = document
+        .tree
+        .begin_pointer_sequence(root, SeatId::PRIMARY, key, point, 1)
+        .unwrap();
+    document
+        .tree
+        .register_transfer_drag_candidate(gesture, node, 1, 6.0, false)
+        .unwrap();
+    let _ = document.tree.seal_pointer_sequence(gesture);
+    let _ = document
+        .tree
+        .advance_pointer_sequence(key, [point[0] + 24.0, point[1]], 2);
+    assert!(document.captures_pointer(PointerId::Mouse));
+    assert_eq!(
+        document.mouse_capture_button(),
+        Some(PointerButton::Secondary)
+    );
+    let _ = document.tree.cancel_pointer_sequence(key);
+    assert!(!document.captures_pointer(PointerId::Mouse));
+    Ok(())
+}
+
+#[test]
 fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError> {
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
@@ -292,24 +333,6 @@ template Hud {
 }"#,
     )?;
 
-    let mut unguarded = UiDocument::new(parse_blueprint(source)?, "Hud")?;
-    let error = unguarded
-        .controls
-        .reload(
-            &mut unguarded.tree,
-            &mut unguarded.data,
-            &mut unguarded.mounted,
-            candidate.clone(),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("duplicate row key"), "{error}");
-    assert!(
-        unguarded
-            .tree
-            .find_by_key(unguarded.root(), "candidate")
-            .is_some()
-    );
-
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let previous = document
@@ -334,8 +357,8 @@ template Hud {
 }
 
 #[test]
-fn patch_preflights_retained_switch_value_before_reconciling_live_nodes()
--> Result<(), BlueprintError> {
+fn patch_rolls_back_when_retained_switch_value_rejects_the_new_layout() -> Result<(), BlueprintError>
+{
     let source = r#"@fret(1)
 template Hud {
     box {
@@ -676,7 +699,7 @@ fn atlas_sprite_binding_uses_the_page_region_and_slice_insets() -> Result<(), Bl
     let source = r#"
 @fret(1)
 template Hud {
-    nine_slice { width: 60px; height: 40px; atlas: "hud.atlas.json/panel" }
+    nine_slice { key: "atlas_panel"; width: 60px; height: 40px; atlas: "hud.atlas.json/panel" }
 }
 
 "#;
@@ -693,10 +716,24 @@ template Hud {
         sprite,
         (
             page,
-            nara_asset::fret::FretAtlasSprite {
-                page: 0,
-                uv: [0.125, 0.25, 0.5, 0.75],
-                nine_slice: Some([2.0, 3.0, 4.0, 5.0]),
+            AtlasRegion {
+                uv: UvRect {
+                    u0: 0.125,
+                    v0: 0.25,
+                    u1: 0.5,
+                    v1: 0.75,
+                },
+                source_size: [24, 32],
+                trim_offset: [0, 0],
+                visible_size: [24, 32],
+                rotated: false,
+                nine_slice: Some(fret_render::NineSliceInsets {
+                    left: 2.0,
+                    right: 3.0,
+                    top: 4.0,
+                    bottom: 5.0,
+                    inset_scale: 1.0,
+                }),
             },
         ),
     )]));
@@ -714,9 +751,35 @@ template Hud {
             && document.draw_list().texture_paint(*paint).unwrap().nine_slice.is_some_and(|slice|
                 [slice.left, slice.right, slice.top, slice.bottom] == [2.0, 3.0, 4.0, 5.0])))
     );
+    let node = document
+        .tree
+        .find_by_key(document.root(), "atlas_panel")
+        .unwrap();
+    let kind = document.tree.kind(node).cloned();
+    assert!(document.tree.atlas_region(node).is_some());
+    assert_eq!(
+        document.tree.texture_resource(node).unwrap().resolution,
+        Some(TextureResolution::Ready(page))
+    );
     let key = document.draw_list().cache_key();
+    let revision = document.prepared_revision();
     document.prepare(metrics(), 1.0, 0.0)?;
     assert_eq!(document.draw_list().cache_key(), key);
+    assert_eq!(document.prepared_revision(), revision);
+    assert_eq!(document.tree.kind(node), kind.as_ref());
+
+    let regular = TextureId(3);
+    assert!(
+        document
+            .data_mut()
+            .set_texture_resolution(&uri, TextureResolution::Ready(regular))
+    );
+    document.prepare(metrics(), 1.0, 0.0)?;
+    assert!(document.tree.atlas_region(node).is_none());
+    assert_eq!(
+        document.tree.texture_resource(node).unwrap().resolution,
+        Some(TextureResolution::Ready(regular))
+    );
     Ok(())
 }
 
@@ -743,9 +806,17 @@ template Hud {
         sprite,
         (
             page,
-            nara_asset::fret::FretAtlasSprite {
-                page: 0,
-                uv: [0.125, 0.25, 0.5, 0.75],
+            AtlasRegion {
+                uv: UvRect {
+                    u0: 0.125,
+                    v0: 0.25,
+                    u1: 0.5,
+                    v1: 0.75,
+                },
+                source_size: [24, 32],
+                trim_offset: [0, 0],
+                visible_size: [24, 32],
+                rotated: false,
                 nine_slice: None,
             },
         ),

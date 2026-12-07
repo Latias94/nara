@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use fret_core::layout::ViewportMetrics;
+use fret_core::{AtlasRegion, layout::ViewportMetrics};
 use fret_data::{DataStore, UiValue};
 use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface, font_resolver};
 use fret_wgpu::{
@@ -114,6 +114,28 @@ impl StagedTextures {
             textures.bindings.insert(name.clone(), first);
             for (sprite, region) in atlas.sprites() {
                 let page = TextureId(first.0 + u32::from(region.page));
+                let extent = atlas.pages()[usize::from(region.page)].size;
+                let [u0, v0, u1, v1] = region.uv;
+                let size = [
+                    ((u1 - u0) * extent.width as f32).round().max(1.0) as u32,
+                    ((v1 - v0) * extent.height as f32).round().max(1.0) as u32,
+                ];
+                let region = AtlasRegion {
+                    uv: fret_render::UvRect { u0, v0, u1, v1 },
+                    source_size: size,
+                    trim_offset: [0, 0],
+                    visible_size: size,
+                    rotated: false,
+                    nine_slice: region.nine_slice.map(|[left, right, top, bottom]| {
+                        fret_render::NineSliceInsets {
+                            left,
+                            right,
+                            top,
+                            bottom,
+                            inset_scale: 1.0,
+                        }
+                    }),
+                };
                 sprite_bindings.push((format!("{name}/{sprite}"), page, region));
             }
         }
@@ -351,9 +373,7 @@ impl SurfaceGpu {
     ) -> Result<(), WgpuRenderError> {
         let patch_document = |document: &mut UiDocument| {
             if let Some(patch) = patch {
-                document
-                    .apply_validated_patch(patch.blueprint)
-                    .map_err(validation)?;
+                document.patch(patch.blueprint).map_err(validation)?;
                 document.replace_resources(patch.resources);
             }
             Ok(())

@@ -16,7 +16,7 @@ the games need to stay usable independently of the editor shell.
 - `nara_ui` mounts retained `UiDocument` state on the game thread. Fret owns layout, text,
   interaction, and paint. Nara owns ECS bindings, asset loading and Cook, input, IME, and render
   integration. `presentation-ui` links `fret-base`, `fret-core`, `fret-data`, `fret-render`, and
-  `fret-wgpu` at `d2d7503ca1740a76bacfd807146fcaea589625f4`. Game profiles use hostless crates
+  `fret-wgpu` at `67a3b7a0eb0f47df4bad62a210c814cd2853d947`. Game profiles use hostless crates
   exclusively and link zero `fret-host`.
 - `UiSurfaceMode` supports `ScreenOverlay`, `Offscreen`, and `WorldSpace3d`. Window HUDs and
   image panels load final color with `LoadOp::Load`, including zero-camera window overlays.

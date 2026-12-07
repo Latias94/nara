@@ -14,7 +14,7 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
-FRET_REVISION = "d2d7503ca1740a76bacfd807146fcaea589625f4"
+FRET_REVISION = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 FRET_SOURCE = f"git+https://github.com/Latias94/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 
 

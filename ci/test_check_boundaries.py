@@ -6,7 +6,7 @@ from unittest.mock import patch
 from ci import check_boundaries
 
 
-PIN = "d2d7503ca1740a76bacfd807146fcaea589625f4"
+PIN = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 GIT_SOURCE = "git+https://github.com/Latias94/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 

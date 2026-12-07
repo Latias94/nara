@@ -1,6 +1,6 @@
 use fret_core::layout::ViewportMetrics;
 use fret_render::{DrawCmd, Rect, UiSurface};
-use nara_asset::fret::{FretAtlasSprite, FretShaderAsset};
+use nara_asset::fret::FretShaderAsset;
 use nara_render_core::Extent2d;
 
 use super::*;
@@ -100,9 +100,17 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
                     id,
                     (
                         TextureId(1),
-                        FretAtlasSprite {
-                            page: 0,
-                            uv: [left, 0.0, 1.0, 1.0],
+                        AtlasRegion {
+                            uv: fret_render::UvRect {
+                                u0: left,
+                                v0: 0.0,
+                                u1: 1.0,
+                                v1: 1.0,
+                            },
+                            source_size: [16, 16],
+                            trim_offset: [0, 0],
+                            visible_size: [16, 16],
+                            rotated: false,
                             nine_slice: None,
                         },
                     ),
