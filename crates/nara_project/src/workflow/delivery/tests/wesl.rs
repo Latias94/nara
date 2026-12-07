@@ -191,7 +191,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
     let prefix = format!(
-        "nara.material3d.nm3s.v1.abi1.uniformity2.{}.",
+        "nara.material3d.nm3s.v1.abi1.uniformity1.{}.",
         wesl_library_fingerprint()
     );
     assert_eq!(version.strip_prefix(prefix.as_str()).unwrap().len(), 64);
@@ -735,7 +735,7 @@ fn post_process_import_revalidates_uncalled_helpers_from_pre_uniformity_nic1_ent
     previous
         .register_adapter(
             POST_PROCESS_SHADER_IMPORTER,
-            format!("nara.post-process.wgsl.v2.{}", wesl_library_fingerprint()),
+            format!("nara.post-process.wgsl.v1.{}", wesl_library_fingerprint()),
             |bytes, context| {
                 Ok(ImportedBundle::primary_only(
                     context.source_id(),
@@ -781,7 +781,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(
         registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
+        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry
@@ -789,7 +789,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
             .unwrap()
             .version(),
         format!(
-            "nara.post-process.wgsl.v2.uniformity2.{}",
+            "nara.post-process.wgsl.v1.uniformity1.{}",
             wesl_library_fingerprint()
         )
     );

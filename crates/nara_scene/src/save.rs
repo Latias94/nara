@@ -1,4 +1,4 @@
-//! Explicit checkpoint commits for game-defined NSAV v2 snapshots.
+//! Explicit checkpoint commits for game-defined NSAV v1 snapshots.
 //!
 //! A load establishes a baseline. Pass that revision and a fresh operation ID on commit.
 //! After an indeterminate commit, inspect that ID before deciding how to proceed.

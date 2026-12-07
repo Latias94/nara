@@ -2794,6 +2794,7 @@ dependencies = [
  "ron",
  "rstar 0.14.0",
  "serde",
+ "spade",
  "thiserror 2.0.21",
 ]
 

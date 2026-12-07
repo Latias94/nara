@@ -37,7 +37,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v4"
+        "nara.baozi.v1"
     }
 
     fn extensions(&self) -> &[&str] {

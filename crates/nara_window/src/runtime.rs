@@ -276,7 +276,7 @@ fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(
         primary_window.map_or(32, |window| 112_usize.saturating_add(window.title.len())),
     );
-    bytes.extend_from_slice(b"nara.window.plugin-config.v2\0");
+    bytes.extend_from_slice(b"nara.window.plugin-config.v1\0");
     let Some(window) = primary_window else {
         bytes.push(0);
         return bytes;

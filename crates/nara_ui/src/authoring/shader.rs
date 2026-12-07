@@ -25,7 +25,7 @@ impl AssetImporter for ShaderImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.fret-shader.v2.{}.{}",
+                "nara.fret-shader.v1.{}.{}",
                 wesl_library_fingerprint(),
                 blake3::hash(QUAD_SHADER_PRELUDE.as_bytes()),
             )

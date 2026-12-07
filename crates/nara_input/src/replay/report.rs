@@ -6,7 +6,7 @@ use super::{
     ReplayVerificationTier,
 };
 
-pub const REPLAY_REPORT_SCHEMA_VERSION: u32 = 3;
+pub const REPLAY_REPORT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(

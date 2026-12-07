@@ -17,7 +17,7 @@ use super::{
     lower_wesl_modules, validate_post_process_wgsl, wesl_library_fingerprint,
 };
 
-const UNIFORMITY_RULES_VERSION: u32 = 2;
+const UNIFORMITY_RULES_VERSION: u32 = 1;
 
 #[cfg(test)]
 mod tests {
@@ -54,7 +54,7 @@ impl AssetImporter for PostProcessWeslImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.post-process.wgsl.v2.uniformity{UNIFORMITY_RULES_VERSION}.{}",
+                "nara.post-process.wgsl.v1.uniformity{UNIFORMITY_RULES_VERSION}.{}",
                 wesl_library_fingerprint()
             )
         });

@@ -2666,7 +2666,7 @@ fn wave6_loc_table_audiomix_and_nimg_v2_cook_and_pack_end_to_end() {
     let icon_bytes = archive
         .read_kind(ICON_ID.parse().unwrap(), NpakEntryKind::Image)
         .unwrap();
-    assert_eq!(&icon_bytes[..6], b"NIMG\x02\x00");
+    assert_eq!(&icon_bytes[..6], b"NIMG\x01\x00");
 
     let loc_bytes = archive
         .read_kind(LOC_ID.parse().unwrap(), NpakEntryKind::LocalizationCatalog)

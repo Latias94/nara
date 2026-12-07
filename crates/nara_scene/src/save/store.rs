@@ -407,7 +407,7 @@ impl<B: SaveBackend> SaveStore<B> {
         }
     }
 
-    /// Exports a standalone NSAV v2 envelope, with no storage-specific metadata.
+    /// Exports a standalone NSAV v1 envelope, with no storage-specific metadata.
     pub async fn export_async(&self, key: &SaveSlotKey) -> Result<Option<Vec<u8>>, SaveError> {
         match self.backend.load_slot(key).await? {
             Some(slot) => slot.into_verified_bytes(),
@@ -415,7 +415,7 @@ impl<B: SaveBackend> SaveStore<B> {
         }
     }
 
-    /// Imports a portable NSAV v2 envelope with the same CAS rules as a typed commit.
+    /// Imports a portable NSAV v1 envelope with the same CAS rules as a typed commit.
     pub async fn import_async(
         &self,
         key: &SaveSlotKey,
@@ -433,7 +433,7 @@ impl<B: SaveBackend> SaveStore<B> {
             .await
     }
 
-    /// Imports byte-exact NSAV v2 data after validating its schema and Postcard payload.
+    /// Imports byte-exact NSAV v1 data after validating its schema and Postcard payload.
     pub async fn import_typed_async<T: Schema>(
         &self,
         key: &SaveSlotKey,

@@ -689,7 +689,7 @@ impl Cooker {
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
             self.read_prefab(id, &mut prefab_inputs)
         })?;
-        let version = self.document_cache_version("nara.scene.nscn.v3", prefab_inputs);
+        let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
         self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
             cook_flattened_scene(&expanded.document, &self.catalog)
                 .map(|scene| scene.bytes)

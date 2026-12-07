@@ -482,13 +482,13 @@ fn image_payload_needs_no_png_decoder_and_checks_its_extent_and_exact_length() {
     let bytes = image.encode_cooked().unwrap();
     assert_eq!(
         &bytes[..24],
-        b"NIMG\x02\x00\x01\x02\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
+        b"NIMG\x01\x00\x01\x02\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00"
     );
     assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), image);
     assert_eq!(&bytes[24..40], b"\0\0\0\0\0\0\0\0\x04\0\0\0\x04\0\0\0");
     assert!(ImageAsset::from_cooked(&bytes[..23]).is_err());
     let mut wrong_version = bytes.clone();
-    for version in [0u16, 1, 3] {
+    for version in [0u16, 2, 3] {
         wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             ImageAsset::from_cooked(&wrong_version),

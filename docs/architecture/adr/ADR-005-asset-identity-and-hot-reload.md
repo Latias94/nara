@@ -58,8 +58,8 @@ the last usable scene when an edit is incomplete or invalid.
   path order, then stem resolutions ordered by scoped stem and extension set. Compute the checksum
   over the domain `nara.import-cache.bundle.v1\0` (including the trailing NUL), the 32-byte cache key,
   and the manifest plus bundle payload bytes (`crates/nara_asset/src/cook/cache.rs`). Verify the
-  checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v2` in keys
-  for cache codec changes and `nara.cooked-products.v3` for incompatible cooked product changes.
+  checksum before decoding or consulting companions. Bump `nara.import-cache.codec.v1` in keys
+  for cache codec changes and `nara.cooked-products.v1` for incompatible cooked product changes.
   Explicit keys account for every input and store an empty manifest.
 - The bundle starts with a little-endian `u32` product count, then the primary and subproducts.
   Each record holds a 32-byte reference, `u64` kind, `u32` dependency count, and a `u32` length

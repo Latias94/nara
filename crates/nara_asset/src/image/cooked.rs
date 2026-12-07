@@ -8,7 +8,7 @@ use super::{
 };
 
 const MAGIC: &[u8; 4] = b"NIMG";
-const VERSION: u16 = 2;
+const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 24;
 const MIP_ENTRY_BYTES: usize = 16;
 const MAX_NIMG_LZ4_BYTES: usize = MAX_NPAK_LZ4_BYTES;
@@ -41,7 +41,7 @@ pub enum NimgPayloadCodec {
     Zstd = 2,
 }
 
-/// Validated NIMG v2 metadata borrowing the original directory and mip data.
+/// Validated NIMG v1 metadata borrowing the original directory and mip data.
 #[derive(Debug, Clone, Copy)]
 pub struct CookedImageHeader<'a> {
     extent: ImageExtent,
@@ -194,12 +194,12 @@ pub enum CookedImageError {
 }
 
 impl ImageAsset {
-    /// Encodes NIMG v2 with automatic per-level LZ4 compression.
+    /// Encodes NIMG v1 with automatic per-level LZ4 compression.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedImageError> {
         self.encode_cooked_with(NimgEncodeOptions::default())
     }
 
-    /// Encodes the 24-byte NIMG v2 header, 16-byte directory rows, and contiguous mip data.
+    /// Encodes the 24-byte NIMG v1 header, 16-byte directory rows, and contiguous mip data.
     /// The codec is applied independently. A level is stored raw when compression cannot
     /// shrink it within the codec's size limits. All integer fields are little-endian.
     pub fn encode_cooked_with(
@@ -344,7 +344,7 @@ impl ImageAsset {
         Self::inspect_cooked(bytes)?.decode_mip(level)
     }
 
-    /// Decodes all levels of a checked NIMG v2 payload into tightly packed image bytes.
+    /// Decodes all levels of a checked NIMG v1 payload into tightly packed image bytes.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedImageError> {
         let header = Self::inspect_cooked(bytes)?;
         let mut pixels = Vec::new();

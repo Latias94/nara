@@ -419,11 +419,11 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
         Err(SaveError::Corrupt { .. })
     ));
 
-    bytes[primary + 4] = 1;
+    bytes[primary + 4] = 2;
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(
         store.load::<Progress>("slot"),
-        Err(SaveError::UnsupportedFormatVersion(1))
+        Err(SaveError::UnsupportedFormatVersion(2))
     ));
 
     bytes[8] ^= 1;

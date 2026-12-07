@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
-pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v2";
+pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1";
 
 const PNG_EXTENSIONS: &[&str] = &["png"];
 const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";

@@ -3,7 +3,7 @@ use nara_reflect::{ComponentCodecError, Schema};
 use super::{SaveError, SaveLocation};
 
 const MAGIC: &[u8; 4] = b"NSAV";
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 1;
 pub(super) const VERSION_PREFIX_BYTES: usize = 6;
 const PREFIX_BYTES: usize = 32;
 pub(super) const HEADER_BYTES: usize = 64;
@@ -65,7 +65,7 @@ impl<'a> SaveFile<'a> {
             return Err(corrupt("BLAKE3 digest mismatch"));
         }
         if header[8..12] != [0; 4] {
-            return Err(corrupt("nonzero NSAV v2 flags"));
+            return Err(corrupt("nonzero NSAV v1 flags"));
         }
         let version = u16::from_le_bytes([header[6], header[7]]);
         if version == 0 {

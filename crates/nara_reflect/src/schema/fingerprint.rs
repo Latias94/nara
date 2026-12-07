@@ -28,7 +28,7 @@ impl ComponentSchema {
     #[must_use]
     pub fn postcard_schema_hash(&self) -> SchemaHash {
         let mut hasher = blake3::Hasher::new();
-        feed_bytes(&mut hasher, b"nara.postcard-schema.v2");
+        feed_bytes(&mut hasher, b"nara.postcard-schema.v1");
         feed_schema(&mut hasher, self, false);
         CatalogFingerprint(*hasher.finalize().as_bytes())
     }

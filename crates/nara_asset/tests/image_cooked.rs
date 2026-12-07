@@ -126,12 +126,7 @@ fn encode_options_can_add_flags_and_auto_stays_raw_for_an_incompressible_image()
 #[test]
 fn rejects_unsupported_versions_and_malformed_headers() {
     let bytes = image_with_mips(ImageFormat::Rgba8).encode_cooked().unwrap();
-    let v1 = b"NIMG\x01\x00\x01\x02\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\0\0\0\0";
-    assert!(matches!(
-        ImageAsset::inspect_cooked(v1),
-        Err(CookedImageError::UnsupportedVersion(1))
-    ));
-    for version in [0u16, 3, u16::MAX] {
+    for version in [0u16, 2, 3, u16::MAX] {
         let mut broken = bytes.clone();
         broken[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(
