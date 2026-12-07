@@ -388,7 +388,8 @@ impl PhysicsWorld3d {
             self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
         }
 
-        let mut mass_changed = type_changed || replacement.is_some();
+        let shape_changed = replacement.is_some();
+        let mut mass_changed = type_changed || shape_changed;
         if let Some((spec, shape, base_offset, mesh_residual)) = replacement {
             let handle = if let Some(collider) = &entry.collider {
                 self.native.colliders[collider.handle].set_shape(shape);
@@ -414,9 +415,15 @@ impl PhysicsWorld3d {
         if let Some(collider) = &mut entry.collider {
             settings.update(&mut self.native.colliders, collider.handle);
             let native = &mut self.native.colliders[collider.handle];
-            if native.position_wrt_parent() != Some(&local_pose) {
+            let offset_changed = native.position_wrt_parent() != Some(&local_pose);
+            if offset_changed {
                 native.set_position_wrt_parent(local_pose);
                 mass_changed = true;
+            }
+            if body_type.is_dynamic()
+                && (shape_changed || type_changed || reposition || offset_changed)
+            {
+                self.areas.moved_colliders.push(collider.handle);
             }
             mass_changed |= collider.mass != mass;
             if mass_changed {
@@ -695,22 +702,11 @@ pub(super) fn step_physics(
         });
 
     let areas = physics.active_areas(&area_inputs);
-    if !areas.is_empty() {
-        // Refresh the intersection graph after ECS edits without integrating any body.
-        physics.native.integration_parameters.dt = 0.0;
-        physics.native.step_with_events(&(), events.handler());
-    }
+    physics.native.integration_parameters.dt = time.delta().as_secs_f32();
     physics.apply_areas(&areas, &mut messages.areas);
-    let dt = time.delta().as_secs_f32();
-    physics.native.integration_parameters.dt = dt;
     physics.native.step_with_events(&(), events.handler());
     physics.areas.restore_authored(&mut physics.native);
     if !areas.is_empty() {
-        // Rapier ends its final substep with a broad-phase refresh. Sample exact overlaps
-        // again for boundary crossings at the newly committed poses.
-        physics.native.integration_parameters.dt = 0.0;
-        physics.native.step_with_events(&(), events.handler());
-        physics.native.integration_parameters.dt = dt;
         physics.finish_areas(&areas, &mut messages.areas);
     }
     events.publish(physics, &mut messages);

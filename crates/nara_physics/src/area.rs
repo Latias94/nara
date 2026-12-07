@@ -7,7 +7,7 @@ use nara_ecs::{
 use nara_reflect::SchemaValue;
 
 /// How a physics area contributes to one property. Evaluate areas from highest to lowest
-/// priority, with ascending entity index breaking ties.
+/// priority, with ascending Bevy entity order breaking ties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum PhysicsAreaOverrideMode {
     /// Add to the property's base and any other combined contributions.

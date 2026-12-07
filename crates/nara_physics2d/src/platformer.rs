@@ -16,8 +16,10 @@ use rapier2d::{
 
 use crate::{
     CharacterMovement, ColliderShape2d, OneWayPassThrough2d, PhysicsError, PhysicsPose2d,
-    PhysicsQueryFilter2d, PhysicsWorld2d, native_vector, nonnegative_finite,
-    one_way::{OneWayState, OneWaySurface},
+    PhysicsQueryFilter2d, PhysicsWorld2d, TopDownCharacter,
+    character::sweep_character,
+    native_vector, nonnegative_finite,
+    one_way::{CharacterPath, OneWayState, OneWaySurface, shapes_intersect},
     positive_finite,
     query::validate_sweep,
     scene_vector, validate_shape_pose,
@@ -170,11 +172,31 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
     ) -> Result<PlatformerMovement, PhysicsError> {
-        self.move_platformer_with_pass(character, pose, displacement, delta, filter, None)
+        let pose = validate_sweep(&character.shape, pose, displacement)?;
+        self.with_platformer_sweep(
+            &character.shape,
+            character.config,
+            &pose,
+            filter,
+            None,
+            |sweep| {
+                sweep.move_shape(
+                    pose,
+                    native_vector(displacement),
+                    delta.as_secs_f32(),
+                    &mut CharacterPath::default(),
+                )
+            },
+        )
     }
 
-    pub(super) fn move_platformer_with_pass(
-        &self,
+    /// Sweeps a platformer with optional drop-through state and records its executed path.
+    ///
+    /// Set `filter.exclude` to the character entity and apply the returned translation once.
+    /// Pass that entity's [`OneWayPassThrough2d`] to ignore platforms. The next fixed step
+    /// consumes completed named requests on the entity, including sweeps that end fully clear.
+    pub fn move_platformer_with_pass(
+        &mut self,
         character: &PlatformerCharacter,
         pose: PhysicsPose2d,
         displacement: Vec2,
@@ -183,39 +205,89 @@ impl PhysicsWorld2d {
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<PlatformerMovement, PhysicsError> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
-        self.with_platformer_sweep(
+        let mut path = if self.one_way.has_surfaces() && filter.exclude.is_some() {
+            CharacterPath::from_start(pose)
+        } else {
+            CharacterPath::default()
+        };
+        let movement = self.with_platformer_sweep(
             &character.shape,
             character.config,
             &pose,
             filter,
             pass,
-            |sweep| sweep.move_shape(pose, native_vector(displacement), delta.as_secs_f32()),
-        )
+            |sweep| {
+                sweep.move_shape(
+                    pose,
+                    native_vector(displacement),
+                    delta.as_secs_f32(),
+                    &mut path,
+                )
+            },
+        )?;
+        self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
+        Ok(movement)
     }
 
     pub(super) fn sweep_directional_top_down(
         &self,
-        shape: &SharedShape,
+        character: &TopDownCharacter,
         pose: Pose,
         displacement: Vec2,
-        margin: f32,
+        seconds: f32,
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> CharacterMovement {
+    ) -> (CharacterMovement, CharacterPath) {
         let config = PlatformerConfig {
-            margin,
+            margin: character.margin,
             max_slope_climb_angle: PI,
             min_slope_slide_angle: -PI,
             ..Default::default()
         };
+        let shape = &character.shape;
         self.with_platformer_sweep(shape, config, &pose, filter, pass, |sweep| {
+            // Keep Rapier's depenetration and moving-obstacle handling unless an actual
+            // segment of that movement meets a supporting face of a one-way platform.
+            let mut path = CharacterPath::from_start(pose);
+            let native = sweep_character(
+                &character.controller,
+                &sweep.solids,
+                shape.as_ref(),
+                &pose,
+                displacement,
+                seconds,
+                |at| path.record(at),
+            );
+            path.record(Pose::from_translation(native_vector(native.translation)) * pose);
+            let blocked = sweep.one_way.as_ref().is_some_and(|queries| {
+                path.segments().any(|(start, end)| {
+                    let direction = end.translation - start.translation;
+                    sweep
+                        .cast_support(
+                            queries,
+                            start,
+                            direction,
+                            cast_options(config.margin, 1.0),
+                            SupportCast::OneWayMovement,
+                            None,
+                        )
+                        .is_some()
+                })
+            });
+            if !blocked {
+                return (native, path);
+            }
+            let mut path = CharacterPath::from_start(pose);
             let mut result = PlatformerMovement::default();
             let (translation, _) =
-                sweep.sweep_movement(pose, native_vector(displacement), &mut result);
-            CharacterMovement {
-                translation: scene_vector(translation),
-                collision_count: result.collision_count,
-            }
+                sweep.sweep_movement(pose, native_vector(displacement), &mut result, &mut path);
+            (
+                CharacterMovement {
+                    translation: scene_vector(translation),
+                    collision_count: result.collision_count,
+                },
+                path,
+            )
         })
     }
 
@@ -255,6 +327,7 @@ impl PhysicsWorld2d {
             solids,
             one_way,
             surfaces: &self.one_way,
+            entity: filter.exclude,
         })
     }
 }
@@ -263,6 +336,7 @@ struct PlatformerSweep<'a> {
     shape: &'a SharedShape,
     config: PlatformerConfig,
     surfaces: &'a OneWayState,
+    entity: Option<bevy_ecs::entity::Entity>,
     solids: QueryPipeline<'a>,
     one_way: Option<QueryPipeline<'a>>,
 }
@@ -321,8 +395,8 @@ enum SweepMovement {
 }
 
 impl SweepMovement {
-    fn translation(self) -> Vector {
-        match self {
+    fn translation(&self) -> Vector {
+        match *self {
             Self::Complete { translation, .. } | Self::Landed { translation, .. } => translation,
         }
     }
@@ -334,13 +408,14 @@ impl<'a> PlatformerSweep<'a> {
         pose: Pose,
         desired: Vector,
         seconds: f32,
+        path: &mut CharacterPath,
     ) -> Result<PlatformerMovement, PhysicsError> {
         let up = native_vector(self.config.up);
         let margin = self.config.margin;
         let probe = cast_options(margin + NORMAL_NUDGE, GROUND_PREDICTION);
         let starting_ground = self.ground_hit(&pose, probe, None);
         let mut result = PlatformerMovement::default();
-        let (mut translation, landed) = self.sweep_movement(pose, desired, &mut result);
+        let (mut translation, landed) = self.sweep_movement(pose, desired, &mut result, path);
         let desired_up = desired.dot(up);
         let moved_up = translation.dot(up);
         let taking_off = !landed && desired_up > 0.0 && moved_up > 0.0;
@@ -360,6 +435,7 @@ impl<'a> PlatformerSweep<'a> {
         }
 
         let end = Pose::from_translation(translation) * pose;
+        path.record(end);
         if !taking_off && ground.is_none() {
             ground = if translation == Vector::ZERO {
                 starting_ground
@@ -379,7 +455,7 @@ impl<'a> PlatformerSweep<'a> {
             let obstacles = self.without_collider(support.collider);
             // The support moves with the character during this sweep. Its old pose would block
             // descending lifts, so sweep against other obstacles and probe it in its own frame.
-            let (carried, carried_landed) = obstacles.sweep_movement(end, carry, &mut result);
+            let (carried, carried_landed) = obstacles.sweep_movement(end, carry, &mut result, path);
             translation += carried;
             if !taking_off || carried_landed {
                 let carried_end = Pose::from_translation(carried) * end;
@@ -410,6 +486,7 @@ impl<'a> PlatformerSweep<'a> {
             shape: self.shape,
             config: self.config,
             surfaces: self.surfaces,
+            entity: self.entity,
             solids: exclude(self.solids),
             one_way: self.one_way.map(exclude),
         }
@@ -420,9 +497,10 @@ impl<'a> PlatformerSweep<'a> {
         pose: Pose,
         desired: Vector,
         result: &mut PlatformerMovement,
+        path: &mut CharacterPath,
     ) -> (Vector, bool) {
         let up = native_vector(self.config.up);
-        match self.sweep_solids(pose, desired, result) {
+        match self.sweep_solids(pose, desired, result, path) {
             SweepMovement::Complete {
                 translation,
                 solid_grounded,
@@ -450,12 +528,16 @@ impl<'a> PlatformerSweep<'a> {
                 let climb = tangent * fraction;
                 let landing_pose = Pose::from_translation(translation) * pose;
                 // Solid deflection can send the slide back into one-way support.
-                let climbed = self.sweep_solids(landing_pose, climb, result).translation();
+                let climbed = self
+                    .sweep_solids(landing_pose, climb, result, path)
+                    .translation();
                 let mut translation = translation + climbed;
                 if fraction < 1.0 && climbed.dot(outward) + ONE_WAY_EPSILON >= rise_to_top {
                     let top_pose = Pose::from_translation(translation) * pose;
                     let across = lateral - climb.reject_from_normalized(outward);
-                    translation += self.sweep_solids(top_pose, across, result).translation();
+                    translation += self
+                        .sweep_solids(top_pose, across, result, path)
+                        .translation();
                 }
                 (translation, normal.dot(up) >= GROUND_DOT)
             }
@@ -467,6 +549,7 @@ impl<'a> PlatformerSweep<'a> {
         pose: Pose,
         desired: Vector,
         result: &mut PlatformerMovement,
+        path: &mut CharacterPath,
     ) -> SweepMovement {
         let config = self.config;
         let up = native_vector(config.up);
@@ -499,11 +582,13 @@ impl<'a> PlatformerSweep<'a> {
             if let Some(landing) =
                 self.one_way_landing(pose, previous, translation, remaining, result)
             {
+                path.record(Pose::from_translation(landing.translation()) * pose);
                 return landing;
             }
             previous = translation;
 
             let hit_pose = Pose::from_translation(translation) * pose;
+            path.record(hit_pose);
             let normal = self.refine_hit_normal(handle, &hit, &hit_pose, dir);
             solid_grounded |= normal.dot(up) >= GROUND_DOT;
             result.record_solid(normal, up, config.max_slope_climb_angle);
@@ -514,7 +599,15 @@ impl<'a> PlatformerSweep<'a> {
             let is_wall = angle >= config.max_slope_climb_angle && !is_ceiling;
             let is_nonslip_slope = angle <= config.min_slope_slide_angle;
 
-            if is_wall && self.try_autostep(handle, &hit_pose, up, &mut translation, &mut remaining)
+            if is_wall
+                && self.try_autostep(
+                    handle,
+                    &hit_pose,
+                    up,
+                    &mut translation,
+                    &mut remaining,
+                    path,
+                )
             {
                 previous = translation;
                 continue;
@@ -527,8 +620,10 @@ impl<'a> PlatformerSweep<'a> {
         if let Some(landing) =
             self.one_way_landing(pose, previous, translation, Vector::ZERO, result)
         {
+            path.record(Pose::from_translation(landing.translation()) * pose);
             landing
         } else {
+            path.record(Pose::from_translation(translation) * pose);
             SweepMovement::Complete {
                 translation,
                 solid_grounded,
@@ -588,6 +683,7 @@ impl<'a> PlatformerSweep<'a> {
         up: Vector,
         translation: &mut Vector,
         remaining: &mut Vector,
+        path: &mut CharacterPath,
     ) -> bool {
         let Some(autostep) = self.config.autostep else {
             return false;
@@ -611,43 +707,28 @@ impl<'a> PlatformerSweep<'a> {
         let Some(horizontal_dir) = (*remaining - up * remaining.dot(up)).try_normalize() else {
             return false;
         };
-        let shape = self.shape.as_ref();
-        if queries
-            .cast_shape(character_pos, up, shape, cast_options(margin, max_height))
+        if self
+            .cast_step_obstacle(&queries, character_pos, up, max_height)
             .is_some()
         {
             return false;
         }
-        let shifted = Pose::from_parts(
-            character_pos.translation + up * max_height,
-            character_pos.rotation,
-        );
-        if queries
-            .cast_shape(
-                &shifted,
-                horizontal_dir,
-                shape,
-                cast_options(margin, min_width),
-            )
+        let shifted = Pose::from_translation(up * max_height) * *character_pos;
+        if self
+            .cast_step_obstacle(&queries, &shifted, horizontal_dir, min_width)
             .is_some()
         {
             return false;
         }
-        let landing_probe = Pose::from_parts(
-            shifted.translation + horizontal_dir * min_width,
-            shifted.rotation,
-        );
-        let Some((drop_handle, hit)) =
-            queries.cast_shape(&landing_probe, -up, shape, cast_options(margin, max_height))
-        else {
+        let landing_probe = Pose::from_translation(horizontal_dir * min_width) * shifted;
+        let Some(hit) = self.cast_step_obstacle(&queries, &landing_probe, -up, max_height) else {
             return false;
         };
         let step_height = max_height - hit.time_of_impact;
         if step_height <= SWEEP_MIN_STEP {
             return false;
         }
-        let drop_pose = Pose::from_translation(-up * hit.time_of_impact) * landing_probe;
-        let hit_normal = self.refine_hit_normal(drop_handle, &hit, &drop_pose, -up);
+        let hit_normal = hit.normal;
         let vertical_rem = up * remaining.dot(up);
         let horizontal_rem = *remaining - vertical_rem;
         let slope_motion =
@@ -657,11 +738,66 @@ impl<'a> PlatformerSweep<'a> {
             return false;
         }
         let step = up * step_height;
-        *remaining -= step;
         let horizontal_nudge = horizontal_dir * horizontal_dir.dot(*remaining).min(min_width);
-        *remaining -= horizontal_nudge;
+        let raised = Pose::from_translation(step) * *character_pos;
+        let nudge_distance = horizontal_nudge.length();
+        if let Some(mut one_way) = self.one_way {
+            one_way.filter.flags |= queries.filter.flags & QueryFilterFlags::EXCLUDE_DYNAMIC;
+            if nudge_distance > SWEEP_MIN_STEP
+                && self
+                    .cast_support(
+                        &one_way,
+                        &raised,
+                        horizontal_nudge / nudge_distance,
+                        cast_options(margin, nudge_distance),
+                        SupportCast::OneWayMovement,
+                        None,
+                    )
+                    .is_some()
+            {
+                return false;
+            }
+        }
+        *remaining -= step + horizontal_nudge;
         *translation += step + horizontal_nudge;
+        path.record(raised);
+        path.record(Pose::from_translation(horizontal_nudge) * raised);
         true
+    }
+
+    fn cast_step_obstacle(
+        &self,
+        solids: &QueryPipeline,
+        pose: &Pose,
+        direction: Vector,
+        distance: f32,
+    ) -> Option<GroundHit> {
+        let options = cast_options(self.config.margin, distance);
+        let solid = solids
+            .cast_shape(pose, direction, self.shape.as_ref(), options)
+            .map(|(collider, hit)| {
+                let hit_pose = Pose::from_translation(direction * hit.time_of_impact) * *pose;
+                GroundHit {
+                    collider,
+                    time_of_impact: hit.time_of_impact,
+                    normal: self.refine_hit_normal(collider, &hit, &hit_pose, direction),
+                    point: hit.witness1,
+                    rise_to_top: 0.0,
+                    outward: native_vector(self.config.up),
+                }
+            });
+        let one_way = self.one_way.and_then(|mut queries| {
+            queries.filter.flags |= solids.filter.flags & QueryFilterFlags::EXCLUDE_DYNAMIC;
+            self.cast_support(
+                &queries,
+                pose,
+                direction,
+                options,
+                SupportCast::OneWayMovement,
+                None,
+            )
+        });
+        GroundHit::nearer(solid, one_way)
     }
 
     fn one_way_landing(
@@ -751,7 +887,13 @@ impl<'a> PlatformerSweep<'a> {
             let feet = surface
                 .and_then(|_| shape.as_support_map())
                 .map(|shape| shape.support_point(pose, -outward));
-            let mut consider_part = |part_pose: &Pose, part: &dyn Shape| {
+            let mut consider_part = |index, part_pose: &Pose, part: &dyn Shape| {
+                if surface.is_some()
+                    && self.surfaces.ignores_sweep_part(self.entity, handle, index)
+                    && shapes_intersect(pose, shape, part_pose, part)
+                {
+                    return;
+                }
                 let height = feet.zip(part.as_support_map()).map(|(feet, part)| {
                     (feet - part.support_point(part_pose, outward)).dot(outward)
                 });
@@ -819,10 +961,10 @@ impl<'a> PlatformerSweep<'a> {
                     .leaves(|node| node.aabb().intersects(&local_bounds))
                 {
                     let (part_pose, part_shape) = &compound.shapes()[part as usize];
-                    consider_part(&(*collider_pose * *part_pose), part_shape.as_ref());
+                    consider_part(part, &(*collider_pose * *part_pose), part_shape.as_ref());
                 }
             } else {
-                consider_part(collider_pose, collider.shape());
+                consider_part(0, collider_pose, collider.shape());
             }
         }
         nearest

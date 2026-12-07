@@ -76,6 +76,7 @@ impl TopDownCharacter {
             &pose,
             desired,
             seconds,
+            |_| {},
         ))
     }
 

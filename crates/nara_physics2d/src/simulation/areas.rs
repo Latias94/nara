@@ -1,11 +1,21 @@
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use bevy_ecs::prelude::{Entity, Messages, Query};
 use nara_core::Vec2;
 use nara_physics::{AreaOverlaps, AreaProperty, submerged_fraction};
-use rapier2d::prelude::{
-    Collider, ColliderHandle, PhysicsWorld, RigidBody, RigidBodyHandle, Vector,
+use rapier2d::{
+    math::Pose,
+    parry::query::intersection_test,
+    prelude::{
+        Collider, ColliderHandle, PhysicsWorld, QueryFilter, RigidBody, RigidBodyHandle,
+        RigidBodySet, Vector,
+    },
 };
+
+use rapier2d::parry::bounding_volume::Aabb;
 
 use super::PhysicsWorld2d;
 use crate::{
@@ -19,6 +29,7 @@ pub(super) struct AreaState {
     overlaps: AreaOverlaps,
     applied: BTreeMap<Entity, BodyForces>,
     restore: Vec<(RigidBodyHandle, BodyForces)>,
+    pub(super) moved_colliders: Vec<ColliderHandle>,
     pub(super) errors: BTreeMap<Entity, PhysicsError>,
 }
 
@@ -28,7 +39,7 @@ pub(super) struct ActiveArea<'a> {
     settings: &'a PhysicsArea2d,
 }
 
-type BodyAreas<'a> = BTreeMap<Entity, (ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
+type BodyAreas<'a> = BTreeMap<Entity, (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
 
 impl PhysicsWorld2d {
     pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
@@ -61,13 +72,7 @@ impl PhysicsWorld2d {
                 });
             }
         }
-        areas.sort_unstable_by_key(|area| {
-            (
-                Reverse(area.settings.priority),
-                area.entity.index_u32(),
-                area.entity,
-            )
-        });
+        areas.sort_unstable_by_key(|area| (Reverse(area.settings.priority), area.entity));
         areas
     }
 
@@ -76,27 +81,28 @@ impl PhysicsWorld2d {
         active: &[ActiveArea<'_>],
         messages: &mut Messages<PhysicsAreaEvent2d>,
     ) {
+        if active.is_empty() {
+            self.areas.moved_colliders.clear();
+        } else {
+            self.areas.refresh_query_bounds(&mut self.native);
+        }
         let overlapping = self.sample_areas(active, messages);
         let mut applied = BTreeMap::new();
-        for (entity, (collider, areas)) in overlapping {
+        for (entity, (bounds, collider, areas)) in overlapping {
             let entry = &self.bodies[&entity];
             let collider = &self.native.colliders[collider];
-            let body = &mut self.native.bodies[entry.handle];
+            let body = &self.native.bodies[entry.handle];
             let authored = BodyForces::read(body);
-            let Some(effect) = resolve_effects(
-                &self.native.colliders,
-                self.native.gravity,
-                body,
-                collider,
-                &areas,
-                authored,
-            ) else {
+            let Some(effect) =
+                resolve_effects(&self.native, body, collider, bounds, &areas, authored)
+            else {
                 self.areas
                     .errors
                     .insert(entity, PhysicsError::InvalidAreaEffect);
                 continue;
             };
             if effect != authored {
+                let body = &mut self.native.bodies[entry.handle];
                 if self.areas.applied.get(&entity) != Some(&effect) && body.is_sleeping() {
                     body.wake_up(true);
                 }
@@ -134,40 +140,34 @@ impl PhysicsWorld2d {
         areas: &'a [ActiveArea<'a>],
         messages: &mut Messages<PhysicsAreaEvent2d>,
     ) -> BodyAreas<'a> {
-        let mut present = std::collections::BTreeSet::new();
-        let mut overlapping = BTreeMap::<_, (_, Vec<_>)>::new();
+        let mut present = BTreeSet::new();
+        let mut overlapping = BTreeMap::<_, (_, _, Vec<_>)>::new();
+        let queries = self
+            .native
+            .query_pipeline_with_filter(QueryFilter::only_dynamic());
         for area in areas {
-            if !self
-                .native
-                .colliders
-                .get(area.collider)
-                .is_some_and(Collider::is_enabled)
-            {
+            let sensor = &self.native.colliders[area.collider];
+            if !sensor.is_enabled() {
                 continue;
             }
-            for (a, b, intersects) in self
-                .native
-                .narrow_phase
-                .intersection_pairs_with(area.collider)
-            {
-                if !intersects {
-                    continue;
-                }
-                let other = if a == area.collider { b } else { a };
-                let Some(collider) = self
-                    .native
-                    .colliders
-                    .get(other)
-                    .filter(|co| co.is_enabled())
-                else {
-                    continue;
-                };
-                if collider.collision_groups().memberships.bits() & area.settings.affected_layers.0
-                    == 0
+            let sensor_pose = collider_pose(&self.native.bodies, sensor);
+            let bounds = sensor.shape().compute_aabb(&sensor_pose);
+            let sensor_groups = sensor.collision_groups();
+            for (handle, collider) in queries.intersect_aabb_conservative(bounds) {
+                let groups = collider.collision_groups();
+                if !collider.is_enabled()
+                    || collider.parent() == sensor.parent()
+                    || groups.memberships.bits() & area.settings.affected_layers.0 == 0
+                    || !sensor_groups.test(groups)
                     || !collider
                         .parent()
-                        .and_then(|handle| self.native.bodies.get(handle))
-                        .is_some_and(|body| body.is_dynamic() && body.is_enabled())
+                        .is_some_and(|parent| self.native.bodies[parent].is_enabled())
+                {
+                    continue;
+                }
+                let pose = collider_pose(&self.native.bodies, collider);
+                if !intersection_test(&sensor_pose, sensor.shape(), &pose, collider.shape())
+                    .is_ok_and(|hit| hit.intersecting)
                 {
                     continue;
                 }
@@ -175,8 +175,8 @@ impl PhysicsWorld2d {
                 present.insert((area.entity, body));
                 overlapping
                     .entry(body)
-                    .or_insert_with(|| (other, Vec::new()))
-                    .1
+                    .or_insert_with(|| (collider.shape().compute_aabb(&pose), handle, Vec::new()))
+                    .2
                     .push(area);
             }
         }
@@ -191,7 +191,32 @@ impl PhysicsWorld2d {
     }
 }
 
+// Before Rapier consumes the edits, the parent pose and local collider offset are current.
+fn collider_pose(bodies: &RigidBodySet, collider: &Collider) -> Pose {
+    match (collider.parent(), collider.position_wrt_parent()) {
+        (Some(parent), Some(local)) => *bodies[parent].position() * *local,
+        _ => *collider.position(),
+    }
+}
+
 impl AreaState {
+    fn refresh_query_bounds(&mut self, native: &mut PhysicsWorld) {
+        // Only newly inserted, reshaped, or repositioned dynamic colliders can be missing from
+        // an area query. Rapier tracks these leaf updates for its regular broad-phase pass.
+        for handle in self.moved_colliders.drain(..) {
+            let Some(collider) = native.colliders.get(handle) else {
+                continue;
+            };
+            let pose = collider_pose(&native.bodies, collider);
+            let bounds = collider.shape().compute_aabb(&pose);
+            if bounds.mins.is_finite() && bounds.maxs.is_finite() {
+                native
+                    .broad_phase
+                    .set_aabb(&native.integration_parameters, handle, bounds);
+            }
+        }
+    }
+
     pub(super) fn restore_authored(&mut self, native: &mut PhysicsWorld) {
         for (handle, authored) in self.restore.drain(..) {
             authored.write(&mut native.bodies[handle]);
@@ -236,10 +261,10 @@ impl BodyForces {
 }
 
 fn resolve_effects(
-    colliders: &rapier2d::prelude::ColliderSet,
-    world_gravity: Vector,
+    native: &PhysicsWorld,
     body: &RigidBody,
     body_collider: &Collider,
+    body_bounds: Aabb,
     areas: &[&ActiveArea<'_>],
     authored: BodyForces,
 ) -> Option<BodyForces> {
@@ -250,20 +275,21 @@ fn resolve_effects(
     let mut submerged_density = 0.0;
     let mut linear_drag = 0.0;
     let mut angular_drag = 0.0;
-    let body_bounds = body_collider.compute_aabb();
     let center = scene_vector(body.center_of_mass()).as_dvec2();
     for area in areas {
         let settings = area.settings;
-        let collider = &colliders[area.collider];
+        let collider = &native.colliders[area.collider];
         if gravity.accepts(settings.gravity_mode)
             && (settings.gravity.is_some() || settings.point_gravity.is_some())
         {
             let mut acceleration = settings.gravity.unwrap_or_default().as_dvec2();
             if let Some(point) = settings.point_gravity {
-                // Transform position and offset separately so subtraction stays representable.
-                let pose = collider.position();
+                let pose = collider_pose(&native.bodies, collider);
+                let right = scene_vector(pose.rotation * Vector::X).as_dvec2();
+                let offset = point.center_offset.as_dvec2();
                 let radial_center = scene_vector(pose.translation).as_dvec2()
-                    + scene_vector(pose.rotation * native_vector(point.center_offset)).as_dvec2();
+                    + right * offset.x
+                    + right.perp() * offset.y;
                 let direction = radial_center - center;
                 let distance = direction.length();
                 if distance > 0.0 {
@@ -280,9 +306,13 @@ fn resolve_effects(
         }
         wind += settings.wind_acceleration.as_dvec2();
         if let Some(fluid) = settings.buoyancy {
-            let surface = fluid
-                .surface_y
-                .unwrap_or_else(|| collider.compute_aabb().maxs.y);
+            let surface = fluid.surface_y.unwrap_or_else(|| {
+                collider
+                    .shape()
+                    .compute_aabb(&collider_pose(&native.bodies, collider))
+                    .maxs
+                    .y
+            });
             let fraction = submerged_fraction(body_bounds.mins.y, body_bounds.maxs.y, surface);
             submerged_density += f64::from(fluid.fluid_density) * fraction;
             linear_drag += f64::from(fluid.linear_drag) * fraction;
@@ -290,7 +320,7 @@ fn resolve_effects(
         }
     }
 
-    let baseline = scene_vector(world_gravity).as_dvec2() * f64::from(authored.gravity_scale);
+    let baseline = scene_vector(native.gravity).as_dvec2() * f64::from(authored.gravity_scale);
     let resolved = gravity.resolve(baseline);
     let body_mass = f64::from(body.mass());
     let mut force =

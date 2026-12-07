@@ -83,10 +83,11 @@ pub(super) fn drive_characters(
             ..input.motor.filter
         };
         let displacement = input.motor.velocity * time.delta().as_secs_f32();
-        let approach = match (input.platformer, input.top_down) {
-            (Some(controller), None) => Some((
-                &controller.shape,
-                physics
+        let movement = if input.parented || input.kind != Some(&RigidBody2d::Kinematic) {
+            Err(PhysicsError::InvalidCharacterBody)
+        } else {
+            match (input.platformer, input.top_down) {
+                (Some(controller), None) => physics
                     .move_platformer_with_pass(
                         controller,
                         base,
@@ -96,11 +97,8 @@ pub(super) fn drive_characters(
                         input.pass,
                     )
                     .map(CharacterMovement2d::Platformer),
-            )),
-            (None, Some(controller)) => Some((
-                &controller.shape,
-                physics
-                    .move_top_down_with_pass(
+                (None, Some(controller)) => physics
+                    .move_top_down_character_with_pass(
                         controller,
                         base,
                         displacement,
@@ -109,33 +107,17 @@ pub(super) fn drive_characters(
                         input.pass,
                     )
                     .map(CharacterMovement2d::TopDown),
-            )),
-            _ => None,
-        };
-        let movement = if input.parented || input.kind != Some(&RigidBody2d::Kinematic) {
-            Err(PhysicsError::InvalidCharacterBody)
-        } else if let Some((shape, movement)) = approach {
-            if let Ok(movement) = movement {
-                let target =
-                    PhysicsPose2d::new(base.translation + movement.translation(), base.rotation);
-                if let (Ok(start), Ok(end)) = (base.native(), target.native()) {
-                    physics.track_character_passages(
-                        shape.as_ref(),
-                        &start,
-                        &end,
-                        filter,
-                        input.pass,
-                    );
-                }
-                if target != base {
-                    target.write_transform(&mut input.transform);
-                    physics.record_character_target(entity, base, target);
-                }
+                _ => Err(PhysicsError::InvalidCharacterBody),
             }
-            movement
-        } else {
-            Err(PhysicsError::InvalidCharacterBody)
         };
+        if let Ok(movement) = movement {
+            let target =
+                PhysicsPose2d::new(base.translation + movement.translation(), base.rotation);
+            if target != base {
+                target.write_transform(&mut input.transform);
+                physics.record_character_target(entity, base, target);
+            }
+        }
         if input.result.movement != Some(movement) {
             input.result.movement = Some(movement);
         }

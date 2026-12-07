@@ -83,7 +83,7 @@ impl Buoyancy3d {
     authoring_initial
 )]
 pub struct PhysicsArea3d {
-    /// Higher values apply first. Ties use ascending entity index.
+    /// Higher values apply first. Ties follow ascending Bevy entity order.
     pub priority: i32,
     pub affected_layers: CollisionLayerMask,
     pub gravity_mode: PhysicsAreaOverrideMode,

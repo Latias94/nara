@@ -99,7 +99,7 @@ fn area_events(
 }
 
 #[test]
-fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
+fn priority_resolves_each_property_and_breaks_ties_by_entity_order() {
     let mut app = app(Vec3::NEG_Y * 10.0);
     let high = PhysicsArea3d {
         priority: 20,
@@ -115,18 +115,21 @@ fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
         angular_damping: Some(3.0),
         ..Default::default()
     };
-    let replace = area(&mut app, middle, Vec3::ZERO, Vec3::splat(3.0));
-    let tie = area(
-        &mut app,
-        PhysicsArea3d {
+    let mut tied = [
+        area(&mut app, middle, Vec3::ZERO, Vec3::splat(3.0)),
+        area(&mut app, middle, Vec3::ZERO, Vec3::splat(3.0)),
+    ];
+    tied.sort_unstable();
+    let [replace, tie] = tied;
+    assert_eq!(replace.generation(), tie.generation());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(tie)
+        .insert(PhysicsArea3d {
             gravity_mode: Mode::Replace,
             gravity: Some(Vec3::Y * 100.0),
             ..middle
-        },
-        Vec3::ZERO,
-        Vec3::splat(3.0),
-    );
-    assert!(replace.index_u32() < tie.index_u32());
+        });
     area(
         &mut app,
         PhysicsArea3d {
@@ -171,6 +174,69 @@ fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
             0.0002,
         );
     }
+}
+
+#[test]
+fn equal_priority_prefers_entity_order_when_an_earlier_index_is_reused() {
+    let mut app = app(Vec3::ZERO);
+    let world = app.world_mut().unwrap();
+    let mut slots = [world.spawn_empty().id(), world.spawn_empty().id()];
+    slots.sort_unstable_by_key(|entity| entity.index_u32());
+    let [reusable, earlier] = slots;
+    let reused = world.despawn_no_free(reusable).unwrap();
+    world.spawn_empty_at(reused).unwrap();
+    for (entity, gravity) in [(earlier, 2.0), (reused, 5.0)] {
+        world.entity_mut(entity).insert((
+            PhysicsArea3d {
+                gravity_mode: Mode::ReplaceAndStop,
+                gravity: Some(Vec3::Y * gravity),
+                ..Default::default()
+            },
+            Sensor3d,
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(3.0),
+            },
+        ));
+    }
+    assert_eq!(reused.index_u32(), reusable.index_u32());
+    assert!(reused.index_u32() < earlier.index_u32());
+    assert_ne!(reused.generation(), earlier.generation());
+    assert!(earlier < reused);
+    let body = ball(&mut app, Vec3::ZERO, Vec3::ZERO);
+    step(&mut app, 1);
+    near(velocity(&app, body).linear.y, 0.02, 0.0002);
+}
+
+#[test]
+fn rotated_finite_maximum_point_gravity_offset_keeps_its_direction() {
+    let mut app = app(Vec3::ZERO);
+    let field = area(
+        &mut app,
+        PhysicsArea3d {
+            gravity_mode: Mode::Replace,
+            point_gravity: Some(PointGravity3d {
+                center_offset: (Vec3::X + Vec3::Y) * f32::MAX,
+                strength: 5.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        Vec3::splat(3.0),
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(field)
+        .unwrap()
+        .rotation = nara_core::Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    let body = ball(&mut app, Vec3::ZERO, Vec3::ZERO);
+    step(&mut app, 1);
+    near(velocity(&app, body).linear.x, 0.0, 0.00001);
+    near(velocity(&app, body).linear.y, 0.05, 0.00001);
+    assert_eq!(
+        app.world().resource::<PhysicsWorld3d>().body_error(body),
+        None
+    );
 }
 
 #[test]

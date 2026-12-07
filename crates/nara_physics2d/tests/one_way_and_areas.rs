@@ -4,8 +4,9 @@ use bevy_ecs::prelude::Entity;
 use nara_app::App;
 use nara_core::Vec2;
 use nara_physics2d::{
-    Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d, OneWayCollider2d,
-    OneWayPassThrough2d, Physics2dPlugin, PhysicsError, PhysicsWorld2d, PlatformerCharacter,
+    Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d, CompoundBox2d,
+    CompoundCollider2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, PhysicsError,
+    PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
     PlatformerConfig, RigidBody2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::Schema;
@@ -345,6 +346,429 @@ fn fast_ccd_round_trip_does_not_stop_on_the_underside() {
 }
 
 #[test]
+fn automatic_and_full_ccd_leave_a_horizontal_side_impact_unclamped() {
+    for full_ccd in [false, true] {
+        let mut app = app(Vec2::ZERO);
+        platform(&mut app);
+        let body = ball(&mut app, Vec2::new(-4.0, 0.0), Vec2::X * 250.0);
+        if full_ccd {
+            app.world_mut().unwrap().entity_mut(body).insert(Ccd2d);
+        }
+        step(&mut app, 1);
+        near(position(&app, body).x, -1.5, 0.0001);
+        assert_eq!(position(&app, body).y, 0.0);
+        assert_eq!(velocity(&app, body).linear, Vec2::X * 250.0);
+    }
+}
+
+#[test]
+fn a_compound_underside_passage_leaves_the_lower_box_solid() {
+    let mut app = app(Vec2::NEG_Y * 9.81);
+    let boxes = [0.0, 0.6].map(|y| CompoundBox2d {
+        center: Vec2::Y * y,
+        half_extents: Vec2::new(3.0, 0.1),
+    });
+    app.world_mut().unwrap().spawn((
+        CompoundCollider2d::new(boxes).unwrap(),
+        OneWayCollider2d::default(),
+    ));
+    let body = ball(&mut app, Vec2::Y * 0.31, Vec2::ZERO);
+    step(&mut app, 30);
+    for _ in 0..60 {
+        step(&mut app, 1);
+        near(position(&app, body).y, 0.35, 0.008);
+        near(velocity(&app, body).linear.y, 0.0, 0.01);
+    }
+}
+
+fn ignore_platform(app: &mut App, body: Entity, platform: Entity) {
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert(OneWayPassThrough2d {
+            ignored_platforms: vec![platform],
+            ..Default::default()
+        });
+}
+
+fn ignored(app: &App, body: Entity) -> &[Entity] {
+    &app.world()
+        .get::<OneWayPassThrough2d>(body)
+        .unwrap()
+        .ignored_platforms
+}
+
+#[test]
+fn predictive_contact_does_not_consume_a_pending_ignore_request() {
+    let mut app = app(Vec2::ZERO);
+    let floor = platform(&mut app);
+    let body = ball(&mut app, Vec2::Y * 0.380, Vec2::NEG_Y * 0.1);
+    ignore_platform(&mut app, body, floor);
+    step(&mut app, 4);
+    assert!(position(&app, body).y > REST_HEIGHT);
+    assert_eq!(ignored(&app, body), [floor]);
+    step(&mut app, 20);
+    near(position(&app, body).y, 0.356, 0.0001);
+    assert_eq!(ignored(&app, body), [floor]);
+    // Finish the crossing at a speed above Rapier's sleep threshold.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Velocity2d>(body)
+        .unwrap()
+        .linear = Vec2::NEG_Y;
+    step(&mut app, 80);
+    near(position(&app, body).y, -0.444, 0.0002);
+    assert!(ignored(&app, body).is_empty());
+}
+
+#[test]
+fn dynamic_ccd_consumes_only_executed_drop_through_crossings() {
+    for full_ccd in [false, true] {
+        for blocked in [false, true] {
+            let mut app = app(Vec2::ZERO);
+            let floor = thin_platform(&mut app);
+            let body = ball(&mut app, Vec2::Y, Vec2::NEG_Y * 250.0);
+            if full_ccd {
+                app.world_mut().unwrap().entity_mut(body).insert(Ccd2d);
+            }
+            ignore_platform(&mut app, body, floor);
+            if blocked {
+                app.world_mut().unwrap().spawn((
+                    Collider2d::Box {
+                        half_extents: Vec2::new(3.0, 0.01),
+                    },
+                    Transform2d::from_xy(0.0, 0.5),
+                ));
+            }
+            step(&mut app, 1);
+            if blocked {
+                assert!(position(&app, body).y > 0.7);
+                assert_eq!(ignored(&app, body), [floor]);
+            } else {
+                near(position(&app, body).y, -1.5, 0.0001);
+                assert!(ignored(&app, body).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn one_motor_tick_crosses_a_thin_platform_and_completes_the_request() {
+    let mut app = app(Vec2::ZERO);
+    let floor = thin_platform(&mut app);
+    step(&mut app, 1);
+    let body = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_xy(0.0, 0.65),
+            CharacterMotor2d {
+                velocity: Vec2::NEG_Y * 150.0,
+                ..Default::default()
+            },
+            PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap(),
+        ))
+        .id();
+    ignore_platform(&mut app, body, floor);
+    step(&mut app, 1);
+    near(position(&app, body).y, -0.85, 0.0001);
+    assert!(ignored(&app, body).is_empty());
+    set_motor_velocity(&mut app, body, Vec2::Y * 150.0);
+    step(&mut app, 1);
+    near(position(&app, body).y, 0.65, 0.0001);
+    set_motor_velocity(&mut app, body, Vec2::NEG_Y * 150.0);
+    step(&mut app, 1);
+    near(position(&app, body).y, 0.27, 0.002);
+}
+
+fn thin_platform(app: &mut App) -> Entity {
+    app.world_mut()
+        .unwrap()
+        .spawn((
+            Collider2d::Box {
+                half_extents: Vec2::new(3.0, 0.01),
+            },
+            OneWayCollider2d::default(),
+        ))
+        .id()
+}
+
+fn set_motor_velocity(app: &mut App, body: Entity, velocity: Vec2) {
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterMotor2d>(body)
+        .unwrap()
+        .velocity = velocity;
+}
+
+#[test]
+fn retiring_a_platform_clears_active_solver_and_character_requests_only() {
+    for despawn in [false, true] {
+        let mut app = app(Vec2::ZERO);
+        let floor = platform(&mut app);
+        let dynamic = ball(&mut app, Vec2::new(-1.0, 0.36), Vec2::NEG_Y);
+        let pending = ball(&mut app, Vec2::new(5.0, 0.6), Vec2::ZERO);
+        let character = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform2d::from_xy(1.0, 0.4),
+                CharacterMotor2d {
+                    velocity: Vec2::NEG_Y * 5.0,
+                    ..Default::default()
+                },
+                PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap(),
+            ))
+            .id();
+        for body in [dynamic, pending, character] {
+            ignore_platform(&mut app, body, floor);
+        }
+        step(&mut app, 2);
+        assert!(
+            position(&app, dynamic).y < REST_HEIGHT && position(&app, character).y < REST_HEIGHT
+        );
+        for body in [dynamic, pending, character] {
+            assert_eq!(ignored(&app, body), [floor]);
+        }
+        let world = app.world_mut().unwrap();
+        if despawn {
+            assert!(world.despawn(floor));
+        } else {
+            world.entity_mut(floor).remove::<Collider2d>();
+        }
+        step(&mut app, 1);
+        assert!(ignored(&app, dynamic).is_empty());
+        assert!(ignored(&app, character).is_empty());
+        assert_eq!(ignored(&app, pending), [floor]);
+    }
+}
+
+#[test]
+fn slow_side_entry_keeps_passing_when_the_manifold_turns_upward() {
+    let mut app = app(Vec2::ZERO);
+    app.world_mut().unwrap().spawn((
+        PLATFORM,
+        OneWayCollider2d::default(),
+        Transform2d::from_xy(3.0, -0.125),
+    ));
+    let body = ball(&mut app, Vec2::new(-0.32, 0.05), Vec2::X);
+    for _ in 0..120 {
+        step(&mut app, 1);
+        near(position(&app, body).y, 0.05, 0.0001);
+        assert_eq!(velocity(&app, body).linear, Vec2::X);
+    }
+    assert!(position(&app, body).x > 0.8);
+}
+
+#[test]
+fn supporting_contact_respects_both_sides_of_the_surface_tolerance() {
+    let mut app = app(Vec2::NEG_Y * 9.81);
+    platform(&mut app);
+    let within = ball(&mut app, Vec2::new(-1.0, 0.125 - 0.019), Vec2::ZERO);
+    let beyond = ball(&mut app, Vec2::new(1.0, 0.125 - 0.021), Vec2::ZERO);
+    step(&mut app, 80);
+    near(position(&app, within).y, REST_HEIGHT, 0.008);
+    assert!(position(&app, beyond).y < -0.5);
+}
+
+#[test]
+fn rotating_platform_keeps_its_rider_supported_as_the_angle_changes() {
+    let mut app = app(Vec2::NEG_Y * 9.81);
+    let floor = platform(&mut app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(floor)
+        .insert(RigidBody2d::Kinematic);
+    let rider = ball(&mut app, Vec2::Y * REST_HEIGHT, Vec2::ZERO);
+    step(&mut app, 15);
+    let control = ball(&mut app, Vec2::new(5.0, REST_HEIGHT), Vec2::NEG_Y * 0.02);
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform2d>(floor).unwrap().rotation = 0.25;
+    world.get_mut::<Velocity2d>(rider).unwrap().linear.y = -0.02;
+    step(&mut app, 1);
+    let supported = velocity(&app, rider).linear.y;
+    let free_fall = velocity(&app, control).linear.y;
+    assert!(supported > free_fall + 0.02, "{supported} vs {free_fall}");
+    assert!(position(&app, rider).y >= REST_HEIGHT - 0.004);
+}
+
+#[test]
+fn autostep_forward_respects_a_rotated_one_way_wall() {
+    let mut app = app(Vec2::ZERO);
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(5.0, 0.5),
+        },
+        Transform2d::from_xy(0.0, -0.5),
+    ));
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(1.5, 0.075),
+        },
+        Transform2d::from_xy(1.5, 0.075),
+    ));
+    let character = PlatformerCharacter::new(
+        Collider2d::Box {
+            half_extents: Vec2::new(0.2, 0.25),
+        },
+        PlatformerConfig {
+            autostep: Some(PlatformerAutostep {
+                max_height: 0.25,
+                min_width: 0.35,
+                include_dynamic_bodies: false,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let origin = PhysicsPose2d::new(Vec2::new(-1.0, 0.26), 0.0);
+    let sweep = |app: &App| {
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .move_platformer(
+                &character,
+                origin,
+                Vec2::X * 2.0,
+                STEP,
+                PhysicsQueryFilter2d::default(),
+            )
+            .unwrap()
+    };
+    step(&mut app, 1);
+    assert!(sweep(&app).translation.x > 1.8);
+    app.world_mut().unwrap().spawn((
+        Collider2d::Box {
+            half_extents: Vec2::new(0.4, 0.01),
+        },
+        Transform2d {
+            rotation: FRAC_PI_2,
+            ..Transform2d::from_xy(0.21, 0.6)
+        },
+        OneWayCollider2d::default(),
+    ));
+    step(&mut app, 1);
+    let blocked = sweep(&app);
+    assert!(
+        blocked.translation.x < 0.99 && blocked.translation.y < 0.14,
+        "{blocked:?}"
+    );
+}
+
+#[test]
+fn distant_one_way_geometry_preserves_top_down_solid_obstacle_resolution() {
+    fn movements(distant: bool) -> [nara_physics2d::CharacterMovement; 2] {
+        let mut app = app(Vec2::ZERO);
+        let obstacle = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Collider2d::Box {
+                    half_extents: Vec2::splat(0.5),
+                },
+                RigidBody2d::Kinematic,
+            ))
+            .id();
+        if distant {
+            app.world_mut().unwrap().spawn((
+                PLATFORM,
+                OneWayCollider2d::default(),
+                Transform2d::from_xy(80.0, 80.0),
+            ));
+        }
+        step(&mut app, 1);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform2d>(obstacle)
+            .unwrap()
+            .translation
+            .x = 0.15;
+        step(&mut app, 1);
+        let character = TopDownCharacter::new(BALL, 0.01).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        [Vec2::ZERO, Vec2::new(-0.5, -0.4)].map(|displacement| {
+            physics
+                .move_top_down_character(
+                    &character,
+                    PhysicsPose2d::new(Vec2::new(0.85, 0.1), 0.0),
+                    displacement,
+                    STEP,
+                    None,
+                )
+                .unwrap()
+        })
+    }
+    let ordinary = movements(false);
+    assert!(ordinary[0].translation.x > 0.04);
+    assert!(ordinary[1].collision_count > 0);
+    assert_eq!(movements(true), ordinary);
+}
+
+#[test]
+fn manual_sweeps_complete_drop_through_for_both_controllers() {
+    for top_down in [false, true] {
+        let mut app = app(Vec2::ZERO);
+        let floor = thin_platform(&mut app);
+        let body = app
+            .world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::Kinematic, Transform2d::from_xy(0.0, 0.65)))
+            .id();
+        ignore_platform(&mut app, body, floor);
+        step(&mut app, 1);
+        let platformer = PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap();
+        let top_down_character = TopDownCharacter::new(BALL, 0.01).unwrap();
+        let sweep = |app: &mut App, displacement| {
+            let pose = PhysicsPose2d::new(position(app, body), 0.0);
+            let pass = app
+                .world()
+                .get::<OneWayPassThrough2d>(body)
+                .unwrap()
+                .clone();
+            let filter = PhysicsQueryFilter2d {
+                exclude: Some(body),
+                ..Default::default()
+            };
+            let world = app.world_mut().unwrap();
+            let mut physics = world.resource_mut::<PhysicsWorld2d>();
+            let translation = if top_down {
+                physics
+                    .move_top_down_character_with_pass(
+                        &top_down_character,
+                        pose,
+                        displacement,
+                        STEP,
+                        filter,
+                        Some(&pass),
+                    )
+                    .unwrap()
+                    .translation
+            } else {
+                physics
+                    .move_platformer_with_pass(
+                        &platformer,
+                        pose,
+                        displacement,
+                        STEP,
+                        filter,
+                        Some(&pass),
+                    )
+                    .unwrap()
+                    .translation
+            };
+            world.get_mut::<Transform2d>(body).unwrap().translation += translation;
+            step(app, 1);
+        };
+        sweep(&mut app, Vec2::NEG_Y * 1.5);
+        near(position(&app, body).y, -0.85, 0.0001);
+        assert!(ignored(&app, body).is_empty());
+        sweep(&mut app, Vec2::Y * 1.5);
+        sweep(&mut app, Vec2::NEG_Y * 1.5);
+        near(position(&app, body).y, 0.27, 0.002);
+    }
+}
+
+#[test]
 fn an_invalid_one_way_normal_is_reported_and_a_live_edit_repairs_it() {
     let mut app = app(Vec2::ZERO);
     let entity = platform(&mut app);
@@ -395,7 +819,7 @@ fn area_events(
 }
 
 #[test]
-fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
+fn priority_resolves_each_property_and_breaks_ties_by_entity_order() {
     let mut app = app(Vec2::NEG_Y * 10.0);
     let high = PhysicsArea2d {
         priority: 20,
@@ -411,18 +835,21 @@ fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
         angular_damping: Some(3.0),
         ..Default::default()
     };
-    let replace = area(&mut app, middle, Vec2::ZERO, Vec2::splat(3.0));
-    let tie = area(
-        &mut app,
-        PhysicsArea2d {
+    let mut tied = [
+        area(&mut app, middle, Vec2::ZERO, Vec2::splat(3.0)),
+        area(&mut app, middle, Vec2::ZERO, Vec2::splat(3.0)),
+    ];
+    tied.sort_unstable();
+    let [replace, tie] = tied;
+    assert_eq!(replace.generation(), tie.generation());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(tie)
+        .insert(PhysicsArea2d {
             gravity_mode: Mode::Replace,
             gravity: Some(Vec2::Y * 100.0),
             ..middle
-        },
-        Vec2::ZERO,
-        Vec2::splat(3.0),
-    );
-    assert!(replace.index_u32() < tie.index_u32());
+        });
     area(
         &mut app,
         PhysicsArea2d {
@@ -467,6 +894,69 @@ fn priority_resolves_each_property_and_breaks_ties_by_entity_index() {
             0.0002,
         );
     }
+}
+
+#[test]
+fn equal_priority_prefers_entity_order_when_an_earlier_index_is_reused() {
+    let mut app = app(Vec2::ZERO);
+    let world = app.world_mut().unwrap();
+    let mut slots = [world.spawn_empty().id(), world.spawn_empty().id()];
+    slots.sort_unstable_by_key(|entity| entity.index_u32());
+    let [reusable, earlier] = slots;
+    let reused = world.despawn_no_free(reusable).unwrap();
+    world.spawn_empty_at(reused).unwrap();
+    for (entity, gravity) in [(earlier, 2.0), (reused, 5.0)] {
+        world.entity_mut(entity).insert((
+            PhysicsArea2d {
+                gravity_mode: Mode::ReplaceAndStop,
+                gravity: Some(Vec2::Y * gravity),
+                ..Default::default()
+            },
+            Sensor2d,
+            Collider2d::Box {
+                half_extents: Vec2::splat(3.0),
+            },
+        ));
+    }
+    assert_eq!(reused.index_u32(), reusable.index_u32());
+    assert!(reused.index_u32() < earlier.index_u32());
+    assert_ne!(reused.generation(), earlier.generation());
+    assert!(earlier < reused);
+    let body = ball(&mut app, Vec2::ZERO, Vec2::ZERO);
+    step(&mut app, 1);
+    near(velocity(&app, body).linear.y, 0.02, 0.0002);
+}
+
+#[test]
+fn rotated_finite_maximum_point_gravity_offset_keeps_its_direction() {
+    let mut app = app(Vec2::ZERO);
+    let field = area(
+        &mut app,
+        PhysicsArea2d {
+            gravity_mode: Mode::Replace,
+            point_gravity: Some(PointGravity2d {
+                center_offset: (Vec2::X + Vec2::Y) * f32::MAX,
+                strength: 5.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Vec2::ZERO,
+        Vec2::splat(3.0),
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(field)
+        .unwrap()
+        .rotation = std::f32::consts::FRAC_PI_4;
+    let body = ball(&mut app, Vec2::ZERO, Vec2::ZERO);
+    step(&mut app, 1);
+    near(velocity(&app, body).linear.x, 0.0, 0.00001);
+    near(velocity(&app, body).linear.y, 0.05, 0.00001);
+    assert_eq!(
+        app.world().resource::<PhysicsWorld2d>().body_error(body),
+        None
+    );
 }
 
 #[test]

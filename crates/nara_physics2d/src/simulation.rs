@@ -191,17 +191,16 @@ impl PhysicsWorld2d {
 
     fn step_native(
         &mut self,
-        solver_dt: f32,
-        fixed_dt: f32,
+        dt: f32,
         passes: &BTreeMap<Entity, &OneWayPassThrough2d>,
         events: &impl rapier2d::pipeline::EventHandler,
     ) {
         let hooks = OneWayPhysicsHooks {
             state: &self.one_way,
             passes,
-            dt: fixed_dt,
+            dt,
         };
-        self.native.integration_parameters.dt = solver_dt;
+        self.native.integration_parameters.dt = dt;
         self.native.step_with_events(&hooks, events);
     }
 
@@ -309,8 +308,9 @@ impl PhysicsWorld2d {
             self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
         }
 
+        let shape_changed = replacement.is_some();
         let mass_changed = type_changed
-            || replacement.is_some()
+            || shape_changed
             || entry
                 .collider
                 .as_ref()
@@ -335,6 +335,9 @@ impl PhysicsWorld2d {
             self.removed_colliders.push(collider.handle);
         }
         if let Some(collider) = &mut entry.collider {
+            if body_type.is_dynamic() && (shape_changed || type_changed || reposition) {
+                self.areas.moved_colliders.push(collider.handle);
+            }
             let surface_changed = self.one_way.surface(collider.handle) != one_way;
             self.one_way.set_surface(collider.handle, one_way);
             settings.update(&mut self.native.colliders, collider.handle, surface_changed);
@@ -676,18 +679,10 @@ pub(super) fn step_physics(
         }
     }
     let areas = physics.active_areas(&area_inputs);
-    if !areas.is_empty() {
-        // Refresh exact overlaps after ECS edits, before any forces are integrated.
-        physics.step_native(0.0, dt, &passes, events.handler());
-    }
     physics.apply_areas(&areas, &mut messages.areas);
-    physics.step_native(dt, dt, &passes, events.handler());
+    physics.step_native(dt, &passes, events.handler());
     physics.areas.restore_authored(&mut physics.native);
     if !areas.is_empty() {
-        // The final Rapier substep updates broad-phase bounds. Refresh the narrow phase at
-        // the committed poses so area exits are published on the crossing tick.
-        physics.step_native(0.0, dt, &passes, events.handler());
-        physics.native.integration_parameters.dt = dt;
         physics.finish_areas(&areas, &mut messages.areas);
     }
     let passages = physics.one_way.finish_step(&physics.native);
