@@ -1,0 +1,177 @@
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+    marker::PhantomData,
+};
+
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
+
+use super::{LocEntry, LocaleId, LocaleIdError, LocalizationCatalog, LocalizationCatalogError};
+
+pub const MAX_LOCALIZATION_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const VERSION: u16 = 1;
+
+pub type LocEntrySource = LocEntry;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u16,
+    locale: String,
+    #[serde(default)]
+    fallbacks: Vec<String>,
+    #[serde(deserialize_with = "unique_ron_map")]
+    entries: BTreeMap<String, LocEntrySource>,
+}
+
+// Authored maps must preserve validation of every written value.
+pub(crate) fn unique_ron_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord + fmt::Debug,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, V>(PhantomData<(K, V)>);
+
+    impl<'de, K, V> Visitor<'de> for UniqueMap<K, V>
+    where
+        K: Deserialize<'de> + Ord + fmt::Debug,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut values = BTreeMap::new();
+            while let Some(key) = input.next_key()? {
+                match values.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(input.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate map key {:?}",
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap(PhantomData))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LocalizationSourceError {
+    #[error("localization source exceeds {MAX_LOCALIZATION_SOURCE_BYTES} bytes")]
+    SourceTooLarge,
+    #[error("unsupported localization source version {0}")]
+    UnsupportedVersion(u16),
+    #[error("localization source is not UTF-8")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("localization RON: {0}")]
+    Ron(#[from] ron::error::SpannedError),
+    #[error("invalid localization locale '{tag}': {source}")]
+    Locale { tag: String, source: LocaleIdError },
+    #[error(transparent)]
+    Catalog(#[from] LocalizationCatalogError),
+}
+
+/// A validated version 1 `.loc.ron` document.
+///
+/// ```ron
+/// (
+///     version: 1,
+///     locale: "en-US",
+///     fallbacks: ["en"],
+///     entries: {
+///         "welcome": Text("Welcome, {player}!"),
+///         "score": Plural({One: "{count} point", Other: "{count} points"}),
+///     },
+/// )
+/// ```
+#[derive(Debug, Clone)]
+pub struct LocalizationCatalogSource(LocalizationCatalog);
+
+impl LocalizationCatalogSource {
+    pub fn from_ron(source: &str) -> Result<Self, LocalizationSourceError> {
+        Self::from_bytes(source.as_bytes())
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, LocalizationSourceError> {
+        if bytes.len() > MAX_LOCALIZATION_SOURCE_BYTES {
+            return Err(LocalizationSourceError::SourceTooLarge);
+        }
+        let doc: Document = ron::Options::default()
+            .with_recursion_limit(32)
+            .from_str(std::str::from_utf8(bytes)?)?;
+        if doc.version != VERSION {
+            return Err(LocalizationSourceError::UnsupportedVersion(doc.version));
+        }
+        let locale = parse_locale(doc.locale)?;
+        if doc.fallbacks.len() > super::MAX_FALLBACKS {
+            return Err(LocalizationCatalogError::TooManyFallbacks.into());
+        }
+        let fallbacks = doc
+            .fallbacks
+            .into_iter()
+            .map(parse_locale)
+            .collect::<Result<_, _>>()?;
+        Ok(Self(LocalizationCatalog::new(
+            locale,
+            fallbacks,
+            doc.entries,
+        )?))
+    }
+
+    #[must_use]
+    pub fn catalog(&self) -> &LocalizationCatalog {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_catalog(self) -> LocalizationCatalog {
+        self.0
+    }
+}
+
+fn parse_locale(tag: String) -> Result<LocaleId, LocalizationSourceError> {
+    LocaleId::parse(&tag).map_err(|source| LocalizationSourceError::Locale { tag, source })
+}
+
+/// Adds the `.loc.ron` importer to the caller's Cook or development import registry.
+#[cfg(feature = "cook")]
+pub fn register_localization_importer(
+    importers: &mut nara_asset::ImporterRegistry,
+) -> Result<(), nara_asset::ImportError> {
+    use nara_asset::{
+        ImportError, ImportedBundle, LOCALIZATION_EXTENSIONS, LOCALIZATION_IMPORTER, NpakEntryKind,
+    };
+
+    importers.register_limited_path_independent_adapter_with_extensions(
+        LOCALIZATION_IMPORTER,
+        "nara.localization.nloc.v1",
+        MAX_LOCALIZATION_SOURCE_BYTES,
+        LOCALIZATION_EXTENSIONS,
+        |bytes, context| {
+            let catalog = LocalizationCatalogSource::from_bytes(bytes)
+                .map_err(ImportError::adapter)?
+                .into_catalog();
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::LocalizationCatalog,
+                catalog.encode_cooked().map_err(ImportError::adapter)?,
+                Vec::new(),
+            ))
+        },
+    )
+}
