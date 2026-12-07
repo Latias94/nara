@@ -57,11 +57,17 @@ impl Trail2dState {
             self.recording = false;
             return;
         }
+        let anchor = capture_anchor();
         let distance = f64::from(finite_width(trail.min_vertex_distance).max(1e-5));
         if self.recording
             && self.points.back().is_some_and(|point| {
-                (position.as_dvec2() - point.position.as_dvec2()).length_squared()
-                    < distance * distance
+                let current = anchor.place_precise(position, Vec2::ZERO);
+                let previous = point
+                    .parallax_anchor
+                    .place_precise(point.position, Vec2::ZERO);
+                let presented_distance = (current[0] - previous[0]).hypot(current[1] - previous[1]);
+                presented_distance < distance
+                    && (position.as_dvec2() - point.position.as_dvec2()).length() < distance
             })
         {
             return;
@@ -71,7 +77,7 @@ impl Trail2dState {
         }
         self.points.push_back(TrailPoint {
             position,
-            parallax_anchor: capture_anchor(),
+            parallax_anchor: anchor,
             age: 0.0,
             break_before: !self.recording,
         });
@@ -88,35 +94,30 @@ impl Trail2dState {
             }
             let start = self.vertex(trail, end - 1);
             let end = self.vertex(trail, end);
-            (start.offset != Vec2::ZERO || end.offset != Vec2::ZERO).then_some([start, end])
+            (start.half_width > 0.0 || end.half_width > 0.0).then_some([start, end])
         })
     }
 
     fn vertex(&self, trail: &Trail2d, index: usize) -> TrailVertex {
         let point = &self.points[index];
+        let sample = |point: &TrailPoint| (point.position, point.parallax_anchor);
         let previous = index
             .checked_sub(1)
             .filter(|_| !point.break_before)
-            .map(|index| segment_normal(self.points[index].position, point.position));
+            .map(|index| sample(&self.points[index]));
         let next = self
             .points
             .get(index + 1)
             .filter(|next| !next.break_before)
-            .map(|next| segment_normal(point.position, next.position));
-        let join = match (previous, next) {
-            (Some(previous), Some(next)) => {
-                let miter = (previous + next).normalize_or(next);
-                miter / miter.dot(next).max(0.5)
-            }
-            (Some(normal), None) | (None, Some(normal)) => normal,
-            (None, None) => Vec2::ZERO,
-        };
+            .map(sample);
         let progress = (point.age / trail.lifetime).clamp(0.0, 1.0);
         let width = finite_width(trail.width_start) * (1.0 - progress)
             + finite_width(trail.width_end) * progress;
         TrailVertex {
             center: point.position,
-            offset: join * (0.5 * width),
+            half_width: 0.5 * width,
+            previous,
+            next,
             color: trail.color_start.lerp(trail.color_end, progress),
             parallax_anchor: point.parallax_anchor,
         }
@@ -149,9 +150,38 @@ struct TrailPoint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TrailVertex {
     pub center: Vec2,
-    pub offset: Vec2,
+    half_width: f32,
+    previous: Option<(Vec2, ParallaxAnchor2d)>,
+    next: Option<(Vec2, ParallaxAnchor2d)>,
     pub color: Color,
     pub parallax_anchor: ParallaxAnchor2d,
+}
+
+impl TrailVertex {
+    pub(crate) fn place(self, camera: Vec2) -> (Vec2, Vec2) {
+        let center = self.parallax_anchor.place(self.center, camera);
+        let place = |(position, anchor): (Vec2, ParallaxAnchor2d)| anchor.place(position, camera);
+        let previous = self
+            .previous
+            .map(|point| segment_normal(place(point), center));
+        let next = self.next.map(|point| segment_normal(center, place(point)));
+        let join = match (previous, next) {
+            (Some(previous), Some(next)) => {
+                let miter = (previous + next).normalize_or(next);
+                miter / miter.dot(next).max(0.5)
+            }
+            (Some(normal), None) | (None, Some(normal)) => normal,
+            (None, None) => Vec2::ZERO,
+        };
+        (center, join * self.half_width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProjectedTrailEnd {
+    pub center: Vec2,
+    pub offset: Vec2,
+    pub color: Color,
 }
 
 pub(crate) fn record_trails(
@@ -192,6 +222,44 @@ mod tests {
     use crate::camera::{ParallaxLayer2d, parallax::world_placement};
 
     use super::*;
+
+    #[test]
+    fn moving_only_parallax_offset_records_a_non_degenerate_ribbon() {
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        app.add_systems(CoreStage::Extract, record_trails).unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform2d::IDENTITY,
+                ParallaxLayer2d {
+                    offset: Vec2::ZERO,
+                    factor: Vec2::ZERO,
+                },
+                Trail2d::default(),
+            ))
+            .id();
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<ParallaxLayer2d>(entity)
+            .unwrap()
+            .offset = Vec2::new(0.0, 3.0);
+        app.update_with_delta(std::time::Duration::from_millis(16))
+            .unwrap();
+        let world = app.world();
+        let state = world.get::<Trail2dState>(entity).unwrap();
+        assert_eq!(state.point_count(), 2);
+        let [start, end] = state
+            .segments(world.get::<Trail2d>(entity).unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(start.center, end.center);
+        let (first, first_offset) = start.place(Vec2::ZERO);
+        let (second, second_offset) = end.place(Vec2::ZERO);
+        assert!((second - first).perp_dot(first_offset + second_offset) > 0.0);
+    }
 
     #[test]
     fn trail_segment_ends_keep_their_sampled_placement_in_each_view() {

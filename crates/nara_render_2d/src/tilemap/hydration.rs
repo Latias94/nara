@@ -66,7 +66,7 @@ type Tilemaps<'w, 's> = Query<
         Entity,
         Option<Ref<'static, TilemapSource>>,
         Option<&'static TilemapAsset>,
-        Option<&'static mut Tilemap>,
+        Option<&'static Tilemap>,
         Option<&'static mut HydratedTilemap>,
     ),
     Or<(With<TilemapSource>, With<HydratedTilemap>)>,
@@ -110,23 +110,61 @@ fn hydrate_tilemaps(
             if !unchanged || tracked.grid_changed || map.is_none() {
                 let visual =
                     TileSet::from_image(image, tileset.layout).with_sampler(tileset.sampler);
-                if let Some(mut map) = map {
-                    sync_grid(&mut map, &source);
-                    map.set_authored_tileset(visual);
-                } else {
-                    let mut map = Tilemap::new(source.tile_size);
-                    sync_grid(&mut map, &source);
-                    map.set_authored_tileset(visual);
-                    tracked.generated = Some(Arc::clone(map.instance()));
-                    commands.entity(entity).try_insert_if_new(map);
-                }
-                tracked.applied = Some((handle, revision.clone()));
-                tracked.grid_changed = false;
+                let new = new.take();
+                let revision = revision.clone();
+                let tileset_id = source.tileset;
+                commands
+                    .entity(entity)
+                    .queue_silenced(move |mut entity: EntityWorldMut| {
+                        if let Some(new) = new {
+                            entity.insert_if_new(new);
+                        }
+                        apply_hydration(entity, visual, handle, revision, tileset_id);
+                    });
             }
         }
         if let Some(new) = new {
             commands.entity(entity).try_insert(new);
         }
+    }
+}
+
+fn apply_hydration(
+    mut entity: EntityWorldMut<'_>,
+    visual: TileSet,
+    handle: Handle<TileSetAsset>,
+    revision: AssetSlotRevision,
+    tileset_id: AssetId,
+) {
+    let Some(source) = entity
+        .get::<TilemapSource>()
+        .filter(|source| source.tileset == tileset_id)
+        .cloned()
+    else {
+        return;
+    };
+    let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
+        sync_grid(&mut map, &source);
+        map.set_authored_tileset(visual);
+        None
+    } else {
+        let mut map = Tilemap::new(source.tile_size);
+        sync_grid(&mut map, &source);
+        map.set_authored_tileset(visual);
+        let instance = Arc::clone(map.instance());
+        entity.insert(map);
+        Some(instance)
+    };
+    let instance = Arc::clone(entity.get::<Tilemap>().expect("hydrated map").instance());
+    if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
+        tracked.generated = generated.or_else(|| {
+            tracked
+                .generated
+                .take()
+                .filter(|old| Arc::ptr_eq(old, &instance))
+        });
+        tracked.applied = Some((handle, revision));
+        tracked.grid_changed = false;
     }
 }
 

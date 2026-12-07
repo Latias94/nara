@@ -119,8 +119,25 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
             .map(|batch| batch.instances.len())
             .collect();
         assert_eq!(instance_counts.as_slice(), batch_sizes);
-        let mut builder =
-            RenderFrameBuilder::new(harness.source, index, world.resource::<ExtractedViews>());
+        let mut views = ExtractedViews::default();
+        for mut view in world
+            .resource::<ExtractedViews>()
+            .as_slice()
+            .iter()
+            .copied()
+        {
+            if index == 2 && view.target == logical_target {
+                view.mapping = nara_render_core::ViewMapping2d::orthographic(
+                    nara_core::Mat3::from_translation(Vec2::new(0.125, 0.0)),
+                    4.0,
+                    view.viewport,
+                )
+                .unwrap()
+                .into();
+            }
+            views.push(view);
+        }
+        let mut builder = RenderFrameBuilder::new(harness.source, index, &views);
         builder.add_image(sibling);
         builder.add_image(harness.packet_target);
         builder.add_dependency(nara_render_core::RenderTargetDependency {
@@ -190,9 +207,22 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     // The two sprites now share one candidate batch. Its missing fragment entry point is a
     // backend PSO error. Fallback must split the batch back into its two validated materials.
     assert_eq!(render(&mut harness, &mut app, 2, &[2]), [RED, GREEN]);
+    let diagnostics = app
+        .world()
+        .resource::<crate::gpu::MaterialDrawDiagnostics2d>()
+        .clone();
+    let [failure] = diagnostics
+        .take()
+        .try_into()
+        .expect("one rejected generation");
+    let failure: crate::gpu::MaterialDrawDiagnostic2d = failure;
+    assert_eq!(failure.stage, crate::gpu::MaterialDrawStage2d::Pipeline);
+    assert!(matches!(failure.error, WgpuRenderError::Validation(_)));
+    assert_eq!(failure.generation, rejected);
     let world = app.world_mut().unwrap();
     world.entity_mut(right).remove::<Material2dBinding>();
     assert_eq!(render(&mut harness, &mut app, 3, &[1, 1]), [RED, BLUE]);
+    assert!(diagnostics.take().is_empty());
 
     let recovered = publish_material(
         &mut library,
@@ -204,4 +234,41 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         .entity_mut(left)
         .insert(binding(&recovered, new_values));
     assert_eq!(render(&mut harness, &mut app, 4, &[1, 1]), [GREEN, BLUE]);
+
+    // A first-use candidate with an invalid base image cannot bind the stock fallback either.
+    let world = app.world_mut().unwrap();
+    let oversized = nara_asset::allocate_anonymous_handle().unwrap();
+    let mut images = world.remove_resource::<Assets<ImageAsset>>().unwrap();
+    let mut states = world.remove_resource::<AssetStates>().unwrap();
+    let width = harness
+        .renderer
+        .context()
+        .device()
+        .limits()
+        .max_texture_dimension_2d
+        + 1;
+    let image = ImageAsset::new(
+        ImageExtent::new(width, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; width as usize * 4],
+    )
+    .unwrap();
+    images
+        .commit_loaded(oversized, image, &mut states, &mut AssetEvents::default())
+        .unwrap();
+    world.insert_resource(images);
+    world.insert_resource(states);
+    world.spawn((
+        Sprite::from_texture(oversized, Vec2::splat(4.0)).with_layer(1),
+        Transform2d::from_xy(2.0, 0.0),
+        binding(&recovered, Vec4::ONE),
+    ));
+    assert_eq!(render(&mut harness, &mut app, 5, &[1, 1, 1]), [GREEN, BLUE]);
+    let [failure]: [_; 1] = diagnostics
+        .take()
+        .try_into()
+        .expect("one base image failure");
+    assert_eq!(failure.stage, crate::gpu::MaterialDrawStage2d::BaseTexture);
+    assert!(matches!(failure.error, WgpuRenderError::Capacity(_)));
 }

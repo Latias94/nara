@@ -1,8 +1,8 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Poll, Waker},
 };
 #[cfg(any(target_family = "wasm", test))]
@@ -13,14 +13,12 @@ use nara_ecs::{Entity, World};
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
-    gpu::{RenderPassContext, WgpuRenderError},
+    gpu::{GpuEpoch, RenderPassContext, WgpuRenderError},
 };
 
 use crate::{
-    material::Material2dBinding,
-    sprite_render::batching::{
-        PreparedMaterial2d, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
-    },
+    material::{Material2dBinding, Material2dGeneration},
+    sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind, SpriteBatches},
 };
 
 use super::{
@@ -84,6 +82,55 @@ pub(super) struct BoundMaterial {
     pub(super) capture: Arc<PreparedMaterial2d>,
     pub(super) texture: wgpu::BindGroup,
     pub(super) views: Vec<(u32, wgpu::TextureView)>,
+    image_extent: Option<nara_render_core::image::ImageExtent>,
+}
+
+/// A material candidate rejected before recording 2D draws.
+#[derive(Clone, Debug)]
+pub struct MaterialDrawDiagnostic2d {
+    pub epoch: GpuEpoch,
+    pub generation: Material2dGeneration,
+    pub error: WgpuRenderError,
+    pub stage: MaterialDrawStage2d,
+    pub format: wgpu::TextureFormat,
+    pub alpha: crate::material::AlphaMode2d,
+    pub mixed: bool,
+}
+
+/// The stage that rejected the candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialDrawStage2d {
+    Pipeline,
+    BaseTexture,
+}
+
+/// Diagnostics emitted by the 2D renderer before falling back or skipping a draw.
+#[derive(Clone, Default, nara_ecs::Resource)]
+pub struct MaterialDrawDiagnostics2d(Arc<Mutex<Vec<MaterialDrawDiagnostic2d>>>);
+
+impl MaterialDrawDiagnostics2d {
+    /// Drains currently available diagnostics without affecting deduplication.
+    pub fn take(&self) -> Vec<MaterialDrawDiagnostic2d> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn push(&self, entry: MaterialDrawDiagnostic2d) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RejectedPipelines {
+    epoch: Option<GpuEpoch>,
+    keys: HashSet<(Material2dGeneration, DrawPipelineKey)>,
 }
 
 pub(super) struct SelectedBatch<'a> {
@@ -145,8 +192,7 @@ impl LastGoodMaterials {
 }
 
 /// The sorted queue still identifies each instance when adjacent entities share a batch.
-/// Explicit batches use caller-supplied draw order. Reprojected batches can identify tilemaps
-/// through their chunks even when the original queue's instance order no longer applies.
+/// Explicit batches use caller-supplied draw order. Retained chunks carry their own entity.
 #[derive(Default)]
 pub(super) struct DrawOwners {
     entities: HashMap<usize, Vec<Entity>>,
@@ -154,50 +200,25 @@ pub(super) struct DrawOwners {
 }
 
 impl DrawOwners {
-    pub(super) fn capture(
-        world: &World,
-        source: &SpriteBatches,
-        captured: &SpriteBatches,
-        packet: &RenderFramePacket,
-    ) -> Self {
-        let Some(queue) = world.get_resource::<QueuedSpriteItems>() else {
+    pub(super) fn capture(batches: &SpriteBatches, packet: &RenderFramePacket) -> Self {
+        let Some(mut remaining) = batches.owners.as_deref() else {
             return Self {
                 explicit: true,
                 ..Self::default()
             };
         };
-        if !std::ptr::eq(source.as_slice(), captured.as_slice()) {
-            return Self::default();
-        }
-        let mut remaining = queue.as_slice();
         let mut owners = Self::default();
-        for (index, batch) in captured.as_slice().iter().enumerate() {
-            let Some((items, tail)) = remaining.split_at_checked(batch.instances.len()) else {
-                return Self::default();
-            };
+        for (index, batch) in batches.as_slice().iter().enumerate() {
+            let (entities, tail) = remaining.split_at(batch.instances.len());
             remaining = tail;
             if batch.material_extension.is_some()
                 && batch.tile_chunk.is_none()
                 && packet.local_view_index(batch.view_index).is_some()
-                && items.iter().zip(&batch.instances).all(|(item, instance)| {
-                    item.view_index == batch.view_index
-                        && item.target == batch.target
-                        && item.kind == batch.kind
-                        && item.material == batch.material
-                        && item.material_extension == batch.material_extension
-                        && item.instance == *instance
-                })
             {
-                owners
-                    .entities
-                    .insert(index, items.iter().map(|item| item.entity).collect());
+                owners.entities.insert(index, entities.to_vec());
             }
         }
-        if remaining.is_empty() {
-            owners
-        } else {
-            Self::default()
-        }
+        owners
     }
 
     fn owner(&self, batch: &SpriteBatch, index: usize, instance: usize) -> Option<Owner> {
@@ -246,7 +267,7 @@ impl NativeScene {
             let waker = redraw_waker
                 .get_or_insert_with(|| ctx.gpu_context().callbacks().redraw_waker())
                 .as_ref();
-            let ready = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
+            let (ready, skip_stock) = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
             let slot = |instance| {
                 Some(DrawSlot {
                     source: packet.source_generation(),
@@ -291,18 +312,27 @@ impl NativeScene {
                 for instance in 1..batch.instances.len() {
                     let next = previous(instance);
                     if !same_material(&active, &next) {
-                        selected.push(fallback_batch(view_index, batch, start..instance, active));
+                        if active.is_some() || !skip_stock {
+                            selected.push(fallback_batch(
+                                view_index,
+                                batch,
+                                start..instance,
+                                active,
+                            ));
+                        }
                         start = instance;
                         active = next;
                     }
                 }
             }
-            selected.push(fallback_batch(
-                view_index,
-                batch,
-                start..batch.instances.len(),
-                active,
-            ));
+            if active.is_some() || !skip_stock {
+                selected.push(fallback_batch(
+                    view_index,
+                    batch,
+                    start..batch.instances.len(),
+                    active,
+                ));
+            }
         }
         Ok(selected)
     }
@@ -314,14 +344,62 @@ impl NativeScene {
         capture: &Arc<PreparedMaterial2d>,
         raster: DrawPipelineKey,
         waker: Option<&Waker>,
-    ) -> Result<Option<Rc<BoundMaterial>>, WgpuRenderError> {
-        let Poll::Ready(Ok(pipelines)) =
-            self.pipelines
-                .custom(raster, capture.binding.generation(), waker)
-        else {
-            return Ok(None);
+    ) -> Result<(Option<Rc<BoundMaterial>>, bool), WgpuRenderError> {
+        let generation = capture.binding.generation();
+        let epoch = ctx.epoch;
+        let diagnostic = |stage, error| MaterialDrawDiagnostic2d {
+            epoch,
+            generation: generation.clone(),
+            error,
+            stage,
+            format: raster.format,
+            alpha: raster.alpha,
+            mixed: raster.mixed,
         };
-        let pipelines = pipelines.clone();
+        let pipelines = match self.pipelines.custom(raster, generation, waker) {
+            Poll::Ready(Ok(pipelines)) => Some(pipelines.clone()),
+            Poll::Ready(Err(error)) => {
+                if self.rejected.epoch != Some(epoch) {
+                    self.rejected = RejectedPipelines {
+                        epoch: Some(epoch),
+                        keys: HashSet::new(),
+                    };
+                }
+                if self.rejected.keys.insert((generation.clone(), raster)) {
+                    self.diagnostics
+                        .push(diagnostic(MaterialDrawStage2d::Pipeline, error.clone()));
+                }
+                None
+            }
+            Poll::Pending => None,
+        };
+        let texture = match self.textures.bind(
+            ctx,
+            batch.image.as_ref(),
+            batch.material.sampler,
+            self.frame,
+        ) {
+            Ok(texture) => texture,
+            Err(WgpuRenderError::TargetsBusy) => {
+                if let Some(waker) = waker {
+                    waker.wake_by_ref();
+                }
+                return Ok((None, true));
+            }
+            Err(
+                error @ (WgpuRenderError::Capacity(_)
+                | WgpuRenderError::Validation(_)
+                | WgpuRenderError::InvalidTarget(_)),
+            ) => {
+                self.diagnostics
+                    .push(diagnostic(MaterialDrawStage2d::BaseTexture, error));
+                return Ok((None, true));
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(pipelines) = pipelines else {
+            return Ok((None, false));
+        };
         let resources = (|| {
             validate_capture(capture)?;
             let views = capture
@@ -331,32 +409,27 @@ impl NativeScene {
                     SpriteTextureCache::view(ctx, image).map(|view| (*binding, view))
                 })
                 .collect::<Result<_, _>>()?;
-            let texture = self.textures.bind(
-                ctx,
-                batch.image.as_ref(),
-                batch.material.sampler,
-                self.frame,
-            )?;
             Ok(BoundMaterial {
                 pipelines,
                 capture: Arc::clone(capture),
                 texture,
                 views,
+                image_extent: batch.image.as_ref().map(|image| image.resource().extent()),
             })
         })();
         match resources {
-            Ok(ready) => Ok(Some(Rc::new(ready))),
+            Ok(ready) => Ok((Some(Rc::new(ready)), false)),
             Err(WgpuRenderError::TargetsBusy) => {
                 if let Some(waker) = waker {
                     waker.wake_by_ref();
                 }
-                Ok(None)
+                Ok((None, false))
             }
             Err(
                 WgpuRenderError::Validation(_)
                 | WgpuRenderError::InvalidTarget(_)
                 | WgpuRenderError::Capacity(_),
-            ) => Ok(None),
+            ) => Ok((None, false)),
             Err(error) => Err(error),
         }
     }
@@ -384,8 +457,22 @@ fn fallback_batch(
     let mut batch = SpriteBatch {
         instances: batch.instances[range].to_vec(),
         material_extension: active.as_ref().map(|active| Arc::clone(&active.capture)),
-        ..batch.clone()
+        view_index: batch.view_index,
+        view_order: batch.view_order,
+        target: batch.target,
+        kind: batch.kind,
+        unlit: batch.unlit,
+        layer: batch.layer,
+        sort_key: batch.sort_key,
+        material: batch.material,
+        image: batch.image.clone(),
+        tile_chunk: batch.tile_chunk.clone(),
     };
+    if let Some(extent) = active.as_ref().and_then(|active| active.image_extent) {
+        for instance in &mut batch.instances {
+            instance.retarget_slice_uv(extent);
+        }
+    }
     if let Some(chunk) = &mut batch.tile_chunk {
         chunk.first_instance += start;
     }
@@ -393,5 +480,54 @@ fn fallback_batch(
         view_index,
         batch: Cow::Owned(batch),
         material: active,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        material::{AlphaMode2d, SamplerDescriptor},
+        sprite_render::batching::{SpriteInstance, SpriteMaterialKey},
+    };
+    use nara_core::{Color, Vec2};
+
+    #[test]
+    fn fallback_large_split_copies_only_each_selected_instance() {
+        const COUNT: usize = 32768;
+        let batch = SpriteBatch {
+            view_index: 0,
+            view_order: 0,
+            target: RenderTarget::PrimaryWindow,
+            kind: SpriteBatchKind::Sprite,
+            unlit: false,
+            layer: 0,
+            sort_key: 0,
+            material: SpriteMaterialKey {
+                sampler: SamplerDescriptor::NEAREST_CLAMP,
+                alpha_mode: AlphaMode2d::Blend,
+            },
+            image: None,
+            material_extension: None,
+            tile_chunk: None,
+            instances: (0..COUNT)
+                .map(|index| {
+                    SpriteInstance::axis_aligned(
+                        Vec2::new(index as f32, 0.0),
+                        Vec2::ONE,
+                        Color::WHITE,
+                    )
+                })
+                .collect(),
+        };
+        let split: Vec<_> = (0..COUNT)
+            .map(|index| fallback_batch(0, &batch, index..index + 1, None))
+            .collect();
+        for (segment, original) in split.iter().zip(&batch.instances) {
+            assert_eq!(
+                segment.batch.instances.as_slice(),
+                std::slice::from_ref(original)
+            );
+        }
     }
 }

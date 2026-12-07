@@ -22,7 +22,7 @@ pub(super) fn tile_grid(viewport: ViewportRect) -> [u32; 2] {
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct ShadowGrid {
-    pub(super) extent: Extent2d,
+    pub(in crate::gpu) extent: Extent2d,
     coordinates: [f32; 4],
 }
 
@@ -58,10 +58,10 @@ impl ShadowGrid {
         })
     }
 
-    pub(in crate::gpu) fn descriptors(self) -> [PooledTextureDescriptor; 3] {
+    pub(in crate::gpu) fn descriptors(extent: Extent2d) -> [PooledTextureDescriptor; 3] {
         [DISTANCE_FORMAT, SEED_FORMAT, SEED_FORMAT].map(|format| PooledTextureDescriptor {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            ..PooledTextureDescriptor::target(self.extent, format)
+            ..PooledTextureDescriptor::target(extent, format)
         })
     }
 
@@ -88,8 +88,8 @@ struct LightingUniform {
     field: [f32; 4],
     ambient: [f32; 3],
     light_count: u32,
-    polygon_count: u32,
-    _padding: [u32; 3],
+    field_extent: [u32; 2],
+    _padding: [u32; 2],
 }
 
 #[repr(C)]
@@ -120,21 +120,11 @@ impl GpuLight {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
-struct GpuPolygon {
-    bounds: [f32; 4],
-    start: u32,
-    count: u32,
-    _padding: [u32; 2],
-}
-
 #[derive(PartialEq)]
 pub(super) struct ViewData {
     uniform: LightingUniform,
     lights: Vec<GpuLight>,
-    polygons: Vec<GpuPolygon>,
-    vertices: Vec<[f32; 2]>,
+    contours: Vec<Vec<Vec2>>,
     tile_bytes: u64,
 }
 
@@ -174,20 +164,15 @@ impl ViewData {
                 has_blocker(spot.light),
             )
         }));
-        let mut vertices = Vec::new();
-        let mut polygons = Vec::new();
-        if grid.is_some() {
-            for blocker in lighting.occluders() {
-                let start = vertices.len() as u32;
-                vertices.extend(blocker.vertices().map(|vertex| vertex.to_array()));
-                polygons.push(GpuPolygon {
-                    bounds: [blocker.min.x, blocker.min.y, blocker.max.x, blocker.max.y],
-                    start,
-                    count: vertices.len() as u32 - start,
-                    _padding: [0; 2],
-                });
-            }
-        }
+        let contours = if grid.is_some() {
+            lighting
+                .occluders()
+                .iter()
+                .map(|blocker| blocker.vertices().collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let uniform = LightingUniform {
             clip_to_world: matrix(mapping.clip_to_world_matrix()),
             world_to_clip: matrix(mapping.world_to_clip_matrix()),
@@ -200,8 +185,8 @@ impl ViewData {
             field: grid.map_or([0.0; 4], |grid| grid.coordinates),
             ambient: lighting.ambient().to_array(),
             light_count: lights.len() as u32,
-            polygon_count: polygons.len() as u32,
-            _padding: [0; 3],
+            field_extent: grid.map_or([0; 2], |grid| [grid.extent.width, grid.extent.height]),
+            _padding: [0; 2],
         };
         let [columns, rows] = tile_grid(rect);
         let tile_bytes = if lights.is_empty() {
@@ -212,8 +197,7 @@ impl ViewData {
         Ok(Self {
             uniform,
             lights,
-            polygons,
-            vertices,
+            contours,
             tile_bytes,
         })
     }
@@ -226,8 +210,7 @@ pub(super) struct GpuView {
     pub(super) uniform: ViewBuffer,
     pub(super) lights: ViewBuffer,
     pub(super) tiles: ViewBuffer,
-    pub(super) polygons: ViewBuffer,
-    pub(super) vertices: ViewBuffer,
+    pub(super) seeds: ViewBuffer,
     standalone: Option<(Extent2d, ShadowViews)>,
 }
 
@@ -272,20 +255,24 @@ impl GpuView {
         )?;
         self.tiles
             .reserve(ctx, "nara_2d_tile_masks", storage, data.tile_bytes)?;
-        if !data.polygons.is_empty() {
-            self.polygons.upload(
+        if !data.contours.is_empty()
+            && old.is_none_or(|old| {
+                old.uniform.field != data.uniform.field
+                    || old.uniform.field_extent != data.uniform.field_extent
+                    || old.contours != data.contours
+            })
+        {
+            let seeds = super::seed_raster::rasterize(
+                data.uniform.field_extent,
+                data.uniform.field,
+                &data.contours,
+            );
+            self.seeds.upload(
                 ctx,
-                "nara_2d_blockers",
+                "nara_2d_shadow_seeds",
                 storage,
-                bytemuck::cast_slice(&data.polygons),
-                old.map(|old| bytemuck::cast_slice(&old.polygons)),
-            )?;
-            self.vertices.upload(
-                ctx,
-                "nara_2d_blocker_vertices",
-                storage,
-                bytemuck::cast_slice(&data.vertices),
-                old.map(|old| bytemuck::cast_slice(&old.vertices)),
+                bytemuck::cast_slice(&seeds),
+                None,
             )?;
         }
         self.data = Some(data);
@@ -302,7 +289,7 @@ impl GpuView {
         {
             return views.clone();
         }
-        let [distance, a, b] = grid.descriptors().map(|descriptor| {
+        let [distance, a, b] = ShadowGrid::descriptors(grid.extent).map(|descriptor| {
             ctx.create_texture(&wgpu::TextureDescriptor {
                 label: Some("nara_2d_shadow_field"),
                 size: descriptor.size,
@@ -397,7 +384,7 @@ impl ViewBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nara_render_core::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D};
+    use nara_render_core::shader::builtin::LIGHTING_2D;
     use std::mem::{offset_of, size_of};
 
     #[test]
@@ -414,7 +401,7 @@ mod tests {
                     offset_of!(LightingUniform, field),
                     offset_of!(LightingUniform, ambient),
                     offset_of!(LightingUniform, light_count),
-                    offset_of!(LightingUniform, polygon_count),
+                    offset_of!(LightingUniform, field_extent),
                 ][..],
             ),
             (
@@ -428,17 +415,6 @@ mod tests {
                     offset_of!(GpuLight, radiance),
                     offset_of!(GpuLight, _padding),
                     offset_of!(GpuLight, cone),
-                ][..],
-            ),
-            (
-                SHADOW_FIELD_2D,
-                "Polygon",
-                size_of::<GpuPolygon>(),
-                &[
-                    0,
-                    offset_of!(GpuPolygon, start),
-                    offset_of!(GpuPolygon, count),
-                    offset_of!(GpuPolygon, _padding),
                 ][..],
             ),
         ] {

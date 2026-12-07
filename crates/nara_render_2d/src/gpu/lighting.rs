@@ -16,6 +16,7 @@ pub(super) use resources::{ShadowGrid, ShadowViews};
 
 mod pipelines;
 mod resources;
+mod seed_raster;
 
 pub(super) const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_2d_lighting";

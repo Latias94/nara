@@ -51,10 +51,12 @@ struct PresentedView {
     quads: Vec<PickQuad2d>,
 }
 
+pub(crate) type PickLiveness = dyn Fn() -> bool + Send + Sync;
+
 pub(crate) struct PresentedTarget2d {
     stamp: RenderPresentationStamp,
     registration: Option<RenderImageRegistration>,
-    producer_epoch: Option<Weak<()>>,
+    producer_live: Option<Weak<PickLiveness>>,
     canvas: Option<WorldCanvasFrame>,
     views: HashMap<RenderViewId, PresentedView>,
 }
@@ -89,14 +91,14 @@ impl PresentedTarget2d {
         Self {
             stamp: frame.presentation_stamp(),
             registration: frame.image_registration().cloned(),
-            producer_epoch: None,
+            producer_live: None,
             canvas: frame.world_canvas(),
             views,
         }
     }
 
-    pub(crate) fn set_producer_epoch(&mut self, epoch: Weak<()>) {
-        self.producer_epoch = Some(epoch);
+    pub(crate) fn set_producer_live(&mut self, live: Weak<PickLiveness>) {
+        self.producer_live = Some(live);
     }
 }
 
@@ -178,9 +180,9 @@ impl PresentedTarget2d {
             .as_ref()
             .is_none_or(RenderImageRegistration::is_live)
             && self
-                .producer_epoch
+                .producer_live
                 .as_ref()
-                .is_none_or(|epoch| epoch.upgrade().is_some())
+                .is_none_or(|live| live.upgrade().is_some_and(|live| live()))
     }
 
     fn matches(&self, stamp: RenderPresentationStamp) -> bool {
@@ -249,7 +251,7 @@ mod tests {
         let mut targets = RenderImageTargets::default();
         targets.insert(image);
         let source = RenderFrameSourceGeneration::try_acquire().unwrap();
-        let snapshot = |index, epoch: &Arc<()>| {
+        let snapshot = |index, epoch: &Arc<PickLiveness>| {
             let mut builder = RenderFrameBuilder::new(source, index, &views);
             builder.add_image_targets(&targets);
             let frame = builder.build().unwrap();
@@ -265,7 +267,7 @@ mod tests {
                 }],
             );
             let registration = capture.registration.clone().unwrap();
-            capture.set_producer_epoch(Arc::downgrade(epoch));
+            capture.set_producer_live(Arc::downgrade(epoch));
             let stamp = packet.presentation_stamp();
             (packet.clone(), capture, stamp, registration)
         };
@@ -273,14 +275,14 @@ mod tests {
         let pick = |stamp| {
             picks.pick_target_pixel(target, stamp, view.id, Vec2::splat(4.0), world.entities())
         };
-        let epoch = Arc::new(());
+        let epoch: Arc<PickLiveness> = Arc::new(|| true);
         let (packet, capture, old_stamp, registration) = snapshot(1, &epoch);
         picks.publish(&packet, Some(capture));
         assert_eq!(pick(old_stamp).unwrap().entity, entity);
         drop(epoch);
         assert!(registration.is_live());
         assert!(pick(old_stamp).is_none());
-        let epoch = Arc::new(());
+        let epoch: Arc<PickLiveness> = Arc::new(|| true);
         let (packet, capture, new_stamp, _) = snapshot(2, &epoch);
         picks.publish(&packet, Some(capture));
         assert!(pick(old_stamp).is_none());

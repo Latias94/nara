@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use nara_asset::AssetSlotRevision;
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{Entity, bevy_ecs::entity::EntityHashMap};
 use nara_render_core::ViewMapping2d;
@@ -25,8 +24,22 @@ pub(super) struct TileChunkCache {
 }
 
 impl TileChunkCache {
-    pub(super) fn retain(&mut self, mut exists: impl FnMut(Entity) -> bool) {
-        self.maps.retain(|&entity, _| exists(entity));
+    pub(super) fn retain(&mut self, mut exists: impl FnMut(Entity, &Arc<()>, u64) -> bool) {
+        self.maps
+            .retain(|&entity, cached| exists(entity, &cached.instance, cached.cell_revision));
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(super) fn retains_geometry(
+        &self,
+        entity: Entity,
+        coord: TileChunkCoord,
+        geometry: &std::sync::Weak<[SpriteInstance]>,
+    ) -> bool {
+        self.maps
+            .get(&entity)
+            .and_then(|map| map.chunks.entries.get(&coord))
+            .is_some_and(|chunk| std::ptr::eq(Arc::as_ptr(&chunk.data.geometry), geometry.as_ptr()))
     }
 
     pub(super) fn capture(
@@ -35,7 +48,6 @@ impl TileChunkCache {
         map: &Tilemap,
         affine: Affine2,
         tileset: Option<&TileSet>,
-        atlas_revision: Option<AssetSlotRevision>,
     ) -> Arc<TilemapChunks> {
         let material = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
         let atlas = tileset
@@ -56,7 +68,6 @@ impl TileChunkCache {
             .map(f32::to_bits),
             textured: material.image.is_some(),
             atlas,
-            atlas_revision,
         };
         let previous = self.maps.get(&entity);
         let same_geometry = previous.is_some_and(|cached| {
@@ -130,7 +141,6 @@ struct ChunkGeometryKey {
     tint: [u32; 4],
     textured: bool,
     atlas: Option<TileAtlasLayout>,
-    atlas_revision: Option<AssetSlotRevision>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -230,7 +240,8 @@ impl ExtractedTilemap {
             parallax_anchor: None,
             sort_y_from_entity: cell.sort_y_from_entity,
             pickable: false,
-            trail_end: None,
+            trail: None,
+            slice_uv: None,
         }
     }
 }
@@ -327,6 +338,7 @@ impl TileChunkGeometry {
                     color: multiply_color(material.tint, cell.color),
                     uv,
                     trail_end: None,
+                    slice_uv: None,
                 },
             ));
             *column_offset += 1;
@@ -475,4 +487,42 @@ fn multiply_color(left: Color, right: Color) -> Color {
         left.b * right.b,
         left.a * right.a,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_and_alpha_changes_keep_geometry_but_hidden_stale_maps_are_evicted() {
+        let entity = Entity::PLACEHOLDER;
+        let image = nara_asset::allocate_anonymous_handle().unwrap();
+        let layout = TileAtlasLayout::grid(Vec2::ONE, 1, 1);
+        let tileset = TileSet::from_image(image, layout);
+        let mut map = Tilemap::new(Vec2::ONE);
+        let coord = TileCoord::new(0, 0);
+        map.set_cell(coord, crate::tilemap::TileCell::new(TileIndex::new(0)));
+        let mut cache = TileChunkCache::default();
+        let geometry = cache.capture(entity, &map, Affine2::IDENTITY, Some(&tileset));
+        let updated = tileset
+            .with_sampler(crate::material::SamplerDescriptor::LINEAR_CLAMP)
+            .with_alpha_mode(crate::material::AlphaMode2d::Additive);
+        let same = cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated));
+        assert!(Arc::ptr_eq(&geometry, &same));
+
+        let retain = |cache: &mut TileChunkCache, map: &Tilemap| {
+            cache.retain(|_, instance, revision| {
+                Arc::ptr_eq(instance, map.instance()) && revision == map.cell_revision()
+            })
+        };
+        retain(&mut cache, &map);
+        assert_eq!(cache.maps.len(), 1);
+        map.remove_cell(coord);
+        retain(&mut cache, &map);
+        assert!(cache.maps.is_empty());
+        map.set_cell(coord, crate::tilemap::TileCell::new(TileIndex::new(0)));
+        cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated));
+        retain(&mut cache, &map.clone());
+        assert!(cache.maps.is_empty());
+    }
 }

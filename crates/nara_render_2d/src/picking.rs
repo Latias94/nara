@@ -166,12 +166,13 @@ mod plugin {
     #[derive(Default, Resource)]
     struct PickWindows2d {
         focus: HashMap<WindowId, bool>,
+        window_focus: HashMap<WindowId, (Entity, bool)>,
         stale: BTreeMap<WindowId, RenderPresentationStamp>,
     }
 
     fn capture_window_focus(
         input: Res<InputFrame>,
-        windows: Query<&Window>,
+        windows: Query<(Entity, &Window)>,
         mut state: ResMut<PickWindows2d>,
     ) {
         // Full frames dispatch in First. Exact fixed steps capture and dispatch in FrameIntent.
@@ -179,10 +180,21 @@ mod plugin {
             return;
         }
         // Capture before window ingress applies the batch of focus changes.
-        state.focus.clear();
+        let state = &mut *state;
+        state.window_focus.retain(|id, (entity, _)| {
+            windows
+                .get(*entity)
+                .is_ok_and(|(_, window)| window.id == *id)
+        });
         state
             .focus
-            .extend(windows.iter().map(|window| (window.id, window.focused)));
+            .retain(|id, _| state.window_focus.contains_key(id));
+        for (entity, window) in &windows {
+            let observed = (entity, window.focused);
+            if state.window_focus.insert(window.id, observed) != Some(observed) {
+                state.focus.insert(window.id, window.focused);
+            }
+        }
     }
 
     type PickableSpriteQuery<'w, 's> = Query<
@@ -739,7 +751,7 @@ mod tests {
         // 5. Window focus loss blocks picking; resize marks frame stale until next present.
         let hits = send(
             &mut app,
-            false,
+            true,
             [
                 InputEdgeKind::Window(InputWindowEvent::Focused(false)),
                 press(Vec2::new(45.0, 50.0)),
@@ -747,6 +759,8 @@ mod tests {
             ],
         );
         assert!(hits.is_empty());
+        let point = Vec2::new(45.0, 50.0);
+        assert!(send(&mut app, true, [press(point), release(point)]).is_empty());
         let hits = send(
             &mut app,
             false,

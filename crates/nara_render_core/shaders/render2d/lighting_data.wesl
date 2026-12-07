@@ -19,10 +19,8 @@ struct Lighting {
     field: vec4<f32>, // world-space minimum and texel size
     ambient: vec3<f32>,
     light_count: u32,
-    polygon_count: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    field_extent: vec2<u32>,
+    _padding: vec2<u32>,
 };
 
 @group(0) @binding(1) var<uniform> lighting: Lighting;

@@ -204,6 +204,28 @@ struct TileBuffer {
 }
 
 impl TileBuffers {
+    pub(super) fn prune_hidden(&mut self, world: &nara_ecs::World) {
+        use crate::tilemap::Tilemap;
+        use nara_scene::spatial::InheritedVisibility;
+
+        self.resident.retain(|key, entry| {
+            let visible = world.get::<Tilemap>(key.entity).is_some()
+                && world
+                    .get::<InheritedVisibility>(key.entity)
+                    .is_none_or(|visibility| visibility.get());
+            // Visible revisions may reuse the existing allocation. A packet-only world has
+            // no extraction cache from which to infer that an entity was edited or removed.
+            visible
+                || crate::sprite_render::retains_tile_geometry(
+                    world,
+                    key.entity,
+                    key.coord,
+                    &entry.geometry,
+                )
+                .unwrap_or(true)
+        });
+    }
+
     pub(super) fn prune(&mut self, frame: u64) {
         let full = self.resident.len() == MAX_CACHED_CHUNKS;
         self.resident.retain(|_, entry| {

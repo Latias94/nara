@@ -690,3 +690,284 @@ fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn differently_sized_shadow_views_reuse_one_target_scratch_trio() {
+    let (mut app, image) = lighting_fixture(160, 64, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    for (index, (width, height)) in (12..20).zip(32..40).enumerate() {
+        world.spawn(Camera2d {
+            viewport: ViewportRect::new(20 * index as u32, 0, width, height),
+            ..Camera2d::default()
+                .with_target(RenderTarget::Image(image.image()))
+                .with_viewport_height(height as f32)
+                .with_order(index as i32)
+                .with_clear_color((index == 0).then_some(Color::BLACK))
+        });
+    }
+    world.spawn(Sprite::from_color(Vec2::splat(50.0), Color::WHITE));
+    world.spawn((
+        PointLight2d {
+            radius: 20.0,
+            ..Default::default()
+        },
+        Transform2d::from_xy(-4.0, 0.0),
+    ));
+    world.spawn(LightOccluder2d {
+        half_extents: Vec2::new(0.3, 4.0),
+    });
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let mut renderer = lighting_renderer();
+    let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+    let pool = renderer.texture_cache_stats();
+    assert!(
+        pool.created <= 10,
+        "eight views should share their shadow scratch: {pool:?}"
+    );
+    for index in 0..8 {
+        let x = 20 * index + (12 + index) / 2;
+        let row = (32 + index) / 2;
+        assert!(
+            pixels[row * 160 + x - 3][0] > 64,
+            "view {index} lost its light"
+        );
+        assert!(
+            pixels[row * 160 + x + 3][0] <= 2,
+            "view {index} lost its shadow"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hard_shadow_checks_for_a_blocker_beyond_a_long_grazing_wall() {
+    let (mut app, image) = lighting_fixture(960, 48, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        Camera2d::default()
+            .with_target(RenderTarget::Image(image.image()))
+            .with_viewport_height(48.0),
+    );
+    world.spawn(Sprite::from_color(Vec2::new(960.0, 48.0), Color::WHITE));
+    world.spawn((
+        PointLight2d {
+            radius: 1500.0,
+            ..Default::default()
+        },
+        Transform2d::from_xy(390.0, 0.5),
+    ));
+    world.spawn((
+        LightOccluder2d {
+            half_extents: Vec2::new(430.0, 0.5),
+        },
+        Transform2d::from_xy(0.0, 4.0),
+    ));
+    let blocker = world
+        .spawn((
+            LightOccluder2d {
+                half_extents: Vec2::new(1.25, 2.0),
+            },
+            Transform2d::from_xy(220.0, 0.5),
+        ))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let mut renderer = lighting_renderer();
+    let (blocked, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.entity_mut(blocker).despawn();
+            })
+        })
+        .unwrap();
+    let (visible, _) = frame_pixels(&mut runtime, &mut renderer, image, 2);
+    let receiver = 23 * 960 + 90;
+    assert!(blocked[receiver][0] <= 2, "{:?}", blocked[receiver]);
+    assert!(visible[receiver][0] > 80, "{:?}", visible[receiver]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn full_budget_overlapping_polygons_preserve_the_silhouette() {
+    let (mut app, image) = lighting_fixture(864, 864, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        Camera2d::default()
+            .with_target(RenderTarget::Image(image.image()))
+            .with_viewport_height(864.0),
+    );
+    world.spawn(Sprite::from_color(Vec2::splat(864.0), Color::WHITE));
+    world.spawn((
+        PointLight2d {
+            radius: 1200.0,
+            ..Default::default()
+        },
+        Transform2d::from_xy(-250.0, 0.0),
+    ));
+    for i in 0..128 {
+        let vertices = (0..64)
+            .map(|j| {
+                let angle = j as f32 * std::f32::consts::TAU / 64.0;
+                let radius = if j % 2 == 0 { 78.0 } else { 57.0 };
+                Vec2::new(angle.cos() * radius, angle.sin() * radius)
+                    + Vec2::splat(i as f32 / 128.0)
+            })
+            .collect();
+        world.spawn(LightOccluderShape2d::polygon(vertices).unwrap());
+    }
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let mut renderer = lighting_renderer();
+    let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+    let sample = |x: usize, y: usize| pixels[y * 864 + x][0];
+    assert!(sample(230usize, 432usize) > 128);
+    assert!(sample(432, 432) <= 2);
+    assert!(sample(650, 432) <= 2);
+    assert!(sample(590, 700) > 80);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
+    use crate::lighting::MAX_LIGHT_OCCLUDERS;
+
+    let (mut app, image) = lighting_fixture(48, 32, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        Camera2d::default()
+            .with_target(RenderTarget::Image(image.image()))
+            .with_viewport_height(32.0),
+    );
+    world.spawn(Sprite::from_color(Vec2::new(48.0, 32.0), Color::WHITE));
+    for _ in 0..MAX_LIGHTS_2D - 1 {
+        world.spawn((
+            PointLight2d {
+                color: Color::rgb(1.0, 0.0, 0.0),
+                intensity: 0.002,
+                radius: 60.0,
+            },
+            Transform2d::from_xy(-8.0, -0.5),
+        ));
+    }
+    for _ in 0..MAX_LIGHT_OCCLUDERS - 1 {
+        world.spawn((LightOccluder2d::default(), Transform2d::from_xy(2.0, 8.0)));
+    }
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let mut renderer = lighting_renderer();
+    let render =
+        |runtime: &mut RuntimeInstance, renderer: &mut Renderer, index, lights, blockers| {
+            let (pixels, _) = frame_pixels(runtime, renderer, image, index);
+            let counts = runtime.world().resource::<LightingDiagnostics2d>().views()[0].counts;
+            assert_eq!(
+                (counts.point_lights.submitted, counts.occluders.submitted),
+                (lights, blockers)
+            );
+            assert_eq!(counts.point_lights.applied, lights.min(MAX_LIGHTS_2D));
+            assert_eq!(counts.occluders.applied, blockers.min(MAX_LIGHT_OCCLUDERS));
+            pixels
+        };
+    let receiver = 16 * 48 + 32;
+    let below = render(&mut runtime, &mut renderer, 1, 511, 127);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.spawn((
+                    PointLight2d {
+                        color: Color::rgb(0.0, 1.0, 0.0),
+                        intensity: 0.5,
+                        radius: 60.0,
+                    },
+                    Transform2d::from_xy(-8.0, -0.5),
+                ));
+            })
+        })
+        .unwrap();
+    let exact_lights = render(&mut runtime, &mut renderer, 2, 512, 127);
+    assert_eq!(below[receiver][1], 0);
+    assert!(exact_lights[receiver][1] > 60);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.spawn((
+                    PointLight2d {
+                        color: Color::rgb(0.0, 0.0, 1.0),
+                        intensity: 2.0,
+                        radius: 60.0,
+                    },
+                    Transform2d::from_xy(28.0, -0.5),
+                ));
+            })
+        })
+        .unwrap();
+    let extra_light = render(&mut runtime, &mut renderer, 3, 513, 127);
+    assert_eq!(exact_lights, extra_light);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.spawn((
+                    LightOccluder2d {
+                        half_extents: Vec2::new(1.25, 2.0),
+                    },
+                    Transform2d::from_xy(2.0, -0.5),
+                ));
+            })
+        })
+        .unwrap();
+    let exact_blockers = render(&mut runtime, &mut renderer, 4, 513, 128);
+    assert_eq!(&exact_blockers[receiver][..3], &[0, 0, 0]);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.spawn((LightOccluder2d::default(), Transform2d::from_xy(26.0, -0.5)));
+            })
+        })
+        .unwrap();
+    let extra_blocker = render(&mut runtime, &mut renderer, 5, 513, 129);
+    assert_eq!(exact_blockers, extra_blocker);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn rtt_picking_is_revoked_by_the_device_loss_callback_before_cache_clear() {
+    use crate::sprite_render::presentation::PresentedSpritePicks2d;
+    use nara_render_data::Pickable2d;
+
+    let (mut app, image) = lighting_fixture(16, 16, Color::WHITE);
+    let target = RenderTarget::Image(image.image());
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        Camera2d::default()
+            .with_target(target)
+            .with_viewport_height(16.0),
+    );
+    let entity = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(16.0), Color::WHITE),
+            Pickable2d,
+        ))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let world = runtime.world();
+    let views = world.resource::<ExtractedViews>();
+    let packet = build_image_render_frame_packet(runtime.generation().into(), 1, views, image)
+        .unwrap()
+        .unwrap();
+    let view = views.as_slice()[0].id;
+    let mut renderer = lighting_renderer();
+    let (output, _) = renderer
+        .render_to_image(world, &RenderInput::capture(world, packet))
+        .unwrap();
+    let stamp = output.presentation_stamp().unwrap();
+    let picks = world.resource::<PresentedSpritePicks2d>();
+    let pick = || picks.pick_target_pixel(target, stamp, view, Vec2::splat(8.0), world.entities());
+    assert_eq!(pick().unwrap().entity, entity);
+    renderer.context().device().destroy();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !renderer.context().is_lost() && std::time::Instant::now() < until {
+        let _ = renderer.context().device().poll(wgpu::PollType::Poll);
+        std::thread::yield_now();
+    }
+    assert!(renderer.context().is_lost());
+    assert!(pick().is_none());
+}

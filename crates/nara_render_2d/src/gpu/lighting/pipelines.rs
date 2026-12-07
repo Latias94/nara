@@ -89,9 +89,8 @@ impl Pipelines {
             view.last_used,
             groups,
             &[
-                view.polygons.binding(0)?,
+                view.seeds.binding(0)?,
                 view.uniform.binding(1)?,
-                view.vertices.binding(2)?,
                 texture(3, a),
             ],
         );
@@ -199,12 +198,7 @@ impl ShadowKernels {
             ctx.device,
             &shader,
             "seed",
-            &[
-                storage_layout(0, stage, true),
-                params,
-                storage_layout(2, stage, true),
-                dest,
-            ],
+            &[storage_layout(0, stage, true), params, dest],
         );
         let flood = ComputeKernel::new(
             ctx.device,

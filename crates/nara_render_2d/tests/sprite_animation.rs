@@ -331,9 +331,14 @@ fn fixed_playback_reports_crossed_loops_and_bounds_large_steps() {
     app.update_with_delta(Duration::from_nanos(7)).unwrap();
     assert_eq!(
         app.world().get::<Sprite>(entity).unwrap().texture_region,
-        None
+        Some(region(0))
     );
 
+    assert_eq!(
+        app.world().get::<SpriteAnimator>(entity).unwrap().elapsed(),
+        Duration::ZERO
+    );
+    assert!(take_events(&mut app).is_empty());
     app.world_mut()
         .unwrap()
         .get_mut::<SpriteAnimator>(entity)
@@ -1033,4 +1038,46 @@ mod scene_activation {
             }
         }
     }
+}
+
+#[test]
+fn code_spawned_animator_resamples_and_invalidates_clips_while_runtime_is_paused() {
+    let mut app = animation_app();
+    let entity = spawn_animator(&mut app, "walk", SpriteAnimationClock::Virtual);
+    app.update_with_delta(Duration::from_nanos(3)).unwrap();
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        Some(region(1))
+    );
+    take_events(&mut app);
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
+    let mut animator = world.get_mut::<SpriteAnimator>(entity).unwrap();
+    let handle = animator.set();
+    animator.play("hit");
+    animator.pause();
+    app.update_with_delta(Duration::from_nanos(3)).unwrap();
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        Some(region(0))
+    );
+    assert!(take_events(&mut app).is_empty());
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<SpriteAnimator>(entity).unwrap().resume();
+    world
+        .resource_mut::<Assets<SpriteAnimationSet>>()
+        .insert(handle, SpriteAnimationSet::new([]).unwrap());
+    app.update_with_delta(Duration::from_nanos(3)).unwrap();
+    assert!(
+        !app.world()
+            .get::<SpriteAnimator>(entity)
+            .unwrap()
+            .is_playing()
+    );
+    assert_eq!(
+        app.world().get::<Sprite>(entity).unwrap().texture_region,
+        None
+    );
+    assert!(take_events(&mut app).is_empty());
 }

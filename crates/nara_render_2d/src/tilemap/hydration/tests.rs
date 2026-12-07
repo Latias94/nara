@@ -71,9 +71,28 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     let generated = world.spawn(source.clone()).id();
     let replaced = world.spawn(source.clone()).id();
     let deferred = world.spawn(source).id();
+    let late_insert = world
+        .spawn(world.get::<TilemapSource>(provided).unwrap().clone())
+        .id();
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world_mut().unwrap();
+    world
+        .entity_mut(late_insert)
+        .remove::<(Tilemap, HydratedTilemap)>();
+    let mut hydrate = IntoSystem::into_system(hydrate_tilemaps);
+    hydrate.initialize(world);
+    hydrate.run_without_applying_deferred((), world).unwrap();
+    let map = Tilemap::new(Vec2::splat(8.0));
+    let caller_instance = Arc::clone(map.instance());
+    world.entity_mut(late_insert).insert(map);
+    hydrate.apply_deferred(world);
+    let map = world.get::<Tilemap>(late_insert).unwrap();
+    assert!(Arc::ptr_eq(map.instance(), &caller_instance));
+    assert_eq!(map.tile_size, Vec2::ONE);
+    assert!(map.get_cell(TileCoord::new(0, 0)).is_some());
+    let tracked = world.get::<HydratedTilemap>(late_insert).unwrap();
+    assert!(tracked.generated.is_none() && tracked.applied.is_some() && !tracked.grid_changed);
     for entity in [provided, generated, replaced, deferred] {
         let tracked = world.get::<HydratedTilemap>(entity).unwrap();
         assert!(tracked.applied.is_some());

@@ -223,13 +223,16 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     let [tail, head] = extracted.as_slice() else {
         panic!("two connected segments")
     };
-    let join = tail.trail_end.unwrap();
+    let join = tail.trail.unwrap()[1];
     assert_eq!(join.center, head.world_center);
-    assert_eq!(join.offset, head.world_x_axis);
+    assert_eq!(
+        join.place(Vec2::ZERO),
+        head.trail.unwrap()[0].place(Vec2::ZERO)
+    );
     assert_eq!(join.color, head.color);
     assert_eq!(tail.world_center, Vec2::ZERO);
     assert_eq!(tail.color.a, 0.625);
-    assert_eq!(head.trail_end.unwrap().color, Color::rgb(0.0, 1.0, 0.0));
+    assert_eq!(head.trail.unwrap()[1].color, Color::rgb(0.0, 1.0, 0.0));
     assert_eq!(head.layer, 3);
     assert_eq!(head.material.alpha_mode, AlphaMode2d::Additive);
 

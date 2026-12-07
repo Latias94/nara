@@ -241,22 +241,20 @@ pub(crate) fn extract_sprites(
         let Some(tilemap) = tilemap else {
             continue;
         };
-        let loaded_tileset = tilemap.tileset.and_then(|handle| {
-            let assets = assets.tilesets.as_deref()?;
-            Some((assets.get(handle)?, assets.slot_revision(handle)))
-        });
-        let (tileset, atlas_revision) = loaded_tileset.map_or_else(
-            || (tilemap.authored_tileset(), None),
-            |(tileset, revision)| (Some(tileset), Some(revision)),
-        );
+        let tileset = match tilemap.tileset {
+            Some(handle) => assets
+                .tilesets
+                .as_deref()
+                .and_then(|assets| assets.get(handle)),
+            None => tilemap.authored_tileset(),
+        };
         if tilemap.tileset.is_some() && tileset.is_none() {
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
         }
-        let chunks =
-            scratch
-                .tile_chunks
-                .capture(entity, tilemap, global.affine(), tileset, atlas_revision);
+        let chunks = scratch
+            .tile_chunks
+            .capture(entity, tilemap, global.affine(), tileset);
         let value = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
         if chunks.cell_count > chunks.invalid_texture_regions
             && let Some(handle) = value.image
@@ -286,15 +284,32 @@ pub(crate) fn extract_sprites(
         });
     }
 
-    scratch.tile_chunks.retain(|entity| {
-        sources
-            .get(entity)
-            .is_ok_and(|source| source.tilemap.is_some())
+    scratch.tile_chunks.retain(|entity, instance, revision| {
+        sources.get(entity).is_ok_and(|source| {
+            source.tilemap.is_some_and(|map| {
+                Arc::ptr_eq(map.instance(), instance) && map.cell_revision() == revision
+            })
+        })
     });
     std::mem::swap(&mut *extracted, &mut scratch.sprites);
     scratch.sprites.clear();
     *stats = scratch.stats;
     Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) fn retains_tile_geometry(
+    world: &nara_ecs::World,
+    entity: Entity,
+    coord: crate::tilemap::TileChunkCoord,
+    geometry: &std::sync::Weak<[super::SpriteInstance]>,
+) -> Option<bool> {
+    let scratch = world.get_resource::<ExtractedSpriteScratch>()?;
+    Some(
+        scratch
+            .tile_chunks
+            .retains_geometry(entity, coord, geometry),
+    )
 }
 
 fn capture_material(
@@ -357,7 +372,8 @@ fn extract_particles(
             parallax_anchor: particle.parallax_anchor(),
             sort_y_from_entity: None,
             pickable: false,
-            trail_end: None,
+            trail: None,
+            slice_uv: None,
         });
     }
 }
@@ -384,7 +400,7 @@ fn extract_trail(
             material_extension: None,
             texture_region: TextureUvRect::FULL,
             world_center: start.center,
-            world_x_axis: start.offset,
+            world_x_axis: Vec2::ZERO,
             world_y_axis: Vec2::ZERO,
             color: start.color,
             layer: trail.layer,
@@ -393,10 +409,11 @@ fn extract_trail(
             world_sort_y: 0.0,
             tracks_world_sort_y: false,
             center_from_entity: None,
-            parallax_anchor: Some(start.parallax_anchor),
+            parallax_anchor: None,
             sort_y_from_entity: None,
             pickable: false,
-            trail_end: Some(end),
+            trail: Some([start, end]),
+            slice_uv: None,
         });
         scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
     }
@@ -442,7 +459,8 @@ fn extract_sprite(
             .y_sort_anchor
             .map(|anchor| affine.transform_vector2(anchor).y),
         pickable: false,
-        trail_end: None,
+        trail: None,
+        slice_uv: None,
     }
 }
 
@@ -490,6 +508,15 @@ fn extract_slices(
             let start = Vec2::new(x.uvs[column], y.uvs[row]);
             let end = Vec2::new(x.uvs[column + 1], y.uvs[row + 1]);
             let mut quad = sprite.clone();
+            if sprite.material_extension.is_some() {
+                quad.slice_uv = Some(SliceUv {
+                    uv,
+                    borders,
+                    size,
+                    column,
+                    row,
+                });
+            }
             quad.source_order = extracted.len() as u64;
             quad.texture_region = TextureUvRect::new(start, end - start);
             let column_offset = sprite.world_x_axis * ((left + right) * 0.5);
@@ -501,6 +528,36 @@ fn extract_slices(
             quad.world_y_axis = world_y_axis;
             extracted.push(quad);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct SliceUv {
+    uv: TextureUvRect,
+    borders: NineSlice,
+    size: Vec2,
+    column: usize,
+    row: usize,
+}
+
+#[cfg(feature = "wgpu")]
+impl SliceUv {
+    pub(super) fn region(self, extent: ImageExtent) -> TextureUvRect {
+        let x = SliceAxis::new(
+            [self.borders.left, self.borders.right],
+            extent.width,
+            self.size.x,
+            [self.uv.min.x, self.uv.size.x],
+        );
+        let y = SliceAxis::new(
+            [self.borders.top, self.borders.bottom],
+            extent.height,
+            self.size.y,
+            [self.uv.min.y, self.uv.size.y],
+        );
+        let start = Vec2::new(x.uvs[self.column], y.uvs[self.row]);
+        let end = Vec2::new(x.uvs[self.column + 1], y.uvs[self.row + 1]);
+        TextureUvRect::new(start, end - start)
     }
 }
 
@@ -538,5 +595,45 @@ fn split_axis([first, last]: [f64; 2], length: f64) -> [f64; 4] {
         [0.0, middle, middle, length]
     } else {
         [0.0, first, length - last, length]
+    }
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+mod slice_tests {
+    use super::*;
+
+    #[test]
+    fn nine_slice_uvs_follow_the_extent_of_the_bound_texture() {
+        let slice = SliceUv {
+            uv: TextureUvRect::FULL.flipped(true, false),
+            size: Vec2::splat(64.0),
+            borders: NineSlice {
+                left: 4.0,
+                right: 8.0,
+                top: 4.0,
+                bottom: 4.0,
+            },
+            column: 0,
+            row: 0,
+        };
+        let original = slice.region(ImageExtent::new(32, 16));
+        let replacement = slice.region(ImageExtent::new(64, 32));
+        assert_eq!(
+            original,
+            TextureUvRect::new(Vec2::new(1.0, 0.0), Vec2::new(-0.25, 0.25))
+        );
+        assert_eq!(
+            replacement,
+            TextureUvRect::new(Vec2::new(1.0, 0.0), Vec2::new(-0.125, 0.125))
+        );
+        let mut instance = super::super::SpriteInstance::axis_aligned(
+            Vec2::ZERO,
+            Vec2::ONE,
+            nara_core::Color::WHITE,
+        );
+        instance.uv = replacement;
+        instance.slice_uv = Some(slice);
+        instance.retarget_slice_uv(ImageExtent::new(32, 16));
+        assert_eq!(instance.uv, original);
     }
 }

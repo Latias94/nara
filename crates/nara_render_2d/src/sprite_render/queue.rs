@@ -271,6 +271,7 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     #[cfg(feature = "wgpu")]
     {
         batches.views = queued.views.clone();
+        batches.owners = Some(queued.as_slice().iter().map(|item| item.entity).collect());
         batches.picks = queued
             .as_slice()
             .iter()
@@ -345,8 +346,27 @@ pub(super) fn project_sprite(
     sprite: &ExtractedSprite,
     placement: Option<ParallaxPlacement>,
 ) -> SpriteInstance {
+    let camera = mapping.clip_to_world(Vec2::ZERO);
+    if let Some([start, end]) = sprite.trail {
+        let (start_center, start_offset) = start.place(camera);
+        let (end_center, end_offset) = end.place(camera);
+        let mut instance = world_to_clip_instance_with_uv(
+            mapping,
+            start_center,
+            start_offset,
+            Vec2::ZERO,
+            start.color,
+            sprite.texture_region,
+        );
+        instance.trail_end = Some(crate::trail::ProjectedTrailEnd {
+            center: mapping.world_to_clip(end_center),
+            offset: mapping.world_vector_to_clip(end_offset),
+            color: end.color,
+        });
+        return instance;
+    }
     let center = if let Some(anchor) = sprite.parallax_anchor {
-        anchor.place(sprite.world_center, mapping.clip_to_world(Vec2::ZERO))
+        anchor.place(sprite.world_center, camera)
     } else {
         placement.map_or(sprite.world_center, |pose| {
             sprite.center_from_entity.map_or_else(
@@ -363,14 +383,7 @@ pub(super) fn project_sprite(
         sprite.color,
         sprite.texture_region,
     );
-    instance.trail_end = sprite.trail_end.map(|mut end| {
-        end.center = mapping.world_to_clip(
-            end.parallax_anchor
-                .place(end.center, mapping.clip_to_world(Vec2::ZERO)),
-        );
-        end.offset = mapping.world_vector_to_clip(end.offset);
-        end
-    });
+    instance.slice_uv = sprite.slice_uv;
     instance
 }
 
@@ -408,6 +421,7 @@ fn world_to_clip_instance_with_uv(
         color,
         uv,
         trail_end: None,
+        slice_uv: None,
     }
 }
 

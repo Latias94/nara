@@ -7,9 +7,11 @@ mod sprite_tile;
 #[cfg(feature = "sprite-render")]
 pub use lighting::LightPass2d;
 #[cfg(feature = "sprite-render")]
-pub use sprite_tile::SpriteTilePass;
-#[cfg(feature = "sprite-render")]
 pub(crate) use sprite_tile::TILE_VIEW_BYTES;
+#[cfg(feature = "sprite-render")]
+pub use sprite_tile::{
+    MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d, SpriteTilePass,
+};
 
 #[cfg(feature = "sprite-render")]
 use nara_render_core::gpu::{RenderPassContext, RenderTargetView, WgpuRenderError};

@@ -150,7 +150,8 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             parallax_anchor: None,
             sort_y_from_entity: None,
             pickable: false,
-            trail_end: None,
+            trail: None,
+            slice_uv: None,
         });
     app.world_mut()
         .expect("app should allow world mutation")
@@ -1686,7 +1687,8 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                         affine.transform_vector2(center + Vec2::new(1.0, -2.0)).y,
                     ),
                     pickable: false,
-                    trail_end: None,
+                    trail: None,
+                    slice_uv: None,
                 });
             }
         }
@@ -1803,7 +1805,8 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         parallax_anchor: None,
         sort_y_from_entity: None,
         pickable: false,
-        trail_end: None,
+        trail: None,
+        slice_uv: None,
     }
 }
 

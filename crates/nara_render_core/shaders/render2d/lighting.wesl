@@ -55,8 +55,8 @@ fn light_layer(rgb: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
                 continue;
             }
             var shadow = 1.0;
-            if lighting.polygon_count > 0u && light.source_radius >= 0.0 {
-                shadow = soft_shadow(shadow_field, lighting.field, world, -delta, distance * light.radius, light.source_radius);
+            if light.source_radius >= 0.0 {
+                shadow = soft_shadow(shadow_field, lighting.field, lighting.field_extent, world, -delta, distance * light.radius, light.source_radius);
             }
             let falloff = 1.0 - distance;
             illumination += light.radiance * (falloff * falloff * angular * shadow);

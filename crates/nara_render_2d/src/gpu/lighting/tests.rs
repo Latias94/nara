@@ -226,7 +226,7 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     assert_eq!(grid.extent.width, 112);
     assert_eq!(grid.extent.height, 112);
     assert_eq!(grid.jumps().collect::<Vec<_>>(), [64, 32, 16, 8, 4, 2, 1]);
-    for descriptor in grid.descriptors() {
+    for descriptor in ShadowGrid::descriptors(grid.extent) {
         assert!(
             descriptor
                 .format

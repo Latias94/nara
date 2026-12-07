@@ -6,7 +6,7 @@ use std::{
 use crate::material::{AlphaMode2d, Material2dBinding, SamplerDescriptor};
 use crate::sprite::{SpriteMaterial, TextureRegion};
 use crate::tilemap::{DirtyTileChunk, TileCoord, TileIndex};
-use crate::trail::TrailVertex;
+use crate::trail::{ProjectedTrailEnd, TrailVertex};
 use nara_asset::{AssetHandleId, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
@@ -65,7 +65,8 @@ pub struct ExtractedSprite {
     pub(crate) parallax_anchor: Option<crate::particles::ParallaxAnchor2d>,
     pub(crate) sort_y_from_entity: Option<f32>,
     pub(crate) pickable: bool,
-    pub(crate) trail_end: Option<TrailVertex>,
+    pub(crate) trail: Option<[TrailVertex; 2]>,
+    pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,10 +227,18 @@ pub struct SpriteInstance {
     pub y_axis: Vec2,
     pub color: Color,
     pub uv: TextureUvRect,
-    pub(crate) trail_end: Option<TrailVertex>,
+    pub(crate) trail_end: Option<ProjectedTrailEnd>,
+    pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
 impl SpriteInstance {
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn retarget_slice_uv(&mut self, extent: nara_render_core::image::ImageExtent) {
+        if let Some(slice) = self.slice_uv {
+            self.uv = slice.region(extent);
+        }
+    }
+
     pub(super) fn vertex_bits(self) -> [u32; 14] {
         [
             self.center.x,
@@ -259,6 +268,7 @@ impl SpriteInstance {
             color,
             uv: TextureUvRect::FULL,
             trail_end: None,
+            slice_uv: None,
         }
     }
 
@@ -400,6 +410,8 @@ pub struct SpriteBatches {
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
     pub(crate) picks: Arc<[crate::sprite_render::presentation::PickQuad2d]>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) owners: Option<Arc<[Entity]>>,
 }
 
 impl SpriteBatches {
@@ -413,6 +425,7 @@ impl SpriteBatches {
         {
             self.views = None;
             self.picks = Arc::default();
+            self.owners = None;
         }
     }
 

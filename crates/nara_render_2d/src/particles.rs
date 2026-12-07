@@ -64,7 +64,8 @@ impl ParticleRenderInstance {
 /// A sampled world-space translation and its response to the current view's camera center.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ParallaxAnchor2d {
-    offset: [f64; 2],
+    authored_origin: [f64; 2],
+    presented_origin: [f64; 2],
     factor: [f64; 2],
 }
 
@@ -72,14 +73,21 @@ impl ParallaxAnchor2d {
     /// Applies the sampled parallax translation to a world-space point for one view.
     #[must_use]
     pub fn place(self, point: Vec2, camera_center: Vec2) -> Vec2 {
-        let place_axis = |point: f32, center: f32, offset: f64, factor: f64| {
-            (f64::from(point) + (offset + f64::from(center) * factor)) as f32
-        };
-        let placed = Vec2::new(
-            place_axis(point.x, camera_center.x, self.offset[0], self.factor[0]),
-            place_axis(point.y, camera_center.y, self.offset[1], self.factor[1]),
+        let placed = Vec2::from_array(
+            self.place_precise(point, camera_center)
+                .map(|axis| axis as f32),
         );
         if placed.is_finite() { placed } else { point }
+    }
+
+    pub(crate) fn place_precise(self, point: Vec2, camera_center: Vec2) -> [f64; 2] {
+        let point = point.to_array().map(f64::from);
+        let camera = camera_center.to_array().map(f64::from);
+        std::array::from_fn(|axis| {
+            (point[axis] - self.authored_origin[axis])
+                + self.presented_origin[axis]
+                + camera[axis] * self.factor[axis]
+        })
     }
 }
 
@@ -162,7 +170,8 @@ impl ParallaxHistory<'_, '_> {
             parent = node.global;
         }
         Some(ParallaxAnchor2d {
-            offset: (origin? - authored.as_dvec2()).to_array(),
+            authored_origin: authored.as_dvec2().to_array(),
+            presented_origin: origin?.to_array(),
             factor: factor.to_array(),
         })
     }
@@ -638,5 +647,28 @@ fn retry_deferred_particle_images(
             // The typed queue reuses the reserved slot. The resident read never starts a fetch.
             let _ = server.load_product::<ImageAsset>(reference);
         }
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    #[test]
+    fn particle_anchor_keeps_a_small_presented_origin_at_large_authored_coordinates() {
+        let large = 2_f32.powi(54);
+        let anchor = ParallaxAnchor2d {
+            authored_origin: [f64::from(large), -f64::from(large)],
+            presented_origin: [1.0, -1.0],
+            factor: [0.25, 0.5],
+        };
+        assert_eq!(
+            anchor.place(Vec2::new(large, -large), Vec2::ZERO),
+            Vec2::new(1.0, -1.0)
+        );
+        assert_eq!(
+            anchor.place(Vec2::new(large, -large), Vec2::new(4.0, 2.0)),
+            Vec2::new(2.0, 0.0)
+        );
     }
 }

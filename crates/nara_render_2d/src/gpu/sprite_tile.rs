@@ -4,7 +4,7 @@ use nara_asset::Handle;
 use nara_core::Vec2;
 use nara_ecs::World;
 use nara_render_core::{
-    CapturedRenderTime, Color, ExtractedView, RenderFramePacket, RenderImage2d,
+    CapturedRenderTime, Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d,
     RenderPresentationStamp, RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
     gpu::{
         GpuEpoch, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPassRegistry,
@@ -20,13 +20,14 @@ use crate::{
     lighting::{LightingSnapshot2d, LightingSources},
     material::AlphaMode2d,
     sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteBatches},
-    sprite_render::presentation::{PresentedSpritePicks2d, PresentedTarget2d},
+    sprite_render::presentation::{PickLiveness, PresentedSpritePicks2d, PresentedTarget2d},
 };
 
 use super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid, ShadowViews};
 use geometry::{FrameGeometry, TileBuffers};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
-use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials};
+use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials, RejectedPipelines};
+pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
 use textures::SpriteTextureCache;
 use view_uniform::{VIEW_UNIFORM_BYTES, WgpuTileView, WgpuViewUniform};
 
@@ -57,7 +58,9 @@ pub struct SpriteTilePass {
     planned_lighting: HashMap<(RenderTarget, RenderPresentationStamp), Vec<ViewLighting>>,
     prepared: Option<Vec<PreparedView>>,
     capture_picks: bool,
-    pick_epoch: Option<(GpuEpoch, Arc<()>)>,
+    shadow_extent: Option<Extent2d>,
+    diagnostics: MaterialDrawDiagnostics2d,
+    pick_epoch: Option<(GpuEpoch, Arc<PickLiveness>)>,
     recorded_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
     pending_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
 }
@@ -121,6 +124,7 @@ impl SpriteTilePass {
         }
         let submission = self.frame;
         let native = NativeScene::get(self.native.get_mut(), ctx.device, submission);
+        native.diagnostics = self.diagnostics.clone();
         let mut custom = HashMap::new();
         let selected;
         let mut geometry = if self.custom_batches.iter().all(Vec::is_empty) {
@@ -273,6 +277,7 @@ impl RenderViewPass for SpriteTilePass {
         self.planned_lighting.clear();
         if let Some(native) = self.native.get_mut() {
             native.materials.retain(world, frames, complete, self.frame);
+            native.tiles.prune_hidden(world);
         }
     }
 
@@ -297,6 +302,10 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.diagnostics = world
+            .get_resource::<MaterialDrawDiagnostics2d>()
+            .cloned()
+            .unwrap_or_default();
         self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
         let batches = world.get_resource::<SpriteBatches>();
         self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
@@ -335,9 +344,7 @@ impl RenderViewPass for SpriteTilePass {
                 .iter()
                 .any(|batches| !batches.is_empty())
         {
-            self.draw_owners = batches.map_or_else(DrawOwners::default, |batches| {
-                DrawOwners::capture(world, batches, &self.sprites, frame)
-            });
+            self.draw_owners = DrawOwners::capture(&self.sprites, frame);
         }
         if capture_lighting && self.view_lighting.iter().any(|lighting| lighting.has_lit) {
             let sources = LightingSources::capture(world);
@@ -347,6 +354,15 @@ impl RenderViewPass for SpriteTilePass {
                 }
             }
         }
+        self.shadow_extent = frame
+            .views()
+            .iter()
+            .zip(&self.view_lighting)
+            .filter_map(|(view, lighting)| lighting.shadow_grid(view).map(|grid| grid.extent))
+            .reduce(|a, b| Extent2d {
+                width: a.width.max(b.width),
+                height: a.height.max(b.height),
+            });
         if self.planning {
             self.planned_lighting
                 .insert(key, self.view_lighting.clone());
@@ -388,10 +404,17 @@ impl RenderViewPass for SpriteTilePass {
                 reads.push(previous);
             }
             let mut writes = vec![color];
-            if let Some(grid) = lighting.shadow_grid(view) {
+            if lighting.shadow_grid(view).is_some()
+                && let Some(extent) = self.shadow_extent
+            {
                 let names = ["2d.shadow_distance", "2d.shadow_seed_a", "2d.shadow_seed_b"];
-                for (name, descriptor) in names.into_iter().zip(grid.descriptors()) {
-                    writes.push(graph.transient(name, descriptor));
+                for (name, descriptor) in names.into_iter().zip(ShadowGrid::descriptors(extent)) {
+                    let (resource, first) = graph.shared_transient(name, descriptor)?;
+                    writes.push(if first {
+                        resource
+                    } else {
+                        graph.next_version(resource)
+                    });
                 }
             }
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
@@ -523,9 +546,10 @@ impl RenderViewPass for SpriteTilePass {
                 .as_ref()
                 .is_none_or(|(epoch, _)| *epoch != ctx.epoch)
             {
-                self.pick_epoch = Some((ctx.epoch, Arc::new(())));
+                let gpu = ctx.gpu_context().clone();
+                self.pick_epoch = Some((ctx.epoch, Arc::new(move || !gpu.is_lost())));
             }
-            let (_, epoch) = self
+            let (_, live) = self
                 .pick_epoch
                 .as_ref()
                 .expect("recording has a pick epoch");
@@ -533,7 +557,7 @@ impl RenderViewPass for SpriteTilePass {
                 .entry(pick_key(ctx.frame))
                 .or_insert_with(|| {
                     let mut target = PresentedTarget2d::capture(ctx.frame, &self.sprites.picks);
-                    target.set_producer_epoch(Arc::downgrade(epoch));
+                    target.set_producer_live(Arc::downgrade(live));
                     target
                 });
         }
@@ -664,6 +688,8 @@ struct NativeScene {
     textures: SpriteTextureCache,
     pipelines: Pipelines,
     materials: LastGoodMaterials,
+    rejected: RejectedPipelines,
+    diagnostics: MaterialDrawDiagnostics2d,
     tiles: TileBuffers,
     tile_projection: Projection,
     uniforms: UniformBindings,
@@ -687,6 +713,8 @@ impl NativeScene {
             textures: SpriteTextureCache::new(device),
             pipelines: Pipelines::default(),
             materials: LastGoodMaterials::default(),
+            rejected: RejectedPipelines::default(),
+            diagnostics: MaterialDrawDiagnostics2d::default(),
             tiles: TileBuffers::default(),
             tile_projection: Projection::for_tiles(device),
             uniforms: UniformBindings::default(),
