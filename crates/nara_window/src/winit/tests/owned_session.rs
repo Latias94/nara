@@ -1,6 +1,8 @@
 use super::*;
+use crate::WindowSafeAreaInsets;
 use crate::backend::{
-    WindowSurfaceHandleSource, WindowSurfaceLease, WindowTargetFault, WindowTargetPhase,
+    WindowPresentationStamp, WindowSurfaceHandleSource, WindowSurfaceLease, WindowTargetFault,
+    WindowTargetPhase,
 };
 use crate::winit::window_controls::ClientResizeTarget;
 use nara_app::{
@@ -14,6 +16,7 @@ use raw_window_handle::{
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    num::NonZeroU64,
     rc::Rc,
     sync::{
         Mutex,
@@ -47,7 +50,11 @@ impl HasDisplayHandle for TestWindowSource {
 }
 
 fn resize_test_app() -> (WinitApp, Entity) {
-    let window = Window::new("resize", WindowResolution::new(800, 600));
+    resize_test_app_with_resolution(WindowResolution::new(800, 600))
+}
+
+fn resize_test_app_with_resolution(resolution: WindowResolution) -> (WinitApp, Entity) {
+    let window = Window::new("resize", resolution);
     let mut app = App::new();
     app.add_plugin(WindowPlugin {
         primary_window: Some(window.clone()),
@@ -358,6 +365,94 @@ fn client_resize_defers_during_fullscreen_exit_and_respects_fullscreen_geometry(
         })
         .unwrap();
     finish_unit_app(state);
+}
+
+#[test]
+fn inset_only_changes_publish_presentable_geometry_even_with_a_deferred_resize() {
+    use ClientResizeTarget::*;
+
+    let id = WindowId::PRIMARY;
+    let initial = WindowResolution::new(800, 600).with_scale_factor(2.0);
+    let insets = WindowSafeAreaInsets::new(10.0, 24.0, 8.0, 3.0).unwrap();
+    let expected = initial.with_safe_area_insets(insets);
+    let requested = PhysicalSize::new(1280, 720);
+    for target in [Windowed, AwaitingWindowed] {
+        let (mut state, entity) = resize_test_app_with_resolution(initial);
+        state.control_flow = WinitControlFlow::Wait;
+        if target == AwaitingWindowed {
+            propose_extent(&mut state, entity, requested);
+            state
+                .sync_window_size(id, entity, target, |_| {
+                    panic!("the client size request must stay deferred")
+                })
+                .unwrap();
+        }
+        state.run_frame_transition(Duration::ZERO);
+        let (source, lease) = state
+            .backend_windows
+            .acquire_surface(id)
+            .unwrap()
+            .into_parts();
+        let previous = WindowPresentationStamp {
+            surface: lease.ready().unwrap().stamp,
+            gpu_epoch: NonZeroU64::MIN,
+            frame_index: 1,
+            external_texture_revision: None,
+        };
+        let unavailable = Arc::new(AtomicBool::new(false));
+        assert!(lease.publish_presented(previous, &unavailable));
+
+        state
+            .runtime
+            .apply_command(move |world: &mut nara_ecs::World| {
+                world
+                    .get_mut::<Window>(entity)
+                    .unwrap()
+                    .resolution
+                    .safe_area_insets = insets;
+            })
+            .unwrap();
+        assert!(!state.frame_requested);
+        state
+            .sync_window_size(id, entity, target, |_| {
+                panic!("updating insets must not request a physical resize")
+            })
+            .unwrap();
+        assert!(state.frame_requested);
+        let next = lease.ready().unwrap();
+        assert_eq!(next.resolution, expected);
+        assert_eq!(next.stamp.binding, previous.surface.binding);
+        assert!(next.stamp.geometry > previous.surface.geometry);
+        assert_eq!(state.backend_windows.current_presentation(id), None);
+
+        state.service_boundary_transition(Instant::now());
+        assert_eq!(
+            configured_primary_window(&state.runtime)
+                .unwrap()
+                .resolution,
+            expected
+        );
+        assert!(!state.frame_requested);
+        assert!(lease.publish_presented(
+            WindowPresentationStamp {
+                surface: next.stamp,
+                frame_index: 2,
+                ..previous
+            },
+            &unavailable,
+        ));
+        if target == AwaitingWindowed {
+            state
+                .sync_window_size(id, entity, Windowed, |size| {
+                    assert_eq!(size, requested);
+                    None
+                })
+                .unwrap();
+        }
+        drop(source);
+        lease.confirm_owner_dropped().unwrap();
+        finish_unit_app(state);
+    }
 }
 
 #[test]
@@ -1060,4 +1155,44 @@ fn retiring_session_ignores_close_input_and_accepts_destroyed() {
         WinitShutdownState::Running,
         &WinitWindowEvent::CloseRequested
     ));
+}
+
+#[test]
+fn reported_insets_survive_stale_ecs_values_and_invalid_proposals() {
+    let (mut state, entity) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let insets = WindowSafeAreaInsets::new(3.0, 4.0, 5.0, 6.0).unwrap();
+    let expected = WindowResolution::new(800, 600).with_safe_area_insets(insets);
+    state.publish_window_resize(id, expected).unwrap();
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("inset-only report")
+        })
+        .unwrap();
+    state.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        configured_primary_window(&state.runtime)
+            .unwrap()
+            .resolution,
+        expected
+    );
+    state
+        .runtime
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world
+                .get_mut::<Window>(entity)
+                .unwrap()
+                .resolution
+                .safe_area_insets
+                .top = f32::NAN;
+        })
+        .unwrap();
+    let stamp = state.backend_windows.surface_lifecycle(id).unwrap();
+    state
+        .sync_window_size(id, entity, ClientResizeTarget::Windowed, |_| {
+            panic!("invalid insets")
+        })
+        .unwrap();
+    assert_eq!(state.backend_windows.surface_lifecycle(id).unwrap(), stamp);
+    finish_unit_app(state);
 }

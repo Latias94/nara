@@ -1,5 +1,5 @@
 use nara_core::Vec2;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::{
     ImeCompositionToken, ImeFocusToken, PointerCaptureToken, TouchCaptureToken, WindowImeClient,
@@ -10,7 +10,9 @@ use nara_input::{
     ImeEventKind, InputEdgeKind, InputPointerId, KeyCode, KeyboardContext, MouseWheelUnit,
     TouchPhase,
 };
-use winit::event::{DeviceId, ElementState, Ime, MouseScrollDelta, TouchPhase as WinitTouchPhase};
+use winit::event::{
+    DeviceId, ElementState, Ime, MouseScrollDelta, Touch, TouchPhase as WinitTouchPhase,
+};
 
 use super::{
     AppRunError, MouseButton, WindowId, WinitApp, WinitWindowEvent, button_phase, window_input,
@@ -19,9 +21,7 @@ use super::{
 pub(super) struct WindowInput {
     pub(super) lifecycle: WindowInputLifecycle,
     mouse: Option<CapturedMouse>,
-    cancelled_buttons: HashMap<(DeviceId, MouseButton), usize>,
-    touches: BTreeMap<u64, CapturedTouch>,
-    cancelled_touches: HashMap<(DeviceId, u64), usize>,
+    touches: BTreeMap<(DeviceId, u64), CapturedTouch>,
     native_ime: Option<ImeFocusToken>,
     direct_commit_armed: bool,
     surface: Option<(WindowSurfaceStamp, WindowSurfaceState)>,
@@ -37,23 +37,31 @@ struct CapturedMouse {
 
 struct CapturedTouch {
     token: TouchCaptureToken,
-    device: DeviceId,
     position: Vec2,
     force: Option<f32>,
 }
 
-fn discard_cancelled_release<K: std::hash::Hash + Eq>(
-    cancelled: &mut HashMap<K, usize>,
-    key: K,
-) -> bool {
-    let std::collections::hash_map::Entry::Occupied(mut release) = cancelled.entry(key) else {
-        return false;
-    };
-    *release.get_mut() -= 1;
-    if *release.get() == 0 {
-        release.remove();
+impl CapturedTouch {
+    fn edge(&self, phase: TouchPhase) -> InputEdgeKind {
+        InputEdgeKind::Touch {
+            id: self.token.generation.get(),
+            phase,
+            position: self.position,
+            force: self.force,
+        }
     }
-    true
+}
+
+impl WindowInput {
+    fn release_mouse(&mut self, token: PointerCaptureToken) -> bool {
+        if !self.lifecycle.release_capture(token) {
+            return false;
+        }
+        self.mouse = None;
+        #[cfg(target_arch = "wasm32")]
+        self.browser_capture.set(None);
+        true
+    }
 }
 
 impl WinitApp {
@@ -74,9 +82,7 @@ impl WinitApp {
             WindowInput {
                 lifecycle,
                 mouse: None,
-                cancelled_buttons: HashMap::new(),
                 touches: BTreeMap::new(),
-                cancelled_touches: HashMap::new(),
                 native_ime: None,
                 direct_commit_armed: false,
                 surface,
@@ -125,18 +131,13 @@ impl WinitApp {
         state: ElementState,
     ) -> Result<(), AppRunError> {
         self.sync_surface_input()?;
-        if state == ElementState::Released
-            && discard_cancelled_release(
-                &mut self.window_input_state(id).cancelled_buttons,
-                (device, button),
-            )
-        {
-            return Ok(());
-        }
         if !self.accepts_device_input(id) {
             return Ok(());
         }
         let input = self.window_input_state(id);
+        // Winit delivers native button transitions sequentially on the event thread.
+        // Asynchronous capture completions must instead retain their original token
+        // and enter through apply_mouse_release/cancel_mouse_capture.
         if state == ElementState::Released {
             if let Some(token) = input
                 .mouse
@@ -175,21 +176,21 @@ impl WinitApp {
         token: PointerCaptureToken,
         button: MouseButton,
     ) -> Result<(), AppRunError> {
-        let input = self.window_input_state(id);
-        if input.lifecycle.capture() != Some(token) {
+        let Some(input) = self
+            .input_windows
+            .get_mut(&id)
+            .filter(|input| input.lifecycle.capture() == Some(token))
+        else {
             return Ok(());
-        }
-        let Some(mouse) = input.mouse.as_mut() else {
+        };
+        let Some(mouse) = input.mouse.as_mut().filter(|mouse| mouse.token == token) else {
             return Ok(());
         };
         if !mouse.buttons.remove(&button) {
             return Ok(());
         }
         if mouse.buttons.is_empty() {
-            input.lifecycle.release_capture(token);
-            input.mouse = None;
-            #[cfg(target_arch = "wasm32")]
-            input.browser_capture.set(None);
+            input.release_mouse(token);
         }
         self.submit_mouse_button(id, button, ElementState::Released)
     }
@@ -215,59 +216,36 @@ impl WinitApp {
     pub(super) fn cancel_pointer_capture(&mut self, id: WindowId) -> Result<bool, AppRunError> {
         self.release_cursor_grab(id)?;
         let input = self.window_input_state(id);
-        let mouse_cancelled = input.lifecycle.capture_lost().is_some();
-        if let Some(mouse) = input.mouse.take() {
-            for button in mouse.buttons {
-                *input
-                    .cancelled_buttons
-                    .entry((mouse.device, button))
-                    .or_default() += 1;
-            }
-        }
+        let mouse_cancelled = input
+            .lifecycle
+            .capture()
+            .is_some_and(|token| input.release_mouse(token));
         let touches = std::mem::take(&mut input.touches);
-        for touch in touches.values() {
-            input.lifecycle.release_touch(touch.token);
-            *input
-                .cancelled_touches
-                .entry((touch.device, touch.token.touch_id))
-                .or_default() += 1;
-        }
-        #[cfg(target_arch = "wasm32")]
-        input.browser_capture.set(None);
         if mouse_cancelled {
             self.submit_mouse_capture_lost(id)?;
         }
         let cancelled = mouse_cancelled || !touches.is_empty();
         for touch in touches.into_values() {
-            self.submit_input(
-                id,
-                InputEdgeKind::Touch {
-                    id: touch.token.touch_id,
-                    phase: TouchPhase::Cancelled,
-                    position: touch.position,
-                    force: touch.force,
-                },
-            )?;
+            self.submit_input(id, touch.edge(TouchPhase::Cancelled))?;
         }
         Ok(cancelled)
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
-    pub(super) fn cancel_pointer_lock_capture(
+    #[cfg(any(test, target_os = "windows", target_arch = "wasm32"))]
+    pub(super) fn cancel_mouse_capture(
         &mut self,
         id: WindowId,
         token: PointerCaptureToken,
-    ) -> Result<(), AppRunError> {
-        let input = self.window_input_state(id);
-        if input.lifecycle.release_capture(token) {
-            // The browser can deliver this button's next release outside the canvas.
-            // A fresh press can start a new capture as soon as it arrives.
-            input.mouse = None;
-            #[cfg(target_arch = "wasm32")]
-            input.browser_capture.set(None);
-            self.submit_mouse_capture_lost(id)?;
+    ) -> Result<bool, AppRunError> {
+        if !self
+            .input_windows
+            .get_mut(&id)
+            .is_some_and(|input| input.release_mouse(token))
+        {
+            return Ok(false);
         }
-        Ok(())
+        self.submit_mouse_capture_lost(id)?;
+        Ok(true)
     }
 
     fn submit_mouse_capture_lost(&mut self, id: WindowId) -> Result<(), AppRunError> {
@@ -380,15 +358,17 @@ impl WinitApp {
             .iter()
             .filter_map(|(&id, native)| {
                 let input = self.input_windows.get(&id)?;
-                input.lifecycle.capture()?;
+                let token = input.lifecycle.capture()?;
                 let RawWindowHandle::Win32(handle) = native.window_handle().ok()?.as_raw() else {
                     return None;
                 };
-                (handle.hwnd.get() != captured as isize).then_some(id)
+                (handle.hwnd.get() != captured as isize).then_some((id, token))
             })
             .collect();
-        for id in lost {
-            self.cancel_pointer_capture(id)?;
+        for (id, token) in lost {
+            if self.cancel_mouse_capture(id, token)? {
+                self.release_cursor_grab(id)?;
+            }
         }
         Ok(())
     }
@@ -458,14 +438,23 @@ impl WinitApp {
         Ok(())
     }
 
-    fn apply_touch(&mut self, id: WindowId, touch: winit::event::Touch) -> Result<(), AppRunError> {
-        let phase = touch_phase(touch.phase);
-        let ending = matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled);
-        let key = (touch.device_id, touch.id);
-        let input = self.window_input_state(id);
-        if ending && discard_cancelled_release(&mut input.cancelled_touches, key) {
-            return Ok(());
-        }
+    // Native touch events are delivered in contact order. Queued completions use
+    // apply_touch_sample with the token captured at the source.
+    fn apply_touch(&mut self, id: WindowId, touch: Touch) -> Result<(), AppRunError> {
+        let token = self
+            .input_windows
+            .get(&id)
+            .and_then(|input| input.touches.get(&(touch.device_id, touch.id)))
+            .map(|contact| contact.token);
+        self.apply_touch_sample(id, token, touch)
+    }
+
+    fn apply_touch_sample(
+        &mut self,
+        id: WindowId,
+        token: Option<TouchCaptureToken>,
+        touch: Touch,
+    ) -> Result<(), AppRunError> {
         if !self.accepts_device_input(id) {
             return Ok(());
         }
@@ -475,46 +464,39 @@ impl WinitApp {
             .map_or(1.0, |window| window.scale_factor());
         let position = logical_position(touch.location, scale);
         let force = touch.force.map(|force| force.normalized() as f32);
-        let input = self.window_input_state(id);
-        if phase == TouchPhase::Started {
-            let Some(token) = input.lifecycle.begin_touch(touch.id) else {
-                return Ok(());
-            };
-            input.touches.insert(
-                touch.id,
-                CapturedTouch {
-                    token,
-                    device: touch.device_id,
-                    position,
-                    force,
-                },
-            );
-        } else {
-            let Some(contact) = input.touches.get_mut(&touch.id).filter(|contact| {
-                contact.device == touch.device_id && input.lifecycle.accepts_touch(contact.token)
-            }) else {
-                return Ok(());
-            };
-            if ending {
-                input.lifecycle.release_touch(contact.token);
-                input.touches.remove(&touch.id);
-            } else {
-                if input.cancelled_touches.contains_key(&key) {
+        let phase = touch_phase(touch.phase);
+        let entry = self
+            .window_input_state(id)
+            .touches
+            .entry((touch.device_id, touch.id));
+        let edge = match (phase, token, entry) {
+            (TouchPhase::Started, None, Entry::Vacant(entry)) => {
+                let Some(token) = TouchCaptureToken::allocate(id, touch.id) else {
                     return Ok(());
-                }
+                };
+                entry
+                    .insert(CapturedTouch {
+                        token,
+                        position,
+                        force,
+                    })
+                    .edge(phase)
+            }
+            (_, Some(token), Entry::Occupied(mut entry))
+                if phase != TouchPhase::Started && entry.get().token == token =>
+            {
+                let contact = entry.get_mut();
                 contact.position = position;
                 contact.force = force;
+                let edge = contact.edge(phase);
+                if phase != TouchPhase::Moved {
+                    entry.remove();
+                }
+                edge
             }
-        }
-        self.submit_input(
-            id,
-            InputEdgeKind::Touch {
-                id: touch.id,
-                phase,
-                position,
-                force,
-            },
-        )?;
+            _ => return Ok(()),
+        };
+        self.submit_input(id, edge)?;
         Ok(())
     }
 }

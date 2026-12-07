@@ -300,6 +300,8 @@ pub struct WindowTargetSnapshot {
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum WindowTargetError {
+    #[error("window target {window_id:?} has invalid safe area insets")]
+    InvalidSafeAreaInsets { window_id: WindowId },
     #[error("window target {window_id:?} is not registered")]
     UnknownWindow { window_id: WindowId },
     #[error("window target {window_id:?} is already registered")]
@@ -515,6 +517,9 @@ impl BackendWindowHandles {
         provider: WindowHandleProvider,
         resolution: WindowResolution,
     ) -> Result<(), WindowTargetError> {
+        if !resolution.safe_area_insets.is_valid() {
+            return Err(WindowTargetError::InvalidSafeAreaInsets { window_id });
+        }
         let mut registry = self.lock();
         match registry.entries.entry(window_id) {
             Entry::Vacant(entry) => {
@@ -559,6 +564,9 @@ impl BackendWindowHandles {
         window_id: WindowId,
         resolution: WindowResolution,
     ) -> Result<bool, WindowTargetError> {
+        if !resolution.safe_area_insets.is_valid() {
+            return Err(WindowTargetError::InvalidSafeAreaInsets { window_id });
+        }
         let operations = self
             .operations(window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;

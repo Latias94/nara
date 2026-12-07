@@ -15,7 +15,7 @@ use nara_ecs::{
         component::RequiredComponentsError,
         error::FallbackErrorHandler,
         message::{Message, MessageRegistry, message_update_system},
-        observer::{IntoObserver, Observer},
+        observer::Observer,
         schedule::{InternedScheduleLabel, InternedSystemSet, ScheduleBuildSettings, Schedules},
         system::ScheduleSystem,
         world::FromWorld,
@@ -38,7 +38,7 @@ mod states;
 pub mod tasks;
 mod time;
 
-pub use execution::{ExecutionProfile, ExecutionProfileError};
+pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use plugin::{
     AddPluginsError, Plugin, PluginCategory, PluginCommitError, PluginDeclaration,
     PluginDefinition, PluginDefinitionId, PluginDomainError, PluginDomainErrorError, PluginError,
@@ -50,13 +50,13 @@ pub use runtime::{
     RuntimeCandidateRetirementState, RuntimeCloseCause, RuntimeCloseContext,
     RuntimeCloseErrorDisposition, RuntimeCloseEvidence, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseParticipantPhase,
-    RuntimeClosePendingParticipant, RuntimeClosePolicy, RuntimeCloseProgress, RuntimeControl,
-    RuntimeControlFailure, RuntimeControlRejection, RuntimeControlRequestResult,
+    RuntimeClosePendingParticipant, RuntimeClosePolicy, RuntimeCloseProgress, RuntimeCommandsExt,
+    RuntimeControl, RuntimeControlFailure, RuntimeControlRejection, RuntimeControlRequestResult,
     RuntimeControlStatus, RuntimeControlTicket, RuntimeDriveError, RuntimeDriveOutcome,
     RuntimeDriverScope, RuntimeFault, RuntimeFaultDetail, RuntimeFaultDetailError,
     RuntimeFaultKind, RuntimeFaultReporter, RuntimeFrameKind, RuntimeGeneration, RuntimeInstance,
-    RuntimeRetirement, RuntimeScheduleError, RuntimeScopeError, RuntimeScopeOutcome, RuntimeState,
-    RuntimeValidator, RuntimeWorldAccessError,
+    RuntimeRetirement, RuntimeScheduleError, RuntimeScopeError, RuntimeScopeOutcome,
+    RuntimeStartError, RuntimeState, RuntimeValidator, RuntimeWorldAccessError,
 };
 pub use scaled_time::ScaledTimeRemainder;
 pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States};
@@ -179,6 +179,8 @@ pub enum FixedUpdateSet {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScheduleGraphError {
+    #[error("required schedule {schedule:?} is missing")]
+    Missing { schedule: InternedScheduleLabel },
     #[error("schedule {schedule:?} failed to build: {message}")]
     BuildFailed {
         schedule: InternedScheduleLabel,
@@ -332,7 +334,7 @@ type Runner = Box<dyn FnOnce(App) -> Result<AppExit, AppRunError>>;
 pub struct App {
     close: runtime::Close,
     plugins: Vec<plugin::InstalledPlugin>,
-    schedules: Schedules,
+    schedule_execution: HashMap<InternedScheduleLabel, execution::ScheduleExecution>,
     message_types: HashSet<TypeId>,
     state_drivers: Vec<states::StateDriver>,
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
@@ -366,11 +368,16 @@ impl App {
         world.init_resource::<AppExitRequests>();
         let reporter = RuntimeFaultReporter::new();
         world.insert_resource(reporter.clone());
+        world.insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
 
         let mut schedules = Schedules::new();
+        let mut schedule_execution = HashMap::new();
         for label in built_in_schedules() {
             let mut schedule = Schedule::new(label);
-            ExecutionProfile::Serial.configure_executor(&mut schedule);
+            let execution = execution::ScheduleExecution::new(reporter.clone());
+            execution.protect_lifecycle();
+            ExecutionProfile::Serial.configure_executor(&mut schedule, execution.clone());
+            schedule_execution.insert(label, execution);
             schedules.insert(schedule);
         }
         schedules.configure_sets(
@@ -390,10 +397,11 @@ impl App {
             FrameCleanup,
             (FrameCleanupSet::Prepare, FrameCleanupSet::AdvanceMessages).chain(),
         );
+        world.insert_resource(schedules);
         Self {
             close: runtime::Close::default(),
             plugins: Vec::new(),
-            schedules,
+            schedule_execution,
             message_types: HashSet::new(),
             state_drivers: Vec::new(),
             validators: Vec::new(),
@@ -441,7 +449,7 @@ impl App {
     }
 
     pub fn update_with_delta(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
-        self.drive_headless(delta, None, NonZeroU32::MIN)
+        self.drive_headless(delta, None)
     }
 
     /// Runs one fixed tick with intent, state transitions, and frame cleanup.
@@ -461,17 +469,16 @@ impl App {
         if delta.is_zero() {
             return Err(FixedTimeError::ZeroStep.into());
         }
-        self.drive_headless(delta, Some(delta), steps)
+        self.drive_headless(delta, Some((delta, steps)))
     }
 
     fn drive_headless(
         &mut self,
         delta: Duration,
-        step: Option<Duration>,
-        steps: NonZeroU32,
+        exact: Option<(Duration, NonZeroU32)>,
     ) -> Result<AppFrameOutcome, AppRunError> {
         self.start()?;
-        self.run_frame_with_fixed_steps(delta, false, step, steps)
+        self.run_frame_with_fixed_steps(delta, false, exact)
             .map_err(|error| {
                 AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
             })
@@ -483,6 +490,20 @@ impl App {
 
     pub fn world_mut(&mut self) -> Result<&mut World, PluginError> {
         self.check_open()?;
+        let labels: Vec<_> = self
+            .world
+            .get_resource::<Schedules>()
+            .into_iter()
+            .flat_map(|schedules| {
+                schedules
+                    .iter()
+                    .filter(|(_, schedule)| schedule.is_changed())
+                    .map(|(_, schedule)| schedule.label())
+            })
+            .collect();
+        for label in labels {
+            self.prepare_schedule(label);
+        }
         Ok(&mut self.world)
     }
 
@@ -531,10 +552,10 @@ impl App {
         if self.message_types.insert(TypeId::of::<M>()) {
             MessageRegistry::register_message::<M>(&mut self.world);
             if first {
-                self.schedules.add_systems(
+                self.add_systems(
                     FrameCleanup,
                     message_update_system.in_set(FrameCleanupSet::AdvanceMessages),
-                );
+                )?;
             }
         }
         Ok(self)
@@ -546,7 +567,8 @@ impl App {
         systems: impl IntoScheduleConfigs<ScheduleSystem, M>,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules.add_systems(schedule, systems);
+        let label = schedule.intern();
+        self.schedules_mut().add_systems(label, systems);
         Ok(self)
     }
 
@@ -556,16 +578,18 @@ impl App {
         sets: impl IntoScheduleConfigs<InternedSystemSet, M>,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules.configure_sets(schedule, sets);
+        let label = schedule.intern();
+        self.schedules_mut().configure_sets(label, sets);
         Ok(self)
     }
 
     pub fn add_observer<M>(
         &mut self,
-        observer: impl IntoObserver<M>,
+        observer: impl IntoAppObserver<M>,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.observers.push(observer.into_observer());
+        self.observers
+            .push(observer.into_app_observer(self.reporter.clone()));
         Ok(self)
     }
 
@@ -574,7 +598,7 @@ impl App {
         schedule: impl ScheduleLabel,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules.entry(schedule);
+        self.schedules_mut().entry(schedule);
         Ok(self)
     }
 
@@ -584,7 +608,9 @@ impl App {
         settings: ScheduleBuildSettings,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules.entry(schedule).set_build_settings(settings);
+        self.schedules_mut()
+            .entry(schedule)
+            .set_build_settings(settings);
         Ok(self)
     }
 
@@ -596,14 +622,14 @@ impl App {
         self.check_configuration()?;
         let schedule = schedule.intern();
         self.final_deferred.insert(schedule, apply);
-        self.schedules
+        self.schedules_mut()
             .entry(schedule)
             .set_apply_final_deferred(apply);
         Ok(self)
     }
 
     pub fn get_schedule(&self, schedule: impl ScheduleLabel) -> Option<&Schedule> {
-        self.schedules.get(schedule)
+        self.world.get_resource::<Schedules>()?.get(schedule)
     }
 
     pub fn get_schedule_mut(
@@ -611,7 +637,34 @@ impl App {
         schedule: impl ScheduleLabel,
     ) -> Result<Option<&mut Schedule>, PluginError> {
         self.check_configuration()?;
-        Ok(self.schedules.get_mut(schedule))
+        Ok(self.schedules_mut().get_mut(schedule))
+    }
+
+    fn schedules_mut(&mut self) -> &mut Schedules {
+        self.world.get_resource_or_init::<Schedules>().into_inner()
+    }
+
+    fn prepare_schedule(&mut self, label: InternedScheduleLabel) {
+        let lifecycle = is_built_in_schedule(label) || self.is_state_schedule(label);
+        let execution = self
+            .schedule_execution
+            .entry(label)
+            .or_insert_with(|| execution::ScheduleExecution::new(self.reporter.clone()));
+        if lifecycle {
+            execution.protect_lifecycle();
+        }
+        if let Some(mut schedules) = self.world.get_resource_mut::<Schedules>()
+            && let Some(schedule) = schedules.get_mut(label)
+        {
+            execution.prepare(schedule);
+            if lifecycle {
+                self.execution_profile
+                    .configure_executor(schedule, execution.clone());
+                if let Some(&apply) = self.final_deferred.get(&label) {
+                    schedule.set_apply_final_deferred(apply);
+                }
+            }
+        }
     }
 
     pub fn add_plugins<M>(
@@ -755,33 +808,63 @@ impl App {
             result?;
         }
         self.execution_profile.validate()?;
-        for (label, schedule) in self.schedules.iter_mut() {
-            if is_built_in_schedule(schedule.label())
-                || self
-                    .state_drivers
-                    .iter()
-                    .any(|driver| driver.owns_schedule_type(label.type_id()))
-            {
-                self.execution_profile.configure_executor(schedule);
-                if let Some(&apply) = self.final_deferred.get(&schedule.label()) {
-                    schedule.set_apply_final_deferred(apply);
-                }
-            }
-        }
+        self.world
+            .insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
+        let _scope = self.reporter.scope();
         for stage in [CoreStage::FixedUpdate, CoreStage::Cleanup] {
-            let schedule = self.schedules.entry(stage);
-            if !schedule.get_build_settings().auto_insert_apply_deferred {
+            if !self
+                .schedules_mut()
+                .entry(stage)
+                .get_build_settings()
+                .auto_insert_apply_deferred
+            {
                 return Err(PluginError::ScheduleCompatibility { schedule: stage });
             }
-            schedule.set_apply_final_deferred(true);
         }
-        for (_, schedule) in self.schedules.iter_mut() {
-            if let Err(error) = schedule.initialize(&mut self.world) {
-                return Err(ScheduleGraphError::BuildFailed {
-                    schedule: schedule.label(),
-                    message: error.to_string(schedule.graph(), &self.world),
+        let labels: Vec<_> = self
+            .schedules_mut()
+            .iter()
+            .map(|(_, schedule)| schedule.label())
+            .collect();
+        for label in labels {
+            self.prepare_schedule(label);
+            let managed = is_built_in_schedule(label) || self.is_state_schedule(label);
+            let profile = self.execution_profile;
+            let execution = self.schedule_execution[&label].clone();
+            let apply_deferred = if label == CoreStage::FixedUpdate.intern()
+                || label == CoreStage::Cleanup.intern()
+            {
+                Some(true)
+            } else {
+                self.final_deferred.get(&label).copied()
+            };
+            if let Ok(initialized) = self.world.try_schedule_scope(label, |world, schedule| {
+                if managed {
+                    profile.configure_executor(schedule, execution);
+                    if let Some(apply) = apply_deferred {
+                        schedule.set_apply_final_deferred(apply);
+                    }
                 }
-                .into());
+                let result =
+                    schedule
+                        .initialize(world)
+                        .map_err(|error| ScheduleGraphError::BuildFailed {
+                            schedule: label,
+                            message: error.to_string(schedule.graph(), world),
+                        });
+                if !world.contains_resource::<Schedules>() {
+                    world.init_resource::<Schedules>();
+                    self.reporter.record(RuntimeFault::engine(
+                        RuntimeFaultKind::RuntimeAuthority,
+                        "nara.app.schedules-removed",
+                    ));
+                }
+                result
+            }) {
+                initialized?;
+            }
+            if self.reporter.fault_ref().is_some() {
+                break;
             }
         }
         Ok(())
@@ -808,16 +891,19 @@ impl App {
         let generation = RuntimeGeneration::allocate()?;
         self.generation = Some(generation);
         self.world.insert_resource(generation);
-        self.world
-            .insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
-        runtime::execute(|| {
+        {
+            let _scope = self.reporter.scope();
             for observer in std::mem::take(&mut self.observers) {
                 self.world
                     .spawn(observer.with_error_handler(runtime::handle_execution_error));
+                if self.reporter.fault_ref().is_some() {
+                    break;
+                }
             }
             self.world.flush();
-        })
-        .map_err(|fault| AppRunError::managed_runtime_fault(&self.reporter.record(fault)))?;
+        }
+        self.check_health()
+            .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         for stage in StartupStage::ALL {
             self.run_schedule(stage)
                 .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
@@ -843,15 +929,76 @@ impl App {
     }
 
     fn run_schedule(&mut self, schedule: impl ScheduleLabel) -> Result<(), RuntimeFault> {
+        self.run_schedule_with_tick(schedule, None)
+    }
+
+    fn run_schedule_with_tick(
+        &mut self,
+        schedule: impl ScheduleLabel,
+        tick: Option<&mut time::FrameTime>,
+    ) -> Result<(), RuntimeFault> {
         self.check_health()?;
-        runtime::execute(|| {
-            if let Some(schedule) = self.schedules.get_mut(schedule) {
-                #[cfg(feature = "profiling")]
-                let _profile = profiling::stage_span(&self.world, schedule.label()).entered();
-                schedule.run(&mut self.world);
+        let label = schedule.intern();
+        if self.get_schedule(label).is_some_and(Schedule::is_changed) {
+            self.prepare_schedule(label);
+        }
+        let lifecycle = (is_built_in_schedule(label) || self.is_state_schedule(label))
+            .then(|| self.schedule_execution.get(&label))
+            .flatten();
+        let _scope = self.reporter.scope();
+        let reporter = &self.reporter;
+        let validators = &self.validators;
+        let generation = self.generation;
+        let result = self.world.try_schedule_scope(label, |world, schedule| {
+            let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
+            let initialized = schedule.initialize(world).map_err(|error| {
+                RuntimeFault::app(
+                    PluginError::from(ScheduleGraphError::BuildFailed {
+                        schedule: label,
+                        message: error.to_string(schedule.graph(), world),
+                    })
+                    .into(),
+                )
+            });
+            if !world.contains_resource::<Schedules>() {
+                world.init_resource::<Schedules>();
+                return Err(RuntimeFault::engine(
+                    RuntimeFaultKind::RuntimeAuthority,
+                    "nara.app.schedules-removed",
+                ));
             }
-        })
-        .map_err(|fault| self.reporter.record(fault))?;
+            initialized?;
+            if let Some(fault) = reporter.fault() {
+                return Err(fault);
+            }
+            for (_, validate) in validators {
+                validate(world, generation)?;
+            }
+            if let Some(time) = tick {
+                time.advance_fixed(world)
+                    .map_err(|error| RuntimeFault::app(error.into()))?;
+            }
+            #[cfg(feature = "profiling")]
+            let _profile = profiling::stage_span(world, label).entered();
+            schedule.run(world);
+            if !world.contains_resource::<Schedules>() {
+                world.init_resource::<Schedules>();
+                return Err(RuntimeFault::engine(
+                    RuntimeFaultKind::RuntimeAuthority,
+                    "nara.app.schedules-removed",
+                ));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(Err(fault)) => return Err(self.reporter.record(fault)),
+            Err(_) if is_built_in_schedule(label) => {
+                return Err(self.reporter.record(RuntimeFault::app(
+                    PluginError::from(ScheduleGraphError::Missing { schedule: label }).into(),
+                )));
+            }
+            _ => {}
+        }
         self.check_health()
     }
 
@@ -861,79 +1008,38 @@ impl App {
         paused: bool,
         exact_step: Option<Duration>,
     ) -> Result<AppFrameOutcome, AppRunError> {
-        self.run_frame_with_fixed_steps(delta, paused, exact_step, NonZeroU32::MIN)
+        self.run_frame_with_fixed_steps(
+            delta,
+            paused,
+            exact_step.map(|step| (step, NonZeroU32::MIN)),
+        )
     }
 
     fn run_frame_with_fixed_steps(
         &mut self,
         delta: Duration,
         paused: bool,
-        exact_step: Option<Duration>,
-        exact_steps: NonZeroU32,
+        exact: Option<(Duration, NonZeroU32)>,
     ) -> Result<AppFrameOutcome, AppRunError> {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
-        let steps = exact_steps.get();
-        let batch_step = exact_step.filter(|_| steps > 1);
-        let mut time = if let Some(step) = batch_step {
-            // Reset the fixed clock for the frame without advancing it before state transitions.
-            let fixed = time::FrameTime::plan(&self.world, Duration::ZERO, true, None)?.fixed;
-            fixed
-                .tick()
-                .checked_add(u64::from(steps))
-                .ok_or(FixedTimeError::TickOverflow {
-                    tick: fixed.tick(),
-                    attempted_steps: steps,
-                })?;
-            let elapsed = step
-                .checked_mul(steps)
-                .ok_or(FixedTimeError::ElapsedOverflow {
-                    elapsed: fixed.elapsed(),
-                    timestep: step,
-                    attempted_steps: steps,
-                })?;
-            let mut frame = time::FrameTime::plan(&self.world, elapsed, paused, Some(elapsed))?;
-            frame.fixed = fixed;
-            frame
-        } else {
-            time::FrameTime::plan(&self.world, delta, paused, exact_step)?
-        };
+        let mut time = time::FrameTime::plan(&self.world, delta, paused, exact)?;
         time.start(&mut self.world, started_at);
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
-        let status = if exact_step.is_some() {
-            self.frame_schedule(FrameIntent)?;
-            self.transition_states()?;
-            for _ in 0..steps {
-                if let Some(step) = batch_step {
-                    time.fixed.advance_tick(step);
-                    *time::get_mut::<FixedTime>(&mut self.world)? = time.fixed;
-                }
-                self.frame_schedule(CoreStage::FixedUpdate)?;
-                if batch_step.is_some()
-                    && time::get::<AppExitRequests>(&self.world)?
-                        .requested()
-                        .is_some()
-                {
-                    break;
-                }
+        let status = if exact.is_some() {
+            if let Err(error) = self.frame_schedule(FrameIntent) {
+                let _ = time.settle(&mut self.world);
+                return Err(error);
             }
-            time.settle(&mut self.world)?
+            self.run_fixed_ticks(&mut time)?
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
                 if stage == CoreStage::FixedUpdate {
-                    if !time.paused {
-                        self.transition_states()?;
-                    }
-                    for _ in 0..time.steps {
-                        time.fixed.consume_tick();
-                        *time::get_mut::<FixedTime>(&mut self.world)? = time.fixed;
-                        self.frame_schedule(stage)?;
-                    }
-                    status = time.settle(&mut self.world)?;
-                } else if !paused || stage.runs_while_paused() {
+                    status = self.run_fixed_ticks(&mut time)?;
+                } else if !time.paused || stage.runs_while_paused() {
                     self.frame_schedule(stage)?;
                     if stage == CoreStage::PreUpdate {
                         self.frame_schedule(FrameIntent)?;
@@ -945,11 +1051,36 @@ impl App {
         *time::get_mut::<RuntimeFrameStatus>(&mut self.world)? = status;
         self.frame_schedule(FrameCleanup)?;
         let exit = time::get_mut::<AppExitRequests>(&mut self.world)?.0.take();
-        runtime::execute(|| self.world.clear_trackers())
-            .map_err(|fault| AppRunError::managed_runtime_fault(&self.reporter.record(fault)))?;
+        let _scope = self.reporter.scope();
+        self.world.clear_trackers();
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         Ok(AppFrameOutcome { exit, status })
+    }
+
+    fn run_fixed_ticks(
+        &mut self,
+        time: &mut time::FrameTime,
+    ) -> Result<RuntimeFrameStatus, AppRunError> {
+        let result = (|| {
+            if !time.paused {
+                self.transition_states()?;
+            }
+            for _ in 0..time.steps {
+                if time::get::<AppExitRequests>(&self.world)?
+                    .requested()
+                    .is_some()
+                {
+                    break;
+                }
+                self.run_schedule_with_tick(CoreStage::FixedUpdate, Some(time))
+                    .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
+            }
+            Ok::<(), AppRunError>(())
+        })();
+        let settled = time.settle(&mut self.world);
+        result?;
+        Ok(settled?)
     }
 
     fn frame_schedule(&mut self, stage: impl ScheduleLabel) -> Result<(), AppRunError> {
@@ -958,10 +1089,12 @@ impl App {
     }
 
     fn drive_close(&mut self) {
+        let _scope = self.reporter.scope();
         self.close.drive(&mut self.world, &self.plugins);
     }
 
     fn finish_close(&mut self) {
+        let _scope = self.reporter.scope();
         self.close.finish(&mut self.world, &self.plugins);
     }
 }

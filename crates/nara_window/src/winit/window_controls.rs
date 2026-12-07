@@ -56,6 +56,7 @@ impl NativeWindowControls {
         window: &Window,
         entity: Entity,
         deferred_fullscreen: Option<Fullscreen>,
+        scale_factor: f64,
     ) -> Self {
         Self {
             id: window.id,
@@ -63,7 +64,7 @@ impl NativeWindowControls {
             close_pending: false,
             requested_mode: window.mode,
             pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
-            properties: AppliedWindowProperties::from(window),
+            properties: AppliedWindowProperties::new(window, scale_factor),
             cursor: CursorOptions::default(),
             requested_grab: CursorGrabMode::None,
             accepted_grab: CursorGrabMode::None,
@@ -252,9 +253,12 @@ impl WinitApp {
                     ClientResizeTarget::Fullscreen
                 }
             };
-            controls
-                .properties
-                .sync_size_limits(window, resize_target, |change| change.apply(native));
+            controls.properties.sync_size_limits(
+                window,
+                resize_target,
+                native.scale_factor(),
+                |change| change.apply(native),
+            );
             let native = native.clone();
             self.sync_window_size(id, entity, resize_target, |size| {
                 request_window_size(&native, size)
@@ -279,39 +283,48 @@ impl WinitApp {
             return Ok(());
         };
         let new_extent = sync.requested_extent(window);
-        let Some(extent) = new_extent.or_else(|| sync.deferred_extent()) else {
-            return Ok(());
+        let extent = if target == ClientResizeTarget::AwaitingWindowed {
+            new_extent
+        } else {
+            new_extent.or(sync.deferred_extent())
         };
-        if target == ClientResizeTarget::AwaitingWindowed && new_extent.is_none() {
-            return Ok(());
-        }
         let reported = self
             .backend_windows
             .surface_lifecycle(id)
             .ok_or_else(|| AppRunError::runner("native window target is no longer registered"))?
             .resolution;
         let reported_size = PhysicalSize::from(reported.physical_extent());
-        let nonzero = extent.0 != 0 && extent.1 != 0;
-        let deferred =
-            (nonzero && target == ClientResizeTarget::AwaitingWindowed).then_some(extent);
-        let request = (nonzero && target == ClientResizeTarget::Windowed)
-            .then(|| WindowSizeLimits::from(window).constrain(PhysicalSize::from(extent)))
+        let nonzero = extent.filter(|&(width, height)| width != 0 && height != 0);
+        let request = nonzero
+            .filter(|_| target == ClientResizeTarget::Windowed)
+            .map(|extent| WindowSizeLimits::from(window).constrain(PhysicalSize::from(extent)))
             .filter(|size| *size != reported_size);
+        let insets = sync
+            .requested_insets(window)
+            .unwrap_or(reported.safe_area_insets);
         // Some backends return the applied size immediately and never emit a resize event.
-        let size = request
+        let resized = request
             .and_then(request_inner_size)
-            .unwrap_or(reported_size);
-        let actual = if size != reported_size
-            || reported.safe_area_insets != window.resolution.safe_area_insets
-        {
-            let actual = self.handle_window_resize(id, size)?;
-            if let Some(controls) = self.window_controls.as_mut() {
-                controls.invalidate_ime_area();
-            }
+            .filter(|size| *size != reported_size);
+        let actual = if let Some(size) = resized {
+            self.handle_window_resize(id, size)?
+        } else if reported.safe_area_insets != insets {
+            let actual = reported.with_safe_area_insets(insets);
+            self.publish_window_resize(id, actual)?;
             actual
         } else {
             reported
         };
+        if actual != reported {
+            if let Some(controls) = self.window_controls.as_mut() {
+                controls.invalidate_ime_area();
+            }
+            self.request_frame();
+        }
+        if extent.is_none() && actual == reported {
+            return Ok(());
+        }
+        let deferred = nonzero.filter(|_| target == ClientResizeTarget::AwaitingWindowed);
 
         // Keep client geometry OS-owned while waiting for a fullscreen exit or an asynchronous
         // resize. Only a new reported geometry needs to wake the event loop for another frame.
@@ -556,23 +569,23 @@ struct AppliedWindowProperties {
     decorations: bool,
     level: WinitWindowLevel,
     size_limits: WindowSizeLimits,
+    size_limit_scale: f64,
     refresh_size_limits: bool,
 }
 
-impl From<&Window> for AppliedWindowProperties {
-    fn from(window: &Window) -> Self {
+impl AppliedWindowProperties {
+    fn new(window: &Window, scale_factor: f64) -> Self {
         Self {
             title: window.title.clone(),
             resizable: window.resizable,
             decorations: window.decorations,
             level: native_window_level(window.window_level),
             size_limits: WindowSizeLimits::from(window),
+            size_limit_scale: scale_factor,
             refresh_size_limits: false,
         }
     }
-}
 
-impl AppliedWindowProperties {
     fn sync<'a>(&mut self, window: &'a Window, mut apply: impl FnMut(WindowPropertyChange<'a>)) {
         if self.title != window.title {
             self.title.clone_from(&window.title);
@@ -599,6 +612,7 @@ impl AppliedWindowProperties {
         &mut self,
         window: &'a Window,
         target: ClientResizeTarget,
+        scale_factor: f64,
         mut apply: impl FnMut(WindowPropertyChange<'a>),
     ) {
         // Setting a size limit can itself resize the client area on macOS and Windows.
@@ -608,11 +622,29 @@ impl AppliedWindowProperties {
         let limits = WindowSizeLimits::from(window);
         // Some backends replace size hints while interactive resizing is disabled.
         let refresh = std::mem::take(&mut self.refresh_size_limits);
-        let min_changed = self.size_limits.min != limits.min || refresh;
-        let mut max_changed = self.size_limits.max != limits.max || refresh;
-        if min_changed && max_changed && limits_cross(limits.min, self.size_limits.max) {
+        let scale_changed = self.size_limit_scale != scale_factor;
+        let min_changed = self.size_limits.min != limits.min
+            || refresh
+            || (scale_changed && limits.min.is_some());
+        let mut max_changed = self.size_limits.max != limits.max
+            || refresh
+            || (scale_changed && limits.max.is_some());
+        if min_changed
+            && max_changed
+            && limits_cross(
+                limits.min,
+                scale_factor,
+                self.size_limits.max,
+                self.size_limit_scale,
+            )
+        {
             // A backend can enforce each setter immediately. Raise the cap before the floor.
-            if limits_cross(self.size_limits.min, limits.max) {
+            if limits_cross(
+                self.size_limits.min,
+                self.size_limit_scale,
+                limits.max,
+                scale_factor,
+            ) {
                 // The width and height ranges cross in opposite directions.
                 apply(WindowPropertyChange::MaxInnerSize(None));
             } else {
@@ -627,12 +659,24 @@ impl AppliedWindowProperties {
             apply(WindowPropertyChange::MaxInnerSize(limits.max));
         }
         self.size_limits = limits;
+        self.size_limit_scale = scale_factor;
     }
 }
 
-fn limits_cross(min: Option<PhysicalSize<u32>>, max: Option<PhysicalSize<u32>>) -> bool {
-    min.zip(max)
-        .is_some_and(|(min, max)| min.width > max.width || min.height > max.height)
+fn limits_cross(
+    min: Option<PhysicalSize<u32>>,
+    min_scale: f64,
+    max: Option<PhysicalSize<u32>>,
+    max_scale: f64,
+) -> bool {
+    min.zip(max).is_some_and(|(min, max)| {
+        let logical_min = min.to_logical::<f64>(min_scale);
+        let logical_max = max.to_logical::<f64>(max_scale);
+        min.width > max.width
+            || min.height > max.height
+            || logical_min.width > logical_max.width
+            || logical_min.height > logical_max.height
+    })
 }
 
 struct WindowSizeLimits {
@@ -906,11 +950,11 @@ mod tests {
         use WindowPropertyChange::*;
 
         let initial = Window::default();
-        let mut applied = AppliedWindowProperties::from(&initial);
+        let mut applied = AppliedWindowProperties::new(&initial, 1.0);
         applied.sync(&initial, |_| {
             panic!("startup properties were already applied")
         });
-        applied.sync_size_limits(&initial, ClientResizeTarget::Windowed, |_| {
+        applied.sync_size_limits(&initial, ClientResizeTarget::Windowed, 1.0, |_| {
             panic!("startup limits were already applied")
         });
 
@@ -925,7 +969,7 @@ mod tests {
         };
         let mut changes = Vec::new();
         applied.sync(&changed, |change| changes.push(change));
-        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, |change| {
+        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, 1.0, |change| {
             changes.push(change)
         });
         assert_eq!(
@@ -942,7 +986,7 @@ mod tests {
         applied.sync(&changed, |_| {
             panic!("unchanged properties should stay applied")
         });
-        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, |_| {
+        applied.sync_size_limits(&changed, ClientResizeTarget::Windowed, 1.0, |_| {
             panic!("unchanged limits should stay applied")
         });
 
@@ -952,7 +996,7 @@ mod tests {
             .with_max_inner_size(None);
         let mut changes = Vec::new();
         applied.sync(&cleared, |change| changes.push(change));
-        applied.sync_size_limits(&cleared, ClientResizeTarget::Windowed, |change| {
+        applied.sync_size_limits(&cleared, ClientResizeTarget::Windowed, 1.0, |change| {
             changes.push(change)
         });
         assert_eq!(
@@ -971,7 +1015,7 @@ mod tests {
         use WindowPropertyChange::*;
 
         let initial = Window::default().with_resizable(false);
-        let mut applied = AppliedWindowProperties::from(&initial);
+        let mut applied = AppliedWindowProperties::new(&initial, 1.0);
         let window = initial
             .with_resizable(true)
             .with_min_inner_size((640, 480))
@@ -979,11 +1023,11 @@ mod tests {
         let mut changes = Vec::new();
         applied.sync(&window, |change| changes.push(change));
         for target in [Fullscreen, AwaitingWindowed] {
-            applied.sync_size_limits(&window, target, |_| {
+            applied.sync_size_limits(&window, target, 1.0, |_| {
                 panic!("a size limit can resize the fullscreen client")
             });
         }
-        applied.sync_size_limits(&window, Windowed, |change| changes.push(change));
+        applied.sync_size_limits(&window, Windowed, 1.0, |change| changes.push(change));
         assert_eq!(
             changes,
             [
@@ -1009,7 +1053,7 @@ mod tests {
             .clone()
             .with_min_inner_size((900, 250))
             .with_max_inner_size((1000, 350));
-        let mut applied = AppliedWindowProperties::from(&low);
+        let mut applied = AppliedWindowProperties::new(&low, 1.0);
         for (window, expected) in [
             (
                 &high,
@@ -1035,11 +1079,45 @@ mod tests {
             ),
         ] {
             let mut changes = Vec::new();
-            applied.sync_size_limits(window, ClientResizeTarget::Windowed, |change| {
+            applied.sync_size_limits(window, ClientResizeTarget::Windowed, 1.0, |change| {
                 changes.push(change)
             });
             assert_eq!(changes, expected);
         }
+    }
+
+    #[test]
+    fn scale_change_reapplies_physical_limits_once_when_windowed() {
+        use ClientResizeTarget::*;
+        use WindowPropertyChange::{MaxInnerSize, MinInnerSize};
+
+        let window = Window::default()
+            .with_min_inner_size((480, 270))
+            .with_max_inner_size((640, 480));
+        let mut applied = AppliedWindowProperties::new(&window, 1.0);
+        for target in [Fullscreen, AwaitingWindowed] {
+            applied.sync_size_limits(&window, target, 2.0, |_| {
+                panic!("DPI must not trigger setters during the fullscreen transition")
+            });
+        }
+        let min = MinInnerSize(Some(PhysicalSize::new(480, 270)));
+        let max = MaxInnerSize(Some(PhysicalSize::new(640, 480)));
+        let mut changes = Vec::new();
+        applied.sync_size_limits(&window, Windowed, 2.0, |change| changes.push(change));
+        assert_eq!(changes, [min, max]);
+        applied.sync_size_limits(&window, Windowed, 2.0, |_| {
+            panic!("the window already has limits for this scale")
+        });
+
+        let mut changes = Vec::new();
+        applied.sync_size_limits(&window, Windowed, 1.0, |change| changes.push(change));
+        assert_eq!(
+            changes,
+            [
+                MaxInnerSize(Some(PhysicalSize::new(640, 480))),
+                MinInnerSize(Some(PhysicalSize::new(480, 270))),
+            ],
+        );
     }
 
     #[test]

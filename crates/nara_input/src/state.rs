@@ -229,7 +229,7 @@ impl ActionMap {
         input: InputBinding,
         policy: RebindPolicy,
     ) -> Result<(), ActionMapError> {
-        if input == expected.input {
+        if input == expected.input && self.definition().is_binding_active(slot) {
             self.definition().rebind_target(slot, expected)?;
             return Ok(());
         }
@@ -275,6 +275,7 @@ impl ActionMap {
         self.enabled[self.definition().binding_context_index(index)?].as_ref()
     }
 
+    /// Returns all declarations in slot order, including unbound slots.
     #[must_use]
     pub fn bindings(&self) -> &[ActionBinding] {
         self.definition().bindings()
@@ -287,9 +288,12 @@ impl ActionMap {
         self.definition().indices_for_input(input)
     }
 
+    /// Returns a binding if the slot is active. Read [`Self::bindings`] to inspect unbound slots.
     #[must_use]
     pub fn binding_at(&self, index: usize) -> Option<&ActionBinding> {
-        self.bindings().get(index)
+        self.bindings()
+            .get(index)
+            .filter(|_| self.definition().is_binding_active(index))
     }
 }
 

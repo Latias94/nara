@@ -4,12 +4,13 @@ use super::*;
 use crate::save::{MemorySaveFault, SaveCommitRequest, SaveMutation, SavePersistence, SaveSlotKey};
 
 #[test]
-fn failed_probe_locks_to_volatile_storage_before_the_first_write() {
-    let selection = LockedBackend::<MemorySaveBackend>::from_probe(Err(SaveError::Blocked));
+fn explicit_memory_fallback_uses_volatile_storage() {
+    let selection =
+        LockedBackend::<MemorySaveBackend>::memory_fallback(SaveError::PermissionDenied);
     assert_eq!(selection.kind(), WebSaveBackendKind::MemoryFallback);
     assert!(matches!(
         selection.fallback_reason(),
-        Some(SaveError::Blocked)
+        Some(SaveError::PermissionDenied)
     ));
     let backend = selection.backend();
     assert_eq!(
@@ -43,11 +44,11 @@ fn failed_probe_locks_to_volatile_storage_before_the_first_write() {
 
 #[test]
 fn fallback_operation_ids_are_shared_and_monotonic_across_session_stores() {
-    let campaign = std::sync::Arc::new(LockedBackend::<MemorySaveBackend>::from_probe(Err(
+    let campaign = std::sync::Arc::new(LockedBackend::<MemorySaveBackend>::memory_fallback(
         SaveError::PermissionDenied,
-    )));
+    ));
     let clone = campaign.clone();
-    let settings = LockedBackend::<MemorySaveBackend>::from_probe(Err(SaveError::Blocked));
+    let settings = LockedBackend::<MemorySaveBackend>::memory_fallback(SaveError::PermissionDenied);
     let allocate = |store: &LockedBackend<MemorySaveBackend>| {
         store
             .new_operation_id(|_| panic!("memory cannot require crypto"))
@@ -63,7 +64,7 @@ fn fallback_operation_ids_are_shared_and_monotonic_across_session_stores() {
 #[test]
 fn a_healthy_probe_keeps_the_same_store_after_a_failed_commit() {
     let indexed_db = MemorySaveBackend::default();
-    let selection = LockedBackend::from_probe(Ok(indexed_db.clone()));
+    let selection = LockedBackend::IndexedDb(indexed_db.clone());
     let backend = selection.backend();
     let key = SaveSlotKey::new("progress").unwrap();
     let commit = |baseline, id| {

@@ -59,7 +59,7 @@ fn sample_definition(limits: ActionMapLimits) -> Result<ActionMapDefinition, Act
 }
 
 #[test]
-fn rebind_replace_removes_only_bindings_to_the_requested_input_in_its_context() {
+fn rebind_replace_keeps_each_slot_and_only_disables_conflicts_in_its_context() {
     let gameplay = ActionContext::gameplay();
     let menu = ActionContext::new("menu").unwrap();
     let movement = ActionId::new("move.y").unwrap();
@@ -85,16 +85,34 @@ fn rebind_replace_removes_only_bindings_to_the_requested_input_in_its_context() 
         .unwrap();
     let mut rebound = bindings[1].clone();
     rebound.input = input;
-    assert_eq!(
-        candidate.bindings(),
-        [
-            rebound,
-            bindings[2].clone(),
-            bindings[4].clone(),
-            bindings[5].clone(),
-        ]
-    );
+    assert_eq!(candidate.bindings().len(), bindings.len());
+    assert_eq!(candidate.bindings()[0], bindings[0]);
+    assert_eq!(candidate.bindings()[1], rebound);
+    assert_eq!(candidate.bindings()[2..], bindings[2..]);
     assert_eq!(candidate.contexts(), original.contexts());
+    let mut map = ActionMap::new(
+        candidate.into_bindings(),
+        ByteLimit::new(ActionMap::required_state_bytes()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        map.binding_indices_for_input(input).collect::<Vec<_>>(),
+        [1, 4]
+    );
+    assert!(map.binding_at(0).is_none());
+    assert!(map.binding_at(3).is_none());
+    map.rebind(
+        3,
+        &bindings[3],
+        InputBinding::Key(KeyCode::KeyR),
+        RebindPolicy::Swap,
+    )
+    .unwrap();
+    assert_eq!(
+        map.binding_at(3).unwrap().input,
+        InputBinding::Key(KeyCode::KeyR)
+    );
+    assert_eq!(map.binding_at(5), Some(&bindings[5]));
     assert_eq!(original.bindings(), bindings);
 }
 

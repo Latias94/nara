@@ -211,6 +211,12 @@ fn failed_transactions_leave_data_revision_and_receipts_intact() {
                     .unwrap(),
                 None
             );
+            if matches!(fault, Indeterminate) {
+                assert!(matches!(
+                    store.recover_commit_async(&key, Some(first.revision), operation_id).await,
+                    Err(SaveError::Indeterminate { operation_id: id }) if id == operation_id
+                ));
+            }
         }
         assert_eq!(
             store
@@ -251,10 +257,10 @@ fn lost_acknowledgement_recovers_exact_receipt_without_replay() {
         };
         assert_eq!(
             store
-                .inspect_operation_async(&key, operation_id)
+                .recover_commit_async(&key, Some(first.revision), operation_id)
                 .await
                 .unwrap(),
-            Some(receipt)
+            receipt
         );
         assert!(
             matches!(store.commit_async(&key, Some(receipt.revision), operation_id, &expected).await,
@@ -504,6 +510,95 @@ fn bounded_receipts_retain_recent_revisions_and_evict_old_ones() {
 }
 
 #[test]
+fn evicted_receipt_reports_the_current_revision_as_a_conflict() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let operation = SaveOperationId(2);
+    let snapshot = Progress { checkpoint: 7 };
+    block_on(async {
+        let baseline = store
+            .commit_async(&key, None, SaveOperationId(1), &snapshot)
+            .await
+            .unwrap()
+            .revision;
+        store
+            .backend()
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            store.commit_async(&key, Some(baseline), operation, &snapshot).await,
+            Err(SaveError::Indeterminate { operation_id }) if operation_id == operation
+        ));
+        let loaded = store.load_async::<Progress>(&key).await.unwrap();
+        let mut latest = loaded.revision;
+        for next in 3..=20 {
+            latest = Some(
+                store
+                    .commit_async(&key, latest, SaveOperationId(next), &snapshot)
+                    .await
+                    .unwrap()
+                    .revision,
+            );
+        }
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, operation)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.recover_commit_async(&key, Some(baseline), operation).await,
+            Err(SaveError::Conflict { current_revision }) if current_revision == latest
+        ));
+        let reloaded = store.load_async::<Progress>(&key).await.unwrap();
+        assert_eq!(reloaded.revision, latest);
+        assert_eq!(reloaded.value, Some(snapshot));
+    });
+}
+
+#[test]
+fn clearing_storage_invalidates_an_indeterminate_write_from_an_observed_empty_slot() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let operation = SaveOperationId(1);
+    block_on(async {
+        let baseline = store
+            .load_async::<Progress>(&key)
+            .await
+            .unwrap()
+            .revision
+            .unwrap();
+        assert_eq!(baseline.revision, 0);
+        store
+            .backend()
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            store.commit_async(&key, Some(baseline), operation, &Progress { checkpoint: 7 }).await,
+            Err(SaveError::Indeterminate { operation_id }) if operation_id == operation
+        ));
+        store.backend().wipe().unwrap();
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, operation)
+                .await
+                .unwrap(),
+            None
+        );
+        let cleared = store.load_async::<Progress>(&key).await.unwrap();
+        assert!(cleared.value.is_none());
+        let current = cleared.revision.unwrap();
+        assert_eq!(current.revision, baseline.revision);
+        assert_ne!(current.incarnation, baseline.incarnation);
+        assert!(matches!(
+            store.recover_commit_async(&key, Some(baseline), operation).await,
+            Err(SaveError::Conflict { current_revision: Some(revision) }) if revision == current
+        ));
+    });
+}
+
+#[test]
 fn slot_names_are_portable_and_leave_room_for_legacy_suffix() {
     for slot in [
         "", ".", "../slot", r"..\slot", "C:slot", "slot ", "槽", "aux", "COM9", "slot.bak",
@@ -515,4 +610,55 @@ fn slot_names_are_portable_and_leave_room_for_legacy_suffix() {
     }
     assert!(SaveSlotKey::new(&"a".repeat(246)).is_ok());
     assert!(SaveSlotKey::new(&"a".repeat(247)).is_err());
+}
+
+#[test]
+fn receipt_recovery_rechecks_if_the_commit_lands_during_load() {
+    use std::sync::Mutex;
+    struct InFlight {
+        backend: MemorySaveBackend,
+        pending: Mutex<Option<SaveCommitRequest>>,
+    }
+    impl SaveBackend for InFlight {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.backend.capabilities()
+        }
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            Box::pin(async move {
+                let request = self.pending.lock().unwrap().take();
+                if let Some(request) = request {
+                    self.backend.commit(request).await?;
+                }
+                self.backend.load_slot(key).await
+            })
+        }
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.backend.commit(request)
+        }
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            operation: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            self.backend.inspect_operation(key, operation)
+        }
+    }
+    let key = SaveSlotKey::new("in-flight").unwrap();
+    let operation = SaveOperationId(42);
+    let store = SaveStore::with_backend(InFlight {
+        backend: MemorySaveBackend::default(),
+        pending: Mutex::new(Some(
+            SaveCommitRequest::put(key.clone(), None, operation, &Progress { checkpoint: 1 })
+                .unwrap(),
+        )),
+    });
+    let receipt = block_on(store.recover_commit_async(&key, None, operation)).unwrap();
+    assert_eq!(receipt.operation_id, operation);
+    assert_eq!(receipt.revision.revision, 1);
 }

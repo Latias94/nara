@@ -9,7 +9,7 @@ pub use browser::{
     ResilientWebSaveBackend, WebSaveInstallError, WebSaveStatus, install_web_save_backend,
 };
 
-/// Storage selected by a `ResilientWebSaveBackend` startup probe.
+/// Storage used by a `ResilientWebSaveBackend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebSaveBackendKind {
     IndexedDb,
@@ -27,13 +27,10 @@ enum LockedBackend<B> {
 }
 
 impl<B: SaveBackend> LockedBackend<B> {
-    fn from_probe(probe: Result<B, SaveError>) -> Self {
-        match probe {
-            Ok(backend) => Self::IndexedDb(backend),
-            Err(reason) => Self::MemoryFallback {
-                backend: MemorySaveBackend::default(),
-                reason,
-            },
+    fn memory_fallback(reason: SaveError) -> Self {
+        Self::MemoryFallback {
+            backend: MemorySaveBackend::default(),
+            reason,
         }
     }
 

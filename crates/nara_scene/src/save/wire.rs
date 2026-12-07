@@ -4,6 +4,7 @@ use super::{SaveError, SaveLocation};
 
 const MAGIC: &[u8; 4] = b"NSAV";
 const FORMAT_VERSION: u16 = 2;
+pub(super) const VERSION_PREFIX_BYTES: usize = 6;
 const PREFIX_BYTES: usize = 32;
 pub(super) const HEADER_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -44,6 +45,9 @@ impl<'a> SaveFile<'a> {
         bytes: &'a [u8],
         location: impl FnOnce() -> SaveLocation,
     ) -> Result<Self, SaveError> {
+        if let Err(error) = check_version(bytes) {
+            return Err(error.at(location));
+        }
         let corrupt = |reason| SaveError::Corrupt {
             path: location(),
             reason,
@@ -53,19 +57,12 @@ impl<'a> SaveFile<'a> {
         }
 
         let (header, payload) = bytes.split_at(HEADER_BYTES);
-        if &header[..4] != MAGIC {
-            return Err(corrupt("invalid NSAV magic"));
-        }
         let len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         if len as usize != payload.len() {
             return Err(corrupt("payload length does not match the header"));
         }
         if digest(&header[..PREFIX_BYTES], payload).as_bytes() != &header[PREFIX_BYTES..] {
             return Err(corrupt("BLAKE3 digest mismatch"));
-        }
-        let format_version = u16::from_le_bytes([header[4], header[5]]);
-        if format_version != FORMAT_VERSION {
-            return Err(SaveError::UnsupportedFormatVersion(format_version));
         }
         if header[8..12] != [0; 4] {
             return Err(corrupt("nonzero NSAV v2 flags"));
@@ -105,6 +102,37 @@ impl<'a> SaveFile<'a> {
             source,
         })
     }
+}
+
+pub(super) enum VersionError {
+    Corrupt(&'static str),
+    Unsupported(u16),
+}
+
+impl VersionError {
+    pub(super) fn at(self, location: impl FnOnce() -> SaveLocation) -> SaveError {
+        match self {
+            Self::Corrupt(reason) => SaveError::Corrupt {
+                path: location(),
+                reason,
+            },
+            Self::Unsupported(version) => SaveError::UnsupportedFormatVersion(version),
+        }
+    }
+}
+
+pub(super) fn check_version(bytes: &[u8]) -> Result<(), VersionError> {
+    let Some(prefix) = bytes.first_chunk::<VERSION_PREFIX_BYTES>() else {
+        return Err(VersionError::Corrupt("truncated NSAV prefix"));
+    };
+    if &prefix[..4] != MAGIC {
+        return Err(VersionError::Corrupt("invalid NSAV magic"));
+    }
+    let version = u16::from_le_bytes([prefix[4], prefix[5]]);
+    if version != FORMAT_VERSION {
+        return Err(VersionError::Unsupported(version));
+    }
+    Ok(())
 }
 
 pub(super) const fn valid_size(size: usize) -> bool {

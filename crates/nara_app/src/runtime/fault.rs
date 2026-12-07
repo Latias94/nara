@@ -1,10 +1,10 @@
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    cell::Cell,
     sync::{Arc, OnceLock},
 };
 
 use nara_ecs::{
-    Resource,
+    Commands, Resource, World,
     bevy_ecs::error::{BevyError, ErrorContext, Severity, match_severity},
 };
 use thiserror::Error;
@@ -175,35 +175,90 @@ impl RuntimeFaultReporter {
     pub(crate) fn record(&self, fault: RuntimeFault) -> RuntimeFault {
         self.0.get_or_init(|| fault).clone()
     }
+
+    pub(crate) fn scope(&self) -> ExecutionFaultScope {
+        ExecutionFaultScope(EXECUTION_REPORTER.replace(Some(self.clone())))
+    }
+
+    pub(crate) fn record_error(&self, kind: RuntimeFaultKind, error: &BevyError) -> bool {
+        if error.severity() != Severity::Error {
+            return false;
+        }
+        let source = "nara.ecs.fallible-execution";
+        let fault = match error.downcast_ref::<RuntimeFaultDetail>() {
+            Some(detail) => RuntimeFault::engine_with_detail(kind, source, *detail),
+            None => RuntimeFault::engine(kind, source),
+        };
+        self.report(fault);
+        true
+    }
 }
 
-struct ExecutionFault(RuntimeFault);
+thread_local! {
+    static EXECUTION_REPORTER: Cell<Option<RuntimeFaultReporter>> = const { Cell::new(None) };
+}
+
+pub(crate) struct ExecutionFaultScope(Option<RuntimeFaultReporter>);
+
+impl Drop for ExecutionFaultScope {
+    fn drop(&mut self) {
+        EXECUTION_REPORTER.set(self.0.take());
+    }
+}
 
 pub(crate) fn handle_execution_error(error: BevyError, context: ErrorContext) {
-    if error.severity() != Severity::Error {
-        match_severity(error, context);
-        return;
-    }
     let kind = match context {
         ErrorContext::System { .. } => RuntimeFaultKind::System,
         ErrorContext::RunCondition { .. } => RuntimeFaultKind::RunCondition,
         ErrorContext::Command { .. } => RuntimeFaultKind::Command,
         ErrorContext::Observer { .. } => RuntimeFaultKind::Observer,
     };
-    let source = "nara.ecs.fallible-execution";
-    let fault = match error.downcast_ref::<RuntimeFaultDetail>() {
-        Some(detail) => RuntimeFault::engine_with_detail(kind, source, *detail),
-        None => RuntimeFault::engine(kind, source),
-    };
-    resume_unwind(Box::new(ExecutionFault(fault)));
+    let recorded = EXECUTION_REPORTER.with(|active| {
+        let reporter = active.take();
+        let recorded = reporter
+            .as_ref()
+            .is_some_and(|reporter| reporter.record_error(kind, &error));
+        active.set(reporter);
+        recorded
+    });
+    if !recorded {
+        match_severity(error, context);
+    }
 }
 
-pub(crate) fn execute<R>(run: impl FnOnce() -> R) -> Result<R, RuntimeFault> {
-    match catch_unwind(AssertUnwindSafe(run)) {
-        Ok(output) => Ok(output),
-        Err(payload) => match payload.downcast::<ExecutionFault>() {
-            Ok(fault) => Err(fault.0),
-            Err(payload) => resume_unwind(payload),
-        },
+/// Queues a fallible command that belongs to a managed world. Commands queued this
+/// way skip execution after the first fault, including within a single Bevy flush.
+pub trait RuntimeCommandsExt {
+    fn queue_runtime_command(
+        &mut self,
+        command: impl FnOnce(&mut World) -> Result<(), BevyError> + Send + 'static,
+    );
+}
+
+impl RuntimeCommandsExt for Commands<'_, '_> {
+    fn queue_runtime_command(
+        &mut self,
+        command: impl FnOnce(&mut World) -> Result<(), BevyError> + Send + 'static,
+    ) {
+        self.queue(move |world: &mut World| -> Result<(), BevyError> {
+            let reporter = world.get_resource::<RuntimeFaultReporter>().cloned();
+            if reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.fault_ref().is_some())
+            {
+                return Ok(());
+            }
+            let _scope = reporter.as_ref().map(RuntimeFaultReporter::scope);
+            match command(world) {
+                Err(error)
+                    if reporter.is_some_and(|reporter| {
+                        reporter.record_error(RuntimeFaultKind::Command, &error)
+                    }) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
+        });
     }
 }

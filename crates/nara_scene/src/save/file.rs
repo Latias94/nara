@@ -5,6 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(all(test, unix))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
 use nara_core::vfs::write_atomic;
 
 use super::{
@@ -14,6 +22,7 @@ use super::{
 };
 
 const SLOT_SUFFIX: &str = ".slot.nsav";
+pub(super) const READ_ATTEMPTS: usize = 3;
 
 /// Stores each slot in `{hash}.slot.nsav`, where `hash` is the BLAKE3 hash of the slot key.
 /// Slot keys forbid dots, so a legacy `<slot>.nsav` or `<slot>.nsav.bak` cannot collide.
@@ -23,15 +32,88 @@ const SLOT_SUFFIX: &str = ".slot.nsav";
 pub struct FileSaveBackend {
     directory: PathBuf,
     pub(super) app_directory: Option<PathBuf>,
+    #[cfg(unix)]
+    storage_root: PathBuf,
     #[cfg(all(test, unix))]
     pub(super) sync_fault: Option<SyncFault>,
+    #[cfg(all(test, unix))]
+    pub(super) create_pause: Option<FilePause>,
+    #[cfg(test)]
+    pub(super) read_pause: Option<FilePause>,
 }
 
 #[cfg(all(test, unix))]
 #[derive(Debug, Clone)]
 pub(super) struct SyncFault {
     pub path: PathBuf,
-    pub remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub remaining: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(super) struct FilePause {
+    path: PathBuf,
+    barrier: Arc<(Mutex<FilePauseState>, Condvar)>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct FilePauseState {
+    remaining: usize,
+    paused: bool,
+}
+
+#[cfg(test)]
+impl FilePause {
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    pub(super) fn new(path: PathBuf, remaining: usize) -> Self {
+        Self {
+            path,
+            barrier: Arc::new((
+                Mutex::new(FilePauseState {
+                    remaining,
+                    paused: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub(super) fn wait_until_paused(&self) {
+        let (state, changed) = self.barrier.as_ref();
+        let (state, _) = changed
+            .wait_timeout_while(state.lock().unwrap(), Self::TIMEOUT, |state| !state.paused)
+            .unwrap();
+        assert!(state.paused, "file operation did not reach the barrier");
+    }
+
+    pub(super) fn resume(&self) {
+        let (state, changed) = self.barrier.as_ref();
+        state.lock().unwrap().paused = false;
+        changed.notify_all();
+    }
+
+    fn pause_at(&self, path: &Path) {
+        if self.path != path {
+            return;
+        }
+        let (state, changed) = self.barrier.as_ref();
+        let mut state = state.lock().unwrap();
+        if state.remaining == 0 {
+            return;
+        }
+        state.remaining -= 1;
+        state.paused = true;
+        changed.notify_all();
+        let (state, _) = changed
+            .wait_timeout_while(state, Self::TIMEOUT, |state| state.paused)
+            .unwrap();
+        assert!(
+            !state.paused,
+            "file operation was not released from the barrier"
+        );
+    }
 }
 
 impl SaveStore<FileSaveBackend> {
@@ -49,9 +131,15 @@ impl SaveStore<FileSaveBackend> {
             .join(app_id);
         Ok(Self::with_backend(FileSaveBackend {
             directory: app_directory.join("saves"),
+            #[cfg(unix)]
+            storage_root: storage_root(parent_directory(&app_directory)),
             app_directory: Some(app_directory),
             #[cfg(all(test, unix))]
             sync_fault: None,
+            #[cfg(all(test, unix))]
+            create_pause: None,
+            #[cfg(test)]
+            read_pause: None,
         }))
     }
 
@@ -65,11 +153,18 @@ impl SaveStore<FileSaveBackend> {
 impl FileSaveBackend {
     #[must_use]
     pub fn in_dir(path: impl Into<PathBuf>) -> Self {
+        let directory: PathBuf = path.into().components().collect();
         Self {
-            directory: path.into().components().collect(),
+            #[cfg(unix)]
+            storage_root: storage_root(&directory),
+            directory,
             app_directory: None,
             #[cfg(all(test, unix))]
             sync_fault: None,
+            #[cfg(all(test, unix))]
+            create_pause: None,
+            #[cfg(test)]
+            read_pause: None,
         }
     }
 
@@ -83,48 +178,44 @@ impl FileSaveBackend {
     }
 
     fn prepare_directory(&self, create: bool) -> Result<File, SaveError> {
-        let application = self
-            .app_directory
-            .as_ref()
-            .map(|path| self.open_directory(path, create))
-            .transpose()?;
-        let directory = self.open_directory(&self.directory, create)?;
+        let open = |path: &Path| {
+            let path = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            };
+            if create {
+                open_or_create_directory(
+                    path,
+                    #[cfg(all(test, unix))]
+                    self.create_pause.as_ref(),
+                )
+            } else {
+                open_directory(path)
+            }
+        };
+        let application = self.app_directory.as_deref().map(open).transpose()?;
+        let directory = open(&self.directory)?;
         if let (Some(path), Some(application)) = (&self.app_directory, application) {
             verify_opened(path, &application, true)?;
         }
         Ok(directory)
     }
 
-    fn open_directory(&self, path: &Path, create: bool) -> Result<File, SaveError> {
-        let path = if path.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            path
-        };
-        match open_directory(path) {
-            Err(SaveError::NotFound(_)) if create => {
-                let parent = parent_directory(path);
-                let parent_dir = self.open_directory(parent, true)?;
-                verify_opened(parent, &parent_dir, true)?;
-                let created = match fs::create_dir(path) {
-                    Ok(()) => true,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                    Err(error) => return Err(path_error(path, error)),
-                };
-                let directory = open_directory(path)?;
-                #[cfg(unix)]
-                if let Err(error) = self.sync_directory(parent, &parent_dir) {
-                    if created {
-                        let _ = fs::remove_dir(path);
-                    }
-                    return Err(error);
-                }
-                #[cfg(windows)]
-                let _ = created;
-                Ok(directory)
-            }
-            result => result,
+    #[cfg(unix)]
+    /// Flushes ancestor entries even when they were created by another process or a failed write.
+    fn sync_ancestors(&self, path: &Path) -> Result<(), SaveError> {
+        let absolute = fs::canonicalize(path).map_err(|error| path_error(path, error))?;
+        let root = fs::canonicalize(&self.storage_root)
+            .map_err(|error| path_error(&self.storage_root, error))?;
+        for parent in absolute
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(&root))
+        {
+            self.sync_directory(parent, &open_directory(parent)?)?;
         }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -135,11 +226,9 @@ impl FileSaveBackend {
             && fault.path == path
             && fault
                 .remaining
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |count| count.checked_sub(1),
-                )
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_sub(1)
+                })
                 .is_ok()
         {
             return Err(path_error(
@@ -169,7 +258,7 @@ impl FileSaveBackend {
     }
 
     fn read_record(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
-        let Some(bytes) = read_bounded(path, SaveSlotRecord::MAX_ENCODED_BYTES)? else {
+        let Some(bytes) = self.read_bounded(path, SaveSlotRecord::MAX_ENCODED_BYTES)? else {
             return Ok(None);
         };
         SaveSlotRecord::decode(&bytes, SaveLocation::File(path.to_owned())).map(Some)
@@ -209,6 +298,8 @@ impl FileSaveBackend {
         )?;
         let record = record.ok_or(SaveError::Aborted)?;
         let parent = parent_directory(path);
+        #[cfg(unix)]
+        self.sync_ancestors(parent)?;
         verify_opened(parent, directory, true)?;
         check_file_entry(path)?;
         write_atomic(path, &record.encode()).map_err(|error| path_error(path, error))?;
@@ -240,7 +331,8 @@ impl FileSaveBackend {
                 current_revision: Some(record.revision()),
             });
         }
-        let read_legacy = |suffix| read_bounded(&self.legacy_path(key, suffix), MAX_SAVE_BYTES);
+        let read_legacy =
+            |suffix| self.read_bounded(&self.legacy_path(key, suffix), MAX_SAVE_BYTES);
         let nsav_primary = read_legacy(".nsav");
         let nsav_backup = read_legacy(".nsav.bak");
         let (primary, backup) =
@@ -297,17 +389,7 @@ impl SaveBackend for FileSaveBackend {
         Box::pin(async move {
             let backend = self.clone();
             nara_app::tasks::io_pool()
-                .spawn(async move {
-                    let request = request.prepare()?;
-                    let directory = backend.prepare_directory(true)?;
-                    let _lock = backend.lock(request.key())?;
-                    let path = backend.path(request.key(), SLOT_SUFFIX);
-                    let record = backend.read_record(&path)?;
-                    if record.is_none() {
-                        backend.require_legacy_import(request.key())?;
-                    }
-                    backend.publish(&directory, &path, record, request)
-                })
+                .spawn(async move { backend.commit_blocking(request) })
                 .await
         })
     }
@@ -336,7 +418,8 @@ impl SaveBackend for FileSaveBackend {
                         {
                             let parent = parent_directory(&path);
                             backend
-                                .sync_directory(parent, &directory)
+                                .sync_ancestors(parent)
+                                .and_then(|()| backend.sync_directory(parent, &directory))
                                 .map_err(|_| SaveError::Indeterminate { operation_id })?;
                         }
                         #[cfg(windows)]
@@ -351,6 +434,46 @@ impl SaveBackend for FileSaveBackend {
 }
 
 impl FileSaveBackend {
+    pub(super) fn commit_blocking(
+        &self,
+        request: SaveCommitRequest,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let request = request.prepare()?;
+        let directory = self.prepare_directory(true)?;
+        let _lock = self.lock(request.key())?;
+        let path = self.path(request.key(), SLOT_SUFFIX);
+        let record = self.read_record(&path)?;
+        if record.is_none() {
+            self.require_legacy_import(request.key())?;
+        }
+        self.publish(&directory, &path, record, request)
+    }
+
+    fn read_bounded(&self, path: &Path, max: usize) -> Result<Option<Vec<u8>>, SaveError> {
+        for _ in 0..READ_ATTEMPTS {
+            check_file_entry(path)?;
+            let file = match safe_options(false).read(true).open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(path_error(path, error)),
+            };
+            #[cfg(test)]
+            if let Some(pause) = &self.read_pause {
+                pause.pause_at(path);
+            }
+            if let Some(metadata) = opened_if_current(path, &file, false)? {
+                return read_regular_file(path, file, &metadata, max).map(Some);
+            }
+        }
+        Err(path_error(
+            path,
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "save file was repeatedly replaced",
+            ),
+        ))
+    }
+
     fn read_existing(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
         match self.prepare_directory(false) {
             Err(SaveError::NotFound(_)) => Ok(None),
@@ -370,19 +493,24 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>, SaveError> {
-    check_file_entry(path)?;
-    let file = match safe_options(false).read(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(path_error(path, error)),
-    };
-    let metadata = verify_opened(path, &file, false)?;
+fn read_regular_file(
+    path: &Path,
+    mut file: File,
+    metadata: &Metadata,
+    max: usize,
+) -> Result<Vec<u8>, SaveError> {
     let corrupt = |reason| SaveError::Corrupt {
         path: SaveLocation::File(path.to_owned()),
         reason,
     };
     if metadata.len() > max as u64 {
+        if max == MAX_SAVE_BYTES {
+            let mut prefix = [0; super::wire::VERSION_PREFIX_BYTES];
+            file.read_exact(&mut prefix)
+                .map_err(|error| path_error(path, error))?;
+            super::wire::check_version(&prefix)
+                .map_err(|error| error.at(|| SaveLocation::File(path.to_owned())))?;
+        }
         return Err(corrupt("file size exceeds the save limit"));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -392,7 +520,7 @@ fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>, SaveError> {
     if bytes.len() as u64 != metadata.len() {
         return Err(corrupt("file size changed during the read"));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 fn user_data_directory() -> Option<PathBuf> {
@@ -418,6 +546,46 @@ fn absolute_env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+}
+
+#[cfg(unix)]
+fn storage_root(directory: &Path) -> PathBuf {
+    directory
+        .ancestors()
+        .find(|path| path.is_dir())
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_owned()
+}
+
+fn open_or_create_directory(
+    path: &Path,
+    #[cfg(all(test, unix))] pause: Option<&FilePause>,
+) -> Result<File, SaveError> {
+    match open_directory(path) {
+        Err(SaveError::NotFound(_)) if path != Path::new(".") => {
+            let parent = parent_directory(path);
+            let parent_dir = open_or_create_directory(
+                parent,
+                #[cfg(all(test, unix))]
+                pause,
+            )?;
+            verify_opened(parent, &parent_dir, true)?;
+            match fs::create_dir(path) {
+                Ok(()) =>
+                {
+                    #[cfg(all(test, unix))]
+                    if let Some(pause) = pause {
+                        pause.pause_at(path);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(path_error(path, error)),
+            }
+            open_directory(path)
+        }
+        result => result,
+    }
 }
 
 fn open_directory(path: &Path) -> Result<File, SaveError> {
@@ -482,6 +650,14 @@ fn safe_options(directory: bool) -> OpenOptions {
 }
 
 fn verify_opened(path: &Path, file: &File, directory: bool) -> Result<Metadata, SaveError> {
+    opened_if_current(path, file, directory)?.ok_or_else(|| SaveError::UnsafePath(path.to_owned()))
+}
+
+fn opened_if_current(
+    path: &Path,
+    file: &File,
+    directory: bool,
+) -> Result<Option<Metadata>, SaveError> {
     let opened = file.metadata().map_err(|error| path_error(path, error))?;
     check_entry(path, &opened, directory)?;
     let entry = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
@@ -505,10 +681,7 @@ fn verify_opened(path: &Path, file: &File, directory: bool) -> Result<Metadata, 
             .and_then(|identity| Ok(identity == file_identity(&current)?))
             .map_err(|error| path_error(path, error))?
     };
-    if !same {
-        return Err(SaveError::UnsafePath(path.to_owned()));
-    }
-    Ok(opened)
+    Ok(same.then_some(opened))
 }
 
 #[cfg(windows)]

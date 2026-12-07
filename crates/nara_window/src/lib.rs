@@ -92,15 +92,19 @@ impl Default for WindowSafeAreaInsets {
 impl WindowSafeAreaInsets {
     #[must_use]
     pub fn new(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
-        [left, top, right, bottom]
+        let insets = Self {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        insets.is_valid().then_some(insets)
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        [self.left, self.top, self.right, self.bottom]
             .into_iter()
             .all(|value| value.is_finite() && value >= 0.0)
-            .then_some(Self {
-                left,
-                top,
-                right,
-                bottom,
-            })
     }
 }
 

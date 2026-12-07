@@ -4,8 +4,8 @@ use nara_reflect::Schema;
 
 use super::{
     LoadedSaveSlot, MAX_SAVE_BYTES, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest,
-    SaveDurability, SaveError, SaveLocation, SaveMutation, SaveOperationId, SaveRevision,
-    SaveSlotKey,
+    SaveDurability, SaveError, SaveLocation, SaveMutation, SaveOperationId, SaveRecoverySource,
+    SaveRevision, SaveSlotKey,
     wire::{self, SaveFile, SaveSchema},
 };
 
@@ -15,6 +15,7 @@ const PREFIX_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
 const RECEIPT_BYTES: usize = 25;
 const RECEIPT_LIMIT: usize = 16;
+const MIGRATION_EVIDENCE_BYTES: usize = 2 + DIGEST_BYTES;
 
 impl SaveCommitRequest {
     pub fn new(
@@ -69,6 +70,30 @@ impl SaveCommitRequest {
         Ok(request)
     }
 
+    pub(super) fn from_migration<T: Schema>(
+        key: SaveSlotKey,
+        expected_revision: SaveRevision,
+        operation_id: SaveOperationId,
+        value: &T,
+        verified_source: Vec<u8>,
+        source: SaveRecoverySource,
+        primary: Option<blake3::Hash>,
+    ) -> Result<Self, SaveError> {
+        let mut request = Self::put(key, Some(expected_revision), operation_id, value)?;
+        // Expected-revision backups are private migration evidence. Legacy import backups
+        // use no expected revision and contain a standalone NSAV envelope.
+        let mut evidence = Vec::with_capacity(MIGRATION_EVIDENCE_BYTES + verified_source.len());
+        evidence.push(u8::from(source == SaveRecoverySource::Backup));
+        evidence.push(u8::from(primary.is_some()));
+        let primary_digest = primary
+            .as_ref()
+            .map_or(&[0; DIGEST_BYTES], blake3::Hash::as_bytes);
+        evidence.extend_from_slice(primary_digest);
+        evidence.extend(verified_source);
+        request.initial_backup = Some(evidence);
+        Ok(request)
+    }
+
     /// Creates a one-time import request. Any existing revision, including a tombstone,
     /// conflicts. The source copies belong to the caller and this operation never removes them.
     pub fn from_legacy(
@@ -86,6 +111,9 @@ impl SaveCommitRequest {
             })
         };
         let primary = verify(primary);
+        if let Err(error @ SaveError::UnsupportedFormatVersion(_)) = primary {
+            return Err(error);
+        }
         let backup = match verify(backup) {
             Err(SaveError::Corrupt { .. } | SaveError::UnsupportedFormatVersion(_))
                 if matches!(primary, Ok(Some(_))) =>
@@ -96,10 +124,7 @@ impl SaveCommitRequest {
         };
         let (primary, backup) = match (primary, backup) {
             (Ok(Some(primary)), backup) => (primary, backup),
-            (
-                Ok(None) | Err(SaveError::Corrupt { .. } | SaveError::UnsupportedFormatVersion(_)),
-                Some(backup),
-            ) => (backup, None),
+            (Ok(None) | Err(SaveError::Corrupt { .. }), Some(backup)) => (backup, None),
             (Ok(None), None) => return Ok(None),
             (Err(error), _) => return Err(error),
         };
@@ -136,6 +161,7 @@ impl PreparedSaveCommit {
 
     pub fn may_rotate_primary(&self) -> bool {
         matches!(self.0.mutation, SaveMutation::Put(_))
+            && self.0.initial_backup.is_none()
             && self
                 .0
                 .expected_revision
@@ -208,7 +234,7 @@ impl SaveSlotRecord {
         durability: SaveDurability,
         verified: Option<VerifiedSavePrimary>,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let request = prepared.0;
+        let mut request = prepared.0;
         let previous_revision = current.as_ref().map(Self::revision);
         let empty_revision = SaveRevision {
             incarnation,
@@ -221,6 +247,32 @@ impl SaveSlotRecord {
         };
         if !matches {
             return Err(SaveError::Conflict { current_revision });
+        }
+        if let Some(evidence) = request.initial_backup.as_mut()
+            && evidence.first().is_some_and(|tag| *tag <= 1)
+        {
+            if evidence.len() < MIGRATION_EVIDENCE_BYTES || request.expected_revision.is_none() {
+                return Err(SaveError::Conflict { current_revision });
+            }
+            let Some(record) = current.as_ref() else {
+                return Err(SaveError::Conflict { current_revision });
+            };
+            let primary = record.primary.as_deref().map(blake3::hash);
+            let same_primary = match primary {
+                Some(hash) => {
+                    evidence[1] == 1 && hash.as_bytes() == &evidence[2..MIGRATION_EVIDENCE_BYTES]
+                }
+                None => evidence[1] == 0,
+            };
+            let copy = if evidence[0] == 0 {
+                &record.primary
+            } else {
+                &record.backup
+            };
+            if !same_primary || copy.as_deref() != Some(&evidence[MIGRATION_EVIDENCE_BYTES..]) {
+                return Err(SaveError::Conflict { current_revision });
+            }
+            evidence.drain(..MIGRATION_EVIDENCE_BYTES);
         }
         let rotate = if let Some(verified) = verified {
             if previous_revision != Some(verified.revision)
@@ -253,13 +305,15 @@ impl SaveSlotRecord {
         let record = current.get_or_insert_with(|| Self {
             revision,
             primary: None,
-            backup: request.initial_backup,
+            backup: None,
             receipts: VecDeque::new(),
         });
         match request.mutation {
             SaveMutation::Put(bytes) => {
                 let previous = record.primary.replace(bytes);
-                if rotate {
+                if let Some(backup) = request.initial_backup {
+                    record.backup = Some(backup);
+                } else if rotate {
                     record.backup = previous;
                 }
             }

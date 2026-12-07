@@ -11,6 +11,7 @@ use nara_app::tasks::block_on;
 use nara_reflect::{Bytes, Schema};
 
 use super::{
+    file::{FilePause, READ_ATTEMPTS},
     memory_tests::{Progress, ProgressV2},
     wire::SaveSchema,
     *,
@@ -224,6 +225,182 @@ fn migration_receives_the_intact_old_payload_and_no_implicit_write() {
     });
 }
 
+fn upgrade_progress(old: Progress) -> Result<ProgressV2, SaveError> {
+    Ok(ProgressV2 {
+        checkpoint: old.checkpoint,
+        finished: false,
+    })
+}
+
+#[test]
+fn first_schema_upgrade_preserves_the_verified_primary_or_backup() {
+    for damage_primary in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::in_dir(temp.path());
+        let key = SaveSlotKey::new("slot").unwrap();
+        let file = slot_path(&store, "slot", ".slot.nsav");
+        let old = Progress { checkpoint: 11 };
+        let saved = Store::encode_snapshot(&old).unwrap();
+        let first = store.save("slot", &old).unwrap();
+        let baseline = if damage_primary {
+            let receipt = store.save("slot", &Progress { checkpoint: 12 }).unwrap();
+            damage_primary_payload(&file);
+            receipt.revision
+        } else {
+            first.revision
+        };
+        block_on(async {
+            let before = fs::read(&file).unwrap();
+            let loaded = store
+                .load_with_typed_migration_async(&key, upgrade_progress)
+                .await
+                .unwrap();
+            assert_eq!(loaded.revision, Some(baseline));
+            assert_eq!(loaded.recovered, damage_primary);
+            assert_eq!(loaded.value.as_ref().unwrap().checkpoint, 11);
+            let compatible = store
+                .load_with_migration_async(&key, |version, payload| {
+                    assert_eq!(version, 1);
+                    upgrade_progress(Progress::decode_postcard(payload)?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(compatible.recovered, damage_primary);
+            assert_eq!(compatible.value, loaded.value);
+            assert_eq!(fs::read(&file).unwrap(), before);
+
+            let upgraded = store
+                .commit_migration_async(&key, SaveOperationId(3), upgrade_progress)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(upgraded.revision.revision, baseline.revision + 1);
+            let raw = store.backend().load_slot(&key).await.unwrap().unwrap();
+            assert_eq!(raw.backup(), Some(saved.as_slice()));
+            let current = raw.decode::<ProgressV2>().unwrap();
+            assert_eq!(current.value, loaded.value);
+            assert!(!current.recovered);
+            assert_eq!(
+                store
+                    .commit_migration_async::<ProgressV2, Progress>(
+                        &key,
+                        SaveOperationId(4),
+                        |_| { panic!("already upgraded") }
+                    )
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(matches!(
+                store
+                    .load_with_migration_async::<Progress>(&key, |_, _| panic!("future schema"))
+                    .await,
+                Err(SaveError::SchemaVersionMismatch {
+                    expected: 1,
+                    found: 2
+                })
+            ));
+            assert!(matches!(
+                store
+                    .commit_migration_async::<Progress, Progress>(
+                        &key,
+                        SaveOperationId(4),
+                        |_| panic!("future schema")
+                    )
+                    .await,
+                Err(SaveError::SchemaVersionMismatch {
+                    expected: 1,
+                    found: 2
+                })
+            ));
+
+            damage_primary_payload(&file);
+            let recovered = store
+                .load_with_typed_migration_async(&key, upgrade_progress)
+                .await
+                .unwrap();
+            assert!(recovered.recovered);
+            assert_eq!(recovered.value, loaded.value);
+            assert_eq!(recovered.revision, Some(upgraded.revision));
+        });
+    }
+}
+
+#[test]
+fn typed_migration_rejects_a_different_old_schema_hash_before_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 3 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let before = fs::read(&path).unwrap();
+    block_on(async {
+        assert!(matches!(
+            store
+                .load_with_typed_migration_async::<ProgressV2, OtherSnapshot>(&key, |_| panic!(
+                    "wrong hash"
+                ))
+                .await,
+            Err(SaveError::SchemaHashMismatch)
+        ));
+        assert!(matches!(
+            store
+                .commit_migration_async::<ProgressV2, OtherSnapshot>(
+                    &key,
+                    SaveOperationId(2),
+                    |_| panic!("wrong hash")
+                )
+                .await,
+            Err(SaveError::SchemaHashMismatch)
+        ));
+    });
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn typed_migration_conflicts_on_a_changed_revision_or_source_replica() {
+    for change_revision in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::in_dir(temp.path());
+        let key = SaveSlotKey::new("slot").unwrap();
+        let path = slot_path(&store, "slot", ".slot.nsav");
+        let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+        let mut current = first.revision;
+        let attempt = SaveOperationId(3);
+        let result = block_on(store.commit_migration_async(&key, attempt, |old| {
+            if change_revision {
+                current = store
+                    .backend()
+                    .commit_blocking(SaveCommitRequest::put(
+                        key.clone(),
+                        Some(first.revision),
+                        SaveOperationId(2),
+                        &Progress { checkpoint: 2 },
+                    )?)?
+                    .revision;
+            } else {
+                damage_primary_payload(&path);
+            }
+            upgrade_progress(old)
+        }));
+        assert!(matches!(
+            result, Err(SaveError::Conflict { current_revision: Some(latest) }) if latest == current
+        ));
+        assert_eq!(
+            block_on(store.inspect_operation_async(&key, attempt)).unwrap(),
+            None
+        );
+        if change_revision {
+            assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 2);
+        } else {
+            assert!(matches!(
+                store.load::<Progress>("slot"),
+                Err(SaveError::Corrupt { .. })
+            ));
+        }
+    }
+}
+
 #[test]
 fn rejects_header_damage_before_migration_and_never_resets_metadata() {
     let temp = tempfile::tempdir().unwrap();
@@ -243,11 +420,6 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
     ));
 
     bytes[primary + 4] = 1;
-    let digest = blake3::Hasher::new()
-        .update(&bytes[primary..primary + 32])
-        .update(&bytes[primary + 64..])
-        .finalize();
-    bytes[primary + 32..primary + 64].copy_from_slice(digest.as_bytes());
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(
         store.load::<Progress>("slot"),
@@ -261,6 +433,48 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
         Err(SaveError::Corrupt { .. })
     ));
     assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn unknown_wire_version_blocks_backup_load_export_and_legacy_import() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let value = Progress { checkpoint: 4 };
+    store.save("slot", &value).unwrap();
+    store.save("slot", &value).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let primary = primary_offset(&bytes);
+    bytes[primary + 4..primary + 6].copy_from_slice(&9_u16.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        store.load_with_backup::<Progress>("slot"),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+    assert!(matches!(
+        block_on(
+            store.load_with_migration_async::<ProgressV2>(&key, |_, _| panic!("future format"))
+        ),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+    assert!(matches!(
+        block_on(store.export_async(&key)),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+
+    let legacy = SaveSlotKey::new("legacy").unwrap();
+    fs::write(temp.path().join("legacy.nsav"), b"NSAV\x09\0").unwrap();
+    fs::write(
+        temp.path().join("legacy.nsav.bak"),
+        Store::encode_snapshot(&value).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.backend().import_legacy(&legacy, SaveOperationId(3)),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+    assert!(!slot_path(&store, "legacy", ".slot.nsav").exists());
 }
 
 #[test]
@@ -432,7 +646,7 @@ fn missing_ancestors_are_synced_before_the_first_strict_commit() {
     use std::sync::{Arc, atomic::AtomicUsize};
 
     let temp = tempfile::tempdir().unwrap();
-    let parent = temp.path().join("data");
+    let parent = temp.path().canonicalize().unwrap().join("data");
     let mut backend = FileSaveBackend::in_dir(parent.join("app/saves"));
     backend.sync_fault = Some(super::file::SyncFault {
         path: parent.clone(),
@@ -450,6 +664,52 @@ fn missing_ancestors_are_synced_before_the_first_strict_commit() {
             .durability,
         SaveDurability::Strict
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_creator_flushes_visible_ancestors_before_strict_acknowledgement() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ancestor = temp.path().canonicalize().unwrap().join("data");
+    let directory = ancestor.join("app/saves");
+    let pause = FilePause::new(directory.clone(), 1);
+    let mut creator = FileSaveBackend::in_dir(&directory);
+    creator.create_pause = Some(pause.clone());
+    let mut concurrent = FileSaveBackend::in_dir(&directory);
+    concurrent.sync_fault = Some(super::file::SyncFault {
+        path: ancestor.clone(),
+        remaining: Arc::new(AtomicUsize::new(1)),
+    });
+    let first = SaveCommitRequest::put(
+        SaveSlotKey::new("first").unwrap(),
+        None,
+        SaveOperationId(1),
+        &Progress { checkpoint: 1 },
+    )
+    .unwrap();
+    let second_key = SaveSlotKey::new("second").unwrap();
+    let second = SaveCommitRequest::put(
+        second_key.clone(),
+        None,
+        SaveOperationId(2),
+        &Progress { checkpoint: 2 },
+    )
+    .unwrap();
+    let (first, failed, published_before_sync, retry) = thread::scope(|scope| {
+        let first = scope.spawn(|| creator.commit_blocking(first));
+        pause.wait_until_paused();
+        let failed = concurrent.commit_blocking(second.clone());
+        let published_before_sync = concurrent.path(&second_key, ".slot.nsav").exists();
+        let retry = concurrent.commit_blocking(second);
+        pause.resume();
+        (first.join().unwrap(), failed, published_before_sync, retry)
+    });
+    assert!(matches!(failed, Err(SaveError::Io { path, .. }) if path == ancestor));
+    assert!(!published_before_sync);
+    assert_eq!(retry.unwrap().durability, SaveDurability::Strict);
+    assert_eq!(first.unwrap().durability, SaveDurability::Strict);
 }
 
 #[cfg(unix)]
@@ -475,16 +735,197 @@ fn lost_strict_import_receipt_requires_successful_sync_under_slot_lock() {
         matches!(store.backend().import_legacy(&key, operation), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
     );
     assert!(
-        matches!(block_on(store.inspect_operation_async(&key, operation)), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
+        matches!(block_on(store.recover_commit_async(&key, None, operation)), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
     );
-    let receipt = block_on(store.inspect_operation_async(&key, operation))
-        .unwrap()
-        .unwrap();
+    let receipt = block_on(store.recover_commit_async(&key, None, operation)).unwrap();
     assert_eq!(receipt.operation_id, operation);
     assert_eq!(receipt.durability, SaveDurability::Strict);
     assert_eq!(receipt.revision.revision, 1);
     assert_eq!(fs::read(primary).unwrap(), b"NSAV");
     assert_eq!(fs::read(backup).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn blocking_write_recovers_its_pending_receipt_before_next_commit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let mut backend = FileSaveBackend::in_dir(temp.path());
+    backend.sync_fault = Some(super::file::SyncFault {
+        path: temp.path().to_owned(),
+        remaining: remaining.clone(),
+    });
+    let store = Store::with_backend(backend);
+    let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let key = SaveSlotKey::new("slot").unwrap();
+    remaining.store(2, Ordering::Relaxed);
+    let Err(SaveError::Indeterminate { operation_id }) =
+        store.save("slot", &Progress { checkpoint: 2 })
+    else {
+        panic!(
+            "publication and receipt confirmation must both encounter the injected sync failure"
+        );
+    };
+    let visible = block_on(store.load_async::<Progress>(&key)).unwrap();
+    assert_eq!(visible.value.unwrap().checkpoint, 2);
+    assert_eq!(
+        visible.revision.unwrap().revision,
+        first.revision.revision + 1
+    );
+
+    let next = store.save("slot", &Progress { checkpoint: 3 }).unwrap();
+    let lost = block_on(store.inspect_operation_async(&key, operation_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(lost.revision), visible.revision);
+    assert_eq!(lost.durability, SaveDurability::Strict);
+    assert_eq!(next.revision.revision, lost.revision.revision + 1);
+    assert_ne!(next.operation_id, operation_id);
+    assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 3);
+}
+
+#[test]
+fn reader_reopens_a_regular_file_replaced_during_identity_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let request = SaveCommitRequest::put(
+        key.clone(),
+        Some(first.revision),
+        SaveOperationId(2),
+        &Progress { checkpoint: 2 },
+    )
+    .unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let (second, loaded) =
+        read_during_replacement(&store, &key, || replace_open_slot(&store, &path, request));
+    let second = second.unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.revision, Some(second.revision));
+    assert_eq!(loaded.value, Some(Progress { checkpoint: 2 }));
+    assert!(!loaded.recovered);
+}
+
+#[cfg(unix)]
+fn replace_open_slot(
+    store: &Store,
+    _path: &Path,
+    request: SaveCommitRequest,
+) -> Result<SaveCommitReceipt, SaveError> {
+    store.backend().commit_blocking(request)
+}
+
+#[cfg(windows)]
+fn replace_open_slot(
+    store: &Store,
+    path: &Path,
+    request: SaveCommitRequest,
+) -> Result<SaveCommitReceipt, SaveError> {
+    let staging = path.with_extension("staging");
+    let old = path.with_extension(format!("old-{}", request.operation_id.0));
+    let bytes = fs::read(path).unwrap();
+    let mut record = Some(SaveSlotRecord::decode(&bytes, request.key.location())?);
+    let receipt = SaveSlotRecord::apply(
+        &mut record,
+        0,
+        request.prepare()?,
+        store.backend().capabilities().durability,
+    )?;
+    fs::write(&staging, record.unwrap().encode()).unwrap();
+    fs::rename(path, old).unwrap();
+    fs::rename(staging, path).unwrap();
+    Ok(receipt)
+}
+
+#[test]
+fn reader_stops_after_bounded_regular_replacements() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let pause = FilePause::new(path.clone(), READ_ATTEMPTS);
+    let mut reader = store.backend().clone();
+    reader.read_pause = Some(pause.clone());
+    let reader = Store::with_backend(reader);
+    let error = thread::scope(|scope| {
+        let load = scope.spawn(|| block_on(reader.load_async::<Progress>(&key)));
+        let mut revision = first.revision;
+        for attempt in 0..READ_ATTEMPTS {
+            let request = SaveCommitRequest::put(
+                key.clone(),
+                Some(revision),
+                SaveOperationId((attempt as u128) + 2),
+                &Progress { checkpoint: 2 },
+            )
+            .unwrap();
+            pause.wait_until_paused();
+            let replacement = replace_open_slot(&store, &path, request);
+            pause.resume();
+            revision = replacement.unwrap().revision;
+        }
+        load.join().unwrap().unwrap_err()
+    });
+    assert!(matches!(
+        error, SaveError::Io { path: actual, source }
+            if actual == path && source.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn reader_rejects_a_non_file_installed_after_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let (replaced, loaded) = read_during_replacement(&store, &key, || {
+        fs::rename(&path, temp.path().join("previous.nsav"))?;
+        fs::create_dir(&path)
+    });
+    replaced.unwrap();
+    assert!(matches!(loaded, Err(SaveError::UnsafePath(actual)) if actual == path));
+}
+
+#[cfg(unix)]
+#[test]
+fn reader_rejects_a_symlink_installed_after_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let (replaced, loaded) = read_during_replacement(&store, &key, || {
+        let previous = temp.path().join("previous.nsav");
+        fs::rename(&path, &previous)?;
+        std::os::unix::fs::symlink(previous, &path)
+    });
+    replaced.unwrap();
+    assert!(matches!(loaded, Err(SaveError::UnsafePath(actual)) if actual == path));
+}
+
+fn read_during_replacement<R>(
+    store: &Store,
+    key: &SaveSlotKey,
+    replace: impl FnOnce() -> R,
+) -> (R, Result<LoadedSave<Option<Progress>>, SaveError>) {
+    let pause = FilePause::new(store.backend().path(key, ".slot.nsav"), 1);
+    let mut reader = store.backend().clone();
+    reader.read_pause = Some(pause.clone());
+    let reader = Store::with_backend(reader);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| block_on(reader.load_async::<Progress>(key)));
+        pause.wait_until_paused();
+        let replaced = replace();
+        pause.resume();
+        (replaced, read.join().unwrap())
+    })
 }
 
 #[test]
@@ -680,6 +1121,86 @@ fn wait_for(path: &Path) {
     }
 }
 
+fn damage_primary_payload(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    let offset = primary_offset(&bytes) + wire::HEADER_BYTES;
+    bytes[offset] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
 fn primary_offset(container: &[u8]) -> usize {
     64 + usize::from(container[7]) * 25
+}
+
+#[cfg(unix)]
+#[test]
+fn ancestor_sync_does_not_open_directories_above_storage_root() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let above = temp.path().canonicalize().unwrap();
+    let root = above.join("storage");
+    fs::create_dir(&root).unwrap();
+    let calls = Arc::new(AtomicUsize::new(1));
+    let mut backend = FileSaveBackend::in_dir(root.join("app/saves"));
+    backend.sync_fault = Some(super::file::SyncFault {
+        path: above,
+        remaining: calls.clone(),
+    });
+    let receipt = SaveStore::with_backend(backend)
+        .save("slot", &Progress { checkpoint: 1 })
+        .unwrap();
+    assert_eq!(receipt.durability, SaveDurability::Strict);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn oversized_future_legacy_primary_does_not_roll_back_to_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("slot.nsav");
+    fs::write(&primary, b"NSAV\x09\0").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(primary)
+        .unwrap()
+        .set_len(MAX_SAVE_BYTES as u64 + 1)
+        .unwrap();
+    fs::write(
+        temp.path().join("slot.nsav.bak"),
+        Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap(),
+    )
+    .unwrap();
+    let store = Store::in_dir(temp.path());
+    assert!(matches!(
+        store
+            .backend()
+            .import_legacy(&SaveSlotKey::new("slot").unwrap(), SaveOperationId(12)),
+        Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+}
+
+#[test]
+fn stale_backup_migration_cannot_replace_a_restored_primary() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let latest = store.save("slot", &Progress { checkpoint: 2 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let restored = fs::read(&path).unwrap();
+    damage_primary_payload(&path);
+    let result =
+        block_on(
+            store.commit_migration_async(&key, SaveOperationId(42), |old: Progress| {
+                assert_eq!(old.checkpoint, 1);
+                fs::write(&path, &restored).unwrap();
+                upgrade_progress(old)
+            }),
+        );
+    assert!(
+        matches!(result, Err(SaveError::Conflict { current_revision: Some(current) }) if current == latest.revision)
+    );
+    assert_eq!(fs::read(&path).unwrap(), restored);
 }

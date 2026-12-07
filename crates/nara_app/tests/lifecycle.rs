@@ -14,8 +14,8 @@ use nara_app::{
     RuntimeCandidateRetirementState, RuntimeCloseContext, RuntimeCloseParticipant,
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeClosePolicy,
     RuntimeCloseProgress, RuntimeControl, RuntimeControlRequestResult, RuntimeFault,
-    RuntimeFaultKind, RuntimeFaultReporter, RuntimeInstance, RuntimeState, RuntimeTimeSettings,
-    StartupStage,
+    RuntimeFaultKind, RuntimeFaultReporter, RuntimeInstance, RuntimeStartError, RuntimeState,
+    RuntimeTimeSettings, StartupStage,
 };
 use nara_ecs::{Commands, Res, ResMut, Resource, World, schedule::IntoScheduleConfigs};
 
@@ -474,6 +474,56 @@ fn incomplete_close_retains_the_local_owner_until_retry() {
         RuntimeCandidateRetirementState::Retired
     );
     assert!(!retirement.close_evidence().has_terminal_failure());
+    drop(retirement);
+    assert!(dropped.get());
+}
+
+#[test]
+fn startup_teardown_error_retains_the_local_owner_until_retry() {
+    let released = Rc::new(Cell::new(false));
+    let dropped = Rc::new(Cell::new(false));
+    let mut app = App::new();
+    app.register_close_participant(
+        RuntimeCloseParticipantId::new("test.native"),
+        LocalOwner {
+            released: released.clone(),
+            dropped: dropped.clone(),
+        },
+    )
+    .unwrap();
+    let detail = nara_app::RuntimeFaultDetail::new(
+        "startup-failed",
+        "Startup system failed",
+        "test.lifecycle",
+    )
+    .unwrap();
+    app.add_systems(
+        StartupStage::Core,
+        move || -> Result<(), bevy_ecs::error::BevyError> { Err(detail.into_bevy_error()) },
+    )
+    .unwrap();
+
+    let error =
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap_err();
+    let RuntimeStartError::Retirement {
+        startup,
+        mut retirement,
+    } = error
+    else {
+        panic!("startup must return its pending retirement");
+    };
+    assert_eq!(startup.runtime_fault_detail(), Some(detail));
+    assert_eq!(
+        retirement.retirement_state(),
+        RuntimeCandidateRetirementState::RetirementIncomplete
+    );
+    assert!(!dropped.get());
+    released.set(true);
+    assert_eq!(
+        retirement.drive_retirement(),
+        RuntimeCandidateRetirementState::Retired
+    );
     drop(retirement);
     assert!(dropped.get());
 }

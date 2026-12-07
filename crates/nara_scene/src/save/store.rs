@@ -71,14 +71,10 @@ impl LoadedSaveSlot {
 
     /// Identifies the envelope-valid copy. Typed decoding can still reject its payload.
     pub fn recovery_source(&self) -> Option<SaveRecoverySource> {
-        let verify = |bytes: &[u8]| SaveFile::parse(bytes, || self.location.clone()).is_ok();
-        if self.primary().is_some_and(verify) {
-            Some(SaveRecoverySource::Primary)
-        } else if self.backup().is_some_and(verify) {
-            Some(SaveRecoverySource::Backup)
-        } else {
-            None
-        }
+        self.select_copy(true, |_| Ok(()))
+            .ok()
+            .flatten()
+            .map(|(_, source)| source)
     }
 
     pub fn decode<T: Schema>(&self) -> Result<LoadedSave<Option<T>>, SaveError> {
@@ -90,47 +86,136 @@ impl LoadedSaveSlot {
         recover: bool,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
         let schema = SaveSchema::of::<T>()?;
-        let decode = |bytes: &[u8]| {
-            SaveFile::parse(bytes, || self.location.clone())?
-                .decode(schema, || self.location.clone())
+        let selected = self.select_copy(recover, |file| {
+            file.decode(schema, || self.location.clone())
+        })?;
+        Ok(self.loaded(selected))
+    }
+
+    /// Converts a snapshot matching `Old`'s version, hash, and codec into a CAS request.
+    /// Use the key this slot was loaded from. Keep the request's baseline and operation ID
+    /// to reconcile an indeterminate result. An empty or current slot needs no migration.
+    pub fn migration_request<T: Schema, Old: Schema>(
+        self,
+        key: SaveSlotKey,
+        operation_id: SaveOperationId,
+        migrate: impl FnOnce(Old) -> Result<T, SaveError>,
+    ) -> Result<Option<SaveCommitRequest>, SaveError> {
+        let Some((MigrationCandidate::Old(old), source)) =
+            self.select_typed_migration::<T, Old>()?
+        else {
+            return Ok(None);
         };
-        let (value, recovered) = if self.has_no_copies() {
-            (None, false)
-        } else {
-            match self
-                .primary()
-                .ok_or_else(|| SaveError::NotFound(self.location.clone()))
-                .and_then(decode)
-            {
-                Ok(value) => (Some(value), false),
-                Err(
-                    SaveError::NotFound(_) | SaveError::Corrupt { .. } | SaveError::Decode { .. },
-                ) if recover && self.backup.is_some() => {
-                    (self.backup().map(decode).transpose()?, true)
-                }
-                Err(error) => return Err(error),
+        let value = migrate(old)?;
+        let primary = self.primary().map(blake3::hash);
+        let bytes = match source {
+            SaveRecoverySource::Primary => self.primary,
+            SaveRecoverySource::Backup => self.backup,
+        }
+        .ok_or(SaveError::NotFound(self.location))?;
+        SaveCommitRequest::from_migration(
+            key,
+            self.revision,
+            operation_id,
+            &value,
+            bytes,
+            source,
+            primary,
+        )
+        .map(Some)
+    }
+
+    fn select_copy<'a, T>(
+        &'a self,
+        recover: bool,
+        decode: impl Fn(SaveFile<'a>) -> Result<T, SaveError>,
+    ) -> Result<SelectedCopy<T>, SaveError> {
+        if self.has_no_copies() {
+            return Ok(None);
+        }
+        let read =
+            |bytes: &'a [u8]| SaveFile::parse(bytes, || self.location.clone()).and_then(&decode);
+        let primary = self
+            .primary()
+            .ok_or_else(|| SaveError::NotFound(self.location.clone()))
+            .and_then(read);
+        match primary {
+            Ok(value) => Ok(Some((value, SaveRecoverySource::Primary))),
+            Err(
+                error @ (SaveError::NotFound(_)
+                | SaveError::Corrupt { .. }
+                | SaveError::Decode { .. }),
+            ) if recover => {
+                let backup = self.backup().ok_or(error)?;
+                read(backup).map(|value| Some((value, SaveRecoverySource::Backup)))
             }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn select_migration<'a, T: Schema, Old>(
+        &'a self,
+        decode_old: impl Fn(SaveFile<'a>) -> Result<Old, SaveError>,
+    ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
+        let schema = SaveSchema::of::<T>()?;
+        self.select_copy(true, |file| {
+            if file.schema.version < schema.version {
+                decode_old(file).map(MigrationCandidate::Old)
+            } else {
+                file.decode(schema, || self.location.clone())
+                    .map(MigrationCandidate::Current)
+            }
+        })
+    }
+
+    fn select_typed_migration<T: Schema, Old: Schema>(
+        &self,
+    ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
+        self.select_migration(|file| {
+            file.decode(SaveSchema::of::<Old>()?, || self.location.clone())
+        })
+    }
+
+    fn finish_migration<T, Old>(
+        &self,
+        selected: SelectedCopy<MigrationCandidate<T, Old>>,
+        migrate: impl FnOnce(Old) -> Result<T, SaveError>,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let decoded = match selected {
+            Some((MigrationCandidate::Current(value), source)) => Some((value, source)),
+            Some((MigrationCandidate::Old(value), source)) => Some((migrate(value)?, source)),
+            None => None,
         };
-        Ok(LoadedSave {
+        Ok(self.loaded(decoded))
+    }
+
+    fn loaded<T>(&self, selected: SelectedCopy<T>) -> LoadedSave<Option<T>> {
+        let (value, recovered) = match selected {
+            Some((value, source)) => (Some(value), source == SaveRecoverySource::Backup),
+            None => (None, false),
+        };
+        LoadedSave {
             value,
             revision: Some(self.revision),
             recovered,
             capabilities: self.capabilities,
-        })
+        }
     }
 
     pub fn into_verified_bytes(self) -> Result<Option<Vec<u8>>, SaveError> {
-        match self.recovery_source() {
-            Some(SaveRecoverySource::Primary) => Ok(self.primary),
-            Some(SaveRecoverySource::Backup) => Ok(self.backup),
-            None if self.has_no_copies() => Ok(None),
-            None => {
-                let copy = self.primary.or(self.backup).unwrap_or_default();
-                SaveFile::parse(&copy, || self.location)?;
-                Ok(Some(copy))
-            }
-        }
+        Ok(match self.select_copy(true, |_| Ok(()))? {
+            Some(((), SaveRecoverySource::Primary)) => self.primary,
+            Some(((), SaveRecoverySource::Backup)) => self.backup,
+            None => None,
+        })
     }
+}
+
+type SelectedCopy<T> = Option<(T, SaveRecoverySource)>;
+
+enum MigrationCandidate<T, Old> {
+    Current(T),
+    Old(Old),
 }
 
 /// A decoded snapshot and the revision to use on the next commit. In an async load the
@@ -161,7 +246,24 @@ impl<T> LoadedSave<Option<T>> {
 pub struct SaveStore<B> {
     backend: B,
     #[cfg(any(unix, windows))]
-    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, SaveRevision>>,
+    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, BlockingBaseline>>,
+}
+
+#[cfg(any(unix, windows))]
+#[derive(Debug, Default, Clone, Copy)]
+struct BlockingBaseline {
+    revision: Option<SaveRevision>,
+    unresolved: Option<SaveOperationId>,
+}
+
+#[cfg(any(unix, windows))]
+impl BlockingBaseline {
+    fn confirmed(revision: SaveRevision) -> Self {
+        Self {
+            revision: Some(revision),
+            unresolved: None,
+        }
+    }
 }
 
 impl<B: SaveBackend> SaveStore<B> {
@@ -188,8 +290,9 @@ impl<B: SaveBackend> SaveStore<B> {
         }
     }
 
-    /// Passes the verified primary's version and intact payload to the game's migration hook.
-    /// Same-version saves must match the current schema hash. Migration does not publish a write.
+    /// Passes the selected older NSAV envelope's version and intact payload to the game's hook.
+    /// The hook runs once and owns validation of the old payload. For typed validation, use
+    /// [`Self::load_with_typed_migration_async`] or [`Self::commit_migration_async`].
     pub async fn load_with_migration_async<T: Schema>(
         &self,
         key: &SaveSlotKey,
@@ -198,24 +301,41 @@ impl<B: SaveBackend> SaveStore<B> {
         let Some(slot) = self.backend.load_slot(key).await? else {
             return Ok(self.missing());
         };
-        let value = if let Some(bytes) = slot.primary() {
-            let location = || slot.location.clone();
-            let file = SaveFile::parse(bytes, location)?;
-            let schema = SaveSchema::of::<T>()?;
-            Some(if file.schema.version != schema.version {
-                migrate(file.schema.version, file.payload())?
-            } else {
-                file.decode(schema, location)?
-            })
-        } else {
-            None
-        };
-        Ok(LoadedSave {
-            value,
-            revision: Some(slot.revision),
-            recovered: false,
-            capabilities: slot.capabilities,
+        slot.finish_migration(slot.select_migration(Ok)?, |file| {
+            migrate(file.schema.version, file.payload())
         })
+    }
+
+    /// Reads the current schema or migrates a snapshot matching `Old`'s version, hash, and codec.
+    /// The conversion runs after replica selection and leaves storage untouched.
+    pub async fn load_with_typed_migration_async<T: Schema, Old: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        migrate: impl FnOnce(Old) -> Result<T, SaveError>,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let Some(slot) = self.backend.load_slot(key).await? else {
+            return Ok(self.missing());
+        };
+        slot.finish_migration(slot.select_typed_migration()?, migrate)
+    }
+
+    /// Converts an older snapshot and publishes it with the verified source bytes as its backup.
+    /// The commit checks both the loaded revision and the presence of the verified source bytes.
+    /// Returns `None` when the slot is empty, deleted, or already readable with the current schema.
+    /// Use [`LoadedSaveSlot::migration_request`] to retain the original CAS baseline for recovery.
+    pub async fn commit_migration_async<T: Schema, Old: Schema>(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+        migrate: impl FnOnce(Old) -> Result<T, SaveError>,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let Some(slot) = self.backend.load_slot(key).await? else {
+            return Ok(None);
+        };
+        let Some(request) = slot.migration_request(key.clone(), operation_id, migrate)? else {
+            return Ok(None);
+        };
+        self.backend.commit(request).await.map(Some)
     }
 
     pub async fn commit_async<T: Schema>(
@@ -257,6 +377,34 @@ impl<B: SaveBackend> SaveStore<B> {
         operation_id: SaveOperationId,
     ) -> Result<Option<SaveCommitReceipt>, SaveError> {
         self.backend.inspect_operation(key, operation_id).await
+    }
+
+    /// Resolves an indeterminate operation using its original CAS baseline and operation ID.
+    /// A stored receipt confirms publication. If the receipt is absent, a changed baseline
+    /// reports a conflict for the caller to reload and reconcile. An unchanged baseline leaves
+    /// the outcome indeterminate, since publication may still be in flight. Supply an observed
+    /// revision-zero baseline for new slots when the backend exposes its storage incarnation.
+    pub async fn recover_commit_async(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        if let Some(receipt) = self.inspect_operation_async(key, operation_id).await? {
+            return Ok(receipt);
+        }
+        let current_revision = self.backend.load_slot(key).await?.map(|slot| slot.revision);
+        let unchanged = match expected_revision {
+            Some(expected) => current_revision == Some(expected),
+            None => current_revision.is_none_or(|current| current.revision == 0),
+        };
+        if unchanged {
+            Err(SaveError::Indeterminate { operation_id })
+        } else if let Some(receipt) = self.inspect_operation_async(key, operation_id).await? {
+            Ok(receipt)
+        } else {
+            Err(SaveError::Conflict { current_revision })
+        }
     }
 
     /// Exports a standalone NSAV v2 envelope, with no storage-specific metadata.
@@ -322,6 +470,7 @@ impl<B: SaveBackend> SaveStore<B> {
 impl<B: SaveBackend> SaveStore<B> {
     /// The blocking convenience methods remember the baseline of their last successful load
     /// or commit on this store. Without a baseline, `save` can only create a new slot.
+    /// After an indeterminate write they look up its receipt before issuing another write.
     pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<SaveCommitReceipt, SaveError> {
         let key = SaveSlotKey::new(slot)?;
         self.blocking_write(key, |key, revision| {
@@ -377,7 +526,7 @@ impl<B: SaveBackend> SaveStore<B> {
             None => self.missing(),
         };
         if let Some(revision) = loaded.revision {
-            baselines.insert(key.clone(), revision);
+            baselines.insert(key.clone(), BlockingBaseline::confirmed(revision));
         } else {
             baselines.remove(&key);
         }
@@ -393,8 +542,29 @@ impl<B: SaveBackend> SaveStore<B> {
             .blocking_baselines
             .lock()
             .map_err(|_| SaveError::Aborted)?;
-        let receipt = write(&key, baselines.get(&key).copied())?;
-        baselines.insert(key, receipt.revision);
+        let mut baseline = baselines.get(&key).copied().unwrap_or_default();
+        let recover = |revision, operation_id| {
+            nara_app::tasks::block_on(self.recover_commit_async(&key, revision, operation_id))
+        };
+        if let Some(operation_id) = baseline.unresolved {
+            baseline =
+                BlockingBaseline::confirmed(recover(baseline.revision, operation_id)?.revision);
+            baselines.insert(key.clone(), baseline);
+        }
+        let receipt = match write(&key, baseline.revision) {
+            Err(SaveError::Indeterminate { operation_id }) => {
+                baselines.insert(
+                    key.clone(),
+                    BlockingBaseline {
+                        revision: baseline.revision,
+                        unresolved: Some(operation_id),
+                    },
+                );
+                recover(baseline.revision, operation_id)?
+            }
+            result => result?,
+        };
+        baselines.insert(key, BlockingBaseline::confirmed(receipt.revision));
         Ok(receipt)
     }
 }

@@ -37,6 +37,16 @@ pub struct TouchCaptureToken {
     pub generation: NonZeroU64,
 }
 
+impl TouchCaptureToken {
+    pub(crate) fn allocate(window: WindowId, touch_id: u64) -> Option<Self> {
+        Some(Self {
+            window,
+            touch_id,
+            generation: serial()?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImeCompositionToken {
     focus: ImeFocusToken,
@@ -124,11 +134,7 @@ impl WindowInputLifecycle {
         if !self.is_focused() || self.touches.contains_key(&touch_id) {
             return None;
         }
-        let token = TouchCaptureToken {
-            window: self.window,
-            touch_id,
-            generation: serial()?,
-        };
+        let token = TouchCaptureToken::allocate(self.window, touch_id)?;
         self.touches.insert(touch_id, token);
         Some(token)
     }

@@ -5,17 +5,17 @@ use nara_core::Vec2;
 use crate::{
     InputBinding, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputWindowId, MouseAxis,
     PointerState, TouchPhase,
-    control::{ControlLoss, Device},
+    control::{Control, ControlLoss, Device},
 };
 
 type Pointer = (InputWindowId, InputSeatId, InputPointerId);
 
-/// A frame-local pointer axis, accumulated after routing. Raw motion takes precedence over the
+/// Pointer axes accumulated after routing. Raw motion takes precedence over the
 /// cursor events for its pointer, including when UI consumes the raw sample or it sums to zero.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct RelativeInput(BTreeMap<Pointer, Deltas>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Deltas {
     raw: Option<Vec2>,
     filtered: bool,
@@ -62,19 +62,39 @@ impl RelativeInput {
         }
     }
 
-    pub(crate) fn samples<'a>(
+    pub(crate) fn controls<'a>(
         &'a self,
-        pointers: &'a PointerState,
-    ) -> impl Iterator<Item = (Pointer, Vec2, Vec2)> + 'a {
-        self.0.iter().map(|(&address, deltas)| {
-            let (window, seat, pointer) = address;
-            let motion = match deltas.raw {
-                Some(_) if !deltas.filtered => pointers.raw_delta_at(window, seat, pointer),
-                Some(raw) => raw,
-                None => deltas.cursor,
-            };
-            (address, motion, deltas.wheel)
-        })
+        pointers: Option<&'a PointerState>,
+    ) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> + 'a {
+        self.0
+            .iter()
+            .flat_map(move |(&(window, seat, pointer), deltas)| {
+                let motion = match (deltas.raw, pointers) {
+                    (Some(_), Some(pointers)) if !deltas.filtered => {
+                        pointers.raw_delta_at(window, seat, pointer)
+                    }
+                    (Some(raw), _) => raw,
+                    (None, _) => deltas.cursor,
+                };
+                [
+                    (InputBinding::MouseMotionAxis(MouseAxis::X), motion),
+                    (InputBinding::MouseMotionAxis(MouseAxis::Y), motion),
+                    (InputBinding::MouseWheelAxis(MouseAxis::X), deltas.wheel),
+                    (InputBinding::MouseWheelAxis(MouseAxis::Y), deltas.wheel),
+                ]
+                .into_iter()
+                .filter_map(move |(binding, delta)| {
+                    (delta != Vec2::ZERO && delta.is_finite()).then_some((
+                        seat,
+                        Control {
+                            window,
+                            device: Device::Pointer(pointer),
+                            binding,
+                        },
+                        delta,
+                    ))
+                })
+            })
     }
 }
 
@@ -87,6 +107,55 @@ pub(crate) fn raw_pointers(frame: &InputFrame) -> BTreeSet<Pointer> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(feature = "replay")]
+pub(crate) fn event_controls(
+    frame: &InputFrame,
+    index: usize,
+    raw: &BTreeSet<Pointer>,
+) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> {
+    let edge = &frame.edges()[index];
+    let sample = if frame.is_consumed(index) {
+        None
+    } else {
+        match edge.kind {
+            InputEdgeKind::MouseMotion { pointer, delta } => Some((pointer, delta, true)),
+            InputEdgeKind::PointerMoved { pointer, .. }
+                if !raw.contains(&(edge.window, edge.seat, pointer)) =>
+            {
+                Some((pointer, frame.pointer_delta(index), true))
+            }
+            InputEdgeKind::Wheel {
+                pointer,
+                delta,
+                phase,
+                ..
+            } if phase != TouchPhase::Cancelled => Some((pointer, delta, false)),
+            _ => None,
+        }
+    };
+    sample
+        .into_iter()
+        .flat_map(move |(pointer, delta, motion)| {
+            [MouseAxis::X, MouseAxis::Y]
+                .into_iter()
+                .filter_map(move |axis| {
+                    (delta != Vec2::ZERO && delta.is_finite()).then_some((
+                        edge.seat,
+                        Control {
+                            window: edge.window,
+                            device: Device::Pointer(pointer),
+                            binding: if motion {
+                                InputBinding::MouseMotionAxis(axis)
+                            } else {
+                                InputBinding::MouseWheelAxis(axis)
+                            },
+                        },
+                        delta,
+                    ))
+                })
+        })
 }
 
 /// Returns a candidate for a capture without introducing a held input sample.

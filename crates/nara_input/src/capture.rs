@@ -192,10 +192,13 @@ pub(crate) fn capture_input(
     maps: Res<ActionMaps>,
     mut actions: ResMut<ActionState>,
     mut messages: DeviceMessageWriters,
+    #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
     if frame.resolved {
         return;
     }
+    #[cfg(feature = "replay")]
+    actions.track_fixed_input(replay.is_some_and(|replay| replay.accepts_live_input()));
     let capture = &mut *capture;
     let blocked_text = capture.request.as_ref().map(|request| request.endpoint);
     if let Some(request) = &mut capture.request
@@ -212,6 +215,8 @@ pub(crate) fn capture_input(
         actions.release(&maps, |player, control| {
             (control.window, player) == (window, seat)
         });
+        #[cfg(feature = "replay")]
+        actions.clear_fixed_relative(window, seat);
     }
     let raw = capture
         .request

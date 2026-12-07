@@ -6,8 +6,12 @@ use nara_core::{ByteLimit, ItemLimit};
 
 use crate::{
     ActionBinding, ActionContext, ActionId, ActionTransform, ActionValueKind, Axis2dBinding,
-    AxisDirection, InputBinding, MouseAxis,
+    AxisDirection, BindingId, BindingOverride, InputBinding, InputLimits, MouseAxis,
+    RebindOverrideRecovery, RebindOverrides,
 };
+
+#[cfg(feature = "serde")]
+mod wire;
 
 pub const MAX_ACTION_IDENTIFIER_BYTES: usize = 128;
 pub const MAX_ACTION_CONTEXTS: usize = 64;
@@ -136,7 +140,7 @@ pub enum ActionMapLimitKind {
 /// How rebinding handles other bindings to the requested input in the selected context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebindPolicy {
-    /// Remove every other binding to the requested input in that context.
+    /// Unbind every other slot for the requested input in that context, keeping its index.
     Replace,
     /// Exchange inputs with the one conflicting slot, or move to a free input.
     /// Multiple conflicting slots cause an error.
@@ -155,6 +159,10 @@ pub enum ActionMapError {
     },
     DuplicateContext(ActionContext),
     UnknownContext(ActionContext),
+    DuplicateBindingId(BindingId),
+    UnknownBindingId(BindingId),
+    UnnamedBindingSlot(usize),
+    InvalidOverrides(String),
     MissingBindingSlot(usize),
     StaleBindingSlot(usize),
     AmbiguousSwap {
@@ -196,6 +204,12 @@ impl fmt::Display for ActionMapError {
             } => write!(f, "action map {kind:?} requires {required}, limit {limit}"),
             Self::DuplicateContext(context) => write!(f, "duplicate action context {context}"),
             Self::UnknownContext(context) => write!(f, "undeclared action context {context}"),
+            Self::DuplicateBindingId(id) => write!(f, "duplicate binding ID {id}"),
+            Self::UnknownBindingId(id) => write!(f, "unknown binding ID {id}"),
+            Self::UnnamedBindingSlot(slot) => {
+                write!(f, "changed binding slot {slot} has no stable ID")
+            }
+            Self::InvalidOverrides(reason) => write!(f, "invalid binding overrides: {reason}"),
             Self::MissingBindingSlot(slot) => write!(f, "missing action binding slot {slot}"),
             Self::StaleBindingSlot(slot) => write!(f, "action binding slot {slot} changed"),
             Self::AmbiguousSwap { context, input } => write!(
@@ -260,10 +274,22 @@ pub struct ActionMapDefinition {
 struct CompiledActionMap {
     contexts: Box<[ActionContextDefinition]>,
     bindings: Box<[ActionBinding]>,
+    slots: Box<[BindingSlot]>,
     by_input: Box<[(InputBinding, usize)]>,
     context_slots: Box<[usize]>,
     limits: ActionMapLimits,
     cost: ActionMapCompileCost,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+struct BindingSlot {
+    id: Option<BindingId>,
+    default_input: InputBinding,
+    active: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    explicit_override: bool,
 }
 
 impl AsRef<ActionMapDefinition> for ActionMapDefinition {
@@ -272,55 +298,112 @@ impl AsRef<ActionMapDefinition> for ActionMapDefinition {
     }
 }
 
-#[cfg(feature = "serde")]
-impl serde::Serialize for ActionMapDefinition {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(serde::Serialize)]
-        struct Definition<'a> {
-            contexts: &'a [ActionContextDefinition],
-            bindings: &'a [ActionBinding],
-        }
-
-        Definition {
-            contexts: self.contexts(),
-            bindings: self.bindings(),
-        }
-        .serialize(serializer)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for ActionMapDefinition {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Definition {
-            contexts: Vec<ActionContextDefinition>,
-            bindings: Vec<ActionBinding>,
-        }
-
-        let definition = Definition::deserialize(deserializer)?;
-        let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
-        for context in definition.contexts {
-            builder
-                .declare_context(context.context, context.enabled)
-                .map_err(serde::de::Error::custom)?;
-        }
-        for binding in definition.bindings {
-            builder.bind(binding).map_err(serde::de::Error::custom)?;
-        }
-        builder.compile().map_err(serde::de::Error::custom)
-    }
-}
-
 impl ActionMapDefinition {
     #[must_use]
     pub fn contexts(&self) -> &[ActionContextDefinition] {
         &self.data.contexts
     }
+    /// Slot declarations in order, including unbound slots. Use [`Self::is_binding_active`]
+    /// to distinguish bound and unbound slots.
     #[must_use]
     pub fn bindings(&self) -> &[ActionBinding] {
         &self.data.bindings
+    }
+
+    #[must_use]
+    pub fn is_binding_active(&self, slot: usize) -> bool {
+        self.data.slots.get(slot).is_some_and(|entry| entry.active)
+    }
+
+    #[must_use]
+    pub fn binding_id(&self, slot: usize) -> Option<&BindingId> {
+        self.data.slots.get(slot)?.id.as_ref()
+    }
+
+    #[must_use]
+    pub fn binding_slot(&self, id: &BindingId) -> Option<usize> {
+        self.data
+            .slots
+            .iter()
+            .position(|slot| slot.id.as_ref() == Some(id))
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> InputLimits {
+        self.data.limits
+    }
+
+    /// Captures changes from the defaults for player settings. Every changed slot must have an
+    /// ID, including conflicts unbound by [`RebindPolicy::Replace`].
+    pub fn rebind_overrides(&self) -> Result<RebindOverrides, ActionMapError> {
+        let mut overrides = RebindOverrides::default();
+        for (index, (binding, slot)) in self
+            .bindings()
+            .iter()
+            .zip(self.data.slots.iter())
+            .enumerate()
+        {
+            let change = if !slot.active {
+                BindingOverride::Unbound
+            } else if slot.explicit_override || binding.input != slot.default_input {
+                BindingOverride::Input(binding.input)
+            } else {
+                continue;
+            };
+            let id = slot
+                .id
+                .clone()
+                .ok_or(ActionMapError::UnnamedBindingSlot(index))?;
+            overrides.insert(id, change)?;
+        }
+        Ok(overrides)
+    }
+
+    /// Applies saved overrides to this project's defaults and validates the whole result under
+    /// the caller's limits. Missing overrides use the defaults. No live map changes on failure.
+    pub fn compile_overrides(
+        &self,
+        overrides: &RebindOverrides,
+        limits: InputLimits,
+    ) -> Result<Self, ActionMapError> {
+        for id in overrides.ids() {
+            if self.binding_slot(id).is_none() {
+                return Err(ActionMapError::UnknownBindingId(id.clone()));
+            }
+        }
+        let mut builder = self.rebuild(limits)?;
+        for (binding, slot) in self.bindings().iter().zip(self.data.slots.iter()) {
+            let mut binding = binding.clone();
+            let mut slot = slot.clone();
+            let edit = slot.id.as_ref().and_then(|id| overrides.get(id));
+            slot.active = edit != Some(BindingOverride::Unbound);
+            slot.explicit_override = edit.is_some();
+            binding.input = match edit {
+                Some(BindingOverride::Input(input)) => input,
+                _ => slot.default_input,
+            };
+            builder.bind_slot(binding, slot)?;
+        }
+        builder.compile()
+    }
+
+    /// On a decode or admission failure, recompiles the project defaults under the same limits.
+    /// The returned diagnostic lets callers report the rejected settings before installing them.
+    pub fn recover_overrides(
+        &self,
+        overrides: Result<&RebindOverrides, ActionMapError>,
+        limits: InputLimits,
+    ) -> Result<RebindOverrideRecovery, ActionMapError> {
+        match overrides.and_then(|overrides| self.compile_overrides(overrides, limits)) {
+            Ok(definition) => Ok(RebindOverrideRecovery {
+                definition,
+                rejected: None,
+            }),
+            Err(error) => Ok(RebindOverrideRecovery {
+                definition: self.compile_overrides(&RebindOverrides::default(), limits)?,
+                rejected: Some(error),
+            }),
+        }
     }
     /// Returns the compiled value domain for an action in a declared context.
     #[must_use]
@@ -344,9 +427,8 @@ impl ActionMapDefinition {
     ///
     /// Pass a zero-based slot from [`Self::bindings`] and the binding observed at that slot.
     /// Only the physical input changes on the selected slot. A swap keeps each slot's transform.
-    /// Selecting the current input produces an equivalent definition for any policy.
-    /// Surviving bindings retain their order. `Replace` can shift indices when it removes
-    /// conflicting slots, so read the new slots after each edit.
+    /// Selecting the current input of an active slot produces an equivalent definition.
+    /// `Replace` unbinds conflicting slots. A later rebind can activate an unbound slot again.
     pub fn rebind(
         &self,
         slot: usize,
@@ -355,7 +437,7 @@ impl ActionMapDefinition {
         policy: RebindPolicy,
     ) -> Result<Self, ActionMapError> {
         let selected = self.rebind_target(slot, expected)?;
-        let changing_input = selected.input != input;
+        let changing_input = selected.input != input || !self.is_binding_active(slot);
         let swap = if changing_input && policy == RebindPolicy::Swap {
             let mut conflicts = self
                 .indices_for_input(input)
@@ -373,28 +455,47 @@ impl ActionMapDefinition {
         };
         let remove_conflicts = changing_input && policy == RebindPolicy::Replace;
 
-        let mut builder = ActionMapBuilder::new(self.data.limits);
-        for context in self.contexts() {
-            builder.declare_context(context.context.clone(), context.enabled)?;
-        }
-        for (index, binding) in self.bindings().iter().enumerate() {
-            let candidate_input = if index == slot {
-                input
+        let mut builder = self.rebuild(self.data.limits)?;
+        for (index, (binding, entry)) in self
+            .bindings()
+            .iter()
+            .zip(self.data.slots.iter())
+            .enumerate()
+        {
+            let mut candidate = binding.clone();
+            let mut entry = entry.clone();
+            if index == slot {
+                candidate.input = input;
+                entry.active = true;
+                entry.explicit_override = input != entry.default_input;
             } else if Some(index) == swap {
-                selected.input
+                entry.active = self.is_binding_active(slot);
+                entry.explicit_override = true;
+                candidate.input = if entry.active {
+                    selected.input
+                } else {
+                    entry.default_input
+                };
             } else if remove_conflicts
+                && entry.active
                 && binding.input == input
                 && binding.context == selected.context
             {
-                continue;
-            } else {
-                binding.input
-            };
-            let mut candidate = binding.clone();
-            candidate.input = candidate_input;
-            builder.bind(candidate)?;
+                candidate.input = entry.default_input;
+                entry.active = false;
+                entry.explicit_override = true;
+            }
+            builder.bind_slot(candidate, entry)?;
         }
         builder.compile()
+    }
+
+    fn rebuild(&self, limits: InputLimits) -> Result<ActionMapBuilder, ActionMapError> {
+        let mut builder = ActionMapBuilder::new(limits);
+        for context in self.contexts() {
+            builder.declare_context(context.context.clone(), context.enabled)?;
+        }
+        Ok(builder)
     }
 
     pub(crate) fn rebind_target(
@@ -517,6 +618,7 @@ pub struct ActionMapBuilder {
     limits: ActionMapLimits,
     contexts: Vec<ActionContextDefinition>,
     bindings: Vec<ActionBinding>,
+    slots: Vec<BindingSlot>,
     payload_bytes: usize,
 }
 
@@ -527,6 +629,7 @@ impl ActionMapBuilder {
             limits,
             contexts: Vec::new(),
             bindings: Vec::new(),
+            slots: Vec::new(),
             payload_bytes: 0,
         }
     }
@@ -557,6 +660,40 @@ impl ActionMapBuilder {
     }
 
     pub fn bind(&mut self, binding: ActionBinding) -> Result<&mut Self, ActionMapError> {
+        self.bind_new(binding, None)
+    }
+
+    /// Declares a binding with an author-chosen ID that survives changes to order or default keys.
+    pub fn bind_with_id(
+        &mut self,
+        id: BindingId,
+        binding: ActionBinding,
+    ) -> Result<&mut Self, ActionMapError> {
+        self.bind_new(binding, Some(id))
+    }
+
+    fn bind_new(
+        &mut self,
+        binding: ActionBinding,
+        id: Option<BindingId>,
+    ) -> Result<&mut Self, ActionMapError> {
+        let default_input = binding.input;
+        self.bind_slot(
+            binding,
+            BindingSlot {
+                id,
+                default_input,
+                active: true,
+                explicit_override: false,
+            },
+        )
+    }
+
+    fn bind_slot(
+        &mut self,
+        binding: ActionBinding,
+        slot: BindingSlot,
+    ) -> Result<&mut Self, ActionMapError> {
         check_limit(
             ActionMapLimitKind::Bindings,
             self.bindings.len() + 1,
@@ -564,12 +701,37 @@ impl ActionMapBuilder {
         )?;
         self.check_identifier(binding.action.as_str())?;
         self.check_identifier(binding.context.as_str())?;
+        if let Some(id) = &slot.id {
+            self.check_identifier(id.as_str())?;
+            if self.slots.iter().any(|entry| entry.id.as_ref() == Some(id)) {
+                return Err(ActionMapError::DuplicateBindingId(id.clone()));
+            }
+        }
         if !self
             .contexts
             .iter()
             .any(|entry| entry.context == binding.context)
         {
             return Err(ActionMapError::UnknownContext(binding.context));
+        }
+        let mut default = binding.clone();
+        default.input = slot.default_input;
+        if !default.is_transform_valid() {
+            return Err(ActionMapError::InvalidTransform {
+                action: default.action,
+                context: default.context,
+                input: default.input,
+                transform: default.transform,
+            });
+        }
+        if (default.input.is_relative() && default.trigger().is_timed())
+            || default.trigger().modifiers().contains(&default.input)
+        {
+            return Err(ActionMapError::InvalidTrigger {
+                action: default.action,
+                context: default.context,
+                input: default.input,
+            });
         }
         if !binding.is_transform_valid() {
             return Err(ActionMapError::InvalidTransform {
@@ -600,6 +762,7 @@ impl ActionMapBuilder {
         let payload_bytes = self
             .payload_bytes
             .checked_add(binding.action.as_str().len() + binding.context.as_str().len())
+            .and_then(|bytes| bytes.checked_add(slot.id.as_ref().map_or(0, |id| id.as_str().len())))
             .and_then(|bytes| bytes.checked_add(trigger_bytes))
             .and_then(|bytes| {
                 bytes.checked_add(extra_indices.checked_mul(size_of::<(InputBinding, usize)>())?)
@@ -619,11 +782,18 @@ impl ActionMapBuilder {
                 input: binding.input,
             });
         }
-        if self.bindings.iter().any(|entry| {
-            entry.action == binding.action
-                && entry.context == binding.context
-                && entry.input == binding.input
-        }) {
+        if slot.active
+            && self
+                .bindings
+                .iter()
+                .zip(&self.slots)
+                .any(|(entry, declared)| {
+                    declared.active
+                        && entry.action == binding.action
+                        && entry.context == binding.context
+                        && entry.input == binding.input
+                })
+        {
             return Err(ActionMapError::DuplicateBinding {
                 action: binding.action,
                 context: binding.context,
@@ -646,23 +816,29 @@ impl ActionMapBuilder {
                 });
             }
         }
-        for input in binding.inputs() {
-            let fanout = self
-                .bindings
-                .iter()
-                .filter(|entry| entry.inputs().any(|other| other == input))
-                .count()
-                + 1;
-            check_limit(
-                ActionMapLimitKind::BindingsPerInput,
-                fanout,
-                self.limits
-                    .bindings_per_input
-                    .get()
-                    .min(MAX_BINDINGS_PER_INPUT),
-            )?;
+        if slot.active {
+            for input in binding.inputs() {
+                let fanout = self
+                    .bindings
+                    .iter()
+                    .zip(&self.slots)
+                    .filter(|(entry, slot)| {
+                        slot.active && entry.inputs().any(|other| other == input)
+                    })
+                    .count()
+                    + 1;
+                check_limit(
+                    ActionMapLimitKind::BindingsPerInput,
+                    fanout,
+                    self.limits
+                        .bindings_per_input
+                        .get()
+                        .min(MAX_BINDINGS_PER_INPUT),
+                )?;
+            }
         }
         self.bindings.push(binding);
+        self.slots.push(slot);
         self.payload_bytes = payload_bytes;
         Ok(self)
     }
@@ -719,6 +895,7 @@ impl ActionMapBuilder {
                     .with_context(context.clone());
                     if let Err(error) = self.bind(binding) {
                         self.bindings.truncate(previous.0);
+                        self.slots.truncate(previous.0);
                         self.payload_bytes = previous.1;
                         return Err(error);
                     }
@@ -734,6 +911,7 @@ impl ActionMapBuilder {
             .bindings
             .iter()
             .enumerate()
+            .filter(|(index, _)| self.slots[*index].active)
             .flat_map(|(index, binding)| binding.inputs().map(move |input| (input, index)))
             .collect::<Vec<_>>();
         by_input.sort_unstable();
@@ -752,6 +930,7 @@ impl ActionMapBuilder {
             data: Arc::new(CompiledActionMap {
                 contexts: self.contexts.into_boxed_slice(),
                 bindings: self.bindings.into_boxed_slice(),
+                slots: self.slots.into_boxed_slice(),
                 by_input: by_input.into_boxed_slice(),
                 context_slots,
                 limits: self.limits,
@@ -790,6 +969,7 @@ impl ActionMapBuilder {
                 bindings
                     .checked_mul(
                         size_of::<ActionBinding>()
+                            + size_of::<BindingSlot>()
                             + size_of::<(InputBinding, usize)>()
                             + size_of::<usize>()
                             + 4 * size_of::<usize>(),

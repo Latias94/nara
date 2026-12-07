@@ -81,7 +81,7 @@ fn pointer_lock_handoff_preserves_drag_until_real_capture_loss() {
         .unwrap();
     let token = app.window_input_state(window).lifecycle.capture().unwrap();
     assert_eq!(lock.capture_lost(token, true, true), Some(token));
-    assert!(app.cancel_pointer_capture(window).unwrap());
+    assert!(app.cancel_mouse_capture(window, token).unwrap());
     assert!(app.window_input_state(window).mouse.is_none());
 }
 
@@ -103,9 +103,9 @@ fn late_pointer_lock_respects_release_and_ignores_stale_completions() {
     let mut lock = PointerLockState::default();
     let old = lock.request(false).unwrap();
     lock.release();
-    assert!(!lock.begin_unlock(false)); // Another element may own the document lock.
+    assert!(!lock.begin_unlock(false, None)); // Another element may own the document lock.
     assert_eq!(lock.lock_changed(true, None), (None, false));
-    assert!(lock.begin_unlock(true));
+    assert!(lock.begin_unlock(true, None));
     assert_eq!(lock.lock_changed(false, None), (None, false));
     let fresh = lock.request(false).unwrap();
     assert_ne!(old, fresh);
@@ -113,8 +113,8 @@ fn late_pointer_lock_respects_release_and_ignores_stale_completions() {
     assert_eq!(lock.pending(), Some(fresh));
     lock.release();
     assert_eq!(lock.settled(fresh, true), None);
-    assert!(lock.begin_unlock(true));
-    assert!(!lock.begin_unlock(false));
+    assert!(lock.begin_unlock(true, None));
+    assert!(!lock.begin_unlock(false, None));
 }
 
 #[test]
@@ -141,8 +141,7 @@ fn pointer_unlock_cancels_the_handed_off_capture_and_allows_a_fresh_click() {
     assert_eq!(lock.capture_lost(token, false, false), None);
     let (lost, relock) = lock.lock_changed(false, Some(token));
     assert!(!relock); // Escape leaves the canvas unlocked.
-    app.cancel_pointer_lock_capture(window, lost.unwrap())
-        .unwrap();
+    assert!(app.cancel_mouse_capture(window, lost.unwrap()).unwrap());
     app.run_frame_transition(Duration::ZERO);
     assert!(app.window_input_state(window).mouse.is_none());
     assert!(
@@ -154,7 +153,7 @@ fn pointer_unlock_cancels_the_handed_off_capture_and_allows_a_fresh_click() {
 
     app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
         .unwrap();
-    app.cancel_pointer_lock_capture(window, token).unwrap();
+    assert!(!app.cancel_mouse_capture(window, token).unwrap());
     assert!(app.window_input_state(window).mouse.is_some());
     app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Released)
         .unwrap();
@@ -162,7 +161,7 @@ fn pointer_unlock_cancels_the_handed_off_capture_and_allows_a_fresh_click() {
 }
 
 #[test]
-fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
+fn cancelled_mouse_capture_suppresses_old_releases_but_allows_a_fresh_click() {
     let mut config = App::new();
     config
         .add_plugins((WindowPlugin::default(), InputPlugin))
@@ -188,8 +187,15 @@ fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
     app.set_native_resumed(true);
     let window = WindowId::PRIMARY;
     let device = DeviceId::dummy();
-    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
-        .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
     let old = app.window_input_state(window).lifecycle.capture().unwrap();
     app.handle_mapped_window_event(window, WinitWindowEvent::CursorLeft { device_id: device })
         .unwrap();
@@ -197,14 +203,11 @@ fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
         app.window_input_state(window).lifecycle.capture(),
         Some(old)
     );
+    let mut lock = PointerLockState::default();
+    lock.lock_changed(true, Some(old));
+    assert!(lock.begin_unlock(true, Some(old)));
     assert!(app.cancel_pointer_capture(window).unwrap());
     assert!(!app.cancel_pointer_capture(window).unwrap());
-    app.apply_mouse_release(window, old, MouseButton::Left)
-        .unwrap();
-    app.apply_mouse_button(window, device, MouseButton::Left, ElementState::Pressed)
-        .unwrap();
-    let active = app.window_input_state(window).lifecycle.capture().unwrap();
-    assert_ne!(old, active);
     app.handle_mapped_window_event(
         window,
         WinitWindowEvent::MouseInput {
@@ -214,6 +217,20 @@ fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
         },
     )
     .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    let active = app.window_input_state(window).lifecycle.capture().unwrap();
+    assert_ne!(old, active);
+    let (lost, _) = lock.lock_changed(false, Some(active));
+    assert_eq!(lost, Some(old));
+    assert!(!app.cancel_mouse_capture(window, lost.unwrap()).unwrap());
     app.apply_mouse_release(window, old, MouseButton::Left)
         .unwrap();
     app.apply_mouse_release(WindowId::new(2), active, MouseButton::Left)
@@ -248,6 +265,7 @@ fn a1_cancelled_capture_and_late_releases_never_project_pointer_up() {
         },
     )
     .unwrap();
+    assert!(app.window_input_state(window).lifecycle.capture().is_none());
     app.apply_mouse_release(window, active, MouseButton::Left)
         .unwrap();
     app.run_frame_transition(Duration::ZERO);
@@ -313,9 +331,7 @@ fn winit_keeps_ime_session_on_resize_and_cancels_reused_touch_contacts() {
         .unwrap();
     app.handle_mapped_window_event(window, event(WinitTouchPhase::Ended))
         .unwrap();
-    assert!(app.window_input_state(window).touches.contains_key(&3));
-    app.handle_mapped_window_event(window, event(WinitTouchPhase::Ended))
-        .unwrap();
+    assert!(app.window_input_state(window).touches.is_empty());
     let old = app
         .window_input_state(window)
         .lifecycle
@@ -341,17 +357,108 @@ fn winit_keeps_ime_session_on_resize_and_cancels_reused_touch_contacts() {
             .collect::<Vec<_>>(),
         ["kept"]
     );
+    let touches = messages::<TouchInput>(&app);
     assert_eq!(
-        messages::<TouchInput>(&app)
-            .into_iter()
-            .map(|event| event.phase)
-            .collect::<Vec<_>>(),
+        touches.iter().map(|event| event.phase).collect::<Vec<_>>(),
         [
             TouchPhase::Started,
             TouchPhase::Cancelled,
             TouchPhase::Started,
             TouchPhase::Ended
         ]
+    );
+    assert_eq!(touches[0].id, touches[1].id);
+    assert_eq!(touches[2].id, touches[3].id);
+    assert_ne!(touches[0].id, touches[2].id);
+}
+
+#[test]
+fn touch_cancel_and_stale_completions_preserve_the_other_finger_and_reused_contact() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let device_id = DeviceId::dummy();
+    let first = Touch {
+        device_id,
+        phase: WinitTouchPhase::Started,
+        location: PhysicalPosition::new(8.0, 9.0),
+        force: None,
+        id: 3,
+    };
+    let second = Touch { id: 4, ..first };
+    for touch in [first, second] {
+        app.handle_mapped_window_event(window, WinitWindowEvent::Touch(touch))
+            .unwrap();
+    }
+    let old = app.window_input_state(window).touches[&(device_id, first.id)].token;
+    for touch in [
+        Touch {
+            phase: WinitTouchPhase::Cancelled,
+            ..first
+        },
+        first,
+    ] {
+        app.handle_mapped_window_event(window, WinitWindowEvent::Touch(touch))
+            .unwrap();
+    }
+    for phase in [
+        WinitTouchPhase::Moved,
+        WinitTouchPhase::Ended,
+        WinitTouchPhase::Cancelled,
+    ] {
+        app.apply_touch_sample(
+            window,
+            Some(old),
+            Touch {
+                phase,
+                location: PhysicalPosition::new(90.0, 90.0),
+                ..first
+            },
+        )
+        .unwrap();
+    }
+    for touch in [second, first] {
+        for phase in [WinitTouchPhase::Moved, WinitTouchPhase::Ended] {
+            app.handle_mapped_window_event(
+                window,
+                WinitWindowEvent::Touch(Touch {
+                    phase,
+                    location: PhysicalPosition::new(11.0, 12.0),
+                    ..touch
+                }),
+            )
+            .unwrap();
+        }
+    }
+    app.run_frame_transition(Duration::ZERO);
+    let touches = messages::<TouchInput>(&app);
+    use TouchPhase::{Cancelled, Ended, Moved, Started};
+    assert_eq!(
+        touches.iter().map(|event| event.phase).collect::<Vec<_>>(),
+        [
+            Started, Started, Cancelled, Started, Moved, Ended, Moved, Ended
+        ]
+    );
+    let [retired, other, reused] = [touches[0].id, touches[1].id, touches[3].id];
+    assert_ne!(retired, other);
+    assert_ne!(retired, reused);
+    assert_ne!(other, reused);
+    assert_eq!(touches[2].id, retired);
+    assert!(touches[4..6].iter().all(|event| event.id == other));
+    assert!(touches[6..].iter().all(|event| event.id == reused));
+    assert!(
+        touches[4..]
+            .iter()
+            .all(|event| event.position == Vec2::new(11.0, 12.0))
     );
 }
 

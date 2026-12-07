@@ -38,7 +38,9 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource, World, bevy_ecs::error::BevyError};
+use nara_ecs::{
+    DetectChangesMut, IntoScheduleConfigs, Res, ResMut, Resource, World, bevy_ecs::error::BevyError,
+};
 
 use crate::{
     ActionContext, ActionEdge, ActionId, ActionState, ActionValue, INPUT_PLUGIN_ID, InputSeatId,
@@ -58,7 +60,8 @@ pub const NARA_REPLAY_VERIFICATION_ENV: &str = "NARA_REPLAY_VERIFICATION";
 
 /// The resolved actions for this fixed step. Simulation systems can read it in place of
 /// `ActionState`. Live input and UI remain available through their normal resources.
-/// Live action edges are delivered on the first fixed step of a frame.
+/// Each tick samples the latest held actions. Ordered edges and relative axes accumulate between
+/// ticks and are consumed once. Relative axes contribute only for the tick that consumes them.
 #[derive(Debug, Default, Resource)]
 pub struct FixedInput(ActionState);
 
@@ -126,7 +129,7 @@ impl RecordedActions {
 
     #[must_use]
     pub fn from_state(state: &ActionState) -> Self {
-        state.recorded(true)
+        state.recorded()
     }
 
     /// Replaces the given action state with this snapshot.
@@ -394,6 +397,10 @@ enum Mode {
 }
 
 impl FixedInputReplay {
+    pub(crate) fn accepts_live_input(&self) -> bool {
+        matches!(self.mode, Mode::Live | Mode::Recording { .. })
+    }
+
     pub fn start_recording(&mut self, observe: SimulationObserver) {
         self.begin_recording(observe, ReplayLog::default());
     }
@@ -489,6 +496,8 @@ pub enum ReplayError {
     CausalMismatch { tick: u64 },
     #[error("fixed input recording exceeded a log size limit at tick {tick}")]
     RecordingLimitExceeded { tick: u64 },
+    #[error("pending fixed input exceeded its event limit before tick {tick}")]
+    PendingInputLimitExceeded { tick: u64 },
     #[error("fixed input replay ran past the end of its log at tick {tick}")]
     Exhausted { tick: u64 },
     #[error(
@@ -537,17 +546,20 @@ impl Plugin for FixedInputReplayPlugin {
 
 fn capture(
     time: Res<FixedTime>,
-    live: Res<ActionState>,
+    mut live: ResMut<ActionState>,
     mut replay: ResMut<FixedInputReplay>,
     mut input: ResMut<FixedInput>,
 ) -> Result<(), BevyError> {
+    let live = live.bypass_change_detection();
     let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) = &replay.mode
     else {
-        input
-            .0
-            .load_recorded(&live.recorded(time.steps_this_frame() == 1));
+        let actions = live.take_fixed_input().ok_or_else(|| {
+            replay.fail(ReplayError::PendingInputLimitExceeded { tick: time.tick() })
+        })?;
+        input.0.load_recorded(&actions);
         return Ok(());
     };
+    live.track_fixed_input(false);
     if let Some(error) = replay.error {
         return Err(BevyError::error(error));
     }
@@ -588,7 +600,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
         }
         match &mut replay.mode {
             Mode::Recording { log, .. } => {
-                let actions = world.resource::<FixedInput>().0.recorded(true);
+                let actions = world.resource::<FixedInput>().0.recorded();
                 let continuation = time.steps_this_frame() > 1 && !log.ticks.is_empty();
                 log.push_tick_in_frame(tick, time.delta(), actions, actual, continuation)
                     .map_err(|error| replay.fail(error))?;
