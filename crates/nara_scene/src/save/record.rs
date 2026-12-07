@@ -69,6 +69,18 @@ impl SaveCommitRequest {
         Ok(request)
     }
 
+    pub(super) fn from_migration<T: Schema>(
+        key: SaveSlotKey,
+        expected_revision: SaveRevision,
+        operation_id: SaveOperationId,
+        value: &T,
+        verified_source: Vec<u8>,
+    ) -> Result<Self, SaveError> {
+        let mut request = Self::put(key, Some(expected_revision), operation_id, value)?;
+        request.initial_backup = Some(verified_source);
+        Ok(request)
+    }
+
     /// Creates a one-time import request. Any existing revision, including a tombstone,
     /// conflicts. The source copies belong to the caller and this operation never removes them.
     pub fn from_legacy(
@@ -86,6 +98,9 @@ impl SaveCommitRequest {
             })
         };
         let primary = verify(primary);
+        if let Err(error @ SaveError::UnsupportedFormatVersion(_)) = primary {
+            return Err(error);
+        }
         let backup = match verify(backup) {
             Err(SaveError::Corrupt { .. } | SaveError::UnsupportedFormatVersion(_))
                 if matches!(primary, Ok(Some(_))) =>
@@ -96,10 +111,7 @@ impl SaveCommitRequest {
         };
         let (primary, backup) = match (primary, backup) {
             (Ok(Some(primary)), backup) => (primary, backup),
-            (
-                Ok(None) | Err(SaveError::Corrupt { .. } | SaveError::UnsupportedFormatVersion(_)),
-                Some(backup),
-            ) => (backup, None),
+            (Ok(None) | Err(SaveError::Corrupt { .. }), Some(backup)) => (backup, None),
             (Ok(None), None) => return Ok(None),
             (Err(error), _) => return Err(error),
         };
@@ -136,6 +148,7 @@ impl PreparedSaveCommit {
 
     pub fn may_rotate_primary(&self) -> bool {
         matches!(self.0.mutation, SaveMutation::Put(_))
+            && self.0.initial_backup.is_none()
             && self
                 .0
                 .expected_revision
@@ -222,6 +235,14 @@ impl SaveSlotRecord {
         if !matches {
             return Err(SaveError::Conflict { current_revision });
         }
+        if request.expected_revision.is_some()
+            && let Some(source) = &request.initial_backup
+            && !current.as_ref().is_some_and(|record| {
+                record.primary.as_ref() == Some(source) || record.backup.as_ref() == Some(source)
+            })
+        {
+            return Err(SaveError::Conflict { current_revision });
+        }
         let rotate = if let Some(verified) = verified {
             if previous_revision != Some(verified.revision)
                 || !current
@@ -253,13 +274,15 @@ impl SaveSlotRecord {
         let record = current.get_or_insert_with(|| Self {
             revision,
             primary: None,
-            backup: request.initial_backup,
+            backup: None,
             receipts: VecDeque::new(),
         });
         match request.mutation {
             SaveMutation::Put(bytes) => {
                 let previous = record.primary.replace(bytes);
-                if rotate {
+                if let Some(backup) = request.initial_backup {
+                    record.backup = Some(backup);
+                } else if rotate {
                     record.backup = previous;
                 }
             }

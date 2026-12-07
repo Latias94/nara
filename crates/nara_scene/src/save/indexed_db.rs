@@ -21,6 +21,10 @@ use super::{
     SavePersistence, SaveSlotKey, SaveSlotRecord,
 };
 
+#[cfg(test)]
+#[path = "resilient_web/browser_tests.rs"]
+mod browser_tests;
+
 const STORE: &str = "slots";
 const INCARNATION_KEY: &str = "@incarnation";
 const PROBE_KEY: &str = "@probe";
@@ -36,6 +40,7 @@ pub struct IndexedDbSaveBackend {
     database: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
+    write_unavailable: Option<SaveError>,
 }
 
 impl IndexedDbSaveBackend {
@@ -44,6 +49,7 @@ impl IndexedDbSaveBackend {
             database: format!("nara.save.{project}"),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
+            write_unavailable: None,
         })
     }
 
@@ -100,34 +106,64 @@ impl IndexedDbSaveBackend {
         SaveCommitRequest::from_legacy(key.clone(), operation_id, read(".nsav"), read(".nsav.bak"))
     }
 
-    pub(super) async fn probe(&self) -> Result<(), SaveError> {
-        // Persistent commits need independent operation IDs even on an existing database.
-        self.new_operation_id()?;
+    pub(super) async fn probe(mut self) -> Result<Self, SaveError> {
         let location = self.location();
         let deadline = ProbeDeadline::start(web_sys::window().ok_or(SaveError::PermissionDenied)?)
             .map_err(|error| js_error(&location, error))?;
-        // Probe write access in the same transaction that removes the temporary key.
-        // A successful open alone can still leave an unusable store in restricted contexts.
-        let mut probe =
-            pin!(
-                self.transact(PROBE_KEY, Transaction::Probe, move |store, _, _, _| {
+        self.write_unavailable = {
+            let mut probe = pin!(self.probe_access(location));
+            let mut expired = pin!(deadline.expired.wait());
+            poll_fn(|context| match probe.as_mut().poll(context) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending => expired
+                    .as_mut()
+                    .poll(context)
+                    .map(|()| Err(SaveError::InitializationTimedOut)),
+            })
+            .await?
+        };
+        Ok(self)
+    }
+
+    async fn probe_access(&self, location: SaveLocation) -> Result<Option<SaveError>, SaveError> {
+        let database = open_database(&self.database, DB_VERSION, &location).await?;
+        self.transact_open(
+            database.clone(),
+            PROBE_KEY,
+            Transaction::Read,
+            |_, _, _, _| Ok(()),
+        )
+        .await?;
+
+        let write = async {
+            self.new_operation_id()?;
+            self.transact_open(
+                database,
+                PROBE_KEY,
+                Transaction::Probe,
+                move |store, _, _, _| {
                     let key = JsValue::from_str(PROBE_KEY);
                     store
                         .put_with_key(&JsValue::TRUE, &key)
                         .and_then(|_| store.delete(&key))
                         .map_err(|error| js_error(&location, error))?;
                     Ok(())
-                })
-            );
-        let mut expired = pin!(deadline.expired.wait());
-        poll_fn(|context| match probe.as_mut().poll(context) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => expired
-                .as_mut()
-                .poll(context)
-                .map(|()| Err(SaveError::InitializationTimedOut)),
-        })
-        .await
+                },
+            )
+            .await
+        }
+        .await;
+        match write {
+            Ok(()) => Ok(None),
+            Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded)) => {
+                Ok(Some(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        self.write_unavailable.as_ref()
     }
 
     fn location(&self) -> SaveLocation {
@@ -150,6 +186,23 @@ impl IndexedDbSaveBackend {
         ) -> Result<T, SaveError>
         + 'static,
     ) -> Result<T, SaveError> {
+        let database = open_database(&self.database, DB_VERSION, &self.location()).await?;
+        self.transact_open(database, slot_name, mode, visit).await
+    }
+
+    async fn transact_open<T: 'static>(
+        &self,
+        database: Rc<Database>,
+        slot_name: &str,
+        mode: Transaction,
+        visit: impl FnOnce(
+            &IdbObjectStore,
+            Option<SaveSlotRecord>,
+            u64,
+            SaveDurability,
+        ) -> Result<T, SaveError>
+        + 'static,
+    ) -> Result<T, SaveError> {
         let writable = !matches!(mode, Transaction::Read);
         let (operation_id, on_commit) = match mode {
             Transaction::Commit {
@@ -160,13 +213,12 @@ impl IndexedDbSaveBackend {
         };
         let notify_on_commit = on_commit.is_some();
         let location = self.location();
-        let database = open_database(&self.database, &location).await?;
-        let transaction =
-            open_transaction(&database.0, writable).map_err(|error| js_error(&location, error))?;
+        let transaction = open_transaction(&database.0, writable)
+            .map_err(|error| store_error(&location, error))?;
         let durability = transaction_durability(&transaction);
         let store = transaction
             .object_store(STORE)
-            .map_err(|error| js_error(&location, error))?;
+            .map_err(|error| store_error(&location, error))?;
         let incarnation = store
             .get(&JsValue::from_str(INCARNATION_KEY))
             .map_err(|error| js_error(&location, error))?;
@@ -271,6 +323,9 @@ impl IndexedDbSaveBackend {
         on_commit: Option<Box<dyn FnOnce()>>,
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         Box::pin(async move {
+            if let Some(reason) = self.write_unavailable_reason() {
+                return Err(reason.clone());
+            }
             let operation = request.operation_id;
             let prepared = request.prepare()?;
             let slot_name = self.slot_name(prepared.key());
@@ -356,7 +411,7 @@ impl Drop for ProbeDeadline {
 impl SaveBackend for IndexedDbSaveBackend {
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
-            writable: true,
+            writable: self.write_unavailable.is_none(),
             durability: SaveDurability::Unknown,
             cross_session_persistence: self.persistence,
         }
@@ -493,18 +548,20 @@ impl Drop for Database {
 }
 
 type OpenResult = Result<Rc<Database>, SaveError>;
+type OpenKey = (String, u32);
 
 thread_local! {
-    static OPENING: RefCell<HashMap<String, Rc<PendingOpen>>> = RefCell::default();
+    static OPENING: RefCell<HashMap<OpenKey, Rc<PendingOpen>>> = RefCell::default();
 }
 
-async fn open_database(name: &str, location: &SaveLocation) -> OpenResult {
-    let pending = OPENING.with_borrow(|opening| opening.get(name).cloned());
+async fn open_database(name: &str, version: u32, location: &SaveLocation) -> OpenResult {
+    let key = (name.to_owned(), version);
+    let pending = OPENING.with_borrow(|opening| opening.get(&key).cloned());
     let pending = match pending {
         Some(pending) => pending,
         None => {
-            let pending = Rc::new(start_open(name, location)?);
-            OPENING.with_borrow_mut(|opening| opening.insert(name.to_owned(), pending.clone()));
+            let pending = Rc::new(start_open(&key, location)?);
+            OPENING.with_borrow_mut(|opening| opening.insert(key, pending.clone()));
             pending
         }
     };
@@ -524,19 +581,19 @@ async fn open_database(name: &str, location: &SaveLocation) -> OpenResult {
     completion.wait().await
 }
 
-fn start_open(name: &str, location: &SaveLocation) -> Result<PendingOpen, SaveError> {
+fn start_open(key: &OpenKey, location: &SaveLocation) -> Result<PendingOpen, SaveError> {
     let factory = web_sys::window()
         .ok_or(SaveError::PermissionDenied)?
         .indexed_db()
         .map_err(|error| js_error(location, error))?
         .ok_or(SaveError::PermissionDenied)?;
     let request = factory
-        .open_with_u32(name, DB_VERSION)
+        .open_with_u32(&key.0, key.1)
         .map_err(|error| js_error(location, error))?;
     let upgrade_error = Rc::new(RefCell::new(None));
     let listeners = [
         Listener::new(&request, "error", {
-            let name = name.to_owned();
+            let key = key.clone();
             let upgrade_error = upgrade_error.clone();
             let request = request.clone();
             let location = location.clone();
@@ -549,13 +606,13 @@ fn start_open(name: &str, location: &SaveLocation) -> Result<PendingOpen, SaveEr
                         Err(error) => Some(js_error(&location, error)),
                         Ok(None) => None,
                     });
-                finish_open(&name, Err(error.unwrap_or(SaveError::Aborted)));
+                finish_open(&key, Err(error.unwrap_or(SaveError::Aborted)));
             }
         })?,
         Listener::new(&request, "blocked", {
-            let name = name.to_owned();
+            let key = key.clone();
             move |_| {
-                if let Some(pending) = OPENING.with_borrow(|opening| opening.get(&name).cloned()) {
+                if let Some(pending) = OPENING.with_borrow(|opening| opening.get(&key).cloned()) {
                     pending.blocked.set(true);
                     pending.notify(Err(SaveError::Blocked));
                 }
@@ -563,26 +620,47 @@ fn start_open(name: &str, location: &SaveLocation) -> Result<PendingOpen, SaveEr
         })?,
         Listener::new(&request, "upgradeneeded", {
             let location = location.clone();
+            let mut abort_listener = None;
             move |event| {
-                if let Some(request) = event_open_request(&event)
-                    && let Err(error) = initialize_database(&request, &location)
-                {
-                    *upgrade_error.borrow_mut() = Some(error);
-                    if let Some(transaction) = request.transaction() {
+                let Some(request) = event_open_request(&event) else {
+                    return;
+                };
+                let Some(transaction) = request.transaction() else {
+                    upgrade_error.replace(Some(SaveError::Aborted));
+                    return;
+                };
+                let result = upgrade_database(&event, &request, &location).and_then(|()| {
+                    Listener::new(&transaction, "abort", {
+                        let transaction = transaction.clone();
+                        let location = location.clone();
+                        let upgrade_error = upgrade_error.clone();
+                        move |_| {
+                            if let Some(error) = transaction.error() {
+                                upgrade_error.replace(Some(js_error(&location, error.into())));
+                            }
+                        }
+                    })
+                });
+                match result {
+                    Ok(listener) => {
+                        let _ = abort_listener.insert(listener);
+                    }
+                    Err(error) => {
+                        *upgrade_error.borrow_mut() = Some(error);
                         let _ = transaction.abort();
                     }
                 }
             }
         })?,
         Listener::new(&request, "success", {
-            let name = name.to_owned();
+            let key = key.clone();
             let location = location.clone();
             move |event| {
                 let database = event_open_request(&event)
                     .ok_or(SaveError::Aborted)
                     .and_then(|request| database_result(&request, &location))
                     .map(|database| Rc::new(Database(database)));
-                finish_open(&name, database);
+                finish_open(&key, database);
             }
         })?,
     ];
@@ -593,8 +671,8 @@ fn start_open(name: &str, location: &SaveLocation) -> Result<PendingOpen, SaveEr
     })
 }
 
-fn finish_open(name: &str, result: OpenResult) {
-    if let Some(pending) = OPENING.with_borrow_mut(|opening| opening.remove(name)) {
+fn finish_open(key: &OpenKey, result: OpenResult) {
+    if let Some(pending) = OPENING.with_borrow_mut(|opening| opening.remove(key)) {
         pending.notify(result);
     }
 }
@@ -611,6 +689,23 @@ fn database_result(
         .result()
         .and_then(JsCast::dyn_into)
         .map_err(|error| js_error(location, error))
+}
+
+/// Version 1 establishes the store and incarnation. Later upgrades retain both.
+fn upgrade_database(
+    event: &Event,
+    request: &IdbOpenDbRequest,
+    location: &SaveLocation,
+) -> Result<(), SaveError> {
+    let old_version = Reflect::get(event, &JsValue::from_str("oldVersion"))
+        .map_err(|error| js_error(location, error))?
+        .as_f64()
+        .ok_or_else(|| corrupt(location, "missing IndexedDB upgrade version"))?;
+
+    if old_version == 0.0 {
+        initialize_database(request, location)?;
+    }
+    Ok(())
 }
 
 fn initialize_database(
@@ -736,13 +831,23 @@ fn corrupt(location: &SaveLocation, reason: &'static str) -> SaveError {
     }
 }
 
+fn store_error(location: &SaveLocation, error: JsValue) -> SaveError {
+    if error
+        .dyn_ref::<DomException>()
+        .is_some_and(|exception| exception.name() == "NotFoundError")
+    {
+        return corrupt(location, "missing IndexedDB slots store");
+    }
+    js_error(location, error)
+}
+
 fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
     let exception = error.dyn_ref::<DomException>();
     match exception.map(DomException::name).as_deref() {
         Some("QuotaExceededError") => SaveError::QuotaExceeded,
         Some("SecurityError" | "NotAllowedError" | "ReadOnlyError") => SaveError::PermissionDenied,
-        Some("AbortError") => SaveError::Aborted,
-        Some("VersionError" | "InvalidStateError") => SaveError::VersionChange,
+        Some("AbortError" | "InvalidStateError") => SaveError::Aborted,
+        Some("VersionError") => SaveError::VersionChange,
         _ => SaveError::Backend {
             location: location.clone(),
             message: exception.map_or_else(|| format!("{error:?}"), DomException::message),

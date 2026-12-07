@@ -6,7 +6,7 @@ pub(super) struct PointerLockState {
     requested: bool,
     next_request: u64,
     pending: Option<u64>,
-    pending_unlock: bool,
+    pending_unlock: Option<Option<PointerCaptureToken>>,
     was_locked: bool,
     deferred_loss: Option<PointerCaptureToken>,
 }
@@ -15,7 +15,7 @@ impl PointerLockState {
     pub(super) fn request(&mut self, owned: bool) -> Option<u64> {
         self.requested = true;
         self.was_locked |= owned;
-        if owned || self.pending_unlock || self.pending.is_some() {
+        if owned || self.pending_unlock.is_some() || self.pending.is_some() {
             return None;
         }
         self.next_request += 1;
@@ -32,17 +32,21 @@ impl PointerLockState {
     }
 
     /// A late acquisition must respect the latest intent, even after a release request.
-    pub(super) fn begin_unlock(&mut self, owned: bool) -> bool {
-        if !owned || self.requested || self.pending_unlock {
+    pub(super) fn begin_unlock(
+        &mut self,
+        owned: bool,
+        capture: Option<PointerCaptureToken>,
+    ) -> bool {
+        if !owned || self.requested || self.pending_unlock.is_some() {
             return false;
         }
         self.was_locked = true;
-        self.pending_unlock = true;
+        self.pending_unlock = Some(capture);
         true
     }
 
     pub(super) fn unlock_failed(&mut self) {
-        self.pending_unlock = false;
+        self.pending_unlock = None;
     }
 
     pub(super) fn lock_changed(
@@ -56,8 +60,10 @@ impl PointerLockState {
             self.deferred_loss = None;
             return (None, false);
         }
-        let relock = std::mem::take(&mut self.pending_unlock) && self.requested;
-        (capture.filter(|_| was_locked), relock)
+        if let Some(capture) = self.pending_unlock.take() {
+            return (capture, self.requested);
+        }
+        (capture.filter(|_| was_locked), false)
     }
 
     pub(super) fn settled(&mut self, request: u64, acquired: bool) -> Option<PointerCaptureToken> {

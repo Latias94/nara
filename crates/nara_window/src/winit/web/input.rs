@@ -56,7 +56,7 @@ impl WinitApp {
             }
             WebInput::PointerLockChanged(lost_capture) => {
                 if let Some(token) = lost_capture {
-                    self.cancel_pointer_lock_capture(id, token)?;
+                    self.cancel_mouse_capture(id, token)?;
                 }
                 self.sync_cursor_grab_feedback()?;
             }
@@ -85,10 +85,10 @@ impl WinitApp {
                 paired_key.and_then(convert_physical_key),
             )?,
             WebInput::Ime(token, kind) => self.apply_tagged_ime(id, token, kind)?,
-            WebInput::CaptureLost(token)
-                if self.window_input_state(id).lifecycle.capture() == Some(token) =>
-            {
-                self.cancel_pointer_capture(id)?;
+            WebInput::CaptureLost(token) => {
+                if self.cancel_mouse_capture(id, token)? {
+                    self.release_cursor_grab(id)?;
+                }
             }
             _ => (),
         }
@@ -173,7 +173,11 @@ impl PointerLock {
     }
 
     fn release_if_unrequested(&self) -> bool {
-        if !self.state.borrow_mut().begin_unlock(self.owned()) {
+        if !self
+            .state
+            .borrow_mut()
+            .begin_unlock(self.owned(), self.capture.get())
+        {
             return true;
         }
         // The host page can own a different lock. Release only this canvas's lock.

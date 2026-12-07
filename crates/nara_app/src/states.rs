@@ -1,6 +1,6 @@
 use std::{any::TypeId, fmt::Debug, hash::Hash};
 
-use nara_ecs::{Resource, schedule::ScheduleLabel};
+use nara_ecs::{Resource, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel};
 
 use crate::{App, AppRunError, PluginError};
 
@@ -69,6 +69,12 @@ impl StateDriver {
 }
 
 impl App {
+    pub(crate) fn is_state_schedule(&self, label: InternedScheduleLabel) -> bool {
+        self.state_drivers
+            .iter()
+            .any(|driver| driver.owns_schedule_type((*label).type_id()))
+    }
+
     /// Installs `S::default()` unless this state type is already initialized.
     pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
@@ -92,12 +98,18 @@ impl App {
             .iter()
             .any(|driver| driver.state_type == state_type)
         {
-            self.state_drivers.push(StateDriver {
+            let driver = StateDriver {
                 state_type,
                 schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
                 enter_initial: enter_initial::<S>,
                 apply_pending: apply_pending::<S>,
-            });
+            };
+            for (label, execution) in &self.schedule_execution {
+                if driver.owns_schedule_type((**label).type_id()) {
+                    execution.protect_lifecycle();
+                }
+            }
+            self.state_drivers.push(driver);
         }
         self.world.insert_resource(State(initial));
         self.world.insert_resource(NextState::<S>::default());
@@ -112,8 +124,7 @@ impl App {
 
     pub(crate) fn transition_states(&mut self) -> Result<(), AppRunError> {
         if self
-            .schedules
-            .get(StateTransition)
+            .get_schedule(StateTransition)
             .is_some_and(|schedule| schedule.systems_len() != 0)
         {
             self.frame_schedule(StateTransition)?;

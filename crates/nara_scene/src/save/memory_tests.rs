@@ -211,6 +211,12 @@ fn failed_transactions_leave_data_revision_and_receipts_intact() {
                     .unwrap(),
                 None
             );
+            if matches!(fault, Indeterminate) {
+                assert!(matches!(
+                    store.recover_commit_async(&key, Some(first.revision), operation_id).await,
+                    Err(SaveError::Indeterminate { operation_id: id }) if id == operation_id
+                ));
+            }
         }
         assert_eq!(
             store
@@ -251,10 +257,10 @@ fn lost_acknowledgement_recovers_exact_receipt_without_replay() {
         };
         assert_eq!(
             store
-                .inspect_operation_async(&key, operation_id)
+                .recover_commit_async(&key, Some(first.revision), operation_id)
                 .await
                 .unwrap(),
-            Some(receipt)
+            receipt
         );
         assert!(
             matches!(store.commit_async(&key, Some(receipt.revision), operation_id, &expected).await,
@@ -500,6 +506,95 @@ fn bounded_receipts_retain_recent_revisions_and_evict_old_ones() {
                 .revision,
             39
         );
+    });
+}
+
+#[test]
+fn evicted_receipt_reports_the_current_revision_as_a_conflict() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let operation = SaveOperationId(2);
+    let snapshot = Progress { checkpoint: 7 };
+    block_on(async {
+        let baseline = store
+            .commit_async(&key, None, SaveOperationId(1), &snapshot)
+            .await
+            .unwrap()
+            .revision;
+        store
+            .backend()
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            store.commit_async(&key, Some(baseline), operation, &snapshot).await,
+            Err(SaveError::Indeterminate { operation_id }) if operation_id == operation
+        ));
+        let loaded = store.load_async::<Progress>(&key).await.unwrap();
+        let mut latest = loaded.revision;
+        for next in 3..=20 {
+            latest = Some(
+                store
+                    .commit_async(&key, latest, SaveOperationId(next), &snapshot)
+                    .await
+                    .unwrap()
+                    .revision,
+            );
+        }
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, operation)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.recover_commit_async(&key, Some(baseline), operation).await,
+            Err(SaveError::Conflict { current_revision }) if current_revision == latest
+        ));
+        let reloaded = store.load_async::<Progress>(&key).await.unwrap();
+        assert_eq!(reloaded.revision, latest);
+        assert_eq!(reloaded.value, Some(snapshot));
+    });
+}
+
+#[test]
+fn clearing_storage_invalidates_an_indeterminate_write_from_an_observed_empty_slot() {
+    let store = Store::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("progress").unwrap();
+    let operation = SaveOperationId(1);
+    block_on(async {
+        let baseline = store
+            .load_async::<Progress>(&key)
+            .await
+            .unwrap()
+            .revision
+            .unwrap();
+        assert_eq!(baseline.revision, 0);
+        store
+            .backend()
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            store.commit_async(&key, Some(baseline), operation, &Progress { checkpoint: 7 }).await,
+            Err(SaveError::Indeterminate { operation_id }) if operation_id == operation
+        ));
+        store.backend().wipe().unwrap();
+        assert_eq!(
+            store
+                .inspect_operation_async(&key, operation)
+                .await
+                .unwrap(),
+            None
+        );
+        let cleared = store.load_async::<Progress>(&key).await.unwrap();
+        assert!(cleared.value.is_none());
+        let current = cleared.revision.unwrap();
+        assert_eq!(current.revision, baseline.revision);
+        assert_ne!(current.incarnation, baseline.incarnation);
+        assert!(matches!(
+            store.recover_commit_async(&key, Some(baseline), operation).await,
+            Err(SaveError::Conflict { current_revision: Some(revision) }) if revision == current
+        ));
     });
 }
 

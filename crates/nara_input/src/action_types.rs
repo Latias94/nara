@@ -61,6 +61,7 @@ macro_rules! action_name {
 
 action_name!(ActionId);
 action_name!(ActionContext);
+action_name!(BindingId);
 
 impl Default for ActionContext {
     fn default() -> Self {

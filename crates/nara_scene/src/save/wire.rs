@@ -4,6 +4,7 @@ use super::{SaveError, SaveLocation};
 
 const MAGIC: &[u8; 4] = b"NSAV";
 const FORMAT_VERSION: u16 = 2;
+const VERSION_PREFIX_BYTES: usize = 6;
 const PREFIX_BYTES: usize = 32;
 pub(super) const HEADER_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -48,24 +49,27 @@ impl<'a> SaveFile<'a> {
             path: location(),
             reason,
         };
+        let Some(prefix) = bytes.first_chunk::<VERSION_PREFIX_BYTES>() else {
+            return Err(corrupt("truncated NSAV prefix"));
+        };
+        if &prefix[..4] != MAGIC {
+            return Err(corrupt("invalid NSAV magic"));
+        }
+        let format_version = u16::from_le_bytes([prefix[4], prefix[5]]);
+        if format_version != FORMAT_VERSION {
+            return Err(SaveError::UnsupportedFormatVersion(format_version));
+        }
         if !valid_size(bytes.len()) {
             return Err(corrupt("file size is outside the NSAV limits"));
         }
 
         let (header, payload) = bytes.split_at(HEADER_BYTES);
-        if &header[..4] != MAGIC {
-            return Err(corrupt("invalid NSAV magic"));
-        }
         let len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         if len as usize != payload.len() {
             return Err(corrupt("payload length does not match the header"));
         }
         if digest(&header[..PREFIX_BYTES], payload).as_bytes() != &header[PREFIX_BYTES..] {
             return Err(corrupt("BLAKE3 digest mismatch"));
-        }
-        let format_version = u16::from_le_bytes([header[4], header[5]]);
-        if format_version != FORMAT_VERSION {
-            return Err(SaveError::UnsupportedFormatVersion(format_version));
         }
         if header[8..12] != [0; 4] {
             return Err(corrupt("nonzero NSAV v2 flags"));

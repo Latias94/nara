@@ -21,7 +21,8 @@ use crate::save::{
 
 const CHANGE_NOTICE: &str = "nara.save.changed.v1";
 
-/// The storage selection for the installed browser save role.
+/// The storage kind for the installed browser save role. The backend resource reports
+/// write capability and the reason if its startup write probe failed.
 #[derive(Debug, Clone, Resource)]
 pub enum WebSaveStatus {
     IndexedDb,
@@ -52,7 +53,7 @@ pub enum WebSaveInstallError {
     Install(#[from] PluginError),
 }
 
-/// Probes save storage and installs the selected backend and its status as ECS resources.
+/// Probes IndexedDB and installs the backend and its status as ECS resources.
 /// Call from the browser main thread before running the app. For additional roles, open
 /// a `ResilientWebSaveBackend` explicitly and keep it in a game-owned resource.
 pub async fn install_web_save_backend(
@@ -60,19 +61,16 @@ pub async fn install_web_save_backend(
     project: DocumentId,
     role: &str,
 ) -> Result<WebSaveStatus, WebSaveInstallError> {
-    let backend = ResilientWebSaveBackend::open(project, role).await?;
-    let status = backend.status();
-    let world = app.world_mut()?;
-    world.insert_resource(backend);
-    world.insert_resource(status.clone());
-    Ok(status)
+    ResilientWebSaveBackend::open(project, role)
+        .await?
+        .install(app)
+        .map_err(WebSaveInstallError::from)
 }
 
 /// Browser save storage scoped to a stable project ID and role.
 ///
-/// Startup probes IndexedDB write access before giving the game a store. Clones share the
-/// selected backend for their lifetime. Later failures are returned to the caller so a new
-/// baseline or a retry uses the same storage. Use this resource on the browser main thread.
+/// Startup checks IndexedDB read and write access. Clones share the selected backend for
+/// their lifetime. Use this resource on the browser main thread.
 #[derive(Debug, Clone, Resource)]
 pub struct ResilientWebSaveBackend {
     selected: Arc<LockedBackend<IndexedDbSaveBackend>>,
@@ -80,24 +78,40 @@ pub struct ResilientWebSaveBackend {
 }
 
 impl ResilientWebSaveBackend {
-    /// Opens the given namespace and resolves its backend before any game data is written.
+    /// Opens IndexedDB for the given role. Permission and quota failures during the write
+    /// probe leave readable storage accessible and disable writes on the returned backend.
+    /// Retry a blocked open after the other connection closes. Reopen to refresh write access.
+    /// An incompatible database version or corrupt database metadata fails the open.
     pub async fn open(project: DocumentId, role: &str) -> Result<Self, SaveError> {
-        let backend = IndexedDbSaveBackend::new(project, role)?;
-        let selected = LockedBackend::from_probe(backend.probe().await.map(|()| backend));
-        let changes = if let Some(reason) = selected.fallback_reason() {
-            web_sys::console::warn_1(&JsValue::from_str(&format!(
-                "Nara save storage for {project}/{role} is session-only: {reason}"
-            )));
-            None
-        } else {
+        let backend = IndexedDbSaveBackend::new(project, role)?.probe().await?;
+        if backend.capabilities().writable {
             request_persistence();
-            ChangeChannel::open(&format!("nara.save.{project}:{role}"))
-                .map(|channel| Arc::new(SendWrapper::new(channel)))
-        };
+        }
+        let changes = ChangeChannel::open(&format!("nara.save.{project}:{role}"))
+            .map(|channel| Arc::new(SendWrapper::new(channel)));
         Ok(Self {
-            selected: Arc::new(selected),
+            selected: Arc::new(LockedBackend::IndexedDb(backend)),
             changes,
         })
+    }
+
+    /// Creates an empty, session-only store by explicit host choice. The host supplies the
+    /// reason, which is available through `fallback_reason`.
+    #[must_use]
+    pub fn memory_fallback(reason: SaveError) -> Self {
+        Self {
+            selected: Arc::new(LockedBackend::memory_fallback(reason)),
+            changes: None,
+        }
+    }
+
+    /// Installs this backend and its status as resources before the app runs.
+    pub fn install(self, app: &mut App) -> Result<WebSaveStatus, PluginError> {
+        let status = self.status();
+        let world = app.world_mut()?;
+        world.insert_resource(self);
+        world.insert_resource(status.clone());
+        Ok(status)
     }
 
     pub fn kind(&self) -> WebSaveBackendKind {
@@ -106,6 +120,14 @@ impl ResilientWebSaveBackend {
 
     pub fn fallback_reason(&self) -> Option<&SaveError> {
         self.selected.fallback_reason()
+    }
+
+    /// The typed cause when IndexedDB is readable but the startup probe could not write.
+    pub fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        match &*self.selected {
+            LockedBackend::IndexedDb(backend) => backend.write_unavailable_reason(),
+            LockedBackend::MemoryFallback { .. } => None,
+        }
     }
 
     pub fn status(&self) -> WebSaveStatus {

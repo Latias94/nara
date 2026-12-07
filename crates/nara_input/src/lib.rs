@@ -23,6 +23,7 @@ mod keys;
     )
 ))]
 mod native_gamepad;
+mod overrides;
 mod physical;
 mod plugin;
 mod relative;
@@ -33,7 +34,8 @@ mod state;
 mod trigger;
 
 pub use action_types::{
-    ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, InputBinding, MouseAxis,
+    ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, BindingId, InputBinding,
+    MouseAxis,
 };
 pub use actions::{ActionEdge, ActionSeat, ActionState};
 pub use active_device::{ActiveInputDevice, InputDeviceKind};
@@ -41,6 +43,7 @@ pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
 pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
 pub use buffer::ActionBuffer;
 pub use capture::{InputCapture, InputCaptureResult};
+pub use definition::ActionMapLimits as InputLimits;
 pub use definition::{
     ActionContextDefinition, ActionMapBindings, ActionMapBuilder, ActionMapCompileCost,
     ActionMapDefinition, ActionMapError, ActionMapLimitKind, ActionMapLimits, MAX_ACTION_BINDINGS,
@@ -68,6 +71,7 @@ pub use native_gamepad::{
     GAMEPAD_PLUGIN_ID, GamepadAssignmentError, GamepadDevice, GamepadDeviceToken, GamepadDevices,
     GamepadPlugin, GamepadRoute,
 };
+pub use overrides::{BindingOverride, RebindOverrideRecovery, RebindOverrides};
 pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};

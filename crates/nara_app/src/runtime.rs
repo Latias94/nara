@@ -27,11 +27,11 @@ pub use close::{
     RuntimeClosePendingParticipant, RuntimeClosePolicy, RuntimeCloseProgress,
     RuntimeWorldAccessError,
 };
+pub(crate) use fault::handle_execution_error;
 pub use fault::{
     RuntimeFault, RuntimeFaultDetail, RuntimeFaultDetailError, RuntimeFaultKind,
     RuntimeFaultReporter, RuntimeValidator,
 };
-pub(crate) use fault::{execute, handle_execution_error};
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -57,7 +57,6 @@ impl RuntimeGeneration {
 pub enum RuntimeState {
     Running,
     Paused,
-    Stepping,
     Faulted,
     Stopping,
     CloseIncomplete,
@@ -263,15 +262,39 @@ impl Debug for RuntimeInstance {
     }
 }
 
+/// Startup failed. If teardown could not complete, the caller can keep driving retirement.
+#[derive(Debug, Error)]
+pub enum RuntimeStartError {
+    #[error(transparent)]
+    Startup(#[from] AppRunError),
+    #[error("runtime startup failed and retirement did not complete: {startup}")]
+    Retirement {
+        #[source]
+        startup: AppRunError,
+        retirement: Box<RuntimeRetirement>,
+    },
+}
+
 impl RuntimeInstance {
     pub fn start(app: App) -> Result<Self, AppRunError> {
-        Self::start_with_close_policy(app, RuntimeClosePolicy::default())
+        Self::start_with_close_policy(app, RuntimeClosePolicy::default()).map_err(|error| {
+            match error {
+                RuntimeStartError::Startup(startup) => startup,
+                RuntimeStartError::Retirement {
+                    startup,
+                    retirement,
+                } => AppRunError::runner_teardown(
+                    startup,
+                    AppRunError::runner(retirement.to_string()),
+                ),
+            }
+        })
     }
 
     pub fn start_with_close_policy(
         mut app: App,
         policy: RuntimeClosePolicy,
-    ) -> Result<Self, AppRunError> {
+    ) -> Result<Self, RuntimeStartError> {
         app.close.policy = policy;
         let initial = app.start().and_then(|generation| {
             Ok((
@@ -283,11 +306,11 @@ impl RuntimeInstance {
             Ok(value) => value,
             Err(error) => {
                 return Err(match RuntimeRetirement::new(app, true).finish() {
-                    Ok(_) => error,
-                    Err(retirement) => AppRunError::runner_teardown(
-                        error,
-                        AppRunError::runner(retirement.to_string()),
-                    ),
+                    Ok(_) => RuntimeStartError::Startup(error),
+                    Err(retirement) => RuntimeStartError::Retirement {
+                        startup: error,
+                        retirement: Box::new(retirement),
+                    },
                 });
             }
         };
@@ -371,9 +394,7 @@ impl RuntimeInstance {
         operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
     ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
         let state = self.state();
-        if (!allow_retirement && !state.is_live())
-            || matches!(state, RuntimeState::Stepping | RuntimeState::Stopped)
-        {
+        if (!allow_retirement && !state.is_live()) || state == RuntimeState::Stopped {
             return Err(RuntimeScopeError::Unavailable { state });
         }
         let prior_fault = self.fault().is_some();
@@ -381,14 +402,13 @@ impl RuntimeInstance {
             if state.is_live() {
                 self.app.check_health()?;
             }
-            let output = execute(|| {
-                self.app.world.increment_change_tick();
-                self.app.world.check_change_ticks();
-                operation(&mut RuntimeDriverScope {
-                    world: &mut self.app.world,
-                    state,
-                })
-            })?;
+            let _scope = self.app.reporter.scope();
+            self.app.world.increment_change_tick();
+            self.app.world.check_change_ticks();
+            let output = operation(&mut RuntimeDriverScope {
+                world: &mut self.app.world,
+                state,
+            });
             let post_operation_fault = if state.is_live() {
                 self.app.check_health().err()
             } else if !prior_fault {
@@ -429,7 +449,7 @@ impl RuntimeInstance {
             return Err(RuntimeScheduleError::ControlPending);
         }
         let schedule = schedule.intern();
-        if crate::is_built_in_schedule(schedule) {
+        if crate::is_built_in_schedule(schedule) || self.app.is_state_schedule(schedule) {
             return Err(RuntimeScheduleError::BuiltIn { schedule });
         }
         if self.app.get_schedule(schedule).is_none() {
@@ -525,11 +545,18 @@ impl RuntimeInstance {
     }
 
     /// Settles elapsed time under the previous pause state when resuming a native session.
+    /// The outcome reports the settled frame's state. A successfully resumed instance is
+    /// ready to run the next frame even when this interval was paused.
     pub fn drive_elapsed(
         &mut self,
         delta: Duration,
     ) -> Result<RuntimeDriveOutcome, RuntimeDriveError> {
-        self.drive_interval(delta, self.state() == RuntimeState::Paused)
+        let was_paused = self
+            .app
+            .world
+            .get_resource::<RuntimeTimeSettings>()
+            .is_some_and(RuntimeTimeSettings::paused);
+        self.drive_interval(delta, was_paused)
     }
 
     fn drive_interval(
@@ -572,6 +599,7 @@ impl RuntimeInstance {
             return Err(RuntimeDriveError::Faulted { fault });
         }
 
+        let mut resumed = false;
         if let Some((ticket, control)) = self.pending.take() {
             match control {
                 RuntimeControl::Stop | RuntimeControl::RetryClose => {
@@ -589,11 +617,7 @@ impl RuntimeInstance {
                         .map(|mut settings| settings.set_paused(paused))
                         .map_err(AppRunError::from);
                     self.finish_control(ticket, result)?;
-                    self.state = if paused {
-                        RuntimeState::Paused
-                    } else {
-                        RuntimeState::Running
-                    };
+                    resumed = !paused;
                 }
                 RuntimeControl::StepFixedTick => {
                     let result = time::get::<FixedTime>(&self.app.world)
@@ -609,15 +633,24 @@ impl RuntimeInstance {
             }
         }
 
-        let frame = match self.state {
+        match self.state {
             RuntimeState::Running | RuntimeState::Paused => {
-                let result = self.app.run_frame(
-                    delta,
-                    paused_interval || self.state == RuntimeState::Paused,
-                    None,
-                );
+                let result = self.app.run_frame(delta, paused_interval, None);
                 let frame = result.map_err(|error| self.drive_error(error))?;
-                Some((RuntimeFrameKind::FullFrame, frame))
+                let state = if frame.status.simulation_paused {
+                    RuntimeState::Paused
+                } else {
+                    RuntimeState::Running
+                };
+                self.state = if resumed {
+                    RuntimeState::Running
+                } else {
+                    state
+                };
+                return Ok(RuntimeDriveOutcome {
+                    state,
+                    frame: Some((RuntimeFrameKind::FullFrame, frame)),
+                });
             }
             RuntimeState::Stopping => {
                 self.app.drive_close();
@@ -629,13 +662,12 @@ impl RuntimeInstance {
                     RuntimeCandidateRetirementState::Retired => RuntimeState::Stopped,
                 };
                 self.finish_close_control();
-                None
             }
-            _ => None,
-        };
+            _ => {}
+        }
         Ok(RuntimeDriveOutcome {
             state: self.state,
-            frame,
+            frame: None,
         })
     }
 

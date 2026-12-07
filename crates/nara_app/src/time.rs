@@ -535,7 +535,7 @@ pub struct RuntimeFrameStatus {
 pub(crate) struct FrameTime {
     real: RealTime,
     virtual_time: VirtualTime,
-    pub(crate) fixed: FixedTime,
+    fixed: FixedTime,
     pub(crate) steps: u32,
     pub(crate) paused: bool,
     clamped: bool,
@@ -547,20 +547,19 @@ impl FrameTime {
         world: &World,
         real_delta: Duration,
         paused: bool,
-        exact_step: Option<Duration>,
+        exact: Option<(Duration, NonZeroU32)>,
     ) -> Result<Self, TimeFrameError> {
         let settings = get::<RuntimeTimeSettings>(world)?;
-        let real = get::<RealTime>(world)?.advance(real_delta)?;
         let mut fixed = *get::<FixedTime>(world)?;
         let clamped = real_delta.min(settings.max_delta);
-        let (virtual_delta, steps) = if let Some(step) = exact_step {
+        let (virtual_delta, steps) = if let Some((step, count)) = exact {
             if step.is_zero() {
                 return Err(FixedTimeError::ZeroStep.into());
             }
-            fixed.check_advance(step, 1)?;
+            let steps = count.get();
+            fixed.check_advance(step, steps)?;
             fixed.reset_frame();
-            fixed.advance_tick(step);
-            (step, 1)
+            (step * steps, steps)
         } else if paused || settings.paused {
             (Duration::ZERO, fixed.start_frame(Duration::ZERO, false)?)
         } else {
@@ -574,6 +573,12 @@ impl FrameTime {
             fixed.scaled_remainder = remainder;
             (delta, fixed.start_frame(delta, settings.time_scale > 0.0)?)
         };
+        let real_delta = if exact.is_some() && steps > 1 {
+            virtual_delta
+        } else {
+            real_delta
+        };
+        let real = get::<RealTime>(world)?.advance(real_delta)?;
         let virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
         get::<RenderTime>(world)?;
         get::<RuntimeFrameStatus>(world)?;
@@ -583,9 +588,9 @@ impl FrameTime {
             virtual_time,
             fixed,
             steps,
-            clamped: exact_step.is_none() && clamped != real_delta,
-            paused: exact_step.is_none() && (paused || settings.paused),
-            exact_step,
+            clamped: exact.is_none() && clamped != real_delta,
+            paused: exact.is_none() && (paused || settings.paused),
+            exact_step: exact.map(|(step, _)| step),
         })
     }
 
@@ -601,10 +606,36 @@ impl FrameTime {
         }
     }
 
+    pub(crate) fn advance_fixed(&mut self, world: &mut World) -> Result<(), TimeFrameError> {
+        if let Some(step) = self.exact_step {
+            self.fixed.advance_tick(step);
+        } else {
+            self.fixed.consume_tick();
+        }
+        *get_mut::<FixedTime>(world)? = self.fixed;
+        Ok(())
+    }
+
     pub(crate) fn settle(
         &mut self,
         world: &mut World,
     ) -> Result<RuntimeFrameStatus, TimeFrameError> {
+        if let Some(step) = self.exact_step {
+            let skipped = self.steps - self.fixed.steps_this_frame();
+            if skipped > 0 {
+                let skipped_real = if self.steps == 1 {
+                    self.real.delta
+                } else {
+                    step * skipped
+                };
+                self.real.delta -= skipped_real;
+                self.real.elapsed -= skipped_real;
+                self.virtual_time.delta -= step * skipped;
+                self.virtual_time.elapsed -= step * skipped;
+                *get_mut::<RealTime>(world)? = self.real;
+                *get_mut::<VirtualTime>(world)? = self.virtual_time;
+            }
+        }
         self.fixed.finish_frame(self.exact_step.is_some());
         *get_mut::<FixedTime>(world)? = self.fixed;
         if self.exact_step.is_none() {

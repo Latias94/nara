@@ -127,21 +127,9 @@ impl WinitApp {
             window,
             entity,
             deferred_fullscreen,
+            platform_window.scale_factor(),
         ));
         let resize_sync = WindowResizeSync::new(window);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let focused = platform_window.has_focus();
-            self.window_input_state(window_id)
-                .lifecycle
-                .set_focused(focused);
-            if self.input_installed() {
-                self.submit_input(
-                    window_id,
-                    InputEdgeKind::Window(InputWindowEvent::Focused(focused)),
-                )?;
-            }
-        }
         self.with_driver_scope(|scope| {
             scope.with_world_mut(|world| world.insert_resource(resize_sync));
             push_window_driver_event(scope, WindowEvent::Created { window_id })
@@ -150,10 +138,13 @@ impl WinitApp {
         #[cfg(target_arch = "wasm32")]
         self.attach_web_input(window_id, &platform_window)?;
         #[cfg(not(target_arch = "wasm32"))]
-        self.handle_mapped_window_event(
-            window_id,
-            WinitWindowEvent::Resized(platform_window.inner_size()),
-        )?;
+        {
+            self.apply_focus_driver_event(window_id, platform_window.has_focus())?;
+            self.handle_mapped_window_event(
+                window_id,
+                WinitWindowEvent::Resized(platform_window.inner_size()),
+            )?;
+        }
 
         self.sync_window_controls()
     }
@@ -383,9 +374,18 @@ impl WinitApp {
             .map_or(resolution, |window| {
                 resolution.with_safe_area_insets(window.resolution.safe_area_insets)
             });
+        self.publish_window_resize(window_id, resolution)?;
+        Ok(resolution)
+    }
+
+    pub(super) fn publish_window_resize(
+        &mut self,
+        window_id: WindowId,
+        resolution: WindowResolution,
+    ) -> Result<(), AppRunError> {
         let logical_size = nara_core::Vec2::new(
-            size.width as f32 / scale_factor as f32,
-            size.height as f32 / scale_factor as f32,
+            resolution.physical_width as f32 / resolution.scale_factor as f32,
+            resolution.physical_height as f32 / resolution.scale_factor as f32,
         );
         let previous = self.backend_windows.surface_lifecycle(window_id);
         self.with_driver_scope(|scope| {
@@ -410,7 +410,7 @@ impl WinitApp {
                 InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
             )?;
         }
-        Ok(resolution)
+        Ok(())
     }
 
     fn publish_file_drop(&mut self, event: FileDropEvent) -> Result<(), AppRunError> {

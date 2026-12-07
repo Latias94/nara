@@ -229,6 +229,8 @@ fn bounded_polls_keep_the_original_hidden_paused_window_until_reveal_and_close()
         let window = app.platform_windows.get(&WindowId::PRIMARY).unwrap();
         assert_eq!(window.is_visible(), Some(false));
         assert!(!window.has_focus());
+        assert!(!app.is_window_focused(WindowId::PRIMARY));
+        assert!(!configured_primary_window(&app.runtime).unwrap().focused);
         window.id()
     };
     for _ in 0..3 {

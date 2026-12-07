@@ -17,7 +17,7 @@ fn window_with_grab_request() -> (WinitApp, Entity) {
     .unwrap();
     let runtime = RuntimeInstance::start(app).unwrap();
     let (entity, window) = configured_window_target(&runtime).unwrap();
-    let controls = NativeWindowControls::new(window, entity, None);
+    let controls = NativeWindowControls::new(window, entity, None, 1.0);
     let mut app = WinitApp::new(
         runtime,
         Box::new(NoPresentationDriver),
@@ -121,10 +121,10 @@ fn fresh_pointer_lock_requests_wait_for_the_pending_unlock() {
     let old = lock.request(false).unwrap();
     assert_eq!(lock.lock_changed(true, None), (None, false));
     lock.release();
-    assert!(lock.begin_unlock(true));
+    assert!(lock.begin_unlock(true, None));
     lock.unlock_failed();
-    assert!(lock.begin_unlock(true));
-    assert!(!lock.begin_unlock(true));
+    assert!(lock.begin_unlock(true, None));
+    assert!(!lock.begin_unlock(true, None));
 
     assert_eq!(lock.request(true), None);
     assert_eq!(lock.request(false), None);
@@ -136,7 +136,7 @@ fn fresh_pointer_lock_requests_wait_for_the_pending_unlock() {
     assert_eq!(lock.lock_changed(true, None), (None, false));
 
     lock.release();
-    assert!(lock.begin_unlock(true));
+    assert!(lock.begin_unlock(true, None));
     assert_eq!(lock.request(true), None);
     lock.release();
     assert_eq!(lock.lock_changed(false, None), (None, false));

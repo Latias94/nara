@@ -75,7 +75,7 @@ impl WindowResizeSync {
             window.resolution.with_scale_factor(resolution.scale_factor)
         } else {
             self.published_extent = resolution.physical_extent();
-            resolution
+            resolution.with_safe_area_insets(window.resolution.safe_area_insets)
         }
     }
 }
