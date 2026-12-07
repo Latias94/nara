@@ -3,7 +3,10 @@
 #[cfg(any(unix, windows))]
 mod cache;
 
-pub use crate::image::{ImageImportError, ImageImportFilter, ImageImportSettings};
+pub use crate::image::{
+    ImageContainerCompression, ImageImportCompression, ImageImportError, ImageImportFilter,
+    ImageImportSettings,
+};
 #[cfg(any(unix, windows))]
 pub use crate::importer::project_dependencies::{
     ContentFingerprint, DependencyFingerprint, DependencyManifest,
@@ -14,12 +17,13 @@ pub use cache::{
 };
 
 use crate::{
-    AssetMeta, IMAGE_IMPORTER, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    image::{MAX_PNG_BYTES, decode_png_source},
+    AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
+    ImporterRegistry, NpakEntryKind, ProductCompression,
+    image::{MAX_PNG_BYTES, NimgEncodeOptions, decode_png_with_settings},
 };
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
-pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.png-rgba8.v1";
+pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v2";
 
 const PNG_EXTENSIONS: &[&str] = &["png"];
 const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
@@ -58,17 +62,24 @@ pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), Imp
                 ));
             }
             let cooked = cook_png(bytes, context.meta()).map_err(ImportError::adapter)?;
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
+            let primary = ImportedProduct::new(
+                AssetProductRef::primary(context.source_id()),
                 NpakEntryKind::Image,
                 cooked,
                 Vec::new(),
-            ))
+            );
+            // NIMG already chooses compression per mip. Preserve direct access within NPAK.
+            ImportedBundle::new(primary.with_compression(ProductCompression::None), Vec::new())
         },
     )
 }
 
 /// Decodes source PNG bytes and encodes base pixels and any generated mips as NIMG.
 pub fn cook_png(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {
-    Ok(decode_png_source(source, meta)?.encode_cooked()?)
+    let settings = ImageImportSettings::from_meta(meta)?;
+    let image = decode_png_with_settings(source, settings)?;
+    Ok(image.encode_cooked_with(NimgEncodeOptions {
+        compression: settings.container_compression.into(),
+        ..NimgEncodeOptions::default()
+    })?)
 }
