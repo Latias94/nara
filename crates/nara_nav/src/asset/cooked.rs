@@ -1,193 +1,303 @@
-use nara_core::Vec3;
+use nara_core::{Vec2, Vec3};
 
-use super::{MAX_ROWS, NavMeshAsset, NavMeshError, validate_counts};
-use crate::query::{AREA_COUNT, DEFAULT_AREA_COSTS, LinkDeclaration, NavAreaId, OffMeshLink3d};
+use super::{MAX_ROWS, NavMesh2dAsset, NavMeshAsset, NavMeshError, OffMeshLink2d, validate_counts};
+use crate::query::{AREA_COUNT, LinkDeclaration, NavAreaId, OffMeshLink3d};
 
 const MAGIC: &[u8; 4] = b"NNAV";
-const GEOMETRY_VERSION: u32 = 1;
-const ANNOTATED_VERSION: u32 = 2;
+const VERSION: u32 = 1;
+const DIMENSION_2D: u32 = 2;
 const DIMENSION_3D: u32 = 3;
-const HEADER_BYTES: usize = 16;
-const ANNOTATED_HEADER_BYTES: usize = 8;
-const ROW_BYTES: usize = 12;
+const HEADER_BYTES: usize = 24;
+const TRIANGLE_BYTES: usize = 12;
 const COST_BYTES: usize = AREA_COUNT * 4;
-const LINK_BYTES: usize = 44;
+
+const fn link_bytes(axes: usize) -> usize {
+    4 * (2 * axes + 5)
+}
 
 impl NavMeshAsset {
-    /// Encodes NNAV in little endian. Geometry-only assets use v1. V2 adds a dimension and a
-    /// link count to the header, followed by the same XYZ f32 vertices and u32 triangle indices.
-    /// V2 then stores one u8 area per triangle, 64 f32 area costs, and links in declaration order.
-    /// Each link stores eight f32 values (XYZ start, XYZ end, cost multiplier and snap distance)
-    /// and three u32 values (tag, area and direction, with 0 for forward and 1 for both ways).
+    /// Encodes a 3D product in little-endian NNAV v1.
+    ///
+    /// The header is `NNAV` followed by five u32 values (version, dimension, vertex count,
+    /// triangle count, link count). The payload is XYZ f32 vertices, u32 index triples, a u8
+    /// area per triangle, 64 f32 area costs, and links in declaration order. A link stores its
+    /// two vertices, f32 cost multiplier and snap distance, then u32 tag, area, and direction
+    /// (0 for forward or 1 for both ways).
     #[must_use]
     pub fn encode_cooked(&self) -> Vec<u8> {
-        let annotated = !self.links.is_empty()
-            || self.area_costs != DEFAULT_AREA_COSTS
-            || self.triangle_areas.iter().any(|area| area.0 != 0);
-        let version = if annotated {
-            ANNOTATED_VERSION
-        } else {
-            GEOMETRY_VERSION
-        };
-        let mut size = HEADER_BYTES + ROW_BYTES * (self.vertices.len() + self.triangles.len());
-        if annotated {
-            size += ANNOTATED_HEADER_BYTES + self.triangles.len() + COST_BYTES;
-            size += LINK_BYTES * self.links.len();
-        }
-        let mut bytes = Vec::with_capacity(size);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&version.to_le_bytes());
-        bytes.extend_from_slice(&(self.vertices.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&(self.triangles.len() as u32).to_le_bytes());
-        if annotated {
-            bytes.extend_from_slice(&DIMENSION_3D.to_le_bytes());
-            bytes.extend_from_slice(&(self.links.len() as u32).to_le_bytes());
-        }
-        for vertex in self.vertices.iter() {
-            for coordinate in vertex.to_array() {
-                bytes.extend_from_slice(&coordinate.to_le_bytes());
-            }
-        }
-        for triangle in self.triangles.iter() {
-            for index in triangle {
-                bytes.extend_from_slice(&index.to_le_bytes());
-            }
-        }
-        if annotated {
-            bytes.extend(self.triangle_areas.iter().map(|area| area.0));
-            for cost in self.area_costs {
-                bytes.extend_from_slice(&cost.to_le_bytes());
-            }
-            for link in &*self.links {
-                encode_link(&mut bytes, link.declaration);
-            }
-        }
-        bytes
+        encode(
+            self.vertices.iter().map(|vertex| vertex.to_array()),
+            &self.triangles,
+            &self.triangle_areas,
+            &self.area_costs,
+            self.links.iter().map(|entry| {
+                let LinkDeclaration {
+                    link,
+                    max_snap_distance,
+                } = entry.declaration;
+                LinkRow {
+                    start: link.start.to_array(),
+                    end: link.end.to_array(),
+                    cost_multiplier: link.cost_multiplier,
+                    max_snap_distance,
+                    tag: link.tag,
+                    area: link.area,
+                    bidirectional: link.bidirectional,
+                }
+            }),
+        )
     }
 
-    /// Decodes one complete NNAV v1 or v2 3D product. Validates lengths before allocation and
-    /// validates topology, area costs and links before returning a resident asset.
+    /// Validates and decodes one complete 3D NNAV v1 product.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, NavMeshError> {
-        let (header, payload) = bytes
-            .split_at_checked(HEADER_BYTES)
-            .ok_or(NavMeshError::InvalidCooked)?;
-        if &header[..4] != MAGIC {
-            return Err(NavMeshError::InvalidCooked);
-        }
-        let (words, _) = header[4..].as_chunks::<4>();
-        let [version, vertices, triangles] = [words[0], words[1], words[2]].map(u32::from_le_bytes);
-        if !matches!(version, GEOMETRY_VERSION | ANNOTATED_VERSION) {
-            return Err(NavMeshError::UnsupportedVersion(version));
-        }
-        let (vertices, triangles) = (vertices as usize, triangles as usize);
-        validate_counts(vertices, triangles)?;
-        let geometry_size = (vertices + triangles) * ROW_BYTES;
-        if version == ANNOTATED_VERSION {
-            return decode_annotated(payload, vertices, triangles, geometry_size);
-        }
-        if payload.len() != geometry_size {
-            return Err(NavMeshError::InvalidCooked);
-        }
-        decode_geometry(payload, vertices)
+        let rows = CookedRows::<3>::decode(bytes, DIMENSION_3D)?;
+        let mesh = Self::new(
+            rows.vertices().map(Vec3::from_array).collect(),
+            rows.triangles().collect(),
+        )?;
+        let links = rows
+            .links()
+            .map(|row| {
+                row.map(|row| LinkDeclaration {
+                    link: OffMeshLink3d {
+                        start: Vec3::from_array(row.start),
+                        end: Vec3::from_array(row.end),
+                        cost_multiplier: row.cost_multiplier,
+                        tag: row.tag,
+                        area: row.area,
+                        bidirectional: row.bidirectional,
+                    },
+                    max_snap_distance: row.max_snap_distance,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        mesh.with_navigation(rows.areas(), rows.costs, links)
     }
 }
 
-fn decode_geometry(payload: &[u8], vertices: usize) -> Result<NavMeshAsset, NavMeshError> {
-    let (rows, _) = payload.as_chunks::<4>();
-    let (vertices, triangles) = rows.split_at(vertices * 3);
-    let (vertices, _) = vertices.as_chunks::<3>();
-    let (triangles, _) = triangles.as_chunks::<3>();
-    NavMeshAsset::new(
-        vertices
-            .iter()
-            .map(|row| Vec3::from_array(row.map(f32::from_le_bytes)))
-            .collect(),
-        triangles
-            .iter()
-            .map(|row| row.map(u32::from_le_bytes))
-            .collect(),
-    )
+impl NavMesh2dAsset {
+    /// Encodes an XY product in NNAV v1, using the same layout as
+    /// [`NavMeshAsset::encode_cooked`] with two f32 coordinates per vertex and link endpoint.
+    #[must_use]
+    pub fn encode_cooked(&self) -> Vec<u8> {
+        encode(
+            self.vertices.iter().map(|vertex| vertex.to_array()),
+            &self.triangles,
+            &self.triangle_areas,
+            &self.area_costs,
+            self.off_mesh_links().map(|link| LinkRow {
+                start: link.start.to_array(),
+                end: link.end.to_array(),
+                cost_multiplier: link.cost_multiplier,
+                max_snap_distance: link.max_snap_distance,
+                tag: link.tag,
+                area: link.area,
+                bidirectional: link.bidirectional,
+            }),
+        )
+    }
+
+    /// Validates and decodes one complete 2D NNAV v1 product.
+    pub fn from_cooked(bytes: &[u8]) -> Result<Self, NavMeshError> {
+        let rows = CookedRows::<2>::decode(bytes, DIMENSION_2D)?;
+        let mesh = Self::new(
+            rows.vertices().map(Vec2::from_array).collect(),
+            rows.triangles().collect(),
+        )?;
+        let links = rows
+            .links()
+            .map(|row| {
+                row.map(|row| OffMeshLink2d {
+                    start: Vec2::from_array(row.start),
+                    end: Vec2::from_array(row.end),
+                    cost_multiplier: row.cost_multiplier,
+                    max_snap_distance: row.max_snap_distance,
+                    tag: row.tag,
+                    area: row.area,
+                    bidirectional: row.bidirectional,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        mesh.with_navigation(rows.areas(), rows.costs, links)
+    }
 }
 
-fn decode_annotated(
-    payload: &[u8],
-    vertices: usize,
-    triangles: usize,
-    geometry_size: usize,
-) -> Result<NavMeshAsset, NavMeshError> {
-    let (extra, payload) = payload
-        .split_at_checked(ANNOTATED_HEADER_BYTES)
-        .ok_or(NavMeshError::InvalidCooked)?;
-    let (words, _) = extra.as_chunks::<4>();
-    if u32::from_le_bytes(words[0]) != DIMENSION_3D {
-        return Err(NavMeshError::InvalidCooked);
+fn encode<const AXES: usize>(
+    vertices: impl ExactSizeIterator<Item = [f32; AXES]>,
+    triangles: &[[u32; 3]],
+    areas: &[NavAreaId],
+    costs: &[f32; AREA_COUNT],
+    links: impl ExactSizeIterator<Item = LinkRow<AXES>>,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(
+        HEADER_BYTES
+            + 4 * AXES * vertices.len()
+            + (TRIANGLE_BYTES + 1) * triangles.len()
+            + COST_BYTES
+            + link_bytes(AXES) * links.len(),
+    );
+    bytes.extend_from_slice(MAGIC);
+    for value in [
+        VERSION,
+        AXES as u32,
+        vertices.len() as u32,
+        triangles.len() as u32,
+        links.len() as u32,
+    ] {
+        bytes.extend_from_slice(&value.to_le_bytes());
     }
-    let link_count = u32::from_le_bytes(words[1]) as usize;
-    if link_count > MAX_ROWS {
-        return Err(NavMeshError::TooManyLinks);
-    }
-    if payload.len() != geometry_size + triangles + COST_BYTES + LINK_BYTES * link_count {
-        return Err(NavMeshError::InvalidCooked);
-    }
-    let (geometry, metadata) = payload.split_at(geometry_size);
-    let (areas, metadata) = metadata.split_at(triangles);
-    let (costs, links) = metadata.split_at(COST_BYTES);
-    let (costs, _) = costs.as_chunks::<4>();
-    let area_costs = std::array::from_fn(|area| f32::from_le_bytes(costs[area]));
-    let (links, _) = links.as_chunks::<LINK_BYTES>();
-    let links = links.iter().map(decode_link).collect::<Result<_, _>>()?;
-    decode_geometry(geometry, vertices)?.with_navigation(
-        areas.iter().copied().map(NavAreaId).collect(),
-        area_costs,
-        links,
-    )
-}
-
-fn encode_link(bytes: &mut Vec<u8>, declaration: LinkDeclaration) {
-    let LinkDeclaration {
-        link,
-        max_snap_distance,
-    } = declaration;
-    for coordinate in link.start.to_array().into_iter().chain(link.end.to_array()) {
+    for coordinate in vertices.flatten() {
         bytes.extend_from_slice(&coordinate.to_le_bytes());
     }
-    bytes.extend_from_slice(&link.cost_multiplier.to_le_bytes());
-    bytes.extend_from_slice(&max_snap_distance.to_le_bytes());
-    bytes.extend_from_slice(&link.tag.to_le_bytes());
-    bytes.extend_from_slice(&u32::from(link.area.0).to_le_bytes());
-    bytes.extend_from_slice(&u32::from(link.bidirectional).to_le_bytes());
+    for index in triangles.iter().flatten() {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes.extend(areas.iter().map(|area| area.0));
+    for cost in costs {
+        bytes.extend_from_slice(&cost.to_le_bytes());
+    }
+    for link in links {
+        link.encode(&mut bytes);
+    }
+    bytes
 }
 
-fn decode_link(bytes: &[u8; LINK_BYTES]) -> Result<LinkDeclaration, NavMeshError> {
-    let (words, _) = bytes.as_chunks::<4>();
-    let position = |offset| {
-        Vec3::from_array(std::array::from_fn(|axis| {
-            f32::from_le_bytes(words[offset + axis])
-        }))
-    };
-    let area =
-        u8::try_from(u32::from_le_bytes(words[9])).map_err(|_| NavMeshError::InvalidCooked)?;
-    let bidirectional = match u32::from_le_bytes(words[10]) {
-        0 => false,
-        1 => true,
-        _ => return Err(NavMeshError::InvalidCooked),
-    };
-    Ok(LinkDeclaration {
-        link: OffMeshLink3d {
+struct CookedRows<'a, const AXES: usize> {
+    vertex_words: &'a [[[u8; 4]; AXES]],
+    triangle_words: &'a [[[u8; 4]; 3]],
+    area_bytes: &'a [u8],
+    costs: [f32; AREA_COUNT],
+    link_bytes: &'a [u8],
+}
+
+impl<'a, const AXES: usize> CookedRows<'a, AXES> {
+    fn decode(bytes: &'a [u8], expected: u32) -> Result<Self, NavMeshError> {
+        let bytes = bytes
+            .strip_prefix(MAGIC)
+            .ok_or(NavMeshError::InvalidCooked)?;
+        let (version, bytes) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(NavMeshError::InvalidCooked)?;
+        let version = u32::from_le_bytes(*version);
+        if version != VERSION {
+            return Err(NavMeshError::UnsupportedVersion(version));
+        }
+        let (header, payload) = bytes
+            .split_first_chunk::<16>()
+            .ok_or(NavMeshError::InvalidCooked)?;
+        let (words, _) = header.as_chunks::<4>();
+        let [actual, vertices, triangles, links] =
+            std::array::from_fn(|i| u32::from_le_bytes(words[i]));
+        if actual != expected {
+            return Err(NavMeshError::DimensionMismatch { expected, actual });
+        }
+        let (vertices, triangles, links) = (vertices as usize, triangles as usize, links as usize);
+        validate_counts(vertices, triangles)?;
+        if links > MAX_ROWS {
+            return Err(NavMeshError::TooManyLinks);
+        }
+        let vertex_len = vertices * 4 * AXES;
+        let triangle_len = triangles * TRIANGLE_BYTES;
+        if payload.len()
+            != vertex_len + triangle_len + triangles + COST_BYTES + links * link_bytes(AXES)
+        {
+            return Err(NavMeshError::InvalidCooked);
+        }
+        let (vertex_bytes, payload) = payload.split_at(vertex_len);
+        let (triangle_bytes, payload) = payload.split_at(triangle_len);
+        let (area_bytes, payload) = payload.split_at(triangles);
+        let (cost_bytes, link_bytes) = payload.split_at(COST_BYTES);
+        Ok(Self {
+            vertex_words: vertex_bytes.as_chunks::<4>().0.as_chunks::<AXES>().0,
+            triangle_words: triangle_bytes.as_chunks::<4>().0.as_chunks::<3>().0,
+            area_bytes,
+            costs: std::array::from_fn(|area| {
+                f32::from_le_bytes(cost_bytes.as_chunks::<4>().0[area])
+            }),
+            link_bytes,
+        })
+    }
+
+    fn vertices(&self) -> impl Iterator<Item = [f32; AXES]> + '_ {
+        self.vertex_words
+            .iter()
+            .map(|words| words.map(f32::from_le_bytes))
+    }
+
+    fn triangles(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
+        self.triangle_words
+            .iter()
+            .map(|words| words.map(u32::from_le_bytes))
+    }
+
+    fn areas(&self) -> Vec<NavAreaId> {
+        self.area_bytes.iter().copied().map(NavAreaId).collect()
+    }
+
+    fn links(&self) -> impl Iterator<Item = Result<LinkRow<AXES>, NavMeshError>> + '_ {
+        self.link_bytes
+            .chunks_exact(link_bytes(AXES))
+            .map(LinkRow::decode)
+    }
+}
+
+struct LinkRow<const AXES: usize> {
+    start: [f32; AXES],
+    end: [f32; AXES],
+    cost_multiplier: f32,
+    max_snap_distance: f32,
+    tag: u32,
+    area: NavAreaId,
+    bidirectional: bool,
+}
+
+impl<const AXES: usize> LinkRow<AXES> {
+    fn encode(self, bytes: &mut Vec<u8>) {
+        for float in self
+            .start
+            .into_iter()
+            .chain(self.end)
+            .chain([self.cost_multiplier, self.max_snap_distance])
+        {
+            bytes.extend_from_slice(&float.to_le_bytes());
+        }
+        for word in [
+            self.tag,
+            u32::from(self.area.0),
+            u32::from(self.bidirectional),
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, NavMeshError> {
+        let (words, _) = bytes.as_chunks::<4>();
+        let position =
+            |offset| std::array::from_fn(|axis| f32::from_le_bytes(words[offset + axis]));
+        let meta = 2 * AXES;
+        let area = u8::try_from(u32::from_le_bytes(words[meta + 3]))
+            .map_err(|_| NavMeshError::InvalidCooked)?;
+        let bidirectional = match u32::from_le_bytes(words[meta + 4]) {
+            0 => false,
+            1 => true,
+            _ => return Err(NavMeshError::InvalidCooked),
+        };
+        Ok(Self {
             start: position(0),
-            end: position(3),
-            cost_multiplier: f32::from_le_bytes(words[6]),
-            tag: u32::from_le_bytes(words[8]),
+            end: position(AXES),
+            cost_multiplier: f32::from_le_bytes(words[meta]),
+            max_snap_distance: f32::from_le_bytes(words[meta + 1]),
+            tag: u32::from_le_bytes(words[meta + 2]),
             area: NavAreaId(area),
             bidirectional,
-        },
-        max_snap_distance: f32::from_le_bytes(words[7]),
-    })
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::DEFAULT_AREA_COSTS;
 
     #[test]
     fn signed_zero_has_one_encoding_and_subnormal_xz_area_is_rejected() {
@@ -205,12 +315,14 @@ mod tests {
     }
 
     #[test]
-    fn v1_geometry_still_loads_and_cooks_byte_for_byte() {
+    fn v1_stores_the_dimension_and_default_annotations() {
         let mut wire = Vec::from(*b"NNAV");
         for word in [
             1,
             3,
+            3,
             1,
+            0,
             0,
             0,
             0,
@@ -226,6 +338,10 @@ mod tests {
         ] {
             wire.extend_from_slice(&word.to_le_bytes());
         }
+        wire.push(0);
+        for cost in DEFAULT_AREA_COSTS {
+            wire.extend_from_slice(&cost.to_le_bytes());
+        }
         let mesh = NavMeshAsset::from_cooked(&wire).unwrap();
         assert_eq!(mesh.triangle_areas(), &[NavAreaId(0)]);
         assert_eq!(mesh.area_cost(NavAreaId(0)), Some(1.0));
@@ -235,7 +351,7 @@ mod tests {
             NavMeshAsset::from_cooked(&wire[..wire.len() - 1]),
             Err(NavMeshError::InvalidCooked)
         ));
-        wire[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        wire[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             NavMeshAsset::from_cooked(&wire),
             Err(NavMeshError::InvalidCount)
@@ -251,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_roundtrips_annotations_and_rejects_malformed_values() {
+    fn v1_roundtrips_annotations_and_rejects_malformed_values() {
         let mut costs = DEFAULT_AREA_COSTS;
         costs[3] = 2.5;
         let mesh = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]])
@@ -273,7 +389,13 @@ mod tests {
             )
             .unwrap();
         let wire = mesh.encode_cooked();
-        assert_eq!(&wire[4..8], &2_u32.to_le_bytes());
+        assert_eq!(&wire[4..8], &1_u32.to_le_bytes());
+        let mut unsupported = wire.clone();
+        unsupported[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            NavMeshAsset::from_cooked(&unsupported),
+            Err(NavMeshError::UnsupportedVersion(2))
+        ));
         assert_eq!(NavMeshAsset::from_cooked(&wire).unwrap(), mesh);
         assert_eq!(
             NavMeshAsset::from_cooked(&wire).unwrap().encode_cooked(),
@@ -285,7 +407,7 @@ mod tests {
         ));
 
         let mut invalid = wire.clone();
-        let area = HEADER_BYTES + ANNOTATED_HEADER_BYTES + ROW_BYTES * 4;
+        let area = HEADER_BYTES + TRIANGLE_BYTES * 4;
         invalid[area] = 64;
         assert!(matches!(
             NavMeshAsset::from_cooked(&invalid),
@@ -299,7 +421,7 @@ mod tests {
             Err(NavMeshError::InvalidAreaCost(NavAreaId(3)))
         ));
         let mut invalid = wire;
-        let snap_distance = invalid.len() - LINK_BYTES + 7 * 4;
+        let snap_distance = invalid.len() - link_bytes(3) + 7 * 4;
         invalid[snap_distance..snap_distance + 4].copy_from_slice(&0.0_f32.to_le_bytes());
         assert!(matches!(
             NavMeshAsset::from_cooked(&invalid),

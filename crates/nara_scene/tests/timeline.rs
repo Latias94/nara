@@ -1,0 +1,742 @@
+#![cfg(any(feature = "authoring", feature = "cooked"))]
+
+use nara_scene::timeline::*;
+
+#[cfg(any(feature = "cook", feature = "runtime"))]
+const CLIP: &str = "4c561f2c-c183-4fb3-9bb3-adc00d426e8a";
+
+#[cfg(feature = "authoring")]
+#[test]
+fn ron_rejects_unknown_fields_and_checks_the_version_and_order() {
+    let valid = r#"(version: 1, duration: 1.0, tracks: [
+        Property(target: SelfEntity, component_type: "nara.Transform2d", field_path: "z",
+                 keyframes: [(time_secs: 0.0, value: F32(1.0))]),
+        Signal(name: "track", markers: [(time_secs: 0.0, name: "start")]),
+    ])"#;
+    let asset = TimelineSource::from_ron(valid).unwrap().compile().unwrap();
+    assert_eq!(asset.duration(), 1.0);
+    assert_eq!(asset.tracks().len(), 2);
+    for invalid in [
+        valid.replace("duration: 1.0", "duration: 1.0, unknown: true"),
+        valid.replace("target: SelfEntity", "target: SelfEntity, unknown: true"),
+        valid.replace("name: \"start\"", "name: \"start\", unknown: true"),
+    ] {
+        assert!(matches!(
+            TimelineSource::from_ron(&invalid),
+            Err(TimelineSourceError::Ron(_))
+        ));
+    }
+    assert!(matches!(
+        TimelineSource::from_ron(&valid.replace("version: 1", "version: 2")),
+        Err(TimelineSourceError::UnsupportedVersion(2))
+    ));
+    let unsorted = valid.replace(
+        "(time_secs: 0.0, name: \"start\")",
+        "(time_secs: 1.0, name: \"end\"), (time_secs: 0.0, name: \"start\")",
+    );
+    assert!(matches!(
+        TimelineSource::from_ron(&unsorted).unwrap().compile(),
+        Err(TimelineSourceError::Timeline(TimelineError::InvalidTrack(
+            1,
+            _
+        )))
+    ));
+}
+
+#[cfg(feature = "cook")]
+#[test]
+fn importer_writes_ntml_with_exact_deduplicated_audio_dependencies() {
+    use nara_asset::{AssetMeta, AssetProductRef, ImportContext, ImporterRegistry, NpakEntryKind};
+    let source = format!(
+        r#"(version: 1, duration: 1.0, tracks: [
+        AudioCue(markers: [
+            (time_secs: 0.0, clip: "{CLIP}", bus: "music", volume: 1.0, pitch: 1.0, target: SelfEntity),
+            (time_secs: 1.0, clip: "{CLIP}", bus: "music", volume: 0.5, pitch: 1.0, target: Named("actor")),
+        ]),
+    ])"#
+    );
+    let mut registry = ImporterRegistry::new();
+    register_timeline_importer(&mut registry).unwrap();
+    let meta = AssetMeta::from_ron(r#"AssetMeta(id:"05c311a8-cf97-48d8-a56e-70bcab64ec5b", importer:"nara.timeline", settings:())"#).unwrap();
+    let bundle = registry
+        .import(source.as_bytes(), &ImportContext::new(&meta, "desktop"))
+        .unwrap();
+    let primary = bundle.primary();
+    assert_eq!(primary.kind, NpakEntryKind::Timeline);
+    assert_eq!(
+        primary.dependencies,
+        [AssetProductRef::primary(CLIP.parse().unwrap())]
+    );
+    let asset = TimelineAsset::from_cooked(&primary.bytes).unwrap();
+    assert_eq!(asset.asset_dependencies(), primary.dependencies.as_slice());
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn cooked_v1_round_trips_tracks_and_rejects_malformed_records() {
+    use nara_scene::animation::{KeyframeValue, PropertyTangents};
+    let tracks = vec![
+        TimelineTrack::Property {
+            target: TimelineTarget::EntityUuid(
+                "87ff874b-ee5c-4757-929b-fd069e1c62bf".parse().unwrap(),
+            ),
+            component_type: "nara.Transform2d".into(),
+            field_path: "z".into(),
+            keyframes: vec![
+                TimelineKeyframe {
+                    time_secs: 0.0,
+                    value: KeyframeValue::F32(2.0),
+                    interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                        incoming: KeyframeValue::F32(3.0),
+                        outgoing: KeyframeValue::F32(4.0),
+                    })),
+                },
+                TimelineKeyframe {
+                    time_secs: 1.0,
+                    value: KeyframeValue::F32(1.0),
+                    interpolation: TimelineInterpolation::CubicBezier {
+                        x1: 0.2,
+                        y1: 0.5,
+                        x2: 0.5,
+                        y2: 1.0,
+                    },
+                },
+            ],
+        },
+        TimelineTrack::Signal {
+            name: "signals".into(),
+            markers: vec![SignalMarker {
+                time_secs: 1.0,
+                name: "ready".into(),
+                payload: Some("π".into()),
+            }],
+        },
+        TimelineTrack::AudioCue {
+            markers: vec![AudioCueMarker {
+                time_secs: 0.5,
+                clip: "4c561f2c-c183-4fb3-9bb3-adc00d426e8a".parse().unwrap(),
+                bus: "music".into(),
+                volume: 1.0,
+                pitch: 0.5,
+                target: TimelineTarget::SelfEntity,
+            }],
+        },
+        TimelineTrack::Activation {
+            target: TimelineTarget::SelfEntity,
+            restore_on_stop: true,
+            intervals: vec![ActivationInterval {
+                start_secs: 0.0,
+                end_secs: 0.5,
+            }],
+        },
+        TimelineTrack::CameraCut {
+            markers: vec![CameraCutMarker {
+                time_secs: 1.0,
+                camera: TimelineTarget::Named("cinematic".into()),
+                blend_secs: 0.2,
+            }],
+        },
+    ];
+    let asset = TimelineAsset::new(1.0, tracks).unwrap();
+    let bytes = asset.encode_cooked().unwrap();
+    assert_eq!(&bytes[..6], b"NTML\x01\0");
+    let decoded = TimelineAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded, asset);
+    assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+    for end in 0..bytes.len() {
+        assert!(
+            TimelineAsset::from_cooked(&bytes[..end]).is_err(),
+            "accepted prefix of {end}"
+        );
+    }
+    let mut invalid = bytes.clone();
+    invalid.push(0);
+    assert!(matches!(
+        TimelineAsset::from_cooked(&invalid),
+        Err(TimelineError::InvalidCooked(_))
+    ));
+    invalid = bytes.clone();
+    invalid[4] = 2;
+    assert!(matches!(
+        TimelineAsset::from_cooked(&invalid),
+        Err(TimelineError::UnsupportedVersion(2))
+    ));
+    invalid = bytes;
+    invalid[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        TimelineAsset::from_cooked(&invalid),
+        Err(TimelineError::Limit("tracks", _))
+    ));
+
+    let one_track =
+        TimelineAsset::new(1.0, vec![TimelineTrack::CameraCut { markers: vec![] }]).unwrap();
+    let mut oversized_keys = one_track.encode_cooked().unwrap();
+    oversized_keys[15..19].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        TimelineAsset::from_cooked(&oversized_keys),
+        Err(TimelineError::Limit("keys in one track", _))
+    ));
+    let oversized_bytes = vec![0; MAX_TIMELINE_COOKED_BYTES + 1];
+    assert!(matches!(
+        TimelineAsset::from_cooked(&oversized_bytes),
+        Err(TimelineError::Limit("cooked bytes", _))
+    ));
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn rejects_nonfinite_timestamps_and_overlapping_intervals() {
+    let activation = |start_secs| TimelineTrack::Activation {
+        target: TimelineTarget::SelfEntity,
+        intervals: vec![
+            ActivationInterval {
+                start_secs: 0.0,
+                end_secs: 0.5,
+            },
+            ActivationInterval {
+                start_secs,
+                end_secs: 1.0,
+            },
+        ],
+        restore_on_stop: false,
+    };
+    for start in [0.25, -0.1, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            TimelineAsset::new(1.0, vec![activation(start)]),
+            Err(TimelineError::InvalidTrack(0, _))
+        ));
+    }
+    assert!(TimelineAsset::new(1.0, vec![activation(0.5)]).is_ok());
+}
+
+#[cfg(feature = "runtime")]
+mod playback {
+    use std::time::Duration;
+
+    use bevy_ecs::{
+        component::Component,
+        entity::Entity,
+        entity_disabling::Disabled,
+        message::{Message, Messages},
+        resource::Resource,
+    };
+    use nara_app::{App, RuntimeTimeSettings};
+    use nara_asset::{AssetPlugin, Assets, Handle, add_asset};
+    use nara_reflect::{ComponentRegistryPlugin, Schema};
+    use nara_scene::{
+        RegisterSceneComponent, ScenePlugin, SpatialPlugin,
+        animation::{
+            AnimationPlugin, KeyframeValue, PreparedPropertyWrite, PropertyAnimationClip,
+            PropertyAnimationEvent, PropertyAppliers, PropertyTangents,
+        },
+        spatial::{GlobalTransform2d, Transform2d},
+    };
+
+    use super::*;
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, AnimationPlugin, TimelinePlugin, SpatialPlugin))
+            .unwrap();
+        app
+    }
+
+    fn signals(markers: &[(f32, &str)]) -> TimelineTrack {
+        TimelineTrack::Signal {
+            name: "markers".into(),
+            markers: markers
+                .iter()
+                .map(|&(time_secs, name)| SignalMarker {
+                    time_secs,
+                    name: name.into(),
+                    payload: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn add(app: &mut App, duration: f32, tracks: Vec<TimelineTrack>) -> Handle<TimelineAsset> {
+        add_asset(
+            app.world_mut().unwrap(),
+            TimelineAsset::new(duration, tracks).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn fixed(timeline: Handle<TimelineAsset>) -> TimelinePlayer {
+        let mut player = TimelinePlayer::new(timeline);
+        player.clock = TimelineClock::Fixed;
+        player
+    }
+
+    fn messages<M: Message>(app: &mut App) -> Vec<M> {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Messages<M>>()
+            .drain()
+            .collect()
+    }
+
+    fn signal_names(app: &mut App) -> Vec<String> {
+        messages::<TimelineSignalEvent>(app)
+            .into_iter()
+            .map(|event| event.marker.name)
+            .collect()
+    }
+
+    fn read(app: &App, entity: Entity) -> &TimelinePlayer {
+        app.world().get::<TimelinePlayer>(entity).unwrap()
+    }
+
+    #[test]
+    fn forward_and_reverse_loops_visit_both_wrap_endpoints_once() {
+        let mut app = app();
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![signals(&[(0.0, "start"), (0.25, "cue"), (1.0, "end")])],
+        );
+        let mut player = fixed(handle);
+        player.loop_mode = TimelineLoopMode::Loop;
+        let entity = app.world_mut().unwrap().spawn(player).id();
+        app.step_fixed(Duration::from_millis(2250)).unwrap();
+        assert_eq!(
+            signal_names(&mut app),
+            ["start", "cue", "end", "start", "cue", "end", "start", "cue"]
+        );
+        assert_eq!(read(&app, entity).position_secs(), 0.25);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .speed = -1.0;
+        app.step_fixed(Duration::from_millis(250)).unwrap();
+        assert_eq!(signal_names(&mut app), ["start", "end"]);
+        assert_eq!(read(&app, entity).position_secs(), 1.0);
+        app.step_fixed(Duration::from_millis(1)).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        assert!(messages::<TimelineFinished>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn negative_ping_pong_and_once_do_not_duplicate_endpoints() {
+        let mut app = app();
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![signals(&[(0.0, "start"), (0.5, "middle"), (1.0, "end")])],
+        );
+        let mut player = fixed(handle);
+        player.loop_mode = TimelineLoopMode::PingPong;
+        player.speed = -1.0;
+        let entity = app.world_mut().unwrap().spawn(player).id();
+        app.step_fixed(Duration::from_secs(1)).unwrap();
+        assert_eq!(signal_names(&mut app), ["end", "middle", "start"]);
+        app.step_fixed(Duration::from_millis(500)).unwrap();
+        assert_eq!(signal_names(&mut app), ["middle"]);
+        let mut player = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap();
+        player.loop_mode = TimelineLoopMode::Once;
+        player.restart();
+        app.step_fixed(Duration::from_secs(1)).unwrap();
+        assert_eq!(signal_names(&mut app), ["end", "middle", "start"]);
+        assert_eq!(messages::<TimelineFinished>(&mut app).len(), 1);
+        app.step_fixed(Duration::from_secs(1)).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        assert!(messages::<TimelineFinished>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn seek_and_reload_preserve_precise_playhead_without_replaying_markers() {
+        let mut app = app();
+        let base = 65_536.0;
+        let middle = base + 0.007_812_5;
+        let end = base + 0.015_625;
+        let handle = add(
+            &mut app,
+            end,
+            vec![signals(&[(base, "silent"), (middle, "middle")])],
+        );
+        let mut player = fixed(handle);
+        player.seek(base, false);
+        let entity = app.world_mut().unwrap().spawn(player).id();
+        let half_ulp = Duration::from_nanos(3_906_250);
+        app.step_fixed(half_ulp).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        app.step_fixed(half_ulp).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        assert_eq!(
+            read(&app, entity).position_secs(),
+            f64::from(base) + half_ulp.as_secs_f64()
+        );
+        app.step_fixed(half_ulp).unwrap();
+        assert_eq!(signal_names(&mut app), ["middle"]);
+        let replacement =
+            TimelineAsset::new(end, vec![signals(&[(middle, "edited"), (end, "end")])]).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<TimelineAsset>>()
+            .insert(handle, replacement);
+        app.step_fixed(half_ulp).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .seek(end, true);
+        app.step_fixed(half_ulp).unwrap();
+        assert_eq!(signal_names(&mut app), ["end"]);
+        app.step_fixed(half_ulp).unwrap();
+        assert!(signal_names(&mut app).is_empty());
+        assert_eq!(messages::<TimelineFinished>(&mut app).len(), 1);
+    }
+
+    #[test]
+    fn activation_uses_half_open_intervals_and_restores_disabled_players_and_targets() {
+        let mut app = app();
+        let track = |target| TimelineTrack::Activation {
+            target,
+            restore_on_stop: true,
+            intervals: vec![ActivationInterval {
+                start_secs: 0.25,
+                end_secs: 0.75,
+            }],
+        };
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![
+                track(TimelineTarget::SelfEntity),
+                track(TimelineTarget::Named("actor".into())),
+            ],
+        );
+        let mut player = fixed(handle);
+        player.speed = -1.0;
+        player.seek(0.75, false);
+        let world = app.world_mut().unwrap();
+        let target = world.spawn(Disabled).id();
+        let entity = world
+            .spawn((
+                player,
+                TimelineBindings {
+                    named: [("actor".into(), target)].into(),
+                    ..TimelineBindings::default()
+                },
+            ))
+            .id();
+        let step = Duration::from_millis(250);
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(entity).is_some());
+        assert!(app.world().get::<Disabled>(target).is_some());
+        assert!(messages::<TimelineActivationEvent>(&mut app).is_empty());
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(entity).is_none());
+        assert!(app.world().get::<Disabled>(target).is_none());
+        let enter = messages::<TimelineActivationEvent>(&mut app);
+        assert_eq!(enter.len(), 2);
+        assert!(
+            enter
+                .iter()
+                .all(|event| event.active && event.time_secs == 0.75)
+        );
+        app.step_fixed(step).unwrap();
+        assert!(messages::<TimelineActivationEvent>(&mut app).is_empty());
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .stop();
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(entity).is_none());
+        assert!(app.world().get::<Disabled>(target).is_some());
+
+        let world = app.world_mut().unwrap();
+        world
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .seek(0.5, false);
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(target).is_none());
+        let world = app.world_mut().unwrap();
+        world.entity_mut(entity).insert(Disabled);
+        assert!(world.despawn(entity));
+        app.step_fixed(step).unwrap();
+        assert!(app.world().get::<Disabled>(target).is_some());
+    }
+
+    #[derive(Component)]
+    struct Registered(f32);
+
+    #[derive(Resource)]
+    struct RejectWrite(bool);
+
+    #[derive(Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "test.TimelineSchema", version = 1)]
+    struct Reflected {
+        value: f32,
+    }
+
+    fn property(
+        target: TimelineTarget,
+        component_type: &str,
+        field_path: &str,
+        keyframes: Vec<TimelineKeyframe>,
+    ) -> TimelineTrack {
+        TimelineTrack::Property {
+            target,
+            component_type: component_type.into(),
+            field_path: field_path.into(),
+            keyframes,
+        }
+    }
+
+    fn key(time_secs: f32, value: f32, interpolation: TimelineInterpolation) -> TimelineKeyframe {
+        TimelineKeyframe {
+            time_secs,
+            value: KeyframeValue::F32(value),
+            interpolation,
+        }
+    }
+
+    #[test]
+    fn one_property_transaction_uses_registered_and_schema_writers_and_releases_pose_driver() {
+        let mut app = App::new();
+        app.add_plugins((
+            ComponentRegistryPlugin,
+            AssetPlugin,
+            ScenePlugin,
+            AnimationPlugin,
+            TimelinePlugin,
+            SpatialPlugin,
+        ))
+        .unwrap();
+        app.register_scene_component::<Reflected>().unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(RejectWrite(true));
+        world.resource_mut::<PropertyAppliers>().register_prepared(
+            "test.TimelineWriter",
+            |world, entity, _, value| {
+                let KeyframeValue::F32(value) = *value else {
+                    return Ok(PreparedPropertyWrite::Unhandled);
+                };
+                let old = world.get::<Registered>(entity).unwrap().0;
+                Ok(PreparedPropertyWrite::reversible(
+                    move |world| {
+                        world.get_mut::<Registered>(entity).unwrap().0 = value;
+                        !world.resource::<RejectWrite>().0
+                    },
+                    move |world| world.get_mut::<Registered>(entity).unwrap().0 = old,
+                ))
+            },
+            |_, _, _| Ok(true),
+        );
+        let tangent = |incoming, outgoing| {
+            TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                incoming: KeyframeValue::F32(incoming),
+                outgoing: KeyframeValue::F32(outgoing),
+            }))
+        };
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![
+                signals(&[(0.0, "start"), (0.5, "sampled")]),
+                property(
+                    TimelineTarget::SelfEntity,
+                    "nara.Transform2d",
+                    "z",
+                    vec![
+                        key(0.0, 0.0, tangent(100.0, 4.0)),
+                        key(1.0, 1.0, tangent(2.0, 0.0)),
+                    ],
+                ),
+                property(
+                    TimelineTarget::SelfEntity,
+                    "test.TimelineWriter",
+                    "value",
+                    vec![key(0.0, 11.0, TimelineInterpolation::Step)],
+                ),
+                property(
+                    TimelineTarget::Named("actor".into()),
+                    Reflected::COMPONENT_ID,
+                    "value",
+                    vec![key(0.0, 13.0, TimelineInterpolation::Step)],
+                ),
+            ],
+        );
+        let world = app.world_mut().unwrap();
+        let target = world.spawn((Reflected { value: 3.0 }, Disabled)).id();
+        let entity = world
+            .spawn((
+                fixed(handle),
+                Transform2d::IDENTITY,
+                Registered(5.0),
+                TimelineBindings {
+                    named: [("actor".into(), target)].into(),
+                    ..TimelineBindings::default()
+                },
+            ))
+            .id();
+        let step = Duration::from_millis(500);
+        app.step_fixed(step).unwrap();
+        assert!(matches!(
+            read(&app, entity).error(),
+            Some(TimelinePlaybackError::PoseRejected)
+        ));
+        assert_eq!(read(&app, entity).position_secs(), 0.0);
+        assert!(signal_names(&mut app).is_empty());
+        assert_eq!(app.world().get::<Registered>(entity).unwrap().0, 5.0);
+        assert_eq!(app.world().get::<Transform2d>(entity).unwrap().z, 0.0);
+        assert_eq!(app.world().get::<Reflected>(target).unwrap().value, 3.0);
+        app.world_mut().unwrap().resource_mut::<RejectWrite>().0 = false;
+        app.step_fixed(step).unwrap();
+        assert!(read(&app, entity).error().is_none());
+        assert_eq!(signal_names(&mut app), ["start", "sampled"]);
+        assert_eq!(app.world().get::<Registered>(entity).unwrap().0, 11.0);
+        assert_eq!(app.world().get::<Reflected>(target).unwrap().value, 13.0);
+        assert_eq!(
+            app.world().get::<GlobalTransform2d>(entity).unwrap().z(),
+            0.75
+        );
+        assert!(messages::<PropertyAnimationEvent>(&mut app).is_empty());
+        assert_eq!(
+            app.world()
+                .resource::<Assets<PropertyAnimationClip>>()
+                .len(),
+            1
+        );
+
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .stop();
+        app.step_fixed(step).unwrap();
+        assert!(
+            app.world()
+                .resource::<Assets<PropertyAnimationClip>>()
+                .is_empty()
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(entity)
+            .unwrap()
+            .restart();
+        app.step_fixed(step).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<PropertyAnimationClip>>()
+                .len(),
+            1
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<TimelinePlayer>();
+        app.step_fixed(step).unwrap();
+        assert!(
+            app.world()
+                .resource::<Assets<PropertyAnimationClip>>()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cooked_loader_registers_typed_audio_edges_and_player_resolves_cues() {
+        use nara_asset::{
+            AssetAppExt, AssetDependencyKind, AssetProductRef, AssetServer, NpakEntryKind,
+            RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
+            source::{MemoryAssetSource, asset_id_path},
+        };
+        let id = "05c311a8-cf97-48d8-a56e-70bcab64ec5b".parse().unwrap();
+        let clip = CLIP.parse().unwrap();
+        let asset = TimelineAsset::new(
+            0.0,
+            vec![
+                TimelineTrack::AudioCue {
+                    markers: vec![AudioCueMarker {
+                        time_secs: 0.0,
+                        clip,
+                        bus: "music".into(),
+                        volume: 1.0,
+                        pitch: 1.0,
+                        target: TimelineTarget::SelfEntity,
+                    }],
+                },
+                TimelineTrack::CameraCut {
+                    markers: vec![CameraCutMarker {
+                        time_secs: 0.0,
+                        camera: TimelineTarget::Named("camera".into()),
+                        blend_secs: 0.1,
+                    }],
+                },
+            ],
+        )
+        .unwrap();
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(&asset_id_path(id), asset.encode_cooked().unwrap())
+            .unwrap();
+        let mut app = app();
+        app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [(id, NpakEntryKind::Timeline)],
+        ))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_sync::<TimelineAsset>(world, id).unwrap();
+        let edges = world
+            .resource::<AssetServer>()
+            .dependency_graph()
+            .dependencies_of(AssetProductRef::primary(id));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].target, AssetProductRef::primary(clip));
+        assert_eq!(edges[0].expected_kind, Some(NpakEntryKind::Audio));
+        assert_eq!(edges[0].kind, AssetDependencyKind::Weak);
+        let camera = world.spawn_empty().id();
+        let entity = world
+            .spawn((
+                fixed(handle),
+                TimelineBindings {
+                    named: [("camera".into(), camera)].into(),
+                    ..TimelineBindings::default()
+                },
+            ))
+            .id();
+        app.step_fixed(Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            messages::<TimelineAudioCueEvent>(&mut app)[0].target,
+            Some(entity)
+        );
+        assert_eq!(
+            messages::<TimelineCameraCutEvent>(&mut app)[0].camera,
+            Some(camera)
+        );
+        assert_eq!(messages::<TimelineFinished>(&mut app).len(), 1);
+        app.step_fixed(Duration::from_millis(1)).unwrap();
+        assert!(messages::<TimelineAudioCueEvent>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn frame_players_select_real_or_scaled_virtual_time() {
+        let mut app = app();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_time_scale(0.5)
+            .unwrap();
+        let handle = add(&mut app, 1.0, vec![]);
+        let world = app.world_mut().unwrap();
+        let virtual_entity = world.spawn(TimelinePlayer::new(handle)).id();
+        let mut real = TimelinePlayer::new(handle);
+        real.clock = TimelineClock::Real;
+        let real_entity = world.spawn(real).id();
+        app.update_with_delta(Duration::from_millis(250)).unwrap();
+        assert_eq!(read(&app, virtual_entity).position_secs(), 0.125);
+        assert_eq!(read(&app, real_entity).position_secs(), 0.25);
+    }
+}

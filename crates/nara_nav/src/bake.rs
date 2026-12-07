@@ -1,10 +1,16 @@
-//! Authoring and optional runtime baking with Recast.
+//! Authoring and optional runtime baking with Recast and constrained Delaunay triangulation.
 
 mod scene;
 mod source;
+mod two_d;
 
 pub use source::{
     MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides, register_nav_importers,
+};
+
+pub use two_d::{
+    NavAreaPolygon2d, NavBake2dContour, NavBake2dError, NavBake2dInput, NavBake2dSettings,
+    bake_nav_mesh_2d,
 };
 
 use glam::Vec3A;

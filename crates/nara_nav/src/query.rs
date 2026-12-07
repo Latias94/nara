@@ -11,15 +11,17 @@ mod binding;
 mod corridor;
 mod filter;
 mod funnel;
+mod search;
 mod surface;
 
-use binding::AssetBinding;
+pub(crate) use binding::AssetBinding;
 pub(crate) use binding::refresh_bound_mesh;
-use corridor::{ArrivalId, Corridor, OffMeshLinks};
+use corridor::{Corridor, OffMeshLinks};
 pub(crate) use filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost};
 pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
 };
+pub(crate) use search::{ArrivalId, DirectedLink, SearchQueue};
 pub(crate) use surface::Carve;
 pub use surface::{NavRaycastHit, NavRaycastOutcome};
 
@@ -63,11 +65,11 @@ pub struct NavPathResult {
 
 /// Reachability on the selected navigation mesh.
 #[derive(Clone, Debug, PartialEq)]
-pub enum NavReachability {
+pub enum NavReachability<P = NavPath3d> {
     /// A complete path to the projected destination.
-    Reachable(NavPath3d),
+    Reachable(P),
     /// The path to the closest reachable point to the requested destination.
-    Partial(NavPath3d),
+    Partial(P),
     /// A mesh is installed, but no walkable start or route is available for the input.
     Unreachable,
     /// No navigation mesh is installed.

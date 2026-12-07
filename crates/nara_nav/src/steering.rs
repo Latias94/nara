@@ -5,8 +5,9 @@ use nara_ecs::{Component, SystemSet};
 
 use crate::{NavAreaMask, NavPath3d};
 
-mod orca;
+pub(crate) mod orca;
 mod planner;
+pub(crate) use planner::nonnegative;
 mod pose;
 mod simulation;
 pub(crate) use simulation::update;

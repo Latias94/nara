@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
 pub(crate) const AREA_COUNT: usize = u64::BITS as usize;
 pub(crate) const DEFAULT_AREA_COSTS: [f32; AREA_COUNT] = [1.0; AREA_COUNT];
 
@@ -80,12 +82,12 @@ impl NavQueryFilter {
             .map(|cost| cost.unwrap_or(1.0))
     }
 
-    pub(super) fn cost(&self, area: NavAreaId, cooked: &[f32; AREA_COUNT]) -> f64 {
+    pub(crate) fn cost(&self, area: NavAreaId, cooked: &[f32; AREA_COUNT]) -> f64 {
         let index = usize::from(area.0);
         f64::from(self.overrides[index].unwrap_or(cooked[index]))
     }
 
-    pub(super) fn minimum_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
+    pub(crate) fn minimum_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
         (0..AREA_COUNT)
             .map(|index| NavAreaId(index as u8))
             .filter(|&area| self.area_mask.contains(area))
@@ -122,7 +124,17 @@ impl OffMeshLink3d {
 /// Process-local handle to a link. IDs are unique across queries and mesh replacements.
 /// Within a query they sort by registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OffMeshLinkId(pub(super) u64);
+pub struct OffMeshLinkId(u64);
+
+impl OffMeshLinkId {
+    pub(crate) fn allocate() -> Result<Self, NavQueryError> {
+        static NEXT_LINK_ID: AtomicU64 = AtomicU64::new(0);
+        NEXT_LINK_ID
+            .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+            .map(Self)
+            .map_err(|_| NavQueryError::LinkLimit)
+    }
+}
 
 /// A rejected runtime edit to a navigation query.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]

@@ -12,9 +12,13 @@ use crate::query::{
 };
 
 mod cooked;
+mod two_d;
 
-const MAX_ROWS: usize = 1 << 18;
-const MAX_COORDINATE: f32 = 1e8;
+pub(crate) use two_d::ResolvedLink2d;
+pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
+
+pub(crate) const MAX_ROWS: usize = 1 << 18;
+pub(crate) const MAX_COORDINATE: f32 = 1e8;
 
 /// A walkable triangle surface in scene units. Full XYZ vertex identity keeps overlapping
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
@@ -53,11 +57,13 @@ pub enum NavMeshError {
     InvalidCooked,
     #[error("unsupported NNAV version {0}")]
     UnsupportedVersion(u32),
+    #[error("NNAV dimension {actual} does not match expected dimension {expected}")]
+    DimensionMismatch { expected: u32, actual: u32 },
     #[error("navigation needs 3..={MAX_ROWS} vertices and 1..={MAX_ROWS} triangles")]
     InvalidCount,
     #[error("navigation vertex {0} is non-finite or exceeds the coordinate limit")]
     InvalidVertex(usize),
-    #[error("navigation triangle {0} has an invalid index or no area in XZ")]
+    #[error("navigation triangle {0} has an invalid index or zero projected area")]
     InvalidTriangle(usize),
     #[error("navigation edge {0:?} is used by overlapping or non-manifold faces")]
     InvalidEdge([u32; 2]),
@@ -128,22 +134,12 @@ impl NavMeshAsset {
         area_costs: [f32; AREA_COUNT],
         links: Vec<LinkDeclaration>,
     ) -> Result<Self, NavMeshError> {
-        if triangle_areas.len() != self.triangles.len() {
-            return Err(NavMeshError::InvalidAreaCount);
-        }
-        for (triangle, &area) in triangle_areas.iter().enumerate() {
-            if !NavAreaMask::ALL.contains(area) {
-                return Err(NavMeshError::InvalidTriangleArea { triangle, area });
-            }
-        }
-        for (area, &cost) in area_costs.iter().enumerate() {
-            if !valid_cost(cost) {
-                return Err(NavMeshError::InvalidAreaCost(NavAreaId(area as u8)));
-            }
-        }
-        if links.len() > MAX_ROWS {
-            return Err(NavMeshError::TooManyLinks);
-        }
+        validate_navigation(
+            self.triangles.len(),
+            &triangle_areas,
+            &area_costs,
+            links.len(),
+        )?;
         let links = links
             .into_iter()
             .enumerate()
@@ -170,7 +166,7 @@ impl NavMeshAsset {
         &self.triangles
     }
 
-    /// Cooked area IDs, in triangle order. Geometry-only products use area zero.
+    /// Cooked area IDs in triangle order. Unlabeled triangles use area zero.
     #[must_use]
     pub fn triangle_areas(&self) -> &[NavAreaId] {
         &self.triangle_areas
@@ -283,6 +279,31 @@ fn connected_components(opposite: &[[Option<usize>; 3]]) -> Vec<usize> {
 fn validate_counts(vertices: usize, triangles: usize) -> Result<(), NavMeshError> {
     if !(3..=MAX_ROWS).contains(&vertices) || !(1..=MAX_ROWS).contains(&triangles) {
         return Err(NavMeshError::InvalidCount);
+    }
+    Ok(())
+}
+
+fn validate_navigation(
+    triangles: usize,
+    triangle_areas: &[NavAreaId],
+    area_costs: &[f32; AREA_COUNT],
+    links: usize,
+) -> Result<(), NavMeshError> {
+    if triangle_areas.len() != triangles {
+        return Err(NavMeshError::InvalidAreaCount);
+    }
+    for (triangle, &area) in triangle_areas.iter().enumerate() {
+        if !NavAreaMask::ALL.contains(area) {
+            return Err(NavMeshError::InvalidTriangleArea { triangle, area });
+        }
+    }
+    for (area, &cost) in area_costs.iter().enumerate() {
+        if !valid_cost(cost) {
+            return Err(NavMeshError::InvalidAreaCost(NavAreaId(area as u8)));
+        }
+    }
+    if links > MAX_ROWS {
+        return Err(NavMeshError::TooManyLinks);
     }
     Ok(())
 }

@@ -1,0 +1,809 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+
+use bevy_ecs::{
+    change_detection::{Mut, Tick},
+    entity_disabling::Disabled,
+    lifecycle::HookContext,
+    prelude::{
+        Allow, Component, Entity, Local, Message, Messages, QueryState, Resource, With, World,
+    },
+    schedule::{IntoScheduleConfigs, SystemSet},
+    world::DeferredWorld,
+};
+use nara_app::{
+    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RealTime, VirtualTime,
+};
+use nara_asset::{
+    AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetLoadContext, AssetLoader,
+    AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+};
+use nara_core::EntityUuid;
+
+use crate::{
+    LiveEntityAddress, SceneManager, SceneMember, SpatialSet,
+    animation::{
+        AnimationClock, AnimationHydrationSet, AnimationPlugin, AnimationSet, AnimationTargetScope,
+    },
+};
+
+use super::{
+    AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset, TimelineError, TimelineTarget,
+    TimelineTrack,
+};
+
+mod activation;
+mod clock;
+mod pose;
+
+use activation::{Activation, Activations};
+use clock::{ClockStep, Crossing, CrossingKind, Cursor, active_at};
+use pose::PoseDriver;
+
+pub(super) use clock::EventIndex;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimelineLoader;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TimelineLoaderError {
+    #[error(transparent)]
+    Cooked(#[from] TimelineError),
+    #[cfg(feature = "authoring")]
+    #[error(transparent)]
+    Source(#[from] super::TimelineSourceError),
+    #[cfg(not(feature = "authoring"))]
+    #[error("loading source timelines requires the 'authoring' feature")]
+    SourceDisabled,
+}
+
+impl AssetLoader for TimelineLoader {
+    type Asset = TimelineAsset;
+    type Error = TimelineLoaderError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Timeline)
+    }
+
+    fn load(
+        &self,
+        bytes: &[u8],
+        context: &mut AssetLoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        let asset = match context.mode() {
+            RuntimeAssetMode::Cooked => TimelineAsset::from_cooked(bytes)?,
+            #[cfg(feature = "authoring")]
+            RuntimeAssetMode::Source => super::TimelineSource::from_bytes(bytes)?.compile()?,
+            #[cfg(not(feature = "authoring"))]
+            RuntimeAssetMode::Source => return Err(TimelineLoaderError::SourceDisabled),
+        };
+        for &dependency in asset.asset_dependencies() {
+            context.record_dependency(AssetDependencyEdge::new(
+                dependency,
+                Some(NpakEntryKind::Audio),
+                AssetDependencyKind::Weak,
+            ));
+        }
+        Ok(asset)
+    }
+}
+
+/// Explicit entity bindings for a player. UUID bindings override the player's scene scope.
+#[derive(Debug, Default, Clone, Component)]
+pub struct TimelineBindings {
+    pub entities: BTreeMap<EntityUuid, Entity>,
+    pub named: BTreeMap<String, Entity>,
+}
+
+fn resolve_target(world: &World, owner: Entity, target: &TimelineTarget) -> Option<Entity> {
+    let bindings = world.get::<TimelineBindings>(owner);
+    let entity = match target {
+        TimelineTarget::SelfEntity => owner,
+        TimelineTarget::Named(name) => *bindings?.named.get(name)?,
+        TimelineTarget::EntityUuid(id) => {
+            if let Some(&entity) = bindings.and_then(|bindings| bindings.entities.get(id)) {
+                entity
+            } else {
+                let instance = world.get::<SceneMember>(owner)?.0;
+                let manager = world.get_resource::<SceneManager>()?;
+                let uuid = world.get::<AnimationTargetScope>(owner).map_or_else(
+                    || manager.resolve_prefab_target(instance, owner, *id),
+                    |scope| scope.resolve(*id),
+                );
+                manager.resolve_live_entity(
+                    world,
+                    LiveEntityAddress {
+                        instance,
+                        entity: uuid,
+                    },
+                )?
+            }
+        }
+    };
+    world.get_entity(entity).ok().map(|_| entity)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimelinePlaybackState {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+    Finished,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineLoopMode {
+    #[default]
+    Once,
+    Loop,
+    PingPong,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineClock {
+    #[default]
+    Virtual,
+    Fixed,
+    Real,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TimelinePlaybackError {
+    #[error("timeline time and speed must be finite")]
+    NonFiniteClock,
+    #[error("timeline target {0:?} is unresolved")]
+    MissingTarget(TimelineTarget),
+    #[error("the timeline step crosses too many events to publish in one update")]
+    CrossingLimit,
+    #[error("the timeline property batch was not committed")]
+    PoseRejected,
+    #[error("timeline property write failed: {0}")]
+    PropertyWrite(String),
+    #[error(transparent)]
+    Clip(#[from] crate::animation::PropertyAnimationClipError),
+    #[error(transparent)]
+    Asset(#[from] nara_asset::AssetError),
+}
+
+#[derive(Clone, Copy)]
+struct Seek {
+    time: f64,
+    fire_events: bool,
+}
+
+/// The sequencer runs even if its owner has `Disabled`, so self-activation can re-enable it.
+#[derive(Component)]
+#[component(on_discard = discard_player)]
+pub struct TimelinePlayer {
+    pub timeline: Handle<TimelineAsset>,
+    pub state: TimelinePlaybackState,
+    /// Published playhead in seconds. An external edit is treated as a silent seek.
+    pub time_secs: f32,
+    pub speed: f32,
+    pub loop_mode: TimelineLoopMode,
+    pub clock: TimelineClock,
+    cursor: Option<Cursor>,
+    seek: Option<Seek>,
+    revision: Option<(Handle<TimelineAsset>, AssetSlotRevision)>,
+    error: Option<TimelinePlaybackError>,
+    sampling: bool,
+}
+
+impl TimelinePlayer {
+    /// Starts at zero for nonnegative speed and at the asset duration for negative speed.
+    #[must_use]
+    pub const fn new(timeline: Handle<TimelineAsset>) -> Self {
+        Self {
+            timeline,
+            state: TimelinePlaybackState::Playing,
+            time_secs: 0.0,
+            speed: 1.0,
+            loop_mode: TimelineLoopMode::Once,
+            clock: TimelineClock::Virtual,
+            cursor: None,
+            seek: None,
+            revision: None,
+            error: None,
+            sampling: false,
+        }
+    }
+
+    pub fn play(&mut self, timeline: Handle<TimelineAsset>) {
+        self.timeline = timeline;
+        self.restart();
+    }
+
+    pub fn restart(&mut self) {
+        self.stop();
+        self.state = TimelinePlaybackState::Playing;
+    }
+
+    pub fn stop(&mut self) {
+        self.state = TimelinePlaybackState::Stopped;
+        self.time_secs = 0.0;
+        self.cursor = None;
+        self.seek = None;
+        self.revision = None;
+        self.error = None;
+        self.sampling = false;
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == TimelinePlaybackState::Playing {
+            self.state = TimelinePlaybackState::Paused;
+            self.sampling = false;
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.state == TimelinePlaybackState::Paused {
+            self.state = TimelinePlaybackState::Playing;
+            self.sampling = false;
+        }
+    }
+
+    /// Samples the clamped playhead on the next update of this player's clock. Eventful seeks
+    /// traverse directly from the committed position. A silent seek still applies activation.
+    /// Seeking a stopped or finished player starts a paused preview.
+    pub fn seek(&mut self, time_secs: impl Into<f64>, fire_events: bool) {
+        self.seek = Some(Seek {
+            time: time_secs.into(),
+            fire_events,
+        });
+        if matches!(
+            self.state,
+            TimelinePlaybackState::Stopped | TimelinePlaybackState::Finished
+        ) {
+            self.state = TimelinePlaybackState::Paused;
+        }
+        self.sampling = false;
+    }
+
+    #[must_use]
+    pub fn position_secs(&self) -> f64 {
+        self.cursor
+            .map_or(f64::from(self.time_secs), |cursor| cursor.time)
+    }
+
+    /// The reason the most recent sample failed. Playback retries from the last committed pose.
+    #[must_use]
+    pub const fn error(&self) -> Option<&TimelinePlaybackError> {
+        self.error.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, Message)]
+pub struct TimelineSignalEvent {
+    pub entity: Entity,
+    pub timeline: Handle<TimelineAsset>,
+    pub track: String,
+    pub marker: SignalMarker,
+}
+
+#[derive(Debug, Clone, Message)]
+pub struct TimelineAudioCueEvent {
+    pub entity: Entity,
+    pub timeline: Handle<TimelineAsset>,
+    pub target: Option<Entity>,
+    pub marker: AudioCueMarker,
+}
+
+#[derive(Debug, Clone, Message)]
+pub struct TimelineCameraCutEvent {
+    pub entity: Entity,
+    pub timeline: Handle<TimelineAsset>,
+    pub camera: Option<Entity>,
+    pub marker: CameraCutMarker,
+}
+
+#[derive(Debug, Clone, Copy, Message)]
+pub struct TimelineActivationEvent {
+    pub entity: Entity,
+    pub timeline: Handle<TimelineAsset>,
+    pub target: Entity,
+    pub track: usize,
+    pub time_secs: f64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Copy, Message)]
+pub struct TimelineFinished {
+    pub entity: Entity,
+    pub timeline: Handle<TimelineAsset>,
+    pub time_secs: f64,
+}
+
+/// Timeline systems prepare pose batches before animation and publish committed state afterward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub enum TimelineUpdateSet {
+    Prepare,
+    Commit,
+}
+
+pub const TIMELINE_PLUGIN_ID: PluginId = PluginId::new("nara.timeline");
+
+/// Requires [`AnimationPlugin`] and its asset plugin dependency.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimelinePlugin;
+
+impl Plugin for TimelinePlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        static REQUIRES: LazyLock<[PluginId; 1]> =
+            LazyLock::new(|| [AnimationPlugin::declaration().id]);
+        static DECLARATION: LazyLock<PluginDeclaration> = LazyLock::new(|| {
+            PluginDeclaration::new(TIMELINE_PLUGIN_ID, PluginCategory::Runtime)
+                .requires_plugins(&*REQUIRES)
+        });
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_asset_loader(TimelineLoader)?
+            .init_resource::<TimelineRuntime>()?
+            .init_resource::<DiscardedPlayers>()?
+            .add_message::<TimelineSignalEvent>()?
+            .add_message::<TimelineAudioCueEvent>()?
+            .add_message::<TimelineCameraCutEvent>()?
+            .add_message::<TimelineActivationEvent>()?
+            .add_message::<TimelineFinished>()?
+            .configure_sets(
+                CoreStage::FixedUpdate,
+                (
+                    TimelineUpdateSet::Prepare
+                        .in_set(FixedUpdateSet::Prepare)
+                        .after(AnimationHydrationSet)
+                        .before(AnimationSet::Fixed),
+                    TimelineUpdateSet::Commit
+                        .in_set(FixedUpdateSet::Prepare)
+                        .after(AnimationSet::Fixed),
+                ),
+            )?
+            .configure_sets(
+                CoreStage::Update,
+                (
+                    TimelineUpdateSet::Prepare.before(AnimationSet::Virtual),
+                    TimelineUpdateSet::Commit.after(AnimationSet::Virtual),
+                ),
+            )?
+            .add_systems(
+                CoreStage::FixedUpdate,
+                (
+                    prepare_fixed.in_set(TimelineUpdateSet::Prepare),
+                    commit.in_set(TimelineUpdateSet::Commit),
+                    clean_up
+                        .in_set(FixedUpdateSet::Finalize)
+                        .before(SpatialSet::AfterFixed),
+                ),
+            )?
+            .add_systems(
+                CoreStage::Update,
+                (
+                    prepare_frame.in_set(TimelineUpdateSet::Prepare),
+                    commit.in_set(TimelineUpdateSet::Commit),
+                ),
+            )?
+            .add_systems(
+                CoreStage::PostUpdate,
+                clean_up.before(SpatialSet::PostUpdate),
+            )?;
+        Ok(())
+    }
+}
+
+#[derive(Default, Resource)]
+struct DiscardedPlayers(BTreeSet<Entity>);
+
+fn discard_player(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut pending) = world.get_resource_mut::<DiscardedPlayers>() {
+        pending.0.insert(context.entity);
+    }
+}
+
+#[derive(Default, Resource)]
+struct TimelineRuntime {
+    players: BTreeMap<Entity, RuntimePlayer>,
+    activations: Activations,
+    pending: Vec<PendingStep>,
+}
+
+#[derive(Default)]
+struct RuntimePlayer {
+    pose: Option<PoseDriver>,
+    activations: BTreeSet<Entity>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Controls {
+    timeline: Handle<TimelineAsset>,
+    state: TimelinePlaybackState,
+    time_secs: f32,
+    speed: f32,
+    loop_mode: TimelineLoopMode,
+    clock: TimelineClock,
+}
+
+impl From<&TimelinePlayer> for Controls {
+    fn from(player: &TimelinePlayer) -> Self {
+        Self {
+            timeline: player.timeline,
+            state: player.state,
+            time_secs: player.time_secs,
+            speed: player.speed,
+            loop_mode: player.loop_mode,
+            clock: player.clock,
+        }
+    }
+}
+
+struct PendingStep {
+    entity: Entity,
+    controls: Controls,
+    asset: TimelineAsset,
+    revision: AssetSlotRevision,
+    step: ClockStep,
+    initial_activation: Option<f64>,
+    pose_tick: Option<Tick>,
+}
+
+impl PendingStep {
+    fn new(
+        world: &World,
+        entity: Entity,
+        player: &TimelinePlayer,
+        delta: f64,
+    ) -> Result<Option<Self>, TimelinePlaybackError> {
+        let assets = world.resource::<Assets<TimelineAsset>>();
+        let Some(asset) = assets.get(player.timeline) else {
+            return Ok(None);
+        };
+        let revision = assets.slot_revision(player.timeline);
+        let duration = f64::from(asset.duration());
+        let first = player.cursor.is_none();
+        let initial_position = if player.speed < 0.0 { duration } else { 0.0 };
+        let mut cursor = player
+            .cursor
+            .unwrap_or_else(|| Cursor::new(initial_position));
+        let published = player.cursor.map_or(0.0, |cursor| cursor.time as f32);
+        let seek = player.seek.or_else(|| {
+            (player.time_secs != published).then_some(Seek {
+                time: f64::from(player.time_secs),
+                fire_events: false,
+            })
+        });
+        if player.state == TimelinePlaybackState::Paused
+            && seek.is_none()
+            && (first
+                || player.revision.as_ref().is_some_and(|(handle, prior)| {
+                    *handle == player.timeline && *prior == revision
+                }))
+        {
+            return Ok(None);
+        }
+        if !player.speed.is_finite()
+            || !player.time_secs.is_finite()
+            || seek.is_some_and(|seek| !seek.time.is_finite())
+        {
+            return Err(TimelinePlaybackError::NonFiniteClock);
+        }
+        if cursor.time > duration {
+            cursor.seek(duration);
+        }
+        let mut step = ClockStep::new(cursor);
+        let initial_activation = if first && seek.is_none_or(|seek| seek.fire_events) {
+            step.initial_markers(&asset.events)?;
+            Some(cursor.time)
+        } else {
+            None
+        };
+        if let Some(seek) = seek {
+            step.seek(
+                &asset.events,
+                seek.time.clamp(0.0, duration),
+                seek.fire_events,
+            )?;
+        } else if player.state == TimelinePlaybackState::Playing {
+            step.advance(
+                &asset.events,
+                duration,
+                player.loop_mode,
+                delta * f64::from(player.speed),
+            )?;
+        }
+        Ok(Some(Self {
+            entity,
+            controls: player.into(),
+            asset: asset.clone(),
+            revision,
+            step,
+            initial_activation,
+            pose_tick: None,
+        }))
+    }
+}
+
+type Players = QueryState<Entity, (With<TimelinePlayer>, Allow<Disabled>)>;
+
+fn prepare_fixed(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
+    let delta = world.resource::<FixedTime>().delta().as_secs_f64();
+    prepare(world, query, scratch, AnimationClock::Fixed, |clock| {
+        (clock == TimelineClock::Fixed).then_some(delta)
+    });
+}
+
+fn prepare_frame(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
+    let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
+    let real_delta = world.resource::<RealTime>().delta.as_secs_f64();
+    prepare(
+        world,
+        query,
+        scratch,
+        AnimationClock::Virtual,
+        |clock| match clock {
+            TimelineClock::Virtual => Some(virtual_delta),
+            TimelineClock::Real => Some(real_delta),
+            TimelineClock::Fixed => None,
+        },
+    );
+}
+
+fn prepare(
+    world: &mut World,
+    query: &mut Players,
+    mut scratch: Local<Vec<Entity>>,
+    animation_clock: AnimationClock,
+    delta: impl Fn(TimelineClock) -> Option<f64>,
+) {
+    clean_up(world);
+    scratch.clear();
+    scratch.extend(query.iter(world));
+    scratch.sort_unstable();
+    world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
+        for &entity in scratch.iter() {
+            let Some(player) = world.get::<TimelinePlayer>(entity) else {
+                continue;
+            };
+            if !matches!(
+                player.state,
+                TimelinePlaybackState::Playing | TimelinePlaybackState::Paused
+            ) {
+                continue;
+            }
+            let Some(delta) = delta(player.clock) else {
+                continue;
+            };
+            let mut sample = match PendingStep::new(world, entity, player, delta) {
+                Ok(Some(sample)) => sample,
+                Ok(None) => continue,
+                Err(error) => {
+                    record_error(world, entity, error);
+                    continue;
+                }
+            };
+            let entry = runtime.players.entry(entity).or_default();
+            if sample.asset.properties.is_empty() {
+                if let Some(driver) = entry.pose.take() {
+                    driver.remove(world);
+                }
+            } else {
+                let launch = (|| {
+                    if entry.pose.is_none() {
+                        entry.pose = Some(PoseDriver::new(world)?);
+                    }
+                    entry
+                        .pose
+                        .as_mut()
+                        .ok_or(TimelinePlaybackError::PoseRejected)?
+                        .launch(
+                            world,
+                            entity,
+                            &sample.asset,
+                            sample.step.cursor.time,
+                            animation_clock,
+                        )
+                })();
+                match launch {
+                    Ok(tick) => sample.pose_tick = Some(tick),
+                    Err(error) => {
+                        record_error(world, entity, error);
+                        continue;
+                    }
+                }
+            }
+            if let Some(mut player) = world.get_mut::<TimelinePlayer>(entity) {
+                player.sampling = true;
+            }
+            runtime.pending.push(sample);
+        }
+    });
+}
+
+fn commit(world: &mut World) {
+    world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
+        let runtime = &mut *runtime;
+        for sample in runtime.pending.drain(..) {
+            let Some(entry) = runtime.players.get_mut(&sample.entity) else {
+                continue;
+            };
+            let pose = sample.pose_tick.map_or(Ok(()), |tick| {
+                entry
+                    .pose
+                    .as_ref()
+                    .ok_or(TimelinePlaybackError::PoseRejected)?
+                    .accept(world, tick)
+            });
+            let Some(mut player) = world.get_mut::<TimelinePlayer>(sample.entity) else {
+                continue;
+            };
+            if !player.sampling || Controls::from(&*player) != sample.controls {
+                continue;
+            }
+            player.sampling = false;
+            if let Err(error) = pose {
+                player.error = Some(error);
+                continue;
+            }
+            player.cursor = Some(sample.step.cursor);
+            player.time_secs = sample.step.cursor.time as f32;
+            player.seek = None;
+            player.error = None;
+            player.revision = Some((sample.controls.timeline, sample.revision.clone()));
+            if sample.step.finished {
+                player.state = TimelinePlaybackState::Finished;
+            }
+            sample.apply(world, &mut runtime.activations, &mut entry.activations);
+        }
+    });
+    clean_up(world);
+}
+
+fn record_error(world: &mut World, entity: Entity, error: TimelinePlaybackError) {
+    if let Some(mut player) = world.get_mut::<TimelinePlayer>(entity) {
+        player.error = Some(error);
+    }
+}
+
+fn clean_up(world: &mut World) {
+    let discarded = std::mem::take(&mut world.resource_mut::<DiscardedPlayers>().0);
+    world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
+        let runtime = &mut *runtime;
+        runtime.players.retain(|&entity, entry| {
+            let current = world.get::<TimelinePlayer>(entity).is_some_and(|player| {
+                matches!(
+                    player.state,
+                    TimelinePlaybackState::Playing | TimelinePlaybackState::Paused
+                )
+            });
+            if current && !discarded.contains(&entity) {
+                return true;
+            }
+            if let Some(driver) = entry.pose.take() {
+                driver.remove(world);
+            }
+            runtime
+                .activations
+                .release_all(world, entity, std::mem::take(&mut entry.activations));
+            false
+        });
+    });
+}
+
+impl PendingStep {
+    fn apply(
+        self,
+        world: &mut World,
+        activations: &mut Activations,
+        current: &mut BTreeSet<Entity>,
+    ) {
+        let mut desired = BTreeMap::new();
+        let time = self.step.cursor.time;
+        for (track, data) in self.asset.tracks().iter().enumerate() {
+            if let TimelineTrack::Activation {
+                target,
+                intervals,
+                restore_on_stop,
+            } = data
+                && let Some(target) = resolve_target(world, self.entity, target)
+            {
+                if let Some(start) = self.initial_activation {
+                    let active = active_at(intervals, start);
+                    if active == world.get::<Disabled>(target).is_some() {
+                        self.emit_activation(world, track, target, start, active);
+                    }
+                }
+                desired.insert(
+                    target,
+                    Activation {
+                        active: active_at(intervals, time),
+                        restore: *restore_on_stop,
+                    },
+                );
+            }
+        }
+        activations.apply(world, self.entity, current, desired);
+        for &crossing in &self.step.crossings {
+            self.emit_crossing(world, crossing);
+        }
+        if self.step.finished {
+            world
+                .resource_mut::<Messages<TimelineFinished>>()
+                .write(TimelineFinished {
+                    entity: self.entity,
+                    timeline: self.controls.timeline,
+                    time_secs: time,
+                });
+        }
+    }
+
+    fn emit_activation(
+        &self,
+        world: &mut World,
+        track: usize,
+        target: Entity,
+        time_secs: f64,
+        active: bool,
+    ) {
+        world
+            .resource_mut::<Messages<TimelineActivationEvent>>()
+            .write(TimelineActivationEvent {
+                entity: self.entity,
+                timeline: self.controls.timeline,
+                track,
+                target,
+                time_secs,
+                active,
+            });
+    }
+
+    fn emit_crossing(&self, world: &mut World, crossing: Crossing) {
+        let entity = self.entity;
+        let timeline = self.controls.timeline;
+        match (&self.asset.tracks()[crossing.track], crossing.kind) {
+            (TimelineTrack::Signal { name, markers }, CrossingKind::Marker(index)) => {
+                world
+                    .resource_mut::<Messages<TimelineSignalEvent>>()
+                    .write(TimelineSignalEvent {
+                        entity,
+                        timeline,
+                        track: name.clone(),
+                        marker: markers[index].clone(),
+                    });
+            }
+            (TimelineTrack::AudioCue { markers }, CrossingKind::Marker(index)) => {
+                let marker = markers[index].clone();
+                let target = resolve_target(world, entity, &marker.target);
+                world
+                    .resource_mut::<Messages<TimelineAudioCueEvent>>()
+                    .write(TimelineAudioCueEvent {
+                        entity,
+                        timeline,
+                        target,
+                        marker,
+                    });
+            }
+            (TimelineTrack::CameraCut { markers }, CrossingKind::Marker(index)) => {
+                let marker = markers[index].clone();
+                let camera = resolve_target(world, entity, &marker.camera);
+                world
+                    .resource_mut::<Messages<TimelineCameraCutEvent>>()
+                    .write(TimelineCameraCutEvent {
+                        entity,
+                        timeline,
+                        camera,
+                        marker,
+                    });
+            }
+            (TimelineTrack::Activation { target, .. }, CrossingKind::Activation(active)) => {
+                if let Some(target) = resolve_target(world, entity, target) {
+                    self.emit_activation(world, crossing.track, target, crossing.time, active);
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -22,6 +22,8 @@ pub mod save;
 pub mod spatial;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod table;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+pub mod timeline;
 
 pub use lifecycle::{DespawnAfter, Tags};
 #[cfg(feature = "runtime")]

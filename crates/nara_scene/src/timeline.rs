@@ -1,0 +1,27 @@
+//! Sequencer timelines authored as `.timeline.ron` and delivered as `NTML v1`.
+
+mod asset;
+#[cfg(feature = "cooked")]
+mod cooked;
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(feature = "authoring")]
+mod source;
+
+pub use asset::{
+    ActivationInterval, AudioCueMarker, CameraCutMarker, MAX_TIMELINE_COOKED_BYTES,
+    MAX_TIMELINE_KEYS, MAX_TIMELINE_KEYS_PER_TRACK, MAX_TIMELINE_TRACKS, SignalMarker,
+    TimelineAsset, TimelineError, TimelineInterpolation, TimelineKeyframe, TimelineTarget,
+    TimelineTrack,
+};
+#[cfg(feature = "runtime")]
+pub use runtime::{
+    TIMELINE_PLUGIN_ID, TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
+    TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoader, TimelineLoaderError,
+    TimelineLoopMode, TimelinePlaybackError, TimelinePlaybackState, TimelinePlayer, TimelinePlugin,
+    TimelineSignalEvent, TimelineUpdateSet,
+};
+#[cfg(feature = "cook")]
+pub use source::register_timeline_importer;
+#[cfg(feature = "authoring")]
+pub use source::{MAX_TIMELINE_SOURCE_BYTES, TimelineSource, TimelineSourceError};
