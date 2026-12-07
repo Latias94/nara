@@ -4,24 +4,25 @@ use nara_asset::{
     AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
-        TextureUvSet, UvTransform2d,
+        Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture,
+        MeshAsset, MeshTopology, ShadingModel3d, SubMeshRange, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
-    RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
-    ViewDimension, ViewportRect,
-    gpu::{GpuContext, RenderFrameOutput, Renderer},
+    RenderFramePacketError, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{GpuContext, RenderFrameOutput, RenderInput, Renderer, TextureCache, WgpuRenderError},
 };
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, RenderLayers, StandardMaterial,
-    geometry,
+    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, RenderLayers, SpotLight,
+    StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
@@ -158,6 +159,11 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
     let resident = probe.assert_warm_indirect(turned, 3);
     probe.assert_cull_counts(turned, 3, 2, 2);
 
+    let uploads = probe.driven().views[&(turned.target, turned.id)]
+        .buffers
+        .as_ref()
+        .unwrap()
+        .static_uploads();
     for frame in 1..=8 {
         let output = probe.render(&world, [(image, turned)]);
         assert_eq!(
@@ -169,6 +175,14 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
             "steady frame {frame}"
         );
         probe.finish(output);
+        assert_eq!(
+            probe.driven().views[&(turned.target, turned.id)]
+                .buffers
+                .as_ref()
+                .unwrap()
+                .static_uploads(),
+            uploads
+        );
         let stats = probe.assert_warm_indirect(turned, 3);
         assert_eq!(
             stats.pool_pages, resident.pool_pages,
@@ -227,6 +241,214 @@ fn gpu_driven_hiz_isolates_main_and_secondary_rtt() {
     probe.assert_cull_counts(main_view, 1, 0, 2);
     probe.assert_warm_indirect(secondary_view, 2);
     probe.assert_cull_counts(secondary_view, 2, 0, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
+    let mut probe = Probe::new();
+    let mut world = World::new();
+    spawn_quad(&mut world, Vec2::ONE, Vec3::NEG_Z * 3.0, RED);
+    let first = image_target(8, 8);
+    let view = spawn_view(&mut world, first);
+    propagate_scene(&mut world);
+    for index in 0..TextureCache::MAX_ACTIVE + 5 {
+        let image = if index == 0 {
+            first
+        } else {
+            image_target(8, 8)
+        };
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            target: RenderTarget::Image(image.image()),
+            ..view
+        });
+        let packet = build_image_render_frame_packet(probe.generation, index as u64, &views, image)
+            .unwrap()
+            .unwrap();
+        let (lease, report) = probe
+            .renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        drop(lease);
+        wait_for_submission(&probe.gpu, report.submission);
+    }
+    assert_eq!(probe.driven().views.len(), TextureCache::MAX_ACTIVE);
+    assert!(!probe.driven().views.contains_key(&(view.target, view.id)));
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
+    let mut probe = Probe::new();
+    let image = image_target(32, 32);
+    let mut world = World::new();
+    let view = spawn_view(&mut world, image);
+    let offscreen = Vec3::new(12.0, 0.0, -3.0);
+    let pbr = world
+        .spawn((
+            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+            Transform3d::from_translation(offscreen),
+            StandardMaterial::default(),
+        ))
+        .id();
+    world.spawn((
+        Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+        Transform3d::from_translation(offscreen - Vec3::Z),
+        unlit([255; 3])
+            .with_alpha_mode(MaterialAlphaMode::Mask { cutoff: 0.5 })
+            .unwrap(),
+        crate::BaseColorRenderImage(image.image()),
+    ));
+    world.spawn((
+        SpotLight {
+            shadows_enabled: true,
+            range: 12.0,
+            ..Default::default()
+        },
+        Transform3d::from_translation(Vec3::X * 12.0),
+    ));
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::Auto, GpuDrivenMode::Indirect] {
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        let output = probe.render(&world, [(image, view)]);
+        assert_eq!(output.images.len(), 1);
+        probe.assert_cull_counts(view, 0, 0, 0);
+        probe.finish(output);
+        assert_eq!(probe.stats(view).eligible_indirect_draws, 1);
+    }
+    // Bringing a PBR receiver into view legitimately requires the masked caster's texture.
+    world.get_mut::<Transform3d>(pbr).unwrap().translation = Vec3::NEG_Z * 3.0;
+    propagate_scene(&mut world);
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let packet = build_image_render_frame_packet(probe.generation, 3, &views, image)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        probe
+            .renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet)),
+        Err(WgpuRenderError::Frame(
+            RenderFramePacketError::TargetCycle { .. }
+        ))
+    ));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    let view = spawn_view(&mut world, image);
+    let quad = geometry::quad(Vec2::splat(1.65)).unwrap();
+    let mesh = Mesh3d(Arc::new(
+        MeshAsset::from_streams(
+            quad.positions().to_vec(),
+            Indices::U16(quad.indices().iter().map(|index| index as u16).collect()),
+            quad.attributes().clone(),
+            MeshTopology::TriangleList,
+            vec![
+                SubMeshRange {
+                    first_index: 0,
+                    index_count: 3,
+                },
+                SubMeshRange {
+                    first_index: 3,
+                    index_count: 3,
+                },
+            ],
+        )
+        .unwrap(),
+    ));
+    spawn_quad(&mut world, Vec2::splat(1.3), Vec3::NEG_Z * 8.0, BLUE);
+    let red = unlit(RED);
+    world.spawn((
+        mesh.clone(),
+        Transform3d::from_translation(Vec3::new(0.6, 0.0, -8.0)),
+        red.clone(),
+    ));
+    world.spawn((
+        mesh.clone(),
+        Transform3d::from_translation(Vec3::new(4.0, 0.0, -1.0)),
+        red.clone(),
+    ));
+    for _ in 0..69 {
+        world.spawn((
+            mesh.clone(),
+            Transform3d::from_translation(Vec3::new(1.6, 0.0, -8.0)),
+            red.clone(),
+        ));
+    }
+    propagate_scene(&mut world);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let direct = probe.render_pixels(&world, image, view, &readback);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Auto));
+    let output = probe.render(&world, [(image, view)]);
+    let indirect = probe.pixels(&readback, &output, image);
+    assert_pixel_parity(
+        &direct,
+        &indirect,
+        "coplanar batches with a closer off-frustum peer",
+    );
+    capture_pixels(
+        "gpu-driven-coplanar",
+        MsaaSamples::Off,
+        image.extent(),
+        &indirect,
+    );
+    assert_eq!(probe.stats(view).eligible_indirect_draws, 3);
+    probe.assert_cull_counts(view, 141, 0, 0);
+    let native = probe
+        .gpu
+        .device()
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    assert_eq!(
+        output.report.draw_calls(RenderFrameTarget::Image(image)),
+        // This target disables post-processing. Count the depth and color draws.
+        if native { 4 } else { 6 }
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_hiz_seed_groups_reuse_alternating_depth_attachments() {
+    let mut probe = Probe::new();
+    let (a, b) = (image_target(24, 24), image_target(24, 24));
+    let mut world = World::new();
+    spawn_quad(&mut world, Vec2::ONE, Vec3::NEG_Z * 3.0, RED);
+    let views = [spawn_view(&mut world, a), spawn_view(&mut world, b)];
+    propagate_scene(&mut world);
+    let bindings = |probe: &mut Probe| {
+        views.map(|view| {
+            probe.driven().views[&(view.target, view.id)]
+                .pyramid
+                .as_ref()
+                .unwrap()
+                .seed_creations
+        })
+    };
+    let mut render = |probe: &mut Probe, frame| {
+        let modes = [MsaaSamples::Off, MsaaSamples::X4];
+        for (index, view) in views.iter().enumerate() {
+            world.get_mut::<Camera3d>(view.camera_entity).unwrap().msaa =
+                modes[(index + frame) % 2];
+        }
+        let output = probe.render(&world, [(a, views[0]), (b, views[1])]);
+        probe.finish(output);
+    };
+    render(&mut probe, 0);
+    render(&mut probe, 1);
+    let warm = bindings(&mut probe);
+    assert_eq!(warm, [2, 2]);
+    for frame in 2..10 {
+        render(&mut probe, frame);
+        assert_eq!(bindings(&mut probe), warm);
+    }
 }
 
 fn image_target(width: u32, height: u32) -> RenderImagePacket {
@@ -430,6 +652,15 @@ impl Probe {
         pixels
     }
 
+    fn driven(&mut self) -> &super::GpuDriven {
+        &self
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .unwrap()
+            .driven
+    }
+
     fn stats(&mut self, view: ExtractedView) -> GpuDrivenStats {
         self.renderer
             .passes_mut()
@@ -499,22 +730,18 @@ impl Probe {
         let visible_count = |region: &[DrawIndexedIndirectArgs]| {
             region
                 .iter()
-                .filter(|args| args.instance_count != 0)
-                .count()
+                .map(|args| args.instance_count as usize)
+                .sum::<usize>()
         };
         for args in args {
             assert_eq!(
                 args.first_instance, 0,
                 "{view:?}: WebGPU-core indirect args"
             );
-            assert!(
-                args.instance_count <= 1,
-                "{view:?}: one instance per command"
-            );
         }
         let flagged = bytemuck::cast_slice::<u8, u32>(flags)
             .iter()
-            .filter(|&&flag| flag != 0)
+            .filter(|&&flag| flag & 1 != 0)
             .count();
         assert_eq!(
             visible_count(final_args),

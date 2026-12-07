@@ -71,7 +71,7 @@ mod shadow_pass;
 mod shadows;
 mod vfx;
 
-use batch::{DrawBatch, DrawLayer, ViewBatches, ViewDraws};
+use batch::{CullAdmission, DrawBatch, DrawLayer, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
 use custom_bindings::CustomBindings;
 use decals::{DecalScene, DecalTargets, GpuDecals};
@@ -371,10 +371,7 @@ impl Gpu3dPass {
     }
 
     fn publish_gpu_driven(&mut self, frame: &RenderFramePacket) {
-        let pool = self
-            .gpu
-            .as_ref()
-            .map_or((0, 0), |gpu| gpu.mesh_pool.stats());
+        let pool = self.driven.pool.stats();
         self.driven.publish(frame, pool);
     }
 
@@ -443,11 +440,19 @@ impl Gpu3dPass {
             && gpu.instances.release_resident()
         {
             gpu.clear_instance_bindings();
+            self.driven.pool = MeshPool::default();
             self.draws = ViewDraws::default();
             self.upload_bytes = Vec::new();
         }
-        self.draws
-            .prepare(&self.scene, frame, self.driven.cull_limits());
+        let frame_number = self
+            .frame
+            .saturating_add(u64::from(self.extraction_started));
+        let culling = self.driven.cull_limits().map(|limits| CullAdmission {
+            limits,
+            pool: &mut self.driven.pool,
+            frame: frame_number,
+        });
+        self.draws.prepare(&self.scene, frame, culling);
     }
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
@@ -522,6 +527,7 @@ impl RenderViewPass for Gpu3dPass {
                 Default::default()
             };
             self.driven.clear_views();
+            self.driven.pool = MeshPool::default();
             self.scene = Scene::default();
             self.scene.instances = instances;
             self.draws = ViewDraws::default();
@@ -542,6 +548,7 @@ impl RenderViewPass for Gpu3dPass {
                 .capture_last_good(world, &mut self.scene.instances.last_good);
         }
         self.scene.instances.begin_extraction();
+        self.driven.pool.prune(self.frame.saturating_add(1));
     }
 
     fn begin_frame(&mut self) {
@@ -559,7 +566,6 @@ impl RenderViewPass for Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.begin_frame(self.frame);
             gpu.meshes.prune(self.frame, 3);
-            gpu.mesh_pool.prune(self.frame);
             gpu.geometry.prune();
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(self.frame);
@@ -741,14 +747,16 @@ impl RenderViewPass for Gpu3dPass {
                     context,
                     (view, samples),
                     (batches, &self.scene, &self.draws.instances),
-                    (&mut gpu.mesh_pool, &mut gpu.vertex_scratch),
-                    self.frame,
+                    &mut gpu.vertex_scratch,
                 );
             }
             schedule::HIZ_PASS_ONE => {
-                return self
-                    .driven
-                    .record_hiz(context, view.id, pass.read(0)?.target, samples);
+                return self.driven.record_hiz(
+                    context,
+                    view.id,
+                    (pass.read(0)?.target, pass.read_residency(0)),
+                    samples,
+                );
             }
             schedule::CULL_RECOVER | schedule::DEPTH_RECOVER | schedule::HIZ_HISTORY
                 if !self.driven.has_previous(context, view.id) =>
@@ -757,9 +765,12 @@ impl RenderViewPass for Gpu3dPass {
             }
             schedule::CULL_RECOVER => return self.driven.recover(context, view.id),
             schedule::HIZ_HISTORY => {
-                return self
-                    .driven
-                    .record_hiz(context, view.id, pass.read(0)?.target, samples);
+                return self.driven.record_hiz(
+                    context,
+                    view.id,
+                    (pass.read(0)?.target, pass.read_residency(0)),
+                    samples,
+                );
             }
             schedule::GTAO | schedule::GTAO_BLUR => {
                 let ao =
@@ -884,7 +895,7 @@ impl RenderViewPass for Gpu3dPass {
         .transpose()?;
         let record = ViewRecord {
             indirect,
-            pool_static: self.driven.cull_limits().is_some(),
+            pool: self.driven.cull_limits().map(|_| &self.driven.pool),
             scene: &self.scene,
             batches,
             draw_indices: &self.draws.instances,
@@ -1006,17 +1017,16 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         _stamp: Option<nara_render_core::RenderPresentationStamp>,
     ) {
         let target = RenderTarget::Image(image);
-        if _stamp.is_none() {
-            self.driven.retire_target(target);
+        if self.driven.retire_target(target, _stamp) {
+            self.scene.instances.lods.retire_target(target);
         }
-        self.scene.instances.lods.retire_target(target);
         #[cfg(feature = "interaction")]
         self.mesh_presentation.invalidate(_world, target, _stamp);
     }
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
         let target = RenderTarget::Window(window);
-        self.driven.retire_target(target);
+        self.driven.retire_target(target, None);
         self.scene.instances.lods.retire_target(target);
         #[cfg(feature = "interaction")]
         self.mesh_presentation.invalidate(_world, target, None);
@@ -1049,7 +1059,6 @@ struct DeviceData {
     context_waker: Option<Waker>,
     pipelines: Pipelines,
     meshes: GpuMeshCache<MeshKey>,
-    mesh_pool: MeshPool,
     instances: InstanceBuffer,
     geometry: GeometryBindings,
     vertex_scratch: Vec<Vertex>,
@@ -1075,7 +1084,6 @@ impl DeviceData {
             context_waker: context.callbacks().redraw_waker(),
             pipelines: Pipelines::new(device, pipeline_cache),
             meshes: GpuMeshCache::new(device, 1024),
-            mesh_pool: MeshPool::default(),
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),
             vertex_scratch: Vec::new(),
@@ -1096,7 +1104,6 @@ impl DeviceData {
     fn clear_instance_bindings(&mut self) {
         self.geometry = GeometryBindings::default();
         self.meshes.clear();
-        self.mesh_pool = MeshPool::default();
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
         self.shadow_commands = Vec::new();
@@ -1155,11 +1162,10 @@ impl DeviceData {
             .transpose()?;
         let wireframe_edges = matches!(pass, DrawPass::Wireframe(..))
             && key.topology == wgpu::PrimitiveTopology::TriangleList;
-        let pooled = if record.pool_static && !wireframe_edges {
-            self.mesh_pool
-                .get_or_upload(context, &draw.mesh, frame, &mut self.vertex_scratch)?
-        } else {
+        let pooled = if wireframe_edges {
             None
+        } else {
+            record.pool.and_then(|pool| pool.resident(&draw.mesh))
         };
         let mesh = if let Some(mesh) = pooled {
             CommandMesh::Pooled(mesh)
@@ -1226,7 +1232,7 @@ struct ViewRecord<'a> {
     draw_indices: &'a [u32],
     data: &'a FrameData,
     indirect: Option<IndirectView<'a>>,
-    pool_static: bool,
+    pool: Option<&'a MeshPool>,
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
@@ -1372,17 +1378,19 @@ impl DrawCommand {
             return 0;
         };
         self.bind_pipeline(pass);
+        if indirect.clear_custom_group {
+            pass.set_bind_group(MATERIAL_BIND_GROUP, None, &[]);
+        }
         mesh.bind(pass, true);
         let submeshes =
             index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
-        // Match the submesh-major order of direct instancing even at equal depth.
-        for submesh in 0..submeshes {
-            for (index, position) in batch.instances.clone().enumerate() {
-                pass.set_vertex_buffer(1, record.data.draw_slot(position));
-                indirect.draw(pass, first + index as u32 * submeshes + submesh, recovery);
-            }
-        }
-        submeshes as usize * batch.instances.len()
+        indirect.draw(
+            pass,
+            first,
+            submeshes,
+            batch.instances.len() as u32,
+            recovery,
+        )
     }
 
     fn bind_pipeline(&self, pass: &mut wgpu::RenderPass<'_>) {

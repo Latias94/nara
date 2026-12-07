@@ -295,6 +295,8 @@ impl<'a> RenderFrameBuilder<'a> {
                 submission_id: None,
                 target,
                 image_registration: destination.image_registration,
+                #[cfg(feature = "wgpu")]
+                presentation_epoch: None,
                 logical_target,
                 adapted_from_window: None,
                 views: views.into(),

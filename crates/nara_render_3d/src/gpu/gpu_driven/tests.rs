@@ -31,7 +31,23 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
         GpuDrivenMode::CpuDirect
     );
     assert!(CullLimits::new(&limits, flags, wgpu::TextureUsages::TEXTURE_BINDING).is_none());
-    limits.max_storage_buffers_per_shader_stage = 3;
+    limits.max_bind_groups_plus_vertex_buffers = 4;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Indirect,
+            CullLimits::new(&limits, flags, HIZ_USAGE)
+        ),
+        GpuDrivenMode::CpuDirect
+    );
+    limits.max_bind_groups_plus_vertex_buffers = 5;
+    assert_eq!(
+        active_mode(
+            GpuDrivenMode::Indirect,
+            CullLimits::new(&limits, flags, HIZ_USAGE)
+        ),
+        GpuDrivenMode::Indirect
+    );
+    limits.max_storage_buffers_per_shader_stage = 4;
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
@@ -126,6 +142,38 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         ..stamp
     });
     assert_eq!(entry.history.previous_clip(key), None);
+}
+
+#[test]
+fn image_invalidation_preserves_newer_cull_submissions() {
+    let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let id = RenderViewId::try_acquire().unwrap();
+    let old = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let new = RenderPresentationStamp {
+        frame_index: 2,
+        ..old
+    };
+    let mut driven = GpuDriven::default();
+    let stats = driven.empty_stats();
+    driven.views.insert(
+        (target, id),
+        CullView {
+            published: Some(old),
+            recorded: Some((new, stats)),
+            ..Default::default()
+        },
+    );
+    assert!(!driven.retire_target(target, Some(old)));
+    let entry = driven.views.get_mut(&(target, id)).unwrap();
+    entry.published = Some(new);
+    entry.recorded = None;
+    assert!(!driven.retire_target(target, Some(old)));
+    assert!(driven.retire_target(target, Some(new)));
+    assert!(driven.views.is_empty());
 }
 
 // Each level represents a partition of the base pixels. An odd tail belongs to

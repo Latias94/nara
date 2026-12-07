@@ -269,7 +269,30 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     let query = state.get(&world).unwrap();
     assert!(query.cast_presented(rtt_ray, options, layers).is_none());
     assert_eq!(query.occluder_distance(rtt_ray, layers), None);
-    renderer.check_errors().unwrap();
+
+    let unregistered = image_target(image.extent().width, image.extent().height);
+    let view = ExtractedView {
+        target: RenderTarget::Image(unregistered.image()),
+        ..image_view
+    };
+    let input = RenderInput::capture(&world, single_target(unregistered, [view]));
+    let (lease, report) = renderer.render_to_image(&world, &input).unwrap();
+    let packet = report.presented_packet(input.packet().target()).unwrap();
+    assert!(packet.image_registration().is_none());
+    let ray = ray_at(packet, Vec3::X);
+    assert!(
+        state
+            .get(&world)
+            .unwrap()
+            .cast_presented(ray, options, layers)
+            .is_some()
+    );
+    wait_for_submission(&gpu, report.submission);
+    gpu.retire().unwrap();
+    let query = state.get(&world).unwrap();
+    assert!(query.cast_presented(ray, options, layers).is_none());
+    assert_eq!(query.occluder_distance(ray, layers), None);
+    drop(lease);
 }
 
 #[test]

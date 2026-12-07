@@ -1,4 +1,4 @@
-use std::{borrow::Cow, num::NonZeroU64};
+use std::{borrow::Cow, num::NonZeroU64, sync::Weak};
 
 use nara_render_core::{Extent2d, gpu::RenderPassContext, shader::builtin::PBR_HIZ};
 
@@ -7,13 +7,23 @@ use crate::MsaaSamples;
 use super::HIZ_USAGE;
 
 const TILE: u32 = 8;
+const SEED_CACHE_SIZE: usize = 4;
 
 pub(super) struct Pyramid {
     pub(super) extent: Extent2d,
     pub(super) view: wgpu::TextureView,
     first_level: wgpu::TextureView,
-    seed_group: Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>,
+    seeds: Vec<SeedBinding>,
+    #[cfg(test)]
+    pub(super) seed_creations: usize,
     levels: Vec<Reduction>,
+}
+
+struct SeedBinding {
+    depth: wgpu::TextureView,
+    params: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    residency: Option<Weak<()>>,
 }
 
 struct Reduction {
@@ -75,45 +85,70 @@ impl Pyramid {
             extent,
             view: texture.create_view(&Default::default()),
             first_level,
-            seed_group: None,
+            seeds: Vec::new(),
+            #[cfg(test)]
+            seed_creations: 0,
             levels: reductions,
         }
+    }
+
+    pub(super) fn prune_seeds(&mut self) {
+        self.seeds.retain(|entry| {
+            entry
+                .residency
+                .as_ref()
+                .is_none_or(|residency| residency.strong_count() != 0)
+        });
     }
 
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         pipelines: &HizPipelines,
-        depth: &wgpu::TextureView,
+        (depth, residency): (&wgpu::TextureView, Option<Weak<()>>),
         samples: MsaaSamples,
         params: &wgpu::Buffer,
     ) {
         let msaa = samples == MsaaSamples::X4;
         let seed = &pipelines.seed[usize::from(msaa)];
-        let group: &wgpu::BindGroup = match &mut self.seed_group {
-            Some((bound_depth, bound_params, group))
-                if bound_depth == depth && bound_params == params =>
-            {
-                group
+        self.prune_seeds();
+        let entry = if let Some(index) = self
+            .seeds
+            .iter()
+            .position(|entry| entry.depth == *depth && entry.params == *params)
+        {
+            self.seeds.remove(index)
+        } else {
+            if self.seeds.len() == SEED_CACHE_SIZE {
+                self.seeds.remove(0);
             }
-            slot => {
-                let group = context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("nara_3d_hiz_seed"),
-                        layout: &seed.layout,
-                        entries: &[
-                            texture_entry(u32::from(msaa), depth),
-                            texture_entry(3, &self.first_level),
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: params.as_entire_binding(),
-                            },
-                        ],
-                    });
-                &slot.insert((depth.clone(), params.clone(), group)).2
+            #[cfg(test)]
+            {
+                self.seed_creations += 1;
+            }
+            let group = context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nara_3d_hiz_seed"),
+                    layout: &seed.layout,
+                    entries: &[
+                        texture_entry(u32::from(msaa), depth),
+                        texture_entry(3, &self.first_level),
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: params.as_entire_binding(),
+                        },
+                    ],
+                });
+            SeedBinding {
+                depth: depth.clone(),
+                params: params.clone(),
+                group,
+                residency,
             }
         };
+        self.seeds.push(entry);
+        let group = &self.seeds.last().expect("seed binding inserted").group;
         let record = |context: &mut RenderPassContext<'_>, pipeline, group, extent: Extent2d| {
             dispatch(
                 context,

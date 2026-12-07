@@ -43,8 +43,8 @@ pub(super) struct FrameDeclaration {
 pub(super) struct FramePlan {
     pub declaration: FrameDeclaration,
     pub graph: CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
-    #[cfg(feature = "render-diagnostics")]
     pub pass_ids: Arc<[PassId]>,
+    pub shared_outputs: Arc<[&'static str]>,
 }
 
 impl FrameDeclaration {
@@ -185,8 +185,13 @@ impl FrameDeclaration {
             .graph
             .compile_with_reuse(PooledTextureDescriptor::can_alias)?;
         Ok(FramePlan {
+            shared_outputs: self
+                .shared_transients
+                .iter()
+                .filter(|shared| !shared.writers.is_empty())
+                .map(|shared| shared.label)
+                .collect(),
             declaration: self,
-            #[cfg(feature = "render-diagnostics")]
             pass_ids: graph.passes().iter().map(|pass| pass.id).collect(),
             graph,
         })
@@ -714,6 +719,14 @@ impl<'a> GraphPass<'a> {
                     .find(|entry| entry.resource == *resource)
             })
             .map_or(&[], |entry| entry.writers.as_slice())
+    }
+
+    /// Tracks the backing allocation of a pooled read across graph submissions.
+    /// The token expires when the texture pool retires the allocation.
+    pub fn read_residency(self, index: usize) -> Option<std::sync::Weak<()>> {
+        let id = *self.reads.get(index)?;
+        let slot = self.bindings.plan.graph.slot(id)?;
+        Some(self.bindings.slots.get(slot)?.weak_residency())
     }
 
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {

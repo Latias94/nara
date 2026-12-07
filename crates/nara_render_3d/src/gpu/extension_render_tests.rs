@@ -157,11 +157,10 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn unrequested_depth_and_normals_allocate_no_attachments_or_draws() {
+fn no_shared_transient_for_unrequested_depth_and_normals() {
     let gpu = request_gpu();
     let image = image_target(32, 32);
     let mut world = scene_world();
-    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     spawn_quad(
         &mut world,
         Vec2::splat(0.9),
@@ -172,26 +171,65 @@ fn unrequested_depth_and_normals_allocate_no_attachments_or_draws() {
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let input = RenderInput::capture(&world, single_target(image, [view]));
-    for samples in SAMPLE_MODES {
-        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
-        let mut renderer = renderer(&gpu, Gpu3dPass::default());
-        for frame in 0..10 {
-            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
-            // Output, HDR color, depth prepass, and (at 4×) multisampled color.
-            assert_eq!(
-                renderer.texture_cache_stats().created,
-                3 + u64::from(samples == MsaaSamples::X4)
-            );
-            // Depth prepass, opaque color, and composite.
-            assert_eq!(report.draw_calls(input.packet().target()), 3);
-            if frame >= 2 {
-                assert_allocation_free(&report);
+    for mode in [crate::GpuDrivenMode::CpuDirect, crate::GpuDrivenMode::Auto] {
+        world.insert_resource(crate::GpuDrivenConfig::new(mode));
+        for samples in SAMPLE_MODES {
+            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            let mut renderer = renderer(&gpu, Gpu3dPass::default());
+            for frame in 0..10 {
+                let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+                // Output, HDR color, depth prepass, and (at 4×) multisampled color.
+                assert_eq!(
+                    renderer.texture_cache_stats().created,
+                    3 + u64::from(samples == MsaaSamples::X4)
+                );
+                assert_no_shared_transient(&report, input.packet().target(), mode, frame);
+                if frame >= 2 {
+                    assert_allocation_free(&report);
+                }
+                drop(output);
+                wait_for_submission(&gpu, report.submission);
             }
-            drop(output);
-            wait_for_submission(&gpu, report.submission);
+            renderer.check_errors().unwrap();
         }
-        renderer.check_errors().unwrap();
     }
+}
+
+fn assert_no_shared_transient(
+    report: &RenderReport,
+    target: nara_render_core::RenderFrameTarget,
+    mode: crate::GpuDrivenMode,
+    frame: usize,
+) {
+    let direct = [
+        PassId("3d.depth_prepass"),
+        PassId("3d.opaque_sky"),
+        PassId("nara.composite"),
+    ];
+    let indirect = [
+        PassId("3d.cull_main"),
+        PassId("3d.depth_prepass"),
+        PassId("3d.hiz_pass_one"),
+        PassId("3d.cull_recover"),
+        PassId("3d.depth_recover"),
+        PassId("3d.hiz_history"),
+        PassId("3d.opaque_sky"),
+        PassId("nara.composite"),
+    ];
+    assert!(report.shared_outputs(target).is_empty());
+    let auto = mode == crate::GpuDrivenMode::Auto;
+    assert_eq!(
+        report.pass_ids(target),
+        if auto {
+            indirect.as_slice()
+        } else {
+            direct.as_slice()
+        }
+    );
+    assert_eq!(
+        report.draw_calls(target),
+        3 + usize::from(auto && frame > 0)
+    );
 }
 
 #[test]

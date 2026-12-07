@@ -486,11 +486,22 @@ impl RenderPassRegistry {
                     return;
                 }
                 let image = image.image();
-                self.image_outputs.retain(|presented| {
-                    presented.image != image
-                        && !matches!(&presented.lifetime,
-                            ImagePresentationLifetime::Registered(registration) if !registration.is_live())
-                });
+                self.image_outputs
+                    .retain(|presented| presented.image != image);
+                let mut index = 0;
+                while let Some(presented) = self.image_outputs.get(index) {
+                    if matches!(&presented.lifetime,
+                        ImagePresentationLifetime::Registered(registration) if !registration.is_live())
+                    {
+                        let retired = self
+                            .image_outputs
+                            .remove(index)
+                            .expect("registered image exists");
+                        self.notify_image_invalidated(world, retired.image, Some(retired.stamp));
+                    } else {
+                        index += 1;
+                    }
+                }
                 let lifetime = if let Some(registration) = registration {
                     ImagePresentationLifetime::Registered(registration.clone())
                 } else if let Some(output) = output {

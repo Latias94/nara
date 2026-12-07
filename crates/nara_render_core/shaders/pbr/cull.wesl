@@ -9,9 +9,9 @@ struct CullParams {
 
 struct InstanceBounds {
     minimum: vec3f,
-    first_argument: u32,
+    draw_slot: u32,
     maximum: vec3f,
-    argument_count: u32,
+    padding: u32,
 }
 
 struct DrawIndexedIndirectArgs {
@@ -22,12 +22,29 @@ struct DrawIndexedIndirectArgs {
     first_instance: u32,
 }
 
+struct DrawTemplate {
+    index_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    instance_base: u32,
+    instance_count: u32,
+    submesh_count: u32,
+}
+
+const OCCLUDED: u32 = 1u;
+const MAIN: u32 = 2u;
+const RECOVERED: u32 = 4u;
+
 @group(0) @binding(0) var<uniform> params: CullParams;
 @group(0) @binding(1) var<storage, read> bounds: array<InstanceBounds>;
-@group(0) @binding(2) var<storage, read> templates: array<DrawIndexedIndirectArgs>;
+@group(0) @binding(2) var<storage, read> templates: array<DrawTemplate>;
 @group(0) @binding(3) var<storage, read_write> indirect: array<DrawIndexedIndirectArgs>;
-@group(0) @binding(4) var<storage, read_write> occluded: array<u32>;
+@group(0) @binding(4) var<storage, read_write> flags: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read_write> draw_slots: array<u32>;
+
+var<workgroup> batch_info: vec3u;
+var<workgroup> scan: array<vec2u, 64>;
 
 fn row(matrix: mat4x4f, index: u32) -> vec4f {
     return vec4f(matrix[0][index], matrix[1][index], matrix[2][index], matrix[3][index]);
@@ -103,24 +120,78 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
     let aabb = bounds[slot];
     let in_frustum = !outside_frustum(aabb, params.current_clip);
     let behind_depth = in_frustum && params.previous_valid != 0u && hidden(aabb, params.previous_clip);
-    occluded[slot] = u32(behind_depth);
-    let count = u32(in_frustum && !behind_depth);
-    for (var arg = aabb.first_argument; arg < aabb.first_argument + aabb.argument_count; arg++) {
-        let input = templates[arg];
-        indirect[arg] = DrawIndexedIndirectArgs(input.index_count, count, input.first_index, input.base_vertex, 0u);
-        indirect[params.argument_count + arg] = DrawIndexedIndirectArgs(input.index_count, 0u, input.first_index, input.base_vertex, 0u);
-    }
+    flags[slot] = select(0u, MAIN, in_frustum && !behind_depth) | select(0u, OCCLUDED, behind_depth);
 }
 
 @compute @workgroup_size(64)
 fn cull_recover(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     let slot = id.x + id.y * groups.x * 64u;
-    if slot >= params.instance_count || occluded[slot] == 0u { return; }
-    let aabb = bounds[slot];
-    if hidden(aabb, params.current_clip) { return; }
-    for (var arg = aabb.first_argument; arg < aabb.first_argument + aabb.argument_count; arg++) {
-        indirect[params.argument_count + arg].instance_count = 1u;
-        // Opaque shading consumes the union in the original draw order.
-        indirect[arg].instance_count = 1u;
+    if slot >= params.instance_count || flags[slot] != OCCLUDED { return; }
+    if !hidden(bounds[slot], params.current_clip) {
+        flags[slot] = OCCLUDED | RECOVERED;
     }
+}
+
+fn compact(argument: u32, lane: u32, recover: bool) {
+    if lane == 0u {
+        batch_info = vec3u(0u);
+        if argument < params.argument_count {
+            let head = templates[argument];
+            batch_info = vec3u(head.instance_base, head.instance_count, head.submesh_count);
+        }
+    }
+    let batch = workgroupUniformLoad(&batch_info);
+    if batch.z == 0u { return; }
+    var counts = vec2u(0u);
+    // One workgroup produces all commands sharing this ordered instance stream.
+    for (var offset = 0u; offset < batch.y; offset += 64u) {
+        let member = offset + lane;
+        let slot = batch.x + member;
+        var visible = vec2u(0u);
+        if member < batch.y {
+            let flag = flags[slot];
+            visible = vec2u(u32((flag & (MAIN | RECOVERED)) != 0u), u32((flag & RECOVERED) != 0u));
+        }
+        scan[lane] = visible;
+        workgroupBarrier();
+        for (var step = 1u; step < 64u; step *= 2u) {
+            var add = vec2u(0u);
+            if lane >= step { add = scan[lane - step]; }
+            workgroupBarrier();
+            scan[lane] += add;
+            workgroupBarrier();
+        }
+        let prefix = counts + scan[lane];
+        if visible.x != 0u { draw_slots[batch.x + prefix.x - 1u] = bounds[slot].draw_slot; }
+        if visible.y != 0u {
+            draw_slots[params.instance_count + batch.x + prefix.y - 1u] = bounds[slot].draw_slot;
+        }
+        counts += scan[63u];
+        workgroupBarrier();
+    }
+    for (var submesh = lane; submesh < batch.z; submesh += 64u) {
+        let command = argument + submesh;
+        let input = templates[command];
+        indirect[command] = DrawIndexedIndirectArgs(input.index_count, counts.x, input.first_index, input.base_vertex, 0u);
+        if recover {
+            indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, counts.y, input.first_index, input.base_vertex, 0u);
+        } else {
+            indirect[params.argument_count + command] = DrawIndexedIndirectArgs(input.index_count, 0u, input.first_index, input.base_vertex, 0u);
+        }
+    }
+    if lane == 0u {
+        // A batch's submeshes share visibility, so its native count is all or zero.
+        indirect[2u * params.argument_count + argument].index_count = select(0u, batch.z, counts.x != 0u);
+        indirect[3u * params.argument_count + argument].index_count = select(0u, batch.z, counts.y != 0u);
+    }
+}
+
+@compute @workgroup_size(64)
+fn compact_main(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
+    compact(id.x + id.y * groups.x, lane, false);
+}
+
+@compute @workgroup_size(64)
+fn compact_recovered(@builtin(workgroup_id) id: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) lane: u32) {
+    compact(id.x + id.y * groups.x, lane, true);
 }

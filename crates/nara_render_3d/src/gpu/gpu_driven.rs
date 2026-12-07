@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem::size_of};
+use std::{collections::HashMap, mem::size_of, sync::Weak};
 
 use nara_core::Mat4;
 use nara_ecs::{Entity, Resource};
@@ -11,7 +11,7 @@ use nara_render_core::{
 use crate::MsaaSamples;
 
 use super::{
-    batch::{ViewBatches, ViewDraws},
+    batch::{IndirectBatch, ViewBatches, ViewDraws},
     mesh::Vertex,
     mesh_pool::{MeshPool, PageCapacity},
     scene::Scene,
@@ -24,7 +24,7 @@ mod render_tests;
 #[cfg(test)]
 mod tests;
 
-use cull::{ARG_STRIDE, CullBuffers, CullPipeline, CullScratch, Params};
+use cull::{ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, Params};
 use hiz::{HizPipelines, Pyramid};
 
 /// Selects how the main 3D raster submits static opaque and masked geometry.
@@ -96,22 +96,25 @@ impl CullLimits {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let workgroups = u64::from(limits.max_compute_workgroups_per_dimension);
-        let arguments = (storage / (2 * ARG_STRIDE))
-            .min(workgroups.saturating_mul(workgroups).saturating_mul(64))
-            .min(u64::from(u32::MAX / 2)) as usize;
+        let arguments = (storage / COMMAND_BYTES)
+            .min(workgroups.saturating_mul(workgroups))
+            .min(u64::from(u32::MAX / 4)) as usize;
         (flags.contains(required)
             && format.contains(HIZ_USAGE)
             && arguments > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
-            && limits.max_bindings_per_bind_group >= 6
+            && limits.max_bindings_per_bind_group >= 7
             && limits.max_sampled_textures_per_shader_stage >= 1
-            && limits.max_storage_buffers_per_shader_stage >= 4
+            && limits.max_storage_buffers_per_shader_stage >= 5
             && limits.max_storage_textures_per_shader_stage >= 1
+            && limits.max_bind_groups_plus_vertex_buffers >= 5
+            && limits.max_bind_groups >= 3
             && limits.max_vertex_buffers >= 2
             && limits.max_vertex_attributes >= 9
             && limits.max_compute_workgroups_per_dimension
                 >= limits.max_texture_dimension_2d.div_ceil(8)
+            && limits.max_compute_workgroup_storage_size >= 528
             && limits.max_compute_invocations_per_workgroup >= 64
             && limits.max_compute_workgroup_size_x >= 64
             && limits.max_compute_workgroup_size_y >= 8)
@@ -170,6 +173,7 @@ impl TemporalHistory {
 
 #[derive(Default)]
 struct CullView {
+    published: Option<RenderPresentationStamp>,
     stats: Option<GpuDrivenStats>,
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
@@ -187,6 +191,7 @@ pub(super) struct GpuDriven {
     views: HashMap<ViewKey, CullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
     scratch: CullScratch,
+    pub(super) pool: MeshPool,
 }
 
 impl GpuDriven {
@@ -224,8 +229,20 @@ impl GpuDriven {
         });
     }
 
-    pub(super) fn retire_target(&mut self, target: RenderTarget) {
-        self.views.retain(|&(resident, _), _| resident != target);
+    pub(super) fn retire_target(
+        &mut self,
+        target: RenderTarget,
+        stamp: Option<RenderPresentationStamp>,
+    ) -> bool {
+        let before = self.views.len();
+        self.views.retain(|&(resident, _), view| {
+            resident != target
+                || stamp.is_some_and(|stamp| {
+                    view.published != Some(stamp)
+                        || view.recorded.is_some_and(|(recorded, _)| recorded != stamp)
+                })
+        });
+        stamp.is_none() || self.views.len() != before
     }
 
     pub(super) fn clear_views(&mut self) {
@@ -242,6 +259,9 @@ impl GpuDriven {
         for view in self.views.values_mut() {
             view.recorded = None;
             view.history.pending = None;
+            if let Some(pyramid) = &mut view.pyramid {
+                pyramid.prune_seeds();
+            }
         }
     }
 
@@ -306,6 +326,7 @@ impl GpuDriven {
                 .filter(|(recorded, _)| *recorded == stamp)
                 .map_or(empty, |(_, stats)| stats);
             (stats.pool_pages, stats.pool_bytes) = pool;
+            entry.published = Some(stamp);
             entry.stats = Some(stats);
             entry.history.publish(stamp);
         }
@@ -320,8 +341,7 @@ impl GpuDriven {
         context: &mut RenderPassContext<'_>,
         (view, samples): (&ExtractedView, MsaaSamples),
         (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
-        (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
-        frame: u64,
+        vertices: &mut Vec<Vertex>,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
         let (cull, hiz) = self
@@ -352,7 +372,7 @@ impl GpuDriven {
         let previous_clip = entry.history.previous_clip(key);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         self.scratch
-            .fill(context, (batches, scene, slots), (pool, vertices), frame)?;
+            .fill(context, (batches, scene, slots), (&mut self.pool, vertices))?;
         let instance_count = self.scratch.bounds.len() as u32;
         let argument_count = batches.indirect_arguments;
         let buffers =
@@ -369,7 +389,7 @@ impl GpuDriven {
             ),
         );
         buffers.bind(device, cull, &pyramid.view);
-        cull.dispatch(context, buffers, instance_count, false)?;
+        cull.dispatch(context, buffers, (instance_count, argument_count), false)?;
         entry.instance_count = instance_count;
         entry.argument_count = argument_count;
         entry.history.pending = Some((stamp, History { key, clip }));
@@ -383,7 +403,7 @@ impl GpuDriven {
         &mut self,
         context: &mut RenderPassContext<'_>,
         id: RenderViewId,
-        depth: RenderTargetView<'_>,
+        (depth, residency): (RenderTargetView<'_>, Option<Weak<()>>),
         samples: MsaaSamples,
     ) -> Result<(), WgpuRenderError> {
         let entry = self
@@ -393,7 +413,13 @@ impl GpuDriven {
         let (_, hiz) = self.pipelines.as_ref().ok_or(missing_cull_data())?;
         let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
         let pyramid = entry.pyramid.as_mut().ok_or(missing_cull_data())?;
-        pyramid.record(context, hiz, depth.view, samples, &buffers.params);
+        pyramid.record(
+            context,
+            hiz,
+            (depth.view, residency),
+            samples,
+            &buffers.params,
+        );
         Ok(())
     }
 
@@ -408,7 +434,12 @@ impl GpuDriven {
             .get_mut(&(context.frame.target().logical_id(), id))
             .ok_or(missing_cull_data())?;
         let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
-        cull.dispatch(context, buffers, entry.instance_count, true)?;
+        cull.dispatch(
+            context,
+            buffers,
+            (entry.instance_count, entry.argument_count),
+            true,
+        )?;
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass2_active = true;
         }
@@ -439,9 +470,18 @@ impl GpuDriven {
         id: RenderViewId,
     ) -> Result<IndirectView<'_>, WgpuRenderError> {
         let entry = self.recorded_view(context, id)?;
+        let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
         Ok(IndirectView {
-            args: &entry.buffers.as_ref().ok_or(missing_cull_data())?.arguments,
-            count: entry.argument_count,
+            args: &buffers.arguments,
+            slots: &buffers.slots,
+            arguments: entry.argument_count,
+            instances: entry.instance_count,
+            clear_custom_group: context.device.limits().max_bind_groups > 3,
+            clear_instance_stream: context.device.limits().max_bind_groups_plus_vertex_buffers == 5,
+            multi_draw: context
+                .device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
         })
     }
 
@@ -465,13 +505,51 @@ impl GpuDriven {
 #[derive(Clone, Copy)]
 pub(super) struct IndirectView<'a> {
     args: &'a wgpu::Buffer,
-    count: u32,
+    slots: &'a wgpu::Buffer,
+    arguments: u32,
+    instances: u32,
+    pub(super) clear_custom_group: bool,
+    clear_instance_stream: bool,
+    multi_draw: bool,
 }
 
 impl IndirectView<'_> {
-    pub(super) fn draw(self, pass: &mut wgpu::RenderPass<'_>, argument: u32, recovery: bool) {
-        let base = if recovery { self.count } else { 0 };
-        pass.draw_indexed_indirect(self.args, u64::from(base + argument) * ARG_STRIDE);
+    pub(super) fn draw(
+        self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: IndirectBatch,
+        submeshes: u32,
+        instances: u32,
+        recovery: bool,
+    ) -> usize {
+        let region = u32::from(recovery);
+        let slot = region * self.instances + batch.instance_base;
+        pass.set_vertex_buffer(
+            1,
+            self.slots
+                .slice(u64::from(slot) * 4..u64::from(slot + instances) * 4),
+        );
+        let base = region * self.arguments + batch.argument;
+        let draws = if self.multi_draw && submeshes > 1 {
+            let count = (2 + region) * self.arguments + batch.argument;
+            pass.multi_draw_indexed_indirect_count(
+                self.args,
+                u64::from(base) * ARG_STRIDE,
+                self.args,
+                u64::from(count) * ARG_STRIDE,
+                submeshes,
+            );
+            1
+        } else {
+            for argument in base..base + submeshes {
+                pass.draw_indexed_indirect(self.args, u64::from(argument) * ARG_STRIDE);
+            }
+            submeshes as usize
+        };
+        if self.clear_instance_stream {
+            pass.set_vertex_buffer(1, None);
+        }
+        draws
     }
 }
 

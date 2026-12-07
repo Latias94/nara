@@ -242,7 +242,6 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
     let gpu = request_gpu();
     let (skipped, enabled) = (image_target(32, 32), image_target(32, 32));
     let mut world = scene_world();
-    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
     spawn_quad(
         &mut world,
         Vec2::splat(0.9),
@@ -264,39 +263,42 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
     };
     let skipped_input = input(skipped);
     let enabled_input = input(enabled);
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    renderer
-        .passes_mut()
-        .register_post_process(
-            PassId("test.target_filtered_shared_probe"),
-            PostProcessStage::BeforeToneMapping,
-            SharedProbe {
-                only_target: Some(RenderTarget::Image(enabled.image())),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    for mode in [crate::GpuDrivenMode::CpuDirect, crate::GpuDrivenMode::Auto] {
+        world.insert_resource(crate::GpuDrivenConfig::new(mode));
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        renderer
+            .passes_mut()
+            .register_post_process(
+                PassId("test.target_filtered_shared_probe"),
+                PostProcessStage::BeforeToneMapping,
+                SharedProbe {
+                    only_target: Some(RenderTarget::Image(enabled.image())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
-    for frame in 0..10 {
-        let (output, report) = renderer.render_to_image(&world, &skipped_input).unwrap();
-        assert_eq!(renderer.texture_cache_stats().created, 4);
-        assert_eq!(report.draw_calls(RenderFrameTarget::Image(skipped)), 3);
-        if frame >= 2 {
-            assert_allocation_free(&report);
+        for frame in 0..10 {
+            let (output, report) = renderer.render_to_image(&world, &skipped_input).unwrap();
+            assert_eq!(renderer.texture_cache_stats().created, 4);
+            assert_no_shared_transient(&report, RenderFrameTarget::Image(skipped), mode, frame);
+            if frame >= 2 {
+                assert_allocation_free(&report);
+            }
+            drop(output);
+            wait_for_submission(&gpu, report.submission);
         }
-        drop(output);
-        wait_for_submission(&gpu, report.submission);
+        let (output, report) = renderer.render_to_image(&world, &enabled_input).unwrap();
+        assert!(renderer.texture_cache_stats().created > 4);
+        assert!(report.draw_calls(RenderFrameTarget::Image(enabled)) > 3);
+        let pixels = ImageReadback::new(&gpu, enabled.extent()).read(&gpu, &output);
+        assert_srgb(
+            raster_pixel(&pixels, enabled.extent(), 16, 16),
+            Vec3::new(0.625, 1.0, 0.0),
+            2,
+        );
+        renderer.check_errors().unwrap();
     }
-    let (output, report) = renderer.render_to_image(&world, &enabled_input).unwrap();
-    assert!(renderer.texture_cache_stats().created > 4);
-    assert!(report.draw_calls(RenderFrameTarget::Image(enabled)) > 3);
-    let pixels = ImageReadback::new(&gpu, enabled.extent()).read(&gpu, &output);
-    assert_srgb(
-        raster_pixel(&pixels, enabled.extent(), 16, 16),
-        Vec3::new(0.625, 1.0, 0.0),
-        2,
-    );
-    renderer.check_errors().unwrap();
 }
 
 #[test]

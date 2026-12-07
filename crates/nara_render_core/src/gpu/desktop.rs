@@ -167,7 +167,6 @@ pub struct DesktopPresentationDriver {
 struct SurfaceSlot {
     surface: Option<DesktopSurface>,
     retry: Option<SurfaceRetry>,
-    degraded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -350,6 +349,30 @@ impl DesktopPresentationDriver {
                 )
             })
             .collect();
+        let mut changed = redraw_targets.clone();
+        if !new_frame && !images.is_empty() {
+            changed.extend(images.iter().copied().map(RenderTarget::Image));
+            let resolved = match self
+                .renderer
+                .as_mut()
+                .map(|renderer| renderer.redraw_packets(world, &frame))
+            {
+                Some(Ok(packets)) => packets,
+                Some(Err(error)) => {
+                    record_error(world, error);
+                    None
+                }
+                None => None,
+            };
+            propagate_image_redraws(resolved.as_deref().unwrap_or(frame.packets()), &mut changed);
+            images.extend(image_packets.keys().copied().filter(|id| {
+                changed.contains(&RenderTarget::Image(*id))
+                    && self
+                        .image_retries
+                        .get(id)
+                        .is_none_or(|retry| now >= retry.at)
+            }));
+        }
         let instance = self
             .renderer
             .as_ref()
@@ -364,7 +387,7 @@ impl DesktopPresentationDriver {
                 slot.retry = None;
                 continue;
             };
-            let fresh = new_frame || redraw_targets.contains(&RenderTarget::Window(id));
+            let fresh = new_frame || changed.contains(&RenderTarget::Window(id));
             if !slot.take_attempt(
                 current.stamp,
                 current.resolution == target.resolution,
@@ -394,20 +417,7 @@ impl DesktopPresentationDriver {
                 eligible.insert(id, current.stamp);
             }
         }
-        if eligible.keys().any(|id| !self.surfaces[id].degraded) || !images.is_empty() {
-            eligible.retain(|id, stamp| {
-                let slot = self.surfaces.get_mut(id).expect("eligible surface exists");
-                if slot.degraded {
-                    slot.retry = Some(SurfaceRetry {
-                        stamp: *stamp,
-                        at: now,
-                    });
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        // Due retries join healthy work. Each failed acquisition has its own backoff.
         if eligible.is_empty() && images.is_empty() {
             return Ok(true);
         }
@@ -439,7 +449,6 @@ impl DesktopPresentationDriver {
                 Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                 Err(error) => {
                     record_error(world, error);
-                    slot.degraded = true;
                     detached.push(id);
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                 }
@@ -458,35 +467,29 @@ impl DesktopPresentationDriver {
             };
             match surface.acquire(&context) {
                 Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
-                    slot.degraded = false;
                     acquired.push((id, extent, frame));
                 }
                 Ok(SurfaceAcquisition::Ready(_)) => {
-                    slot.degraded = true;
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                     invalidated.push(id);
                     reconfigure.push(id);
                 }
                 Ok(SurfaceAcquisition::Occluded | SurfaceAcquisition::Reconfigure) => {
-                    slot.degraded = true;
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                     invalidated.push(id);
                 }
                 Ok(SurfaceAcquisition::Retry)
                 | Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => {
-                    slot.degraded = true;
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                 }
                 Ok(SurfaceAcquisition::Skipped) => invalidated.push(id),
                 Ok(SurfaceAcquisition::Lost) => {
-                    slot.degraded = true;
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                     detached.push(id);
                 }
                 Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                 Err(error) => {
                     record_error(world, error);
-                    slot.degraded = true;
                     slot.retry = SurfaceRetry::after_attempt(stamp, now);
                     detached.push(id);
                 }
@@ -520,6 +523,8 @@ impl DesktopPresentationDriver {
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
+                let deferred = &output.report.needs_fresh_extraction;
+                images.retain(|image| !deferred.contains(&RenderTarget::Image(*image)));
                 for (packet, _) in &output.images {
                     images.remove(&packet.image());
                     self.image_retries.remove(&packet.image());
@@ -528,7 +533,9 @@ impl DesktopPresentationDriver {
                     let Some(stamp) = output.report.presentation_stamp(packets[&id].1.target())
                     else {
                         // Dropping the acquired frame keeps the last completed presentation.
-                        busy.push(id);
+                        if !deferred.contains(&RenderTarget::Window(id)) {
+                            busy.push(id);
+                        }
                         continue;
                     };
                     let mode = acquired.present_mode();
@@ -1027,6 +1034,21 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         self.recovery_passes = None;
         self.device.close();
         completion.map(|()| true)
+    }
+}
+
+fn propagate_image_redraws(
+    packets: &[crate::RenderFramePacket],
+    changed: &mut HashSet<RenderTarget>,
+) {
+    for packet in packets {
+        if packet
+            .image_inputs()
+            .iter()
+            .any(|&image| changed.contains(&RenderTarget::Image(image)))
+        {
+            changed.insert(packet.target().logical_id());
+        }
     }
 }
 
