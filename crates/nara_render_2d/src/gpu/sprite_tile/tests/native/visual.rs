@@ -264,7 +264,7 @@ fn camera_pan_probe(mut harness: NativeSceneTest, view_writes: u64) {
     }
 }
 
-fn sprite_scene(harness: &NativeSceneTest, clear: Color) -> App {
+pub(super) fn sprite_scene(harness: &NativeSceneTest, clear: Color) -> App {
     let mut app = App::new();
     app.add_plugins((
         SpatialPlugin,

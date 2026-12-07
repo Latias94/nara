@@ -23,6 +23,8 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
         layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         tiles: vec![TileDefinition::default()],
+        terrains: Vec::new(),
+        rules: Vec::new(),
     };
     let image = ImageAsset::new(
         ImageExtent::new(1, 1),

@@ -7,11 +7,17 @@ use nara_core::{AssetId, UuidIdError, Vec2};
 use crate::image::SamplerDescriptor;
 
 mod cooked;
+mod rules;
 #[cfg(feature = "runtime")]
 mod runtime_loader;
 #[cfg(feature = "authoring")]
 mod source;
 
+pub use rules::{
+    MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES, MAX_TILESET_TERRAINS,
+    TILE_NEIGHBOR_OFFSETS, TileAutotileRule, TileNeighborMatch, TileRuleCandidate,
+    TileRuleNeighbors, TileTerrain, TileTerrainId,
+};
 #[cfg(feature = "runtime")]
 pub use runtime_loader::{TileSetLoader, TileSetLoaderError};
 
@@ -195,6 +201,10 @@ pub struct TileSetAsset {
     pub sampler: SamplerDescriptor,
     /// Definitions occupy a row-major prefix of the atlas and are indexed by `TileIndex`.
     pub tiles: Vec<TileDefinition>,
+    /// Declaration order assigns each terrain its ID.
+    pub terrains: Vec<TileTerrain>,
+    /// Higher priorities win. Rules of equal priority for a terrain keep declaration order.
+    pub rules: Vec<TileAutotileRule>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -206,6 +216,14 @@ pub enum TileSetAssetError {
     TooManyTiles { count: usize },
     #[error("tile set has {count} definitions for an atlas with {capacity} cells")]
     TilesExceedAtlas { count: usize, capacity: u64 },
+    #[error("invalid tile set terrain rules: {0}")]
+    InvalidTerrainRules(&'static str),
+    #[error("unknown tile terrain {0:?}")]
+    UnknownTerrain(TileTerrainId),
+    #[error("terrain tile {0:?} is outside the tile definitions")]
+    InvalidTerrainTile(TileIndex),
+    #[error("terrain grid dimensions do not match its cell count or exceed the coordinate range")]
+    InvalidTerrainGrid,
     #[error("invalid tile set image ID: {0}")]
     InvalidImageId(#[from] UuidIdError),
     #[error("invalid cooked tile set: {0}")]

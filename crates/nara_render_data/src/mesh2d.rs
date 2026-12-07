@@ -1,0 +1,169 @@
+//! GPU-independent indexed 2D geometry and its authored scene component.
+
+use std::{collections::TryReserveError, sync::Arc};
+
+use nara_asset::AssetProductRef;
+use nara_core::{Color, Vec2};
+use nara_ecs::Component;
+use nara_reflect::Schema;
+use nara_scene::spatial::Transform2d;
+
+use crate::AlphaMode2d;
+
+mod cooked;
+mod procedural;
+#[cfg(feature = "runtime")]
+mod runtime_loader;
+#[cfg(feature = "authoring")]
+mod source;
+
+#[cfg(feature = "runtime")]
+pub use runtime_loader::Mesh2dLoader;
+#[cfg(feature = "authoring")]
+pub use source::{MAX_MESH2D_SOURCE_BYTES, Mesh2dSourceDocument, register_mesh2d_importer};
+
+pub const MAX_MESH2D_VERTICES: usize = 1_048_576;
+pub const MAX_MESH2D_INDICES: usize = 3_145_728;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    feature = "authoring",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct Mesh2dVertex {
+    #[cfg_attr(feature = "authoring", serde(deserialize_with = "source::vector"))]
+    pub position: Vec2,
+    #[cfg_attr(feature = "authoring", serde(deserialize_with = "source::vector"))]
+    pub uv: Vec2,
+    /// Linear RGB with straight alpha.
+    pub color: [f32; 4],
+}
+
+impl Mesh2dVertex {
+    fn is_finite(self) -> bool {
+        self.position.is_finite() && self.uv.is_finite() && self.color.iter().all(|c| c.is_finite())
+    }
+}
+
+/// An immutable triangle list. Clones share the validated geometry and its bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mesh2dAsset(Arc<Geometry>);
+
+#[derive(Debug, PartialEq)]
+struct Geometry {
+    vertices: Vec<Mesh2dVertex>,
+    indices: Vec<u32>,
+    bounds_min: Vec2,
+    bounds_max: Vec2,
+}
+
+impl Mesh2dAsset {
+    pub fn new(vertices: Vec<Mesh2dVertex>, indices: Vec<u32>) -> Result<Self, Mesh2dError> {
+        validate_counts(vertices.len(), indices.len())?;
+        let mut bounds_min = Vec2::splat(f32::INFINITY);
+        let mut bounds_max = Vec2::splat(f32::NEG_INFINITY);
+        for (index, vertex) in vertices.iter().enumerate() {
+            if !vertex.is_finite() {
+                return Err(Mesh2dError::NonFiniteVertex { index });
+            }
+            bounds_min = bounds_min.min(vertex.position);
+            bounds_max = bounds_max.max(vertex.position);
+        }
+        for &index in &indices {
+            if index as usize >= vertices.len() {
+                return Err(Mesh2dError::InvalidIndex { index });
+            }
+        }
+        Ok(Self(Arc::new(Geometry {
+            vertices,
+            indices,
+            bounds_min,
+            bounds_max,
+        })))
+    }
+
+    #[must_use]
+    pub fn vertices(&self) -> &[Mesh2dVertex] {
+        &self.0.vertices
+    }
+
+    #[must_use]
+    pub fn indices(&self) -> &[u32] {
+        &self.0.indices
+    }
+
+    #[must_use]
+    pub fn bounds_min(&self) -> Vec2 {
+        self.0.bounds_min
+    }
+
+    #[must_use]
+    pub fn bounds_max(&self) -> Vec2 {
+        self.0.bounds_max
+    }
+}
+
+/// A scene's durable mesh and optional texture references.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[require(Transform2d)]
+#[schema(id = "nara.Mesh2dSource", version = 1)]
+pub struct Mesh2dSource {
+    pub mesh: AssetProductRef,
+    #[schema(default)]
+    pub texture: Option<AssetProductRef>,
+    #[schema(default = Color::WHITE)]
+    pub tint: Color,
+    #[schema(default)]
+    pub alpha_mode: AlphaMode2d,
+    /// Added to the entity's world Z for painter ordering.
+    #[schema(default)]
+    pub z_order: f32,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Mesh2dError {
+    #[error("mesh vertex count {count} is outside 1..={MAX_MESH2D_VERTICES}")]
+    VertexCount { count: usize },
+    #[error(
+        "mesh index count {count} must be a positive multiple of three up to {MAX_MESH2D_INDICES}"
+    )]
+    IndexCount { count: usize },
+    #[error("mesh vertex {index} contains a non-finite component")]
+    NonFiniteVertex { index: usize },
+    #[error("mesh index {index} is outside the vertex list")]
+    InvalidIndex { index: u32 },
+    #[error("invalid procedural mesh: {0}")]
+    InvalidGeometry(&'static str),
+    #[error("invalid cooked mesh: {0}")]
+    InvalidCooked(&'static str),
+    #[error("unsupported mesh version {0}")]
+    UnsupportedVersion(u16),
+    #[error("could not allocate mesh data: {0}")]
+    Capacity(#[from] TryReserveError),
+    #[cfg(feature = "authoring")]
+    #[error("mesh source exceeds the {MAX_MESH2D_SOURCE_BYTES}-byte limit")]
+    SourceTooLarge,
+    #[cfg(feature = "authoring")]
+    #[error("mesh source is not UTF-8: {0}")]
+    SourceUtf8(#[from] std::str::Utf8Error),
+    #[cfg(feature = "authoring")]
+    #[error("invalid mesh source: {0}")]
+    Ron(#[from] ron::error::SpannedError),
+    #[cfg(all(feature = "runtime", not(feature = "authoring")))]
+    #[error("loading mesh source requires the 'authoring' feature")]
+    SourceDisabled,
+}
+
+fn validate_counts(vertex_count: usize, index_count: usize) -> Result<(), Mesh2dError> {
+    if !(1..=MAX_MESH2D_VERTICES).contains(&vertex_count) {
+        return Err(Mesh2dError::VertexCount {
+            count: vertex_count,
+        });
+    }
+    if !(3..=MAX_MESH2D_INDICES).contains(&index_count) || !index_count.is_multiple_of(3) {
+        return Err(Mesh2dError::IndexCount { count: index_count });
+    }
+    Ok(())
+}

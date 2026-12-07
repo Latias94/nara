@@ -1,0 +1,359 @@
+use std::cmp::Reverse;
+
+use nara_core::DeterministicRng;
+
+use super::{TileIndex, TileSetAsset, TileSetAssetError};
+
+pub const MAX_TILESET_TERRAINS: usize = 4096;
+pub const MAX_TILE_TERRAIN_NAME_BYTES: usize = 128;
+pub const MAX_TILESET_RULES: usize = 16_384;
+pub const MAX_TILE_RULE_CANDIDATES: usize = 64;
+
+/// Grid offsets in N, NE, E, SE, S, SW, W, NW order. North is positive Y.
+pub const TILE_NEIGHBOR_OFFSETS: [(i32, i32); 8] = [
+    (0, 1),
+    (1, 1),
+    (1, 0),
+    (1, -1),
+    (0, -1),
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+];
+
+/// Index into the tileset's terrain list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TileTerrainId(pub u16);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct TileTerrain {
+    pub name: String,
+    pub default_tile: TileIndex,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TileNeighborMatch {
+    #[default]
+    Any,
+    SameTerrain,
+    /// An empty cell or a cell of another terrain.
+    DifferentTerrain,
+    Empty,
+    Terrain(TileTerrainId),
+}
+
+impl TileNeighborMatch {
+    fn matches(self, terrain: TileTerrainId, cell: Option<TileTerrainId>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::SameTerrain => cell == Some(terrain),
+            Self::DifferentTerrain => cell != Some(terrain),
+            Self::Empty => cell.is_none(),
+            Self::Terrain(id) => cell == Some(id),
+        }
+    }
+}
+
+/// An eight-neighbor rule mask. Omitted directions in RON match any cell.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TileRuleNeighbors {
+    pub n: TileNeighborMatch,
+    pub ne: TileNeighborMatch,
+    pub e: TileNeighborMatch,
+    pub se: TileNeighborMatch,
+    pub s: TileNeighborMatch,
+    pub sw: TileNeighborMatch,
+    pub w: TileNeighborMatch,
+    pub nw: TileNeighborMatch,
+}
+
+impl TileRuleNeighbors {
+    #[must_use]
+    pub const fn new([n, ne, e, se, s, sw, w, nw]: [TileNeighborMatch; 8]) -> Self {
+        Self {
+            n,
+            ne,
+            e,
+            se,
+            s,
+            sw,
+            w,
+            nw,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_array(self) -> [TileNeighborMatch; 8] {
+        [
+            self.n, self.ne, self.e, self.se, self.s, self.sw, self.w, self.nw,
+        ]
+    }
+
+    /// Matches the four cardinal directions and ignores diagonals.
+    #[must_use]
+    pub const fn cardinal(
+        n: TileNeighborMatch,
+        e: TileNeighborMatch,
+        s: TileNeighborMatch,
+        w: TileNeighborMatch,
+    ) -> Self {
+        use TileNeighborMatch::Any;
+        Self::new([n, Any, e, Any, s, Any, w, Any])
+    }
+
+    /// Builds a blob rule from same-terrain bits, with North at bit zero. A diagonal
+    /// constrains the rule only when both adjacent cardinal directions connect.
+    #[must_use]
+    pub fn blob(mask: u8) -> Self {
+        use TileNeighborMatch::{Any, DifferentTerrain, SameTerrain};
+        let connected = |index| mask & (1u8 << index) != 0;
+        Self::new(std::array::from_fn(|index| {
+            if index % 2 != 0 && !(connected(index - 1) && connected((index + 1) % 8)) {
+                Any
+            } else if connected(index) {
+                SameTerrain
+            } else {
+                DifferentTerrain
+            }
+        }))
+    }
+
+    fn matches(self, terrain: TileTerrainId, cells: [Option<TileTerrainId>; 8]) -> bool {
+        self.as_array()
+            .into_iter()
+            .zip(cells)
+            .all(|(constraint, cell)| constraint.matches(terrain, cell))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct TileRuleCandidate {
+    pub tile: TileIndex,
+    pub weight: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct TileAutotileRule {
+    pub terrain: TileTerrainId,
+    pub priority: i16,
+    pub neighbors: TileRuleNeighbors,
+    #[cfg_attr(
+        feature = "authoring",
+        serde(deserialize_with = "super::source::read_candidates")
+    )]
+    pub candidates: Vec<TileRuleCandidate>,
+}
+
+impl TileAutotileRule {
+    pub(super) const fn order(&self) -> (TileTerrainId, Reverse<i16>) {
+        (self.terrain, Reverse(self.priority))
+    }
+
+    fn choose(&self, seed: u64) -> Option<TileIndex> {
+        if self.candidates.len() > MAX_TILE_RULE_CANDIDATES {
+            return None;
+        }
+        let total = self
+            .candidates
+            .iter()
+            .map(|entry| u32::from(entry.weight))
+            .sum();
+        let mut offset = DeterministicRng::from_seed(seed).next_u32_bounded(total);
+        for candidate in &self.candidates {
+            let weight = u32::from(candidate.weight);
+            if offset < weight {
+                return Some(candidate.tile);
+            }
+            offset -= weight;
+        }
+        None
+    }
+}
+
+impl TileSetAsset {
+    /// Resolves the highest-priority matching rule for a known terrain. Equal priorities
+    /// use declaration order. Candidate order determines the weighted intervals.
+    #[must_use]
+    pub fn resolve_rule_tile(
+        &self,
+        terrain: TileTerrainId,
+        neighbors: [Option<TileTerrainId>; 8],
+        seed: u64,
+    ) -> Option<TileIndex> {
+        let default = self.terrains.get(usize::from(terrain.0))?.default_tile;
+        let mut best: Option<&TileAutotileRule> = None;
+        for rule in &self.rules {
+            if rule.terrain == terrain
+                && best.is_none_or(|best| rule.priority > best.priority)
+                && rule.neighbors.matches(terrain, neighbors)
+            {
+                best = Some(rule);
+            }
+        }
+        Some(best.and_then(|rule| rule.choose(seed)).unwrap_or(default))
+    }
+
+    /// Resolves a tile using a stable seed for this signed grid coordinate within a layer.
+    #[must_use]
+    pub fn resolve_rule_tile_at(
+        &self,
+        terrain: TileTerrainId,
+        neighbors: [Option<TileTerrainId>; 8],
+        (x, y): (i32, i32),
+        layer_seed: u64,
+    ) -> Option<TileIndex> {
+        let coordinate = u64::from(x as u32) << 32 | u64::from(y as u32);
+        self.resolve_rule_tile(terrain, neighbors, layer_seed ^ coordinate)
+    }
+
+    /// Resolves a row-major grid in increasing X and Y from `origin`. Positions beyond the
+    /// grid are empty. Unknown terrain IDs are errors, and empty input cells stay empty.
+    pub fn resolve_terrain_grid(
+        &self,
+        cells: &[Option<TileTerrainId>],
+        width: u32,
+        height: u32,
+        origin: (i32, i32),
+        layer_seed: u64,
+    ) -> Result<Vec<Option<TileIndex>>, TileSetAssetError> {
+        if usize::try_from(u64::from(width) * u64::from(height)).ok() != Some(cells.len()) {
+            return Err(TileSetAssetError::InvalidTerrainGrid);
+        }
+        if cells.is_empty() {
+            return Ok(Vec::new());
+        }
+        if i64::from(origin.0) + i64::from(width) - 1 > i64::from(i32::MAX)
+            || i64::from(origin.1) + i64::from(height) - 1 > i64::from(i32::MAX)
+        {
+            return Err(TileSetAssetError::InvalidTerrainGrid);
+        }
+        for terrain in cells.iter().flatten() {
+            validate_terrain_id(*terrain, self.terrains.len())?;
+        }
+        let mut resolved = Vec::new();
+        resolved.try_reserve_exact(cells.len())?;
+        for (index, &terrain) in cells.iter().enumerate() {
+            resolved.push(terrain.and_then(|terrain| {
+                let x = (index % width as usize) as i64;
+                let y = (index / width as usize) as i64;
+                let neighbors = TILE_NEIGHBOR_OFFSETS.map(|(dx, dy)| {
+                    let nx = x + i64::from(dx);
+                    let ny = y + i64::from(dy);
+                    if (0..i64::from(width)).contains(&nx) && (0..i64::from(height)).contains(&ny) {
+                        cells[ny as usize * width as usize + nx as usize]
+                    } else {
+                        None
+                    }
+                });
+                self.resolve_rule_tile_at(
+                    terrain,
+                    neighbors,
+                    (
+                        (i64::from(origin.0) + x) as i32,
+                        (i64::from(origin.1) + y) as i32,
+                    ),
+                    layer_seed,
+                )
+            }));
+        }
+        Ok(resolved)
+    }
+
+    pub(super) fn validate_rule_data(&self) -> Result<(), TileSetAssetError> {
+        validate_rule_counts(self.terrains.len(), self.rules.len())?;
+        for terrain in &self.terrains {
+            validate_name(terrain.name.len())?;
+            validate_tile(terrain.default_tile, self.tiles.len())?;
+        }
+        for rule in &self.rules {
+            validate_rule_header(
+                rule.terrain,
+                rule.neighbors,
+                rule.candidates.len(),
+                self.terrains.len(),
+            )?;
+            for &candidate in &rule.candidates {
+                validate_candidate(candidate, self.tiles.len())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_rule_counts(terrains: usize, rules: usize) -> Result<(), TileSetAssetError> {
+    if terrains > MAX_TILESET_TERRAINS || rules > MAX_TILESET_RULES {
+        return Err(TileSetAssetError::InvalidTerrainRules(
+            "too many terrains or rules",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_name(bytes: usize) -> Result<(), TileSetAssetError> {
+    if !(1..=MAX_TILE_TERRAIN_NAME_BYTES).contains(&bytes) {
+        return Err(TileSetAssetError::InvalidTerrainRules(
+            "terrain name length is out of range",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_terrain_id(
+    id: TileTerrainId,
+    count: usize,
+) -> Result<(), TileSetAssetError> {
+    if usize::from(id.0) >= count {
+        return Err(TileSetAssetError::UnknownTerrain(id));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tile(tile: TileIndex, count: usize) -> Result<(), TileSetAssetError> {
+    if tile.raw() as usize >= count {
+        return Err(TileSetAssetError::InvalidTerrainTile(tile));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_rule_header(
+    terrain: TileTerrainId,
+    neighbors: TileRuleNeighbors,
+    count: usize,
+    terrains: usize,
+) -> Result<(), TileSetAssetError> {
+    validate_terrain_id(terrain, terrains)?;
+    for neighbor in neighbors.as_array() {
+        if let TileNeighborMatch::Terrain(id) = neighbor {
+            validate_terrain_id(id, terrains)?;
+        }
+    }
+    if !(1..=MAX_TILE_RULE_CANDIDATES).contains(&count) {
+        return Err(TileSetAssetError::InvalidTerrainRules(
+            "candidate count is out of range",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_candidate(
+    candidate: TileRuleCandidate,
+    count: usize,
+) -> Result<(), TileSetAssetError> {
+    validate_tile(candidate.tile, count)?;
+    if candidate.weight == 0 {
+        return Err(TileSetAssetError::InvalidTerrainRules(
+            "candidate weight must be positive",
+        ));
+    }
+    Ok(())
+}

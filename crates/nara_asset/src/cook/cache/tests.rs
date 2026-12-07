@@ -26,7 +26,7 @@ fn cache_key_versions_invalidate_existing_nic1_bundles() {
     let previous = bundle(b"previous product bytes");
     for (codec, product_format) in [
         (
-            b"nara.import-cache.codec.v1".as_slice(),
+            b"nara.import-cache.codec.v0".as_slice(),
             Some(COOKED_PRODUCT_FORMAT_VERSION),
         ),
         (NIC1_CODEC_VERSION, None),

@@ -25,6 +25,7 @@ use crate::{
 
 use super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid, ShadowViews};
 use geometry::{FrameGeometry, TileBuffers};
+use meshes::{DrawPosition, Indices, MeshBuffers2d, QueuedMesh};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
 use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials, RejectedPipelines};
 pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
@@ -32,6 +33,7 @@ use textures::SpriteTextureCache;
 use view_uniform::{VIEW_UNIFORM_BYTES, WgpuTileView, WgpuViewUniform};
 
 mod geometry;
+mod meshes;
 mod pipeline;
 mod promotion;
 mod textures;
@@ -51,6 +53,7 @@ pub struct SpriteTilePass {
     lighting: LightPass2d,
     frame: u64,
     sprites: SpriteBatches,
+    meshes: Vec<Vec<QueuedMesh>>,
     custom_batches: Vec<Vec<usize>>,
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,
@@ -74,6 +77,7 @@ impl SpriteTilePass {
     fn clear_capture(&mut self) {
         self.prepared = None;
         self.sprites = SpriteBatches::default();
+        self.meshes.clear();
         self.custom_batches.clear();
         self.draw_owners = DrawOwners::default();
         self.view_lighting.clear();
@@ -117,9 +121,11 @@ impl SpriteTilePass {
     ) -> Result<Vec<PreparedView>, WgpuRenderError> {
         let packet = ctx.frame;
         let views = packet.views();
-        if self.sprites.as_slice().iter().all(|batch| {
-            batch.instances.is_empty() || packet.local_view_index(batch.view_index).is_none()
-        }) {
+        if self.meshes.iter().all(Vec::is_empty)
+            && self.sprites.as_slice().iter().all(|batch| {
+                batch.instances.is_empty() || packet.local_view_index(batch.view_index).is_none()
+            })
+        {
             return Ok((0..views.len()).map(|_| PreparedView::default()).collect());
         }
         let submission = self.frame;
@@ -128,11 +134,18 @@ impl SpriteTilePass {
         let mut custom = HashMap::new();
         let selected;
         let mut geometry = if self.custom_batches.iter().all(Vec::is_empty) {
-            let batches = self
-                .sprites
-                .as_slice()
-                .iter()
-                .filter_map(|batch| Some((packet.local_view_index(batch.view_index)?, batch)));
+            let batches =
+                self.sprites
+                    .as_slice()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, batch)| {
+                        Some((
+                            packet.local_view_index(batch.view_index)?,
+                            DrawPosition(index, 0),
+                            batch,
+                        ))
+                    });
             FrameGeometry::collect(views, batches)?
         } else {
             selected = native.select_batches(
@@ -146,7 +159,7 @@ impl SpriteTilePass {
                 if let Some(material) = selected.material.as_deref() {
                     custom.insert(std::ptr::from_ref(batch), material);
                 }
-                (selected.view_index, batch)
+                (selected.view_index, selected.position, batch)
             });
             FrameGeometry::collect(views, batches)?
         };
@@ -187,9 +200,14 @@ impl SpriteTilePass {
             .transpose()?;
         let mut chunks = HashMap::new();
 
+        let mesh_transforms = meshes::prepare_transforms(ctx, &self.meshes)?;
+        let mut mesh_instance = 0u32;
         let mut prepared = Vec::with_capacity(views.len());
-        for ((view, geometry), lighting) in
-            views.iter().zip(geometry.views).zip(&self.view_lighting)
+        for (((view, geometry), lighting), meshes) in views
+            .iter()
+            .zip(geometry.views)
+            .zip(&self.view_lighting)
+            .zip(&self.meshes)
         {
             let Some(mapping) = view.mapping_2d() else {
                 prepared.push(PreparedView::default());
@@ -246,9 +264,23 @@ impl SpriteTilePass {
                             chunk.world_translation,
                         ));
                     }
-                    Ok(prepared)
+                    Ok((draw.position, prepared))
                 })
                 .collect::<Result<Vec<_>, WgpuRenderError>>()?;
+            let mesh_draws = if let Some(transforms) = &mesh_transforms {
+                meshes
+                    .iter()
+                    .map(|mesh| {
+                        let draw =
+                            native.prepare_mesh(ctx, mesh, transforms, mesh_instance, target)?;
+                        mesh_instance += 1;
+                        Ok(draw)
+                    })
+                    .collect::<Result<_, WgpuRenderError>>()?
+            } else {
+                Vec::new()
+            };
+            let draws = meshes::interleave(draws, mesh_draws);
             let view_binding = uniforms
                 .as_ref()
                 .zip(geometry.uniform_offset)
@@ -290,6 +322,7 @@ impl RenderViewPass for SpriteTilePass {
             native.frame = self.frame;
             native.pipelines.prune(self.frame);
             native.tiles.prune(self.frame);
+            native.meshes.prune(self.frame);
             native.textures.prune(self.frame);
             native.uniforms.prune(self.frame);
         }
@@ -311,6 +344,7 @@ impl RenderViewPass for SpriteTilePass {
         self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
             batches.for_packet(world, frame)
         });
+        self.meshes = meshes::capture(world, frame, &self.sprites);
         self.custom_batches.clear();
         self.custom_batches
             .resize_with(frame.views().len(), Vec::new);
@@ -334,6 +368,15 @@ impl RenderViewPass for SpriteTilePass {
                 }
                 if batch.material_extension.is_some() {
                     self.custom_batches[view].push(index);
+                }
+            }
+        }
+        if capture_lighting {
+            for (lighting, meshes) in self.view_lighting.iter_mut().zip(&self.meshes) {
+                for mesh in meshes {
+                    lighting.has_lit |= !mesh.unlit();
+                    lighting.has_unlit |= mesh.unlit();
+                    lighting.has_additive |= mesh.alpha_mode() == AlphaMode2d::Additive;
                 }
             }
         }
@@ -691,6 +734,7 @@ struct NativeScene {
     rejected: RejectedPipelines,
     diagnostics: MaterialDrawDiagnostics2d,
     tiles: TileBuffers,
+    meshes: MeshBuffers2d,
     tile_projection: Projection,
     uniforms: UniformBindings,
 }
@@ -716,6 +760,7 @@ impl NativeScene {
             rejected: RejectedPipelines::default(),
             diagnostics: MaterialDrawDiagnostics2d::default(),
             tiles: TileBuffers::default(),
+            meshes: MeshBuffers2d::default(),
             tile_projection: Projection::for_tiles(device),
             uniforms: UniformBindings::default(),
         }
@@ -747,17 +792,14 @@ impl NativeScene {
     fn pipeline_key(
         &self,
         batch: &SpriteBatch,
-        (format, mixed, split_alpha): (wgpu::TextureFormat, bool, bool),
+        target: (wgpu::TextureFormat, bool, bool),
     ) -> DrawPipelineKey {
-        DrawPipelineKey {
-            format,
-            mixed,
-            preserve_additive_alpha: (split_alpha
-                && batch.material.alpha_mode == AlphaMode2d::Additive)
-                .then_some(batch.unlit),
-            alpha: batch.material.alpha_mode,
-            projection: self.tile_projection.for_batch(batch),
-        }
+        DrawPipelineKey::new(
+            target,
+            batch.material.alpha_mode,
+            self.tile_projection.for_batch(batch),
+            batch.unlit,
+        )
     }
 
     fn prepare_draw(
@@ -812,6 +854,7 @@ impl NativeScene {
             projection: key.projection,
             buffer: buffer.clone(),
             instances,
+            indexed: None,
             texture,
             material,
             view_binding: None,
@@ -915,6 +958,7 @@ fn append_uniform(
     Ok(offset as u64)
 }
 
+#[derive(Clone)]
 struct Draw {
     pipeline: wgpu::RenderPipeline,
     coverage_pipeline: Option<wgpu::RenderPipeline>,
@@ -922,6 +966,7 @@ struct Draw {
     projection: Projection,
     buffer: wgpu::Buffer,
     instances: Range<u32>,
+    indexed: Option<Indices>,
     texture: wgpu::BindGroup,
     material: Option<wgpu::BindGroup>,
     view_binding: Option<wgpu::BindGroup>,
@@ -1037,7 +1082,13 @@ fn draw_run(
             pass.set_bind_group(2, view, &[]);
         }
         pass.set_vertex_buffer(0, draw.buffer.slice(..));
-        pass.draw(0..6, draw.instances.clone());
+        if let Some(indexed) = &draw.indexed {
+            pass.set_vertex_buffer(1, indexed.transforms.slice(..));
+            pass.set_index_buffer(indexed.buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..indexed.count, 0, draw.instances.clone());
+        } else {
+            pass.draw(0..6, draw.instances.clone());
+        }
     }
 }
 

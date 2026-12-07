@@ -2,6 +2,7 @@
 
 #[cfg(feature = "tilemap-source-hydration")]
 mod hydration;
+mod terrain;
 
 use std::collections::BTreeMap;
 #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -19,8 +20,10 @@ pub use crate::material::SpriteMaterial as TileSetMaterial;
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
 
 pub use nara_asset::tilemap::{
-    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion, TileDefinition,
-    TileIndex, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
+    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
+    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRuleCandidate,
+    TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
+    TileTerrain, TileTerrainId,
 };
 
 pub const DEFAULT_TILE_SIZE: Vec2 = Vec2::new(16.0, 16.0);
@@ -258,6 +261,8 @@ pub struct Tilemap {
     /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
     pub y_sort_anchor: Option<Vec2>,
     cells: BTreeMap<TileCoord, TileCell>,
+    terrains: BTreeMap<TileCoord, TileTerrainId>,
+    terrain_seed: u64,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
     #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -275,6 +280,8 @@ impl Clone for Tilemap {
             sort_key: self.sort_key,
             y_sort_anchor: self.y_sort_anchor,
             cells: self.cells.clone(),
+            terrains: self.terrains.clone(),
+            terrain_seed: self.terrain_seed,
             chunks: self.chunks.clone(),
             next_dirty_revision: self.next_dirty_revision,
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -292,6 +299,8 @@ impl PartialEq for Tilemap {
             && self.sort_key == other.sort_key
             && self.y_sort_anchor == other.y_sort_anchor
             && self.cells == other.cells
+            && self.terrains == other.terrains
+            && self.terrain_seed == other.terrain_seed
             && self.next_dirty_revision == other.next_dirty_revision
             && self.dirty_chunks().eq(other.dirty_chunks())
     }
@@ -309,6 +318,8 @@ impl Tilemap {
             sort_key: 0,
             y_sort_anchor: None,
             cells: BTreeMap::new(),
+            terrains: BTreeMap::new(),
+            terrain_seed: 0,
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
