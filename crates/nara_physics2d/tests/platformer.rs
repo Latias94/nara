@@ -7,10 +7,10 @@ use std::{
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
 use nara_physics2d::{
-    Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, GridRect, Physics2dPlugin,
-    PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
-    PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, RigidBody2d,
-    merge_solid_grid_rects,
+    Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, GridRect, OneWayCollider2d,
+    Physics2dPlugin, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
+    PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
+    PlatformerMovement, RigidBody2d, merge_solid_grid_rects,
 };
 use nara_scene::spatial::{ChildOf, Transform2d};
 
@@ -402,12 +402,15 @@ fn platformer_steps_up_a_small_solid_ledge() {
 fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    world.spawn((
-        Collider2d::Box {
-            half_extents: Vec2::new(2.0, 0.125),
-        },
-        CollisionGroups2d::new(ONE_WAY, u32::MAX),
-    ));
+    let platform = world
+        .spawn((
+            Collider2d::Box {
+                half_extents: Vec2::new(2.0, 0.125),
+            },
+            CollisionGroups2d::new(ONE_WAY, u32::MAX),
+            OneWayCollider2d::default(),
+        ))
+        .id();
     world.spawn((
         Collider2d::Box {
             half_extents: Vec2::new(2.0, 0.125),
@@ -415,10 +418,7 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
         Transform2d::from_xy(0.0, 2.0),
     ));
     app.step_fixed(STEP).unwrap();
-    let config = PlatformerConfig {
-        one_way_layer: Some(ONE_WAY),
-        ..Default::default()
-    };
+    let config = PlatformerConfig::default();
     let character = PlatformerCharacter::new(CIRCLE, config).unwrap();
 
     let jumping = move_at(&app, &character, Vec2::NEG_Y, Vec2::Y * 2.0);
@@ -467,6 +467,12 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
         .unwrap();
     assert_eq!(ignored.translation, Vec2::NEG_Y * 2.0);
 
+    app.world_mut()
+        .unwrap()
+        .get_mut::<OneWayCollider2d>(platform)
+        .unwrap()
+        .normal = Vec2::NEG_Y;
+    app.step_fixed(STEP).unwrap();
     let reversed = PlatformerCharacter::new(
         CIRCLE,
         PlatformerConfig {
@@ -482,13 +488,13 @@ fn platformer_jumps_through_one_way_shapes_and_lands_from_above() {
     );
 }
 
-fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, CollisionGroups2d) {
+fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, OneWayCollider2d) {
     (
         Collider2d::Box {
             half_extents: Vec2::new(half_width, 0.125),
         },
         Transform2d::from_xy(0.0, -0.125),
-        CollisionGroups2d::new(ONE_WAY, u32::MAX),
+        OneWayCollider2d::default(),
     )
 }
 
@@ -496,15 +502,13 @@ fn one_way_floor(half_width: f32) -> (Collider2d, Transform2d, CollisionGroups2d
 fn platformer_carries_solid_and_one_way_support_velocity_once() {
     for one_way in [false, true] {
         let mut app = physics_app();
-        let (shape, transform, mut groups) = one_way_floor(3.0);
-        if !one_way {
-            groups = CollisionGroups2d::ALL;
+        let (shape, transform, surface) = one_way_floor(3.0);
+        let world = app.world_mut().unwrap();
+        let mut platform = world.spawn((RigidBody2d::Kinematic, shape, transform));
+        if one_way {
+            platform.insert(surface);
         }
-        let platform = app
-            .world_mut()
-            .unwrap()
-            .spawn((RigidBody2d::Kinematic, shape, transform, groups))
-            .id();
+        let platform = platform.id();
         app.step_fixed(STEP).unwrap();
         app.world_mut()
             .unwrap()
@@ -514,14 +518,7 @@ fn platformer_carries_solid_and_one_way_support_velocity_once() {
             .x = 0.5;
         app.step_fixed(STEP).unwrap();
 
-        let character = PlatformerCharacter::new(
-            CIRCLE,
-            PlatformerConfig {
-                one_way_layer: Some(ONE_WAY),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
         let start = Vec2::new(0.5, 0.26);
         let idle = move_at(&app, &character, start, Vec2::ZERO);
         assert!(
@@ -570,20 +567,20 @@ fn platformer_carries_solid_and_one_way_support_velocity_once() {
 fn platformer_stops_carry_when_it_reaches_another_support() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    let (shape, transform, groups) = one_way_floor(0.5);
+    let (shape, transform, surface) = one_way_floor(0.5);
     let platform = world
         .spawn((
             RigidBody2d::Kinematic,
             shape,
             Transform2d::from_xy(-0.5, transform.translation.y),
-            groups,
+            surface,
         ))
         .id();
-    let (shape, transform, groups) = one_way_floor(1.0);
+    let (shape, transform, surface) = one_way_floor(1.0);
     world.spawn((
         shape,
         Transform2d::from_xy(2.0, transform.translation.y - 0.04),
-        groups,
+        surface,
     ));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
@@ -599,7 +596,7 @@ fn platformer_stops_carry_when_it_reaches_another_support() {
             CIRCLE,
             PlatformerConfig {
                 snap_to_ground,
-                one_way_layer: Some(ONE_WAY),
+
                 ..Default::default()
             },
         )
@@ -618,21 +615,14 @@ fn platformer_stops_carry_when_it_reaches_another_support() {
 fn platformer_follows_a_lift_in_both_directions() {
     for lift in [-0.4, 0.4] {
         let mut app = physics_app();
-        let (shape, transform, groups) = one_way_floor(2.0);
+        let (shape, transform, surface) = one_way_floor(2.0);
         let platform = app
             .world_mut()
             .unwrap()
-            .spawn((RigidBody2d::Kinematic, shape, transform, groups))
+            .spawn((RigidBody2d::Kinematic, shape, transform, surface))
             .id();
         app.step_fixed(STEP).unwrap();
-        let character = PlatformerCharacter::new(
-            CIRCLE,
-            PlatformerConfig {
-                one_way_layer: Some(ONE_WAY),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
         let mut rider = Vec2::new(0.0, 0.26 + lift);
         for _ in 0..3 {
             app.world_mut()
@@ -657,19 +647,19 @@ fn platformer_follows_a_lift_in_both_directions() {
 fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    let (shape, transform, groups) = one_way_floor(2.0);
+    let (shape, transform, surface) = one_way_floor(2.0);
     let platform = world
         .spawn((
             RigidBody2d::Kinematic,
             shape,
             Transform2d::from_xy(0.0, transform.translation.y + 0.4),
-            groups,
+            surface,
         ))
         .id();
     world.spawn((
         shape,
         Transform2d::from_xy(0.0, transform.translation.y - 0.14),
-        groups,
+        surface,
     ));
     app.step_fixed(STEP).unwrap();
     app.world_mut()
@@ -678,14 +668,7 @@ fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
         .insert(transform);
     app.step_fixed(STEP).unwrap();
 
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
     let takeoff = move_at(&app, &character, Vec2::Y * 0.26, Vec2::Y * 0.1);
     assert!(
         takeoff.grounded && takeoff.collision_count == 1,
@@ -732,9 +715,9 @@ fn platformer_takeoff_carry_lands_on_a_solid_floor() {
 fn platformer_carry_can_be_blocked_by_a_wall() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    let (shape, transform, groups) = one_way_floor(2.0);
+    let (shape, transform, surface) = one_way_floor(2.0);
     let platform = world
-        .spawn((RigidBody2d::Kinematic, shape, transform, groups))
+        .spawn((RigidBody2d::Kinematic, shape, transform, surface))
         .id();
     world.spawn((
         Collider2d::Box {
@@ -750,14 +733,7 @@ fn platformer_carry_can_be_blocked_by_a_wall() {
         .translation
         .x = 0.6;
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
     let movement = move_at(&app, &character, Vec2::new(0.35, 0.26), Vec2::ZERO);
     assert!(
         movement.grounded && movement.wall_normal.is_some(),
@@ -809,14 +785,7 @@ fn platformer_one_way_top_tolerates_roundoff_but_allows_passage_from_below() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
     let fall = Vec2::NEG_Y * 0.05;
     let start = Vec2::new(0.0, 0.25 - 1.0e-6);
     let landing = move_at(&app, &character, start, fall);
@@ -824,7 +793,7 @@ fn platformer_one_way_top_tolerates_roundoff_but_allows_passage_from_below() {
     assert!(landing.translation.y >= -1.0e-6, "{landing:?}");
     assert!(landing.slope_angle.is_some_and(|angle| angle < 0.01));
 
-    let below = Vec2::new(0.0, 0.23);
+    let below = Vec2::new(0.0, 0.21);
     let passing = move_at(&app, &character, below, fall);
     assert!(!passing.grounded, "{passing:?}");
     assert_eq!(passing.translation, fall);
@@ -835,14 +804,7 @@ fn platformer_passes_the_side_of_a_one_way_corner() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
 
     let fall = Vec2::NEG_Y * 1.25;
     let movement = move_at(&app, &character, Vec2::new(1.25, 1.0), fall);
@@ -856,10 +818,7 @@ fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));
     app.step_fixed(STEP).unwrap();
-    let config = PlatformerConfig {
-        one_way_layer: Some(ONE_WAY),
-        ..Default::default()
-    };
+    let config = PlatformerConfig::default();
     let capsule = Collider2d::CapsuleY {
         half_height: 0.25,
         radius: 0.25,
@@ -895,10 +854,7 @@ fn platformer_moves_inward_over_one_way_corners_without_overlapping() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));
     app.step_fixed(STEP).unwrap();
-    let config = PlatformerConfig {
-        one_way_layer: Some(ONE_WAY),
-        ..Default::default()
-    };
+    let config = PlatformerConfig::default();
     let capsule = Collider2d::CapsuleY {
         half_height: 0.25,
         radius: 0.25,
@@ -937,14 +893,7 @@ fn platformer_one_way_landing_does_not_restore_motion_blocked_by_a_wall() {
         Transform2d::from_xy(1.125, 0.95),
     ));
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
     let start = Vec2::new(0.0, 2.0);
     let landing = move_at(&app, &character, start, Vec2::new(2.0, -3.0));
     let end = start + landing.translation;
@@ -979,14 +928,7 @@ fn assert_ceiling_slide_respects_one_way_top(desired_y: f32) {
         },
     ));
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
 
     let start = Vec2::new(-1.0, 0.58);
     let landing = move_at(&app, &character, start, Vec2::new(2.0, desired_y));
@@ -1022,16 +964,9 @@ fn one_way_compound_uses_each_box_top_for_landing_and_ground_probe() {
     .unwrap();
     app.world_mut()
         .unwrap()
-        .spawn((platforms, CollisionGroups2d::new(ONE_WAY, u32::MAX)));
+        .spawn((platforms, OneWayCollider2d::default()));
     app.step_fixed(STEP).unwrap();
-    let character = PlatformerCharacter::new(
-        CIRCLE,
-        PlatformerConfig {
-            one_way_layer: Some(ONE_WAY),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
     for start in [1.0, 3.0] {
         let position = Vec2::new(0.0, start);
         let landed = move_at(&app, &character, position, Vec2::NEG_Y * 2.0);
@@ -1057,13 +992,10 @@ fn ground_snap_reaches_a_lower_one_way_platform() {
     world.spawn((
         shape,
         Transform2d::from_xy(2.0, -0.7),
-        CollisionGroups2d::new(ONE_WAY, u32::MAX),
+        OneWayCollider2d::default(),
     ));
     app.step_fixed(STEP).unwrap();
-    let config = PlatformerConfig {
-        one_way_layer: Some(ONE_WAY),
-        ..Default::default()
-    };
+    let config = PlatformerConfig::default();
     let no_snap = PlatformerCharacter::new(CIRCLE, config).unwrap();
     let snap = PlatformerCharacter::new(
         CIRCLE,

@@ -38,6 +38,7 @@
 //! # }
 //! ```
 
+mod area;
 mod character;
 mod compound;
 #[cfg(test)]
@@ -45,6 +46,7 @@ mod determinism_tests;
 mod dynamics;
 mod joint;
 mod motor;
+mod one_way;
 mod platformer;
 mod query;
 mod shape;
@@ -71,6 +73,7 @@ use rapier2d::{
 };
 use thiserror::Error;
 
+pub use area::{Buoyancy2d, PhysicsArea2d, PointGravity2d};
 pub use character::CharacterMovement;
 pub use compound::{CompoundBox2d, CompoundCollider2d, GridRect, merge_solid_grid_rects};
 pub use dynamics::{
@@ -81,9 +84,10 @@ pub use dynamics::{
 pub use joint::{Joint2d, JointKind2d};
 pub use motor::{CharacterMotor2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
-    CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
-    SensorEvent,
+    CollisionEvent, CollisionLayerMask, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
 };
+pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
     PlatformerMovement,
@@ -131,6 +135,7 @@ impl Plugin for Physics2dPlugin {
         app.init_resource::<PhysicsWorld2d>()?
             .init_resource::<bevy_ecs::message::Messages<ContactEvent2d>>()?
             .init_resource::<bevy_ecs::message::Messages<ContactForceEvent2d>>()?
+            .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent2d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -186,6 +191,8 @@ impl Plugin for Physics2dPlugin {
 macro_rules! physics_components {
     ($visit:ident) => {
         $visit!(
+            PhysicsArea2d,
+            OneWayCollider2d,
             CollisionGroups2d,
             PhysicsMaterial2d,
             Damping2d,
@@ -422,6 +429,18 @@ pub enum PhysicsError {
     InvalidQueryPoint,
     #[error("an ECS character needs one controller and a root position-based kinematic body")]
     InvalidCharacterBody,
+    #[error("a one-way collider needs a finite nonzero normal and finite nonnegative tolerance")]
+    InvalidOneWayCollider,
+    #[error("a drop-through timer must be finite")]
+    InvalidOneWayPassThrough,
+    #[error("a physics area requires a sensor collider")]
+    AreaRequiresSensor,
+    #[error(
+        "physics area parameters must be finite, with nonnegative damping, density, and reference distance and a positive minimum distance"
+    )]
+    InvalidPhysicsArea,
+    #[error("the combined physics area effect must be representable")]
+    InvalidAreaEffect,
     #[error("gravity must be finite")]
     InvalidGravity,
     #[error("linear and angular velocity must be finite")]

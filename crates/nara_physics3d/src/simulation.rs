@@ -35,7 +35,10 @@ mod dirty;
 use dirty::DirtyBodies;
 pub(crate) use dirty::{collect_body_edits, register_structural_edits};
 
+mod areas;
 mod events;
+
+use areas::{AreaInputs, AreaState};
 mod interpolation;
 
 pub(crate) use events::advance_contact_events;
@@ -51,6 +54,7 @@ pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_t
 #[derive(Resource, Default)]
 pub struct PhysicsWorld3d {
     pub(super) native: PhysicsWorld,
+    areas: AreaState,
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     removed_colliders: Vec<ColliderHandle>,
@@ -110,10 +114,13 @@ impl PhysicsWorld3d {
         Ok(())
     }
 
-    /// Why the last step excluded this body. Repairing its ECS inputs admits it on a later tick.
+    /// Why the last step rejected a body or area input. Repairing its ECS inputs admits it on a later tick.
     #[must_use]
     pub fn body_error(&self, entity: Entity) -> Option<PhysicsError> {
-        self.errors.get(&entity).copied()
+        self.errors
+            .get(&entity)
+            .or_else(|| self.areas.errors.get(&entity))
+            .copied()
     }
 
     /// Why the last step excluded the joint on this entity.
@@ -618,7 +625,7 @@ pub(super) fn step_physics(
         Res<PhysicsInterpolationSettings>,
         ResMut<PhysicsWorld3d>,
     ),
-    (bodies, dirty): (Query<BodyInput, BodyFilter>, Res<DirtyBodies>),
+    (bodies, dirty, area_inputs): (Query<BodyInput, BodyFilter>, Res<DirtyBodies>, AreaInputs),
     ancestors: SpatialAncestors,
     joints: JointInputs,
     mut messages: ContactMessages<'_>,
@@ -687,8 +694,26 @@ pub(super) fn step_physics(
             entries.get(&entity).map(|entry| entry.handle)
         });
 
-    physics.native.integration_parameters.dt = time.delta().as_secs_f32();
-    events.step(physics, &mut messages);
+    let areas = physics.active_areas(&area_inputs);
+    if !areas.is_empty() {
+        // Refresh the intersection graph after ECS edits without integrating any body.
+        physics.native.integration_parameters.dt = 0.0;
+        physics.native.step_with_events(&(), events.handler());
+    }
+    physics.apply_areas(&areas, &mut messages.areas);
+    let dt = time.delta().as_secs_f32();
+    physics.native.integration_parameters.dt = dt;
+    physics.native.step_with_events(&(), events.handler());
+    physics.areas.restore_authored(&mut physics.native);
+    if !areas.is_empty() {
+        // Rapier ends its final substep with a broad-phase refresh. Sample exact overlaps
+        // again for boundary crossings at the newly committed poses.
+        physics.native.integration_parameters.dt = 0.0;
+        physics.native.step_with_events(&(), events.handler());
+        physics.native.integration_parameters.dt = dt;
+        physics.finish_areas(&areas, &mut messages.areas);
+    }
+    events.publish(physics, &mut messages);
     physics.forget_removed_colliders();
 }
 
@@ -797,7 +822,10 @@ mod tests {
     use nara_app::App;
 
     use super::*;
-    use crate::{Damping3d, ExternalForce3d, Joint3d, Physics3dPlugin};
+    use crate::{
+        Damping3d, ExternalForce3d, GravityScale3d, Joint3d, Physics3dPlugin, PhysicsArea3d,
+        PhysicsAreaOverrideMode,
+    };
 
     const BALL: Collider3d = Collider3d::Sphere { radius: 0.5 };
 
@@ -818,6 +846,55 @@ mod tests {
 
     fn physics(app: &App) -> &PhysicsWorld3d {
         app.world().resource::<PhysicsWorld3d>()
+    }
+
+    #[test]
+    fn area_exit_restores_native_parameters_without_dirty_body_sync() {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let area = world
+            .spawn((
+                Collider3d::Cuboid {
+                    half_extents: Vec3::splat(5.0),
+                },
+                Sensor3d,
+                PhysicsArea3d {
+                    gravity: Some(Vec3::Y * 4.0),
+                    gravity_mode: PhysicsAreaOverrideMode::Replace,
+                    linear_damping: Some(10.0),
+                    angular_damping: Some(8.0),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let body = world
+            .spawn((
+                BALL,
+                RigidBody3d::Dynamic,
+                Transform3d::default(),
+                Velocity3d::default(),
+                GravityScale3d(1.75),
+                Damping3d {
+                    linear: 3.25,
+                    angular: 2.125,
+                },
+            ))
+            .id();
+        tick(&mut app);
+        assert!(app.world().get::<Velocity3d>(body).unwrap().linear.y > 0.0);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<PhysicsArea3d>(area)
+            .unwrap()
+            .enabled = false;
+        tick(&mut app);
+
+        let physics = physics(&app);
+        assert_eq!(physics.bodies_synced_last_tick, 0);
+        let native = &physics.native.bodies[physics.body_handle(body).unwrap()];
+        assert_eq!(native.gravity_scale().to_bits(), 1.75_f32.to_bits());
+        assert_eq!(native.linear_damping().to_bits(), 3.25_f32.to_bits());
+        assert_eq!(native.angular_damping().to_bits(), 2.125_f32.to_bits());
     }
 
     #[test]

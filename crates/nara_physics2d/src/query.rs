@@ -70,7 +70,7 @@ pub struct ShapeHit2d {
 /// before moving if the character could start in penetration.
 #[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
-    shape: SharedShape,
+    pub(super) shape: SharedShape,
     controller: KinematicCharacterController,
 }
 
@@ -281,7 +281,33 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
     ) -> Result<CharacterMovement, PhysicsError> {
+        self.move_top_down_with_pass(character, pose, displacement, delta, filter, None)
+    }
+
+    pub(super) fn move_top_down_with_pass(
+        &self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+        pass: Option<&crate::OneWayPassThrough2d>,
+    ) -> Result<CharacterMovement, PhysicsError> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
+        if self.one_way.has_surfaces() {
+            let rapier2d::control::CharacterLength::Absolute(margin) = character.controller.offset
+            else {
+                return Err(PhysicsError::InvalidMargin);
+            };
+            return Ok(self.sweep_directional_top_down(
+                &character.shape,
+                pose,
+                displacement,
+                margin,
+                filter,
+                pass,
+            ));
+        }
         let queries = self.queries(filter);
         Ok(sweep_character(
             &character.controller,

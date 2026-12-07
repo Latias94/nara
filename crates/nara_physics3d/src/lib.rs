@@ -8,6 +8,7 @@
 //! to smooth local transforms for rendering. Fixed gameplay can read committed poses through
 //! [`PhysicsWorld3d::body_pose`] or author motion after [`Physics3dSet::RestoreTransforms`].
 
+mod area;
 mod authored;
 mod character;
 mod collider;
@@ -35,6 +36,7 @@ use nara_scene::{
 use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
 
+pub use area::{Buoyancy3d, PhysicsArea3d, PointGravity3d};
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterJumpTimers3d,
     CharacterMovement3d,
@@ -51,8 +53,8 @@ pub use dynamics::{
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
 pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
-    CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
-    SensorEvent,
+    CollisionEvent, CollisionLayerMask, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
 };
 pub use nara_scene::components::Sensor3d;
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
@@ -95,6 +97,7 @@ impl Plugin for Physics3dPlugin {
         app.init_resource::<PhysicsWorld3d>()?
             .init_resource::<bevy_ecs::message::Messages<ContactEvent3d>>()?
             .init_resource::<bevy_ecs::message::Messages<ContactForceEvent3d>>()?
+            .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent3d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -144,6 +147,7 @@ impl Plugin for Physics3dPlugin {
 macro_rules! physics_components {
     ($visit:ident) => {
         $visit!(
+            PhysicsArea3d,
             CollisionGroups3d,
             PhysicsMaterial3d,
             Damping3d,
@@ -286,6 +290,14 @@ pub enum PhysicsError {
     InvalidMassProperties,
     #[error("a mesh-generated collider must use a static or kinematic body")]
     DynamicMeshCollider,
+    #[error("a physics area requires a sensor collider")]
+    AreaRequiresSensor,
+    #[error(
+        "physics area parameters must be finite, with nonnegative damping, density, and reference distance and a positive minimum distance"
+    )]
+    InvalidPhysicsArea,
+    #[error("the combined physics area effect must be representable")]
+    InvalidAreaEffect,
     #[error("gravity must be finite")]
     InvalidGravity,
     #[error("linear and angular velocity must be finite")]

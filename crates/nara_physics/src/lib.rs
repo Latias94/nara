@@ -1,8 +1,13 @@
 //! Fixed-step and stateless query contracts shared by the 2D and 3D physics crates.
 
+mod area;
 mod provenance;
 mod static_query;
 
+pub use area::{
+    AreaOverlaps, AreaProperty, PhysicsAreaEvent2d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
+    submerged_fraction,
+};
 pub use provenance::PhysicsProvenance;
 pub use static_query::{
     StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
@@ -143,3 +148,7 @@ fn advance_events(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, nara_reflect::SchemaValue)]
 #[schema(bitmask(bits = 32, registry = "collision_layers"))]
 pub struct CollisionLayerMask(pub u32);
+
+impl CollisionLayerMask {
+    pub const ALL: Self = Self(u32::MAX);
+}

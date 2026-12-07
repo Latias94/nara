@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bevy_ecs::{
     entity::EntityHashMap,
@@ -10,20 +10,26 @@ use nara_core::Vec2;
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use rapier2d::prelude::{
-    ActiveCollisionTypes, ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet,
+    ActiveCollisionTypes, ActiveEvents, ActiveHooks, ColliderBuilder, ColliderHandle, ColliderSet,
     ImpulseJointHandle, InteractionGroups, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
     RigidBodyType, SharedShape,
 };
 
 use crate::{
     Ccd2d, Collider2d, ColliderShape2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
-    ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, PhysicsError,
-    PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d, Velocity2d,
+    ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d,
+    OneWayPassThrough2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
+    Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
-    native_vector, scene_vector, validate_shape_pose,
+    native_vector,
+    one_way::{OneWayPhysicsHooks, OneWayState},
+    scene_vector, validate_shape_pose,
 };
 
+mod areas;
 mod events;
+
+use areas::{AreaInputs, AreaState};
 mod interpolation;
 
 pub(crate) use events::advance_contact_events;
@@ -39,6 +45,8 @@ pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_t
 #[derive(Resource, Default)]
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
+    areas: AreaState,
+    pub(super) one_way: OneWayState,
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     removed_colliders: Vec<ColliderHandle>,
@@ -95,10 +103,13 @@ impl PhysicsWorld2d {
         Ok(())
     }
 
-    /// Reports why the last step excluded this entity. Repairing ECS inputs admits it on a later tick.
+    /// Reports why the last step rejected a body or area input. Repairing ECS inputs admits it on a later tick.
     #[must_use]
     pub fn body_error(&self, entity: Entity) -> Option<PhysicsError> {
-        self.errors.get(&entity).copied()
+        self.errors
+            .get(&entity)
+            .or_else(|| self.areas.errors.get(&entity))
+            .copied()
     }
 
     /// Reports why a joint owner was excluded by the last step. Physics retries it each tick.
@@ -178,6 +189,22 @@ impl PhysicsWorld2d {
         }
     }
 
+    fn step_native(
+        &mut self,
+        solver_dt: f32,
+        fixed_dt: f32,
+        passes: &BTreeMap<Entity, &OneWayPassThrough2d>,
+        events: &impl rapier2d::pipeline::EventHandler,
+    ) {
+        let hooks = OneWayPhysicsHooks {
+            state: &self.one_way,
+            passes,
+            dt: fixed_dt,
+        };
+        self.native.integration_parameters.dt = solver_dt;
+        self.native.step_with_events(&hooks, events);
+    }
+
     fn synchronize(
         &mut self,
         input: BodyInputItem<'_, '_>,
@@ -201,8 +228,14 @@ impl PhysicsWorld2d {
         }
         let material = input.material.copied().unwrap_or_default();
         material.validate()?;
+        let one_way = input.one_way.map(|one_way| one_way.surface()).transpose()?;
         let settings = ColliderSettings {
             sensor: input.sensor,
+            hooks: if one_way.is_some() {
+                ActiveHooks::MODIFY_SOLVER_CONTACTS | ActiveHooks::FILTER_CONTACT_PAIRS
+            } else {
+                ActiveHooks::empty()
+            },
             groups: input.groups.copied().unwrap_or_default().native(),
             material,
         };
@@ -297,11 +330,14 @@ impl PhysicsWorld2d {
                 mass: None,
             });
         } else if !has_collider && let Some(collider) = entry.collider.take() {
+            self.one_way.set_surface(collider.handle, None);
             self.native.remove_collider(collider.handle);
             self.removed_colliders.push(collider.handle);
         }
         if let Some(collider) = &mut entry.collider {
-            settings.update(&mut self.native.colliders, collider.handle);
+            let surface_changed = self.one_way.surface(collider.handle) != one_way;
+            self.one_way.set_surface(collider.handle, one_way);
+            settings.update(&mut self.native.colliders, collider.handle, surface_changed);
             if mass_changed {
                 let native = &mut self.native.colliders[collider.handle];
                 if let Some(spec) = mass {
@@ -379,7 +415,11 @@ impl PhysicsWorld2d {
     }
 
     fn retire_body(&mut self, entity: Entity) {
+        self.retire_character_passages(entity);
         if let Some(entry) = self.bodies.remove(&entity) {
+            if let Some(collider) = &entry.collider {
+                self.one_way.set_surface(collider.handle, None);
+            }
             entry.retire(&mut self.native, &mut self.removed_colliders);
         }
     }
@@ -411,15 +451,21 @@ fn refresh_joint_contacts(native: &mut PhysicsWorld, bodies: [RigidBodyHandle; 2
     for handle in bodies {
         for &collider in native.bodies[handle].colliders() {
             let collider = &mut native.colliders[collider];
-            // Contact recycling skips pairs with only position changes; marking GROUPS forces the
-            // narrow phase to re-evaluate joint contact filtering on existing pairs.
-            let groups = collider.collision_groups();
-            let toggled =
-                InteractionGroups::new(!groups.memberships, groups.filter, groups.test_mode);
-            collider.set_collision_groups(toggled);
-            collider.set_collision_groups(groups);
+            refresh_contacts(collider);
         }
     }
+}
+
+fn refresh_contacts(collider: &mut rapier2d::prelude::Collider) {
+    // Rapier skips pair updates for sleeping bodies and may recycle unchanged manifolds.
+    // A groups edit invalidates an existing pair and wakes its connected bodies.
+    let groups = collider.collision_groups();
+    collider.set_collision_groups(InteractionGroups::new(
+        !groups.memberships,
+        groups.filter,
+        groups.test_mode,
+    ));
+    collider.set_collision_groups(groups);
 }
 
 struct BodyEntry {
@@ -460,6 +506,7 @@ pub(super) struct BodyInput {
     compound: Option<&'static CompoundCollider2d>,
     groups: Option<&'static CollisionGroups2d>,
     material: Option<&'static PhysicsMaterial2d>,
+    one_way: Option<&'static OneWayCollider2d>,
     mass: Option<&'static MassProperties2d>,
     interpolation: Option<&'static PhysicsInterpolation>,
     dynamics: DynamicsInput,
@@ -496,6 +543,7 @@ impl BodyInputItem<'_, '_> {
 
 struct ColliderSettings {
     sensor: bool,
+    hooks: ActiveHooks,
     groups: InteractionGroups,
     material: PhysicsMaterial2d,
 }
@@ -518,21 +566,29 @@ impl ColliderSettings {
             .friction(self.material.friction)
             .restitution(self.material.restitution)
             .active_collision_types(pair_types)
+            .active_hooks(self.hooks)
             .active_events(ActiveEvents::COLLISION_EVENTS | ActiveEvents::CONTACT_FORCE_EVENTS)
             .contact_force_event_threshold(0.0);
         native.insert_collider(builder, Some(parent))
     }
 
-    fn update(&self, colliders: &mut ColliderSet, handle: ColliderHandle) {
+    fn update(&self, colliders: &mut ColliderSet, handle: ColliderHandle, surface_changed: bool) {
         let collider = &colliders[handle];
-        if collider.is_sensor() != self.sensor
+        if surface_changed
+            || collider.active_hooks() != self.hooks
+            || collider.is_sensor() != self.sensor
             || collider.collision_groups() != self.groups
             || collider.friction() != self.material.friction
             || collider.restitution() != self.material.restitution
         {
             let collider = &mut colliders[handle];
             collider.set_sensor(self.sensor);
-            collider.set_collision_groups(self.groups);
+            collider.set_active_hooks(self.hooks);
+            if surface_changed && collider.collision_groups() == self.groups {
+                refresh_contacts(collider);
+            } else {
+                collider.set_collision_groups(self.groups);
+            }
             collider.set_friction(self.material.friction);
             collider.set_restitution(self.material.restitution);
         }
@@ -553,7 +609,11 @@ fn entity_order(entity: &Entity) -> (u32, u64) {
 pub(super) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     mut physics: ResMut<PhysicsWorld2d>,
-    bodies: Query<BodyInput, BodyFilter>,
+    (bodies, area_inputs, mut drop_throughs): (
+        Query<BodyInput, BodyFilter>,
+        AreaInputs,
+        Query<(Entity, &mut OneWayPassThrough2d)>,
+    ),
     joints: Query<(Entity, &Joint2d)>,
     mut messages: ContactMessages<'_>,
     mut commands: Commands,
@@ -600,8 +660,59 @@ pub(super) fn step_physics(
     }
 
     physics.synchronize_joints(&joints, &mut ordered);
-    physics.native.integration_parameters.dt = time.delta().as_secs_f32();
-    events.step(physics, &mut messages);
+    let dt = time.delta().as_secs_f32();
+    let passes: BTreeMap<_, _> = drop_throughs
+        .iter()
+        .filter(|(_, pass)| pass.requested())
+        .collect();
+    if physics.one_way.has_surfaces() {
+        for &entity in passes.keys() {
+            if let Some(handle) = physics.body_handle(entity) {
+                let body = &mut physics.native.bodies[handle];
+                if body.is_dynamic() && body.is_sleeping() {
+                    body.wake_up(true);
+                }
+            }
+        }
+    }
+    let areas = physics.active_areas(&area_inputs);
+    if !areas.is_empty() {
+        // Refresh exact overlaps after ECS edits, before any forces are integrated.
+        physics.step_native(0.0, dt, &passes, events.handler());
+    }
+    physics.apply_areas(&areas, &mut messages.areas);
+    physics.step_native(dt, dt, &passes, events.handler());
+    physics.areas.restore_authored(&mut physics.native);
+    if !areas.is_empty() {
+        // The final Rapier substep updates broad-phase bounds. Refresh the narrow phase at
+        // the committed poses so area exits are published on the crossing tick.
+        physics.step_native(0.0, dt, &passes, events.handler());
+        physics.native.integration_parameters.dt = dt;
+        physics.finish_areas(&areas, &mut messages.areas);
+    }
+    let passages = physics.one_way.finish_step(&physics.native);
+    for (entity, mut pass) in &mut drop_throughs {
+        if !pass.remaining_seconds.is_finite() {
+            physics
+                .errors
+                .entry(entity)
+                .or_insert(PhysicsError::InvalidOneWayPassThrough);
+            pass.remaining_seconds = 0.0;
+        }
+        let remaining = (pass.remaining_seconds - dt).max(0.0);
+        if pass.remaining_seconds != remaining {
+            pass.remaining_seconds = remaining;
+        }
+        if pass
+            .ignored_platforms
+            .iter()
+            .any(|&platform| passages.ended(entity, platform))
+        {
+            pass.ignored_platforms
+                .retain(|&platform| !passages.ended(entity, platform));
+        }
+    }
+    events.publish(physics, &mut messages);
     physics.forget_removed_colliders();
 }
 
