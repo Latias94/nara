@@ -1,0 +1,325 @@
+use std::{borrow::Borrow, collections::BTreeMap};
+
+use nara_reflect::{ComponentValue, ComponentValueKind, ComponentValueShape, SchemaValue};
+
+use super::{DataTableAsset, DataTableError, TableFieldType, TableKey, TableKeyRef, TableRowRef};
+
+/// Maximum aggregate UTF-8 bytes in expanded reflected rows, including field names.
+pub const MAX_TYPED_TABLE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum aggregate list elements in expanded reflected rows.
+pub const MAX_TYPED_TABLE_EXPANDED_ELEMENTS: usize = 524_288;
+
+/// Decodes a borrowed row into a game type. `SchemaValue` records implement this automatically.
+pub trait TableRow: Sized {
+    /// Checks table-level constraints, including when a table has no rows.
+    fn validate_schema(_table: &DataTableAsset) -> Result<(), DataTableError> {
+        Ok(())
+    }
+
+    fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError>;
+}
+
+impl<T: SchemaValue> TableRow for T {
+    fn validate_schema(table: &DataTableAsset) -> Result<(), DataTableError> {
+        let ComponentValueShape::Record { members } = T::value_shape()? else {
+            return Err(DataTableError::TypedSchema(
+                "expected a SchemaValue record".to_owned(),
+            ));
+        };
+        for column in table.columns() {
+            let Some(member) = members.iter().find(|member| member.name == column.name) else {
+                return Err(DataTableError::TypedSchema(format!(
+                    "unexpected column '{}'",
+                    column.name
+                )));
+            };
+            let field: &ComponentValueShape = match &member.shape {
+                ComponentValueShape::Optional { value } => value,
+                shape => shape,
+            };
+            if !compatible(field, &column.kind.shape()) {
+                return Err(DataTableError::TypedSchema(format!(
+                    "column '{}' is incompatible with the row field",
+                    column.name
+                )));
+            }
+            if let Some(default) = &column.default {
+                member.shape.validate_value(default).map_err(|source| {
+                    DataTableError::InvalidValue {
+                        row_index: None,
+                        column: column.name.clone(),
+                        source: source.into(),
+                    }
+                })?;
+                if let ComponentValue::String(text) = default
+                    && !member.choices.is_empty()
+                    && !member.choices.contains(text)
+                {
+                    return Err(DataTableError::TypedSchema(format!(
+                        "column '{}' has a default outside the row field's declared choices",
+                        column.name
+                    )));
+                }
+            }
+            if !(column.required
+                || column.name == table.primary_key().name
+                || column.default.is_some()
+                || member.default_value.is_some())
+            {
+                return Err(DataTableError::TypedSchema(format!(
+                    "column '{}' can be absent but the row field requires it",
+                    column.name
+                )));
+            }
+        }
+        for member in &members {
+            if member.default_value.is_none()
+                && !table
+                    .columns()
+                    .iter()
+                    .any(|column| column.name == member.name)
+            {
+                return Err(DataTableError::TypedSchema(format!(
+                    "missing column '{}'",
+                    member.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
+        Ok(T::decode(
+            (&row.to_component_value()).into(),
+            "<table row>",
+        )?)
+    }
+}
+
+fn compatible(expected: &ComponentValueShape, declared: &ComponentValueShape) -> bool {
+    use ComponentValueShape as Shape;
+    match (expected, declared) {
+        (
+            Shape::Scalar {
+                kind: a,
+                numeric_domain: a_domain,
+                ..
+            },
+            Shape::Scalar {
+                kind: b,
+                numeric_domain: b_domain,
+                ..
+            },
+        ) => a == b && (*a != ComponentValueKind::F64 || a_domain == b_domain),
+        (Shape::Record { members: a }, Shape::Record { members: b }) => {
+            a.len() == b.len()
+                && a.iter().all(|member| {
+                    b.iter().any(|column| {
+                        member.name == column.name && compatible(&member.shape, &column.shape)
+                    })
+                })
+        }
+        (Shape::List { item: a }, Shape::List { item: b }) => compatible(a, b),
+        (
+            Shape::AssetRef { .. } | Shape::StableAssetRef { .. } | Shape::AssetProductRef { .. },
+            Shape::AssetProductRef { .. },
+        ) => true,
+        _ => false,
+    }
+}
+
+struct ExpandedRowBudget {
+    bytes: usize,
+    elements: usize,
+}
+
+impl ExpandedRowBudget {
+    fn charge_bytes(&mut self, len: usize, copies: usize) -> Result<(), DataTableError> {
+        self.bytes = len
+            .checked_mul(copies)
+            .and_then(|cost| self.bytes.checked_sub(cost))
+            .ok_or(DataTableError::Limit("typed table expanded bytes"))?;
+        Ok(())
+    }
+
+    fn charge_value(
+        &mut self,
+        value: &ComponentValue,
+        copies: usize,
+    ) -> Result<(), DataTableError> {
+        match value {
+            ComponentValue::String(text) => self.charge_bytes(text.len(), copies)?,
+            ComponentValue::List(values) => {
+                self.elements = values
+                    .len()
+                    .checked_mul(copies)
+                    .and_then(|cost| self.elements.checked_sub(cost))
+                    .ok_or(DataTableError::Limit("typed table expanded elements"))?;
+                for value in values {
+                    self.charge_value(value, copies)?;
+                }
+            }
+            ComponentValue::Map(fields) => {
+                for (name, value) in fields {
+                    self.charge_bytes(name.len(), copies)?;
+                    self.charge_value(value, copies)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn check_expanded_rows(table: &DataTableAsset) -> Result<(), DataTableError> {
+    let mut budget = ExpandedRowBudget {
+        bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
+        elements: MAX_TYPED_TABLE_EXPANDED_ELEMENTS,
+    };
+    // Charge inherited defaults in one pass per column, without materializing any row.
+    for (index, column) in table.columns().iter().enumerate() {
+        let mut absent = 0;
+        for row in &table.0.rows {
+            if matches!(row[index], ComponentValue::Null) {
+                absent += 1;
+            } else {
+                budget.charge_value(&row[index], 1)?;
+            }
+        }
+        let mut present = table.len() - absent;
+        if let Some(default) = &column.default
+            && absent != 0
+        {
+            budget.charge_value(default, absent)?;
+            present += absent;
+        }
+        budget.charge_bytes(column.name.len(), present)?;
+    }
+    Ok(())
+}
+
+/// Converts an NTBL primary key to the key type used by a typed table.
+pub trait TableKeyType: Ord {
+    fn accepts(kind: TableFieldType) -> bool;
+    fn from_key(key: TableKeyRef<'_>) -> Option<Self>
+    where
+        Self: Sized;
+}
+
+impl TableKeyType for TableKey {
+    fn accepts(kind: TableFieldType) -> bool {
+        kind.is_key()
+    }
+    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
+        Some(key.to_owned())
+    }
+}
+
+impl TableKeyType for String {
+    fn accepts(kind: TableFieldType) -> bool {
+        kind == TableFieldType::String
+    }
+    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
+        match key {
+            TableKeyRef::String(value) => Some(value.to_owned()),
+            _ => None,
+        }
+    }
+}
+
+impl TableKeyType for i64 {
+    fn accepts(kind: TableFieldType) -> bool {
+        kind == TableFieldType::I64
+    }
+    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
+        match key {
+            TableKeyRef::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl TableKeyType for u64 {
+    fn accepts(kind: TableFieldType) -> bool {
+        kind == TableFieldType::U64
+    }
+    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
+        match key {
+            TableKeyRef::Uint(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// An owned, fully decoded projection of one table revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedDataTable<K, R> {
+    table_id: String,
+    rows: BTreeMap<K, R>,
+}
+
+impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
+    /// Checks the expanded row budgets before decoding any owned row.
+    pub fn decode(table: &DataTableAsset) -> Result<Self, DataTableError> {
+        let kind = table.primary_key().kind;
+        if !K::accepts(kind) {
+            return Err(DataTableError::TypedKeyType(kind));
+        }
+        check_expanded_rows(table)?;
+        R::validate_schema(table)?;
+        let mut rows = BTreeMap::new();
+        for row in table.iter() {
+            let key = K::from_key(row.key()).ok_or(DataTableError::TypedKeyType(kind))?;
+            let value = R::from_row(row).map_err(|source| DataTableError::TypedRow {
+                key: row.key().to_owned(),
+                source: Box::new(source),
+            })?;
+            if rows.insert(key, value).is_some() {
+                return Err(DataTableError::DuplicateTypedKey);
+            }
+        }
+        Ok(Self {
+            table_id: table.table_id().to_owned(),
+            rows,
+        })
+    }
+
+    /// Replaces the typed rows after the entire candidate has decoded successfully.
+    pub fn refresh(&mut self, table: &DataTableAsset) -> Result<(), DataTableError> {
+        if self.table_id != table.table_id() {
+            return Err(DataTableError::TableIdMismatch {
+                expected: self.table_id.clone(),
+                actual: table.table_id().to_owned(),
+            });
+        }
+        *self = Self::decode(table)?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn table_id(&self) -> &str {
+        &self.table_id
+    }
+
+    #[must_use]
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&R>
+    where
+        K: Borrow<Q>,
+    {
+        self.rows.get(key)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &R)> {
+        self.rows.iter()
+    }
+}
