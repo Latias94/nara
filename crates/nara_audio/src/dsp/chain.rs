@@ -1,103 +1,215 @@
-use std::sync::{
-    Arc, Mutex, TryLockError,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use kira::{Frame, effect::Effect, info::Info};
 
-use crate::backend::BLOCK_FRAMES;
+use crate::{
+    backend::BLOCK_FRAMES,
+    handoff::{AudioReceiver, AudioSender, handoff},
+    mixer::tween,
+};
 
-use super::{BusEffectConfig, EffectControl};
+use super::{
+    BusEffectConfig, DspBudget, DspFormat, EffectControl, budget::DspReservation,
+    effects::EffectState, sanitize_frame,
+};
 
-/// Kira tracks have a fixed list of effects. This insert owns a replaceable chain, so applying a
-/// mix preserves track and voice handles. Build, initialize, and reclaim effects on the caller.
+const EFFECT_UPDATE_FADE: Duration = Duration::from_millis(10);
+// Covers each effect, its handles and command buffers, and per-effect chain storage.
+const EFFECT_OVERHEAD_BYTES: usize = 4096;
+
+pub(crate) fn chain_memory_bytes(
+    configs: impl IntoIterator<Item = BusEffectConfig>,
+    format: DspFormat,
+) -> usize {
+    configs.into_iter().fold(0_usize, |bytes, config| {
+        bytes
+            .saturating_add(EFFECT_OVERHEAD_BYTES)
+            .saturating_add(config.buffer_bytes(format.sample_rate()))
+    })
+}
+
+#[derive(Clone)]
+pub(crate) enum ChainKind {
+    Master,
+    Bus,
+    Send(Arc<AtomicU64>),
+}
+
+impl ChainKind {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Send(revision) => revision.load(Ordering::Acquire),
+            _ => 0,
+        }
+    }
+}
+
+/// Kira tracks have a fixed effect list. Prepared chains move through that list's one insert
+/// and displaced chains return to the control thread for destruction.
 pub(crate) struct EffectChainControl {
-    exchange: Arc<Exchange>,
+    sender: AudioSender<PreparedChain>,
+    kind: ChainKind,
+    budget: DspBudget,
+    prepared: Option<DspFormat>,
     pub(crate) controls: Vec<EffectControl>,
 }
 
 impl EffectChainControl {
-    pub(crate) fn new(silent_when_empty: bool) -> (Box<dyn Effect>, Self) {
-        let exchange = Arc::new(Exchange::default());
+    pub(crate) fn new(kind: ChainKind, budget: &DspBudget) -> (Box<dyn Effect>, Self) {
+        let (sender, receiver) = handoff();
         let chain = EffectChain {
-            exchange: exchange.clone(),
-            effects: Vec::new(),
-            sample_rate: 0,
-            silent_when_empty,
+            receiver,
+            active: None,
+            budget: budget.clone(),
+            kind: kind.clone(),
         };
         let control = Self {
-            exchange,
+            sender,
+            kind,
+            budget: budget.clone(),
+            prepared: None,
             controls: Vec::new(),
         };
         (Box::new(chain), control)
     }
 
-    pub(crate) fn configure(&mut self, configs: &[BusEffectConfig]) {
-        let (effects, controls) = configs.iter().copied().map(BusEffectConfig::build).unzip();
-        self.replace(effects);
+    pub(crate) fn budget(&self) -> &DspBudget {
+        &self.budget
+    }
+
+    fn same_topology(&self, configs: &[BusEffectConfig], format: DspFormat) -> bool {
+        !self.is_stale(format)
+            && self.controls.len() == configs.len()
+            && self
+                .controls
+                .iter()
+                .zip(configs)
+                .all(|(control, config)| control.config().same_kind(*config))
+    }
+
+    pub(crate) fn replacement_bytes(
+        &self,
+        configs: &[BusEffectConfig],
+        format: DspFormat,
+    ) -> usize {
+        if self.same_topology(configs, format) {
+            0
+        } else {
+            chain_memory_bytes(configs.iter().copied(), format)
+        }
+    }
+
+    pub(crate) fn configure(
+        &mut self,
+        configs: &[BusEffectConfig],
+        format: DspFormat,
+        input: impl FnOnce() -> Option<Box<dyn Effect>>,
+    ) {
+        if self.same_topology(configs, format) {
+            for (control, &config) in self.controls.iter_mut().zip(configs) {
+                control.configure(config, tween(EFFECT_UPDATE_FADE));
+            }
+        } else {
+            let states = configs.iter().copied().map(EffectState::from);
+            self.prepare(states, format, input());
+        }
+    }
+
+    fn is_stale(&self, format: DspFormat) -> bool {
+        self.prepared.is_some_and(|prepared| prepared != format)
+    }
+
+    pub(crate) fn reprepare_bytes(&self, format: DspFormat) -> usize {
+        if self.is_stale(format) {
+            chain_memory_bytes(self.controls.iter().map(EffectControl::config), format)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn reprepare(
+        &mut self,
+        format: DspFormat,
+        input: impl FnOnce() -> Option<Box<dyn Effect>>,
+    ) {
+        if self.is_stale(format) {
+            let states: Vec<_> = self.controls.iter().map(|control| control.state).collect();
+            self.prepare(states.into_iter(), format, input());
+        }
+    }
+
+    pub(crate) fn reap(&self) {
+        self.sender.reap();
+    }
+
+    pub(crate) fn discard_stale_pending(&mut self, format: DspFormat) {
+        if self.is_stale(format) {
+            // The format revision is monotonic, so a stale pending chain cannot become valid.
+            self.sender.discard_pending();
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        states: impl Iterator<Item = EffectState> + Clone,
+        format: DspFormat,
+        input: Option<Box<dyn Effect>>,
+    ) {
+        let memory = self.budget.reserve(chain_memory_bytes(
+            states.clone().map(|state| state.config),
+            format,
+        ));
+        let (effects, controls): (Vec<_>, Vec<_>) = states
+            .map(|state| {
+                let (mut effect, control) = state.build(format.sample_rate());
+                // Kira's shortest reverb line needs at least one sample. Every supported output
+                // device is already above this minimum.
+                let rate = if matches!(state.config, BusEffectConfig::Reverb { .. }) {
+                    format.sample_rate().max(200)
+                } else {
+                    format.sample_rate()
+                };
+                effect.init(rate, BLOCK_FRAMES);
+                (effect, control)
+            })
+            .unzip();
+        self.sender.publish(Box::new(PreparedChain {
+            format,
+            revision: self.kind.revision(),
+            input,
+            effects,
+            _memory: memory,
+        }));
+        self.prepared = Some(format);
         self.controls = controls;
     }
-
-    pub(crate) fn replace(&self, mut effects: Vec<Box<dyn Effect>>) {
-        let sample_rate = self.exchange.sample_rate.load(Ordering::Acquire);
-        for effect in &mut effects {
-            effect.init(sample_rate, BLOCK_FRAMES);
-        }
-        let mut slot = self
-            .exchange
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::swap(&mut slot.effects, &mut effects);
-        slot.sample_rate = sample_rate;
-        self.exchange.pending.store(true, Ordering::Release);
-        // `slot` unlocks before the displaced (retired or superseded) effects are dropped.
-    }
 }
 
-#[derive(Default)]
-struct Exchange {
-    pending: AtomicBool,
-    sample_rate: AtomicU32,
-    slot: Mutex<ChainSlot>,
-}
-
-#[derive(Default)]
-struct ChainSlot {
+struct PreparedChain {
+    format: DspFormat,
+    revision: u64,
+    input: Option<Box<dyn Effect>>,
     effects: Vec<Box<dyn Effect>>,
-    sample_rate: u32,
+    _memory: DspReservation,
+}
+
+impl PreparedChain {
+    fn matches(&self, format: DspFormat, revision: u64) -> bool {
+        self.format == format && self.revision == revision
+    }
 }
 
 struct EffectChain {
-    exchange: Arc<Exchange>,
-    effects: Vec<Box<dyn Effect>>,
-    sample_rate: u32,
-    silent_when_empty: bool,
-}
-
-impl EffectChain {
-    fn take_pending(&mut self) {
-        if !self.exchange.pending.load(Ordering::Acquire) {
-            return;
-        }
-        let mut slot = match self.exchange.slot.try_lock() {
-            Ok(slot) => slot,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        std::mem::swap(&mut self.effects, &mut slot.effects);
-        let prepared_rate = slot.sample_rate;
-        self.exchange.pending.store(false, Ordering::Relaxed);
-        drop(slot);
-
-        // A device format change can race preparation. Kira's rate-change hook resizes the
-        // built-in delay and reverb buffers in this case.
-        if prepared_rate != self.sample_rate {
-            for effect in &mut self.effects {
-                effect.on_change_sample_rate(self.sample_rate);
-            }
-        }
-    }
+    receiver: AudioReceiver<PreparedChain>,
+    active: Option<Box<PreparedChain>>,
+    budget: DspBudget,
+    kind: ChainKind,
 }
 
 impl Effect for EffectChain {
@@ -106,28 +218,48 @@ impl Effect for EffectChain {
     }
 
     fn on_change_sample_rate(&mut self, sample_rate: u32) {
-        self.sample_rate = sample_rate;
-        self.exchange
-            .sample_rate
-            .store(sample_rate, Ordering::Release);
-        for effect in &mut self.effects {
-            effect.on_change_sample_rate(sample_rate);
+        if matches!(&self.kind, ChainKind::Master) {
+            self.budget.publish_sample_rate(sample_rate);
         }
     }
 
     fn on_start_processing(&mut self) {
-        self.take_pending();
-        for effect in &mut self.effects {
-            effect.on_start_processing();
+        let format = self.budget.format();
+        let revision = self.kind.revision();
+        let matches = |chain: &PreparedChain| chain.matches(format, revision);
+        self.receiver.update(&mut self.active, matches, matches);
+        if let Some(active) = self.active.as_deref_mut().filter(|chain| matches(chain)) {
+            for effect in &mut active.effects {
+                effect.on_start_processing();
+            }
         }
     }
 
     fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info) {
-        if self.silent_when_empty && self.effects.is_empty() {
-            input.fill(Frame::ZERO);
+        let format = self.budget.format();
+        let revision = self.kind.revision();
+        let active = self
+            .active
+            .as_deref_mut()
+            .filter(|chain| chain.matches(format, revision));
+        for frame in &mut *input {
+            *frame = sanitize_frame(*frame);
         }
-        for effect in &mut self.effects {
-            effect.process(input, dt, info);
+        if let Some(chain) = active {
+            if let Some(source) = &mut chain.input {
+                source.process(input, dt, info);
+                for frame in &mut *input {
+                    *frame = sanitize_frame(*frame);
+                }
+            }
+            for effect in &mut chain.effects {
+                effect.process(input, dt, info);
+                for frame in &mut *input {
+                    *frame = sanitize_frame(*frame);
+                }
+            }
+        } else if matches!(&self.kind, ChainKind::Send(_)) {
+            input.fill(Frame::ZERO);
         }
     }
 }

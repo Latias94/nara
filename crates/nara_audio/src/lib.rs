@@ -15,6 +15,7 @@
 mod backend;
 mod clip;
 mod dsp;
+mod handoff;
 mod mix_asset;
 mod mixer;
 mod one_shot;
@@ -33,6 +34,7 @@ pub use clip::{
 pub use dsp::{
     BusEffectConfig, DistortionKind, DspParameterError, EqBandKind, FilterMode,
     LookaheadLimiterHandle, LookaheadLimiterSettings, MAX_EFFECTS_PER_BUS,
+    MAX_MIXER_DSP_MEMORY_BYTES,
 };
 #[cfg(feature = "authoring")]
 pub use mix_asset::register_audio_mix_importer;

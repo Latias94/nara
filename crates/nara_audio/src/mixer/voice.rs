@@ -1,17 +1,20 @@
 use std::sync::{
-    Arc, Mutex, TryLockError,
+    Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use kira::{
-    Frame, Mix, PlaySoundError, Tween,
-    effect::{
-        Effect, EffectBuilder,
-        filter::{FilterBuilder, FilterHandle},
-    },
+    Frame, PlaySoundError, Tween,
+    effect::{Effect, EffectBuilder},
     info::Info,
     sound::{Sound, SoundData},
     track::TrackHandle,
+};
+
+use crate::{
+    FilterMode,
+    dsp::{FilterBuilder, FilterHandle},
+    handoff::{AudioReceiver, AudioSender, handoff},
 };
 
 /// Selects the schedule and playback clock for an ECS clip player.
@@ -162,7 +165,7 @@ impl<H> RoutedVoice<H> {
     pub(crate) fn set_occlusion(&mut self, factor: f32, fade: Tween) {
         if let Some(filter) = &mut self.filter {
             filter.handle.set_cutoff(cutoff(factor), fade);
-            filter.handle.set_mix(filter_mix(factor), fade);
+            filter.handle.set_mix(f32::from(factor > 0.0), fade);
             if factor > 0.0 {
                 filter.engaged.store(true, Ordering::Release);
             }
@@ -179,10 +182,6 @@ fn cutoff(factor: f32) -> f64 {
     12_000.0 * 0.05_f64.powf(f64::from(factor))
 }
 
-fn filter_mix(factor: f32) -> Mix {
-    if factor > 0.0 { Mix::WET } else { Mix::DRY }
-}
-
 /// Kira retires `Sound`s at callback boundaries. Keep a bounded set of replaceable slots on each
 /// track so voice admission can synchronously reuse a slot, even when the backend is paused.
 pub(super) struct VoiceSlots {
@@ -193,7 +192,7 @@ pub(super) struct VoiceSlots {
 }
 
 struct VoiceSlot {
-    exchange: Arc<Mutex<SlotExchange>>,
+    sender: AudioSender<RoutedSound>,
     status: Arc<VoiceStatus>,
     started: u64,
 }
@@ -216,8 +215,7 @@ impl VoiceSlots {
 
     pub(super) fn reap(&mut self) {
         for slot in &self.slots {
-            let retired = lock_exchange(&slot.exchange).retired.take();
-            drop(retired);
+            slot.sender.reap();
         }
     }
 
@@ -255,10 +253,13 @@ impl VoiceSlots {
             use_virtual_pause: config.clock_mode.is_some(),
         });
         let (effect, filter) = if let Some(occlusion) = config.occlusion {
-            let (effect, handle) = FilterBuilder::new()
-                .cutoff(cutoff(occlusion))
-                .mix(filter_mix(occlusion))
-                .build();
+            let (effect, handle) = FilterBuilder {
+                mode: FilterMode::LowPass,
+                cutoff: cutoff(occlusion),
+                resonance: 0.0,
+                mix: f32::from(occlusion > 0.0),
+            }
+            .build();
             let engaged = Arc::new(AtomicBool::new(occlusion > 0.0));
             (
                 Some((effect, engaged.clone())),
@@ -275,23 +276,20 @@ impl VoiceSlots {
             audible: self.audible.clone(),
             paused: false,
         };
+        let sound = Box::new(sound);
         let started = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
         if let Some(index) = replace {
             let slot = &mut self.slots[index];
-            let mut exchange = lock_exchange(&slot.exchange);
             slot.status.end(STOLEN);
-            let superseded = exchange.pending.replace(sound);
-            let retired = exchange.retired.take();
-            drop(exchange);
-            drop((superseded, retired));
+            slot.sender.publish(sound);
             slot.status = status.clone();
             slot.started = started;
         } else {
-            let exchange = Arc::default();
+            let (sender, receiver) = handoff();
             track
                 .play(SlotSound {
-                    exchange: Arc::clone(&exchange),
+                    receiver,
                     current: Some(sound),
                 })
                 .map_err(|error| match error {
@@ -299,7 +297,7 @@ impl VoiceSlots {
                     PlaySoundError::IntoSoundError(never) => match never {},
                 })?;
             self.slots.push(VoiceSlot {
-                exchange,
+                sender,
                 status: status.clone(),
                 started,
             });
@@ -313,21 +311,9 @@ impl VoiceSlots {
     }
 }
 
-#[derive(Default)]
-struct SlotExchange {
-    pending: Option<RoutedSound>,
-    retired: Option<RoutedSound>,
-}
-
-fn lock_exchange(exchange: &Mutex<SlotExchange>) -> std::sync::MutexGuard<'_, SlotExchange> {
-    exchange
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 struct SlotSound {
-    exchange: Arc<Mutex<SlotExchange>>,
-    current: Option<RoutedSound>,
+    receiver: AudioReceiver<RoutedSound>,
+    current: Option<Box<RoutedSound>>,
 }
 
 impl SoundData for SlotSound {
@@ -341,20 +327,8 @@ impl SoundData for SlotSound {
 
 impl Sound for SlotSound {
     fn on_start_processing(&mut self) {
-        let exchange = match self.exchange.try_lock() {
-            Ok(exchange) => Some(exchange),
-            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        if let Some(mut exchange) = exchange {
-            let ended = self
-                .current
-                .as_ref()
-                .is_some_and(|voice| !voice.status.active());
-            if exchange.pending.is_some() || (ended && exchange.retired.is_none()) {
-                exchange.retired = std::mem::replace(&mut self.current, exchange.pending.take());
-            }
-        }
+        self.receiver
+            .update(&mut self.current, |_| true, |voice| voice.status.active());
         if let Some(voice) = &mut self.current {
             voice.on_start_processing();
         }

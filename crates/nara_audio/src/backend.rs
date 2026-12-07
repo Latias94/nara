@@ -120,6 +120,20 @@ impl OutputBackend {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mock_renderer(&mut self) -> &mut Renderer {
+        let Self::Mock(manager) = self else {
+            panic!("expected mock output")
+        };
+        manager
+            .backend_mut()
+            .renderer
+            .as_mut()
+            .unwrap()
+            .get_mut()
+            .unwrap()
+    }
+
     pub(super) fn add_track(
         &mut self,
         builder: TrackBuilder,

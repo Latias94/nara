@@ -593,3 +593,297 @@ fn applied_mix_installs_the_master_chain_limiter_and_authored_ducking() {
     mixer.advance_mock(Duration::from_millis(90));
     assert!((peak(&mixer, &score) - 0.8).abs() < 1e-5);
 }
+
+fn long_delay() -> BusEffectConfig {
+    BusEffectConfig::Delay {
+        delay_seconds: 2.0,
+        feedback: 0.4,
+        damping_hz: Some(9_000.0),
+        mix: 1.0,
+    }
+}
+
+#[test]
+fn over_budget_mix_fails_before_replacing_live_sends_or_adding_buses() {
+    let mut mixer = AudioMixer::mock_with_send_pool(SendPoolConfig { capacity: 1 }).unwrap();
+    let room = AudioSendId::new("room");
+    mixer
+        .add_reverb_send(room.clone(), ReverbSendConfig::default())
+        .unwrap();
+    mixer
+        .set_bus_send_level(&AudioBusId::SFX, &room, 1.0, Duration::ZERO)
+        .unwrap();
+    mixer.advance_mock(BLOCK);
+
+    let buses = (0..125)
+        .map(|i| AudioBusDef {
+            name: format!("delay-{i}"),
+            volume: 1.0,
+            effects: vec![long_delay(); MAX_EFFECTS_PER_BUS],
+            send_levels: BTreeMap::new(),
+            ducking: None,
+        })
+        .collect();
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        master_volume: 0.5,
+        buses,
+        sends: vec![ReverbSendDef {
+            name: "cave".into(),
+            config: ReverbSendConfig::default(),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let Err(AudioError::DspMemoryBudgetExceeded {
+        requested_bytes,
+        limit_bytes,
+    }) = mixer.apply_mix(&mix)
+    else {
+        panic!("excessive mix must fail budget preflight");
+    };
+    assert_eq!(limit_bytes, nara_audio::MAX_MIXER_DSP_MEMORY_BYTES);
+    assert!(requested_bytes > 700 * 1024 * 1024);
+    assert!(mixer.bus(&AudioBusId::new("delay-0")).is_none());
+    assert_eq!(mixer.bus_settings(&AudioBusId::MASTER).unwrap().volume, 1.0);
+    assert!(render_wet_tail(&mut mixer, &AudioBusId::SFX) > 0.001);
+}
+
+#[test]
+fn dsp_budget_counts_both_live_and_pending_bus_chains() {
+    let mut mixer = AudioMixer::mock_with_send_pool(SendPoolConfig { capacity: 0 }).unwrap();
+    let chain = [long_delay(); MAX_EFFECTS_PER_BUS];
+    for i in 0..3 {
+        mixer
+            .add_bus_with_effects(AudioBusId::new(format!("live-{i}")), &chain)
+            .unwrap();
+    }
+    mixer.advance_mock(BLOCK);
+    for i in 0..2 {
+        mixer
+            .create_sub_bus_with_effects(
+                AudioBusId::new(format!("pending-{i}")),
+                AudioBusId::SFX,
+                &chain,
+            )
+            .unwrap();
+    }
+    let rejected = AudioBusId::new("over-budget");
+    assert!(matches!(
+        mixer.add_bus_with_effects(rejected.clone(), &chain),
+        Err(AudioError::DspMemoryBudgetExceeded { .. })
+    ));
+    assert!(mixer.bus(&rejected).is_none());
+}
+
+fn wet_after_first_block(mixer: &mut AudioMixer) -> f32 {
+    (1..80)
+        .map(|_| {
+            mixer.advance_mock(BLOCK);
+            peak(mixer, &AudioBusId::MASTER)
+        })
+        .fold(0.0_f32, f32::max)
+}
+
+#[test]
+fn muting_an_ancestor_blocks_new_child_sends_and_leaves_the_tail() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let bus = AudioBusId::new("footsteps");
+    mixer.create_sub_bus(bus.clone(), AudioBusId::SFX).unwrap();
+    let room = AudioSendId::new("room");
+    mixer
+        .add_reverb_send(room.clone(), ReverbSendConfig::default())
+        .unwrap();
+    mixer
+        .set_bus_send_level(&bus, &room, 1.0, Duration::ZERO)
+        .unwrap();
+
+    mixer.set_bus_muted(&AudioBusId::SFX, true).unwrap();
+    mixer.play_one_shot(&impulse(0.5), &bus).unwrap();
+    mixer.advance_mock(BLOCK);
+    assert_eq!(peak(&mixer, &AudioBusId::MASTER), 0.0);
+    assert_eq!(wet_after_first_block(&mut mixer), 0.0);
+
+    mixer.set_bus_muted(&AudioBusId::SFX, false).unwrap();
+    mixer.play_one_shot(&impulse(0.5), &bus).unwrap();
+    mixer.advance_mock(BLOCK);
+    assert_eq!(peak(&mixer, &AudioBusId::MASTER), 0.5);
+    mixer.set_bus_muted(&AudioBusId::SFX, true).unwrap();
+    assert!(wet_after_first_block(&mut mixer) > 0.001);
+}
+
+#[test]
+fn nested_send_follows_all_ancestor_faders_and_ducking() {
+    let wet = |parent_gain, duck_gain| {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let parent = AudioBusId::new("movement");
+        let child = AudioBusId::new("footsteps");
+        let trigger = AudioBusId::new("sidechain");
+        let room = AudioSendId::new("room");
+        mixer
+            .create_sub_bus(parent.clone(), AudioBusId::SFX)
+            .unwrap();
+        mixer.create_sub_bus(child.clone(), &parent).unwrap();
+        mixer
+            .create_sub_bus(trigger.clone(), AudioBusId::BGM)
+            .unwrap();
+        mixer.set_bus_muted(&AudioBusId::BGM, true).unwrap();
+        mixer
+            .add_reverb_send(room.clone(), ReverbSendConfig::default())
+            .unwrap();
+        mixer
+            .set_bus_send_level(&child, &room, 1.0, Duration::ZERO)
+            .unwrap();
+        mixer.set_bus_volume(&parent, parent_gain).unwrap();
+        mixer
+            .set_bus_ducking(
+                &AudioBusId::SFX,
+                nara_audio::BusDucking {
+                    trigger: trigger.clone(),
+                    threshold: 0.1,
+                    duck_gain,
+                    attack: Duration::ZERO,
+                    release: Duration::ZERO,
+                },
+            )
+            .unwrap();
+        mixer.play_one_shot(&constant(0.5, 100), &trigger).unwrap();
+        mixer.advance_mock(Duration::from_millis(5));
+        mixer.play_one_shot(&impulse(0.5), &child).unwrap();
+        mixer.advance_mock(BLOCK);
+        wet_after_first_block(&mut mixer)
+    };
+    let full = wet(1.0, 1.0);
+    let attenuated = wet(0.5, 0.25);
+    assert!(full > 0.001);
+    assert!(
+        (attenuated / full - 0.125).abs() < 1e-5,
+        "{attenuated}, {full}"
+    );
+}
+
+#[test]
+fn capacity_one_mix_reclaims_a_send_without_carrying_routes_or_tail() {
+    let mut mixer = AudioMixer::mock_with_send_pool(SendPoolConfig { capacity: 1 }).unwrap();
+    let mix = |name: &str| {
+        AudioMixAsset::try_from(AudioMixSource {
+            sends: vec![ReverbSendDef {
+                name: name.into(),
+                config: ReverbSendConfig::default(),
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let room = AudioSendId::new("room");
+    let cave = AudioSendId::new("cave");
+    mixer.apply_mix(&mix(room.as_str())).unwrap();
+    // SFX is omitted in both mix assets, so this route must be cleared by slot reclamation.
+    mixer
+        .set_bus_send_level(&AudioBusId::SFX, &room, 1.0, Duration::ZERO)
+        .unwrap();
+    mixer
+        .play_one_shot(&impulse(0.5), &AudioBusId::SFX)
+        .unwrap();
+    mixer.advance_mock(BLOCK);
+
+    mixer.apply_mix(&mix(cave.as_str())).unwrap();
+    assert!(matches!(
+        mixer.set_bus_send_level(&AudioBusId::SFX, &room, 1.0, BLOCK),
+        Err(AudioError::UnknownSend(_))
+    ));
+    assert_eq!(render_wet_tail(&mut mixer, &AudioBusId::SFX), 0.0);
+    mixer
+        .set_bus_send_level(&AudioBusId::SFX, &cave, 1.0, Duration::ZERO)
+        .unwrap();
+    assert!(render_wet_tail(&mut mixer, &AudioBusId::SFX) > 0.001);
+
+    mixer.remove_reverb_send(&cave).unwrap();
+    assert!(matches!(
+        mixer.remove_reverb_send(&cave),
+        Err(AudioError::UnknownSend(_))
+    ));
+    mixer
+        .add_reverb_send(room, ReverbSendConfig::default())
+        .unwrap();
+    assert_eq!(render_wet_tail(&mut mixer, &AudioBusId::SFX), 0.0);
+}
+
+#[test]
+fn reapplying_a_mix_keeps_live_limiter_history_and_updates_matching_inserts() {
+    let limiter = BusEffectConfig::LookaheadLimiter(LookaheadLimiterSettings {
+        lookahead_ms: 20.0,
+        ..Default::default()
+    });
+    let source = AudioMixSource {
+        master_effects: vec![limiter],
+        buses: vec![AudioBusDef {
+            name: "sfx".into(),
+            volume: 1.0,
+            effects: vec![limiter],
+            send_levels: BTreeMap::new(),
+            ducking: None,
+        }],
+        ..Default::default()
+    };
+    let mix = AudioMixAsset::try_from(source.clone()).unwrap();
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer.apply_mix(&mix).unwrap();
+    mixer
+        .play_one_shot(&constant(0.75, 200), &AudioBusId::SFX)
+        .unwrap();
+    mixer.advance_mock(Duration::from_millis(55));
+    assert_eq!(peak(&mixer, &AudioBusId::MASTER), 0.75);
+    mixer.apply_mix(&mix).unwrap();
+    for _ in 0..1_440 {
+        mixer.advance_mock(Duration::from_nanos(20_834));
+        assert_eq!(peak(&mixer, &AudioBusId::MASTER), 0.75);
+    }
+
+    let changed = AudioMixAsset::try_from(AudioMixSource {
+        master_effects: vec![BusEffectConfig::LookaheadLimiter(
+            LookaheadLimiterSettings {
+                ceiling_db: -6.0,
+                lookahead_ms: 20.0,
+                ..Default::default()
+            },
+        )],
+        ..source
+    })
+    .unwrap();
+    mixer.apply_mix(&changed).unwrap();
+    for _ in 0..20 {
+        mixer.advance_mock(BLOCK);
+        assert!(peak(&mixer, &AudioBusId::MASTER) > 0.49);
+    }
+    assert!((peak(&mixer, &AudioBusId::MASTER) - 10.0_f32.powf(-6.0 / 20.0)).abs() < 1e-6);
+}
+
+#[test]
+fn snapshot_rejects_an_installed_effect_of_the_wrong_kind_before_mutating() {
+    let original = snapshot_mix();
+    let mut changed = original.source().clone();
+    changed.snapshots.clear();
+    changed.buses[0].effects[0] = BusEffectConfig::Compressor {
+        threshold_db: -20.0,
+        ratio: 8.0,
+        attack_ms: 0.1,
+        release_ms: 80.0,
+        makeup_gain_db: 0.0,
+        mix: 1.0,
+    };
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer
+        .apply_mix(&AudioMixAsset::try_from(changed).unwrap())
+        .unwrap();
+    assert!(matches!(
+        mixer.transition_to_snapshot(&original, "indoors", Duration::ZERO),
+        Err(AudioError::BusEffectLayoutMismatch { bus, index: 0 }) if bus == AudioBusId::SFX
+    ));
+    assert_eq!(mixer.bus_settings(&AudioBusId::SFX).unwrap().volume, 1.0);
+    assert!(!mixer.bus_settings(&AudioBusId::BGM).unwrap().muted);
+    mixer
+        .play_one_shot(&constant(0.9, 30), &AudioBusId::SFX)
+        .unwrap();
+    mixer.advance_mock(Duration::from_millis(15));
+    assert!((0.1..0.16).contains(&peak(&mixer, &AudioBusId::SFX)));
+}

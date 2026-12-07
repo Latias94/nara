@@ -12,10 +12,7 @@ use std::{
 use bevy_ecs::prelude::Resource;
 use kira::{
     Decibels, Frame, Panning, PlaySoundError, PlaybackRate, Tween,
-    effect::{
-        Effect, EffectBuilder,
-        volume_control::{VolumeControlBuilder, VolumeControlHandle},
-    },
+    effect::{Effect, EffectBuilder},
     info::Info,
     sound::{
         Region, SoundData,
@@ -32,7 +29,10 @@ use nara_reflect::{
 use crate::{
     AudioClip, BusEffectConfig, DspParameterError, LookaheadLimiterHandle,
     backend::OutputBackend,
-    dsp::{EffectChainControl, LookaheadLimiterBuilder},
+    dsp::{
+        ChainKind, DspBudget, DspFormat, EffectChainControl, LookaheadLimiterBuilder,
+        chain_memory_bytes, limiter_memory_bytes,
+    },
     one_shot::AudioRandom,
 };
 
@@ -43,9 +43,9 @@ mod sends;
 mod voice;
 
 pub use ducking::BusDucking;
-use ducking::{DuckingControl, DuckingEffect, DuckingInput};
-use sends::SendPool;
+use ducking::{BusFader, BusFaderControl, DuckingInput};
 pub use sends::{AudioSendId, MAX_SEND_TRACKS, ReverbSendConfig, SendPoolConfig};
+use sends::{SendPool, SendRouteControls, SendTap};
 pub use voice::AudioClockMode;
 pub(super) use voice::RoutedVoice;
 use voice::{ClockGate, PauseGate, VoiceConfig, VoiceSlots};
@@ -73,6 +73,12 @@ impl AudioBusId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl Borrow<str> for AudioBusId {
+    fn borrow(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -164,6 +170,15 @@ pub enum AudioError {
     InvalidDspEffect(#[from] DspParameterError),
     #[error("a bus can have at most {} DSP inserts", crate::MAX_EFFECTS_PER_BUS)]
     EffectCapacity,
+    #[error(
+        "audio mixer DSP needs {requested_bytes} bytes, exceeding the {limit_bytes}-byte budget"
+    )]
+    DspMemoryBudgetExceeded {
+        requested_bytes: usize,
+        limit_bytes: usize,
+    },
+    #[error("DSP insert {index} on audio bus '{bus}' does not match the snapshot's mix")]
+    BusEffectLayoutMismatch { bus: AudioBusId, index: usize },
     #[error("audio bus '{bus}' has no DSP insert at index {index}")]
     UnknownBusEffect { bus: AudioBusId, index: usize },
     #[error("DSP insert {index} on audio bus '{bus}' is not a filter")]
@@ -243,7 +258,7 @@ impl AudioMixer {
         open: impl FnOnce(MainTrackBuilder, usize) -> Result<OutputBackend, String>,
     ) -> Result<Self, AudioError> {
         sends.validate()?;
-        let (builder, master, limiter) = Self::main_track();
+        let (builder, master, limiter) = Self::main_track(sends);
         match open(builder, sends.capacity) {
             Ok(backend) => Self::with_backend(backend, master, limiter, sends),
             Err(error) => {
@@ -262,7 +277,7 @@ impl AudioMixer {
     /// Creates a mock mixer with a fixed number of available send slots.
     pub fn mock_with_send_pool(sends: SendPoolConfig) -> Result<Self, AudioError> {
         sends.validate()?;
-        let (builder, master, limiter) = Self::main_track();
+        let (builder, master, limiter) = Self::main_track(sends);
         Self::with_backend(
             OutputBackend::mock(builder, sends.capacity),
             master,
@@ -271,10 +286,17 @@ impl AudioMixer {
         )
     }
 
-    fn main_track() -> (MainTrackBuilder, BusMix, LookaheadLimiterHandle) {
+    fn main_track(sends: SendPoolConfig) -> (MainTrackBuilder, BusMix, LookaheadLimiterHandle) {
         let mut builder = MainTrackBuilder::new();
-        let (effect, limiter) = LookaheadLimiterBuilder(None).build();
-        let mix = BusMix::new(|effect| builder.add_built_effect(effect), Some(effect));
+        let budget =
+            DspBudget::new(limiter_memory_bytes() + SendPool::memory_bytes(sends.capacity));
+        let (effect, limiter) = LookaheadLimiterBuilder::new(None).build();
+        let mix = BusMix::new(
+            |effect| builder.add_built_effect(effect),
+            Some(effect),
+            None,
+            &budget,
+        );
         (builder, mix, limiter)
     }
 
@@ -284,7 +306,7 @@ impl AudioMixer {
         master_limiter: LookaheadLimiterHandle,
         sends: SendPoolConfig,
     ) -> Result<Self, AudioError> {
-        let sends = SendPool::new(&mut backend, sends)?;
+        let sends = SendPool::new(&mut backend, sends, master.effects.budget())?;
         let mut mixer = Self {
             backend,
             master,
@@ -319,12 +341,15 @@ impl AudioMixer {
     /// Renders and discards elapsed mock audio using the mixer's sample rate. Device output owns
     /// its clock and ignores this call. Duration shorter than one sample carries into the next call.
     /// Native streaming voices advance when their background decoders have supplied audio.
+    /// Also maintains DSP state for device-backed mixers.
     pub fn advance_mock(&mut self, elapsed: Duration) {
+        let _ = self.sync_dsp();
         self.backend.advance_mock(elapsed, AudioClockMode::Gameplay);
         self.reap_voices();
     }
 
     pub(super) fn advance_clock(&mut self, elapsed: Duration, clock: AudioClockMode) {
+        let _ = self.sync_dsp();
         if self.output() == AudioOutput::Mock
             && (clock == AudioClockMode::Gameplay
                 || self.buses.values().any(|bus| bus.voices.has_realtime()))
@@ -380,9 +405,32 @@ impl AudioMixer {
         dsp::validate_chain(effects)?;
 
         let parent = parent.borrow();
+        self.mix(parent)?;
+        self.reap_dsp();
+        let budget = self.master.effects.budget();
+        let format = budget.format();
+        budget.check(chain_memory_bytes(effects.iter().copied(), format))?;
+        self.install_bus(id, parent, effects, format)
+    }
+
+    fn install_bus(
+        &mut self,
+        id: AudioBusId,
+        parent: &AudioBusId,
+        effects: &[BusEffectConfig],
+        format: DspFormat,
+    ) -> Result<(), AudioError> {
         let audible = !self.any_soloed() || self.soloed_branch(parent);
-        let mut builder = self.sends.wire(TrackBuilder::new());
-        let mut mix = BusMix::new(|effect| builder.add_built_effect(effect), None);
+        let index = self.buses.len();
+        let parent_index = self.buses.get(parent).map(|bus| bus.index);
+        let (send_tap, send_routes) = self.sends.bus_routes(index, parent_index).unzip();
+        let mut builder = TrackBuilder::new();
+        let mut mix = BusMix::new(
+            |effect| builder.add_built_effect(effect),
+            None,
+            send_tap,
+            self.master.effects.budget(),
+        );
         let mut parent_gate = None;
         let track = if *parent == AudioBusId::MASTER {
             self.backend.add_track(builder)
@@ -392,9 +440,7 @@ impl AudioMixer {
             parent_bus.track.add_sub_track(builder)
         }
         .map_err(|_| AudioError::BusCapacity)?;
-        if !effects.is_empty() {
-            mix.effects.configure(effects);
-        }
+        mix.effects.configure(effects, format, || None);
         let pause_gate = PauseGate::new(
             self.paused.clone(),
             self.clock.clone(),
@@ -408,8 +454,11 @@ impl AudioMixer {
                 mix,
                 parent: parent.clone(),
                 voices,
+                index,
+                send_routes,
             },
         );
+        self.sends.publish_bus(index);
         Ok(())
     }
 
@@ -452,7 +501,7 @@ impl AudioMixer {
                 })
             })
             .transpose()?;
-        self.mix(target)?.ducking.set(input);
+        self.mix_mut(target)?.fader.set_ducking(input);
         Ok(())
     }
 
@@ -647,6 +696,8 @@ pub struct AudioBus {
     mix: BusMix,
     parent: AudioBusId,
     voices: VoiceSlots,
+    index: usize,
+    send_routes: Option<SendRouteControls>,
 }
 
 impl AudioBus {
@@ -689,9 +740,8 @@ impl AudioBus {
 }
 
 struct BusMix {
-    volume: VolumeControlHandle,
+    fader: BusFaderControl,
     meter: PeakMeter,
-    ducking: DuckingControl,
     effects: EffectChainControl,
     settings: AudioBusSettings,
     audible: bool,
@@ -701,22 +751,26 @@ impl BusMix {
     fn new(
         mut add_effect: impl FnMut(Box<dyn Effect>),
         post_fader: Option<Box<dyn Effect>>,
+        send_tap: Option<SendTap>,
+        budget: &DspBudget,
     ) -> Self {
-        let (inserts, effects) = EffectChainControl::new(false);
-        let (effect, volume) = VolumeControlBuilder::new(Decibels::IDENTITY).build();
+        let kind = if post_fader.is_some() {
+            ChainKind::Master
+        } else {
+            ChainKind::Bus
+        };
+        let (inserts, effects) = EffectChainControl::new(kind, budget);
+        let (fader, control) = BusFader::build(send_tap);
         let meter = PeakMeter::default();
-        let ducking = DuckingControl::default();
         add_effect(inserts);
-        add_effect(effect);
-        add_effect(Box::new(DuckingEffect::new(ducking.clone())));
+        add_effect(fader);
         if let Some(effect) = post_fader {
             add_effect(effect);
         }
         add_effect(Box::new(meter.clone()));
         Self {
-            volume,
+            fader: control,
             meter,
-            ducking,
             effects,
             settings: AudioBusSettings {
                 volume: 1.0,
@@ -731,7 +785,7 @@ impl BusMix {
         let audible = !self.settings.muted;
         if self.audible != audible || (audible && fade.is_some()) {
             let target = if audible { self.settings.volume } else { 0.0 };
-            self.volume
+            self.fader
                 .set_volume(decibels(target), tween(fade.unwrap_or_default()));
             self.audible = audible;
         }
@@ -887,9 +941,9 @@ mod tests {
 
     #[test]
     fn asynchronous_worklet_rejection_exposes_fallback_and_keeps_voices() {
-        let (builder, master, limiter) = AudioMixer::main_track();
-        let failure = Arc::new(std::sync::OnceLock::new());
         let sends = SendPoolConfig::default();
+        let (builder, master, limiter) = AudioMixer::main_track(sends);
+        let failure = Arc::new(std::sync::OnceLock::new());
         let backend =
             OutputBackend::starting_web_audio(builder, sends.capacity, Arc::clone(&failure));
         let mut mixer = AudioMixer::with_backend(backend, master, limiter, sends).unwrap();

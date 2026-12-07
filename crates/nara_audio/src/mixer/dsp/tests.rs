@@ -1,0 +1,162 @@
+use kira::{Frame, sound::static_sound::StaticSoundData};
+
+use crate::{
+    AudioMixAsset, AudioMixSource, AudioSendId, FilterMode, ReverbSendConfig, ReverbSendDef,
+};
+
+use super::*;
+
+fn play(mixer: &mut AudioMixer, rate: u32, frames: impl IntoIterator<Item = Frame>) {
+    mixer
+        .sound_bus(&AudioBusId::SFX)
+        .unwrap()
+        .play(StaticSoundData {
+            sample_rate: rate,
+            frames: frames.into_iter().collect(),
+            settings: Default::default(),
+            slice: None,
+        })
+        .unwrap();
+}
+
+fn render(mixer: &mut AudioMixer, output: &mut [f32]) {
+    let renderer = mixer.backend.mock_renderer();
+    renderer.on_start_processing();
+    renderer.process(output, 2);
+}
+
+#[test]
+fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        master_effects: vec![BusEffectConfig::Delay {
+            delay_seconds: 0.001,
+            feedback: 0.0,
+            damping_hz: None,
+            mix: 1.0,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    mixer.apply_mix(&mix).unwrap(); // Prepared at 48 kHz, with no render callback yet.
+    mixer.backend.mock_renderer().on_change_sample_rate(32_000);
+    play(&mut mixer, 32_000, [Frame::from_mono(0.5); 256]);
+    let mut dry = [0.0; 32];
+    render(&mut mixer, &mut dry);
+    assert_eq!(dry[30], 0.5); // The pending 48 kHz chain was neither adopted nor resized.
+
+    mixer.sync_dsp().unwrap();
+    let mut wet = [0.0; 128];
+    render(&mut mixer, &mut wet);
+    assert_eq!(&wet[..64], &[0.0; 64]);
+    assert_eq!(&wet[64..], &[0.5; 64]); // The control thread prepared a 32-frame delay.
+
+    mixer.backend.mock_renderer().on_change_sample_rate(48_000);
+    render(&mut mixer, &mut dry);
+    assert_eq!(dry[30], 0.5);
+    mixer.sync_dsp().unwrap();
+    render(&mut mixer, &mut wet);
+    assert_eq!(&wet[..96], &[0.0; 96]);
+    assert_eq!(&wet[96..], &[0.5; 32]);
+}
+
+#[test]
+fn high_pass_stays_bounded_when_swept_away_from_nyquist_at_32_khz() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer.backend.mock_renderer().on_change_sample_rate(32_000);
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        master_effects: vec![BusEffectConfig::Filter {
+            mode: FilterMode::HighPass,
+            cutoff_hz: 20_000.0,
+            resonance: 0.0,
+            mix: 1.0,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    mixer.apply_mix(&mix).unwrap();
+    play(
+        &mut mixer,
+        32_000,
+        (0..64_000).map(|i| Frame::from_mono(if i % 2 == 0 { 0.5 } else { -0.5 })),
+    );
+
+    let assert_bounded = |mixer: &mut AudioMixer, blocks| {
+        let mut output = [0.0_f32; 256];
+        for _ in 0..blocks {
+            render(mixer, &mut output);
+            assert!(output.iter().all(|x| x.is_finite() && x.abs() < 0.8));
+        }
+        output[254].abs()
+    };
+    assert!(assert_bounded(&mut mixer, 180) > 0.4);
+    for cutoff in [1_000.0, 20_000.0, 1_000.0] {
+        mixer
+            .set_filter_cutoff(&AudioBusId::MASTER, 0, cutoff, Duration::from_millis(10))
+            .unwrap();
+        assert!(assert_bounded(&mut mixer, 60) > 0.4);
+    }
+}
+
+#[test]
+fn master_filter_and_send_return_recover_after_nonfinite_and_extreme_pcm() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        master_effects: vec![BusEffectConfig::Filter {
+            mode: FilterMode::LowPass,
+            cutoff_hz: 2_000.0,
+            resonance: 0.0,
+            mix: 1.0,
+        }],
+        sends: vec![ReverbSendDef {
+            name: "room".into(),
+            config: ReverbSendConfig {
+                pre_filter_hz: Some(18_000.0),
+                feedback: 0.0,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    mixer.apply_mix(&mix).unwrap();
+    mixer
+        .set_bus_send_level(
+            &AudioBusId::SFX,
+            &AudioSendId::new("room"),
+            1.0,
+            Duration::ZERO,
+        )
+        .unwrap();
+    play(
+        &mut mixer,
+        48_000,
+        [Frame::new(f32::NAN, f32::INFINITY); 384]
+            .into_iter()
+            .chain([Frame::new(f32::MAX, -f32::MAX); 384]),
+    );
+    let mut block = [0.0_f32; 256];
+    for _ in 0..400 {
+        render(&mut mixer, &mut block);
+        assert!(block.iter().all(|x| x.is_finite()));
+    }
+    assert!(block.iter().all(|x| x.abs() < 1e-6));
+
+    play(
+        &mut mixer,
+        48_000,
+        std::iter::once(Frame::from_mono(0.8)).chain([Frame::ZERO; 127]),
+    );
+    render(&mut mixer, &mut block);
+    let peak = |block: &[f32]| block.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+    let dry = peak(&block);
+    assert!((0.05..0.3).contains(&dry), "{dry}");
+    let wet = (1..45)
+        .map(|_| {
+            render(&mut mixer, &mut block);
+            assert!(block.iter().all(|x| x.is_finite()));
+            peak(&block)
+        })
+        .fold(0.0_f32, f32::max);
+    assert!((0.0001..0.1).contains(&wet), "{wet}");
+}

@@ -14,7 +14,7 @@ use kira::{
     info::Info,
 };
 
-use super::{DspParameterError, finite_range};
+use super::{DspParameterError, delay::DelayTap, finite_range, sanitize_frame, set_parameter};
 use crate::mixer::tween;
 
 const MAX_LOOKAHEAD_MS: f32 = 20.0;
@@ -116,7 +116,24 @@ struct Update {
     tween: Tween,
 }
 
-pub(crate) struct LookaheadLimiterBuilder(pub(crate) Option<LookaheadLimiterSettings>);
+pub(crate) struct LookaheadLimiterBuilder {
+    settings: Option<LookaheadLimiterSettings>,
+    mix: f32,
+}
+
+impl LookaheadLimiterBuilder {
+    pub(crate) fn new(settings: Option<LookaheadLimiterSettings>) -> Self {
+        Self {
+            settings,
+            mix: initial_mix(settings),
+        }
+    }
+
+    pub(super) fn with_mix(mut self, mix: f32) -> Self {
+        self.mix = mix;
+        self
+    }
+}
 
 impl EffectBuilder for LookaheadLimiterBuilder {
     type Handle = LookaheadLimiterHandle;
@@ -124,14 +141,15 @@ impl EffectBuilder for LookaheadLimiterBuilder {
     fn build(self) -> (Box<dyn Effect>, Self::Handle) {
         let (writer, reader) = command_writer_and_reader();
         let meter = Arc::new(AtomicU32::new(0));
-        let mix = f64::from(initial_mix(self.0));
+        let mix = f64::from(self.mix);
         let effect = LookaheadLimiter {
-            settings: self.0,
+            settings: self.settings,
             commands: reader,
             meter: meter.clone(),
             mix: Parameter::new(Value::Fixed(mix), mix),
             sample_rate: 48_000,
             delay_frames: 1,
+            tap: DelayTap::new(1),
             attack_frames: 1,
             ceiling: 1.0,
             release_step: 1.0,
@@ -143,7 +161,7 @@ impl EffectBuilder for LookaheadLimiterBuilder {
             index: 0,
         };
         let handle = LookaheadLimiterHandle {
-            settings: self.0,
+            settings: self.settings,
             commands: writer,
             meter,
         };
@@ -160,6 +178,11 @@ struct Peak {
     magnitude: f32,
 }
 
+pub(crate) const fn memory_bytes() -> usize {
+    (MAX_LOOKAHEAD_FRAMES + 1) * (size_of::<Frame>() + size_of::<Peak>())
+        + MAX_LOOKAHEAD_FRAMES * size_of::<f64>()
+}
+
 struct LookaheadLimiter {
     settings: Option<LookaheadLimiterSettings>,
     commands: CommandReader<Update>,
@@ -167,19 +190,20 @@ struct LookaheadLimiter {
     mix: Parameter<f64>,
     sample_rate: u32,
     delay_frames: usize,
+    tap: DelayTap,
     attack_frames: usize,
-    ceiling: f32,
-    release_step: f32,
-    envelope: f32,
+    ceiling: f64,
+    release_step: f64,
+    envelope: f64,
     attack_sum: f64,
     history: VecDeque<Frame>,
     peaks: VecDeque<Peak>,
-    attack: VecDeque<f32>,
+    attack: VecDeque<f64>,
     index: usize,
 }
 
 impl LookaheadLimiter {
-    fn configure(&mut self) {
+    fn configure(&mut self, reset: bool) {
         let Some(settings) = self.settings else {
             self.history.clear();
             self.reset_detection();
@@ -190,15 +214,13 @@ impl LookaheadLimiter {
             .clamp(1, MAX_LOOKAHEAD_FRAMES);
         let attack =
             ((f64::from(settings.attack_ms) * samples_per_ms).round() as usize).clamp(1, delay);
-        let ceiling = 10.0_f32.powf(settings.ceiling_db / 20.0);
-        if self.delay_frames != delay || self.attack_frames != attack || self.ceiling != ceiling {
-            self.reset_detection();
+        if reset {
+            self.tap = DelayTap::new(delay);
         }
         self.delay_frames = delay;
         self.attack_frames = attack;
-        self.ceiling = ceiling;
-        self.release_step =
-            (-(-1.0 / (f64::from(settings.release_ms) * samples_per_ms)).exp_m1()) as f32;
+        self.ceiling = 10.0_f64.powf(f64::from(settings.ceiling_db) / 20.0);
+        self.release_step = -(-1.0 / (f64::from(settings.release_ms) * samples_per_ms)).exp_m1();
     }
 
     fn reset_detection(&mut self) {
@@ -213,12 +235,16 @@ impl LookaheadLimiter {
             self.history.pop_front();
         }
         self.history.push_back(input);
-        self.history
-            .len()
-            .checked_sub(self.delay_frames + 1)
-            .and_then(|index| self.history.get(index))
-            .copied()
-            .unwrap_or(Frame::ZERO)
+        // A longer live tap might still precede the first recorded sample.
+        let target = (self.history.len() > self.delay_frames).then_some(self.delay_frames);
+        self.tap.read(target, |delay| {
+            self.history
+                .len()
+                .checked_sub(delay + 1)
+                .and_then(|index| self.history.get(index))
+                .copied()
+                .unwrap_or(Frame::ZERO)
+        })
     }
 
     fn track_peak(&mut self, magnitude: f32) -> f32 {
@@ -242,23 +268,23 @@ impl LookaheadLimiter {
         self.peaks.front().map_or(0.0, |peak| peak.magnitude)
     }
 
-    fn limit_gain(&mut self, input: Frame, delayed: Frame) -> f32 {
-        let peak = self.track_peak(peak_amplitude(input));
+    fn limit_gain(&mut self, input: Frame, delayed: Frame) -> f64 {
+        let peak = f64::from(self.track_peak(peak_amplitude(input)));
         let target = self.ceiling / peak.max(self.ceiling);
         self.envelope = target.min(self.envelope + self.release_step * (target - self.envelope));
 
         // Every detector window contributing to the attack average includes the delayed sample.
         // Instant reduction in the detector plus this moving average gives a finite attack.
-        if self.attack.len() == self.attack_frames {
-            self.attack_sum -= f64::from(self.attack.pop_front().unwrap_or(0.0));
+        while self.attack.len() >= self.attack_frames {
+            self.attack_sum -= self.attack.pop_front().unwrap_or(0.0);
         }
         self.attack.push_back(self.envelope);
-        self.attack_sum += f64::from(self.envelope);
-        let average = (self.attack_sum / self.attack.len() as f64) as f32;
+        self.attack_sum += self.envelope;
+        let average = self.attack_sum / self.attack.len() as f64;
 
         // A latency or ceiling edit can leave older samples outside the new detector history.
         // Bound their gain too, using one gain for both channels.
-        let safe_gain = self.ceiling / peak_amplitude(delayed).max(self.ceiling);
+        let safe_gain = self.ceiling / f64::from(peak_amplitude(delayed)).max(self.ceiling);
         average.max(0.0).min(safe_gain)
     }
 }
@@ -272,18 +298,15 @@ impl Effect for LookaheadLimiter {
         self.sample_rate = sample_rate.max(1);
         self.history.clear();
         self.reset_detection();
-        self.configure();
+        self.configure(true);
     }
 
     fn on_start_processing(&mut self) {
         if let Some(update) = self.commands.read() {
+            let newly_enabled = self.settings.is_none();
             self.settings = update.settings;
-            self.configure();
-            if update.tween.duration.is_zero() {
-                self.mix = Parameter::new(Value::Fixed(update.mix), update.mix);
-            } else {
-                self.mix.set(Value::Fixed(update.mix), update.tween);
-            }
+            self.configure(newly_enabled);
+            set_parameter(&mut self.mix, update.mix.into(), update.tween);
         }
     }
 
@@ -291,33 +314,108 @@ impl Effect for LookaheadLimiter {
         let mut lowest_gain = 1.0_f32;
         if self.settings.is_none() {
             for frame in input {
-                *frame = sanitize(*frame);
+                *frame = sanitize_frame(*frame);
             }
         } else {
             let len = input.len() as f64;
             self.mix.update(dt * len, info);
             for (index, frame) in input.iter_mut().enumerate() {
-                let sample = sanitize(*frame);
+                let sample = sanitize_frame(*frame);
                 let delayed = self.delayed_frame(sample);
                 let limited = self.limit_gain(sample, delayed);
-                let mix = self.mix.interpolated_value((index + 1) as f64 / len) as f32;
-                let gain = (1.0 - mix) + mix * limited;
+                let mix = self.mix.interpolated_value((index + 1) as f64 / len);
+                let gain = ((1.0 - mix) + mix * limited) as f32;
                 *frame = delayed * gain;
+                if mix == 1.0 {
+                    // Round the last multiply to the sample-peak ceiling as well.
+                    let ceiling = self.ceiling as f32;
+                    frame.left = frame.left.clamp(-ceiling, ceiling);
+                    frame.right = frame.right.clamp(-ceiling, ceiling);
+                }
                 lowest_gain = lowest_gain.min(gain);
             }
         }
-        let reduction = (-20.0 * lowest_gain.max(f32::MIN_POSITIVE).log10()).max(0.0);
+        let reduction = if lowest_gain < 1.0 {
+            -20.0 * lowest_gain.max(f32::MIN_POSITIVE).log10()
+        } else {
+            0.0
+        };
         self.meter.store(reduction.to_bits(), Ordering::Relaxed);
     }
 }
 
-fn sanitize(frame: Frame) -> Frame {
-    fn sample(value: f32) -> f32 {
-        if value.is_finite() { value } else { 0.0 }
-    }
-    Frame::new(sample(frame.left), sample(frame.right))
-}
-
 fn peak_amplitude(frame: Frame) -> f32 {
     frame.left.abs().max(frame.right.abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use kira::info::MockInfoBuilder;
+
+    use super::*;
+
+    #[test]
+    fn release_reaches_unity_at_192_khz() {
+        let (mut effect, handle) = LookaheadLimiterBuilder::new(Some(LookaheadLimiterSettings {
+            release_ms: 1_000.0,
+            ..Default::default()
+        }))
+        .build();
+        effect.init(192_000, 128);
+        let info = MockInfoBuilder::new().build();
+        let dt = 1.0 / 192_000.0;
+        for _ in 0..32 {
+            effect.process(&mut [Frame::from_mono(4.0); 128], dt, &info);
+        }
+        assert!(handle.gain_reduction_db() > 10.0);
+        let quiet = Frame::from_mono(0.25);
+        let mut block = [quiet; 128];
+        for _ in 0..(20 * 192_000 / 128) {
+            block.fill(quiet);
+            effect.process(&mut block, dt, &info);
+        }
+        assert_eq!(handle.gain_reduction_db(), 0.0);
+        assert_eq!(block, [quiet; 128]);
+    }
+
+    #[test]
+    fn live_lookahead_crossfades_between_taps_and_keeps_the_ceiling() {
+        let settings = LookaheadLimiterSettings {
+            ceiling_db: -3.0,
+            ..Default::default()
+        };
+        let ceiling = 10.0_f32.powf(settings.ceiling_db / 20.0);
+        let (mut effect, mut handle) = LookaheadLimiterBuilder::new(Some(settings)).build();
+        effect.init(48_000, 128);
+        let info = MockInfoBuilder::new().build();
+        let signal = |index: usize| {
+            let x = (std::f32::consts::TAU * (index % 480) as f32 / 480.0).sin() * 1.3;
+            Frame::new(x, -0.5 * x)
+        };
+        let mut pre_roll: Vec<_> = (0..2520).map(signal).collect();
+        for block in pre_roll.chunks_mut(128) {
+            effect.process(block, 1.0 / 48_000.0, &info);
+        }
+        handle.set_settings(Some(LookaheadLimiterSettings {
+            lookahead_ms: 20.0,
+            ..settings
+        }));
+        effect.on_start_processing();
+        let mut output: Vec<_> = (2520..2776).map(signal).collect();
+        for block in output.chunks_mut(128) {
+            effect.process(block, 1.0 / 48_000.0, &info);
+        }
+        let mut previous = pre_roll.last().unwrap().left;
+        for frame in &output {
+            assert!(frame.left.is_finite() && frame.left.abs() <= ceiling);
+            assert!((frame.right + frame.left * 0.5).abs() < 1e-6);
+            assert!(
+                (frame.left - previous).abs() < 0.04,
+                "{previous} -> {}",
+                frame.left
+            );
+            previous = frame.left;
+        }
+        assert!((output[240].left + ceiling).abs() < 1e-4);
+    }
 }

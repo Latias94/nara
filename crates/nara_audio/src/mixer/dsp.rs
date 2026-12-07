@@ -19,6 +19,43 @@ pub(super) fn validate_chain(effects: &[BusEffectConfig]) -> Result<(), AudioErr
 }
 
 impl AudioMixer {
+    /// Reclaims retired chains and prepares inserts for the current output format. AudioPlugin
+    /// calls this during its mixer updates. Custom control loops can call it after device changes.
+    /// While waiting for preparation, buses pass dry audio and reverb returns stay silent.
+    pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
+        self.reap_dsp();
+        let format = self.master.effects.budget().format();
+        self.master.effects.discard_stale_pending(format);
+        self.sends.discard_stale_pending(format);
+        for bus in self.buses.values_mut() {
+            bus.mix.effects.discard_stale_pending(format);
+        }
+        let requested = self.buses.values().fold(
+            self.master
+                .effects
+                .reprepare_bytes(format)
+                .saturating_add(self.sends.reprepare_bytes(format)),
+            |bytes, bus| bytes.saturating_add(bus.mix.effects.reprepare_bytes(format)),
+        );
+        self.master.effects.budget().check(requested)?;
+        self.master.effects.reprepare(format, || None);
+        for bus in self.buses.values_mut() {
+            bus.mix.effects.reprepare(format, || None);
+        }
+        self.sends.reprepare(format);
+        Ok(())
+    }
+
+    pub(super) fn reap_dsp(&self) {
+        self.master.effects.reap();
+        self.master.fader.reap();
+        for bus in self.buses.values() {
+            bus.mix.effects.reap();
+            bus.mix.fader.reap();
+        }
+        self.sends.reap();
+    }
+
     /// Adds a bus routed to master with its ordered DSP inserts.
     pub fn add_bus_with_effects(
         &mut self,
@@ -107,13 +144,11 @@ impl AudioMixer {
     ) -> Result<(), AudioError> {
         validate_frequency("cutoff_hz", cutoff_hz)?;
         self.effect_control(bus, index)?
-            .filter()
+            .set_filter_cutoff(cutoff_hz, tween(fade))
             .ok_or_else(|| AudioError::NotAFilter {
                 bus: bus.clone(),
                 index,
-            })?
-            .set_cutoff(f64::from(cutoff_hz), tween(fade));
-        Ok(())
+            })
     }
 
     pub(super) fn effect_control(
@@ -131,3 +166,6 @@ impl AudioMixer {
             })
     }
 }
+
+#[cfg(test)]
+mod tests;

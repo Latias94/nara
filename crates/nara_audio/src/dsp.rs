@@ -1,16 +1,22 @@
+mod budget;
 mod chain;
+mod delay;
 mod effects;
+mod filter;
 mod limiter;
 
-pub(crate) use chain::EffectChainControl;
+pub use budget::MAX_MIXER_DSP_MEMORY_BYTES;
+pub(crate) use budget::{DspBudget, DspFormat};
+pub(crate) use chain::{ChainKind, EffectChainControl, chain_memory_bytes};
 pub(crate) use effects::EffectControl;
 pub use effects::{BusEffectConfig, DistortionKind, EqBandKind, FilterMode};
-pub(crate) use limiter::LookaheadLimiterBuilder;
+pub(crate) use filter::{FilterBuilder, FilterHandle};
+pub(crate) use limiter::{LookaheadLimiterBuilder, memory_bytes as limiter_memory_bytes};
 pub use limiter::{LookaheadLimiterHandle, LookaheadLimiterSettings};
 
 use std::ops::RangeInclusive;
 
-use kira::effect::{filter::FilterBuilder, reverb::ReverbBuilder};
+use kira::{Frame, Parameter, Tween, Tweenable, Value, effect::reverb::ReverbBuilder};
 
 /// Maximum number of ordered inserts on a bus, including the master insert chain.
 pub const MAX_EFFECTS_PER_BUS: usize = 8;
@@ -63,8 +69,31 @@ pub(crate) fn validate_reverb(
     finite_range("stereo_width", stereo_width, 0.0..=1.0)
 }
 
-pub(crate) fn low_pass(cutoff_hz: f32) -> FilterBuilder {
-    FilterBuilder::new().cutoff(f64::from(cutoff_hz))
+pub(crate) fn safe_frequency(hz: f64, sample_rate: f64) -> f64 {
+    hz.min((sample_rate * 0.45).min(20_000.0))
+}
+
+pub(crate) fn sanitize_frame(frame: Frame) -> Frame {
+    fn sample(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(-1e6, 1e6)
+        } else {
+            0.0
+        }
+    }
+    Frame::new(sample(frame.left), sample(frame.right))
+}
+
+pub(crate) fn set_parameter<T: Tweenable>(
+    parameter: &mut Parameter<T>,
+    target: Value<T>,
+    tween: Tween,
+) {
+    if tween.duration.is_zero() {
+        *parameter = Parameter::new(target, parameter.value());
+    } else {
+        parameter.set(target, tween);
+    }
 }
 
 pub(crate) fn reverb_builder(
