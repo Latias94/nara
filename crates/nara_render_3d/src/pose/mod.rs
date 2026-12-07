@@ -2,6 +2,8 @@
 
 mod look_at;
 mod math;
+mod order;
+mod reach;
 mod socket;
 mod two_bone;
 
@@ -13,12 +15,12 @@ use nara_app::{
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Resource, SystemSet, World, bevy_ecs::error::BevyError,
+    Entity, IntoScheduleConfigs, Resource, SystemSet, World,
+    bevy_ecs::{error::BevyError, lifecycle::RemovedComponentReader},
 };
 use nara_scene::animation::{AnimationHydrationSet, AnimationSet};
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, Visibility,
-    propagate_spatial_3d,
+    ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
 };
 
 pub use look_at::LookAtIk3d;
@@ -30,11 +32,11 @@ pub use two_bone::{IkPole3d, TwoBoneIk3d};
 pub enum PosePostProcessSet {
     /// Resolve sockets and validate the live joint hierarchies.
     Prepare,
-    /// Solve constraints in hierarchy order, publishing each changed joint immediately.
+    /// Evaluate constraints and their socket producers in dependency order.
     SolveIk,
     /// Publish completed skeleton transforms, including writes by other pose systems.
     Propagate,
-    /// Compose socket offsets and publish attached hierarchies.
+    /// Publish exact socket world affines and attached hierarchies.
     SyncSockets,
 }
 
@@ -90,7 +92,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
                 prepare.in_set(PosePostProcessSet::Prepare),
                 solve_ik.in_set(PosePostProcessSet::SolveIk),
                 propagate_spatial_3d.in_set(PosePostProcessSet::Propagate),
-                socket::sync_sockets.in_set(PosePostProcessSet::SyncSockets),
+                publish_sockets.in_set(PosePostProcessSet::SyncSockets),
             ),
         )?;
     Ok(())
@@ -100,9 +102,12 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 struct PoseState {
     rotations: BTreeMap<Entity, SavedRotation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
-    solvers: Vec<(usize, Entity, Solver)>,
-    sockets: Vec<socket::PreparedSocket>,
-    hidden_sockets: BTreeMap<Entity, Option<Visibility>>,
+    removed_look_at: RemovedComponentReader<LookAtIk3d>,
+    bends: BTreeMap<Entity, two_bone::BendFrame>,
+    operations: Vec<order::PreparedOperation>,
+    late_sockets: Vec<order::PreparedOperation>,
+    socket_poses: socket::SocketPoses,
+    hidden_sockets: BTreeMap<Entity, socket::HiddenSocket>,
 }
 
 struct SavedRotation {
@@ -136,69 +141,122 @@ impl PoseState {
     }
 }
 
-enum Solver {
-    LookAt(LookAtIk3d),
-    TwoBone(TwoBoneIk3d),
-}
-
 fn begin_pose_frame(world: &mut World) {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         state.restore_rotations(world);
-        look_at::capture_references(world, &mut state.look_at);
+        look_at::capture_references(world, &mut state);
     });
 }
 
 fn prepare(world: &mut World) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        // Also support driving PostUpdate directly in headless schedules.
-        if state.restore_rotations(world) {
+        // Direct PostUpdate schedules also restore the base pose. Invalidate last frame's
+        // socket overrides so a removed or unresolved binding falls back to the ECS hierarchy.
+        let mut changed = state.restore_rotations(world) | state.socket_poses.reset(world);
+        let mut hidden = std::mem::take(&mut state.hidden_sockets);
+        hidden.retain(|&entity, _| world.get_entity(entity).is_ok());
+        let removed: Vec<_> = hidden
+            .keys()
+            .copied()
+            .filter(|&entity| world.get::<BoneSocket>(entity).is_none())
+            .collect();
+        for entity in removed {
+            changed |= socket::update_visibility(world, &mut hidden, entity, false);
+        }
+        state.hidden_sockets = hidden;
+        if changed {
             propagate(world)?;
         }
-        look_at::capture_references(world, &mut state.look_at);
-        state.solvers.clear();
-        for (entity, &solver) in world.query::<(Entity, &LookAtIk3d)>().iter(world) {
-            if solver.enabled
-                && solver.weight.is_finite()
-                && solver.weight > 0.0
-                && let Some(path) = hierarchy_path(world, entity)
-                && joint(world, entity).is_some()
-            {
-                state
-                    .solvers
-                    .push((path.len(), entity, Solver::LookAt(solver)));
-            } else if let Some(reference) = state.look_at.get_mut(&entity) {
+        look_at::capture_references(world, &mut state);
+        state.bends.retain(|&entity, _| {
+            world
+                .get::<TwoBoneIk3d>(entity)
+                .is_some_and(|solver| solver.enabled && solver.weight > 0.0)
+        });
+        state.operations = order::prepare(world);
+        let active_look_at: BTreeSet<_> = state
+            .operations
+            .iter()
+            .filter_map(|prepared| {
+                matches!(prepared.operation, order::Operation::LookAt(_)).then_some(prepared.entity)
+            })
+            .collect();
+        for (entity, reference) in &mut state.look_at {
+            if !active_look_at.contains(entity) {
                 reference.reset_damping();
             }
         }
-        for (entity, &solver) in world.query::<(Entity, &TwoBoneIk3d)>().iter(world) {
-            if solver.enabled
-                && solver.weight.is_finite()
-                && solver.weight > 0.0
-                && let Some(depth) = two_bone::validate_chain(world, &solver)
-            {
-                state.solvers.push((depth, entity, Solver::TwoBone(solver)));
-            }
-        }
-        // Stable sorting gives LookAt precedence when both constraints share the same owner
-        // and joint depth. Otherwise the shallower joint and then the solver entity win.
-        state
-            .solvers
-            .sort_by_key(|(depth, entity, _)| (*depth, *entity));
-        state.sockets = socket::prepare_sockets(world);
         Ok(())
     })
 }
 
 fn solve_ik(world: &mut World) -> Result<(), BevyError> {
+    use order::Operation;
+
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        for (_, entity, solver) in std::mem::take(&mut state.solvers) {
-            match solver {
-                Solver::LookAt(solver) => look_at::solve(world, &mut state, entity, &solver)?,
-                Solver::TwoBone(solver) => two_bone::solve(world, &mut state, &solver)?,
+        let operations = std::mem::take(&mut state.operations);
+        let mut early_sockets = BTreeSet::new();
+        for prepared in operations
+            .iter()
+            .rev()
+            .filter(|operation| !operation.cyclic)
+        {
+            // Only sockets feeding an IK operation need to publish ahead of SyncSockets.
+            if !matches!(prepared.operation, Operation::Socket(_))
+                || early_sockets.contains(&prepared.entity)
+            {
+                early_sockets.extend(prepared.socket_dependencies.iter().copied());
+            }
+        }
+        state.late_sockets.clear();
+        for prepared in operations {
+            let entity = prepared.entity;
+            let ready = prepared.ready(&state.socket_poses);
+            match prepared.operation {
+                Operation::LookAt(solver) if ready => {
+                    look_at::solve(world, &mut state, entity, &solver)?
+                }
+                Operation::LookAt(_) => {
+                    if let Some(reference) = state.look_at.get_mut(&entity) {
+                        reference.reset_damping();
+                    }
+                }
+                Operation::TwoBone(solver) if ready => {
+                    two_bone::solve(world, &mut state, entity, &solver)?
+                }
+                Operation::TwoBone(_) => {}
+                Operation::Socket(joint) if early_sockets.contains(&entity) => {
+                    socket::sync_socket(world, &mut state, entity, joint.filter(|_| ready))?;
+                }
+                Operation::Socket(_) => state.late_sockets.push(prepared),
             }
         }
         Ok(())
     })
+}
+
+fn publish_sockets(world: &mut World) -> Result<(), BevyError> {
+    world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        // The spatial pass between SolveIk and SyncSockets may have refreshed the local TRS
+        // branches. Restore exact early socket affines before resolving late socket consumers.
+        state.socket_poses.publish(world, None)?;
+        for prepared in std::mem::take(&mut state.late_sockets) {
+            if let order::Operation::Socket(joint) = prepared.operation {
+                let joint = joint.filter(|_| prepared.ready(&state.socket_poses));
+                socket::sync_socket(world, &mut state, prepared.entity, joint)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn propagate_pose(
+    world: &mut World,
+    state: &mut PoseState,
+    changed: Entity,
+) -> Result<(), BevyError> {
+    propagate(world)?;
+    state.socket_poses.republish_ancestor(world, changed)
 }
 
 /// The entity and its ancestors, including transformless hierarchy relays. A broken or cyclic

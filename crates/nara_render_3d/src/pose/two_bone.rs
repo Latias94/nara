@@ -1,10 +1,9 @@
-use std::f64::consts::PI;
-
-use nara_core::{Affine3A, Quat, Vec3};
+use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::{Component, Entity, World, bevy_ecs::error::BevyError};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{
-    PoseState, hierarchy_path, joint, math, parent_affine, propagate, set_rotation, target_position,
+    PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose, reach, set_rotation,
 };
 
 /// A preferred bend direction for a two-link joint chain.
@@ -32,9 +31,9 @@ pub struct TwoBoneIk3d {
     pub target_offset: Vec3,
     pub pole: Option<IkPole3d>,
     pub weight: f32,
-    /// Maximum reach as a fraction of the sum of the two link lengths.
+    /// Maximum reach as a fraction of the farthest reachable distance.
     pub max_stretch: f32,
-    /// Minimum reach as a fraction of the sum of the two link lengths, bounded by leg geometry.
+    /// Minimum reach as a fraction of the farthest reachable distance, bounded by chain geometry.
     pub min_stretch: f32,
     /// An optional world-space tip orientation, blended with its pre-IK world orientation.
     pub align_tip_rotation: Option<Quat>,
@@ -73,202 +72,270 @@ impl Default for TwoBoneIk3d {
     }
 }
 
-pub(super) fn validate_chain(world: &World, solver: &TwoBoneIk3d) -> Option<usize> {
+pub(super) fn validate_chain(world: &World, solver: &TwoBoneIk3d) -> Option<(usize, Vec<Entity>)> {
     let [root, mid, tip] = [solver.root, solver.mid, solver.tip];
-    if root == mid || root == tip || mid == tip {
-        return None;
-    }
-    let mid_path = hierarchy_path(world, mid)?;
-    let tip_path = hierarchy_path(world, tip)?;
-    if !mid_path.contains(&root) || !tip_path.contains(&mid) {
+    let mut path = hierarchy_path(world, tip)?;
+    let mid_index = path.iter().position(|&entity| entity == mid)?;
+    let root_index = path.iter().position(|&entity| entity == root)?;
+    if mid_index == 0 || root_index <= mid_index {
         return None;
     }
     joint(world, root)?;
     joint(world, mid)?;
     joint(world, tip)?;
-    Some(hierarchy_path(world, root)?.len())
+    let depth = path.len() - root_index;
+    if solver.align_tip_rotation.is_none() {
+        // The tip's own rotation has no effect on endpoint position.
+        path.remove(0);
+    }
+    Some((depth, path))
 }
 
-struct RootSolution {
-    rotation: Quat,
-    target: Vec3,
+#[derive(Clone, Copy)]
+pub(super) struct BendFrame {
+    chain: [Entity; 3],
+    hinge: Vec3,
+    bend: Vec3,
 }
 
-fn root_solution(world: &World, solver: &TwoBoneIk3d) -> Option<RootSolution> {
-    let (root_local, root) = joint(world, solver.root)?;
-    let (_, mid) = joint(world, solver.mid)?;
-    let (_, tip) = joint(world, solver.tip)?;
-    let parent = parent_affine(world, solver.root)?;
-    let mid_parent = parent_affine(world, solver.mid)?;
-    if !math::invertible(parent)
-        || !math::invertible(mid_parent)
-        || !solver.min_stretch.is_finite()
-        || !solver.max_stretch.is_finite()
-    {
+/// Carry the last well-conditioned axis through the straight pose. Interpolating the signed
+/// angle around the joint axis keeps the blend well-defined for opposing bend hints.
+fn stable_perpendicular(
+    axis: Vec3,
+    hint: Vec3,
+    last: Option<Vec3>,
+    fallback: Vec3,
+) -> (Vec3, Vec3) {
+    let axis = axis.as_dvec3().normalize();
+    let project = |vector: Vec3| {
+        let vector = vector.as_dvec3();
+        vector - axis * axis.dot(vector)
+    };
+    let anchor = last
+        .and_then(|last| project(last).try_normalize())
+        .or_else(|| project(fallback).try_normalize())
+        .unwrap_or_else(|| axis.any_orthonormal_vector());
+    let hint = project(hint);
+    let length = hint.length();
+    let confidence = math::smoothstep((length - 1e-5) / (1e-3 - 1e-5));
+    if confidence == 0.0 || !length.is_finite() {
+        return (anchor.as_vec3(), anchor.as_vec3());
+    }
+    let desired = hint / length;
+    if confidence == 1.0 {
+        return (desired.as_vec3(), desired.as_vec3());
+    }
+    let angle = axis.dot(anchor.cross(desired)).atan2(anchor.dot(desired));
+    let (sine, cosine) = (angle * confidence).sin_cos();
+    (
+        (anchor * cosine + axis.cross(anchor) * sine).as_vec3(),
+        anchor.as_vec3(),
+    )
+}
+
+fn solved_rotations(
+    world: &World,
+    state: &PoseState,
+    owner: Entity,
+    solver: &TwoBoneIk3d,
+) -> Option<(Quat, Quat, BendFrame)> {
+    if !solver.min_stretch.is_finite() || !solver.max_stretch.is_finite() {
         return None;
     }
-    let target = target_position(
-        world,
-        solver.target,
-        solver.target_entity,
-        solver.target_offset,
-    )?;
-    let parent = parent.as_daffine3();
-    let into_solve = parent.inverse();
-    let origin = root.translation.as_dvec3();
-    let upper = into_solve.transform_vector3(mid.translation.as_dvec3() - origin);
-    let lower =
-        into_solve.transform_vector3(tip.translation.as_dvec3() - mid.translation.as_dvec3());
+    let path = hierarchy_path(world, solver.tip)?;
+    let mid_index = path.iter().position(|&entity| entity == solver.mid)?;
+    let root_index = path.iter().position(|&entity| entity == solver.root)?;
+    if mid_index == 0 || root_index <= mid_index {
+        return None;
+    }
+    let root = *world.get::<Transform3d>(solver.root)?;
+    let mid = *world.get::<Transform3d>(solver.mid)?;
+    let double_trs = |local: Transform3d| {
+        let mut affine = Affine3A::IDENTITY.as_daffine3();
+        let rotation = local.orientation().as_dquat().normalize();
+        affine.translation = local.translation.as_dvec3();
+        affine.matrix3.x_axis = (rotation * Vec3::X.as_dvec3()) * f64::from(local.scale.x);
+        affine.matrix3.y_axis = (rotation * Vec3::Y.as_dvec3()) * f64::from(local.scale.y);
+        affine.matrix3.z_axis = (rotation * Vec3::Z.as_dvec3()) * f64::from(local.scale.z);
+        affine
+    };
+    let relative = |path: &[Entity]| {
+        path.iter()
+            .rev()
+            .filter_map(|&entity| world.get::<Transform3d>(entity))
+            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, &local| {
+                parent * double_trs(local)
+            })
+    };
+    let world_affine = |entity| {
+        let path = state.socket_poses.world_path(world, entity)?;
+        let composed = path
+            .into_iter()
+            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
+                parent * double_trs(local)
+            });
+        composed.is_finite().then_some(composed)
+    };
+    let root_parent = match path.get(root_index + 1) {
+        Some(&parent) => world_affine(parent)?,
+        None => Affine3A::IDENTITY.as_daffine3(),
+    };
+    let origin = root_parent.transform_point3(root.translation.as_dvec3());
+    let into_solve = root_parent.matrix3.inverse();
+    let entity_position = |entity, offset: Vec3| {
+        world.get::<GlobalTransform3d>(entity)?;
+        Some(world_affine(entity)?.transform_point3(offset.as_dvec3()))
+    };
+    let target = match solver.target_entity {
+        Some(entity) => entity_position(entity, solver.target_offset)?,
+        None => solver.target.as_dvec3(),
+    };
+    let target_delta = into_solve * (target - origin);
+    let target_distance = target_delta.length();
+    if !target_distance.is_finite() {
+        return None;
+    }
+
+    // Work relative to the root origin throughout. World f32 positions can round away even
+    // multi-unit links far from the origin. These paths preserve local offsets in f64.
+    let relays = relative(&path[mid_index + 1..root_index]);
+    let upper_frame = double_trs(Transform3d {
+        translation: Vec3::ZERO,
+        ..root
+    }) * relays;
+    let upper = upper_frame.transform_point3(mid.translation.as_dvec3());
+    let lower_local = double_trs(mid).transform_vector3(relative(&path[..mid_index]).translation);
+    let lower = upper_frame.transform_vector3(lower_local);
     let length_a = upper.length();
+    let length_b_local = lower_local.length();
     let source_x = upper.try_normalize()?;
     let lower_direction = lower.try_normalize()?;
-    let target_delta = into_solve.transform_vector3(target.as_dvec3() - origin);
-    let target_distance = target_delta.length();
     let direction = target_delta
         .try_normalize()
         .or_else(|| (upper + lower).try_normalize())
         .unwrap_or(source_x);
-    let source_plane = source_x.cross(lower_direction);
-    let has_bend = source_plane.length_squared() > 1e-12;
+    let chain = [solver.root, solver.mid, solver.tip];
+    let last = state.bends.get(&owner).filter(|frame| frame.chain == chain);
+    let natural_bend = direction.cross(source_x.cross(lower_direction));
     let pole = match solver.pole {
         Some(IkPole3d::WorldPosition(position)) => {
-            Some(into_solve.transform_vector3(position.as_dvec3() - origin))
+            Some(into_solve * (position.as_dvec3() - origin))
         }
-        Some(IkPole3d::Entity(entity)) => world
-            .get::<nara_scene::spatial::GlobalTransform3d>(entity)
-            .map(|global| into_solve.transform_vector3(global.translation().as_dvec3() - origin)),
-        Some(IkPole3d::LocalHint(hint)) => Some(
-            root_local
-                .affine()
-                .as_daffine3()
-                .transform_vector3(hint.as_dvec3()),
-        ),
+        Some(IkPole3d::Entity(entity)) => {
+            entity_position(entity, Vec3::ZERO).map(|position| into_solve * (position - origin))
+        }
+        Some(IkPole3d::LocalHint(hint)) => {
+            Some(double_trs(root).transform_vector3(hint.as_dvec3()))
+        }
         None => None,
     };
-    let bend = pole
-        .and_then(|pole| {
-            let pole = pole.try_normalize()?;
-            let projected = pole - direction * pole.dot(direction);
-            (projected.length_squared() > 1e-12).then(|| projected.normalize())
-        })
-        .or_else(|| {
-            if has_bend {
-                let projected = direction.cross(source_plane.normalize());
-                if projected.length_squared() > 1e-12 {
-                    return projected.try_normalize();
-                }
-            }
-            None
-        })
-        .unwrap_or_else(|| direction.any_orthonormal_vector());
-    let source_y = if has_bend {
-        source_plane.normalize().cross(source_x)
-    } else {
-        (-bend + source_x * source_x.dot(bend))
-            .try_normalize()
-            .unwrap_or_else(|| source_x.any_orthonormal_vector())
-    };
-
-    // Measure the second link in its own parent space. The root swing/twist rotates that entire
-    // space with the upper link. With internal non-uniform scale the second link traces an ellipse;
-    // its collinear length determines a reachable interval even when the plane is anisotropic.
-    let into_mid_parent = mid_parent.as_daffine3().inverse() * parent;
-    let inverse_x = into_mid_parent.transform_vector3(source_x);
-    let inverse_y = into_mid_parent.transform_vector3(source_y);
-    let second_length = into_mid_parent.transform_vector3(lower).length();
-    let length_b = second_length / inverse_x.length();
-    let outer = length_a + length_b;
-    let inner = (length_a - length_b).abs();
-    if !outer.is_finite() || length_a <= 0.0 || length_b <= 0.0 {
+    let bend_hint = pole
+        .and_then(|pole| pole.try_normalize())
+        .unwrap_or(natural_bend);
+    let (bend, bend_anchor) = stable_perpendicular(
+        direction.as_vec3(),
+        bend_hint.as_vec3(),
+        last.map(|frame| frame.bend),
+        natural_bend.as_vec3(),
+    );
+    let (source_y, hinge_anchor) = stable_perpendicular(
+        source_x.as_vec3(),
+        lower_direction.as_vec3(),
+        last.map(|frame| frame.hinge),
+        -bend,
+    );
+    let source_y = source_y.as_dvec3();
+    let bend = bend.as_dvec3();
+    let inverse = upper_frame.matrix3.inverse();
+    let inverse_x = inverse * source_x;
+    let inverse_y = inverse * source_y;
+    let metric = inverse_x.length_squared();
+    let cross_metric = inverse_x.dot(inverse_y);
+    let along = length_b_local / metric.sqrt();
+    if !along.is_finite() || along <= 0.0 {
         return None;
     }
-    // Avoid division by zero even when the requested minimum is zero and the links are equal.
-    let reach = |fraction: f32| {
-        (outer * f64::from(fraction.clamp(0.0, 1.0)))
-            .max(inner)
-            .max(outer * 1e-9)
-    };
-    let max = reach(solver.max_stretch);
-    let min = reach(solver.min_stretch).min(max);
-    let distance = target_distance.clamp(min, max);
-    let cosine = ((distance * distance + (length_a - length_b) * outer)
-        / (2.0 * distance * length_a))
-        .clamp(-1.0, 1.0);
-    let mut angle = cosine.acos();
-    // Ordinary joint scales use the analytical law of cosines. Under a non-uniform scale inside
-    // the chain, refine the elbow angle in its fixed bend plane against the exact affine metric.
-    // The collinear reach bounds bracket a solution, without iterating joint transforms.
-    let metric = inverse_x.length_squared();
-    if (inverse_y.length_squared() - metric).abs() > metric * 1e-9
-        || inverse_x.dot(inverse_y).abs() > metric * 1e-9
+    let (distance, angle) = if (inverse_y.length_squared() - metric).abs() <= metric * 1e-6
+        && cross_metric.abs() <= metric * 1e-6
     {
-        let mut low = 0.0;
-        let mut high = PI;
-        for _ in 0..48 {
-            let middle = (low + high) * 0.5;
-            let (sine, cosine) = middle.sin_cos();
-            let link = inverse_x * (distance * cosine - length_a) + inverse_y * (distance * sine);
-            if link.length_squared() < second_length * second_length {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        angle = (low + high) * 0.5;
-    }
+        let outer = length_a + along;
+        let inner = (length_a - along).abs();
+        let distance = reach::clamp_distance(
+            target_distance,
+            inner,
+            outer,
+            solver.min_stretch,
+            solver.max_stretch,
+        );
+        let cosine = ((distance * distance + (length_a - along) * outer)
+            / (2.0 * distance * length_a))
+            .clamp(-1.0, 1.0);
+        (distance, cosine.acos())
+    } else {
+        let across = length_b_local / (inverse_y - inverse_x * (cross_metric / metric)).length();
+        reach::anisotropic(
+            length_a,
+            along,
+            across,
+            -cross_metric / metric * across,
+            target_distance,
+            solver.min_stretch,
+            solver.max_stretch,
+        )?
+    };
     let (sine, cosine) = angle.sin_cos();
     let desired_x = direction * cosine + bend * sine;
     let desired_y = direction * sine - bend * cosine;
-    let delta = math::swing_twist(
+    let root_delta = math::swing_twist(
         source_x.as_vec3(),
         desired_x.as_vec3(),
         source_x.cross(source_y).as_vec3(),
         Some((source_y.as_vec3(), desired_y.as_vec3())),
     )?;
-    let rotation = (delta.as_dquat() * root_local.orientation().as_dquat())
+    let root_rotation = (root_delta.as_dquat() * root.orientation().as_dquat())
         .normalize()
         .as_quat();
-    let target = (origin + parent.transform_vector3(direction * distance)).as_vec3();
-    (rotation.is_finite() && target.is_finite()).then_some(RootSolution { rotation, target })
-}
 
-fn mid_solution(world: &World, solver: &TwoBoneIk3d, target: Vec3) -> Option<Quat> {
-    let (local, mid) = joint(world, solver.mid)?;
-    let (_, root) = joint(world, solver.root)?;
-    let (_, tip) = joint(world, solver.tip)?;
-    let parent = parent_affine(world, solver.mid)?;
-    if !math::invertible(parent) {
-        return None;
-    }
-    let inverse = parent.as_daffine3().inverse();
-    let origin = mid.translation.as_dvec3();
-    let current = inverse
-        .transform_vector3(tip.translation.as_dvec3() - origin)
-        .try_normalize()?;
-    let desired = inverse
-        .transform_vector3(target.as_dvec3() - origin)
-        .try_normalize()?;
-    let upper = inverse.transform_vector3(origin - root.translation.as_dvec3());
-    let delta = math::swing_twist(
-        current.as_vec3(),
-        desired.as_vec3(),
-        upper.cross(desired).as_vec3(),
-        None,
-    )?;
-    let rotation = (delta.as_dquat() * local.orientation().as_dquat())
+    // Recompose the mid parent with the fully solved root before aiming the lower link.
+    let solved_root = double_trs(Transform3d {
+        translation: Vec3::ZERO,
+        rotation: root_rotation,
+        ..root
+    });
+    let mid_parent = solved_root * relays;
+    let solved_mid = mid_parent.transform_point3(mid.translation.as_dvec3());
+    let into_mid_parent = mid_parent.matrix3.inverse();
+    let desired = (into_mid_parent * (direction * distance - solved_mid)).try_normalize()?;
+    let current = lower_local.try_normalize()?;
+    let hinge = (into_mid_parent * solved_mid).cross(desired);
+    let mid_delta = math::swing_twist(current.as_vec3(), desired.as_vec3(), hinge.as_vec3(), None)?;
+    let mid_rotation = (mid_delta.as_dquat() * mid.orientation().as_dquat())
         .normalize()
         .as_quat();
-    rotation.is_finite().then_some(rotation)
+    let frame = BendFrame {
+        chain,
+        hinge: hinge_anchor,
+        bend: bend_anchor,
+    };
+    (root_rotation.is_finite() && mid_rotation.is_finite()).then_some((
+        root_rotation,
+        mid_rotation,
+        frame,
+    ))
 }
 
 fn tip_solution(
     world: &World,
     tip: Entity,
+    scale: Vec3,
     previous_world: Affine3A,
     desired: Quat,
     weight: f32,
 ) -> Option<Quat> {
-    if !desired.is_finite() || desired.as_dquat().length_squared() == 0.0 {
+    if !desired.is_finite()
+        || desired.as_dquat().length_squared() == 0.0
+        || scale.abs().min_element() == 0.0
+    {
         return None;
     }
     let parent = parent_affine(world, tip)?;
@@ -277,16 +344,23 @@ fn tip_solution(
     }
     let previous = math::rotation(previous_world)?;
     let desired = math::blend(previous, desired, weight);
-    let local_basis = parent.as_daffine3().inverse() * Affine3A::from_quat(desired).as_daffine3();
-    math::rotation(local_basis.as_affine3a())
+    let basis = parent.as_daffine3().inverse() * Affine3A::from_quat(desired).as_daffine3();
+    let rotation = math::rotation(basis.as_affine3a())?;
+    // Affine decomposition attributes any reflection to X. Undo the rotation induced by
+    // authored negative Y/Z scales while retaining the signed scale on the joint itself.
+    let signs = scale.signum();
+    let correction = Vec3::new(signs.y * signs.z, signs.y, signs.z);
+    Some((rotation * Quat::from_mat3(&Mat3::from_diagonal(correction))).normalize())
 }
 
 pub(super) fn solve(
     world: &mut World,
     state: &mut PoseState,
+    owner: Entity,
     solver: &TwoBoneIk3d,
 ) -> Result<(), BevyError> {
-    let Some(solution) = root_solution(world, solver) else {
+    let Some((root_rotation, mid_rotation, bend)) = solved_rotations(world, state, owner, solver)
+    else {
         return Ok(());
     };
     let (Some((root_base, _)), Some((mid_base, _)), Some((tip_base, tip_world))) = (
@@ -297,34 +371,33 @@ pub(super) fn solve(
         return Ok(());
     };
     let weight = solver.weight.clamp(0.0, 1.0);
-    // Solve the full chain before applying partial weights, so root and mid each slerp from
-    // the incoming pose to their corresponding fully solved rotation.
-    set_rotation(world, solver.root, solution.rotation);
-    propagate(world)?;
-    let Some(mid_rotation) = mid_solution(world, solver, solution.target) else {
-        set_rotation(world, solver.root, root_base.rotation);
-        propagate(world)?;
-        return Ok(());
-    };
-    let root_rotation = math::blend(root_base.orientation(), solution.rotation, weight);
+    let root_rotation = math::blend(root_base.orientation(), root_rotation, weight);
     let mid_rotation = math::blend(mid_base.orientation(), mid_rotation, weight);
     set_rotation(world, solver.root, root_rotation);
     set_rotation(world, solver.mid, mid_rotation);
-    propagate(world)?;
+    propagate_pose(world, state, solver.root)?;
     if joint(world, solver.tip).is_none() || joint(world, solver.mid).is_none() {
         set_rotation(world, solver.root, root_base.rotation);
         set_rotation(world, solver.mid, mid_base.rotation);
-        propagate(world)?;
+        propagate_pose(world, state, solver.root)?;
         return Ok(());
     }
+    state.bends.insert(owner, bend);
     state.remember_rotation(solver.root, root_base.rotation, root_rotation);
     state.remember_rotation(solver.mid, mid_base.rotation, mid_rotation);
     if let Some(desired) = solver.align_tip_rotation
-        && let Some(rotation) = tip_solution(world, solver.tip, tip_world, desired, weight)
+        && let Some(rotation) = tip_solution(
+            world,
+            solver.tip,
+            tip_base.scale,
+            tip_world,
+            desired,
+            weight,
+        )
     {
         state.remember_rotation(solver.tip, tip_base.rotation, rotation);
         set_rotation(world, solver.tip, rotation);
-        propagate(world)?;
+        propagate_pose(world, state, solver.tip)?;
     }
     Ok(())
 }

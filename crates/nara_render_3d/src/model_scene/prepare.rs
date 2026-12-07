@@ -185,6 +185,7 @@ impl PreparedModel {
             })
             .collect();
         let mut roots = Vec::new();
+        let mut primitives = Vec::new();
         let mut by_id = BTreeMap::new();
         for (node, &entity) in self.nodes.into_iter().zip(&objects) {
             let parent = node.parent.map_or(root, |parent| objects[parent]);
@@ -225,6 +226,7 @@ impl PreparedModel {
                 if has_morphs {
                     primitive.insert(ModelMorphWeights(entity));
                 }
+                primitives.push(primitive.id());
             }
             for attachment in node.attachments {
                 attachment.spawn(world, entity);
@@ -239,6 +241,7 @@ impl PreparedModel {
             ModelInstance3d {
                 roots,
                 nodes: objects,
+                primitives,
                 by_id,
                 animation_root,
             },
