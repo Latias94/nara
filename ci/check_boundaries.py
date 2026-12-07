@@ -14,6 +14,8 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
+FRET_REVISION = "d2d7503ca1740a76bacfd807146fcaea589625f4"
+FRET_SOURCE = f"git+https://github.com/Latias94/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 
 
 def packages(*arguments, edges="normal,build"):
@@ -42,6 +44,13 @@ def check_game_ui(package, *features):
         package,
         re.compile(r"^(?:fret-(?:host|widgets|ui-assets)|dockspace)(?:[-_]|$)|^serde_json$"),
         *features,
+    )
+
+
+def check_fret_authoring():
+    check_dependencies(
+        "nara_ui", re.compile(r"^(?:wgpu|winit)$"),
+        "--no-default-features", "--features", "fret-authoring", "--target", "all",
     )
 
 
@@ -81,6 +90,10 @@ def check_locked_versions():
         with Path(path).open("rb") as locked:
             entries = tomllib.load(locked)["package"]
         for entry in entries:
+            if entry["name"].startswith("fret-") and entry.get("source") != FRET_SOURCE:
+                raise SystemExit(
+                    f"{path} resolves {entry['name']} from {entry.get('source')!r}, expected {FRET_SOURCE}"
+                )
             if re.match(r"^nara(?:[-_]|$)", entry["name"]) and "source" not in entry:
                 if entry["version"] != release:
                     raise SystemExit(f"{path} has {entry['name']} {entry['version']}, expected {release}")
@@ -344,10 +357,7 @@ if __name__ == "__main__":
         "nara-reference-game", shipping, "--manifest-path", "reference-game/Cargo.toml",
         "--features", "desktop",
     )
-    check_dependencies(
-        "nara_ui", re.compile(r"^(?:wgpu|winit)$"),
-        "--no-default-features", "--features", "fret-authoring",
-    )
+    check_fret_authoring()
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
     check_dependencies(

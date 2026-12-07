@@ -3,17 +3,19 @@ use std::{
     sync::Arc,
 };
 
+use fret_core::layout::ViewportMetrics;
 use fret_data::{DataStore, UiValue};
-use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId};
+use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface, font_resolver};
 use fret_wgpu::{
     ExternalTextureDesc, MaterialDesc, PassTargetKey, TextureSamplerDesc, TextureTransaction,
-    WgpuUiRenderer,
+    UiPassState, WgpuUiRenderer,
 };
+use nara_render_core::RenderPresentationStamp;
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError, wgpu};
 
-use super::{SurfaceGpu, validation};
+use super::{BackdropFallback, SurfaceGpu, validation};
 use crate::{
     UiDocument,
     document::AtlasRegions,
@@ -23,6 +25,36 @@ use crate::{
 
 #[cfg(target_family = "wasm")]
 mod browser;
+
+#[derive(Clone, Copy)]
+pub(super) struct RenderAdmission {
+    pub(super) key: PassTargetKey,
+    pub(super) attachment_size: [u32; 2],
+    pub(super) viewport: [f32; 6],
+    pub(super) surface: UiSurface,
+    pub(super) metrics: ViewportMetrics,
+    pub(super) custom_projection: bool,
+    pub(super) stamp: RenderPresentationStamp,
+    pub(super) elapsed: f32,
+}
+
+impl RenderAdmission {
+    pub(super) fn allows_backdrop(self, renderer: &WgpuUiRenderer) -> bool {
+        let backdrop = renderer.backdrop_capabilities();
+        backdrop.supports_pass(self.key, self.attachment_size, self.viewport)
+            && (!self.custom_projection || backdrop.supports_custom_projection)
+    }
+
+    pub(super) fn configure_state(self, state: &mut UiPassState) {
+        state.set_target_encoding(match self.key.color_format() {
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
+                ColorTransfer::Srgb
+            }
+            _ => ColorTransfer::Linear,
+        });
+        state.set_glyph_display_transfer(ColorTransfer::Srgb);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RenderResources {
@@ -136,10 +168,11 @@ impl SurfaceGpu {
     pub(super) fn update_resources(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        key: PassTargetKey,
+        admission: RenderAdmission,
         surface: &mut Surface,
         prepare_layout: bool,
     ) -> Result<(), WgpuRenderError> {
+        let key = admission.key;
         #[cfg(target_family = "wasm")]
         self.resources.validating.retain(|pending| {
             pending.matches_snapshot(surface.document.resources())
@@ -155,15 +188,23 @@ impl SurfaceGpu {
                 .resources
                 .stage(&self.renderer, context, key, &patch.resources)
             {
-                Ok(staged) => {
-                    surface.reload_error = self
-                        .publish_resources(
-                            &mut surface.document,
-                            staged,
-                            surface.pending_patch.take(),
+                Ok(mut staged) => {
+                    let patch = surface
+                        .pending_patch
+                        .take()
+                        .expect("staged the pending patch");
+                    let result = self
+                        .validate_candidate(
+                            context,
+                            admission,
+                            &surface.document,
+                            staged.as_mut(),
+                            Some(&patch),
                         )
-                        .err()
-                        .map(|error| error.to_string());
+                        .and_then(|()| {
+                            self.publish_resources(&mut surface.document, staged, Some(patch))
+                        });
+                    surface.reload_error = result.err().map(|error| error.to_string());
                 }
                 Err(WgpuRenderError::TargetsBusy) => {}
                 Err(error) => {
@@ -190,7 +231,12 @@ impl SurfaceGpu {
         let result = self
             .resources
             .stage(&self.renderer, context, key, current)
-            .and_then(|staged| self.publish_resources(document, staged, None));
+            .and_then(|mut staged| {
+                if replacing {
+                    self.validate_candidate(context, admission, document, staged.as_mut(), None)?;
+                }
+                self.publish_resources(document, staged, None)
+            });
         match result {
             Ok(()) => {
                 if replacing && !had_patch {
@@ -217,6 +263,86 @@ impl SurfaceGpu {
         }
     }
 
+    fn validate_candidate(
+        &mut self,
+        context: &RenderPassContext<'_>,
+        admission: RenderAdmission,
+        document: &UiDocument,
+        staged: Option<&mut StagedResources>,
+        patch: Option<&UiBundlePatch>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut candidate = match patch {
+            Some(patch) => document.patch_candidate(patch.blueprint.clone()),
+            None => document.detached(),
+        }
+        .map_err(validation)?;
+        if let Some(patch) = patch {
+            candidate.replace_resources(Arc::clone(&patch.resources));
+        }
+        if let Some(textures) = staged
+            .as_deref()
+            .and_then(|staged| staged.textures.as_ref())
+        {
+            self.resources.project_textures(&mut candidate, textures);
+        } else {
+            for (name, &id) in &self.resources.texture_bindings {
+                set(candidate.data_mut(), name, UiValue::Texture(id));
+            }
+            for (name, &id) in &self.resources.material_ids {
+                set(candidate.data_mut(), name, UiValue::I64(i64::from(id.0)));
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(staged) = staged
+            .as_deref()
+            .filter(|staged| !staged.pipelines.is_empty())
+        {
+            let mut renderer =
+                WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
+            let pipelines = validate_custom_pipeline(context.device, || {
+                staged.create_pipelines(context.device, renderer.material_layout())
+            })?;
+            for pipeline in pipelines {
+                let id = pipeline.register(&mut renderer);
+                set(
+                    candidate.data_mut(),
+                    &pipeline.name,
+                    UiValue::I64(i64::from(id.0)),
+                );
+            }
+            let mut transaction = renderer.texture_transaction();
+            if let Some(textures) = &staged.textures {
+                textures.stage(&mut transaction, 0)?;
+            }
+            return validate_prepared(&mut transaction, context.queue, admission, &mut candidate);
+        }
+        #[cfg(target_family = "wasm")]
+        if let Some(staged) = staged
+            && let Some(renderer) = &mut staged.renderer
+        {
+            for pipeline in &staged.pipelines {
+                let id = pipeline.register(renderer);
+                set(
+                    candidate.data_mut(),
+                    &pipeline.name,
+                    UiValue::I64(i64::from(id.0)),
+                );
+            }
+            return validate_prepared(
+                &mut renderer.texture_transaction(),
+                context.queue,
+                admission,
+                &mut candidate,
+            );
+        }
+        let mut transaction = self.renderer.texture_transaction();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(textures) = staged.and_then(|staged| staged.textures.as_ref()) {
+            textures.stage(&mut transaction, self.resources.texture_count)?;
+        }
+        validate_prepared(&mut transaction, context.queue, admission, &mut candidate)
+    }
+
     fn publish_resources(
         &mut self,
         document: &mut UiDocument,
@@ -225,7 +351,10 @@ impl SurfaceGpu {
     ) -> Result<(), WgpuRenderError> {
         let patch_document = |document: &mut UiDocument| {
             if let Some(patch) = patch {
-                patch.apply(document).map_err(validation)?;
+                document
+                    .apply_validated_patch(patch.blueprint)
+                    .map_err(validation)?;
+                document.replace_resources(patch.resources);
             }
             Ok(())
         };
@@ -257,6 +386,17 @@ impl SurfaceGpu {
 }
 
 impl RenderResources {
+    fn project_textures(&self, document: &mut UiDocument, textures: &StagedTextures) {
+        for name in self.texture_bindings.keys() {
+            if !textures.bindings.contains_key(name) {
+                set(document.data_mut(), name, UiValue::Null);
+            }
+        }
+        document.set_atlas_regions(textures.regions.clone());
+        for (name, &id) in &textures.bindings {
+            set(document.data_mut(), name, UiValue::Texture(id));
+        }
+    }
     fn stage(
         &mut self,
         renderer: &WgpuUiRenderer,
@@ -347,37 +487,16 @@ impl RenderResources {
                     false
                 }
             });
-            for name in self.texture_bindings.keys() {
-                if !textures.bindings.contains_key(name) {
-                    set(document.data_mut(), name, UiValue::Null);
-                }
-            }
-            document.set_atlas_regions(textures.regions);
-            for (name, &id) in &textures.bindings {
-                set(document.data_mut(), name, UiValue::Texture(id));
-            }
+            self.project_textures(document, &textures);
             self.texture_count = textures.views.len() as u32;
             self.texture_bindings = textures.bindings;
             self.targets.clear();
             #[cfg(target_family = "wasm")]
             self.validating.clear();
         }
-        for StagedMaterial {
-            target,
-            name,
-            pipeline,
-        } in pipelines
-        {
-            let material = renderer.register_material(
-                &name,
-                MaterialDesc {
-                    target,
-                    pipeline,
-                    shader_clipped: true,
-                    batchable: true,
-                    extra_layouts: [None; 3],
-                },
-            );
+        for pipeline in pipelines {
+            let material = pipeline.register(renderer);
+            let name = pipeline.name;
             if self.material_ids.get(&name) != Some(&material) {
                 set(
                     document.data_mut(),
@@ -390,6 +509,55 @@ impl RenderResources {
         self.targets.extend(targets);
         self.snapshot = Some(snapshot);
     }
+}
+
+impl StagedMaterial {
+    fn register(&self, renderer: &mut WgpuUiRenderer) -> MaterialId {
+        renderer.register_material(
+            &self.name,
+            MaterialDesc {
+                target: self.target,
+                pipeline: self.pipeline.clone(),
+                shader_clipped: true,
+                batchable: true,
+                extra_layouts: [None; 3],
+            },
+        )
+    }
+}
+
+fn validate_prepared(
+    transaction: &mut TextureTransaction<'_>,
+    queue: &wgpu::Queue,
+    admission: RenderAdmission,
+    candidate: &mut UiDocument,
+) -> Result<(), WgpuRenderError> {
+    candidate
+        .prepare_render_frame(
+            admission.metrics,
+            admission.surface,
+            admission.elapsed,
+            admission.stamp,
+        )
+        .map_err(validation)?;
+    let mut state = transaction.create_pass_state();
+    let mut fallback = BackdropFallback::default();
+    admission.configure_state(&mut state);
+    let list = fallback.draw_list(
+        candidate.draw_list(),
+        admission.allows_backdrop(transaction),
+    );
+    transaction
+        .prepare_with_resolver(
+            &mut state,
+            queue,
+            list,
+            admission.key,
+            admission.surface,
+            &font_resolver(|id| candidate.font(id)),
+        )
+        .map_err(validation)?;
+    Ok(())
 }
 
 impl StagedResources {

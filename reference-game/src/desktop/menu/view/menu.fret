@@ -7,6 +7,8 @@ extern readonly menu_cleared: Bool = "menu.cleared"
 
 extern master: Number = "settings.master"
 extern sfx: Number = "settings.sfx"
+extern readonly master_preview: Number? = "settings.master_preview"
+extern readonly sfx_preview: Number? = "settings.sfx_preview"
 extern muted: Bool = "settings.muted"
 extern window_mode: Int = "settings.window_mode"
 extern bloom: Bool = "settings.bloom"
@@ -348,6 +350,7 @@ style (.picker-arrow-label:disabled) { color: #7794a1 }
 
 template Volume {
     param inout! gain: Number
+    param preview: Number?
     param label: String
     param track_key: String
     param thumb_key: String
@@ -373,7 +376,7 @@ template Volume {
                 }
             }
         }
-        text { class: "volume-readout"; value: f"{(gain ?? 0) * 100:.0}%" }
+        text { class: "volume-readout"; value: f"{((preview ?? gain) ?? 0) * 100:.0}%" }
     }
 }
 
@@ -628,8 +631,8 @@ template Settings {
                         box {
                             class: "stack"
                             text { class: "section-heading"; value: "Audio" }
-                            Volume(gain <=> master, label: "Master volume", track_key: "master", thumb_key: "master-thumb")
-                            Volume(gain <=> sfx, label: "Effects volume", track_key: "sfx", thumb_key: "sfx-thumb")
+                            Volume(gain <=> master, preview: master_preview, label: "Master volume", track_key: "master", thumb_key: "master-thumb")
+                            Volume(gain <=> sfx, preview: sfx_preview, label: "Effects volume", track_key: "sfx", thumb_key: "sfx-thumb")
                             SettingSwitch(checked <=> muted, caption: "Mute audio", control_key: "muted")
                         }
                         box {

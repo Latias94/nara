@@ -334,6 +334,196 @@ template Hud {
 }
 
 #[test]
+fn patch_preflights_retained_switch_value_before_reconciling_live_nodes()
+-> Result<(), BlueprintError> {
+    let source = r#"@fret(1)
+template Hud {
+    box {
+        switch &power {
+            key: "power"; default-value: false
+            box @part(trigger) { key: "trigger"; width: 80px; height: 30px }
+        }
+        button { key: "previous"; label: "Previous" }
+    }
+}"#;
+    let split = r#"split_pane &divider {
+        box @part(first)
+        box @part(handle)
+        box @part(second)
+    }
+    if (&power.value && &divider.value == 0.5) {
+        for row in ([1, 1]) key (row.self) { text(f"{row}") }
+    }
+    box { key: "candidate" }"#;
+    let candidate = parse_blueprint(
+        &source.replace("button { key: \"previous\"; label: \"Previous\" }", split),
+    )?;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let root = document.root();
+    let switch = document.tree.find_by_key(root, "power").unwrap();
+    let trigger = document.tree.find_by_key(root, "trigger").unwrap();
+    let previous = document.tree.find_by_key(root, "previous").unwrap();
+    let control = document.controls.control(switch).unwrap();
+    assert!(
+        document
+            .controls
+            .handle(
+                &mut document.tree,
+                &mut document.data,
+                root,
+                ControlInput {
+                    target: trigger,
+                    source: ChangeSource::Programmatic,
+                    seat: SeatId::PRIMARY,
+                    event: ControlEvent::Commit(UiValue::Bool(true)),
+                }
+            )
+            .is_some()
+    );
+    document.publish_actions()?;
+    document.set_focus(Some(previous));
+    let before = document.data.snapshot();
+    let error = document.patch(candidate).unwrap_err();
+    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert_eq!(document.root(), root);
+    assert_eq!(document.tree.find_by_key(root, "previous"), Some(previous));
+    assert_eq!(document.tree.find_by_key(root, "candidate"), None);
+    assert_eq!(document.tree.focused(), Some(previous));
+    assert_eq!(document.controls.control(switch), Some(control));
+    assert_eq!(
+        document.controls.state(control).unwrap().accepted_value(),
+        &UiValue::Bool(true)
+    );
+    assert_eq!(document.data.snapshot(), before);
+    Ok(())
+}
+
+#[test]
+fn detached_mount_initializes_with_live_environment() -> Result<(), BlueprintError> {
+    let source = r#"@fret(1)
+state width_at_mount: Value = $(env.vw)
+template Hud { box { width: width_at_mount } }"#;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    let environment = SurfaceEnvironment::new(metrics(), 2.0, 2.0);
+    document
+        .data
+        .set_surface_environment(&document.tree, document.root(), environment);
+    let copy = document.detached()?;
+    assert_eq!(copy.live_environment(), Some(environment));
+    Ok(())
+}
+
+#[test]
+fn queued_actions_survive_control_output_settlement_failure() -> Result<(), BlueprintError> {
+    let source = r#"@fret(1)
+extern readonly show: Bool?
+action pulse() = "hud.pulse"
+template Hud {
+    box {
+        button { key: "pulse"; width: 80px; height: 30px; on click => emit pulse() }
+        if (show == true) {
+            split_pane &divider {
+                box @part(first)
+                box @part(handle)
+                box @part(second)
+            }
+            if (&divider.value == 0.5) {
+                for row in ([1, 1]) key (row.self) { text(f"{row}") }
+            }
+        }
+    }
+}"#;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let root = document.root();
+    let button = document.tree.find_by_key(root, "pulse").unwrap();
+    document.set_focus(Some(button));
+    document.dispatch(press(KeyCode::Enter));
+    let show = document.data.path("show");
+    assert!(document.data.set(show, UiValue::Bool(true)));
+    let error = document.publish_actions().unwrap_err();
+    assert!(error.to_string().contains("duplicate row key"), "{error}");
+    assert!(document.data.set(show, UiValue::Bool(false)));
+    assert!(
+        matches!(document.drain_actions().as_slice(), [UiAction::Trigger { source, .. }] if *source == button)
+    );
+    assert!(document.drain_actions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn idle_frame_observes_the_published_draw_list() -> Result<(), BlueprintError> {
+    use fret_core::observe::{CoreFrameStats, UiObserver};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Observer(Mutex<Vec<CoreFrameStats>>);
+    impl UiObserver for Observer {
+        fn on_frame(&self, stats: CoreFrameStats) {
+            self.0.lock().unwrap().push(stats);
+        }
+    }
+    let observer = Arc::new(Observer::default());
+    let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
+    document.tree.set_observer(Some(observer.clone()));
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let revision = document.prepared_revision();
+    document.prepare(metrics(), 1.0, 0.0)?;
+    assert_eq!(document.prepared_revision(), revision);
+    let observed = observer.0.lock().unwrap();
+    let [painted, idle] = observed.as_slice() else {
+        panic!("expected two observed frames")
+    };
+    assert!(painted.draw_commands > 0 && painted.glyphs > 0);
+    assert_eq!(idle.draw_commands, painted.draw_commands);
+    assert_eq!(idle.glyphs, painted.glyphs);
+    assert_eq!(idle.draw_list_fingerprint, painted.draw_list_fingerprint);
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn retrying_an_extraction_does_not_advance_the_clock_twice() -> Result<(), BlueprintError> {
+    use nara_render_core::{RenderFrameSourceGeneration, RenderPresentationStamp};
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: std::num::NonZeroU64::new(1),
+    };
+    let surface = UiSurface::Offscreen {
+        width: 360.0,
+        height: 240.0,
+        scale_factor: 1.0,
+    };
+    let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
+    document.prepare_render_frame(metrics(), surface, 0.25, stamp)?;
+    document.prepare_render_frame(
+        metrics(),
+        surface,
+        0.25,
+        RenderPresentationStamp {
+            submission_id: std::num::NonZeroU64::new(2),
+            ..stamp
+        },
+    )?;
+    assert_eq!(document.clock.frame_epoch, 1);
+    assert_eq!(document.clock.monotonic_ns, 250_000_000);
+    document.prepare_render_frame(
+        metrics(),
+        surface,
+        0.25,
+        RenderPresentationStamp {
+            frame_index: 2,
+            ..stamp
+        },
+    )?;
+    assert_eq!(document.clock.frame_epoch, 2);
+    assert_eq!(document.clock.monotonic_ns, 500_000_000);
+    Ok(())
+}
+
+#[test]
 fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 -> Result<(), BlueprintError> {
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
@@ -488,6 +678,7 @@ fn atlas_sprite_binding_uses_the_page_region_and_slice_insets() -> Result<(), Bl
 template Hud {
     nine_slice { width: 60px; height: 40px; atlas: "hud.atlas.json/panel" }
 }
+
 "#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let sprite = TextureId(7);
@@ -526,5 +717,86 @@ template Hud {
     let key = document.draw_list().cache_key();
     document.prepare(metrics(), 1.0, 0.0)?;
     assert_eq!(document.draw_list().cache_key(), key);
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+fn viewport_with_atlas_fallback() -> Result<(UiDocument, NodeId, TextureId), BlueprintError> {
+    let source = r#"@fret(1)
+template Hud {
+    viewport { key: "preview"; width: 60px; height: 40px; fallback-texture: "hud.atlas.json/panel" }
+}"#;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
+    let node = document
+        .tree
+        .find_by_key(document.root(), "preview")
+        .unwrap();
+    let sprite = TextureId(7);
+    let page = TextureId(2);
+    let uri = fret_data::asset::AssetUri::new("hud.atlas.json/panel").unwrap();
+    assert!(
+        document
+            .data_mut()
+            .set_texture_resolution(&uri, TextureResolution::Ready(sprite))
+    );
+    document.set_atlas_regions(AtlasRegions::from([(
+        sprite,
+        (
+            page,
+            nara_asset::fret::FretAtlasSprite {
+                page: 0,
+                uv: [0.125, 0.25, 0.5, 0.75],
+                nine_slice: None,
+            },
+        ),
+    )]));
+    Ok((document, node, page))
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn viewport_atlas_fallback_uses_page_texture_and_uv_without_primary_texture()
+-> Result<(), BlueprintError> {
+    let (mut document, node, page) = viewport_with_atlas_fallback()?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    assert!(matches!(
+        document.tree.kind(node),
+        Some(NodeKind::Viewport { texture: None, .. })
+    ));
+    assert!(
+        document
+            .draw_list()
+            .commands()
+            .iter()
+            .any(|command| matches!(command,
+            DrawCmd::ExternalTexture { texture, uv, .. } if *texture == page
+            && [uv.u0, uv.v0, uv.u1, uv.v1] == [0.125, 0.25, 0.5, 0.75]))
+    );
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn atlas_mapping_restores_node_and_resource_when_observer_panics() -> Result<(), BlueprintError> {
+    use fret_core::observe::{CoreFrameStats, UiObserver};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct PanicObserver;
+    impl UiObserver for PanicObserver {
+        fn on_frame(&self, _: CoreFrameStats) {
+            panic!("observer unwind");
+        }
+    }
+    let (mut document, node, _) = viewport_with_atlas_fallback()?;
+    document.prepare(metrics(), 1.0, 0.0)?;
+    let logical = document.tree.kind(node).cloned();
+    let resource = document.tree.texture_resource(node).copied();
+    document.tree.set_observer(Some(Arc::new(PanicObserver)));
+    document.tree.mark_dirty(node, DirtyFlags::PAINT);
+    assert!(catch_unwind(AssertUnwindSafe(|| document.prepare(metrics(), 1.0, 0.0))).is_err());
+    assert_eq!(document.tree.kind(node), logical.as_ref());
+    assert_eq!(document.tree.texture_resource(node), resource.as_ref());
+    document.tree.set_observer(None);
+    document.prepare(metrics(), 1.0, 0.0)?;
     Ok(())
 }

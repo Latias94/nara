@@ -43,6 +43,7 @@ impl Page {
 }
 
 pub(super) use settings::SettingControl;
+pub(super) use settings::{VolumeSetting, volume_gain};
 
 pub(in crate::desktop) struct View {
     id: UiId,
@@ -155,6 +156,21 @@ impl View {
     ) {
         if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
             publish_write(&mut document, proposal, path, canonical);
+        }
+    }
+
+    pub(super) fn set_volume_preview(
+        &self,
+        world: &mut World,
+        volume: VolumeSetting,
+        gain: Option<f32>,
+    ) {
+        if let Some(mut document) = world.non_send_mut::<Ui>().document_mut(self.id) {
+            set(
+                document.data_mut(),
+                volume.preview_path(),
+                gain.map_or(UiValue::Null, |gain| UiValue::F64(gain.into())),
+            );
         }
     }
 

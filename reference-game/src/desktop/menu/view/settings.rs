@@ -45,6 +45,14 @@ impl SettingControl {
         }
     }
 
+    pub(in crate::desktop::menu) const fn volume(self) -> Option<VolumeSetting> {
+        match self {
+            Self::Master => Some(VolumeSetting::Master),
+            Self::Sfx => Some(VolumeSetting::Sfx),
+            _ => None,
+        }
+    }
+
     fn value(self, settings: &Settings) -> UiValue {
         match self {
             Self::Master => UiValue::F64(settings.master.into()),
@@ -64,12 +72,8 @@ impl SettingControl {
         value: &UiValue,
     ) -> Option<UiValue> {
         match (self, value) {
-            (Self::Master, UiValue::F64(value)) if value.is_finite() => {
-                settings.master = value.clamp(0.0, 1.0) as f32;
-            }
-            (Self::Sfx, UiValue::F64(value)) if value.is_finite() => {
-                settings.sfx = value.clamp(0.0, 1.0) as f32;
-            }
+            (Self::Master, value) => settings.master = volume_gain(value)?,
+            (Self::Sfx, value) => settings.sfx = volume_gain(value)?,
             (Self::Muted, UiValue::Bool(value)) => settings.muted = *value,
             (Self::WindowMode, UiValue::I64(value @ (0 | 1))) => settings.borderless = *value == 1,
             (Self::Bloom, UiValue::Bool(value)) => settings.bloom = *value,
@@ -79,6 +83,37 @@ impl SettingControl {
             _ => return None,
         }
         Some(self.value(settings))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::desktop::menu) enum VolumeSetting {
+    Master,
+    Sfx,
+}
+
+impl VolumeSetting {
+    pub(in crate::desktop::menu) const ALL: [Self; 2] = [Self::Master, Self::Sfx];
+
+    pub(super) const fn preview_path(self) -> &'static str {
+        match self {
+            Self::Master => "settings.master_preview",
+            Self::Sfx => "settings.sfx_preview",
+        }
+    }
+
+    pub(in crate::desktop::menu) const fn committed_gain(self, settings: &Settings) -> f32 {
+        match self {
+            Self::Master => settings.master,
+            Self::Sfx => settings.sfx,
+        }
+    }
+}
+
+pub(in crate::desktop::menu) fn volume_gain(value: &UiValue) -> Option<f32> {
+    match value {
+        UiValue::F64(value) if value.is_finite() => Some(value.clamp(0.0, 1.0) as f32),
+        _ => None,
     }
 }
 

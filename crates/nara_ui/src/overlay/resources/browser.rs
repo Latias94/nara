@@ -24,11 +24,7 @@ impl PendingResources {
     ) -> Result<Self, WgpuRenderError> {
         // The async transaction borrows its renderer across WebGPU validation. Keep the live
         // renderer and its pass states available while validation owns a candidate renderer.
-        if staged
-            .textures
-            .as_ref()
-            .is_some_and(|textures| !textures.views.is_empty())
-        {
+        if staged.textures.is_some() {
             staged.renderer =
                 Some(WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?);
         }

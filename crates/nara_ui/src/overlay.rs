@@ -6,7 +6,7 @@ use std::{
 };
 
 use fret_core::layout::{Edges, ViewportMetrics};
-use fret_render::{ColorTransfer, DrawCmd, DrawList, DrawListCacheKey, UiSurface};
+use fret_render::{DrawCmd, DrawList, DrawListCacheKey, UiSurface};
 use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
@@ -30,7 +30,7 @@ use crate::{
 
 mod presentation;
 mod resources;
-use resources::RenderResources;
+use resources::{RenderAdmission, RenderResources};
 
 #[derive(Clone, Copy)]
 pub(crate) enum OverlayKind {
@@ -87,12 +87,15 @@ struct SurfaceGpu {
     renderer: WgpuUiRenderer,
     states: Vec<UiPassState>,
     prepared_targets: usize,
-    frame: Option<RenderPresentationStamp>,
     resources: RenderResources,
     backdrop_fallback: BackdropFallback,
 }
 
 impl SurfaceGpu {
+    fn retire_unused_pass_states(&mut self) {
+        self.states.truncate(self.prepared_targets);
+    }
+
     fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Result<Self, WgpuRenderError> {
         let renderer = WgpuUiRenderer::new(device, adapter).map_err(validation)?;
         Ok(Self {
@@ -100,7 +103,6 @@ impl SurfaceGpu {
             renderer,
             states: Vec::new(),
             prepared_targets: 0,
-            frame: None,
             resources: RenderResources::default(),
             backdrop_fallback: BackdropFallback::default(),
         })
@@ -195,11 +197,9 @@ impl RenderPass for FretOverlay {
 
     fn abort_frame(&mut self) {
         self.recorded.clear();
+        self.retire_unused_pass_states();
         let mut surfaces = self.surfaces.borrow_mut();
         for id in self.touched.drain(..) {
-            if let Some(gpu) = self.gpu.get_mut(&id) {
-                gpu.frame = None;
-            }
             if matches!(self.kind, OverlayKind::Screen)
                 && let Some(surface) = surfaces.get_mut(&id)
             {
@@ -261,15 +261,10 @@ impl RenderPass for FretOverlay {
             if gpu.device != *context.device {
                 *gpu = SurfaceGpu::new(context.device, context.adapter)?;
             }
-            let new_frame = gpu.frame != Some(stamp.extracted());
-            let elapsed = if new_frame {
-                context
-                    .frame
-                    .captured_time()
-                    .map_or(0.0, |time| time.real().delta_seconds())
-            } else {
-                0.0
-            };
+            let elapsed = context
+                .frame
+                .captured_time()
+                .map_or(0.0, |time| time.real().delta_seconds());
             let format = context.target.format;
             let depth_format = context
                 .view_depth()
@@ -286,33 +281,6 @@ impl RenderPass for FretOverlay {
                 .map_err(validation)?;
             let prepare_layout =
                 gpu.prepared_targets == 0 || matches!(self.kind, OverlayKind::Screen);
-            gpu.update_resources(context, key, surface, prepare_layout)?;
-            if prepare_layout {
-                surface
-                    .document
-                    .prepare_render_frame(
-                        draw.metrics(surface.safe_area_mode),
-                        draw.surface,
-                        elapsed,
-                        new_frame,
-                    )
-                    .map_err(validation)?;
-            }
-            gpu.frame = Some(stamp.extracted());
-            // A submission can record several views of this layout before the queue submits.
-            let slot = gpu.prepared_targets;
-            gpu.prepared_targets += 1;
-            if slot == gpu.states.len() {
-                gpu.states.push(gpu.renderer.create_pass_state());
-            }
-            let state = &mut gpu.states[slot];
-            state.set_target_encoding(match format {
-                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
-                    ColorTransfer::Srgb
-                }
-                _ => ColorTransfer::Linear,
-            });
-            state.set_glyph_display_transfer(ColorTransfer::Srgb);
             let attachment_size = [context.target.extent.width, context.target.extent.height];
             let scissor = draw.view.map_or(
                 [0, 0, attachment_size[0], attachment_size[1]],
@@ -327,12 +295,39 @@ impl RenderPass for FretOverlay {
             );
             let [x, y, width, height] = scissor.map(|value| value as f32);
             let viewport = [x, y, width, height, 0.0, 1.0];
-            let backdrop = gpu.renderer.backdrop_capabilities();
-            let allow_backdrop = backdrop.supports_pass(key, attachment_size, viewport)
-                && (draw.view.is_none() || backdrop.supports_custom_projection);
-            let list = gpu
-                .backdrop_fallback
-                .draw_list(surface.document.draw_list(), allow_backdrop);
+            let admission = RenderAdmission {
+                key,
+                attachment_size,
+                viewport,
+                surface: draw.surface,
+                metrics: draw.metrics(surface.safe_area_mode),
+                custom_projection: draw.view.is_some(),
+                stamp,
+                elapsed,
+            };
+            gpu.update_resources(context, admission, surface, prepare_layout)?;
+            if prepare_layout {
+                surface
+                    .document
+                    .prepare_render_frame(
+                        admission.metrics,
+                        admission.surface,
+                        admission.elapsed,
+                        admission.stamp,
+                    )
+                    .map_err(validation)?;
+            }
+            // A submission can record several views of this layout before the queue submits.
+            let slot = gpu.prepared_targets;
+            if slot == gpu.states.len() {
+                gpu.states.push(gpu.renderer.create_pass_state());
+            }
+            let state = &mut gpu.states[slot];
+            admission.configure_state(state);
+            let list = gpu.backdrop_fallback.draw_list(
+                surface.document.draw_list(),
+                admission.allows_backdrop(&gpu.renderer),
+            );
             let stats = gpu
                 .renderer
                 .prepare_with_resolver(
@@ -398,6 +393,7 @@ impl RenderPass for FretOverlay {
                         .map_err(validation)?;
                 }
             }
+            gpu.prepared_targets += 1;
             context.record_draw_calls(stats.draw_calls as usize);
             let after = native_counts(context.device);
             surface.work = UiFrameWork {
@@ -445,6 +441,14 @@ impl RenderPass for FretOverlay {
                 surface.presented = None;
                 surface.invalidate_world_input();
             }
+        }
+    }
+}
+
+impl FretOverlay {
+    fn retire_unused_pass_states(&mut self) {
+        for gpu in self.gpu.values_mut() {
+            gpu.retire_unused_pass_states();
         }
     }
 }

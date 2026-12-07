@@ -1,9 +1,14 @@
 //! Typed bindings between gameplay state and the host paths of mounted Fret documents.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    any::TypeId,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
+use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
-    EditMode, EditPhase, EditSession, NodeId, PathId, SeatId, SurfaceOrigin, UiAction,
+    EditMode, EditPhase, EditSession, NodeId, OccupantId, PathId, SeatId, SurfaceOrigin, UiAction,
     layout::Length, value::VectorChannel,
 };
 use fret_data::{
@@ -231,7 +236,17 @@ impl UiCommitBatch {
     ) -> Result<Self, UiCommitError> {
         let commits = actions
             .into_iter()
-            .map(|action| UiCommit::resolve(store, action))
+            .map(|action| {
+                if let UiAction::SetPath { tx, .. } = action
+                    && *tx != transaction
+                {
+                    return Err(UiCommitError::TransactionMismatch {
+                        expected: transaction,
+                        actual: *tx,
+                    });
+                }
+                UiCommit::resolve(store, action)
+            })
             .collect::<Result<_, _>>()?;
         Self::new(transaction, commits)
     }
@@ -303,6 +318,11 @@ pub enum UiCommitError {
     NotCommit,
     #[error("UI transaction has no edits")]
     EmptyBatch,
+    #[error("expected UI transaction {expected:?}, received {actual:?}")]
+    TransactionMismatch {
+        expected: TransactionId,
+        actual: TransactionId,
+    },
     #[error("UI path {0:?} no longer resolves to a host field or keyed row")]
     UnknownPath(PathId),
     #[error("UI path {0:?} is not a writable host path")]
@@ -374,26 +394,25 @@ impl UiBindingAppExt for App {
         prefix: &str,
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, R::FIELDS)?;
-        let projection_fields = Arc::clone(&fields);
-        let project = move |host: Option<NonSendMut<Ui>>, source: Option<Res<R>>| {
-            if let Some(source) = source.filter(DetectChanges::is_changed) {
-                publish(host, ui, &projection_fields, &*source);
-            }
-        };
         install(
             self,
             ui,
             fields,
-            project,
-            |world, _, field, commit, baseline| {
-                apply(
-                    world
-                        .get_resource_mut::<R>()
-                        .ok_or(UiCommitError::MissingSource)?,
-                    field,
-                    commit,
-                    baseline,
-                )
+            TypeId::of::<R>(),
+            project_resources::<R>,
+            BoundSource {
+                target: BindingSource::Resource,
+                edit: |world, _, field, commit, baseline| {
+                    apply(
+                        world
+                            .get_resource_mut::<R>()
+                            .ok_or(UiCommitError::MissingSource)?,
+                        field,
+                        commit,
+                        baseline,
+                    )
+                },
+                read: |world, _, field| world.get_resource::<R>()?.ui_field(field),
             },
         )
     }
@@ -405,53 +424,40 @@ impl UiBindingAppExt for App {
         prefix: &str,
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, C::FIELDS)?;
-        let projection_fields = Arc::clone(&fields);
-        let key = (ui, std::any::TypeId::of::<C>(), Arc::<str>::from(prefix));
-        let project = move |host: Option<NonSendMut<Ui>>,
-                            sources: Query<Ref<C>>,
-                            mut bindings: ResMut<Bindings>| {
-            let Some(mut host) = host else { return };
-            let override_target = host.bound_entity(ui);
-            let target = override_target.unwrap_or(Some(entity));
-            let source = target.and_then(|target| sources.get(target).ok());
-            let current = (target, source.is_some());
-            let previous = bindings.projected.insert(key.clone(), current);
-            let changed =
-                previous != Some(current) || source.as_ref().is_some_and(DetectChanges::is_changed);
-            if changed
-                && (source.is_some() || override_target.is_some())
-                && let Some(mut document) = host.document_mut(ui)
-            {
-                publish_fields(document.data_mut(), &projection_fields, source.as_deref());
-            }
-        };
         install(
             self,
             ui,
             fields,
-            project,
-            move |world, target, field, commit, baseline| {
-                let target = target
-                    .unwrap_or(Some(entity))
-                    .ok_or(UiCommitError::MissingSource)?;
-                if world.get_entity(target).is_err_and(|_| true)
-                    || world
-                        .entity(target)
-                        .contains::<bevy_ecs::entity_disabling::Disabled>()
-                {
-                    return Err(UiCommitError::MissingSource);
-                }
-                apply(
+            TypeId::of::<C>(),
+            project_components::<C>,
+            BoundSource {
+                target: BindingSource::Component(entity),
+                edit: |world, target, field, commit, baseline| {
+                    let target =
+                        active_entity(world, target).ok_or(UiCommitError::MissingSource)?;
+                    apply(
+                        world
+                            .get_mut::<C>(target)
+                            .ok_or(UiCommitError::MissingSource)?,
+                        field,
+                        commit,
+                        baseline,
+                    )
+                },
+                read: |world, target, field| {
                     world
-                        .get_mut::<C>(target)
-                        .ok_or(UiCommitError::MissingSource)?,
-                    field,
-                    commit,
-                    baseline,
-                )
+                        .get::<C>(active_entity(world, target)?)?
+                        .ui_field(field)
+                },
             },
         )
     }
+}
+
+fn active_entity(world: &World, target: Option<Entity>) -> Option<Entity> {
+    let target = target?;
+    let entity = world.get_entity(target).ok()?;
+    (!entity.contains::<bevy_ecs::entity_disabling::Disabled>()).then_some(target)
 }
 
 struct Field {
@@ -459,19 +465,57 @@ struct Field {
     relative: &'static str,
 }
 
-type Edit = dyn Fn(
-        &mut World,
-        Option<Option<Entity>>,
-        &str,
-        &UiCommit,
-        Option<&UiValue>,
-    ) -> Result<bool, UiCommitError>
-    + Send
-    + Sync;
+type Edit = fn(
+    &mut World,
+    Option<Entity>,
+    &str,
+    &UiCommit,
+    Option<&UiValue>,
+) -> Result<bool, UiCommitError>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BindingKind {
+    Resource,
+    Component,
+}
+
+#[derive(Clone, Copy)]
+enum BindingSource {
+    Resource,
+    Component(Entity),
+}
+
+impl BindingSource {
+    fn kind(self) -> BindingKind {
+        match self {
+            Self::Resource => BindingKind::Resource,
+            Self::Component(_) => BindingKind::Component,
+        }
+    }
+
+    fn entity(self, host: &Ui, ui: UiId) -> Option<Entity> {
+        match self {
+            Self::Resource => None,
+            Self::Component(initial) => host.bound_entity(ui).unwrap_or(Some(initial)),
+        }
+    }
+
+    fn generation(self, host: &Ui, ui: UiId) -> Option<u64> {
+        (self.kind() == BindingKind::Component).then(|| host.binding_generation(ui))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoundSource {
+    target: BindingSource,
+    edit: Edit,
+    read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
+}
+
+#[derive(Clone, Copy)]
 struct BoundEdit {
     relative: &'static str,
-    edit: Arc<Edit>,
+    source: BoundSource,
 }
 
 /// The binding generation at delivery, keyed by the exact ECS message.
@@ -488,29 +532,41 @@ impl CommitOrigins {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct VectorBindingKey {
+struct EditControl {
     ui: UiId,
     source: NodeId,
     seat: SeatId,
     surface: SurfaceOrigin,
     path: PathId,
-    channel: VectorChannel,
+    channel: Option<VectorChannel>,
 }
 
-struct VectorBaseline {
+struct EditBaseline {
     target: UiEditTarget,
-    generation: u64,
-    value: UiValue,
+    entity: Option<Entity>,
+    generation: Option<u64>,
+    occupant: OccupantId,
+    vector: Option<UiValue>,
 }
 
-type ProjectedBindingKey = (UiId, std::any::TypeId, Arc<str>);
-type ProjectedBindingState = (Option<Entity>, bool);
+type BindingType = (TypeId, BindingKind);
+
+struct Projection {
+    ui: UiId,
+    fields: Arc<[Field]>,
+    source: BindingSource,
+    previous: Option<(Option<Entity>, bool)>,
+}
+
+const RETIRED_EDIT_LIMIT: usize = 256;
 
 #[derive(Default, Resource)]
 struct Bindings {
     documents: HashMap<UiId, HashMap<Arc<str>, BoundEdit>>,
-    projected: HashMap<ProjectedBindingKey, ProjectedBindingState>,
-    vectors: HashMap<VectorBindingKey, EditSession<VectorBaseline, ()>>,
+    projected: HashMap<BindingType, Vec<Projection>>,
+    installed: HashSet<BindingType>,
+    sessions: HashMap<EditControl, EditSession<EditBaseline, ()>>,
+    retired: VecDeque<(EditControl, TransactionId)>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     cursor: MessageCursor<UiActionEvent>,
 }
@@ -550,17 +606,9 @@ fn install<M>(
     app: &mut App,
     ui: UiId,
     fields: Arc<[Field]>,
+    type_id: TypeId,
     project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
-    edit: impl Fn(
-        &mut World,
-        Option<Option<Entity>>,
-        &str,
-        &UiCommit,
-        Option<&UiValue>,
-    ) -> Result<bool, UiCommitError>
-    + Send
-    + Sync
-    + 'static,
+    source: BoundSource,
 ) -> Result<&mut App, PluginError> {
     if let Some(document) = app
         .world()
@@ -591,16 +639,24 @@ fn install<M>(
                     .in_set(FrameIntentSet::Prepare),
             )?;
     }
-    app.add_systems(CoreStage::Extract, project.clone().in_set(UiBindingSet))?
-        .add_systems(
-            FrameCleanup,
-            project
-                .in_set(FrameCleanupSet::Prepare)
-                .run_if(is_exact_step),
-        )?;
+    let binding_type = (type_id, source.target.kind());
+    if !app
+        .world()
+        .resource::<Bindings>()
+        .installed
+        .contains(&binding_type)
+    {
+        app.add_systems(CoreStage::Extract, project.clone().in_set(UiBindingSet))?
+            .add_systems(
+                FrameCleanup,
+                project
+                    .in_set(FrameCleanupSet::Prepare)
+                    .run_if(is_exact_step),
+            )?;
+    }
 
-    let edit: Arc<Edit> = Arc::new(edit);
     let mut state = app.world_mut()?.resource_mut::<Bindings>();
+    state.installed.insert(binding_type);
     state
         .documents
         .entry(ui)
@@ -610,10 +666,20 @@ fn install<M>(
                 Arc::clone(&field.path),
                 BoundEdit {
                     relative: field.relative,
-                    edit: Arc::clone(&edit),
+                    source,
                 },
             )
         }));
+    state
+        .projected
+        .entry(binding_type)
+        .or_default()
+        .push(Projection {
+            ui,
+            fields,
+            source: source.target,
+            previous: None,
+        });
     Ok(app)
 }
 
@@ -621,14 +687,59 @@ fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -
     start.is_none_or(|start| start.frame() != time.frame)
 }
 
-fn publish<T: UiBindable>(host: Option<NonSendMut<Ui>>, ui: UiId, fields: &[Field], source: &T) {
-    let Some(mut host) = host else {
+fn project_resources<R: Resource + UiBindable>(
+    host: Option<NonSendMut<Ui>>,
+    source: Option<Res<R>>,
+    mut bindings: ResMut<Bindings>,
+) {
+    let (Some(mut host), Some(source), Some(projections)) = (
+        host,
+        source,
+        bindings
+            .projected
+            .get_mut(&(TypeId::of::<R>(), BindingKind::Resource)),
+    ) else {
         return;
     };
-    let Some(mut document) = host.document_mut(ui) else {
+    for projection in projections {
+        if (source.is_changed() || projection.previous.is_none())
+            && let Some(mut document) = host.document_mut(projection.ui)
+        {
+            publish_fields(document.data_mut(), &projection.fields, Some(&*source));
+            projection.previous = Some((None, true));
+        }
+    }
+}
+
+fn project_components<C: Component + UiBindable>(
+    host: Option<NonSendMut<Ui>>,
+    sources: Query<Ref<C>>,
+    mut bindings: ResMut<Bindings>,
+) {
+    let (Some(mut host), Some(projections)) = (
+        host,
+        bindings
+            .projected
+            .get_mut(&(TypeId::of::<C>(), BindingKind::Component)),
+    ) else {
         return;
     };
-    publish_fields(document.data_mut(), fields, Some(source));
+    for projection in projections {
+        let target = projection.source.entity(&host, projection.ui);
+        let source = target.and_then(|target| sources.get(target).ok());
+        let current = (target, source.is_some());
+        let changed = projection.previous != Some(current)
+            || source.as_ref().is_some_and(DetectChanges::is_changed);
+        if changed
+            && (source.is_some()
+                || host.bound_entity(projection.ui).is_some()
+                || projection.previous.is_some_and(|(_, present)| present))
+            && let Some(mut document) = host.document_mut(projection.ui)
+        {
+            publish_fields(document.data_mut(), &projection.fields, source.as_deref());
+        }
+        projection.previous = Some(current);
+    }
 }
 
 fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: Option<&T>) {
@@ -636,8 +747,76 @@ fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source
         let path = store.path(&field.path);
         if store.origin(path) == Some(PathOrigin::Host) {
             let value = source.and_then(|source| source.ui_field(field.relative));
-            let _ = store.set(path, value.unwrap_or_default());
+            publish_value(store, path, value);
         }
+    }
+}
+
+fn publish_value(store: &mut DataStore, path: PathId, value: Option<UiValue>) {
+    if let Some(value) = value {
+        let _ = store.set(path, value);
+    } else if !store.set(path, UiValue::Null)
+        && let Some(current) = store.get(path)
+    {
+        let empty = match current {
+            UiValue::Null => return,
+            UiValue::Bool(_) => UiValue::Bool(false),
+            UiValue::I64(_) => UiValue::I64(0),
+            UiValue::U64(_) => UiValue::U64(0),
+            UiValue::F64(_) => UiValue::F64(0.0),
+            UiValue::Vec2(_) => UiValue::Vec2([0.0; 2]),
+            UiValue::Vec3(_) => UiValue::Vec3([0.0; 3]),
+            UiValue::Vec4(_) => UiValue::Vec4([0.0; 4]),
+            UiValue::Color(_) => UiValue::Color(fret_render::Color::TRANSPARENT),
+            UiValue::Length(_) => UiValue::Length(Length::Px(0.0)),
+            UiValue::Str(_) => UiValue::Str("".into()),
+            UiValue::Texture(_) => UiValue::Texture(fret_render::TextureId(0)),
+            UiValue::List(_) => UiValue::List(Arc::from([])),
+            UiValue::Object(_) => UiValue::Object(Arc::default()),
+        };
+        let _ = store.set(path, empty);
+    }
+}
+
+fn retire_edit(
+    retired: &mut VecDeque<(EditControl, TransactionId)>,
+    key: EditControl,
+    tx: TransactionId,
+) {
+    if !retired.contains(&(key, tx)) {
+        if retired.len() == RETIRED_EDIT_LIMIT {
+            retired.pop_front();
+        }
+        retired.push_back((key, tx));
+    }
+}
+
+impl Bindings {
+    fn prune(&mut self, host: &Ui) {
+        let mounted = |ui| host.surface_mode(ui).is_some();
+        self.documents.retain(|&ui, _| mounted(ui));
+        self.projected.retain(|_, projections| {
+            projections.retain(|projection| mounted(projection.ui));
+            !projections.is_empty()
+        });
+        self.retired.retain(|(key, _)| mounted(key.ui));
+        self.sessions.retain(|key, session| {
+            let Some(document) = host.document(key.ui) else {
+                return false;
+            };
+            let Some(baseline) = session.baseline() else {
+                return false;
+            };
+            let live = baseline
+                .generation
+                .is_none_or(|generation| host.binding_generation(key.ui) == generation)
+                && baseline.occupant.is_live_in(document.tree())
+                && document.data().origin(key.path).is_some();
+            if !live && let Some(tx) = session.active_tx() {
+                retire_edit(&mut self.retired, *key, tx);
+            }
+            live
+        });
     }
 }
 
@@ -648,9 +827,13 @@ fn apply_commits(
     host: Option<NonSend<Ui>>,
     mut commands: Commands,
 ) {
+    if let Some(host) = host.as_deref() {
+        bindings.prune(host);
+    }
     let Bindings {
         documents,
-        vectors,
+        sessions,
+        retired,
         cursor,
         ..
     } = &mut *bindings;
@@ -682,30 +865,52 @@ fn apply_commits(
             continue;
         };
         let store = document.data();
-        let (base, channel) = canonical_edit_path(store, *path, *channel);
-        let key = channel.map(|channel| VectorBindingKey {
+        let key = EditControl {
             ui: event.ui,
             source: *source,
             seat: *seat,
             surface: *surface,
-            path: base,
-            channel,
-        });
-        let current_gen = host.binding_generation(event.ui);
-        let stale = origin_gen.is_some_and(|recorded| recorded != current_gen);
+            path: *path,
+            channel: *channel,
+        };
+        let (base, channel) = canonical_edit_path(store, *path, *channel);
+        let root_path = store.row_source_path(base);
+        let binding = store
+            .resolve_path(root_path)
+            .and_then(|name| fields.get(name))
+            .copied();
+        let entity = binding.and_then(|binding| binding.source.target.entity(host, event.ui));
+        let generation =
+            binding.and_then(|binding| binding.source.target.generation(host, event.ui));
+        let stale = generation
+            .zip(origin_gen)
+            .is_some_and(|(current, recorded)| current != recorded);
         let baseline = match phase {
             EditPhase::Begin => {
-                if let Some(key) = key
+                if stale {
+                    retire_edit(retired, key, *tx);
+                } else if (generation.is_some() || channel.is_some())
+                    && binding.is_some()
+                    && !retired.contains(&(key, *tx))
                     && let Ok(target) = UiEditTarget::resolve(store, *path)
-                    && fields.contains_key(target.path())
-                    && let Some(value) = store.get(base)
+                    && let Some(occupant) = document.tree().occupant_id(*source)
                 {
-                    vectors.entry(key).or_default().begin(
+                    let session = sessions.entry(key).or_default();
+                    if let Some(previous) = session.active_tx() {
+                        if previous.0 >= tx.0 {
+                            continue;
+                        }
+                        session.cancel(previous);
+                        retire_edit(retired, key, previous);
+                    }
+                    session.begin(
                         *tx,
-                        VectorBaseline {
+                        EditBaseline {
                             target,
-                            generation: origin_gen.unwrap_or(current_gen),
-                            value: value.clone(),
+                            entity,
+                            generation,
+                            occupant,
+                            vector: channel.and_then(|_| store.get(base).cloned()),
                         },
                         (),
                     );
@@ -713,91 +918,122 @@ fn apply_commits(
                 continue;
             }
             EditPhase::Cancel => {
-                if let Some(session) = key.and_then(|key| vectors.get_mut(&key)) {
-                    session.cancel(*tx);
+                if sessions.get(&key).and_then(EditSession::active_tx) == Some(*tx) {
+                    sessions.remove(&key);
+                    if generation.is_some() {
+                        retire_edit(retired, key, *tx);
+                    }
                 }
                 continue;
             }
-            EditPhase::Commit => key
-                .and_then(|key| vectors.get_mut(&key))
-                .and_then(|session| session.commit(*tx))
-                .map(|(baseline, ())| baseline),
+            EditPhase::Commit => {
+                if sessions.get(&key).and_then(EditSession::active_tx) == Some(*tx) {
+                    sessions
+                        .remove(&key)
+                        .and_then(|mut session| session.cancel(*tx))
+                } else {
+                    None
+                }
+            }
             EditPhase::Live => continue,
         };
-        let list_or_field = store.row_source_path(base);
-        if store
-            .origin(list_or_field)
-            .is_some_and(|origin| origin != PathOrigin::Host)
+        let cancelled = retired.contains(&(key, *tx));
+        if !cancelled
+            && (binding.is_none()
+                || store
+                    .origin(root_path)
+                    .is_some_and(|origin| origin != PathOrigin::Host))
         {
             continue;
         }
         let edit = if stale
+            || cancelled
             || baseline
                 .as_ref()
-                .is_some_and(|edit| edit.generation != current_gen)
+                .is_some_and(|edit| edit.generation != generation || edit.entity != entity)
         {
             Err(UiCommitError::MissingSource)
         } else {
-            match UiCommit::resolve(store, &event.action) {
-                Ok(commit) => {
-                    let Some(binding) = fields.get(commit.target.path()) else {
-                        continue;
-                    };
-                    if baseline
-                        .as_ref()
-                        .is_some_and(|edit| edit.target != commit.target)
-                    {
-                        Err(UiCommitError::MissingSource)
-                    } else {
-                        Ok((Arc::clone(&binding.edit), binding.relative, commit))
-                    }
+            UiCommit::resolve(store, &event.action).and_then(|commit| {
+                if baseline
+                    .as_ref()
+                    .is_some_and(|edit| edit.target != commit.target)
+                {
+                    Err(UiCommitError::MissingSource)
+                } else {
+                    Ok(commit)
                 }
-                Err(error) => {
-                    if store
-                        .resolve_path(list_or_field)
-                        .is_some_and(|name| !fields.contains_key(name))
-                    {
-                        continue;
-                    }
-                    Err(error)
-                }
-            }
+            })
         };
         let (ui, path) = (event.ui, *path);
-        let target = host.bound_entity(ui);
+        let action = event.action.clone();
         commands.queue(move |world: &mut World| {
             let stale = world.get_non_send::<Ui>().is_none_or(|host| {
-                host.binding_generation(ui) != current_gen || host.document(ui).is_none()
+                generation.is_some_and(|generation| host.binding_generation(ui) != generation)
+                    || host.document(ui).is_none()
             });
             let outcome = if stale {
                 Err(UiCommitError::MissingSource)
             } else {
-                edit.and_then(|(edit, relative, commit)| {
-                    edit(
+                edit.and_then(|commit| {
+                    let binding = binding.ok_or(UiCommitError::MissingSource)?;
+                    (binding.source.edit)(
                         world,
-                        target,
-                        relative,
+                        entity,
+                        binding.relative,
                         &commit,
-                        baseline.as_ref().map(|edit| &edit.value),
+                        baseline.as_ref().and_then(|edit| edit.vector.as_ref()),
                     )
                 })
             };
+            let readback = binding.and_then(|binding| {
+                let host = world.get_non_send::<Ui>()?;
+                let entity = binding.source.target.entity(host, ui);
+                Some((binding.source.read)(world, entity, binding.relative))
+            });
+            if let Some(mut host) = world.get_non_send_mut::<Ui>()
+                && let Some(mut document) = host.document_mut(ui)
+            {
+                let store = document.data_mut();
+                if let Some(readback) = readback
+                    && store.origin(root_path) == Some(PathOrigin::Host)
+                {
+                    publish_value(store, root_path, readback);
+                }
+                let receipt = outcome.as_ref().ok().and_then(|_| {
+                    let canonical = if let Some(channel) = channel {
+                        channel.project(store.public_value(base)?)?
+                    } else {
+                        store.public_value(path)?.clone()
+                    };
+                    Some(WriteOutcome::Accepted {
+                        canonical,
+                        revision: store.revision(base)?,
+                    })
+                });
+                if !receipt
+                    .is_some_and(|receipt| document.acknowledge_control_write(&action, receipt))
+                {
+                    let rejected = document.acknowledge_control_write(
+                        &action,
+                        WriteOutcome::Rejected(WriteRejection {
+                            code: "ecs_binding".into(),
+                            message: outcome.as_ref().err().map_or_else(
+                                || "The ECS field has no compatible control value".into(),
+                                |error| error.to_string().into(),
+                            ),
+                        }),
+                    );
+                    if rejected {
+                        document.cancel_rejected_control_edit(&action);
+                    }
+                }
+            }
             world.write_message(UiBindingResult { ui, path, outcome });
         });
     }
     // Every retained message has been read, so only expired messages can still have stamps.
     origins.entries.clear();
-    vectors.retain(|key, session| {
-        session.is_active()
-            && host
-                .as_deref()
-                .and_then(|host| host.document(key.ui))
-                .is_some_and(|document| {
-                    document.tree().id() == key.surface.tree
-                        && document.tree().kind(key.source).is_some()
-                        && document.data().origin(key.path).is_some()
-                })
-    });
 }
 
 fn apply<T: UiBindable>(

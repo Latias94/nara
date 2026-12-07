@@ -1,9 +1,31 @@
 use std::sync::Arc;
 
-use nara::ui::core::{
-    ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke,
-    Modifiers, NavDirection, PointerButton, PointerId, PseudoState, SeatId, UiAction, Utf16Range,
-    layout::ViewportMetrics, semantics::SemanticsRole, text::Blob,
+use nara::{
+    app::App,
+    asset::AssetPlugin,
+    audio::{AudioBusId, AudioMixer, AudioPlugin},
+    ecs::bevy_ecs::{
+        message::Messages,
+        schedule::{IntoScheduleConfigs, Schedule},
+    },
+    input::InputPlugin,
+    ui::{
+        UiActionEvent, UiPlugin,
+        core::{
+            ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke,
+            Modifiers, NavDirection, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
+            UiAction, Utf16Range, layout::ViewportMetrics, semantics::SemanticsRole, text::Blob,
+        },
+    },
+};
+
+use crate::{
+    audio::{ARRIVAL_BUS, MENU_BUS, MenuSounds},
+    campaign::Campaign,
+    desktop::{
+        menu::{MenuFlow, MenuOrigin, Screen, route},
+        settings as game_settings,
+    },
 };
 
 use super::*;
@@ -21,13 +43,13 @@ fn node(document: &UiDocument, key: &str) -> NodeId {
         .unwrap_or_else(|| panic!("missing {key}"))
 }
 
-fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) -> bool {
+fn pointer_button(document: &UiDocument, key: &str, fraction: f32, pressed: bool) -> InputEvent {
     let bounds = document.tree().visual_bounds(node(document, key)).unwrap();
     let point = [
         bounds.x + bounds.width * fraction,
         bounds.y + bounds.height * 0.5,
     ];
-    let event = if pressed {
+    if pressed {
         InputEvent::PointerDown {
             id: PointerId::Mouse,
             point,
@@ -39,7 +61,11 @@ fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) ->
             point,
             button: PointerButton::Primary,
         }
-    };
+    }
+}
+
+fn button(document: &mut UiDocument, key: &str, fraction: f32, pressed: bool) -> bool {
+    let event = pointer_button(document, key, fraction, pressed);
     document.dispatch(event).consumed
 }
 
@@ -79,10 +105,6 @@ fn key_down(key: KeyCode) -> InputEvent {
 
 #[test]
 fn title_sector_picker_commits_only_unlocked_choices() {
-    use crate::campaign::Campaign;
-    use crate::desktop::menu::MenuFlow;
-    use nara::ui::UiActionEvent;
-
     for unlocked in [false, true] {
         let mut world = World::new();
         world.insert_non_send(Ui::default());
@@ -169,10 +191,7 @@ fn title_sector_picker_commits_only_unlocked_choices() {
 
 #[test]
 fn recovered_campaign_unlocks_continue_on_the_mounted_title() {
-    use crate::{
-        campaign::Campaign,
-        desktop::menu::{MenuFlow, sync_title_progress},
-    };
+    use crate::desktop::menu::sync_title_progress;
 
     let mut world = World::new();
     world.insert_non_send(Ui::default());
@@ -487,6 +506,234 @@ fn keyboard_volume_steps_from_a_saved_off_grid_value() {
     );
     assert_ne!(document.tree().focused(), Some(thumb));
     assert!(host_edits(&mut document).is_empty());
+}
+
+#[test]
+fn callsign_text_commits_in_the_same_batch_apply_in_order() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let commits = publish_input_batch(world, id, |document| {
+        scroll_settings(document, 1_000.0);
+        prepare(document);
+        click(document, "callsign", 0.5);
+        vec![
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(
+                    KeyCode::Character("a".into()),
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                ),
+                repeat: false,
+            },
+            InputEvent::TextCommit("NIGHT".into()),
+            InputEvent::TextCommit(" RELAY".into()),
+        ]
+    });
+    assert_eq!(
+        commits,
+        [
+            UiValue::Str("NIGHT".into()),
+            UiValue::Str("NIGHT RELAY".into())
+        ]
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().callsign, "NIGHT RELAY");
+    let mut ui = world.non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    prepare(&mut document);
+    assert_eq!(
+        document
+            .tree()
+            .text_edit(node(&document, "callsign"))
+            .unwrap()
+            .draft(),
+        "NIGHT RELAY"
+    );
+}
+
+#[test]
+fn volume_arrow_adjustments_in_the_same_batch_apply_in_order() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let commits = publish_input_batch(world, id, |document| {
+        document.set_focus(Some(node(document, "master-thumb")));
+        vec![key_down(KeyCode::Arrow(NavDirection::Right)); 2]
+    });
+    assert_eq!(commits, [UiValue::F64(0.55), UiValue::F64(0.60)]);
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().master, 0.60);
+    assert_volume(world, id, "master", &[AudioBusId::MASTER], 0.60, "60%");
+}
+
+#[test]
+fn volume_drag_previews_mixer_and_readout_then_restores_or_commits() {
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    let buses = [
+        AudioBusId::SFX,
+        AudioBusId::new(ARRIVAL_BUS),
+        AudioBusId::new(MENU_BUS),
+    ];
+    assert_volume(world, id, "sfx", &buses, 0.5, "50%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.25, true)]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.25, "25%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            let bounds = document
+                .tree()
+                .visual_bounds(node(document, "sfx"))
+                .unwrap();
+            vec![InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                point: [
+                    bounds.x + bounds.width * 0.4,
+                    bounds.y + bounds.height * 0.5,
+                ],
+                delta: [bounds.width * 0.15, 0.0],
+            }]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.4, "40%");
+
+    assert!(
+        publish_input_batch(world, id, |_| {
+            vec![InputEvent::PointerCancel {
+                id: PointerId::Mouse,
+            }]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.5, "50%");
+
+    assert!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.75, true)]
+        })
+        .is_empty()
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_volume(world, id, "sfx", &buses, 0.75, "75%");
+
+    assert_eq!(
+        publish_input_batch(world, id, |document| {
+            vec![pointer_button(document, "sfx", 0.75, false)]
+        }),
+        [UiValue::F64(0.75)]
+    );
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().sfx, 0.75);
+    assert_volume(world, id, "sfx", &buses, 0.75, "75%");
+}
+
+fn settings_menu() -> (App, UiId, Schedule) {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock(), InputPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<Campaign>();
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    for name in [ARRIVAL_BUS, MENU_BUS] {
+        mixer.add_bus(AudioBusId::new(name)).unwrap();
+    }
+    let sounds = MenuSounds::register(world).unwrap();
+    world.insert_resource(sounds);
+    game_settings::install(world, None).unwrap();
+    let mut settings = world.resource::<Settings>().clone();
+    settings.master = 0.5;
+    settings.sfx = 0.5;
+    world.insert_resource(settings.clone());
+    game_settings::apply(world).unwrap();
+    let view = View::mount(world, Page::Settings, &settings, false, 0, "").unwrap();
+    let id = view.id();
+    let mut flow = MenuFlow::new();
+    flow.screen = Screen::Settings(MenuOrigin::Title);
+    flow.view = Some(view);
+    world.insert_resource(flow);
+    let mut schedule = Schedule::default();
+    schedule.add_systems((route, game_settings::apply).chain());
+    (app, id, schedule)
+}
+
+fn publish_input_batch(
+    world: &mut World,
+    id: UiId,
+    inputs: impl FnOnce(&mut UiDocument) -> Vec<InputEvent>,
+) -> Vec<UiValue> {
+    let mut actions = Vec::new();
+    let mut commits = Vec::new();
+    {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(id).unwrap();
+        prepare(&mut document);
+        for event in inputs(&mut document) {
+            document.dispatch(event);
+            for action in document.drain_actions() {
+                let name = match &action {
+                    UiAction::SetPath {
+                        path, mode, phase, ..
+                    } => {
+                        if let (EditMode::Absolute(value), EditPhase::Commit) = (mode, phase) {
+                            commits.push(value.clone());
+                        }
+                        document.data().resolve_path(*path)
+                    }
+                    UiAction::Trigger { action, .. } => {
+                        document.data().action_interner().resolve(*action)
+                    }
+                    _ => None,
+                };
+                actions.push(UiActionEvent {
+                    ui: id,
+                    name: name.map(Into::into),
+                    action,
+                });
+            }
+        }
+    }
+    world
+        .resource_mut::<Messages<UiActionEvent>>()
+        .write_batch(actions);
+    commits
+}
+
+fn assert_volume(
+    world: &mut World,
+    id: UiId,
+    key: &str,
+    buses: &[AudioBusId],
+    gain: f32,
+    readout: &str,
+) {
+    let mixer = world.resource::<AudioMixer>();
+    for bus in buses {
+        assert_eq!(mixer.bus_settings(bus).unwrap().volume, gain);
+    }
+    let mut ui = world.non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    prepare(&mut document);
+    let tree = document.tree();
+    let row = tree.parent(node(&document, key)).unwrap();
+    let readout_node = tree.children(row).last().copied().unwrap();
+    assert!(
+        matches!(tree.kind(readout_node), Some(NodeKind::Text(text)) if text.as_str() == readout)
+    );
 }
 
 #[test]

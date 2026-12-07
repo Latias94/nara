@@ -207,7 +207,7 @@ pub(crate) struct MountedAsset {
 }
 
 pub(crate) struct UiBundlePatch {
-    blueprint: UiBlueprint,
+    pub(crate) blueprint: UiBlueprint,
     pub(crate) resources: Arc<UiResources>,
 }
 
@@ -272,7 +272,10 @@ pub(crate) fn patch_bundles(
             resources: Arc::clone(&bundle.resources),
         };
         #[cfg(feature = "wgpu")]
-        if patch.resources.has_gpu_resources() || surface.document.resources().has_gpu_resources() {
+        if surface.document.has_consumed_extraction()
+            || patch.resources.has_gpu_resources()
+            || surface.document.resources().has_gpu_resources()
+        {
             surface.pending_patch = Some(patch);
             surface.reload_error = None;
             continue;

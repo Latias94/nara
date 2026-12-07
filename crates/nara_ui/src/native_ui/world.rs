@@ -85,7 +85,6 @@ struct Route {
     source_generation: RenderFrameSourceGeneration,
     point: Vec2,
     captured: bool,
-    cursor: WindowCursorHint,
 }
 
 #[derive(Clone, Copy)]
@@ -426,7 +425,8 @@ pub(super) fn route_world_ui(
             .presentation_stamp(window_id)
             .filter(|_| !stale.contains_key(&window_id));
         let mut screen_cursor = None;
-        let mut cursor_changed =
+        let mut has_screen_route = false;
+        let cursor_invalidated =
             detached.contains(&window_id) || dirty_cursors.contains(&window_id);
         for &id in &projection.screen.order {
             let Some(surface) = surfaces.get_mut(&id).filter(|surface| {
@@ -436,13 +436,18 @@ pub(super) fn route_world_ui(
             }) else {
                 continue;
             };
-            cursor_changed |= surface.routing.take_cursor().is_some();
+            has_screen_route = true;
+            let mouse_updated = surface.routing.take_cursor().is_some();
             if focused {
                 if surface.routing.hovered(&surface.document) {
                     state.hovered.get_or_insert(id);
                 }
                 state.pointer_capture |= surface.routing.capturing(&surface.document);
-                let cursor = surface.routing.cursor();
+                let cursor = if mouse_updated {
+                    surface.routing.cursor()
+                } else {
+                    cursor_hint(surface.document.tree().cursor_icon(PointerId::Mouse))
+                };
                 if cursor != WindowCursorHint::Inherit {
                     screen_cursor.get_or_insert(cursor);
                 }
@@ -450,7 +455,12 @@ pub(super) fn route_world_ui(
             }
         }
         let world_mouse = active.iter().find_map(|(&(owner, _, pointer), route)| {
-            (focused && owner == window_id && pointer == Pointer::Mouse).then_some(route)
+            if !focused || owner != window_id || pointer != Pointer::Mouse {
+                return None;
+            }
+            let tree = surfaces.get(&route.ui)?.document.tree();
+            let cursor = cursor_hint(tree.cursor_icon(PointerId::Mouse));
+            Some((route.captured, cursor))
         });
         for (_, route) in active
             .iter()
@@ -477,12 +487,12 @@ pub(super) fn route_world_ui(
                 record_keyboard_state(&mut state, id, surface, seats);
             }
         }
-        if cursor_changed || world_mouse.is_some() {
+        if cursor_invalidated || has_screen_route || world_mouse.is_some() {
             let cursor = world_mouse
-                .filter(|route| route.captured)
-                .map(|route| route.cursor)
+                .filter(|(captured, _)| *captured)
+                .map(|(_, cursor)| cursor)
                 .or(screen_cursor)
-                .or_else(|| world_mouse.map(|route| route.cursor));
+                .or_else(|| world_mouse.map(|(_, cursor)| cursor));
             hint.set_if_neq(cursor.unwrap_or_default());
         }
         let next_ime = if focused {
@@ -685,7 +695,6 @@ impl Batch<'_, '_> {
             source_generation: ray.presentation.source_generation,
             point,
             captured,
-            cursor: cursor_hint(surface.document.tree().cursor_icon(id)),
         })
     }
 

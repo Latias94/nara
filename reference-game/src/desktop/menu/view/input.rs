@@ -1,14 +1,16 @@
 use nara::ui::{
     UiValue,
-    base::{BaseRuntime, ControlEvent, ControlId, ControlInput},
+    base::{BaseRuntime, ControlEvent, ControlId, ControlInput, WriteOutcome},
     core::{
-        ActiveInputDevice, EventKind, InputEvent, InputResponse, KeyCode, Modifiers, NavDirection,
-        NodeId, UiTree, input::ControlKeys,
+        ActiveInputDevice, EditMode, EditPhase, EventKind, InputEvent, InputResponse, KeyCode,
+        Modifiers, NavDirection, NodeId, UiAction, UiTree, input::ControlKeys,
     },
     data::DataStore,
 };
 
 use crate::desktop::settings::CALLSIGN_MAX_CHARS;
+
+use super::settings::SettingControl;
 
 const VOLUME_STEPS: f64 = 20.0;
 
@@ -19,6 +21,7 @@ pub(super) fn dispatch(
     root: NodeId,
     mut event: InputEvent,
 ) -> InputResponse {
+    let action_start = tree.pending_actions().len();
     let seat = event.seat();
     let before = tree.focused_for_seat(seat);
     if before.is_none()
@@ -141,7 +144,67 @@ pub(super) fn dispatch(
     if let Some(node) = submit.filter(|&node| !tree.is_text_editing(node)) {
         tree.set_text_editing(node, true);
     }
+    settle_immediate_writes(tree, data, controls, action_start);
     response
+}
+
+fn settle_immediate_writes(
+    tree: &mut UiTree,
+    data: &mut DataStore,
+    controls: &mut BaseRuntime,
+    action_start: usize,
+) {
+    // These settings have synchronous, deterministic validation. Publish their readback
+    // before the next input event while leaving the actions queued for menu::route.
+    let writes = tree
+        .pending_actions()
+        .iter()
+        .skip(action_start)
+        .filter_map(|action| {
+            let UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(value),
+                phase: EditPhase::Commit,
+                ..
+            } = action
+            else {
+                return None;
+            };
+            let control = SettingControl::from_path(data.resolve_path(*path)?)?;
+            let (key, canonical) = if control == SettingControl::Callsign {
+                let text = value
+                    .as_str()?
+                    .chars()
+                    .filter(|&ch| callsign_character(ch))
+                    .take(CALLSIGN_MAX_CHARS)
+                    .collect::<String>();
+                (None, UiValue::Str(text.into()))
+            } else {
+                control.volume()?;
+                (
+                    Some(controls.edit_key_for_action(action)?),
+                    UiValue::F64(super::settings::volume_gain(value)?.into()),
+                )
+            };
+            Some((key, *path, canonical))
+        })
+        .collect::<Vec<_>>();
+    for (key, path, canonical) in writes {
+        let _ = data.set(path, canonical.clone());
+        if let Some(key) = key
+            && let Some(revision) = data.revision(path)
+        {
+            let _ = controls.acknowledge_write(
+                tree,
+                data,
+                key,
+                WriteOutcome::Accepted {
+                    canonical,
+                    revision,
+                },
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -221,7 +284,6 @@ fn bound_commit(tree: &UiTree, node: NodeId, event: &mut InputEvent) -> bool {
     let InputEvent::TextCommit(text) = event else {
         return false;
     };
-    let allowed = |ch: char| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}');
     let draft_chars = tree
         .text_edit(node)
         .map_or(0, |edit| edit.draft().chars().count());
@@ -231,12 +293,12 @@ fn bound_commit(tree: &UiTree, node: NodeId, event: &mut InputEvent) -> bool {
         .and_then(|range| tree.text_for_range_utf16(node, range))
         .map_or(0, |selection| selection.chars().count());
     let remaining = CALLSIGN_MAX_CHARS.saturating_sub(draft_chars.saturating_sub(replaced_chars));
-    if text.chars().count() <= remaining && text.chars().all(allowed) {
+    if text.chars().count() <= remaining && text.chars().all(callsign_character) {
         return false;
     }
     let filtered: String = text
         .chars()
-        .filter(|&ch| allowed(ch))
+        .filter(|&ch| callsign_character(ch))
         .take(remaining)
         .collect();
     if filtered.is_empty() {
@@ -249,4 +311,8 @@ fn bound_commit(tree: &UiTree, node: NodeId, event: &mut InputEvent) -> bool {
         *text = filtered.into();
         false
     }
+}
+
+fn callsign_character(ch: char) -> bool {
+    !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}')
 }

@@ -257,6 +257,164 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn shrunk_view_count_releases_unused_pass_states() {
+    let context = ui_gpu();
+    let mut gpu = SurfaceGpu::new(context.device(), context.adapter()).unwrap();
+    gpu.states
+        .resize_with(3, || gpu.renderer.create_pass_state());
+    gpu.prepared_targets = 1;
+    gpu.retire_unused_pass_states();
+    assert_eq!(gpu.states.len(), 1);
+    assert_eq!(gpu.prepared_targets, 1);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
+    use crate::mounted_asset::{UiBundlePatch, UiResources};
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
+    use std::sync::Arc;
+
+    let gpu = ui_gpu();
+    let window = Window {
+        resolution: WindowResolution::new(128, 128).with_scale_factor(2.0),
+        ..Default::default()
+    };
+    let extent = Extent2d::new(128, 128).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let color = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("Fret reload admission test"),
+        size: wgpu::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let image = |rgba: [u8; 4]| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba.to_vec(),
+        )
+        .unwrap()
+    };
+    let mut document = UiDocument::new(
+        crate::parse_blueprint(
+            r#"@fret(1)
+template Hud { sprite { key: "warm"; width: 48px; height: 48px; texture: "color.png" } }"#,
+        )
+        .unwrap(),
+        "Hud",
+    )
+    .unwrap();
+    document.set_image("color.png", image([255, 0, 0, 255]));
+    let resources = Arc::clone(document.resources());
+    let mut ui = Ui::default();
+    let id = ui.mount(
+        document,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    let mut renderer = Renderer::new(gpu.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let world = World::new();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        ..view(Mat4::IDENTITY)
+    });
+    let render = |renderer: &mut Renderer, index| {
+        let packet = build_render_frame_packet_for_source(
+            generation,
+            index,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        renderer
+            .render_to_view(
+                &world,
+                &RenderInput::capture(&world, packet),
+                RenderTargetView {
+                    view: &color_view,
+                    format,
+                    extent,
+                },
+            )
+            .unwrap();
+        readback(&gpu, &color, extent)
+    };
+    let warm_pixels = render(&mut renderer, 1);
+    let warm_key = ui.document(id).unwrap().draw_list().cache_key();
+    let warm_node = ui
+        .document(id)
+        .unwrap()
+        .tree()
+        .find_by_key(ui.document(id).unwrap().root(), "warm")
+        .unwrap();
+    assert!(
+        warm_pixels
+            .chunks_exact(4)
+            .any(|pixel| pixel == [255, 0, 0, 255])
+    );
+    ui.surfaces.borrow_mut().get_mut(&id).unwrap().pending_patch = Some(UiBundlePatch {
+        blueprint: crate::parse_blueprint(
+            r#"@fret(1)
+template Hud {
+    box {
+        backdrop-blur: 300px; width: 48px; height: 48px
+        sprite { key: "candidate"; width: 48px; height: 48px; texture: "color.png" }
+    }
+}"#,
+        )
+        .unwrap(),
+        resources: Arc::new(UiResources {
+            images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+            ..Default::default()
+        }),
+    });
+    let pixels = render(&mut renderer, 2);
+    let surfaces = ui.surfaces.borrow();
+    let surface = &surfaces[&id];
+    let error = surface
+        .reload_error
+        .as_deref()
+        .expect("candidate must exceed the physical blur limit");
+    assert!(
+        error.contains("BlurRadius") && error.contains("512"),
+        "{error}"
+    );
+    assert!(surface.pending_patch.is_none());
+    let document = &surface.document;
+    assert!(Arc::ptr_eq(document.resources(), &resources));
+    assert_eq!(
+        document.tree().find_by_key(document.root(), "warm"),
+        Some(warm_node)
+    );
+    assert_eq!(document.draw_list().cache_key(), warm_key);
+    assert_eq!(pixels, warm_pixels);
+    assert_eq!(surface.work.instance_upload_bytes, 0);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};

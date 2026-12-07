@@ -298,6 +298,77 @@ fn panel_at(x: f32, width: f32, depth: f32, depth_test: bool) -> UiSurfaceMode {
 }
 
 #[test]
+fn stationary_cursor_refreshes_after_screen_and_world_layout_changes() {
+    for mode in [
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+        panel(0.5, true),
+    ] {
+        let mut fixture = Fixture::new();
+        let source = r#"
+@fret(1)
+extern readonly hide_cursor: Bool
+template Hud {
+    box {
+        width: 100px
+        height: 100px
+        if (hide_cursor == true) {
+            box { width: 100px; height: 100px; pointer-filter: "stop"; cursor: "none" }
+        }
+    }
+}
+"#;
+        let mut document = UiDocument::new(parse_blueprint(source).unwrap(), "Hud").unwrap();
+        let path = document.data_mut().path("hide_cursor");
+        assert!(document.data_mut().set(path, UiValue::Bool(true)));
+        let id = fixture.mount_document(document, mode, fixture.view);
+        let cursor = |fixture: &Fixture| {
+            *fixture
+                .app
+                .world()
+                .get::<WindowCursorHint>(fixture.window_entity)
+                .unwrap()
+        };
+        fixture.send([moved(CENTER)], false);
+        assert_eq!(cursor(&fixture), WindowCursorHint::Hide, "{mode:?}");
+
+        let target = RenderTarget::Window(fixture.window.id);
+        let stamp = fixture.presentation;
+        let view = fixture.view;
+        for (hide, expected) in [
+            (false, WindowCursorHint::Inherit),
+            (true, WindowCursorHint::Hide),
+        ] {
+            {
+                let ui = fixture.app.world_mut().unwrap().non_send_mut::<Ui>();
+                let mut surfaces = ui.surfaces.borrow_mut();
+                let surface = surfaces.get_mut(&id).unwrap();
+                let presented = surface.world_presentation(target, view, stamp).copied();
+                let metrics = ViewportMetrics::new([100.0, 100.0]);
+                assert!(surface.document.data_mut().set(path, UiValue::Bool(hide)));
+                if let Some((render_surface, _)) = mode.world_surface() {
+                    surface
+                        .document
+                        .prepare_surface(metrics, render_surface, 0.0)
+                        .unwrap();
+                    let updated = WorldUiPresentation {
+                        layout_revision: surface.document.layout_revision(),
+                        ..presented.unwrap()
+                    };
+                    surface.clear_world_target_views(target);
+                    surface.publish_world_view(target, stamp, updated, None);
+                } else {
+                    surface.document.prepare(metrics, 1.0, 0.0).unwrap();
+                }
+            }
+            fixture.tick(16);
+            assert_eq!(cursor(&fixture), expected, "{mode:?}");
+        }
+    }
+}
+
+#[test]
 fn screen_then_nearest_presented_world_panel_claim_the_edge_in_both_schedules() {
     let mut fixture = Fixture::new();
     let near = fixture.mount("near", panel(0.8, true), fixture.view);
