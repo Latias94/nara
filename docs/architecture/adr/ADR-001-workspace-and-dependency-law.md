@@ -21,13 +21,15 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `67a3b7a0eb0f47df4bad62a210c814cd2853d947` from `https://github.com/Latias94/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
-crates own game services. `nara_render_data` owns GPU- and window-free rendering authoring
+crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
+schemas, and spatial propagation. `nara_content` owns localization and typed game tables, and
+`nara_save` owns checkpoint storage. `nara_scene` re-exports their APIs. `nara_render_data` owns GPU- and window-free rendering authoring
 components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
 share exact component identities without linking `wgpu` or `winit`; `headless` excludes it. The
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
 `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 27 member crates under `crates/`.
+The root facade exposes `DefaultPlugins` and `prelude` alongside 29 member crates under `crates/`.
 The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
@@ -47,9 +49,9 @@ authoring codecs and watchers, and the development channel outside all five ship
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-2d` and `nav-3d`
 let `2d` and `3d` games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link
-the Recast 3D and Spade CDT 2D bakers. Save storage is independent of cooked scene loading. The full profiles enable `save` on
-every target and provide `IndexedDbSaveBackend` on `wasm32-unknown-unknown`, where
-`nara_scene/web-save` links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
+the Recast 3D and Spade CDT 2D bakers. `nara_save` is independent of cooked scene loading. The full
+profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
+`wasm32-unknown-unknown`, where `nara_scene/web-save` forwards to `nara_save/web-save` and links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
 avoid `zstd-sys`.
 
 Build stock shaders with WESL in `nara_render_core` and ship validated WGSL. Cook and development

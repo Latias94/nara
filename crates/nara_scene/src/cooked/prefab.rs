@@ -115,7 +115,7 @@ impl MountBindings {
             if bindings.animation_fallback {
                 if !rows
                     .animation_targets
-                    .players
+                    .players()
                     .get(&entity)
                     .is_some_and(|order| {
                         order.len() < AnimationTargetBindings::MAX_SCOPES_PER_PLAYER
@@ -168,7 +168,7 @@ impl PrefabPreparation<'_> {
         original: &AnimationTargetBindings,
     ) -> AnimationTargetBindings {
         let mut scopes: Vec<_> = original
-            .scopes
+            .scopes()
             .iter()
             .map(|scope| {
                 scope
@@ -182,7 +182,7 @@ impl PrefabPreparation<'_> {
             scopes.push(BTreeMap::from([(remap.root, remap.root)]));
         }
         let players = original
-            .players
+            .players()
             .iter()
             .map(|(template, order)| {
                 let mut order = order.clone();
@@ -192,7 +192,8 @@ impl PrefabPreparation<'_> {
                 (remap.ids[template], order)
             })
             .collect();
-        AnimationTargetBindings { scopes, players }
+        AnimationTargetBindings::from_parts(scopes, players)
+            .expect("remapped bindings preserve validated scope indices")
     }
 }
 
@@ -282,7 +283,7 @@ impl<'a> CookedPrefab<'a> {
         }
         if !rows
             .animation_targets
-            .scopes
+            .scopes()
             .iter()
             .flat_map(BTreeMap::values)
             .all(|&target| rows.contains_entity(target))
@@ -439,7 +440,8 @@ impl<'a> CookedPrefab<'a> {
                 players.insert(target, order);
             }
         }
-        AnimationTargetBindings { scopes, players }
+        AnimationTargetBindings::from_parts(scopes, players)
+            .expect("remapped bindings preserve validated scope indices")
     }
 
     #[cfg(feature = "runtime")]

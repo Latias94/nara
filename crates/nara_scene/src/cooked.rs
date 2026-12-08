@@ -294,7 +294,7 @@ impl PreparedScene<'_> {
         }
         expected.extend(
             self.animation_targets
-                .players
+                .players()
                 .keys()
                 .map(|&owner| (owner, std::any::TypeId::of::<AnimationTargetScope>())),
         );
@@ -433,7 +433,7 @@ impl PreparedScene<'_> {
                 self.entities
                     .iter()
                     .zip(&spawned)
-                    .filter(|(row, _)| self.animation_targets.players.contains_key(&row.id))
+                    .filter(|(row, _)| self.animation_targets.players().contains_key(&row.id))
                     .map(|(row, &entity)| {
                         (
                             entity,
@@ -486,7 +486,7 @@ impl<'a> PreparedSceneRow<'a> {
         &self,
     ) -> impl Iterator<Item = (&'static str, AssetProductRef, nara_asset::NpakEntryKind)> + use<>
     {
-        crate::components::links3d::Links3d {
+        nara_scene_data::links3d::Links3d {
             skybox: self.get(),
             environment: self.get(),
             probe: self.get(),
@@ -629,4 +629,42 @@ pub enum CookedSceneError {
     },
     #[error("NPRF derives duplicate entity UUID {0}")]
     PrefabUuidCollision(EntityUuid),
+}
+
+#[cfg(all(test, feature = "cook"))]
+#[path = "../tests/support/camera.rs"]
+mod camera_fixture;
+
+#[cfg(all(test, feature = "cook"))]
+#[test]
+fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
+    use bevy_ecs::world::World;
+    use nara_reflect::ComponentSchemaCatalog;
+
+    use crate::{
+        authoring::SceneDocument, components::Camera2dSource, cook::cook_flattened_scene,
+        spatial::Transform2d,
+    };
+
+    use camera_fixture::SCENE;
+
+    let document = SceneDocument::parse(SCENE).unwrap();
+    let schemas = ComponentSchemaCatalog::from_components([]).unwrap();
+    let output = cook_flattened_scene(&document, &schemas).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let scene = CookedScene::parse(&output.bytes).unwrap();
+    let mut world = World::new();
+    let cameras = scene.prepare(&registry).unwrap().spawn(&mut world, |_| ());
+    for row in &document.entities {
+        let entity = cameras[&row.id];
+        assert_eq!(
+            world.get::<Camera2dSource>(entity).copied(),
+            row.typed().unwrap()
+        );
+        assert_eq!(
+            world.get::<Transform2d>(entity),
+            Some(&Transform2d::IDENTITY)
+        );
+    }
 }

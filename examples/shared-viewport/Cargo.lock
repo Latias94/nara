@@ -2979,6 +2979,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_content"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_reflect",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_core"
 version = "0.1.0"
 dependencies = [
@@ -3108,6 +3121,21 @@ version = "0.1.0"
 dependencies = [
  "bevy_ecs",
  "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_content",
+ "nara_core",
+ "nara_reflect",
+ "nara_scene_data",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "nara_scene_data"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
  "nara_app",
  "nara_asset",
  "nara_core",

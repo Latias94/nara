@@ -2308,6 +2308,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_content"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "blake3",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_reflect",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_core"
 version = "0.1.0"
 dependencies = [
@@ -2524,6 +2539,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_save"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "blake3",
+ "nara_app",
+ "nara_core",
+ "nara_reflect",
+ "send_wrapper",
+ "thiserror 2.0.21",
+ "web-sys",
+]
+
+[[package]]
 name = "nara_scene"
 version = "0.1.0"
 dependencies = [
@@ -2531,15 +2560,31 @@ dependencies = [
  "blake3",
  "nara_app",
  "nara_asset",
+ "nara_content",
  "nara_core",
  "nara_reflect",
+ "nara_save",
+ "nara_scene_data",
  "ron",
- "send_wrapper",
  "serde",
  "spade",
  "thiserror 2.0.21",
  "uuid",
- "web-sys",
+]
+
+[[package]]
+name = "nara_scene_data"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_reflect",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

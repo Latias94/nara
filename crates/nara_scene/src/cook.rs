@@ -12,6 +12,9 @@ use nara_reflect::{
     ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
     ComponentValueRef, PostcardReference, Schema,
 };
+use nara_scene_data::authoring::prefab::{
+    TemplateEntityBinding, TemplateMountBindings, expand_template,
+};
 use thiserror::Error;
 
 use crate::{
@@ -19,10 +22,7 @@ use crate::{
     animation::AnimationTargetBindings,
     authoring::{
         SceneDocument, SceneDocumentError, TilemapSource, builtin_component_schemas,
-        prefab::{
-            ExpandedScene, PrefabError, TemplateEntityBinding, TemplateMountBindings,
-            expand_prefabs, expand_template,
-        },
+        prefab::{ExpandedScene, PrefabError, expand_prefabs},
     },
     components::{
         Camera3dSource, Collider3dSource, Fog3dSource, ModelScene3dSource, Projection3dSource,
@@ -238,13 +238,7 @@ fn encode_flattened(
         name_column.push(index, &name)?;
         if let Some((prefab, column)) = prefab.zip(binding_column.as_mut()) {
             let mut fields = Vec::new();
-            for (component, paths) in prefab
-                .mount_bindings
-                .fields
-                .get(&entity.id)
-                .into_iter()
-                .flatten()
-            {
+            for (component, paths) in prefab.mount_bindings.entity_fields(entity.id) {
                 for (path, binding) in paths {
                     let authored = match binding {
                         TemplateEntityBinding::MountFallback(authored) => authored,
@@ -263,7 +257,7 @@ fn encode_flattened(
                     });
                 }
             }
-            let animation_fallback = prefab.mount_bindings.animation.contains(&entity.id);
+            let animation_fallback = prefab.mount_bindings.has_animation_fallback(entity.id);
             if !fields.is_empty() || animation_fallback {
                 let bindings = PrefabRootBindings {
                     fields,
@@ -491,10 +485,10 @@ fn encode_animation_targets(
     // Order shared maps by their first use, independent of expansion or snapshot merge order.
     let mut indices = BTreeMap::new();
     let mut scopes = Vec::new();
-    for &index in targets.players.values().flatten() {
+    for &index in targets.players().values().flatten() {
         if let Entry::Vacant(entry) = indices.entry(index) {
             entry.insert(length(scopes.len(), "animation scopes")?);
-            scopes.push(&targets.scopes[index as usize]);
+            scopes.push(&targets.scopes()[index as usize]);
         }
     }
     bytes.extend_from_slice(&length(scopes.len(), "animation scopes")?.to_le_bytes());
@@ -506,9 +500,9 @@ fn encode_animation_targets(
         }
     }
     bytes.extend_from_slice(
-        &length(targets.players.len(), "animation target owners")?.to_le_bytes(),
+        &length(targets.players().len(), "animation target owners")?.to_le_bytes(),
     );
-    for (owner, order) in &targets.players {
+    for (owner, order) in targets.players() {
         bytes.extend_from_slice(owner.as_uuid().as_bytes());
         bytes.extend_from_slice(&length(order.len(), "animation lookup scopes")?.to_le_bytes());
         for index in order {

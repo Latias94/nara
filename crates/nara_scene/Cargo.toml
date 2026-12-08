@@ -10,8 +10,11 @@ bevy_ecs.workspace = true
 blake3 = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true }
+nara_content = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_reflect = { workspace = true, optional = true }
+nara_save = { workspace = true, optional = true }
+nara_scene_data.workspace = true
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 spade = { workspace = true, optional = true }
@@ -24,38 +27,15 @@ serde_json.workspace = true
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile = "3.27"
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-send_wrapper = { version = "0.6", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
-    "BroadcastChannel",
-    "Crypto",
-    "DomException",
-    "Event",
-    "EventTarget",
-    "IdbDatabase",
-    "IdbFactory",
-    "IdbObjectStore",
-    "IdbOpenDbRequest",
-    "IdbRequest",
-    "IdbTransaction",
-    "IdbTransactionMode",
-    "MessageEvent",
-    "Navigator",
-    "Storage",
-    "StorageManager",
-    "Window",
-    "console",
-] }
-
 [features]
-authoring = ["dep:nara_asset", "dep:nara_reflect", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid", "uuid/v5"]
-cooked = ["dep:blake3", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror", "dep:uuid", "uuid/v5"]
-cook = ["authoring", "cooked", "nara_asset/authoring", "dep:spade"]
-runtime = ["cooked", "nara_asset/runtime", "nara_asset/cooked"]
-serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
-postcard = ["runtime", "dep:serde", "nara_core/serde"]
-save = ["dep:blake3", "dep:nara_reflect", "nara_app/tasks", "nara_reflect/postcard", "dep:thiserror"]
-web-save = ["save", "dep:send_wrapper", "dep:web-sys"]
+authoring = ["nara_content/authoring", "nara_scene_data/authoring", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid", "uuid/v5"]
+cooked = ["nara_content/cooked", "nara_scene_data/cooked", "dep:blake3", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror", "dep:uuid", "uuid/v5"]
+cook = ["nara_content/cook", "nara_scene_data/cook", "authoring", "cooked", "nara_asset/authoring", "dep:spade"]
+runtime = ["nara_content/runtime", "nara_scene_data/runtime", "cooked", "nara_asset/runtime", "nara_asset/cooked"]
+serde = ["nara_scene_data/serde", "runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
+postcard = ["nara_scene_data/postcard", "runtime", "dep:serde", "nara_core/serde"]
+save = ["dep:nara_save"]
+web-save = ["save", "nara_save/web-save"]
 
 [[example]]
 name = "cooked_scene_benchmark"

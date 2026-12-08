@@ -4,6 +4,9 @@ mod blend_space;
 #[cfg(feature = "cooked")]
 mod cooked;
 mod definition;
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../../tests/support/animation_graph.rs"]
+mod fixtures;
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(feature = "runtime")]
@@ -14,8 +17,6 @@ mod pose;
 mod root_motion;
 #[cfg(feature = "authoring")]
 mod source;
-#[cfg(all(test, feature = "runtime"))]
-mod tests;
 
 #[cfg(feature = "runtime")]
 use std::time::Duration;
