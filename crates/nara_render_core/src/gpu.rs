@@ -62,8 +62,9 @@ pub use frame_buffer::FrameRingBuffer;
 pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
 pub use output::WgpuImageOutput;
 pub use pass::{
-    GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
-    RenderViewPass, View3dMetadata, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
+    RenderPassRegistry, RenderPresentationHook, RenderViewPass, View3dMetadata, ViewTemporalCamera,
+    ViewTemporalContext, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{

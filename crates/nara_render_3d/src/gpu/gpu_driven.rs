@@ -371,7 +371,10 @@ impl GpuDriven {
             entry.history.previous = None;
             entry.pyramid = Some(Pyramid::new(context, hiz, extent));
         }
-        let previous_clip = entry.history.previous_clip(key);
+        let previous_clip = context
+            .view_3d_metadata(view.id)
+            .filter(|metadata| metadata.temporal.history_reset)
+            .map_or_else(|| entry.history.previous_clip(key), |_| None);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         self.scratch
             .fill(context, (batches, scene, slots), (&mut self.pool, vertices))?;

@@ -901,6 +901,7 @@ impl Renderer {
                         if let Some(prior) = prior_metadata {
                             self.resources.view_3d_metadata = prior;
                         }
+                        self.resources.discard_view_history(frame.packet().views());
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]
                         {

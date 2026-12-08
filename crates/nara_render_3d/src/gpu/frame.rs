@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync:
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
-use nara_core::Mat4;
+use nara_core::{Mat4, Vec3};
 use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
@@ -20,7 +20,7 @@ use super::{
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     reflections::{Probe, ProbeBinding},
-    scene::{Background, Scene},
+    scene::{Background, Scene, rebase_projection},
     shadows::{self, CASCADE_COUNT},
 };
 
@@ -206,6 +206,8 @@ struct LightBindings {
     atlas: Option<(AtlasLayout, Range<usize>)>,
 }
 
+pub(super) const SHADOW_UNIFORM_SIZE: u64 = size_of::<[[f32; 4]; 5]>() as u64;
+
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
     pub(super) offset: u32,
@@ -216,16 +218,15 @@ impl ShadowCamera {
     fn append(
         bytes: &mut Vec<u8>,
         matrix: Mat4,
+        origin: Vec3,
         alignment: usize,
         invalid_frustum: &'static str,
     ) -> Result<Self, WgpuRenderError> {
         let frustum = Frustum::from_clip_matrix(matrix)
             .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
-        let binding = append(
-            bytes,
-            bytemuck::bytes_of(&matrix.to_cols_array_2d()),
-            alignment,
-        )?;
+        let [x, y, z, w] = rebase_projection(matrix, origin).to_cols_array_2d();
+        let uniform = [x, y, z, w, origin.extend(0.0).to_array()];
+        let binding = append(bytes, bytemuck::bytes_of(&uniform), alignment)?;
         let offset = u32::try_from(binding.offset)
             .map_err(|_| WgpuRenderError::Capacity("3D shadow camera offset"))?;
         Ok(Self {
@@ -292,7 +293,10 @@ impl FrameData {
             let lights = scene.lighting(batches.layers);
             let local_lights = &lights.data[lights.directional_count..];
             let local_shadows = batches.local_shadows(scene, view.id, max_dimension);
+            let settings = scene.views.get(&view.id);
+            let origin = camera.relative_origin(settings);
             let key = (
+                origin.to_array().map(f32::to_bits),
                 batches.layers,
                 local_shadows.map(|_| shared_atlas.unwrap_or(view.id)),
             );
@@ -301,7 +305,7 @@ impl FrameData {
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(append_lighting(
                     bytes,
                     &limits,
-                    lights,
+                    (lights, origin),
                     local_shadows,
                     empty_tiles,
                     &mut shadow_views,
@@ -309,6 +313,29 @@ impl FrameData {
             };
             let mut data = scene.view_data(view, camera);
             data.set_scene_color_viewport(view.viewport, extent);
+            let clip = camera.relative_clip(origin);
+            data.world_to_clip = clip.to_cols_array_2d();
+            data.clip_to_world = clip.inverse().to_cols_array_2d();
+            // Preserve true world-space `data.eye` for custom materials reading `view.eye.xyz`;
+            // stock PBR computes view vector directly from `-input.relative` in camera-relative space.
+            data.set_relative_fog(origin);
+            let temporal = camera.prepare_temporal(context, view, extent, settings);
+            data.prev_world_to_clip = if temporal.history_reset {
+                clip
+            } else {
+                let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
+                let prev = temporal.prev_relative_world_to_clip;
+                let translation = prev.as_dmat4() * delta.extend(1.0);
+                Mat4::from_cols(prev.x_axis, prev.y_axis, prev.z_axis, translation.as_vec4())
+            }
+            .to_cols_array_2d();
+            data.temporal = [
+                temporal.time_seconds,
+                temporal.delta_seconds,
+                temporal.frame_index as f32,
+                u32::from(temporal.history_reset) as f32,
+            ];
+            data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
             let probes = environments.probes(scene);
             let has_lights = !local_lights.is_empty();
@@ -345,6 +372,7 @@ impl FrameData {
                     shadow_views.push(ShadowCamera::append(
                         bytes,
                         matrix,
+                        origin,
                         uniform_alignment,
                         "3D shadow cascade requires a valid light frustum",
                     )?);
@@ -410,7 +438,7 @@ impl FrameData {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &buffer,
                             offset: 0,
-                            size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                            size: wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
                         }),
                     }],
                 })
@@ -574,22 +602,22 @@ impl FrameData {
 fn append_lighting(
     bytes: &mut Vec<u8>,
     limits: &wgpu::Limits,
-    lights: &ViewLights,
+    (lights, origin): (&ViewLights, Vec3),
     plan: Option<&LocalShadows>,
     empty_tiles: Binding,
     shadow_views: &mut Vec<ShadowCamera>,
 ) -> Result<LightBindings, WgpuRenderError> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(lights.data.len())
+        .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
+    data.extend(lights.data.iter().map(|light| light.relative_to(origin)));
     let Some(plan) = plan else {
         return Ok(LightBindings {
-            data: append_storage(bytes, nonempty(&lights.data, &LightData::zeroed()), limits)?,
+            data: append_storage(bytes, nonempty(&data, &LightData::zeroed()), limits)?,
             tiles: empty_tiles,
             atlas: None,
         });
     };
-    let mut data = Vec::new();
-    data.try_reserve_exact(lights.data.len())
-        .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
-    data.extend_from_slice(&lights.data);
     for &(index, base) in &plan.light_tiles {
         data[index].shadow_base = base;
     }
@@ -600,10 +628,14 @@ fn append_lighting(
         .map_err(|_| WgpuRenderError::Capacity("3D local shadow cameras"))?;
     let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
     for (index, &matrix) in plan.matrices.iter().enumerate() {
-        tiles[index] = TileData::new(matrix, plan.layout.tile(index as u32));
+        tiles[index] = TileData::new(
+            rebase_projection(matrix, origin),
+            plan.layout.tile(index as u32),
+        );
         shadow_views.push(ShadowCamera::append(
             bytes,
             matrix,
+            origin,
             limits.min_uniform_buffer_offset_alignment as usize,
             "3D local shadow requires a valid light frustum",
         )?);

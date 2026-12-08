@@ -88,6 +88,14 @@ impl ViewFog {
         }
     }
 
+    pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
+        self.profile[0] -= origin.y;
+        for (coordinate, offset) in self.near_center.iter_mut().zip(origin.to_array()) {
+            *coordinate -= offset;
+        }
+        self
+    }
+
     pub(super) fn with_exposure(mut self, stops: f32) -> Self {
         self.near_center[3] = if stops.is_finite() {
             stops.clamp(-32.0, 32.0).exp2()

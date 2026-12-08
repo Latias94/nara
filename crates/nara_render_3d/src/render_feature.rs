@@ -131,6 +131,8 @@ pub struct RenderFeature3dView<'a> {
     pub fog_uniform: [[f32; 4]; 5],
     pub eye: Vec4,
     pub forward: Vec3,
+    // --- Wave 10B-1: Temporal ---
+    pub temporal: nara_render_core::gpu::ViewTemporalContext,
 }
 
 /// GPU services available before beginning the active raster pass.
@@ -140,6 +142,18 @@ pub struct RenderFeature3dPrepare<'a, 'frame> {
 }
 
 impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
+    /// Acquires a ping-pong history texture for this feature's view.
+    pub fn acquire_persistent_texture(
+        &mut self,
+        view: nara_render_core::RenderViewId,
+        slot: &'static str,
+        descriptor: PooledTextureDescriptor,
+        reset_history: bool,
+    ) -> Result<nara_render_core::gpu::PersistentTexturePair<'_>, WgpuRenderError> {
+        self.context
+            .acquire_persistent_texture(view, slot, descriptor, reset_history)
+    }
+
     /// Borrows the pooled transient declared by this feature for its current color stage.
     /// The view handle identifies its physical allocation across submissions.
     pub fn scratch_texture(&self) -> Option<&'a wgpu::TextureView> {

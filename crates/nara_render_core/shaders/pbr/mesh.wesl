@@ -13,7 +13,7 @@ import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
     MaterialGradients, material_gradients, material_surface,
 };
-@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light};
+@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(CUSTOM_MATERIAL) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
@@ -28,18 +28,18 @@ import package::pbr::vertex::{Varyings, mesh_varyings};
 
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz);
 }
 
 @if(!CUSTOM_MATERIAL)
 @vertex
 fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32) -> Varyings {
-    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip);
+    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip, view.camera_world_origin.xyz);
 }
 
 @vertex
 fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz);
 }
 
 @if(PBR_LIT)
@@ -79,7 +79,7 @@ fn shade(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g:
         return clamp(surface.world_normal * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));
     }
 
-    let v = unit(select(-view.forward.xyz, view.eye.xyz - input.world, view.eye.w != 0.0), surface.world_normal);
+    let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
         shaded = shade_lit(input, stock, surface, g, front, v, surface_visibility(input.position.xy, opaque_depth));
@@ -87,10 +87,10 @@ fn shade(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g:
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
     @if(CUSTOM_MATERIAL) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
     @if(CUSTOM_MATERIAL) shaded = lighting_custom(LightingCustomInput(
-        input.world, surface.world_normal, v, input.uv0, input.uv1, surface.base_color.rgb,
+        input.world, surface.world_normal, v, input.uv.xy, input.uv.zw, surface.base_color.rgb,
         surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
     ));
-    return apply_fog(shaded, input.world);
+    return apply_fog(shaded, input.relative);
 }
 
 @if(PBR_LIT)
@@ -140,7 +140,7 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
         ks = clamp(f0 * brdf.x + brdf.y, vec3f(0.0), vec3f(1.0));
     }
     if has_diffuse {
-        let irradiance = diffuse_gi(draw, input.uv0, input.uv1, input.world, n);
+        let irradiance = diffuse_gi(draw, input.uv.xy, input.uv.zw, input.world, n);
         indirect += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * visibility);
     }
     indirect += specular_light;
@@ -159,16 +159,16 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
-        let l = toward_light(light, input.world);
+        let l = toward_light_relative(light, input.relative);
         if l.w == 0.0 {
             continue;
         }
         var visibility = 1.0;
         if receives_shadows {
             if view.counts.z == index + 1u {
-                visibility = directional_shadow(input.world, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
+                visibility = directional_shadow(input.relative, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
             } else if light.shadow_base != 0u {
-                visibility = local_shadow(light, input.world, geometric, l.xyz, rotation, g);
+                visibility = local_shadow(light, input.relative, geometric, l.xyz, rotation, g);
             }
         }
         let radiance = light.radiance * (l.w * visibility);

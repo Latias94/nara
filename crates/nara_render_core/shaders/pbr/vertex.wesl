@@ -11,20 +11,23 @@ struct Varyings {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
-    @location(3) uv0: vec2<f32>,
-    @location(4) uv1: vec2<f32>,
-    @location(5) color: vec4<f32>,
-    @location(6) @interpolate(flat) draw_index: u32,
+    @location(3) uv: vec4<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) @interpolate(flat) draw_index: u32,
+    @location(6) relative: vec3f,
 };
 
-fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f) -> Varyings {
+fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f) -> Varyings {
     let draw = draws[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph);
     let pose = skin(vertex, draw);
     let local = pose * vec4(vertex.position, 1.0);
     let rows = draw.world_from_local_rows;
     let world_from_local = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
-    let world = world_from_local * vec4(local.xyz, 1.0);
+    // Rebase the translation before adding local vertices, preserving small triangles at large origins.
+    let translation = world_from_local[3].xyz - origin;
+    let relative = (world_from_local * vec4(local.xyz, 0.0)).xyz + translation;
+    let world = relative + origin;
     let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
     // Cofactors follow the deformed triangle winding. Compensate for the pipeline's
     // front-face flip when the draw shares one reflected pose, then orient per fragment.
@@ -41,10 +44,11 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let local_tangent = unit((pose * vec4f(vertex.tangent.xyz, 0.0)).xyz, vec3f(0.0));
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, unit(local_normal, vec3f(0.0)), vec4f(local_tangent, vertex.tangent.w * skin_sign),
-        world.xyz, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
+        world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
     ));
+    let displaced_relative = relative + (displaced.world_position - world);
     return Varyings(
-        projection * vec4f(displaced.world_position, 1.0), displaced.world_position, displaced.world_normal,
-        displaced.world_tangent, vertex.uv0, vertex.uv1, vertex.color, draw_index,
+        projection * vec4f(displaced_relative, 1.0), displaced.world_position, displaced.world_normal,
+        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative,
     );
 }

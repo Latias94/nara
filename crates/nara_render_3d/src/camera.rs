@@ -190,6 +190,25 @@ impl CameraShading3d {
     }
 }
 
+/// Requests a temporal reset on the next submitted frame for the camera entity.
+/// Insert a fresh value on an entity to request another cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
+pub struct CameraCut3d(u64);
+
+impl Default for CameraCut3d {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_CUT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_CUT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl CameraCut3d {
+    pub(crate) const fn revision(self) -> u64 {
+        self.0
+    }
+}
+
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
 #[require(Transform3d, CameraIdentity)]
@@ -215,6 +234,8 @@ pub struct Camera3d {
     pub order: i32,
     /// Exposure compensation in EV stops. A value of `1.0` doubles scene-linear brightness.
     pub exposure: f32,
+    /// Most recent explicit cut requested through [`Self::reset_history`].
+    pub history_cut: Option<CameraCut3d>,
 }
 
 impl Default for Camera3d {
@@ -232,11 +253,17 @@ impl Default for Camera3d {
             shading: CameraShading3d::default(),
             order: 0,
             exposure: 0.0,
+            history_cut: None,
         }
     }
 }
 
 impl Camera3d {
+    /// Invalidates temporal history when this camera next submits a frame.
+    pub fn reset_history(&mut self) {
+        self.history_cut = Some(CameraCut3d::default());
+    }
+
     #[must_use]
     pub const fn with_normalized_viewport(mut self, viewport: NormalizedViewport) -> Self {
         self.normalized_viewport = Some(viewport);

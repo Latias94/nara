@@ -262,6 +262,7 @@ fn declare_views(
             depth: None,
             last,
             has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
+            final_color_reads: Vec::new(),
         };
         if let Some(pass) = passes.view_renderer(view.dimension()) {
             pass.plan(&mut view_graph, view)?;
@@ -279,6 +280,9 @@ fn declare_views(
         for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
             let scratch = pass.scratch_textures(world, packet, extent, scene_format);
             view_graph.overlay(overlay, id, &scratch);
+        }
+        for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
+            view_graph.add_pass(id, step, &[view_graph.color], &[]);
         }
         color = view_graph.color;
         last = view_graph.last;
@@ -466,6 +470,7 @@ pub struct ViewGraph<'a> {
     depth: Option<ResourceId>,
     last: Option<PassIndex>,
     has_overlays: bool,
+    final_color_reads: Vec<(PassId, u8)>,
 }
 
 impl ViewGraph<'_> {
@@ -562,6 +567,11 @@ impl ViewGraph<'_> {
 
     pub fn next_version(&mut self, resource: ResourceId) -> ResourceId {
         self.graph.next_version(resource)
+    }
+
+    /// Schedules a view step that reads the completed scene color after the view's overlays.
+    pub fn read_final_color(&mut self, id: PassId, step: u8) {
+        self.final_color_reads.push((id, step));
     }
 
     /// A view records its steps in declaration order within the destination's graph.

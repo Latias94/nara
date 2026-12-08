@@ -30,6 +30,15 @@ impl LightData {
     const POINT: u32 = 1;
     const SPOT: u32 = 2;
 
+    pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
+        if self.kind != Self::DIRECTIONAL {
+            let position = Vec4::from_array(self.position_range);
+            let offset = position.truncate().as_dvec3() - origin.as_dvec3();
+            self.position_range = offset.as_vec3().extend(position.w).to_array();
+        }
+        self
+    }
+
     pub(super) fn sphere(&self) -> (Vec3, f32) {
         let sphere = Vec4::from_array(self.position_range);
         let position = sphere.truncate();

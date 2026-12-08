@@ -13,7 +13,10 @@ use crate::{
     },
 };
 
-use super::{GpuFrameResources, create_sampled_texture};
+use super::{
+    GpuFrameResources, PersistentTextureKey, PersistentTexturePair, ViewTemporalCamera,
+    ViewTemporalContext, create_sampled_texture, resources::TemporalSample,
+};
 
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
@@ -185,6 +188,54 @@ impl<'a> RenderPassContext<'a> {
     /// Returns the current world view while executing a view renderer or its overlays.
     pub fn active_view(&self) -> Option<&ExtractedView> {
         self.active_view.as_ref()
+    }
+
+    /// Acquires this view's last submitted history and its writable destination.
+    pub fn acquire_persistent_texture(
+        &mut self,
+        view: RenderViewId,
+        slot: &'static str,
+        descriptor: super::super::PooledTextureDescriptor,
+        reset_history: bool,
+    ) -> Result<PersistentTexturePair<'_>, WgpuRenderError> {
+        self.resources.acquire_persistent_texture(
+            self.gpu,
+            self.work,
+            PersistentTextureKey { view, slot },
+            descriptor,
+            reset_history,
+        )
+    }
+
+    /// Stages camera state that becomes visible to the next frame at submission.
+    /// `cut` is a camera-owned revision that changes when an explicit cut is requested.
+    pub fn prepare_view_temporal(
+        &mut self,
+        view: RenderViewId,
+        camera: ViewTemporalCamera,
+        cut: Option<u64>,
+    ) -> ViewTemporalContext {
+        let clock = self.frame.captured_time().map(|time| time.virtual_time());
+        self.resources.prepare_temporal(
+            view,
+            TemporalSample {
+                source: self.frame.source_generation(),
+                camera,
+                cut,
+                time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),
+                delta_seconds: clock.map_or(0.0, |time| time.delta_seconds().max(0.0)),
+                has_clock: clock.is_some(),
+            },
+        )
+    }
+
+    /// Publishes the GPU multiplier for this view's HDR composite.
+    pub fn publish_view_exposure(&mut self, view: RenderViewId, exposure: wgpu::TextureView) {
+        self.resources.view_exposure.insert(view, exposure);
+    }
+
+    pub(in crate::gpu) fn view_exposure(&self, view: RenderViewId) -> Option<&wgpu::TextureView> {
+        self.resources.view_exposure.get(&view)
     }
 
     /// Publishes or replaces the metadata for this view in the current submission.
@@ -430,6 +481,15 @@ mod tests {
             fog_color: Vec3::ZERO,
             fog_params: Vec4::ZERO,
             fog_mode: 0,
+            temporal: ViewTemporalContext {
+                prev_world_to_clip: Mat4::IDENTITY,
+                prev_relative_world_to_clip: Mat4::IDENTITY,
+                prev_origin: Vec3::X,
+                time_seconds: 0.0,
+                delta_seconds: 0.0,
+                frame_index: 0,
+                history_reset: true,
+            },
         };
         let other = View3dMetadata {
             camera_position: Vec3::Y,
