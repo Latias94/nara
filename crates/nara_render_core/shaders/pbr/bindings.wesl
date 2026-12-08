@@ -29,6 +29,10 @@ struct ViewData {
     prev_world_to_clip: mat4x4<f32>,
     temporal: vec4<f32>,
     camera_world_origin: vec4<f32>,
+    // --- Wave 10B-2: WorldWind3d & Cloud Shadow ---
+    wind_params: vec4<f32>,
+    wind_motion: vec4<f32>,
+    cloud_shadow_bounds: vec4<f32>,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.
@@ -68,6 +72,7 @@ struct DrawData {
     lightmap_uv_rect: vec4f,
     // Array slice, UV selection and flags, intensity bits, reserved.
     lightmap_meta: vec4u,
+    custom: vec4<f32>,
 };
 
 struct UvRows {
@@ -124,6 +129,8 @@ struct ShadowView {
 @group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
 @if(PBR_LIT)
 @group(0) @binding(13) var<storage, read> cluster_words: array<u32>;
+@if(PBR_FULL)
+@group(0) @binding(17) var cloud_shadow_map: texture_2d<f32>;
 
 @group(1) @binding(0) var<storage, read> draws: array<DrawData>;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;

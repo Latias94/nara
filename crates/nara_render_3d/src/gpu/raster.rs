@@ -4,7 +4,8 @@ use nara_render_core::{
 };
 
 use crate::{
-    CameraShading3d, MsaaSamples, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    CameraShading3d, MaterialLayoutTier, MsaaSamples, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dView,
 };
 
 use super::{
@@ -64,6 +65,7 @@ impl DeviceData {
             let mut gpu = RenderFeature3dPrepare {
                 context,
                 scratch: None,
+                shared: view.shared,
             };
             for feature in features
                 .iter_mut()
@@ -234,6 +236,7 @@ impl DeviceData {
         let mut sky = None;
         let mut bindings = ColorBindings {
             mesh: None,
+            lean: None,
             unlit: None,
         };
         if (!wireframe && record.batches.has_pbr)
@@ -246,7 +249,27 @@ impl DeviceData {
                 .ibl
                 .bindings(context, record.background.and_then(Background::ibl_source))?;
             if !wireframe && record.batches.has_pbr {
-                bindings.mesh = Some(self.mesh_view(context, record, graph, &ibl, &probes)?);
+                let cloud_shadow = feature_base
+                    .shared
+                    .iter()
+                    .find(|entry| entry.0 == crate::CLOUD_SHADOW_LABEL)
+                    .map(|entry| entry.1);
+                let fallback;
+                let cloud_shadow = if let Some(view) = cloud_shadow {
+                    view
+                } else {
+                    fallback = context.white_image()?;
+                    &fallback
+                };
+                bindings.mesh = Some(self.mesh_view(
+                    context,
+                    record,
+                    graph,
+                    &ibl,
+                    (&probes, Some(cloud_shadow)),
+                )?);
+                bindings.lean =
+                    Some(self.mesh_view(context, record, graph, &ibl, (&probes, None))?);
             }
             if let Some(Background::Skybox { image, .. }) = record.background {
                 let pipeline = self.pipelines.sky(
@@ -340,7 +363,10 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
         ibl: &IblBindings,
-        probes: &super::reflections::ProbeBinding,
+        (probes, cloud_shadow): (
+            &super::reflections::ProbeBinding,
+            Option<&wgpu::TextureView>,
+        ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
@@ -377,7 +403,7 @@ impl DeviceData {
             &self.pipelines,
             record.view.id,
             maps,
-            (ibl, &ambient_visibility, lightmaps, probes),
+            (ibl, &ambient_visibility, lightmaps, probes, cloud_shadow),
         )
     }
 
@@ -512,17 +538,21 @@ impl DeviceData {
                     bound_view = None;
                 }
             }
-            if bound_view != Some(command.unlit_view) {
-                let view = if command.unlit_view {
-                    &bindings.unlit
-                } else {
+            if bound_view != Some(command.view_tier) {
+                let view = if wireframe {
                     &bindings.mesh
+                } else {
+                    match command.view_tier {
+                        MaterialLayoutTier::UnlitCustom => &bindings.unlit,
+                        MaterialLayoutTier::LeanPbr => &bindings.lean,
+                        MaterialLayoutTier::FullPbr => &bindings.mesh,
+                    }
                 };
                 let view = view.as_ref().ok_or(WgpuRenderError::InvalidTarget(
                     "missing 3D color view bindings",
                 ))?;
                 pass.set_bind_group(0, view, &[]);
-                bound_view = Some(command.unlit_view);
+                bound_view = Some(command.view_tier);
             }
             draws += command.draw_batch(&mut pass, record, batch, false);
         }
@@ -627,7 +657,14 @@ fn prepare_features(
         } else {
             None
         };
-        feature.prepare(view, &mut RenderFeature3dPrepare { context, scratch })?;
+        feature.prepare(
+            view,
+            &mut RenderFeature3dPrepare {
+                context,
+                scratch,
+                shared: view.shared,
+            },
+        )?;
     }
     Ok(())
 }
@@ -658,6 +695,7 @@ enum ColorLayer<'a> {
 
 pub(super) struct ColorBindings {
     mesh: Option<wgpu::BindGroup>,
+    lean: Option<wgpu::BindGroup>,
     unlit: Option<wgpu::BindGroup>,
 }
 

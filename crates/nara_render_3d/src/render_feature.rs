@@ -1,13 +1,54 @@
 use std::sync::Weak;
 
-use nara_core::{Aabb3d, Mat4, Vec3, Vec4};
+use nara_core::{Aabb3d, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewportRect,
     gpu::{GpuContext, PooledTextureDescriptor, RenderPassContext, WgpuRenderError},
 };
 
-use crate::Fog3d;
+use crate::{Fog3d, WorldWind3dView};
+
+pub const CLOUD_SHADOW_LABEL: &str = "world3d.cloud_shadow";
+
+/// Square world-XZ projection of a red-channel sunlight transmittance texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudShadowProjection {
+    pub origin_xz: Vec2,
+    pub inv_extent: f32,
+    pub strength: f32,
+}
+
+impl CloudShadowProjection {
+    pub(crate) fn uniform(self) -> [f32; 4] {
+        if self.origin_xz.is_finite()
+            && self.inv_extent.is_finite()
+            && self.inv_extent > 0.0
+            && self.strength.is_finite()
+        {
+            [
+                self.origin_xz.x,
+                self.origin_xz.y,
+                self.inv_extent,
+                self.strength.clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 4]
+        }
+    }
+}
+
+pub(crate) type SharedTexture<'a> = (&'static str, &'a wgpu::TextureView, Weak<()>);
+
+fn shared_texture<'a>(
+    textures: &[SharedTexture<'a>],
+    label: &'static str,
+) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
+    textures
+        .iter()
+        .find(|entry| entry.0 == label)
+        .map(|entry| (entry.1, entry.2.clone()))
+}
 
 /// An insertion point for draws that can update scene color and reverse-Z depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +162,9 @@ pub struct RenderFeature3dView<'a> {
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
+    /// Global wind field captured for this submission.
+    pub wind: WorldWind3dView<'a>,
+    pub(crate) shared: &'a [SharedTexture<'a>],
     /// Weak allocation tokens for caches holding graph texture bindings.
     pub opaque_scene_color_residency: Option<Weak<()>>,
     pub opaque_depth_residency: Option<Weak<()>>,
@@ -135,10 +179,22 @@ pub struct RenderFeature3dView<'a> {
     pub temporal: nara_render_core::gpu::ViewTemporalContext,
 }
 
+impl<'a> RenderFeature3dView<'a> {
+    /// Returns a declared shared texture and its graph allocation's residency token.
+    ///
+    /// Callers caching bind groups across frames MUST compare the returned token with their cached
+    /// token via [`Weak::ptr_eq`] in addition to checking `token.strong_count() > 0`, because a
+    /// reassigned pool slot can leave an older allocation temporarily alive while in-flight.
+    pub fn shared_texture(&self, label: &'static str) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
+        shared_texture(self.shared, label)
+    }
+}
+
 /// GPU services available before beginning the active raster pass.
 pub struct RenderFeature3dPrepare<'a, 'frame> {
     pub(crate) context: &'a mut RenderPassContext<'frame>,
     pub(crate) scratch: Option<(&'a wgpu::TextureView, Weak<()>)>,
+    pub(crate) shared: &'a [SharedTexture<'a>],
 }
 
 impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
@@ -152,6 +208,11 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
     ) -> Result<nara_render_core::gpu::PersistentTexturePair<'_>, WgpuRenderError> {
         self.context
             .acquire_persistent_texture(view, slot, descriptor, reset_history)
+    }
+
+    /// Borrows a named pooled texture during preparation.
+    pub fn shared_texture(&self, label: &'static str) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
+        shared_texture(self.shared, label)
     }
 
     /// Borrows the pooled transient declared by this feature for its current color stage.
@@ -252,6 +313,32 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// preparation before sampling it during recording.
     fn scratch_texture(&self, _view: &ExtractedView) -> Option<PooledTextureDescriptor> {
         None
+    }
+
+    /// Declares outputs written by `prepare_shared_textures`. Labels must have a single producer per view.
+    fn shared_texture_outputs(
+        &self,
+        _view: &ExtractedView,
+    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+        Vec::new()
+    }
+
+    /// Names inputs consumed during preparation or color recording. Absent producers yield `None`.
+    fn shared_texture_inputs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn cloud_shadow_projection(&self, _view: &ExtractedView) -> Option<CloudShadowProjection> {
+        None
+    }
+
+    /// Records outputs before opaque shading, after any declared upstream producers.
+    fn prepare_shared_textures(
+        &mut self,
+        _view: &RenderFeature3dView<'_>,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
     }
 
     fn participates_in_depth_prepass(&self) -> bool {

@@ -21,6 +21,9 @@ mod skin;
 mod sky;
 pub mod vfx;
 pub use vfx::{GpuParticleEmitter3d, GpuParticleSpawnShape3d};
+mod wind;
+
+pub use wind::{WorldWind3d, WorldWind3dView};
 
 mod auto_exposure;
 pub use auto_exposure::AutoExposure3d;
@@ -50,13 +53,15 @@ pub use model_scene::{
 };
 pub use nara_render_core::gpu::ViewTemporalContext;
 pub use nara_render_data::{
-    CameraShake3d, GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
+    CameraShake3d, GtaoSettings, MaterialInstanceData3d, OrbitCamera3d, RenderLayers, SpringArm3d,
+    SpringArmSweep3d,
 };
 pub use nara_scene::components::MeshColliderMode;
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
-    RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3d, RenderFeature3dCascades,
+    RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dStage, RenderFeature3dView,
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};
@@ -114,6 +119,7 @@ impl Plugin for Render3dPlugin {
                 .run_if(any_match_filter::<(With<Camera3d>, With<DayNightCycle3d>)>),
         )?;
         app.init_resource::<ShadowConfig3d>()?;
+        app.init_resource::<WorldWind3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();

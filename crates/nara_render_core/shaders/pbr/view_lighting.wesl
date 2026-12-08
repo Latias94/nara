@@ -1,5 +1,18 @@
 import package::core::math::PI;
 
+// The red channel encodes sunlight transmittance, with one representing clear sky.
+fn cloud_shadow_visibility(map: texture_2d<f32>, linear_clamp: sampler, bounds: vec4f, world_xz: vec2f) -> f32 {
+    if bounds.w <= 0.0 {
+        return 1.0;
+    }
+    let uv = (world_xz - bounds.xy) * bounds.z;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return 1.0;
+    }
+    let transmittance = clamp(textureSampleLevel(map, linear_clamp, uv, 0.0).r, 0.0, 1.0);
+    return mix(1.0, transmittance, bounds.w);
+}
+
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
 fn shadow_rotation(pixel: vec2f) -> f32 {

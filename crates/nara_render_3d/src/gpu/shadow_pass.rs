@@ -17,7 +17,7 @@ impl DeviceData {
         features: &mut [FeatureSlice<'_>],
     ) -> Result<(), WgpuRenderError> {
         let texture = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-        let camera_group = shadow_camera(record)?;
+        let camera_group = record.data.shadow_camera(record.view.id)?;
         let cameras = record.data.cascades(record.view.id);
         self.prepare_shadow_commands(context, record, cameras)?;
         let mut draws = 0;
@@ -46,6 +46,7 @@ impl DeviceData {
             let mut gpu = RenderFeature3dPrepare {
                 context,
                 scratch: None,
+                shared: &[],
             };
             for feature in features
                 .iter_mut()
@@ -92,7 +93,7 @@ impl DeviceData {
                     "3D shadow atlas requires a tile layout",
                 ))?;
         let depth = graph.write(0)?.target;
-        let camera_group = shadow_camera(record)?;
+        let camera_group = record.data.shadow_camera(record.view.id)?;
         self.prepare_shadow_commands(context, record, cameras)?;
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
@@ -150,16 +151,6 @@ impl DeviceData {
 pub(super) struct ShadowCommand {
     draw: DrawCommand,
     visible_in: u64,
-}
-
-fn shadow_camera(record: ViewRecord<'_>) -> Result<&wgpu::BindGroup, WgpuRenderError> {
-    record
-        .data
-        .shadow_camera
-        .as_ref()
-        .ok_or(WgpuRenderError::InvalidTarget(
-            "3D shadow pass requires light camera bindings",
-        ))
 }
 
 fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {

@@ -127,8 +127,8 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
         ViewportRect, build_image_render_frame_packet,
         gpu::{
-            GpuContext, GraphPass, RenderInput, RenderViewPass, Renderer, ViewGraph,
-            WgpuNativeWorkStats,
+            GpuContext, GraphPass, RenderInput, RenderPresentationHook, RenderViewPass, Renderer,
+            ViewGraph, WgpuNativeWorkStats,
         },
         graph::PassId,
     };
@@ -149,6 +149,21 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
 
         fn abort_frame(&mut self) {
             self.cache.abort_frame();
+        }
+
+        fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            if submitted {
+                self.cache.submitted(frame);
+            } else {
+                self.cache.discard(
+                    frame.target().logical_id(),
+                    Some(frame.presentation_stamp()),
+                );
+            }
+        }
+
+        fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+            Some(self)
         }
 
         fn plan(
@@ -190,6 +205,20 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
                 IRRADIANCE_BYTES,
             );
             Ok(())
+        }
+    }
+
+    impl RenderPresentationHook for Probe {
+        fn on_presented(
+            &mut self,
+            _world: &mut World,
+            _frame: &RenderFramePacket,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+
+        fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+            self.cache.submitted(frame);
         }
     }
 

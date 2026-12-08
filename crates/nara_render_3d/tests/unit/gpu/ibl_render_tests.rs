@@ -48,6 +48,20 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
             self.pass.begin_frame();
         }
 
+        fn abort_frame(&mut self) {
+            self.pass.abort_frame();
+        }
+
+        fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            self.pass.finish_unpresented_target(frame, submitted);
+        }
+
+        fn presentation_hook(
+            &mut self,
+        ) -> Option<&mut dyn nara_render_core::gpu::RenderPresentationHook> {
+            self.pass.presentation_hook()
+        }
+
         fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
             self.atlas = None;
             self.pass.prepare(world, frame);

@@ -237,8 +237,11 @@ fn check_texture_sampler_budgets(
     tier: MaterialLayoutTier,
     bindings: impl Iterator<Item = Material3dBindingKind>,
 ) -> Result<(), Material3dShaderError> {
-    let slots = tier.material_texture_slots();
-    let lit = tier != MaterialLayoutTier::UnlitCustom;
+    let (stock_textures, stock_samplers) = match tier {
+        MaterialLayoutTier::FullPbr => (14, 9),
+        MaterialLayoutTier::LeanPbr => (10, 7),
+        MaterialLayoutTier::UnlitCustom => (1, 1),
+    };
     let mut textures = 0;
     let mut samplers = 0;
     for binding in bindings {
@@ -257,14 +260,10 @@ fn check_texture_sampler_budgets(
     for (resource, max, count) in [
         (
             "sampled textures",
-            MAX_SAMPLED_TEXTURES - slots - if lit { 5 } else { 0 },
+            MAX_SAMPLED_TEXTURES - stock_textures,
             textures,
         ),
-        (
-            "samplers",
-            MAX_SAMPLERS - slots - if lit { 2 } else { 0 },
-            samplers,
-        ),
+        ("samplers", MAX_SAMPLERS - stock_samplers, samplers),
     ] {
         if count > max {
             return Err(Material3dShaderError::BindingBudget {

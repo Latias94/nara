@@ -13,6 +13,10 @@ struct VertexDisplaceInput {
     vertex_index: u32,
     // Draw index shared by the camera and shadow passes.
     instance_index: u32,
+    instance_custom: vec4f,
+    time_seconds: f32,
+    wind_direction_speed: vec4f,
+    wind_motion: vec4f,
 };
 
 struct VertexDisplaceOutput {

@@ -102,7 +102,7 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
         assert_eq!(output.report.work.dirty_draw_slots, slots);
         assert_eq!(
             output.report.work.draw_data_uploaded_bytes,
-            slots as u64 * 160
+            slots as u64 * 176
         );
         assert_eq!(output.images[0].0, mask);
         assert_eq!(output.images[1].0, secondary);

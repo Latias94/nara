@@ -158,7 +158,7 @@ fn validates_padding_and_partitions_compiled_identity() {
 #[test]
 fn layout_tiers_accept_exact_texture_sampler_and_storage_budgets() {
     for (tier, textures, samplers) in [
-        (MaterialLayoutTier::FullPbr, 1, 4),
+        (MaterialLayoutTier::FullPbr, 2, 7),
         (MaterialLayoutTier::LeanPbr, 6, 9),
         (MaterialLayoutTier::UnlitCustom, 15, 15),
     ] {
@@ -583,7 +583,7 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     match tier {
                         MaterialLayoutTier::UnlitCustom => [1, 2, slots, slots],
                         MaterialLayoutTier::LeanPbr => [2, 7, slots + 5, slots + 2],
-                        MaterialLayoutTier::FullPbr => [2, 7, 13, 9],
+                        MaterialLayoutTier::FullPbr => [2, 7, 14, 9],
                     }
                 );
             }
