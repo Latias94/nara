@@ -1,0 +1,430 @@
+#![cfg(not(target_family = "wasm"))]
+
+use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
+
+use nara_app::VirtualTime;
+use nara_core::{Color, Mat4, Vec2, Vec3};
+use nara_ecs::World;
+use nara_render_3d::{
+    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MsaaSamples, Projection3d, Skybox,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
+};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_world_3d::{
+    Heightfield3dAsset, Terrain3d, TerrainLayer3d, Water3d, WaterPlanarReflections,
+    install_world_3d_features,
+};
+
+fn request_gpu() -> GpuContext {
+    GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .expect("native WGPU adapter")
+}
+
+fn new_world_renderer(gpu: &GpuContext) -> Renderer {
+    let mut renderer = Renderer::new(gpu.clone());
+    let mut pass = Gpu3dPass::default();
+    install_world_3d_features(&mut pass);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, pass)
+        .unwrap();
+    renderer
+}
+
+struct FrameView {
+    image: RenderImagePacket,
+    generation: RenderFrameSourceGeneration,
+    frame_index: u64,
+    camera_entity: nara_ecs::Entity,
+    camera_pose: Mat4,
+    projection: Projection3d,
+    clear: Color,
+}
+
+fn render_readback(
+    gpu: &GpuContext,
+    renderer: &mut Renderer,
+    world: &World,
+    req: FrameView,
+) -> (Vec<[u8; 4]>, nara_render_core::gpu::WgpuImageOutput) {
+    let extent = req.image.extent();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let view = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: req.camera_entity,
+        target: RenderTarget::Image(req.image.image()),
+        order: 0,
+        viewport,
+        mapping: req
+            .projection
+            .view_mapping(req.camera_pose, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(req.clear),
+    };
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let packet =
+        build_image_render_frame_packet(req.generation, req.frame_index, &views, req.image)
+            .unwrap()
+            .unwrap();
+    let input = RenderInput::capture(world, packet);
+    let (output, _report) = renderer.render_to_image(world, &input).unwrap();
+    renderer.check_errors().unwrap();
+
+    let stride = (extent.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_world_3d_test_readback"),
+        size: u64::from(stride * extent.height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        output.native_texture().unwrap().as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(stride),
+                ..Default::default()
+            },
+        },
+        wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let submission = gpu.queue().submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+    let timeout = Duration::from_secs(10);
+    gpu.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(timeout),
+        })
+        .unwrap();
+    rx.recv_timeout(timeout).unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut pixels = Vec::with_capacity((extent.width * extent.height) as usize);
+    for y in 0..extent.height as usize {
+        for x in 0..extent.width as usize {
+            let offset = stride as usize * y + x * 4;
+            pixels.push([
+                mapped[offset],
+                mapped[offset + 1],
+                mapped[offset + 2],
+                mapped[offset + 3],
+            ]);
+        }
+    }
+    drop(mapped);
+    readback.unmap();
+    (pixels, output)
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa() {
+    let gpu = request_gpu();
+    let mut renderer = new_world_renderer(&gpu);
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.6,
+    });
+
+    let rows = 33;
+    let cols = 33;
+    let mut splats = Vec::with_capacity(rows * cols);
+    for _z in 0..rows {
+        for x in 0..cols {
+            if x < cols / 2 {
+                splats.push([255, 0, 0, 0]);
+            } else {
+                splats.push([0, 255, 0, 0]);
+            }
+        }
+    }
+    let field = Heightfield3dAsset::from_fn(rows, cols, Vec2::new(32.0, 32.0), 2.0, |x, z| {
+        0.15 * (x * 0.25).sin() * (z * 0.25).cos()
+    })
+    .unwrap()
+    .with_splat_weights(splats)
+    .unwrap();
+
+    let mut terrain = Terrain3d::new(Arc::new(field));
+    terrain.layers[0] = TerrainLayer3d {
+        base_color: Color::rgb(0.85, 0.12, 0.10),
+        roughness: 0.9,
+        metallic: 0.0,
+        uv_scale: 0.0,
+    };
+    terrain.layers[1] = TerrainLayer3d {
+        base_color: Color::rgb(0.10, 0.85, 0.14),
+        roughness: 0.9,
+        metallic: 0.0,
+        uv_scale: 0.0,
+    };
+    terrain.lod_rings = 3;
+    terrain.ring_grid_resolution = 16;
+
+    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 2.0,
+            shadows_enabled: false,
+        },
+        GlobalTransform3d::from_transform(
+            Transform3d::looking_at(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO, Vec3::NEG_Z).unwrap(),
+        ),
+    ));
+
+    let camera = world.spawn(Camera3d::default()).id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let pose = Transform3d::looking_at(Vec3::new(0.0, 14.0, 0.1), Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap()
+        .affine()
+        .into();
+    let projection = Projection3d::Perspective {
+        fov_y: FRAC_PI_4,
+        near: 0.1,
+        far: Some(100.0),
+    };
+
+    for (frame, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (pixels, _) = render_readback(
+            &gpu,
+            &mut renderer,
+            &world,
+            FrameView {
+                image,
+                generation,
+                frame_index: frame as u64,
+                camera_entity: camera,
+                camera_pose: pose,
+                projection,
+                clear: Color::rgb(0.0, 0.0, 1.0),
+            },
+        );
+        let at = |x: usize, y: usize| pixels[y * 64 + x];
+        // Verify no clear-blue seam gaps across the center band covering ring transitions.
+        for y in 16..48 {
+            for x in 16..48 {
+                let p = at(x, y);
+                assert!(
+                    !(p[2] > 200 && p[0] < 30 && p[1] < 30),
+                    "found background seam pixel at ({x},{y}) under {samples:?}: {p:?}"
+                );
+            }
+        }
+        let left = at(18, 32);
+        let right = at(46, 32);
+        assert!(
+            left[0] > left[1].saturating_add(40),
+            "expected red splat on left under {samples:?}, got {left:?}"
+        );
+        assert!(
+            right[1] > right[0].saturating_add(40),
+            "expected green splat on right under {samples:?}, got {right:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
+    let gpu = request_gpu();
+    let mut renderer = new_world_renderer(&gpu);
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world.insert_resource(WaterPlanarReflections::default());
+    world.insert_resource(VirtualTime::default());
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.7,
+    });
+
+    // Sloped basin: z = -10 is dry (+2.5m), z = 0 crosses water plane (0m), z = +10 is deep (-5m).
+    let field =
+        Heightfield3dAsset::from_fn(33, 33, Vec2::new(24.0, 24.0), 1.0, |_x, z| -0.45 * z).unwrap();
+    let mut terrain = Terrain3d::new(Arc::new(field));
+    terrain.layers[0] = TerrainLayer3d {
+        base_color: Color::rgb(0.85, 0.75, 0.35),
+        roughness: 0.9,
+        metallic: 0.0,
+        uv_scale: 0.0,
+    };
+    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 2.0,
+            shadows_enabled: false,
+        },
+        GlobalTransform3d::from_transform(
+            Transform3d::looking_at(Vec3::new(4.0, 12.0, -4.0), Vec3::ZERO, Vec3::Y).unwrap(),
+        ),
+    ));
+
+    let water_entity = world
+        .spawn((
+            Water3d {
+                size: Vec2::new(24.0, 24.0),
+                subdivisions: 24,
+                shallow_color: Color::rgb(0.10, 0.75, 0.65),
+                deep_color: Color::rgb(0.01, 0.04, 0.16),
+                absorption: Vec3::new(1.2, 0.35, 0.12),
+                foam_color: Color::rgb(0.95, 0.98, 1.0),
+                foam_depth: 0.6,
+                wave_amplitude: 0.04,
+                wave_frequency: 1.0,
+                wave_speed: 2.0,
+                refraction_strength: 0.02,
+                fresnel_f0: 0.04,
+                roughness: 0.12,
+                planar_reflection: None,
+                ..Default::default()
+            },
+            Transform3d::IDENTITY,
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+
+    let camera = world.spawn(Camera3d::default()).id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    // Look across the shoreline from dry side toward deep water at a grazing angle.
+    let pose =
+        Transform3d::looking_at(Vec3::new(0.0, 5.0, -9.0), Vec3::new(0.0, 0.0, 2.0), Vec3::Y)
+            .unwrap()
+            .affine()
+            .into();
+    let projection = Projection3d::Perspective {
+        fov_y: FRAC_PI_4,
+        near: 0.1,
+        far: Some(120.0),
+    };
+
+    let (base_pixels, _) = render_readback(
+        &gpu,
+        &mut renderer,
+        &world,
+        FrameView {
+            image,
+            generation,
+            frame_index: 0,
+            camera_entity: camera,
+            camera_pose: pose,
+            projection,
+            clear: Color::rgb(0.2, 0.4, 0.8),
+        },
+    );
+    let at = |buf: &[[u8; 4]], x: usize, y: usize| buf[y * 64 + x];
+    // Near bottom of image (closer to camera, z < 0): dry warm sand terrain (R > B).
+    let dry = at(&base_pixels, 32, 58);
+    // Mid-upper water region (z ~ +4.5m, well inside 24x24 water quad): absorbed deep water.
+    let deep = at(&base_pixels, 32, 26);
+    let sky = at(&base_pixels, 32, 4);
+    assert_ne!(deep, sky, "deep sample must hit water, not sky clear color");
+    assert!(
+        dry[0] > dry[2].saturating_add(25),
+        "expected warm dry terrain near bottom, got {dry:?}"
+    );
+    assert!(
+        deep[2] > deep[0] || deep[1] > deep[0],
+        "expected absorbed cool water in deep basin, got {deep:?}"
+    );
+    // Verify a shoreline foam pixel exists along the center column with high brightness.
+    let max_shore_luma = (20..56)
+        .map(|y| {
+            let p = at(&base_pixels, 32, y);
+            u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2])
+        })
+        .max()
+        .unwrap();
+    assert!(
+        max_shore_luma > 420,
+        "expected bright shoreline contact foam along water edge, max rgb sum={max_shore_luma}"
+    );
+
+    // Publish a bright magenta planar reflection target and bind it to Water3d.
+    let refl_image =
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let refl_camera = world
+        .spawn((
+            Camera3d::default(),
+            Skybox {
+                color: Color::rgb(1.0, 0.0, 1.0),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let (_, refl_output) = render_readback(
+        &gpu,
+        &mut renderer,
+        &world,
+        FrameView {
+            image: refl_image,
+            generation,
+            frame_index: 1,
+            camera_entity: refl_camera,
+            camera_pose: Transform3d::looking_at(
+                Vec3::new(0.0, 40.0, 0.0),
+                Vec3::new(0.0, 50.0, 1.0),
+                Vec3::Y,
+            )
+            .unwrap()
+            .affine()
+            .into(),
+            projection,
+            clear: Color::rgb(1.0, 0.0, 1.0),
+        },
+    );
+    world
+        .resource_mut::<WaterPlanarReflections>()
+        .publish(refl_image.image(), refl_output, &gpu)
+        .unwrap();
+    world
+        .get_mut::<Water3d>(water_entity)
+        .unwrap()
+        .planar_reflection = Some(refl_image.image());
+    world.get_mut::<Water3d>(water_entity).unwrap().fresnel_f0 = 0.45;
+
+    let (refl_pixels, _) = render_readback(
+        &gpu,
+        &mut renderer,
+        &world,
+        FrameView {
+            image,
+            generation,
+            frame_index: 2,
+            camera_entity: camera,
+            camera_pose: pose,
+            projection,
+            clear: Color::rgb(0.2, 0.4, 0.8),
+        },
+    );
+    let deep_refl = at(&refl_pixels, 32, 26);
+    assert!(
+        deep_refl[0] > deep[0].saturating_add(15),
+        "expected magenta planar reflection to boost red channel on water: base={deep:?}, refl={deep_refl:?}"
+    );
+}
