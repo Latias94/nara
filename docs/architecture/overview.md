@@ -40,11 +40,16 @@ preserves earlier results.
 | Workflow and verification | `nara_project` owns the headless CLI, Schema discovery, Play, Cook, and Export. `nara_import_baozi` adapts Baozi. `tools/nara_shot` holds the standalone `nara-shot` GPU helper, built with the root `tool-shot` feature. |
 | Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
 
-Dependencies point inward toward the headless core. The main workspace contains 29 member crates
+Dependencies point inward toward the headless core. The main workspace contains 30 member crates
 under `crates/` plus the root facade (`nara_render_data` sits strictly one-way above `nara_scene`
 and stays excluded from `headless`). The current editor's two crates build in a standalone workspace.
 See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages) for the
 six framework packages and the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
+
+Each renderer compiles stock WESL from its own `shaders/` tree with `nara_shader_build` and ships
+validated WGSL. `nara_render_core` owns shared core and post-process shaders and the GPU-free PBR
+material contract behind `material-3d`. The 2D, 3D, and world renderers own their dimension-specific
+passes. Cargo `links` metadata publishes the core and 3D shader roots to downstream build scripts.
 
 Cook reads authoring files and product dependencies through the canonical `nara_asset` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache

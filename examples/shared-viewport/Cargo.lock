@@ -3074,6 +3074,7 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_shader_build",
  "nara_window",
  "thiserror 2.0.21",
  "wgpu",
@@ -3094,10 +3095,10 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_shader_build",
  "nara_window",
  "pollster 1.0.3",
  "thiserror 2.0.21",
- "wesl",
  "wgpu",
 ]
 
@@ -3142,6 +3143,14 @@ dependencies = [
  "nara_reflect",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "nara_shader_build"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "wesl",
 ]
 
 [[package]]

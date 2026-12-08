@@ -574,9 +574,7 @@ impl ScalarPacker {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_pbr_pack_layer"),
-            source: wgpu::ShaderSource::Wgsl(
-                nara_render_core::shader::builtin::PBR_PACK_LAYER.into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PBR_PACK_LAYER.into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_pbr_pack_layer"),

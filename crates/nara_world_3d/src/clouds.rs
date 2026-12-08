@@ -1,12 +1,9 @@
+use crate::shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Component, World};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{
-    ExtractedView, RenderFramePacket,
-    gpu::WgpuRenderError,
-    shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D},
-};
+use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeInputs, VolumePass, VolumeView, compute_pipeline,

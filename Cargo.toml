@@ -41,6 +41,7 @@ members = [
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
+    "crates/nara_shader_build",
     "crates/nara_render_data",
     "crates/nara_render_2d",
     "crates/nara_render_3d",
@@ -81,6 +82,7 @@ nara_reflect_derive = { path = "crates/nara_reflect_derive" }
 nara_render_2d = { path = "crates/nara_render_2d" }
 nara_render_3d = { path = "crates/nara_render_3d" }
 nara_render_core = { path = "crates/nara_render_core" }
+nara_shader_build = { path = "crates/nara_shader_build" }
 nara_render_data = { path = "crates/nara_render_data" }
 nara_save = { path = "crates/nara_save" }
 nara_scene = { path = "crates/nara_scene" }

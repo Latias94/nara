@@ -157,3 +157,6 @@ impl Plugin for Render3dPlugin {
         })
     }
 }
+
+#[doc(hidden)]
+pub(crate) mod shader;

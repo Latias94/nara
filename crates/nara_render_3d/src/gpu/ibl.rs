@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE};
 use nara_asset::image::{AddressMode, ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_core::Vec3;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};
@@ -15,7 +16,6 @@ use nara_render_core::{
         PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
         texture_layout_entry,
     },
-    shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE},
 };
 
 use crate::{

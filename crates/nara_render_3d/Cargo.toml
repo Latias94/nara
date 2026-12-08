@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+links = "nara_render_3d_shaders"
 
 [dependencies]
 bytemuck.workspace = true
@@ -15,7 +16,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_input = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_render_core = { workspace = true, features = ["material", "wgpu"] }
+nara_render_core = { workspace = true, features = ["material-3d", "wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 nara_window = { workspace = true, features = ["runtime"] }
@@ -27,3 +28,9 @@ debug-draw = ["nara_render_core/debug-draw"]
 interaction = ["dep:nara_input"]
 physics = ["dep:nara_physics3d"]
 shader-wesl = ["nara_render_core/shader-wesl"]
+
+[dev-dependencies]
+nara_shader_build.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }

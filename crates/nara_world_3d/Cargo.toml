@@ -22,3 +22,10 @@ wgpu.workspace = true
 [features]
 default = []
 physics = ["dep:nara_physics3d"]
+
+[dev-dependencies]
+naga.workspace = true
+nara_shader_build.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }

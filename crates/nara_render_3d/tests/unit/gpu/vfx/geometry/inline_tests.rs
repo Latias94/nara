@@ -1,11 +1,9 @@
 use std::mem::offset_of;
 
+use crate::shader::builtin::{PBR_VFX, PBR_VFX_MSAA};
 use nara_core::{Color, Mat4};
 use nara_ecs::Entity;
-use nara_render_core::{
-    RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
-    shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
-};
+use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 
 use crate::{
     Projection3d,

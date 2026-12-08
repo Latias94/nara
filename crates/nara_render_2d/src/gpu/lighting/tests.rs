@@ -1,9 +1,7 @@
+use crate::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D, TRAIL_VERTEX_2D};
 use nara_core::{Mat3, Vec2};
 use nara_ecs::{Schedule, World};
-use nara_render_core::{
-    ViewMapping2d, ViewportRect,
-    shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D, TRAIL_VERTEX_2D},
-};
+use nara_render_core::{ViewMapping2d, ViewportRect};
 use nara_scene::spatial::{Transform2d, Visibility, propagate_spatial, register_spatial};
 
 use crate::{

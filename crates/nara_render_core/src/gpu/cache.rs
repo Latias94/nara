@@ -20,6 +20,7 @@ use super::{GpuContext, GpuEpoch, RenderPassContext, WgpuNativeWorkStats, WgpuRe
 mod array;
 mod bc;
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/cache_image.rs"]
 mod image_tests;
 mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};

@@ -7,6 +7,7 @@ use std::{
 };
 
 use nara_core::vfs::AssetPath;
+use nara_shader_build::lowering;
 use wesl::{
     Features, Resolver,
     error::{Diagnostic, ResolveError, ValidateError},
@@ -20,7 +21,7 @@ use wesl::{
     },
 };
 
-use super::{MAX_SHADER_SOURCE_BYTES, lowering, wgsl};
+use super::{MAX_SHADER_SOURCE_BYTES, wgsl};
 
 include!(concat!(env!("OUT_DIR"), "/nara_modules.rs"));
 

@@ -1,6 +1,10 @@
-use super::{BuiltinCapabilities, BuiltinShader};
+use std::{env, error::Error, path::PathBuf};
 
-pub(super) const SHADERS: &[BuiltinShader] = &[
+use nara_shader_build::build::{
+    BuiltinCapabilities, BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins,
+};
+
+const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
         ..BuiltinShader::stock("FOLIAGE_CULL_3D", "world3d::foliage_cull")
@@ -34,3 +38,14 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("GODRAYS_3D", "world3d::godrays")
     },
 ];
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let shaders =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
+            .join("shaders");
+    let render_3d_shaders = dependency_shaders_dir("DEP_NARA_RENDER_3D_SHADERS_SHADERS_DIR")?;
+    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let resolver = MultiRootResolver::new([shaders, render_3d_shaders, core_shaders]);
+    write_builtins(&resolver, SHADERS)?;
+    Ok(())
+}

@@ -69,6 +69,9 @@ def check_play_features(*arguments, development=False):
     authoring = found & {"nara_asset/authoring", "nara_asset/cook"}
     if authoring and not development:
         raise SystemExit(f"Unexpected asset features for {' '.join(arguments)}: {sorted(authoring)}")
+    if "--features" in arguments and arguments[arguments.index("--features") + 1] in ("2d", "full-2d"):
+        if "nara_render_core/material-3d" in found:
+            raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
     found &= play
     if found != (play if development else set()):
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(found)}")
@@ -118,7 +121,7 @@ def check_rust_sources():
     for path in sorted(set(files)):
         if path.startswith("crates/") and path.endswith(".wgsl") and Path(path).is_file():
             raise SystemExit(
-                f"{path} is a raw WGSL shader; author stock shaders as WESL under crates/nara_render_core/shaders/"
+                f"{path} is a raw WGSL shader; author stock shaders as WESL in the owning crate's shaders/ directory"
             )
         if not path.endswith(".rs") or not Path(path).is_file():
             continue
@@ -361,6 +364,7 @@ if __name__ == "__main__":
         "--features", "desktop",
     )
     check_fret_authoring()
+    check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
     check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
     check_dependencies(

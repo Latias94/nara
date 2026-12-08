@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::shader::builtin::{DECALS, DECALS_MSAA};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     Assets,
@@ -10,7 +11,6 @@ use nara_ecs::{Entity, World};
 use nara_render_core::{
     ExtractedView,
     gpu::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError},
-    shader::builtin::{DECALS, DECALS_MSAA},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};

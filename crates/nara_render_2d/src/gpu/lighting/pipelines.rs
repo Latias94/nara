@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 
-use nara_render_core::{
-    ViewportRect,
-    gpu::RenderPipelineCache,
-    shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D},
-};
+use crate::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D};
+use nara_render_core::{ViewportRect, gpu::RenderPipelineCache};
 
 use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, tile_grid};
 use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, WgpuRenderError};

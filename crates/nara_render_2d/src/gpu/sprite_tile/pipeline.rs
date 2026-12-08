@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::task::{Poll, Waker};
 
 use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
-use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
-use nara_render_core::gpu::{RenderPipelineCache, WgpuRenderError, texture_layout_entry};
-use nara_render_core::shader::builtin::{
+use crate::shader::builtin::{
     SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
+use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
+use nara_render_core::gpu::{RenderPipelineCache, WgpuRenderError, texture_layout_entry};
 
 use super::{
     TILE_VIEW_BYTES,

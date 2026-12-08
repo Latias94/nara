@@ -1,4 +1,4 @@
-use nara_render_core::shader::builtin::EDITOR_GIZMO;
+use crate::shader::builtin::EDITOR_GIZMO;
 
 use crate::geometry::Instance;
 

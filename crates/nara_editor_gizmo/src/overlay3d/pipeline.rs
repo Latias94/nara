@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nara_render_core::shader::builtin::EDITOR_GIZMO_3D;
+use crate::shader::builtin::EDITOR_GIZMO_3D;
 
 use super::geometry::{GridVertex, Vertex};
 

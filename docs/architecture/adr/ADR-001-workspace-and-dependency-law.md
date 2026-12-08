@@ -54,8 +54,9 @@ profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
 `wasm32-unknown-unknown`, where `nara_scene/web-save` forwards to `nara_save/web-save` and links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
 avoid `zstd-sys`.
 
-Build stock shaders with WESL in `nara_render_core` and ship validated WGSL. Cook and development
-source mounts enable `shader-wesl`. Code-first games can opt in explicitly to runtime compilation.
+Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and ship validated
+WGSL. Core publishes shared shader sources and enables the PBR mesh contract through `material-3d`.
+Cook and development source mounts enable `shader-wesl` for runtime compilation.
 Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, the frozen
 Open-GPUI integration, and Fret. Check the all-feature workspace consumers with
 `cargo tree --locked --workspace --all-features --invert wgpu --depth 1`. Keep engine and reference

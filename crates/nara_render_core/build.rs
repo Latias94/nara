@@ -1,291 +1,38 @@
-use std::{
-    collections::BTreeSet, env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode,
+use std::{env, error::Error, path::PathBuf};
+
+use nara_shader_build::build::{
+    BuiltinShader, MultiRootResolver, write_builtins, write_public_helpers,
 };
 
-use naga::valid::{Capabilities, ValidationFlags, Validator};
-use wesl::{
-    CompileOptions, Feature, Features, ManglerKind,
-    pass::Visit,
-    resolver::{FileResolver, VirtualResolver},
-    syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
-};
+#[cfg(feature = "material-3d")]
+#[path = "build_shaders/material_3d.rs"]
+mod material_3d;
 
-#[path = "src/shader/lowering.rs"]
-mod lowering;
-#[path = "src/shader/uniformity.rs"]
-mod uniformity;
+const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader::stock("CANVAS", "post::canvas"),
+    BuiltinShader::stock("POST_PROCESS", "post::composite"),
+    BuiltinShader::stock("POST_EFFECTS", "post::effects"),
+    BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
+    BuiltinShader::stock("MSAA_DEPTH", "core::msaa"),
+];
 
-mod build_shaders {
-    #[path = "core.rs"]
-    pub(super) mod core;
-    #[path = "render2d.rs"]
-    pub(super) mod render2d;
-    #[path = "render3d.rs"]
-    pub(super) mod render3d;
-    #[path = "world3d.rs"]
-    pub(super) mod world3d;
-
-    use naga::valid::Capabilities;
-
-    pub(super) const PBR_HOOKS: [&str; 3] =
-        ["vertex_displace", "surface_override", "lighting_custom"];
-
-    #[derive(Clone, Copy)]
-    pub(super) enum BuiltinCapabilities {
-        Default,
-        Empty,
-        Immediates,
-    }
-
-    impl BuiltinCapabilities {
-        pub(super) fn into_naga(self) -> Capabilities {
-            match self {
-                Self::Default => Capabilities::default(),
-                Self::Empty => Capabilities::empty(),
-                Self::Immediates => Capabilities::IMMEDIATES,
-            }
-        }
-    }
-
-    pub(super) struct BuiltinShader {
-        pub(super) name: &'static str,
-        pub(super) entry: &'static str,
-        pub(super) hooks: &'static [&'static str],
-        pub(super) features: &'static [(&'static str, bool)],
-        pub(super) capabilities: BuiltinCapabilities,
-    }
-
-    impl BuiltinShader {
-        pub(super) const fn stock(name: &'static str, entry: &'static str) -> Self {
-            Self {
-                name,
-                entry,
-                hooks: &[],
-                features: &[],
-                capabilities: BuiltinCapabilities::Default,
-            }
-        }
-    }
-
-    pub(super) fn all() -> impl Iterator<Item = &'static BuiltinShader> {
-        core::SHADERS
-            .iter()
-            .chain(render2d::SHADERS)
-            .chain(render3d::SHADERS)
-            .chain(world3d::SHADERS)
-    }
-}
-
-const PUBLIC_HELPERS: [&str; 4] = ["core::color", "core::math", "pbr::brdf", "post::fullscreen"];
-const PBR_HOOKS: [&str; 3] = build_shaders::PBR_HOOKS;
-
-fn main() -> ExitCode {
-    match build() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn build() -> Result<(), Box<dyn Error>> {
-    let shaders = Path::new("shaders");
-    println!("cargo:rerun-if-changed={}", shaders.display());
+fn main() -> Result<(), Box<dyn Error>> {
+    let shaders =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
+            .join("shaders");
+    println!("cargo:shaders_dir={}", shaders.display());
     println!("cargo:rerun-if-changed=build_shaders");
-    let resolver = FileResolver::new(shaders);
-    let out = env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?;
-    let out = Path::new(&out);
-    let mut builtins = String::new();
-    let mut catalog = String::from("pub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
-    for shader in build_shaders::all() {
-        let name = shader.name;
-        let entry = shader.entry;
-        let hooks = shader.hooks;
-        let mut options = compiler_options();
-        options.mangler = ManglerKind::None;
-        // Strip unreachable declarations from standalone stock shaders while keeping
-        // documented helpers and constants available in custom material bases.
-        options.strip = hooks.is_empty();
-        for &(feature, enabled) in shader.features {
-            options.features.set(feature, enabled);
-        }
-        let capabilities = shader.capabilities.into_naga();
-        let root = format!("package::{entry}").parse()?;
-        let mut compiled = wesl::compile(&root, &options, &resolver)
-            .map_err(|error| format!("{name}: {error}"))?;
-        let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        validate_wgsl(name, &wgsl, capabilities)?;
-
-        let wgsl = if hooks.is_empty() {
-            wgsl
-        } else {
-            if hooks == PBR_HOOKS {
-                let reserved = material_reserved_names(&compiled.syntax);
-                writeln!(builtins, "#[cfg(feature = \"material\")]")?;
-                writeln!(
-                    builtins,
-                    "pub(crate) const {name}_RESERVED_NAMES: &[&str] = &{reserved:?};",
-                    reserved = reserved.into_iter().collect::<Vec<_>>()
-                )?;
-            }
-            let defaults = strip_hooks(name, &mut compiled.syntax, hooks)?;
-            if name == "PBR_MATERIAL_FULL" {
-                writeln!(builtins, "#[cfg(feature = \"material\")]")?;
-                writeln!(
-                    builtins,
-                    "pub(crate) const PBR_MATERIAL_DEFAULT_HOOKS: &[(&str, &str)] = &{defaults:?};"
-                )?;
-            }
-            lowering::emit(&compiled.syntax, |_, _, _| {})
-        };
-        fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
-        writeln!(
-            builtins,
-            "pub const {name}: &str = include_str!(\"{name}.wgsl\");"
+    let resolver = MultiRootResolver::new([shaders.clone()]);
+    let stock = SHADERS.iter();
+    #[cfg(feature = "material-3d")]
+    let stock = stock.chain(material_3d::SHADERS);
+    let out = write_builtins(&resolver, stock)?;
+    if cfg!(feature = "shader-wesl") {
+        write_public_helpers(
+            &shaders,
+            &out,
+            &["core::color", "core::math", "pbr::brdf", "post::fullscreen"],
         )?;
-        writeln!(catalog, "    ({name:?}, {name}),")?;
-    }
-    catalog.push_str("];\n");
-    builtins.push_str(&catalog);
-    fs::write(out.join("builtins.rs"), builtins)?;
-
-    write_public_helpers(shaders, out)
-}
-
-fn material_reserved_names(unit: &TranslationUnit) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut locals = Vec::new();
-    for declaration in &unit.global_declarations {
-        if let Some(ident) = lowering::declaration_ident(declaration) {
-            names.insert(ident.name().clone());
-        }
-        if let GlobalDeclaration::Function(function) = declaration.node() {
-            locals.extend(
-                function
-                    .parameters
-                    .iter()
-                    .map(|parameter| parameter.ident.clone()),
-            );
-        }
-        lowering::visit_statements(declaration, |statement| {
-            if let Statement::Declaration(declaration) = statement.node() {
-                locals.push(declaration.ident.clone());
-            }
-        });
-    }
-    // The linked WESL AST shares identifiers with their declarations. Collect the stock
-    // references to predeclared names without reserving function parameters and locals.
-    Visit::<TypeExpression>::visit_rec(unit, &mut |expression| {
-        if !locals.contains(&expression.ident) {
-            names.insert(expression.ident.name().clone());
-        }
-    });
-    for hook in PBR_HOOKS {
-        names.remove(hook);
-    }
-    names
-}
-
-fn strip_hooks<'a>(
-    shader: &str,
-    syntax: &mut wesl::syntax::TranslationUnit,
-    hooks: &[&'a str],
-) -> Result<Vec<(&'a str, String)>, String> {
-    let mut defaults = Vec::with_capacity(hooks.len());
-    syntax.global_declarations.retain(|node| {
-        if let wesl::syntax::GlobalDeclaration::Function(function) = node.node()
-            && let Some(&name) = hooks.iter().find(|&&hook| *function.ident.name() == hook)
-        {
-            defaults.push((name, node.to_string()));
-            return false;
-        }
-        true
-    });
-    defaults.sort_unstable_by_key(|(name, _)| *name);
-    if defaults.len() != hooks.len() {
-        return Err(format!("{shader}: expected default hooks {hooks:?}"));
-    }
-    Ok(defaults)
-}
-
-fn validate_wgsl(
-    name: &str,
-    wgsl: &str,
-    capabilities: Capabilities,
-) -> Result<naga::Module, Box<dyn Error>> {
-    let module = naga::front::wgsl::parse_str(wgsl)
-        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    let info = Validator::new(ValidationFlags::all(), capabilities)
-        .validate(&module)
-        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    uniformity::validate(&module, &info).map_err(|error| {
-        let location = error.span().location(wgsl);
-        format!(
-            "{name}:{}:{}: {error}",
-            location.line_number, location.line_position
-        )
-    })?;
-    Ok(module)
-}
-
-fn compiler_options() -> CompileOptions {
-    CompileOptions {
-        strip: false,
-        validate: false,
-        features: Features {
-            default: Feature::Error,
-            ..Features::default()
-        },
-        ..CompileOptions::default()
-    }
-}
-
-fn write_public_helpers(shaders: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    // Resolve the public catalog in isolation to catch dependencies on internal stock modules.
-    let mut resolver = VirtualResolver::new();
-    let mut roots = Vec::with_capacity(PUBLIC_HELPERS.len());
-    let mut catalog = String::from("const NARA_MODULES: &[(&str, &str)] = &[\n");
-    for helper in PUBLIC_HELPERS {
-        let name = format!("nara::{helper}");
-        let file = format!("{}.wesl", helper.replace("::", "/"));
-        let path: ModulePath = name.parse()?;
-        resolver.add_module(
-            path.clone(),
-            fs::read_to_string(shaders.join(&file))?.into(),
-        );
-        writeln!(
-            catalog,
-            "    ({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/shaders/{file}\"))),"
-        )?;
-        roots.push((name, path));
-    }
-
-    let options = compiler_options();
-    for (name, root) in roots {
-        let compiled = wesl::compile(&root, &options, &resolver)
-            .map_err(|error| format!("{name}: {error}"))?;
-        let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        let module = validate_wgsl(&name, &wgsl, Capabilities::empty())?;
-        if !module.entry_points.is_empty() {
-            return Err(
-                format!("{name} is a public shader helper and must have no entry points").into(),
-            );
-        }
-        if !module.global_variables.is_empty()
-            || !module.overrides.is_empty()
-            || !compiled.syntax.global_directives.is_empty()
-        {
-            return Err(format!(
-                "{name} is a public shader helper and must have no variables, overrides, or directives"
-            )
-            .into());
-        }
-    }
-
-    if env::var_os("CARGO_FEATURE_SHADER_WESL").is_some() {
-        catalog.push_str("];\n");
-        fs::write(out.join("nara_modules.rs"), catalog)?;
     }
     Ok(())
 }

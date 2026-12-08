@@ -20,7 +20,7 @@ use super::{
 };
 
 #[doc(hidden)]
-pub use nara_render_core::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
+pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
 pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 224;
 const MAX_SOURCE_BYTES: usize = 1_048_576;

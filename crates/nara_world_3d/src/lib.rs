@@ -85,3 +85,6 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
         VolumetricGodraysFeature3d::default(),
     );
 }
+
+#[doc(hidden)]
+pub(crate) mod shader;

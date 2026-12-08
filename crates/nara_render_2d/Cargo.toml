@@ -23,6 +23,8 @@ thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+nara_shader_build.workspace = true
+naga.workspace = true
 encase.workspace = true
 glam.workspace = true
 nara_asset = { workspace = true, features = ["cooked"] }
@@ -75,3 +77,6 @@ wgpu = ["runtime", "material", "dep:bytemuck", "dep:wgpu", "nara_render_core/wgp
 [[test]]
 name = "generation_workflow"
 required-features = ["material"]
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }

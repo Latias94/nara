@@ -80,3 +80,6 @@ where
         .ok_or_else(|| setup_error("a removal hook is already registered"))?;
     Ok(())
 }
+
+#[doc(hidden)]
+pub(crate) mod shader;

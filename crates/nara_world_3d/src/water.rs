@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
+use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
 use nara_core::{Color, Mat3, Mat4, Vec2, Vec3};
@@ -8,7 +9,6 @@ use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dVie
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
     gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
-    shader::builtin::{FFT_OCEAN_3D, WATER_3D},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Transform3d;

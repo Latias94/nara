@@ -3,6 +3,7 @@
 mod geometry;
 pub mod overlay3d;
 mod pipeline;
+pub(crate) mod shader;
 
 pub use overlay3d::{
     BoneOverlay3d, ColliderOverlay3d, DepthMode3d, EditorOverlay3dPass, GizmoHighlight3d,

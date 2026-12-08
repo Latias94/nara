@@ -12,6 +12,11 @@ nara_render_core = { workspace = true, features = ["wgpu"] }
 wgpu.workspace = true
 
 [dev-dependencies]
+naga.workspace = true
 nara_app.workspace = true
 nara_ecs.workspace = true
+nara_shader_build.workspace = true
 nara_window.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }

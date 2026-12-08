@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+links = "nara_render_core_shaders"
 
 [dependencies]
 bcdec_rs = { version = "=0.2.1", optional = true }
@@ -22,6 +23,7 @@ nara_window.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 wesl = { workspace = true, optional = true }
+nara_shader_build = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -37,10 +39,11 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"], optional = true }
 
 [build-dependencies]
-naga.workspace = true
-wesl.workspace = true
+nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [dev-dependencies]
+naga.workspace = true
+nara_shader_build.workspace = true
 nara_asset = { workspace = true, features = ["cooked", "mip-bake"] }
 
 [features]
@@ -50,8 +53,9 @@ serde = ["dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window/serde"
 image = []
 image-runtime = ["image", "runtime"]
 image-import = ["image-runtime", "nara_asset/image-import"]
-material = ["dep:encase", "dep:glam", "dep:naga", "dep:nara_material_derive"]
-shader-wesl = ["dep:naga", "dep:wesl"]
+material = ["dep:nara_shader_build", "dep:encase", "dep:glam", "dep:naga", "dep:nara_material_derive"]
+material-3d = ["material"]
+shader-wesl = ["dep:naga", "dep:wesl", "nara_shader_build/wesl"]
 authoring = ["dep:serde", "nara_asset/authoring"]
 render-prepare = ["image"]
 wgpu = ["runtime", "material", "dep:bcdec_rs", "dep:bytemuck", "dep:pollster", "dep:wgpu"]

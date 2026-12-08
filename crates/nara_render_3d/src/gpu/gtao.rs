@@ -1,3 +1,4 @@
+use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Mat4, Vec3};
 use nara_render_core::{
@@ -6,7 +7,6 @@ use nara_render_core::{
         PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
         begin_color_pass,
     },
-    shader::builtin::GTAO,
 };
 
 use crate::GtaoSettings;

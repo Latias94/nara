@@ -5,7 +5,7 @@ use wesl::{
     syntax::{GlobalDeclaration, Ident, StatementNode, TranslationUnit},
 };
 
-pub(crate) fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Ident> {
+pub fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Ident> {
     match declaration {
         GlobalDeclaration::Declaration(value) => Some(&value.ident),
         GlobalDeclaration::TypeAlias(value) => Some(&value.ident),
@@ -17,10 +17,7 @@ pub(crate) fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Iden
     }
 }
 
-pub(crate) fn visit_statements(
-    declaration: &GlobalDeclaration,
-    mut visit: impl FnMut(&StatementNode),
-) {
+pub fn visit_statements(declaration: &GlobalDeclaration, mut visit: impl FnMut(&StatementNode)) {
     fn walk(node: &StatementNode, visit: &mut impl FnMut(&StatementNode)) {
         visit(node);
         for child in Visit::<StatementNode>::visit(node.node()) {
@@ -35,7 +32,7 @@ pub(crate) fn visit_statements(
 
 // WESL's module walk can visit imports in different orders. WGSL global declarations are
 // order-independent. Sort their serialized forms to stabilize the artifacts and pipeline keys.
-pub(crate) fn emit(
+pub fn emit(
     unit: &TranslationUnit,
     mut declaration: impl FnMut(Option<&Ident>, usize, Range<usize>),
 ) -> String {

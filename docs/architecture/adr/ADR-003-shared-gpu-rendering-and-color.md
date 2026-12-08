@@ -100,10 +100,12 @@ the stock passes on desktop and WebGPU.
 
 ### Shader Modules
 
-- Stock roots and permutations under `crates/nara_render_core/shaders` lower with WESL `=0.6.0`
-  and validate with Naga `=30.0.2`. Build both tile projection variants and stock and custom
-  material bases. Cook also emits validated plain WGSL. `shader-wesl` opts into virtual runtime
-  compilation for development or code-first shaders.
+- Owning crates (`nara_render_core`, `nara_render_2d`, `nara_render_3d`, `nara_world_3d`,
+  `nara_editor_gizmo`) lower their own `shaders/` roots via `nara_shader_build` (WESL `=0.6.0` +
+  Naga `=30.0.2`), resolving shared `core::*` and `pbr::*` modules through Cargo `links` metadata.
+  `nara_render_core` gates the 7 PBR mesh material bases behind `material-3d` so pure 2D builds
+  exclude 3D, World3D, and editor gizmo shaders. Cook also emits validated plain WGSL, and
+  `shader-wesl` opts into virtual runtime compilation for development or code-first shaders.
 - Public modules include `nara::core::math`, `nara::core::color`, `nara::pbr::brdf`, and
   `nara::post::fullscreen`. Entry shaders declare explicit roles (`.2d.wesl`/`.2d.wgsl`,
   `.3d.wesl`/`.3d.wgsl`, `.post.wesl`/`.post.wgsl`, `.ui.wesl`/`.ui.wgsl`), while bare `.wesl` and

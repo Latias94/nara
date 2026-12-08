@@ -4,17 +4,19 @@ use std::{
     sync::Arc,
 };
 
-use js_sys::{Function, Promise, Reflect, Uint8Array};
+use js_sys::{Function, Reflect};
+#[cfg(feature = "material-3d")]
+use js_sys::{Promise, Uint8Array};
 use nara_window::winit::WinitMaintenanceWake;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{GpuContext, GpuDeviceRequirements, WgpuRenderError};
-use crate::{
-    gpu::GpuEpoch,
-    material::{MAX_PSO_MANIFEST_COOKED_BYTES, PsoManifest},
-};
+use crate::gpu::GpuEpoch;
+#[cfg(feature = "material-3d")]
+use crate::material::{MAX_PSO_MANIFEST_COOKED_BYTES, PsoManifest};
 
+#[cfg(feature = "material-3d")]
 /// Reads the optional cooked pipeline inventory from the segmented web boot assets.
 pub async fn load_web_pso_manifest() -> Result<Option<PsoManifest>, JsValue> {
     let boot = Reflect::get(&js_sys::global(), &JsValue::from_str("__nara_boot"))?;

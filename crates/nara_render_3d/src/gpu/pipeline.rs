@@ -2,6 +2,7 @@
 use std::cell::Cell;
 use std::{borrow::Cow, collections::HashMap, mem::size_of, task::Waker};
 
+use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_asset::model::MeshTopology;
 use nara_ecs::Entity;
 use nara_render_core::gpu::{
@@ -11,9 +12,7 @@ use nara_render_core::{
     material::{
         CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
     },
-    shader::builtin::{
-        ATMOSPHERIC_SKY, PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
-    },
+    shader::builtin::{PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT},
 };
 
 use crate::{MsaaSamples, sky::AtmosphereParams};

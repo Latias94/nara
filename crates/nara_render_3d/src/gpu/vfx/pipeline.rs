@@ -1,8 +1,8 @@
 use std::mem::size_of;
 
-use nara_render_core::{
-    gpu::{RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry},
-    shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
+use crate::shader::builtin::{PBR_VFX, PBR_VFX_MSAA};
+use nara_render_core::gpu::{
+    RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
 
 use crate::vfx::VfxBlendMode;

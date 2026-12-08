@@ -12,12 +12,10 @@ pub mod builtin {
     any(unix, windows)
 ))]
 mod import;
-#[cfg(feature = "shader-wesl")]
-mod lowering;
 #[cfg(feature = "material")]
 mod post_process;
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
-pub mod uniformity;
+pub use nara_shader_build::uniformity;
 #[cfg(feature = "shader-wesl")]
 mod wesl;
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
@@ -28,13 +26,18 @@ const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[cfg(all(
     feature = "authoring",
+    feature = "material-3d",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+pub use self::import::register_material_3d_wesl_importer;
+#[cfg(all(
+    feature = "authoring",
     feature = "material",
     feature = "shader-wesl",
     any(unix, windows)
 ))]
-pub use self::import::{
-    lower_project_wesl, register_material_3d_wesl_importer, register_post_process_wesl_importer,
-};
+pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
 #[cfg(feature = "material")]
@@ -55,152 +58,63 @@ pub use self::wgsl::{parse_wgsl, validate_wgsl};
 mod tests {
     use super::builtin;
 
-    fn assert_wgsl_float_literals_fit_f32(name: &str, wgsl: &str) {
-        let max_f32 = f64::from(f32::MAX);
-        let bytes = wgsl.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            let prev_ident =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if !prev_ident && bytes[i].is_ascii_digit() {
-                if bytes[i] == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
-                    i += 2;
-                    while i < bytes.len()
-                        && (bytes[i].is_ascii_hexdigit()
-                            || matches!(
-                                bytes[i],
-                                b'.' | b'p' | b'P' | b'+' | b'-' | b'f' | b'h' | b'u' | b'i'
-                            ))
-                    {
-                        i += 1;
-                    }
-                    continue;
-                }
-                let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                let mut is_float = false;
-                if i < bytes.len() && bytes[i] == b'.' {
-                    is_float = true;
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-                    is_float = true;
-                    i += 1;
-                    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-                        i += 1;
-                    }
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                let end = i;
-                if i < bytes.len() && matches!(bytes[i], b'f' | b'h' | b'u' | b'i') {
-                    i += 1;
-                }
-                if is_float {
-                    let literal = &wgsl[start..end];
-                    let value: f64 = literal.parse().unwrap_or_else(|error| {
-                        panic!("{name}: failed to parse WGSL float literal {literal:?}: {error}")
-                    });
-                    assert!(
-                        value.is_finite() && value.abs() <= max_f32,
-                        "{name}: WGSL float literal {literal:?} exceeds strict f32::MAX ({max_f32:e})"
-                    );
-                }
-                continue;
-            }
-            i += 1;
-        }
-    }
-
     #[test]
     fn builtin_shaders_keep_float_literals_within_strict_wgsl_f32_range() {
         for &(name, wgsl) in builtin::ALL_BUILTINS {
-            assert_wgsl_float_literals_fit_f32(name, wgsl);
+            nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);
         }
-        assert!(
-            !builtin::IBL_BAKE.contains("fn unit("),
-            "standalone IBL_BAKE shader should strip unused core::math::unit"
-        );
     }
 
     #[cfg(any(feature = "material", feature = "shader-wesl"))]
     #[test]
-    fn strip_preserves_all_lighting_trail_and_gizmo_entry_points() {
-        use naga::ShaderStage::{Compute, Fragment, Vertex};
-        use naga::valid::{Capabilities, ValidationFlags, Validator};
+    fn baseline_wgsl_validation_reports_the_operation_and_fix() {
+        use super::wgsl::{parse_wgsl, validate_wgsl};
 
-        for (name, source, entries) in [
-            (
-                "LIGHTING_2D",
-                builtin::LIGHTING_2D,
-                &[
-                    (Vertex, "vs_main"),
-                    (Fragment, "fs_main"),
-                    (Fragment, "fs_mixed"),
-                    (Fragment, "fs_alpha"),
-                ][..],
-            ),
-            (
-                "TILED_LIGHTS_2D",
-                builtin::TILED_LIGHTS_2D,
-                &[(Compute, "bin_lights")][..],
-            ),
-            (
-                "SHADOW_FIELD_2D",
-                builtin::SHADOW_FIELD_2D,
-                &[(Compute, "seed"), (Compute, "flood"), (Compute, "evaluate")][..],
-            ),
-            (
-                "TRAIL_VERTEX_2D",
-                builtin::TRAIL_VERTEX_2D,
-                &[(Vertex, "vs_main")][..],
-            ),
-            (
-                "EDITOR_GIZMO_3D",
-                builtin::EDITOR_GIZMO_3D,
-                &[
-                    (Vertex, "vs_geometry"),
-                    (Vertex, "vs_grid"),
-                    (Fragment, "fs_visible"),
-                    (Fragment, "fs_occluded"),
-                    (Fragment, "fs_grid"),
-                ][..],
-            ),
-        ] {
-            let module = naga::front::wgsl::parse_str(source).unwrap();
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
-                .validate(&module)
-                .unwrap();
-            assert_eq!(module.entry_points.len(), entries.len(), "{name}");
-            for &(stage, entry) in entries {
-                assert!(
-                    module
-                        .entry_points
-                        .iter()
-                        .any(|point| point.stage == stage && point.name == entry),
-                    "{name} is missing {stage:?} entry point {entry}"
-                );
+        let source = "
+            @group(0) @binding(0) var image: texture_2d<f32>;
+            @group(0) @binding(1) var image_sampler: sampler;
+            @fragment fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
+                if uv.x > 0.0 { return textureSample(image, image_sampler, uv); }
+                return vec4f(0.0);
             }
-        }
+        ";
+        let error = validate_wgsl(&parse_wgsl(source).unwrap(), source).unwrap_err();
+        assert!(
+            error.contains("requires uniform fragment control flow"),
+            "{error}"
+        );
+        assert!(
+            error.contains("textureSampleLevel or textureSampleGrad"),
+            "{error}"
+        );
+        assert!(error.contains("WGSL line"), "{error}");
+    }
+
+    #[cfg(feature = "shader-wesl")]
+    #[test]
+    fn assembled_wesl_reports_the_exact_imported_operation_line() {
+        use super::wesl::{WeslSource, lower_wesl};
+
+        let entry = WeslSource::new(
+            "fx/surface.3d.wesl",
+            "import super::details::shade;\nfn hook(uv: vec2f) -> f32 { return shade(uv); }",
+        );
+        let lowered = lower_wesl(entry, |path, _| {
+            assert_eq!(path, "fx/details.wesl");
+            Ok("// Imported helper.\nfn shade(uv: vec2f) -> f32 {\n    let dx = dpdx(uv.x);\n    @if(DISABLED) let unused = dpdx(uv.y);\n\n    if uv.x > 0.0 {\n        return dx + dpdx(uv.y);\n    }\n    return dx;\n}".into())
+        })
+        .unwrap();
+        let prefix =
+            "@fragment fn main(@location(0) uv: vec2f) -> @location(0) f32 { return hook(uv); }\n";
+        let source = format!("{prefix}{}", lowered.wgsl());
+        let module = lowered.parse_assembled(&source, prefix.len()).unwrap();
+        let error = lowered
+            .validate_assembled(&module, &source, prefix.len())
+            .unwrap_err();
+        assert!(error.contains("fx/details.wesl:7:21"), "{error}");
+        assert!(
+            error.contains("dpdx requires uniform fragment control flow"),
+            "{error}"
+        );
     }
 }

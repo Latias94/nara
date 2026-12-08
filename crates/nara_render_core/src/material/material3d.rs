@@ -8,7 +8,7 @@ use naga::{
 };
 
 use crate::shader::builtin::{
-    PBR_FALLBACK_FULL, PBR_MATERIAL_DEFAULT_HOOKS, PBR_MATERIAL_FULL,
+    PBR_FALLBACK_FULL, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS,
     PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES,
 };
@@ -95,7 +95,7 @@ pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
     for base in [PBR_MATERIAL_FULL, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT] {
         fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
     }
-    for &(name, source) in PBR_MATERIAL_DEFAULT_HOOKS {
+    for &(name, source) in PBR_MATERIAL_FULL_DEFAULT_HOOKS {
         fingerprint.update(blake3::hash(name.as_bytes()).as_bytes());
         fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
     }
@@ -480,7 +480,7 @@ fn write_shader(
     if scene_color {
         writer.write_str(SCENE_COLOR_BINDINGS)?;
     }
-    for &(_, default) in PBR_MATERIAL_DEFAULT_HOOKS.iter().filter(|(name, _)| {
+    for &(_, default) in PBR_MATERIAL_FULL_DEFAULT_HOOKS.iter().filter(|(name, _)| {
         !Hook::ALL
             .into_iter()
             .any(|hook| hooks.contains(hook) && hook.name() == *name)
@@ -640,4 +640,5 @@ fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/material/material3d.rs"]
 mod tests;

@@ -3,15 +3,14 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Color, Mat3, Mat4, Vec3};
 use nara_ecs::{Component, World};
 use nara_render_3d::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
 };
-use nara_render_core::{
-    ExtractedView, RenderFramePacket, gpu::WgpuRenderError, shader::builtin::TERRAIN_3D,
-};
+use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Transform3d;
 

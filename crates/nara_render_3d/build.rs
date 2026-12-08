@@ -1,0 +1,87 @@
+use std::{env, error::Error, path::PathBuf};
+
+use nara_shader_build::build::{
+    BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
+    write_builtins,
+};
+
+const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("PBR_PACK_LAYER", "pbr::pack_layer")
+    },
+    BuiltinShader {
+        name: "IBL_BAKE",
+        entry: "pbr::ibl_bake",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("ATMOSPHERIC_IBL", false)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "IBL_ATMOSPHERIC_PROJECT",
+        entry: "pbr::ibl_bake",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("ATMOSPHERIC_IBL", true)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "ATMOSPHERIC_SKY",
+        entry: "pbr::sky",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[
+            ("PBR_FULL", false),
+            ("PBR_LIT", false),
+            ("CUSTOM_MATERIAL", true),
+        ],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
+    BuiltinShader::stock("PBR_CULL", "pbr::cull"),
+    BuiltinShader::stock("GTAO", "pbr::gtao"),
+    BuiltinShader {
+        name: "PBR_VFX",
+        entry: "pbr::vfx",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("VFX_MSAA", false)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "PBR_VFX_MSAA",
+        entry: "pbr::vfx",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("VFX_MSAA", true)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "DECALS",
+        entry: "pbr::decals",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("DECAL_MSAA", false)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        name: "DECALS_MSAA",
+        entry: "pbr::decals",
+        hooks: &[],
+        hook_metadata: HookMetadata::None,
+        features: &[("DECAL_MSAA", true)],
+        capabilities: BuiltinCapabilities::Default,
+    },
+];
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let shaders =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
+            .join("shaders");
+    println!("cargo:shaders_dir={}", shaders.display());
+    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let resolver = MultiRootResolver::new([shaders, core_shaders]);
+    write_builtins(&resolver, SHADERS)?;
+    Ok(())
+}

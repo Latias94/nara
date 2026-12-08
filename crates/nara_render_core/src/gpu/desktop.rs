@@ -45,7 +45,7 @@ const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 
 #[cfg(target_arch = "wasm32")]
 mod web;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "material-3d"))]
 pub use web::load_web_pso_manifest;
 
 /// Facts published after the rendered surface texture is handed to WGPU for presentation.

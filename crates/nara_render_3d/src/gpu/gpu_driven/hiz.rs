@@ -1,6 +1,8 @@
 use std::{borrow::Cow, num::NonZeroU64, sync::Weak};
 
-use nara_render_core::{Extent2d, gpu::RenderPassContext, shader::builtin::PBR_HIZ};
+use nara_render_core::{Extent2d, gpu::RenderPassContext};
+
+use crate::shader::builtin::PBR_HIZ;
 
 use crate::MsaaSamples;
 

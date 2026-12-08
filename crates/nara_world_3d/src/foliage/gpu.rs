@@ -4,13 +4,11 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use crate::shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{
-    gpu::WgpuRenderError,
-    shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D},
-};
+use nara_render_core::gpu::WgpuRenderError;
 
 use crate::{
     Heightfield3dAsset,

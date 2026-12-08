@@ -1,0 +1,100 @@
+//! Compiled stock shaders owned by this renderer.
+
+pub(crate) mod builtin {
+    include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use naga::{
+        ShaderStage::{Compute, Fragment, Vertex},
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    use super::builtin;
+
+    #[test]
+    fn builtin_float_literals_fit_f32() {
+        for &(name, wgsl) in builtin::ALL_BUILTINS {
+            nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);
+        }
+    }
+
+    #[test]
+    fn builtin_entry_points_survive_lowering() {
+        for (name, source, expected) in [
+            (
+                "FOLIAGE_CULL_3D",
+                builtin::FOLIAGE_CULL_3D,
+                &[
+                    (Compute, "cs_count"),
+                    (Compute, "cs_scan"),
+                    (Compute, "cs_main"),
+                ][..],
+            ),
+            (
+                "FOLIAGE_3D",
+                builtin::FOLIAGE_3D,
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "TERRAIN_3D",
+                builtin::TERRAIN_3D,
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "WATER_3D",
+                builtin::WATER_3D,
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "FFT_OCEAN_3D",
+                builtin::FFT_OCEAN_3D,
+                &[
+                    (Compute, "init_h0"),
+                    (Compute, "evolve_spectrum"),
+                    (Compute, "ifft_rows"),
+                    (Compute, "ifft_cols"),
+                    (Compute, "pack_ocean_maps"),
+                ][..],
+            ),
+            (
+                "CLOUDS_NOISE_3D",
+                builtin::CLOUDS_NOISE_3D,
+                &[(Compute, "generate_noise")][..],
+            ),
+            (
+                "CLOUDS_3D",
+                builtin::CLOUDS_3D,
+                &[
+                    (Compute, "raymarch"),
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                ][..],
+            ),
+            (
+                "GODRAYS_3D",
+                builtin::GODRAYS_3D,
+                &[
+                    (Compute, "raymarch"),
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                ][..],
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+            let actual: HashSet<_> = module
+                .entry_points
+                .iter()
+                .map(|point| (point.stage, point.name.as_str()))
+                .collect();
+            let expected: HashSet<_> = expected.iter().copied().collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+}

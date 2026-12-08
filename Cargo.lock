@@ -2737,10 +2737,12 @@ name = "nara_editor_gizmo"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "naga",
  "nara_app",
  "nara_core",
  "nara_ecs",
  "nara_render_core",
+ "nara_shader_build",
  "nara_window",
  "wgpu",
 ]
@@ -2938,6 +2940,7 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_shader_build",
  "nara_window",
  "serde",
  "tempfile",
@@ -2962,6 +2965,7 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_shader_build",
  "nara_window",
  "thiserror 2.0.21",
  "wgpu",
@@ -2984,6 +2988,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_shader_build",
  "nara_window",
  "pollster",
  "serde",
@@ -3064,6 +3069,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_shader_build"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "wesl",
+]
+
+[[package]]
 name = "nara_ui"
 version = "0.1.0"
 dependencies = [
@@ -3119,6 +3132,7 @@ name = "nara_world_3d"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "naga",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -3128,6 +3142,7 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_shader_build",
  "thiserror 2.0.21",
  "wgpu",
 ]

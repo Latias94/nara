@@ -2,10 +2,13 @@ use std::{collections::BTreeMap, io, str, sync::LazyLock};
 
 use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_3D_EXTENSIONS,
-    SHADER_3D_IMPORTER, SHADER_LIB_EXTENSIONS,
+    POST_PROCESS_SHADER_EXTENSIONS, POST_PROCESS_SHADER_IMPORTER, SHADER_LIB_EXTENSIONS,
 };
 
+#[cfg(feature = "material-3d")]
+use nara_asset::{SHADER_3D_EXTENSIONS, SHADER_3D_IMPORTER};
+
+#[cfg(feature = "material-3d")]
 use crate::material::{
     MATERIAL_3D_HOOK_ABI_VERSION, MAX_MATERIAL_3D_SOURCE_BYTES, Material3dOptions,
     Material3dShaderAsset, MaterialLayoutTier, compile_material_3d, compile_material_3d_lowered,
@@ -19,7 +22,7 @@ use super::{
 
 const UNIFORMITY_RULES_VERSION: u32 = 1;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "material-3d"))]
 mod tests {
     use super::*;
 
@@ -97,6 +100,7 @@ impl AssetImporter for PostProcessWeslImporter {
     }
 }
 
+#[cfg(feature = "material-3d")]
 /// Registers the project importer for `.3d.wesl` and `.3d.wgsl` material hook products.
 pub fn register_material_3d_wesl_importer(
     importers: &mut ImporterRegistry,
@@ -104,8 +108,10 @@ pub fn register_material_3d_wesl_importer(
     importers.register(Material3dShaderImporter)
 }
 
+#[cfg(feature = "material-3d")]
 struct Material3dShaderImporter;
 
+#[cfg(feature = "material-3d")]
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Material3dSettings {
@@ -115,6 +121,7 @@ struct Material3dSettings {
     uses_scene_color: bool,
 }
 
+#[cfg(feature = "material-3d")]
 impl AssetImporter for Material3dShaderImporter {
     fn id(&self) -> &str {
         SHADER_3D_IMPORTER

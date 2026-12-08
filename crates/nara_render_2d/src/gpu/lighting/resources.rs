@@ -384,7 +384,7 @@ impl ViewBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nara_render_core::shader::builtin::LIGHTING_2D;
+    use crate::shader::builtin::LIGHTING_2D;
     use std::mem::{offset_of, size_of};
 
     #[test]
