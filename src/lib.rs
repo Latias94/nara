@@ -320,8 +320,9 @@ pub mod prelude {
     };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, BaseColorRenderImage, BoneSocket, BoneSocketTarget, Camera3d,
-        CameraShading3d, CameraShake3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
+        AmbientLight, AtmosphericSky3d, BaseColorRenderImage, BoneSocket, BoneSocketTarget,
+        Camera3d, CameraShading3d, CameraShake3d, DayNightCycle3d, DayNightMoonLight,
+        DayNightSample, DayNightSunLight, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
         Fog3d, FogMode3d, GtaoSettings, IkPole3d, IrradianceProbe3d, IrradianceSh3d, Lightmap3d,
         LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d,
         LodLevel3dHandles, LodState, LookAtIk3d, Material3d, Material3dOptions, MaterialLayoutTier,
@@ -444,7 +445,9 @@ pub mod prelude {
     pub use nara_world_3d::TerrainCollider3d;
     #[cfg(feature = "world-3d")]
     pub use nara_world_3d::{
-        Heightfield3dAsset, Terrain3d, TerrainLayer3d, Water3d, WaterPlanarReflections,
+        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, OceanSpectrumConfig,
+        ProceduralTree3d, Terrain3d, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
+        VolumetricClouds3d, VolumetricGodrays3d, Water3d, WaterPlanarReflections, WaterWaveModel,
         World3dPlugin,
     };
 }

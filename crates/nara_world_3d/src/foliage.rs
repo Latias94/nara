@@ -225,6 +225,7 @@ impl RenderFeature3d for FoliageFeature3d {
                     let local_from_world = world_from_local.inverse();
                     local_from_world.is_finite().then(|| ExtractedField {
                         surface: Surface {
+                            entity,
                             component: field.clone(),
                             world_from_local,
                             local_from_world,
