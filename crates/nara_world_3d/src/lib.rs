@@ -1,18 +1,24 @@
 //! Cooked heightfields, camera-centered terrain, and refractive water for the 3D renderer.
 
 mod clipmap;
+mod clouds;
 #[cfg(feature = "physics")]
 mod collider;
+mod godrays;
 mod gpu;
 mod heightfield;
 mod terrain;
 mod water;
 
+pub use clouds::{VolumetricClouds3d, VolumetricCloudsFeature3d};
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
+pub use godrays::{VolumetricGodrays3d, VolumetricGodraysFeature3d};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
-pub use water::{Water3d, WaterFeature3d, WaterPlanarReflections};
+pub use water::{
+    OceanSpectrumConfig, Water3d, WaterFeature3d, WaterPlanarReflections, WaterWaveModel,
+};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::AssetAppExt;
@@ -60,5 +66,13 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     pass.register_feature(
         RenderFeature3dStage::BeforeTransparent,
         WaterFeature3d::default(),
+    );
+    pass.register_feature(
+        RenderFeature3dStage::AfterTransparent,
+        VolumetricCloudsFeature3d::default(),
+    );
+    pass.register_feature(
+        RenderFeature3dStage::AfterTransparent,
+        VolumetricGodraysFeature3d::default(),
     );
 }

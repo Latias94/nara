@@ -1,0 +1,684 @@
+use nara_core::{Vec2, Vec3};
+use nara_world_3d::{
+    OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d, WaterWaveModel,
+};
+
+#[test]
+fn ocean_spectrum_sanitizes_resolution_and_wind() {
+    assert_eq!(Water3d::default().wave_model, WaterWaveModel::Gerstner);
+    let defaults = OceanSpectrumConfig::default();
+    assert_eq!(defaults.resolution, 128);
+    assert!(defaults.wind_direction.is_normalized());
+    let config = OceanSpectrumConfig {
+        resolution: 111,
+        patch_size: f32::NAN,
+        wind_speed: -2.0,
+        wind_direction: Vec2::new(3.0, 4.0),
+        choppiness: f32::INFINITY,
+        amplitude_scale: -1.0,
+        foam_threshold: -1.0,
+        foam_strength: 2.0,
+        caustic_strength: -1.0,
+        seed: 42,
+    }
+    .sanitized();
+    assert_eq!(config.resolution, 128);
+    assert_eq!(config.patch_size, defaults.patch_size);
+    assert_eq!(config.wind_speed, 0.0);
+    assert!(config.wind_direction.abs_diff_eq(Vec2::new(0.6, 0.8), 1e-6));
+    assert_eq!(config.choppiness, defaults.choppiness);
+    assert_eq!(config.amplitude_scale, 0.0);
+    assert_eq!(config.foam_threshold, 0.0);
+    assert_eq!(config.foam_strength, 1.0);
+    assert_eq!(config.caustic_strength, 0.0);
+    assert_eq!(config.seed, 42);
+    let large = OceanSpectrumConfig {
+        resolution: u32::MAX,
+        wind_direction: Vec2::splat(1.0e30),
+        ..defaults
+    }
+    .sanitized();
+    assert_eq!(large.resolution, 256);
+    assert!(large.wind_direction.is_normalized());
+    let small = OceanSpectrumConfig {
+        resolution: 0,
+        wind_direction: Vec2::ZERO,
+        ..defaults
+    }
+    .sanitized();
+    assert_eq!(small.resolution, 64);
+    assert_eq!(small.wind_direction, defaults.wind_direction);
+}
+
+#[test]
+fn clouds_sanitize_layer_density_and_step_counts() {
+    let defaults = VolumetricClouds3d::default();
+    let clouds = VolumetricClouds3d {
+        enabled: false,
+        base_altitude: f32::NAN,
+        layer_thickness: -5.0,
+        coverage: 2.0,
+        density: -1.0,
+        wind_velocity: Vec2::new(f32::NAN, -2.0),
+        cloud_scale: 0.0,
+        ray_steps: 0,
+        light_steps: 300,
+        forward_scattering: 3.0,
+        resolution_scale: 0.1,
+        ..defaults
+    }
+    .sanitized();
+    assert!(!clouds.enabled);
+    assert_eq!(clouds.base_altitude, defaults.base_altitude);
+    assert!(clouds.layer_thickness > 0.0 && clouds.cloud_scale > 0.0);
+    assert_eq!((clouds.coverage, clouds.density), (1.0, 0.0));
+    assert_eq!(
+        clouds.wind_velocity,
+        Vec2::new(defaults.wind_velocity.x, -2.0)
+    );
+    assert_eq!((clouds.ray_steps, clouds.light_steps), (8, 12));
+    assert!(clouds.forward_scattering < 1.0);
+    assert_eq!(clouds.resolution_scale, 0.25);
+}
+
+#[test]
+fn godrays_sanitize_distances_steps_and_radiance() {
+    let defaults = VolumetricGodrays3d::default();
+    let rays = VolumetricGodrays3d {
+        intensity: -2.0,
+        density: f32::NAN,
+        anisotropy: -3.0,
+        max_distance: -5.0,
+        ray_steps: 200,
+        tint: nara_core::Color::rgb(f32::INFINITY, -1.0, 2.0),
+        resolution_scale: 4.0,
+        ..defaults
+    }
+    .sanitized();
+    assert_eq!(rays.intensity, 0.0);
+    assert_eq!(rays.density, defaults.density);
+    assert!(rays.anisotropy > -1.0);
+    assert_eq!(rays.max_distance, 0.0);
+    assert_eq!(rays.ray_steps, 48);
+    assert_eq!(
+        Vec3::new(rays.tint.r, rays.tint.g, rays.tint.b),
+        Vec3::Z * 2.0
+    );
+    assert_eq!(rays.resolution_scale, 1.0);
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::{f32::consts::FRAC_PI_4, io::Write, sync::Arc, time::Duration};
+
+    use nara_app::VirtualTime;
+    use nara_asset::model::{Material3dAsset, Material3dDescriptor, ShadingModel3d};
+    use nara_core::{Color, Mat4};
+    use nara_ecs::{Entity, World};
+    use nara_render_3d::{
+        Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster, Projection3d,
+        ShadowConfig3d, StandardMaterial, geometry,
+    };
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+        build_image_render_frame_packet,
+        gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
+    };
+    use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+    use nara_world_3d::install_world_3d_features;
+
+    use super::*;
+
+    struct Frame {
+        extent: Extent2d,
+        rgba: Vec<[u8; 4]>,
+        work: WgpuNativeWorkStats,
+    }
+
+    impl Frame {
+        fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
+            self.rgba[y * self.extent.width as usize + x]
+        }
+
+        fn assert_no_allocations(&self) {
+            assert_eq!(self.work.created_buffer_calls, 0, "{:?}", self.work);
+            assert_eq!(self.work.created_texture_calls, 0, "{:?}", self.work);
+        }
+
+        fn capture(&self, name: &str) {
+            if let Some(dir) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
+                let path = std::path::Path::new(&dir).join(format!("{name}.ppm"));
+                let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+                write!(
+                    file,
+                    "P6\n{} {}\n255\n",
+                    self.extent.width, self.extent.height
+                )
+                .unwrap();
+                for pixel in &self.rgba {
+                    file.write_all(&pixel[..3]).unwrap();
+                }
+                file.flush().unwrap();
+            }
+        }
+    }
+
+    struct RenderTest {
+        gpu: GpuContext,
+        renderer: Renderer,
+        image: RenderImagePacket,
+        generation: RenderFrameSourceGeneration,
+        frame: u64,
+        stride: u32,
+        readback: wgpu::Buffer,
+    }
+
+    impl RenderTest {
+        fn new(width: u32, height: u32) -> Self {
+            let gpu = GpuContext::request(
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+                ),
+                None,
+            )
+            .expect("native WGPU adapter");
+            let mut renderer = Renderer::new(gpu.clone());
+            let mut pass = Gpu3dPass::default();
+            install_world_3d_features(&mut pass);
+            renderer
+                .passes_mut()
+                .register_view_pass(ViewDimension::ThreeD, pass)
+                .unwrap();
+            let extent = Extent2d::new(width, height).unwrap();
+            let image =
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+            let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let readback = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ocean_volumetrics_readback"),
+                size: u64::from(stride * height),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self {
+                gpu,
+                renderer,
+                image,
+                generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                frame: 0,
+                stride,
+                readback,
+            }
+        }
+
+        fn view(
+            &self,
+            camera: Entity,
+            viewport: ViewportRect,
+            pose: Mat4,
+            projection: Projection3d,
+            load: ViewLoadOp,
+        ) -> ExtractedView {
+            ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: camera,
+                target: RenderTarget::Image(self.image.image()),
+                viewport,
+                mapping: projection.view_mapping(pose, viewport).unwrap().into(),
+                order: 0,
+                load,
+            }
+        }
+
+        fn draw(&mut self, world: &World, views: &[ExtractedView]) -> Frame {
+            let mut extracted = ExtractedViews::default();
+            for (order, &view) in views.iter().enumerate() {
+                extracted.push(ExtractedView {
+                    order: order as i32,
+                    ..view
+                });
+            }
+            let packet = build_image_render_frame_packet(
+                self.generation,
+                self.frame,
+                &extracted,
+                self.image,
+            )
+            .unwrap()
+            .unwrap();
+            self.frame += 1;
+            let (output, report) = self
+                .renderer
+                .render_to_image(world, &RenderInput::capture(world, packet))
+                .unwrap();
+            self.renderer.check_errors().unwrap();
+            let extent = self.image.extent();
+            let mut encoder = self
+                .gpu
+                .device()
+                .create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                output.native_texture().unwrap().as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        bytes_per_row: Some(self.stride),
+                        ..Default::default()
+                    },
+                },
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = self.gpu.queue().submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = self.readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+            let timeout = Duration::from_secs(15);
+            self.gpu
+                .device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(timeout),
+                })
+                .unwrap();
+            rx.recv_timeout(timeout).unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let rgba = mapped
+                .chunks_exact(self.stride as usize)
+                .flat_map(|row| {
+                    row[..extent.width as usize * 4]
+                        .chunks_exact(4)
+                        .map(|pixel| pixel.try_into().unwrap())
+                })
+                .collect();
+            drop(mapped);
+            self.readback.unmap();
+            drop(output);
+            self.renderer.poll_gpu().unwrap();
+            Frame {
+                extent,
+                rgba,
+                work: report.work,
+            }
+        }
+    }
+
+    fn camera_pose(position: Vec3, target: Vec3) -> Mat4 {
+        Transform3d::looking_at(position, target, Vec3::Y)
+            .unwrap()
+            .affine()
+            .into()
+    }
+
+    fn sun(world: &mut World, position: Vec3, intensity: f32, shadows_enabled: bool) -> Entity {
+        let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Z).unwrap();
+        world
+            .spawn((
+                DirectionalLight {
+                    color: Color::WHITE,
+                    intensity,
+                    shadows_enabled,
+                },
+                GlobalTransform3d::from_transform(transform),
+            ))
+            .id()
+    }
+
+    fn box_mesh(world: &mut World, center: Vec3, size: Vec3, color: Color) -> Entity {
+        let transform = Transform3d::from_translation(center);
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color: color,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        })
+        .unwrap();
+        world
+            .spawn((
+                Mesh3d(geometry::cuboid(size).unwrap()),
+                StandardMaterial(Arc::new(material)),
+                transform,
+                GlobalTransform3d::from_transform(transform),
+            ))
+            .id()
+    }
+
+    fn brightness(pixel: [u8; 4]) -> u16 {
+        pixel[..3].iter().copied().map(u16::from).sum()
+    }
+
+    fn brighter_pixels(lit: &Frame, reference: &Frame, threshold: u16) -> usize {
+        lit.rgba
+            .iter()
+            .zip(&reference.rgba)
+            .filter(|(a, b)| brightness(**a) > brightness(**b) + threshold)
+            .count()
+    }
+
+    fn twilight() -> Color {
+        Color::rgb(0.008, 0.012, 0.027)
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn fft_ocean_displaces_the_surface_and_forms_whitecaps_without_steady_allocations() {
+        let mut test = RenderTest::new(160, 112);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(6.0, 12.0, -4.0), 2.5, false);
+        world.insert_resource(VirtualTime::default());
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(20.0),
+                    subdivisions: 64,
+                    wave_amplitude: 0.0,
+                    foam_depth: 0.0,
+                    ..Default::default()
+                },
+                Transform3d::IDENTITY,
+                GlobalTransform3d::IDENTITY,
+            ))
+            .id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let view = test.view(
+            camera,
+            ViewportRect::from_extent(test.image.extent()).unwrap(),
+            camera_pose(Vec3::new(0.0, 8.0, 20.0), Vec3::ZERO),
+            Projection3d::Perspective {
+                fov_y: FRAC_PI_4,
+                near: 0.1,
+                far: Some(100.0),
+            },
+            ViewLoadOp::Clear(twilight()),
+        );
+        let gerstner = test.draw(&world, &[view]);
+        let sky = gerstner.pixel(0, 0);
+        let with_foam = OceanSpectrumConfig {
+            amplitude_scale: 1.8,
+            ..Default::default()
+        };
+        for resolution in [64, 128, 256] {
+            let config = OceanSpectrumConfig {
+                resolution,
+                ..with_foam
+            };
+            world.get_mut::<Water3d>(water).unwrap().wave_model =
+                WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                    foam_strength: 0.0,
+                    ..config
+                });
+            let no_foam = test.draw(&world, &[view]);
+            let displaced_edge = gerstner
+                .rgba
+                .iter()
+                .zip(&no_foam.rgba)
+                .filter(|(calm, moving)| (**calm == sky) != (**moving == sky))
+                .count();
+            assert!(
+                displaced_edge > 35,
+                "{resolution}: only {displaced_edge} displaced edge pixels"
+            );
+            world.get_mut::<Water3d>(water).unwrap().wave_model =
+                WaterWaveModel::FftSpectrum(config);
+            let breaking = test.draw(&world, &[view]);
+            breaking.assert_no_allocations();
+            let whitecaps = brighter_pixels(&breaking, &no_foam, 30);
+            assert!(
+                whitecaps > 20,
+                "{resolution}: only {whitecaps} bright whitecap pixels"
+            );
+            if resolution == 128 {
+                breaking.capture("fft-ocean-whitecaps");
+            }
+        }
+        world.get_mut::<Water3d>(water).unwrap().wave_model = WaterWaveModel::Gerstner;
+        let switched = test.draw(&world, &[view]);
+        switched.assert_no_allocations();
+        assert_eq!(switched.rgba, gerstner.rgba);
+        world.get_mut::<Water3d>(water).unwrap().wave_model =
+            WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                resolution: 256,
+                ..with_foam
+            });
+        let stationary = test.draw(&world, &[view]);
+        stationary.assert_no_allocations();
+        for frame in 1..=8 {
+            world.resource_mut::<VirtualTime>().elapsed = Duration::from_millis(frame * 230);
+            let evolved = test.draw(&world, &[view]);
+            evolved.assert_no_allocations();
+            assert!(
+                brighter_pixels(&evolved, &stationary, 24) > 80,
+                "ocean phase did not visibly evolve on frame {frame}"
+            );
+        }
+
+        // A flat FFT surface over the same shallow bottom isolates the caustic contribution.
+        box_mesh(
+            &mut world,
+            Vec3::new(0.0, -0.85, 0.0),
+            Vec3::new(24.0, 0.5, 24.0),
+            Color::rgb(0.28, 0.23, 0.14),
+        );
+        let shallow = OceanSpectrumConfig {
+            resolution: 256,
+            amplitude_scale: 0.0,
+            caustic_strength: 0.0,
+            ..with_foam
+        };
+        world.get_mut::<Water3d>(water).unwrap().wave_model = WaterWaveModel::FftSpectrum(shallow);
+        let unlit_bottom = test.draw(&world, &[view]);
+        world.get_mut::<Water3d>(water).unwrap().wave_model =
+            WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                caustic_strength: 0.85,
+                ..shallow
+            });
+        let shimmer = test.draw(&world, &[view]);
+        assert!(brighter_pixels(&shimmer, &unlit_bottom, 20) > 160);
+        shimmer.capture("fft-ocean-shallow-caustics");
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn clouds_light_the_sky_behind_opaque_geometry_in_off_and_x4_split_views() {
+        let mut test = RenderTest::new(193, 97);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(5.0, 11.0, -9.0), 4.0, false);
+        box_mesh(
+            &mut world,
+            Vec3::new(0.0, 7.4, -12.0),
+            Vec3::new(2.8, 5.0, 1.0),
+            Color::rgb(0.19, 0.025, 0.02),
+        );
+        let left = world.spawn(Camera3d::default()).id();
+        let right = world.spawn(Camera3d::default()).id();
+        let projection = Projection3d::Perspective {
+            fov_y: FRAC_PI_4,
+            near: 0.1,
+            far: None,
+        };
+        let views = [
+            test.view(
+                left,
+                ViewportRect::new(0, 0, 95, 97).unwrap(),
+                camera_pose(Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 6.5, -10.0)),
+                projection,
+                ViewLoadOp::Clear(twilight()),
+            ),
+            test.view(
+                right,
+                ViewportRect::new(95, 0, 98, 97).unwrap(),
+                camera_pose(Vec3::new(20.0, 4.0, 0.0), Vec3::new(20.0, -4.0, -8.0)),
+                projection,
+                ViewLoadOp::ClearViewport(Color::rgb(0.035, 0.012, 0.009)),
+            ),
+        ];
+        let clouds = world
+            .spawn(VolumetricClouds3d {
+                enabled: false,
+                ..Default::default()
+            })
+            .id();
+        for (samples, capture) in [
+            (MsaaSamples::Off, "clouds-off"),
+            (MsaaSamples::X4, "clouds-x4"),
+        ] {
+            for camera in [left, right] {
+                world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            }
+            world.get_mut::<VolumetricClouds3d>(clouds).unwrap().enabled = false;
+            let clear = test.draw(&world, &views);
+            world.get_mut::<VolumetricClouds3d>(clouds).unwrap().enabled = true;
+            let cloudy = test.draw(&world, &views);
+            cloudy.capture(capture);
+            let bright = brighter_pixels(&cloudy, &clear, 36);
+            assert!(
+                bright > 600,
+                "{samples:?}: only {bright} pixels brightened by clouds"
+            );
+            let obstacle = clear.pixel(47, 48);
+            assert!(
+                obstacle[0] > obstacle[2].saturating_add(30),
+                "foreground marker is missing: {obstacle:?}"
+            );
+            for y in 38..58 {
+                for x in 41..54 {
+                    assert_eq!(
+                        cloudy.pixel(x, y),
+                        clear.pixel(x, y),
+                        "{samples:?} leaked onto the foreground at ({x},{y})"
+                    );
+                }
+            }
+            for (cloudy_row, clear_row) in cloudy
+                .rgba
+                .chunks_exact(193)
+                .zip(clear.rgba.chunks_exact(193))
+            {
+                assert_eq!(
+                    cloudy_row[95..],
+                    clear_row[95..],
+                    "{samples:?} cloud draw leaked into the downward view"
+                );
+            }
+            for _ in 0..8 {
+                let steady = test.draw(&world, &views);
+                steady.assert_no_allocations();
+                assert_eq!(steady.rgba, cloudy.rgba);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn godrays_resolve_the_pillar_shadow_in_off_and_x4_split_views() {
+        let mut test = RenderTest::new(193, 97);
+        let mut world = World::new();
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 256,
+            shadow_distance: 45.0,
+            ..Default::default()
+        });
+        let sunlight = sun(&mut world, Vec3::new(0.0, 16.0, -30.0), 3.0, false);
+        let pillar = box_mesh(
+            &mut world,
+            Vec3::new(0.0, 5.0, -12.0),
+            Vec3::new(2.5, 7.0, 1.6),
+            Color::rgb(0.17, 0.13, 0.10),
+        );
+        // Keep the cascades active when the pillar stops casting its shadow in the control frame.
+        box_mesh(
+            &mut world,
+            Vec3::new(-3.8, 0.5, -12.0),
+            Vec3::splat(0.8),
+            Color::rgb(0.17, 0.13, 0.10),
+        );
+        let rays = world
+            .spawn(VolumetricGodrays3d {
+                intensity: 1.3,
+                density: 0.048,
+                anisotropy: 0.56,
+                max_distance: 28.0,
+                ray_steps: 48,
+                ..Default::default()
+            })
+            .id();
+        let left = world.spawn(Camera3d::default()).id();
+        let right = world.spawn(Camera3d::default()).id();
+        let projection = Projection3d::Orthographic {
+            viewport_height: 10.0,
+            near: 0.1,
+            far: 60.0,
+        };
+        let views = [
+            test.view(
+                left,
+                ViewportRect::new(0, 0, 95, 97).unwrap(),
+                camera_pose(Vec3::new(0.0, 1.6, 6.0), Vec3::new(0.0, 1.6, -4.0)),
+                projection,
+                ViewLoadOp::Clear(twilight()),
+            ),
+            test.view(
+                right,
+                ViewportRect::new(95, 0, 98, 97).unwrap(),
+                camera_pose(Vec3::new(12.0, 1.6, 6.0), Vec3::new(12.0, 1.6, -4.0)),
+                projection,
+                ViewLoadOp::ClearViewport(twilight()),
+            ),
+        ];
+        for (samples, capture) in [
+            (MsaaSamples::Off, "godrays-off"),
+            (MsaaSamples::X4, "godrays-x4"),
+        ] {
+            for camera in [left, right] {
+                world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+            }
+            world
+                .get_mut::<DirectionalLight>(sunlight)
+                .unwrap()
+                .shadows_enabled = false;
+            let no_cascades = test.draw(&world, &views);
+            world.get_mut::<VolumetricGodrays3d>(rays).unwrap().enabled = false;
+            let disabled = test.draw(&world, &views);
+            assert_eq!(disabled.rgba, no_cascades.rgba);
+            world.get_mut::<VolumetricGodrays3d>(rays).unwrap().enabled = true;
+            world
+                .get_mut::<DirectionalLight>(sunlight)
+                .unwrap()
+                .shadows_enabled = true;
+            let shadowed = test.draw(&world, &views);
+            shadowed.capture(capture);
+            world.entity_mut(pillar).insert(NotShadowCaster);
+            let unshadowed = test.draw(&world, &views);
+            world.entity_mut(pillar).remove::<NotShadowCaster>();
+            let shadow = brightness(shadowed.pixel(47, 68));
+            let lit = brightness(shadowed.pixel(75, 68));
+            let same_pixel_unshadowed = brightness(unshadowed.pixel(47, 68));
+            assert_eq!(
+                no_cascades.pixel(47, 68),
+                no_cascades.pixel(75, 68),
+                "compare equal-depth sky pixels below the pillar"
+            );
+            assert!(
+                lit > brightness(no_cascades.pixel(75, 68)) + 60,
+                "{samples:?}: expected visible sunlight, observed {lit}"
+            );
+            assert!(
+                lit > shadow + 40 && same_pixel_unshadowed > shadow + 40,
+                "{samples:?}: lit={lit}, shadow={shadow}, same pixel without caster={same_pixel_unshadowed}"
+            );
+            assert_eq!(
+                shadowed.pixel(120, 68),
+                unshadowed.pixel(120, 68),
+                "the adjoining view must remain sunlit"
+            );
+            let steady = test.draw(&world, &views);
+            for _ in 0..8 {
+                let frame = test.draw(&world, &views);
+                frame.assert_no_allocations();
+                assert_eq!(frame.rgba, steady.rgba);
+            }
+        }
+    }
+}
