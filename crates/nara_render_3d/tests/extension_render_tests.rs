@@ -17,6 +17,10 @@ mod lod_render_tests;
 mod scale;
 #[path = "extension_render_tests/scene_color.rs"]
 mod scene_color;
+#[path = "extension_render_tests/shared_textures.rs"]
+mod shared_textures;
+#[path = "extension_render_tests/wind.rs"]
+mod wind;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -395,7 +399,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         assert_eq!(rendered.report.work.dirty_draw_slots, slots);
         assert_eq!(
             rendered.report.work.draw_data_uploaded_bytes,
-            slots as u64 * 160
+            slots as u64 * 176
         );
         if frame >= 2 {
             assert_allocation_free(&rendered.report);

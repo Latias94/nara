@@ -45,6 +45,167 @@ pub(super) const CLEAR_VIEWPORT: u8 = 28;
 pub(super) const DEPTH_COPY: u8 = 29;
 pub(super) const BEFORE_TRANSPARENT: u8 = 30;
 pub(super) const FEATURE_SCRATCH: u8 = 31;
+pub(super) const SHARED_RESERVE: u8 = 32;
+pub(super) const SHARED_PREPARE: u8 = 33;
+
+#[derive(Clone, Default)]
+pub(super) struct SharedPlan {
+    outputs: Vec<(&'static str, PooledTextureDescriptor)>,
+    pub(super) order: Vec<(usize, usize)>,
+}
+
+impl SharedPlan {
+    pub(super) fn new(
+        stages: [&[Box<dyn RenderFeature3d>]; 3],
+        view: &ExtractedView,
+        has_csm: bool,
+    ) -> Result<Self, WgpuRenderError> {
+        let mut plan = Self::default();
+        let mut pending = Vec::new();
+        for (stage, features) in stages.iter().enumerate() {
+            for (index, feature) in features.iter().enumerate() {
+                if !feature_active(feature.as_ref(), view, has_csm) {
+                    continue;
+                }
+                let outputs = feature.shared_texture_outputs(view);
+                if outputs.is_empty() && feature.shared_texture_inputs().is_empty() {
+                    continue;
+                }
+                for &(label, descriptor) in &outputs {
+                    if plan.outputs.iter().any(|entry| entry.0 == label) {
+                        return Err(WgpuRenderError::InvalidTarget(
+                            "duplicate 3D shared texture producer",
+                        ));
+                    }
+                    if label == crate::CLOUD_SHADOW_LABEL
+                        && (descriptor.dimension != wgpu::TextureDimension::D2
+                            || descriptor.size.depth_or_array_layers != 1
+                            || descriptor.sample_count != 1
+                            || descriptor.view_dimension.is_some_and(|dimension| {
+                                dimension != wgpu::TextureViewDimension::D2
+                            })
+                            || !descriptor
+                                .usage
+                                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                            || !matches!(
+                                descriptor.format.sample_type(None, None),
+                                Some(wgpu::TextureSampleType::Float { filterable: true })
+                            ))
+                    {
+                        return Err(WgpuRenderError::InvalidTarget(
+                            "cloud shadow requires a filterable 2D texture",
+                        ));
+                    }
+                    plan.outputs.push((label, descriptor));
+                }
+                pending.push(((stage, index), feature.shared_texture_inputs(), outputs));
+            }
+        }
+        let mut ready = Vec::new();
+        while !pending.is_empty() {
+            let index = pending
+                .iter()
+                .position(|(_, inputs, _)| {
+                    inputs.iter().all(|label| {
+                        ready.contains(label) || !plan.outputs.iter().any(|entry| entry.0 == *label)
+                    })
+                })
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "cyclic 3D shared texture dependencies",
+                ))?;
+            let (feature, _, outputs) = pending.remove(index);
+            ready.extend(outputs.into_iter().map(|entry| entry.0));
+            plan.order.push(feature);
+        }
+        Ok(plan)
+    }
+
+    fn declare(&self, graph: &mut ViewGraph<'_>) -> Vec<ResourceId> {
+        let reserved: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|&(label, descriptor)| graph.transient(label, descriptor))
+            .collect();
+        if reserved.is_empty() {
+            if !self.order.is_empty() {
+                graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &[], &[]);
+            }
+            return reserved;
+        }
+        graph.add_pass(PassId("3d.shared_reserve"), SHARED_RESERVE, &[], &reserved);
+        let written: Vec<_> = reserved.iter().map(|&id| graph.next_version(id)).collect();
+        // Reading the reservation gives the producer the exact pool residency token.
+        graph.add_pass(
+            PassId("3d.shared_prepare"),
+            SHARED_PREPARE,
+            &reserved,
+            &written,
+        );
+        written
+    }
+
+    pub(super) fn textures<'a>(
+        &self,
+        graph: nara_render_core::gpu::GraphPass<'a>,
+        scratch_count: usize,
+    ) -> Result<Vec<crate::render_feature::SharedTexture<'a>>, WgpuRenderError> {
+        if self.outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = (0..).take_while(|&index| graph.read(index).is_ok()).count();
+        let start = count
+            .checked_sub(self.outputs.len() + scratch_count)
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D shared textures"))?;
+        self.outputs
+            .iter()
+            .enumerate()
+            .map(|(index, &(label, _))| {
+                let index = start + index;
+                let view = graph.read(index)?.target.view;
+                let residency =
+                    graph
+                        .read_residency(index)
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "3D shared texture must be pooled",
+                        ))?;
+                Ok((label, view, residency))
+            })
+            .collect()
+    }
+}
+
+pub(super) fn cloud_bounds(
+    stages: [&[Box<dyn RenderFeature3d>]; 3],
+    view: &ExtractedView,
+    has_csm: bool,
+) -> [f32; 4] {
+    stages
+        .into_iter()
+        .flatten()
+        .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
+        .find(|feature| {
+            feature
+                .shared_texture_outputs(view)
+                .iter()
+                .any(|entry| entry.0 == crate::CLOUD_SHADOW_LABEL)
+        })
+        .and_then(|feature| feature.cloud_shadow_projection(view))
+        .map_or([0.0; 4], crate::CloudShadowProjection::uniform)
+}
+
+pub(super) fn scratch_count(
+    features: &[Box<dyn RenderFeature3d>],
+    view: &ExtractedView,
+    has_csm: bool,
+) -> usize {
+    features
+        .iter()
+        .filter(|feature| {
+            feature_active(feature.as_ref(), view, has_csm)
+                && feature.scratch_texture(view).is_some()
+        })
+        .count()
+}
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -309,13 +470,16 @@ pub(super) fn plan(
         opaque_resolve.unwrap_or(raster_depth),
         raster_depth,
     ];
-    let opaque_reads = with_feature_scratch(
-        graph,
-        view,
-        &renderer.after_opaque,
-        has_csm,
-        &reads[..read_count],
-    );
+    let shared_plan = SharedPlan::new(renderer.feature_stages(), view, has_csm)?;
+    let shared = shared_plan.declare(graph);
+    renderer
+        .shared_plans
+        .borrow_mut()
+        .insert(view.id, shared_plan);
+    let mut opaque_inputs = reads[..read_count].to_vec();
+    opaque_inputs.extend_from_slice(&shared);
+    let opaque_reads =
+        with_feature_scratch(graph, view, &renderer.after_opaque, has_csm, &opaque_inputs);
     graph.add_pass(
         PassId("3d.opaque_sky"),
         OPAQUE,
@@ -402,10 +566,12 @@ pub(super) fn plan(
         late_reads[1] = copy;
         late_reads[2..color_index + 1].copy_from_slice(&reads[1..color_index]);
         late_reads[color_index + 1] = mesh_color;
+        let mut inputs = late_reads[..color_index + 2].to_vec();
+        inputs.extend_from_slice(&shared);
         graph.add_pass(
             PassId("3d.scene_color_opaque"),
             SCENE_COLOR_OPAQUE,
-            &late_reads[..color_index + 2],
+            &inputs,
             &writes[..2 + usize::from(resolves)],
         );
         mesh_color = color;
@@ -498,12 +664,14 @@ pub(super) fn plan(
             stage_reads[stage_read_count] = shadow_map;
             stage_read_count += 1;
         }
+        let mut stage_inputs = stage_reads[..stage_read_count].to_vec();
+        stage_inputs.extend_from_slice(&shared);
         let stage_reads = with_feature_scratch(
             graph,
             view,
             &renderer.before_transparent,
             has_csm,
-            &stage_reads[..stage_read_count],
+            &stage_inputs,
         );
         graph.add_pass(
             PassId("3d.before_transparent"),
@@ -530,10 +698,12 @@ pub(super) fn plan(
             color_index += 1;
         }
         reads[color_index] = mesh_color;
+        let mut inputs = reads[..color_index + 1].to_vec();
+        inputs.extend_from_slice(&shared);
         graph.add_pass(
             PassId("3d.transparent"),
             TRANSPARENT,
-            &reads[..color_index + 1],
+            &inputs,
             &[color, scene_color][..1 + usize::from(resolves)],
         );
         mesh_color = color;
@@ -603,12 +773,14 @@ pub(super) fn plan(
             after_reads[after_read_count] = shadow_map;
             after_read_count += 1;
         }
+        let mut after_inputs = after_reads[..after_read_count].to_vec();
+        after_inputs.extend_from_slice(&shared);
         let after_reads = with_feature_scratch(
             graph,
             view,
             &renderer.after_transparent,
             has_csm,
-            &after_reads[..after_read_count],
+            &after_inputs,
         );
         graph.add_pass(
             PassId("3d.after_transparent"),

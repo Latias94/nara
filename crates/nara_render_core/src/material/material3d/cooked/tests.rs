@@ -64,7 +64,7 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             let compiled = compile_material_3d(&source, declared, options).unwrap();
             let shader = Material3dShaderAsset::from_compiled(compiled);
             let bytes = shader.encode_cooked().unwrap();
-            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x02\0\0\0");
             let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
             assert_eq!(cooked.encode_cooked().unwrap(), bytes);
             let (original, decoded) = (shader.compiled(), cooked.compiled());

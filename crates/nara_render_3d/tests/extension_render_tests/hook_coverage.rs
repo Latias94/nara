@@ -1,9 +1,9 @@
-use nara_core::Affine3A;
+use nara_core::{Affine3A, Vec4};
 use nara_scene::spatial::Frustum;
 
 use nara_render_3d::{
-    DirectionalLight, Material3d, Material3dOptions, MaterialLayoutTier, NotShadowCaster,
-    ShadowConfig3d,
+    DirectionalLight, Material3d, Material3dOptions, MaterialInstanceData3d, MaterialLayoutTier,
+    NotShadowCaster, ShadowConfig3d,
 };
 
 use super::*;
@@ -70,21 +70,24 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
         )
         .unwrap();
         material
-            .set_storage_bytes(bytemuck::cast_slice(&[0.0f32, 2.0, 0.0, 0.5]).to_vec())
+            .set_storage_bytes(bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 0.5]).to_vec())
             .unwrap();
         material
     });
-    let caster = world
-        .spawn((
-            mesh,
-            Transform3d::from_translation(original_center),
-            unlit(
-                Color::rgb(0.0, 1.0, 0.0),
-                MaterialAlphaMode::Mask { cutoff: 0.875 },
-            ),
-            Outline3d::VISIBLE,
-        ))
-        .id();
+    let casters = [(0.0, 0.0), (1.0, -0.125)].map(|(offset, displacement)| {
+        world
+            .spawn((
+                mesh.clone(),
+                Transform3d::from_translation(original_center + Vec3::X * offset),
+                unlit(
+                    Color::rgb(0.0, 1.0, 0.0),
+                    MaterialAlphaMode::Mask { cutoff: 0.875 },
+                ),
+                MaterialInstanceData3d(Vec4::new(displacement, 2.0, 0.0, 0.0)),
+                Outline3d::VISIBLE,
+            ))
+            .id()
+    });
     propagate_scene(&mut world);
 
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
@@ -109,15 +112,21 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
             renderer.check_errors().unwrap();
             pixels
         };
-        world.entity_mut(caster).insert(padded.clone());
+        for caster in casters {
+            world.entity_mut(caster).insert(padded.clone());
+        }
         let color = render(&world, &color_packet, "custom-hooks-color");
         let probe = render(&world, &probe_packet, "custom-hooks-depth-outline");
-        world.entity_mut(caster).insert(NotShadowCaster);
+        for caster in casters {
+            world.entity_mut(caster).insert(NotShadowCaster);
+        }
         let no_shadow = render(&world, &color_packet, "custom-hooks-no-shadow");
-        world
-            .entity_mut(caster)
-            .remove::<NotShadowCaster>()
-            .insert(unpadded.clone());
+        for caster in casters {
+            world
+                .entity_mut(caster)
+                .remove::<NotShadowCaster>()
+                .insert(unpadded.clone());
+        }
         // The submission admitting a replacement retains the previous generation's conservative
         // bounds. The next capture must cull using the newly admitted zero padding.
         let _ = render(&world, &color_packet, "custom-hooks-padding-transition");
@@ -136,6 +145,9 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
             (68, true),
             (79, true),
             (80, false),
+            (95, false),
+            (99, true),
+            (112, true),
         ] {
             let background = unpadded_at(x, 40);
             assert!(
@@ -154,7 +166,13 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
 
         // The light projects the displaced caster 0.75 units down onto the receiver.
         // Both camera modes use the same single-sampled cascade coverage.
-        for (x, shadowed) in [(27, false), (48, true), (68, true), (93, false)] {
+        for (x, shadowed) in [
+            (27, false),
+            (48, true),
+            (68, true),
+            (88, false),
+            (112, true),
+        ] {
             let reference = raster_pixel(&no_shadow, extent, x, 88);
             let actual = color_at(x, 88);
             assert!(
@@ -202,7 +220,7 @@ const COVERAGE_HOOKS: &str = r"
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz,
+    return VertexDisplaceOutput(input.world_position + input.instance_custom.xyz * input.wind_direction_speed.z * 0.25,
         input.world_normal, input.world_tangent);
 }
 
@@ -221,3 +239,98 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return vec3f(0.0, 0.0, 1.0);
 }
 ";
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
+    use nara_render_3d::{PointLight, WorldWind3d};
+
+    let gpu = request_gpu();
+    let image = image_target(128, 128).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    world.insert_resource(WorldWind3d {
+        direction: Vec2::X,
+        speed: 4.0,
+        ..Default::default()
+    });
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 512,
+        ..Default::default()
+    });
+    world.spawn((
+        PointLight {
+            intensity: 40.0,
+            range: 10.0,
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d::from_translation(Vec3::new(0.0, 0.7, -1.0)),
+    ));
+    let receiver = spawn_quad(
+        &mut world,
+        Vec2::splat(1.1),
+        Vec3::NEG_Z * 5.0,
+        StandardMaterial::default(),
+    );
+    world.entity_mut(receiver).insert(NotShadowCaster);
+    let camera = world.spawn(Camera3d::default()).id();
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let shader = Material3d::from_wgsl_with_options(r"
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    let offset = input.instance_custom.xyz * input.wind_direction_speed.z * 0.25;
+    return VertexDisplaceOutput(input.world_position + offset, input.world_normal, input.world_tangent);
+}", Material3dOptions { tier: MaterialLayoutTier::UnlitCustom, vertex_bounds_padding: 1.0, ..Default::default() }).unwrap();
+    let center = Vec3::new(-0.5, 0.1, -3.0);
+    let offset = Vec3::new(0.5, 0.25, 0.0);
+    let caster = world
+        .spawn((
+            quad(Vec2::splat(0.20)),
+            Transform3d::from_translation(center),
+            unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+            MaterialInstanceData3d(offset.extend(0.0)),
+            shader,
+        ))
+        .id();
+    propagate_scene(&mut world);
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut render = |world: &World| {
+        let input = RenderInput::capture(world, packet.clone());
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        renderer.check_errors().unwrap();
+        readback.read(&gpu, &output)
+    };
+    let displaced = render(&world);
+    world
+        .entity_mut(caster)
+        .remove::<MaterialInstanceData3d>()
+        .insert(Transform3d::from_translation(center + offset));
+    propagate_scene(&mut world);
+    let translated = render(&world);
+    world.entity_mut(caster).insert(NotShadowCaster);
+    let no_shadow = render(&world);
+    let mut covered = 0;
+    for y in 0..128 {
+        for x in 0..128 {
+            let at = |pixels: &[[u8; 4]]| raster_pixel(pixels, image.extent(), x, y);
+            let actual = at(&displaced);
+            let expected = at(&translated);
+            let reference = at(&no_shadow);
+            if reference[0] > actual[0].saturating_add(24) {
+                covered += 1;
+                assert!(
+                    actual[0].abs_diff(expected[0]) <= 2,
+                    "local shadow mismatch at ({x}, {y}): {actual:?} vs {expected:?}"
+                );
+            }
+            assert!(
+                actual[0].abs_diff(expected[0]) <= 3,
+                "displaced coverage mismatch at ({x}, {y}): {actual:?} vs {expected:?}"
+            );
+        }
+    }
+    assert!(
+        covered > 20,
+        "expected visible local-light shadow, found {covered} pixels"
+    );
+}

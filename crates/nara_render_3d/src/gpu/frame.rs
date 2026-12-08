@@ -187,12 +187,12 @@ pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
-    pub(super) shadow_camera: Option<wgpu::BindGroup>,
     pub(super) geometry: wgpu::BindGroup,
 }
 
 struct ViewBindings {
     main: Binding,
+    shadow_camera: Option<wgpu::BindGroup>,
     atmosphere: Option<Binding>,
     cluster_words: Binding,
     first_cascade: Option<usize>,
@@ -244,10 +244,12 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, csm_consumer): (
+        (draws, geometry, wind, csm_consumer, cloud_bounds): (
             &wgpu::Buffer,
             &mut GeometryBindings,
+            (crate::WorldWind3d, f32),
             impl Fn(&nara_render_core::ExtractedView) -> bool,
+            impl Fn(&nara_render_core::ExtractedView, bool) -> [f32; 4],
         ),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
@@ -353,6 +355,15 @@ impl FrameData {
             } else {
                 None
             };
+            let (wind, time) = wind;
+            data.wind_params = [
+                wind.direction.x,
+                wind.direction.y,
+                wind.speed,
+                wind.gust_strength,
+            ];
+            data.wind_motion = [wind.gust_frequency, wind.noise_scale, time, wind.turbulence];
+            data.cloud_shadow_bounds = cloud_bounds(view, first_cascade.is_some());
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
             let atmosphere = match scene
                 .views
@@ -370,6 +381,7 @@ impl FrameData {
                 view.id,
                 ViewBindings {
                     main,
+                    shadow_camera: None,
                     atmosphere,
                     cluster_words,
                     first_cascade,
@@ -399,29 +411,46 @@ impl FrameData {
             (&buffer, residency),
             [joints, instances, surfaces, morph],
         );
-        let shadow_camera = (!shadow_views.is_empty()).then(|| {
-            context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
+        for bindings in views
+            .values_mut()
+            .filter(|view| view.first_cascade.is_some() || view.lighting.atlas.is_some())
+        {
+            bindings.shadow_camera = Some(context.device.create_bind_group(
+                &wgpu::BindGroupDescriptor {
                     label: Some("nara_3d_shadow_camera"),
                     layout: &pipelines.shadow_camera_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &buffer,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
-                        }),
-                    }],
-                })
-        });
+                    entries: &[
+                        bindings.main.entry(0, &buffer),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                            }),
+                        },
+                    ],
+                },
+            ));
+        }
         Ok(Self {
             buffer,
             views,
             shadow_views,
-            shadow_camera,
             geometry,
         })
+    }
+
+    pub(super) fn shadow_camera(
+        &self,
+        id: RenderViewId,
+    ) -> Result<&wgpu::BindGroup, WgpuRenderError> {
+        self.view_bindings(id)?
+            .shadow_camera
+            .as_ref()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D shadow pass requires light camera bindings",
+            ))
     }
 
     pub(super) fn view(
@@ -430,52 +459,67 @@ impl FrameData {
         pipeline: &Pipelines,
         id: RenderViewId,
         [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
-        (ibl, ambient_visibility, lightmaps, probes): (
+        (ibl, ambient_visibility, lightmaps, probes, cloud_shadow): (
             &IblBindings,
             &wgpu::TextureView,
             &wgpu::TextureView,
             &ProbeBinding,
+            Option<&wgpu::TextureView>,
         ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
+        let stock = [
+            view.main.entry(0, &self.buffer),
+            view.lighting.data.entry(1, &self.buffer),
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(shadow_map),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(local_atlas),
+            },
+            view.lighting.tiles.entry(8, &self.buffer),
+            irradiance,
+            specular,
+            brdf,
+            ibl_sampler,
+            view.cluster_words.entry(13, &self.buffer),
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(ambient_visibility),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(lightmaps),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: probes.resource(),
+            },
+        ];
+        let full = cloud_shadow.map(|view| wgpu::BindGroupEntry {
+            binding: 17,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+        let mut entries =
+            std::array::from_fn::<_, 15, _>(|index| stock[index.min(stock.len() - 1)].clone());
+        if let Some(full) = full {
+            entries[stock.len()] = full;
+        }
         Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nara_3d_view"),
-            layout: &pipeline.view_layout,
-            entries: &[
-                view.main.entry(0, &self.buffer),
-                view.lighting.data.entry(1, &self.buffer),
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(shadow_map),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(local_atlas),
-                },
-                view.lighting.tiles.entry(8, &self.buffer),
-                irradiance,
-                specular,
-                brdf,
-                ibl_sampler,
-                view.cluster_words.entry(13, &self.buffer),
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(ambient_visibility),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: wgpu::BindingResource::TextureView(lightmaps),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: probes.resource(),
-                },
-            ],
+            layout: if cloud_shadow.is_some() {
+                &pipeline.full_view_layout
+            } else {
+                &pipeline.view_layout
+            },
+            entries: &entries[..stock.len() + usize::from(cloud_shadow.is_some())],
         }))
     }
 

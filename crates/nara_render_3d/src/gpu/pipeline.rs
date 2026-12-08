@@ -163,6 +163,7 @@ pub(super) struct Pipelines {
     shader: wgpu::ShaderModule,
     atmospheric_shader: Option<wgpu::ShaderModule>,
     fallback_shaders: [Option<wgpu::ShaderModule>; 3],
+    pub(super) full_view_layout: wgpu::BindGroupLayout,
     pub(super) view_layout: wgpu::BindGroupLayout,
     pub(super) unlit_view_layout: wgpu::BindGroupLayout,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
@@ -201,38 +202,40 @@ impl Pipelines {
             })
         };
         let [irradiance, specular, brdf, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
-        let view_layout = layout(
-            "nara_3d_view",
-            &[
-                buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform),
-                storage_entry::<LightData>(1, FRAGMENT),
-                depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
+        let lit_view_entries = [
+            buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform),
+            storage_entry::<LightData>(1, FRAGMENT),
+            depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            depth_texture_entry(7, wgpu::TextureViewDimension::D2),
+            storage_entry::<TileData>(8, FRAGMENT),
+            irradiance,
+            specular,
+            brdf,
+            ibl_sampler,
+            storage_entry::<u32>(13, FRAGMENT),
+            texture_layout_entry(14),
+            wgpu::BindGroupLayoutEntry {
+                binding: 15,
+                visibility: FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
                 },
-                depth_texture_entry(7, wgpu::TextureViewDimension::D2),
-                storage_entry::<TileData>(8, FRAGMENT),
-                irradiance,
-                specular,
-                brdf,
-                ibl_sampler,
-                storage_entry::<u32>(13, FRAGMENT),
-                texture_layout_entry(14),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 15,
-                    visibility: FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
-            ],
+                count: None,
+            },
+            storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
+        ];
+        let view_layout = layout("nara_3d_lean_view", &lit_view_entries);
+        let full_view_layout = layout(
+            "nara_3d_full_view",
+            &[lit_view_entries.as_slice(), &[texture_layout_entry(17)]].concat(),
         );
         let sky_view_layout = layout(
             "nara_3d_sky_view",
@@ -293,16 +296,19 @@ impl Pipelines {
             material_layout("nara_3d_material_unlit", MaterialLayoutTier::UnlitCustom);
         let shadow_camera_layout = layout(
             "nara_3d_shadow_camera",
-            &[wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+            &[
+                view_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+            ],
         );
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_3d_shadow_compare"),
@@ -321,6 +327,7 @@ impl Pipelines {
             shader,
             atmospheric_shader: None,
             fallback_shaders: Default::default(),
+            full_view_layout,
             view_layout,
             unlit_view_layout,
             sky_view_layout,
@@ -492,10 +499,10 @@ impl Pipelines {
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
         {
             PassPipeline::Mesh(key, format, _, layer) => (
-                if tier == MaterialLayoutTier::UnlitCustom {
-                    &self.unlit_view_layout
-                } else {
-                    &self.view_layout
+                match tier {
+                    MaterialLayoutTier::UnlitCustom => &self.unlit_view_layout,
+                    MaterialLayoutTier::LeanPbr => &self.view_layout,
+                    MaterialLayoutTier::FullPbr => &self.full_view_layout,
                 },
                 true,
                 "vs_mesh",

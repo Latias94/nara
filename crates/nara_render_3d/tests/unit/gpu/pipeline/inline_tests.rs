@@ -119,7 +119,7 @@ fn assert_pbr_entry_budget(
     let name = &entry.name;
     assert!(uniforms <= 12, "{name} uses {uniforms} uniform buffers");
     if entry.stage == ShaderStage::Fragment {
-        assert!(sampled <= 13, "{name} uses {sampled} sampled textures");
+        assert!(sampled <= 14, "{name} uses {sampled} sampled textures");
         assert!(storage <= 7, "{name} uses {storage} storage buffers");
         assert!(samplers <= 16, "{name} uses {samplers} samplers");
     } else {

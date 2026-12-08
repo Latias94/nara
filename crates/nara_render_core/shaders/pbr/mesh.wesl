@@ -1,4 +1,7 @@
 @if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
+@if(PBR_FULL) import package::pbr::view_lighting::cloud_shadow_visibility;
+@if(PBR_FULL) import package::pbr::bindings::{DIRECTIONAL, cloud_shadow_map};
+@if(PBR_FULL) import package::pbr::reflections::ibl_sampler;
 import package::core::math::unit;
 import package::pbr::bindings::{
     SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, USES_SCENE_COLOR, Vertex,
@@ -156,6 +159,9 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
         sheen_smith = charlie_smith(sheen.roughness);
         sheen_lambda = charlie_lambda(no_v, sheen_smith);
     }
+    @if(PBR_FULL) let cloud_visibility = cloud_shadow_visibility(
+        cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.world.xz,
+    );
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
@@ -169,6 +175,9 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
                 visibility = directional_shadow(input.world, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
             } else if light.shadow_base != 0u {
                 visibility = local_shadow(light, input.world, geometric, l.xyz, rotation, g);
+            }
+            @if(PBR_FULL) if light.kind == DIRECTIONAL {
+                visibility *= cloud_visibility;
             }
         }
         let radiance = light.radiance * (l.w * visibility);

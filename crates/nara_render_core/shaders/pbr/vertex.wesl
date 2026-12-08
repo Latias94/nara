@@ -1,6 +1,6 @@
 import package::core::math::{unit};
 import package::pbr::bindings::{
-    REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, draws,
+    REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, draws, view,
 };
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
@@ -42,6 +42,7 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, unit(local_normal, vec3f(0.0)), vec4f(local_tangent, vertex.tangent.w * skin_sign),
         world.xyz, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
+        draw.custom, view.wind_motion.z, view.wind_params, view.wind_motion,
     ));
     return Varyings(
         projection * vec4f(displaced.world_position, 1.0), displaced.world_position, displaced.world_normal,

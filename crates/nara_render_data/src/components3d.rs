@@ -1,8 +1,20 @@
 use nara_asset::AssetProductRef;
-use nara_core::{Color, EntityUuid, Vec3};
+use nara_core::{Color, EntityUuid, Vec3, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
+
+/// Four application-defined values available to this mesh instance's material vertex hook.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.MaterialInstanceData3d",
+    version = 1,
+    group = "Rendering",
+    transparent,
+    default,
+    authoring_initial
+)]
+pub struct MaterialInstanceData3d(pub Vec4);
 
 /// Excludes an entity from shadow-map rendering.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]

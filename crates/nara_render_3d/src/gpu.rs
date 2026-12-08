@@ -1,4 +1,4 @@
-use std::{cell::RefCell, ops::Range, sync::Arc, task::Waker};
+use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc, task::Waker};
 
 use crate::{
     BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, RenderFeature3d,
@@ -156,6 +156,9 @@ impl Render3dShared {
 #[derive(Default)]
 pub struct Gpu3dPass {
     frame: u64,
+    wind: crate::WorldWind3d,
+    wind_time: f32,
+    wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
@@ -177,6 +180,7 @@ pub struct Gpu3dPass {
     driven: GpuDriven,
     pipeline_cache: Option<PersistentPipelineCache>,
     material_requests: RefCell<MaterialRequests>,
+    shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
     selected_for_target: bool,
     publish_csm: bool,
     shadow_texture_limit: Option<u32>,
@@ -481,6 +485,17 @@ impl Gpu3dPass {
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
         self.uploaded = None;
         self.selected_for_target = false;
+        self.shared_plans.get_mut().clear();
+        self.wind = world
+            .get_resource::<crate::WorldWind3d>()
+            .copied()
+            .unwrap_or_default()
+            .sanitized();
+        self.wind_time = frame
+            .captured_time()
+            .map(|time| time.virtual_time())
+            .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
+            .map_or(0.0, |time| time.elapsed_seconds() as f32);
         self.capture_draws(world, frame, outlines);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
@@ -731,7 +746,7 @@ impl RenderViewPass for Gpu3dPass {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if step == schedule::FEATURE_SCRATCH {
+        if matches!(step, schedule::FEATURE_SCRATCH | schedule::SHARED_RESERVE) {
             return Ok(());
         }
         if step == schedule::CLEAR {
@@ -894,7 +909,54 @@ impl RenderViewPass for Gpu3dPass {
             );
         }
         let background = settings.and_then(|view| view.background.as_ref());
+        if self
+            .wind_noise
+            .as_ref()
+            .is_none_or(|noise| noise.epoch != context.epoch)
+        {
+            self.wind_noise = Some(crate::wind::WindNoise::new(context));
+        }
+        let wind_noise = self
+            .wind_noise
+            .as_ref()
+            .expect("3D wind texture initialized");
+        let shared_plan = if matches!(
+            step,
+            schedule::SHARED_PREPARE
+                | schedule::OPAQUE
+                | schedule::BEFORE_TRANSPARENT
+                | schedule::AFTER_TRANSPARENT
+        ) {
+            if let Some(plan) = self.shared_plans.borrow().get(&view.id).cloned() {
+                plan
+            } else {
+                let plan = schedule::SharedPlan::new(
+                    self.feature_stages(),
+                    view,
+                    active_cascades.is_some(),
+                )?;
+                self.shared_plans.borrow_mut().insert(view.id, plan.clone());
+                plan
+            }
+        } else {
+            schedule::SharedPlan::default()
+        };
+        let scratch_count = match step {
+            schedule::OPAQUE => {
+                schedule::scratch_count(&self.after_opaque, view, active_cascades.is_some())
+            }
+            schedule::BEFORE_TRANSPARENT => {
+                schedule::scratch_count(&self.before_transparent, view, active_cascades.is_some())
+            }
+            schedule::AFTER_TRANSPARENT => {
+                schedule::scratch_count(&self.after_transparent, view, active_cascades.is_some())
+            }
+            _ => 0,
+        };
+        let shared_textures = shared_plan.textures(pass, scratch_count)?;
         let feature_base = FeatureViewBase {
+            wind: (self.wind, self.wind_time, wind_noise),
+            shared: &shared_textures,
             view,
             view_proj: batches.camera.mapping.world_to_clip_matrix(),
             inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
@@ -907,6 +969,23 @@ impl RenderViewPass for Gpu3dPass {
             fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
             active_cascades,
         };
+        if step == schedule::SHARED_PREPARE {
+            let feature_view = feature_base.build(context.target.format, None, None, None);
+            let mut gpu = crate::RenderFeature3dPrepare {
+                context,
+                scratch: None,
+                shared: &shared_textures,
+            };
+            let stages = [
+                &mut self.after_opaque,
+                &mut self.before_transparent,
+                &mut self.after_transparent,
+            ];
+            for (stage, index) in shared_plan.order {
+                stages[stage][index].prepare_shared_textures(&feature_view, &mut gpu)?;
+            }
+            return Ok(());
+        }
         if step == schedule::BEFORE_TRANSPARENT {
             return raster::record_feature_stage(
                 context,
@@ -1079,17 +1158,33 @@ impl RenderViewPass for Gpu3dPass {
                 &self.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
-                (instances, &mut gpu.geometry, |view: &ExtractedView| {
-                    self.publish_csm
-                        || feature_csm_requested(
+                (
+                    instances,
+                    &mut gpu.geometry,
+                    (self.wind, self.wind_time),
+                    |view: &ExtractedView| {
+                        self.publish_csm
+                            || feature_csm_requested(
+                                [
+                                    &self.after_opaque,
+                                    &self.before_transparent,
+                                    &self.after_transparent,
+                                ],
+                                view,
+                            )
+                    },
+                    |view, has_csm| {
+                        schedule::cloud_bounds(
                             [
                                 &self.after_opaque,
                                 &self.before_transparent,
                                 &self.after_transparent,
                             ],
                             view,
+                            has_csm,
                         )
-                }),
+                    },
+                ),
             )?);
         }
         let data = self
@@ -1192,6 +1287,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        self.wind_noise = None;
         {
             self.mesh_presentation = presentation::MeshPresentation::default();
         }
@@ -1432,8 +1528,7 @@ impl DeviceData {
             pipeline: prepared.pipeline,
             textures,
             custom_group,
-            unlit_view: matches!(pass, DrawPass::Scene(..))
-                && tier == MaterialLayoutTier::UnlitCustom,
+            view_tier: tier,
             wireframe_edges,
         })
     }
@@ -1465,6 +1560,8 @@ impl DeviceData {
 
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
+    wind: (crate::WorldWind3d, f32, &'a crate::wind::WindNoise),
+    shared: &'a [crate::render_feature::SharedTexture<'a>],
     view: &'a ExtractedView,
     view_proj: nara_core::Mat4,
     inv_view_proj: nara_core::Mat4,
@@ -1506,6 +1603,8 @@ impl<'a> FeatureViewBase<'a> {
                 .zip(self.active_cascades)
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
             lighting: self.lighting,
+            wind: self.wind.2.view(self.wind.0, self.wind.1),
+            shared: self.shared,
             opaque_scene_color_residency: None,
             opaque_depth_residency: None,
             shadow_cascades_residency: None,
@@ -1634,7 +1733,7 @@ struct DrawCommand {
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
     custom_group: Option<wgpu::BindGroup>,
-    unlit_view: bool,
+    view_tier: MaterialLayoutTier,
     wireframe_edges: bool,
 }
 

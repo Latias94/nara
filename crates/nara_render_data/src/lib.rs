@@ -23,8 +23,8 @@ pub use components2d::{
 };
 pub use components3d::{
     CameraShake3d, EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d,
-    NotShadowCaster, NotShadowReceiver, OrbitCamera3d, Outline3d, ProceduralSky, ShadowLodPolicy,
-    SpringArm3d, SpringArmSweep3d,
+    MaterialInstanceData3d, NotShadowCaster, NotShadowReceiver, OrbitCamera3d, Outline3d,
+    ProceduralSky, ShadowLodPolicy, SpringArm3d, SpringArmSweep3d,
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
@@ -43,6 +43,7 @@ macro_rules! render_components {
     ($visit:ident) => {
         $visit!(
             RenderLayers,
+            MaterialInstanceData3d,
             NotShadowCaster,
             NotShadowReceiver,
             Unlit2d,

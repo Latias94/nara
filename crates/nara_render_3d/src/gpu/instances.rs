@@ -19,7 +19,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{RenderImage2d, RenderViewId};
-use nara_render_data::RenderLayers;
+use nara_render_data::{MaterialInstanceData3d, RenderLayers};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{
@@ -74,6 +74,7 @@ pub(super) struct DrawData {
     morph: [u32; 4],
     pub(super) lightmap_uv_rect: [f32; 4],
     pub(super) lightmap_meta: [u32; 4],
+    custom: [u32; 4],
 }
 
 impl DrawData {
@@ -345,6 +346,11 @@ impl InstanceTable {
         let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
         let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
+        let custom = entity
+            .get::<MaterialInstanceData3d>()
+            .map_or(Vec4::ZERO, |data| data.0)
+            .to_array()
+            .map(f32::to_bits);
         let key = InstanceKey(entity.id(), request.variant);
         let slot = self.slots.get(&key).copied();
         let previous = slot.map(|slot| &self.draws[slot]);
@@ -393,6 +399,10 @@ impl InstanceTable {
                 self.data[slot].morph[3] = fade;
                 self.dirty.insert(slot);
             }
+            if self.data[slot].custom != custom {
+                self.data[slot].custom = custom;
+                self.dirty.insert(slot);
+            }
             self.order.push(slot);
             return Ok(());
         }
@@ -404,6 +414,7 @@ impl InstanceTable {
             previous_data
         };
         let Some(mut data) = data else { return Ok(()) };
+        data.custom = custom;
         if let Some(previous) = previous_data {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;

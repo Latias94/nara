@@ -1,0 +1,132 @@
+use std::sync::Weak;
+
+use nara_render_3d::WorldWind3d;
+
+use super::*;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
+    let gpu = request_gpu();
+    let image = image_target(16, 4).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let camera = world.spawn(Camera3d::default()).id();
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(RenderFeature3dStage::AfterOpaque, WindProbe::default());
+    let mut renderer = renderer(&gpu, pass);
+    let mut samples = Vec::new();
+    for speed in [0.0, 4.0] {
+        world.insert_resource(WorldWind3d {
+            speed,
+            ..Default::default()
+        });
+        let input = RenderInput::capture(&world, packet.clone());
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixels = readback.read(&gpu, &output);
+        let sample = |x| raster_pixel(&pixels, image.extent(), x, 1);
+        for x in 0..8 {
+            assert_eq!(sample(x), sample(x + 8));
+        }
+        assert_ne!(sample(0), sample(4));
+        samples.push(sample(0));
+        renderer.check_errors().unwrap();
+    }
+    assert_ne!(samples[0], samples[1]);
+}
+
+#[derive(Default)]
+struct WindProbe {
+    pipeline: Option<wgpu::RenderPipeline>,
+    group: Option<wgpu::BindGroup>,
+    residency: Option<Weak<()>>,
+}
+
+impl RenderFeature3d for WindProbe {
+    fn prepare(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        let wind = &view.wind;
+        assert_eq!(
+            wind.noise.texture().format(),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        if let Some(previous) = &self.residency {
+            assert!(previous.ptr_eq(&wind.noise_residency));
+        }
+        assert!(wind.noise_residency.upgrade().is_some());
+        self.residency = Some(wind.noise_residency.clone());
+        let device = gpu.device();
+        let pipeline = self.pipeline.get_or_insert_with(|| {
+            pipeline(
+                device,
+                SHADER,
+                view.color_format,
+                view.sample_count,
+                Some(view.depth_format),
+                &[],
+            )
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let parameters = gpu.upload_buffer(
+            "test.wind_parameters",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&[wind.params.speed, wind.time_seconds, 0.0, 0.0]),
+        )?;
+        self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test.wind"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(wind.noise),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: parameters.as_entire_binding(),
+                },
+            ],
+        }));
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        _view: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.set_bind_group(0, self.group.as_ref().unwrap(), &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+const SHADER: &str = r"
+@group(0) @binding(0) var noise: texture_2d<f32>;
+@group(0) @binding(1) var repeat_linear: sampler;
+@group(0) @binding(2) var<uniform> parameters: vec4f;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.5, 1.0);
+}
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let seam = pixel.x - 0.5 + f32(i32(pixel.x) % 2) * 0.015625;
+    let uv = vec2f(seam / 8.0 - parameters.x * 0.0625, 0.25 + floor(pixel.x / 8.0));
+    return vec4f(textureSampleLevel(noise, repeat_linear, uv, 0.0).rgb, 1.0);
+}
+";

@@ -124,10 +124,8 @@ impl FoliageUniform {
             .to_cols_array_2d()
             .map(Vec4::from_array)
             .map(|row| row.truncate().extend(row.as_dvec4().dot(eye) as f32));
-        let relative_view = RenderFeature3dView {
-            view_proj: Mat4::from_cols(row_x, row_y, row_z, row_w).transpose(),
-            ..view.clone()
-        };
+        let mut relative_view = view.clone();
+        relative_view.view_proj = Mat4::from_cols(row_x, row_y, row_z, row_w).transpose();
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
         let pixel_y = 2.0 / view.viewport.physical_height as f32;
         // The vertex shader widens edges by up to half a pixel. Expanding the clip inequalities

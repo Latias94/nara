@@ -31,7 +31,7 @@ pub use cooked::Material3dShaderLoader;
 pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
 /// Version of the hook signatures, inputs, outputs, and binding conventions.
-pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
+pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 2;
 
 pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
 const SCENE_COLOR_BINDINGS: &str = "\
@@ -62,7 +62,7 @@ pub enum MaterialLayoutTier {
 }
 
 impl MaterialLayoutTier {
-    /// Number of stock texture/sampler pairs in group 2.
+    /// Number of authored material map slots. Full PBR packs scalar layers into one sampled array.
     #[must_use]
     pub const fn material_texture_slots(self) -> usize {
         match self {
