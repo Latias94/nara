@@ -2,11 +2,13 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::Color;
 use nara_ecs::{Component, World};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{RenderFramePacket, gpu::WgpuRenderError, shader::builtin::GODRAYS_3D};
+use nara_render_core::{
+    ExtractedView, RenderFramePacket, gpu::WgpuRenderError, shader::builtin::GODRAYS_3D,
+};
 
 use crate::gpu::{
-    ComponentQuery, VolumeInputs, VolumePass, VolumeView, finite, rgb, sampler_layout,
-    sanitized_tint, texture_layout, volume_extent,
+    CascadeUniform, ComponentQuery, VolumeInputs, VolumePass, VolumeView, finite, rgb,
+    sampler_layout, sanitized_tint, texture_layout, volume_extent, volume_texture,
 };
 
 /// Directional light scattering in a homogeneous medium. The first enabled component in ECS
@@ -61,10 +63,7 @@ impl VolumetricGodrays3d {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GodrayUniform {
     view: VolumeView,
-    matrices: [[[f32; 4]; 4]; 3],
-    splits: [f32; 4],
-    depth_axis: [f32; 4],
-    shadow_bias: [f32; 4],
+    csm: CascadeUniform,
     sun_direction: [f32; 4],
     radiance: [f32; 4],
     scattering: [f32; 4],
@@ -124,12 +123,24 @@ pub struct VolumetricGodraysFeature3d {
 }
 
 impl RenderFeature3d for VolumetricGodraysFeature3d {
-    fn needs_opaque_depth(&self) -> bool {
+    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.config.is_some()
     }
 
-    fn needs_shadow_cascades(&self) -> bool {
-        self.config.is_some()
+    fn scratch_texture(
+        &self,
+        view: &ExtractedView,
+    ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
+        self.config
+            .map(|config| volume_texture(view, config.resolution_scale))
+    }
+
+    fn needs_opaque_depth(&self) -> bool {
+        true
+    }
+
+    fn requires_shadow_cascades(&self) -> bool {
+        true
     }
 
     fn extract(&mut self, world: &World, _: &RenderFramePacket) {
@@ -138,6 +149,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             .first_enabled(world, |rays| rays.enabled)
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
+        if let Some(state) = &mut self.gpu {
+            state.pass.prune_bindings(self.config.is_some());
+        }
     }
 
     fn prepare(
@@ -153,25 +167,15 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         else {
             return Ok(());
         };
-        let radiance = rgb(rays.tint) * view.lighting.sun_radiance * rays.intensity;
+        let radiance = rgb(rays.tint) * cascades.light_radiance * rays.intensity;
         if radiance.max_element() <= 0.0 {
             return Ok(());
         }
-        let extent = volume_extent(view, rays.resolution_scale);
-        // The reverse-Z light depth gradient points toward the light that owns the cascades.
-        let to_sun = cascades.matrices[0]
-            .row(2)
-            .truncate()
-            .normalize_or(-view.lighting.sun_direction);
-        let [a, b, c] =
-            [0, 1, 2].map(|i| 0.30 * cascades.texel_sizes[i] * cascades.inverse_depth_spans[i]);
+        let extent = volume_extent(view.view, rays.resolution_scale);
         let uniform = GodrayUniform {
             view: VolumeView::new(view, extent),
-            matrices: cascades.matrices.map(|matrix| matrix.to_cols_array_2d()),
-            splits: cascades.splits.to_array(),
-            depth_axis: cascades.depth_axis.to_array(),
-            shadow_bias: [a, b, c, 0.0],
-            sun_direction: to_sun.extend(0.0).to_array(),
+            csm: cascades.into(),
+            sun_direction: (-cascades.light_direction).extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
             scattering: [rays.density, rays.anisotropy, rays.max_distance, 0.0],
             steps: [rays.ray_steps, 0, 0, 0],

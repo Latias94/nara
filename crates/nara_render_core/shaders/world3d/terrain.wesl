@@ -1,6 +1,6 @@
 import package::core::math::unit;
 import package::pbr::brdf::direct_brdf;
-import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog};
+import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog, world_visibility, unshadowed_sun, world_ao};
 
 struct Layer {
     color_roughness: vec4f,
@@ -75,7 +75,7 @@ fn coarse_height(p: vec2f, ring: vec4f) -> f32 {
 }
 
 struct TerrainVertex {
-    @builtin(position) position: vec4f,
+    @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) grid_position: vec2f,
 }
@@ -159,7 +159,8 @@ fn terrain_normal(p: vec2f) -> vec3f {
         metal += material.params.x * weights[layer];
     }
     let f0 = mix(vec3f(0.04), base, metal);
-    let direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz) * surface.view.sun_radiance.rgb;
+    let direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz) * unshadowed_sun(surface.view)
+        + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, n, input.position.xy);
     let indirect = base * (1.0 - metal) * (surface.view.ambient.rgb + sky_radiance(surface.view, n) * 0.35);
-    return vec4f(world_fog(surface.view, direct + indirect, input.world), 1.0);
+    return vec4f(world_fog(surface.view, direct + indirect * world_ao(input.position.xy), input.world), 1.0);
 }

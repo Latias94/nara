@@ -1,6 +1,6 @@
 import package::core::math::unit;
 import package::pbr::brdf::{direct_brdf, fresnel};
-import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog};
+import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog, world_visibility, unshadowed_sun};
 
 struct Water {
     view: WorldView,
@@ -34,7 +34,7 @@ struct Water {
 @group(0) @binding(7) var ocean_sampler: sampler;
 
 struct WaterVertex {
-    @builtin(position) position: vec4f,
+    @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) xz: vec2f,
 }
@@ -194,10 +194,13 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec
     let uv = pixel * surface.attachment.zw;
     let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
         surface.scene_bounds.xy, surface.scene_bounds.zw);
-    var refracted = select(surface.deep.rgb, textureLoad(opaque_color, texel, 0).rgb, behind_water);
+    // The snapshot used the same camera exposure. Convert it back to scene radiance
+    // so it can share the water's fog, lighting, and final exposure.
+    let exposure = surface.view.fog.near_center.w;
+    var refracted = select(surface.deep.rgb, textureLoad(opaque_color, texel, 0).rgb / exposure, behind_water);
     if behind_water && surface.optical.x > 0.0 && shallow_fade > 0.0 {
         let candidate = scene_sample(refracted_uv, input.world, n);
-        refracted = mix(refracted, candidate.rgb, candidate.a);
+        refracted = mix(refracted, candidate.rgb / exposure, candidate.a);
     }
 
     let extinction = exp(-min(path, 1000.0) * surface.absorption.rgb);
@@ -216,7 +219,8 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec
     }
     let f0 = vec3f(surface.optical.y);
     let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
-    let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.sun_direction.xyz) * surface.view.sun_radiance.rgb;
+    let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.sun_direction.xyz) * unshadowed_sun(surface.view)
+        + direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.caster_direction.xyz) * surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, n, input.position.xy);
     var color = mix(transmitted, reflection, reflectance) + highlight;
     if surface.foam.w > 0.0 && behind_water {
         let foam = 1.0 - smoothstep(0.0, surface.foam.w, column);

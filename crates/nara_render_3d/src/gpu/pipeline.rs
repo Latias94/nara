@@ -25,7 +25,7 @@ use super::{
     instances::DrawData,
     lighting::LightData,
     local_shadows::TileData,
-    material::{Alpha, SurfaceData, TEXTURE_SLOTS},
+    material::{Alpha, SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
     mesh::Vertex,
     reflections::ProbeBufferLayout,
     scene::ViewData,
@@ -275,10 +275,16 @@ impl Pipelines {
                 }
             });
         let material_layout = |label, tier: MaterialLayoutTier| {
-            layout(
-                label,
-                &material_entries[..tier.material_texture_slots() * 2],
-            )
+            let mut entries = material_entries[..tier.material_texture_slots() * 2].to_vec();
+            if tier == MaterialLayoutTier::FullPbr {
+                entries.retain(|entry| stock_texture_binding(tier, entry.binding));
+                entries[10].ty = wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                };
+            }
+            layout(label, &entries)
         };
         let material_full_layout =
             material_layout("nara_3d_material_full", MaterialLayoutTier::FullPbr);
@@ -807,181 +813,5 @@ fn buffer_entry<T>(
 }
 
 #[cfg(test)]
-mod tests {
-    use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage, TypeInner};
-    use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
-
-    use super::*;
-    use crate::Material3d;
-    use crate::gpu::{
-        clusters::ClusterView,
-        fog::ViewFog,
-        reflections::{ProbeHeader, ReflectionProbeData},
-    };
-
-    #[test]
-    fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
-        let material = Material3d::from_wgsl(
-            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
-        )
-        .unwrap();
-        let expected = [
-            ("vs_mesh", ShaderStage::Vertex),
-            ("vs_shadow", ShaderStage::Vertex),
-            ("fs_opaque", ShaderStage::Fragment),
-            ("fs_mask", ShaderStage::Fragment),
-            ("fs_blend", ShaderStage::Fragment),
-            ("fs_shadow_mask", ShaderStage::Fragment),
-            ("fs_opaque_lod", ShaderStage::Fragment),
-            ("fs_mask_lod", ShaderStage::Fragment),
-            ("fs_blend_lod", ShaderStage::Fragment),
-            ("fs_depth_lod", ShaderStage::Fragment),
-            ("fs_depth_mask_lod", ShaderStage::Fragment),
-            ("fs_wireframe_lod", ShaderStage::Fragment),
-            ("fs_outline_lod", ShaderStage::Fragment),
-            ("fs_outline_mask_lod", ShaderStage::Fragment),
-            ("fs_outline_blend_lod", ShaderStage::Fragment),
-            ("fs_depth_mask", ShaderStage::Fragment),
-            ("fs_wireframe", ShaderStage::Fragment),
-            ("fs_outline", ShaderStage::Fragment),
-            ("fs_outline_mask", ShaderStage::Fragment),
-            ("fs_outline_blend", ShaderStage::Fragment),
-        ];
-        for source in [
-            material.shader().source(),
-            PBR,
-            nara_render_core::shader::builtin::PBR_FALLBACK_FULL,
-            PBR_FALLBACK_LEAN,
-            PBR_FALLBACK_UNLIT,
-        ] {
-            let module = parse_wgsl(source).unwrap();
-            let info = validate_wgsl(&module, source).unwrap();
-            let mut expected = expected.to_vec();
-            if source == PBR {
-                expected.push(("vs_mesh_indirect", ShaderStage::Vertex));
-                expected.extend([
-                    ("vs_sky", ShaderStage::Vertex),
-                    ("fs_sky", ShaderStage::Fragment),
-                ]);
-            }
-            assert!(has_exact_entry_points(&module, &expected));
-            for (index, entry) in module.entry_points.iter().enumerate() {
-                let entry_info = info.get_entry_point(index);
-                assert_eq!(
-                    entry_info.may_kill,
-                    matches!(
-                        entry.name.as_str(),
-                        "fs_mask" | "fs_shadow_mask" | "fs_depth_mask" | "fs_outline_mask"
-                    ) || entry.name.ends_with("_lod"),
-                    "{}",
-                    entry.name,
-                );
-                assert_pbr_entry_budget(&module, entry, entry_info);
-                if matches!(
-                    entry.name.as_str(),
-                    "vs_mesh" | "vs_mesh_indirect" | "vs_shadow"
-                ) {
-                    let output = entry.function.result.as_ref().unwrap();
-                    let position = Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }));
-                    match &module.types[output.ty].inner {
-                        TypeInner::Struct { members, .. } => {
-                            assert!(members.iter().any(|member| member.binding == position));
-                        }
-                        _ => assert_eq!(output.binding, position),
-                    }
-                }
-            }
-        }
-    }
-
-    fn assert_pbr_entry_budget(
-        module: &naga::Module,
-        entry: &naga::EntryPoint,
-        info: &naga::valid::FunctionInfo,
-    ) {
-        let (mut storage, mut uniforms, mut sampled, mut samplers) = (0, 0, 0, 0);
-        for (handle, global) in module.global_variables.iter() {
-            if info[handle].is_empty() {
-                continue;
-            }
-            match global.space {
-                AddressSpace::Storage { .. } => storage += 1,
-                AddressSpace::Uniform => uniforms += 1,
-                AddressSpace::Handle => match module.types[global.ty].inner {
-                    TypeInner::Image {
-                        class: ImageClass::Sampled { .. } | ImageClass::Depth { .. },
-                        ..
-                    } => sampled += 1,
-                    TypeInner::Image {
-                        class: ImageClass::External,
-                        ..
-                    } => {
-                        sampled += 4;
-                        uniforms += 1;
-                        samplers += 1;
-                    }
-                    TypeInner::Sampler { .. } => samplers += 1,
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        let name = &entry.name;
-        assert!(uniforms <= 12, "{name} uses {uniforms} uniform buffers");
-        if entry.stage == ShaderStage::Fragment {
-            assert!(sampled <= 15, "{name} uses {sampled} sampled textures");
-            assert!(storage <= 7, "{name} uses {storage} storage buffers");
-            assert!(samplers <= 16, "{name} uses {samplers} samplers");
-        } else {
-            assert!(storage <= 8, "{name} uses {storage} storage buffers");
-            let attributes: usize = entry
-                .function
-                .arguments
-                .iter()
-                .map(
-                    |argument| match (&argument.binding, &module.types[argument.ty].inner) {
-                        (Some(Binding::Location { .. }), _) => 1,
-                        (None, TypeInner::Struct { members, .. }) => members
-                            .iter()
-                            .filter(|member| {
-                                matches!(member.binding, Some(Binding::Location { .. }))
-                            })
-                            .count(),
-                        _ => 0,
-                    },
-                )
-                .sum();
-            assert!(
-                attributes <= 16,
-                "{name} uses {attributes} vertex attributes"
-            );
-        }
-    }
-
-    #[test]
-    fn pbr_buffer_structs_match_host_sizes() {
-        let module = parse_wgsl(PBR).unwrap();
-        for (name, bytes) in [
-            ("ViewData", size_of::<ViewData>()),
-            ("ViewFog", size_of::<ViewFog>()),
-            ("ClusterView", size_of::<ClusterView>()),
-            ("ProbeData", size_of::<ProbeBufferLayout>()),
-            ("ProbeHeader", size_of::<ProbeHeader>()),
-            ("ReflectionProbeData", size_of::<ReflectionProbeData>()),
-            ("DrawData", size_of::<DrawData>()),
-            ("SurfaceData", size_of::<SurfaceData>()),
-            ("Light", size_of::<LightData>()),
-            ("LocalShadowTile", size_of::<TileData>()),
-        ] {
-            let (_, ty) = module
-                .types
-                .iter()
-                .find(|(_, ty)| ty.name.as_deref() == Some(name))
-                .unwrap();
-            let TypeInner::Struct { span, .. } = ty.inner else {
-                panic!("{name} must be a buffer struct");
-            };
-            assert_eq!(span as usize, bytes, "{name}");
-        }
-    }
-}
+#[path = "../../tests/unit/gpu/pipeline/inline_tests.rs"]
+mod tests;

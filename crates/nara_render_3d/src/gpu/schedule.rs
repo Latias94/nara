@@ -4,7 +4,7 @@ use nara_render_core::{
     graph::{PassId, ResourceId},
 };
 
-use crate::{MsaaSamples, Outline3d, Render3dShared};
+use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d};
 
 use super::{
     Gpu3dPass, gtao, ibl, local_shadows, msaa,
@@ -44,6 +44,7 @@ pub(super) const HIZ_HISTORY: u8 = 27;
 pub(super) const CLEAR_VIEWPORT: u8 = 28;
 pub(super) const DEPTH_COPY: u8 = 29;
 pub(super) const BEFORE_TRANSPARENT: u8 = 30;
+pub(super) const FEATURE_SCRATCH: u8 = 31;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -58,47 +59,30 @@ pub(super) fn plan(
     let preserves_outside = view.load.preserves_outside();
     let seed_prior = matches!(view.load, ViewLoadOp::Load)
         || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
-    let needs_gtao = needs_gtao(batches, settings);
-    let needs_decals = has_decals(renderer, batches);
+    let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
+    let csm_consumer = publish_csm || renderer.feature_csm_requested(view);
+    let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
+    let has_csm = batches
+        .cascades_for(&renderer.scene, resolution, csm_consumer)
+        .is_some();
+    let [opaque, before, after] = renderer
+        .feature_stages()
+        .map(|features| StageNeeds::new(features, view, has_csm));
+    let needs_gtao = needs_gtao(
+        batches,
+        settings,
+        [opaque, before, after]
+            .iter()
+            .any(|stage| stage.depth_prepass),
+    );
+    let needs_decals = has_decals(renderer, batches, opaque.active);
     let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
-    let after_opaque = !renderer.after_opaque.is_empty();
-    let before_transparent = !renderer.before_transparent.is_empty();
-    let after_transparent = !renderer.after_transparent.is_empty();
-    let before_needs_scene_color = renderer
-        .before_transparent
-        .iter()
-        .any(|feature| feature.needs_scene_color());
-    let before_needs_opaque_depth = renderer
-        .before_transparent
-        .iter()
-        .any(|feature| feature.needs_opaque_depth());
-    let after_needs_scene_color = renderer
-        .after_transparent
-        .iter()
-        .any(|feature| feature.needs_scene_color());
-    let after_needs_opaque_depth = renderer
-        .after_transparent
-        .iter()
-        .any(|feature| feature.needs_opaque_depth());
-    let after_opaque_needs_cascades = renderer
-        .after_opaque
-        .iter()
-        .any(|feature| feature.needs_shadow_cascades());
-    let before_needs_cascades = renderer
-        .before_transparent
-        .iter()
-        .any(|feature| feature.needs_shadow_cascades());
-    let after_needs_cascades = renderer
-        .after_transparent
-        .iter()
-        .any(|feature| feature.needs_shadow_cascades());
-    let feature_needs_cascades =
-        after_opaque_needs_cascades || before_needs_cascades || after_needs_cascades;
-    let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
-    let csm_consumer = feature_needs_cascades || publish_csm;
-    let feature_needs_scene_color = before_needs_scene_color || after_needs_scene_color;
-    let feature_needs_opaque_depth = before_needs_opaque_depth || after_needs_opaque_depth;
+    let after_opaque = opaque.active;
+    let before_transparent = before.active;
+    let after_transparent = after.active;
+    let feature_needs_scene_color = before.scene_color || after.scene_color;
+    let feature_needs_opaque_depth = before.opaque_depth || after.opaque_depth;
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
     let continues_color =
@@ -172,22 +156,16 @@ pub(super) fn plan(
 
     let mut csm = None;
     let mut atlas = None;
-    if batches.needs_lighting() || csm_consumer {
-        let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
-        if batches
-            .cascades_for(&renderer.scene, resolution, csm_consumer)
-            .is_some()
-        {
-            let (map, _) = plan_attachment(
-                graph,
-                Render3dShared::CSM_LABEL,
-                shadows::descriptor(resolution),
-                publish_csm,
-                false,
-            )?;
-            graph.add_pass(PassId("3d.csm"), CSM, &[], &[map]);
-            csm = Some(map);
-        }
+    if has_csm {
+        let (map, _) = plan_attachment(
+            graph,
+            Render3dShared::CSM_LABEL,
+            shadows::descriptor(resolution),
+            publish_csm,
+            false,
+        )?;
+        graph.add_pass(PassId("3d.csm"), CSM, &[], &[map]);
+        csm = Some(map);
     }
     if batches.needs_lighting() {
         let max_dimension = graph.device().limits().max_texture_dimension_2d;
@@ -331,10 +309,17 @@ pub(super) fn plan(
         opaque_resolve.unwrap_or(raster_depth),
         raster_depth,
     ];
+    let opaque_reads = with_feature_scratch(
+        graph,
+        view,
+        &renderer.after_opaque,
+        has_csm,
+        &reads[..read_count],
+    );
     graph.add_pass(
         PassId("3d.opaque_sky"),
         OPAQUE,
-        &reads[..read_count],
+        &opaque_reads,
         &opaque_writes[..1 + usize::from(opaque_resolve.is_some()) + usize::from(after_opaque)],
     );
     let mut mesh_color = opaque_color;
@@ -454,7 +439,7 @@ pub(super) fn plan(
         }
     }
     if before_transparent {
-        let feature_depth = before_needs_opaque_depth.then(|| {
+        let feature_depth = before.opaque_depth.then(|| {
             let snapshot = graph.transient(
                 "3d.before_transparent_opaque_depth",
                 depth_descriptor(extent, MsaaSamples::Off, true),
@@ -497,7 +482,9 @@ pub(super) fn plan(
             raster_depth,
         ];
         let mut stage_read_count = 2;
-        if before_needs_scene_color && let Some(copy) = feature_scene_color {
+        if before.scene_color
+            && let Some(copy) = feature_scene_color
+        {
             stage_reads[stage_read_count] = copy;
             stage_read_count += 1;
         }
@@ -505,14 +492,23 @@ pub(super) fn plan(
             stage_reads[stage_read_count] = depth_copy;
             stage_read_count += 1;
         }
-        if before_needs_cascades && let Some(shadow_map) = csm {
+        if before.cascades
+            && let Some(shadow_map) = csm
+        {
             stage_reads[stage_read_count] = shadow_map;
             stage_read_count += 1;
         }
+        let stage_reads = with_feature_scratch(
+            graph,
+            view,
+            &renderer.before_transparent,
+            has_csm,
+            &stage_reads[..stage_read_count],
+        );
         graph.add_pass(
             PassId("3d.before_transparent"),
             BEFORE_TRANSPARENT,
-            &stage_reads[..stage_read_count],
+            &stage_reads,
             &writes[..2 + usize::from(resolves)],
         );
         mesh_color = color;
@@ -545,7 +541,7 @@ pub(super) fn plan(
     if after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before
         // granting writable depth to features.
-        let feature_depth = after_needs_opaque_depth.then(|| {
+        let feature_depth = after.opaque_depth.then(|| {
             let snapshot = graph.transient(
                 "3d.feature_opaque_depth",
                 depth_descriptor(extent, MsaaSamples::Off, true),
@@ -591,7 +587,9 @@ pub(super) fn plan(
             raster_depth,
         ];
         let mut after_read_count = 2;
-        if after_needs_scene_color && let Some(copy) = feature_scene_color {
+        if after.scene_color
+            && let Some(copy) = feature_scene_color
+        {
             after_reads[after_read_count] = copy;
             after_read_count += 1;
         }
@@ -599,14 +597,23 @@ pub(super) fn plan(
             after_reads[after_read_count] = depth_copy;
             after_read_count += 1;
         }
-        if after_needs_cascades && let Some(shadow_map) = csm {
+        if after.cascades
+            && let Some(shadow_map) = csm
+        {
             after_reads[after_read_count] = shadow_map;
             after_read_count += 1;
         }
+        let after_reads = with_feature_scratch(
+            graph,
+            view,
+            &renderer.after_transparent,
+            has_csm,
+            &after_reads[..after_read_count],
+        );
         graph.add_pass(
             PassId("3d.after_transparent"),
             AFTER_TRANSPARENT,
-            &after_reads[..after_read_count],
+            &after_reads,
             &writes[..2 + usize::from(multisampled)],
         );
         raster_depth = next_depth;
@@ -643,6 +650,69 @@ pub(super) fn plan(
         &renderer.draws.instances,
     );
     Ok(())
+}
+
+pub(super) fn feature_active(
+    feature: &dyn RenderFeature3d,
+    view: &ExtractedView,
+    has_csm: bool,
+) -> bool {
+    feature.is_active_for_view(view) && (has_csm || !feature.requires_shadow_cascades())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StageNeeds {
+    pub active: bool,
+    pub scene_color: bool,
+    pub opaque_depth: bool,
+    pub cascades: bool,
+    pub depth_prepass: bool,
+}
+
+impl StageNeeds {
+    pub(super) fn new(
+        features: &[Box<dyn RenderFeature3d>],
+        view: &ExtractedView,
+        has_csm: bool,
+    ) -> Self {
+        let mut needs = Self::default();
+        for feature in features
+            .iter()
+            .filter(|f| feature_active(f.as_ref(), view, has_csm))
+        {
+            needs.active = true;
+            needs.scene_color |= feature.needs_scene_color();
+            needs.opaque_depth |= feature.needs_opaque_depth();
+            needs.cascades |=
+                has_csm && (feature.needs_shadow_cascades() || feature.requires_shadow_cascades());
+            needs.depth_prepass |= feature.participates_in_depth_prepass();
+        }
+        needs
+    }
+}
+
+fn with_feature_scratch(
+    graph: &mut ViewGraph<'_>,
+    view: &ExtractedView,
+    features: &[Box<dyn RenderFeature3d>],
+    has_csm: bool,
+    inputs: &[ResourceId],
+) -> Vec<ResourceId> {
+    let mut reads = inputs.to_vec();
+    reads.extend(
+        features
+            .iter()
+            .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
+            .filter_map(|feature| feature.scratch_texture(view))
+            .map(|descriptor| graph.transient("3d.feature_scratch", descriptor)),
+    );
+    let scratch = &reads[inputs.len()..];
+    if !scratch.is_empty() {
+        // Reserve these allocations. Their contents stay private to the feature's
+        // preparation and draw, both recorded inside the consuming graph node.
+        graph.add_pass(PassId("3d.feature_scratch"), FEATURE_SCRATCH, &[], scratch);
+    }
+    reads
 }
 
 fn plan_depth(
@@ -807,15 +877,24 @@ fn plan_outline(
     Ok(())
 }
 
-pub(super) fn has_decals(renderer: &Gpu3dPass, batches: &super::ViewBatches) -> bool {
-    batches.has_decal_receivers(!renderer.after_opaque.is_empty())
+pub(super) fn has_decals(
+    renderer: &Gpu3dPass,
+    batches: &super::ViewBatches,
+    after_opaque: bool,
+) -> bool {
+    batches.has_decal_receivers(after_opaque)
         && renderer
             .decal_scene
             .has_for_view(batches.layers, &batches.frustum)
 }
 
-pub(super) fn needs_gtao(batches: &super::ViewBatches, settings: Option<&ViewSettings>) -> bool {
-    !batches.opaque().is_empty() && settings.is_some_and(|view| view.gtao.is_some())
+pub(super) fn needs_gtao(
+    batches: &super::ViewBatches,
+    settings: Option<&ViewSettings>,
+    feature_depth: bool,
+) -> bool {
+    (!batches.opaque().is_empty() || feature_depth)
+        && settings.is_some_and(|view| view.gtao.is_some())
 }
 
 const fn depth_descriptor(

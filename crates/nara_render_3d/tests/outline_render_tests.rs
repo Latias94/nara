@@ -1,0 +1,754 @@
+#![cfg(not(target_family = "wasm"))]
+
+mod common;
+
+use std::sync::Arc;
+
+use nara_asset::{
+    AssetProductRef, AssetServer, Assets,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
+        MeshAttributes, MeshMorphTarget, ModelAsset, MorphDelta3d, ShadingModel3d, SkeletonAsset,
+        SkeletonJoint, TextureUvSet, UvTransform2d, VertexSkin,
+    },
+};
+use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3};
+use nara_ecs::{Entity, Schedule, World};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
+    RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    WorldCanvas, build_image_render_frame_packet,
+    frame::build_render_frame_packet_for_source,
+    gpu::{
+        GpuContext, PostProcessStage, RenderInput, RenderReport, Renderer, SelectionOutline,
+        post_process::HdrSettings,
+    },
+    graph::PassId,
+};
+use nara_scene::spatial::{
+    ChildOf, MorphWeights3d, Transform3d, propagate_spatial_3d, register_spatial_3d,
+};
+use nara_window::{Window, WindowResolution};
+
+use nara_render_3d::{
+    Camera3d, Gpu3dPass, Mesh3d, MeshSkin3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
+    SkinnedMesh, Skybox, StandardMaterial,
+};
+
+use common::{read_image, wait_for_submission};
+
+const OUTLINE: PassId = PassId("test.outline_composite");
+const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
+const QUAD_UVS: [Vec2; 4] = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
+    let gpu = request_gpu();
+    let mut world = scene_world();
+    let (model, masked, joint_skin) = populate_scene(&mut world);
+    let extent = Extent2d::new(76, 40).unwrap();
+    let [selected, out_of_view] = [(); 2].map(|()| image_target(extent));
+    let mut views = ExtractedViews::default();
+    let camera = world.spawn(Camera3d::default()).id();
+    for (image, order, x, offset) in [
+        (selected, 0, 4, 0.0),
+        (selected, 1, 40, 0.0),
+        (out_of_view, 0, 4, 50.0),
+    ] {
+        let viewport = ViewportRect::new(x, 4, 32, 32).unwrap();
+        views.push(orthographic_view(
+            camera,
+            RenderTarget::Image(image.image()),
+            viewport,
+            order,
+            offset,
+        ));
+    }
+    let mut frame = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    frame.add_image(selected);
+    frame.add_image(out_of_view);
+    let frame = frame.build().unwrap();
+
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world.entity_mut(model).insert(Outline3d::VISIBLE);
+        world.entity_mut(masked).insert(Outline3d::VISIBLE);
+        if samples == MsaaSamples::X4 {
+            world
+                .entity_mut(masked)
+                .remove::<SkinnedMesh>()
+                .insert(joint_skin.clone());
+        }
+        let mut renderer = selection_renderer(&gpu, true);
+        let rendered = renderer.render_frame(&world, &frame, &[]).unwrap();
+        let pixels = read_image(&gpu, &rendered.images[0].1);
+        let pixel = |x: usize, y: usize| pixels[y * extent.width as usize + x];
+        for x in [4, 40] {
+            // The left mesh is clipped by the viewport, and the blue foreground hides its mask.
+            assert_eq!(pixel(x - 1, 20), [0, 0, 0, 255]);
+            assert_eq!(pixel(x, 20), [0, 255, 0, 255]);
+            assert_eq!(pixel(x + 4, 20), [0, 0, 255, 255]);
+            assert!(pixel(x + 9, 20)[0] > 200, "{samples:?}, rigid");
+            // A common rigid instance has the same material and mesh as the selected one.
+            assert_eq!(pixel(x + 9, 30)[0], 0);
+            // The cutout moves by both the morph weight and the joint pose. The UV mirror
+            // puts visible blue coverage on the right of the cutout edge.
+            assert_eq!(pixel(x + 20, 18), [0, 0, 0, 255]);
+            assert!(pixel(x + 24, 18)[0] > 160, "{samples:?}, skinned mask");
+            assert_eq!(pixel(x + 28, 17), [0, 0, 255, 255]);
+            assert_eq!(pixel(x + 28, 26), [0, 0, 0, 255]);
+            assert_eq!(pixel(x + 32, 19), [0, 0, 0, 255]);
+        }
+        assert!(
+            read_image(&gpu, &rendered.images[1].1)
+                .iter()
+                .all(|pixel| *pixel == [0, 0, 0, 255])
+        );
+        let selected_target = RenderFrameTarget::Image(selected);
+        let skipped_target = RenderFrameTarget::Image(out_of_view);
+        let mut selected_draws = 0;
+        let mut skipped_draws = 0;
+        drop(rendered);
+        for _ in 0..8 {
+            let rendered = renderer.render_frame(&world, &frame, &[]).unwrap();
+            assert_eq!(rendered.report.work.created_buffer_calls, 0, "{samples:?}");
+            assert_eq!(rendered.report.work.created_texture_calls, 0, "{samples:?}");
+            selected_draws = rendered.report.draw_calls(selected_target);
+            skipped_draws = rendered.report.draw_calls(skipped_target);
+            let submission = rendered.report.submission.clone();
+            drop(rendered);
+            wait_for_submission(&gpu, submission);
+        }
+
+        world.entity_mut(model).remove::<Outline3d>();
+        world.entity_mut(masked).remove::<Outline3d>();
+        let unselected = renderer.render_frame(&world, &frame, &[]).unwrap();
+        let unselected_draws = unselected.report.draw_calls(selected_target);
+        // Each view draws two masks, and the target draws the outline effect once.
+        assert!(selected_draws >= unselected_draws + 5, "{samples:?}");
+        assert_eq!(unselected.report.draw_calls(skipped_target), skipped_draws);
+        assert_eq!(unselected.report.work.created_buffer_calls, 0);
+        assert_eq!(unselected.report.work.created_texture_calls, 0);
+        let pixels = read_image(&gpu, &unselected.images[0].1);
+        assert!(pixels.iter().all(|pixel| pixel[0] == 0));
+        drop(unselected);
+
+        renderer.passes_mut().remove_post_process(OUTLINE).unwrap();
+        let without_effect = renderer.render_frame(&world, &frame, &[]).unwrap();
+        assert_eq!(
+            without_effect.report.draw_calls(selected_target),
+            unselected_draws
+        );
+        assert_eq!(
+            without_effect.report.draw_calls(skipped_target),
+            skipped_draws
+        );
+        assert_eq!(read_image(&gpu, &without_effect.images[0].1), pixels);
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    let image = image_target(Extent2d::new(32, 32).unwrap());
+    let (mesh, material) = solid_quad(
+        Vec3::new(-0.5, -1.0, 0.0),
+        Vec3::new(0.5, 1.0, 0.0),
+        Color::rgb(0.0, 1.0, 0.0),
+    );
+    for (x, marker) in [(-1.0, Outline3d::VISIBLE), (1.0, Outline3d::OCCLUDED)] {
+        world.spawn((
+            mesh.clone(),
+            material.clone(),
+            Transform3d::from_translation(Vec3::X * x),
+            marker,
+        ));
+    }
+    world.spawn(solid_quad(
+        Vec3::new(-2.0, -1.75, 0.5),
+        Vec3::new(2.0, 1.75, 0.5),
+        Color::rgb(0.0, 0.0, 1.0),
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    propagate_scene(&mut world);
+    let packet = single_view_frame(image, camera);
+
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (pixels, _) = render_image(&mut renderer, &world, &packet);
+        let pixel = |x: usize| pixels[16 * 32 + x];
+        // The two selected instances share a mesh and material behind the same wall.
+        assert_eq!(pixel(4), [0, 0, 255, 255], "{samples:?}");
+        assert!(pixel(20)[0] > 230, "{samples:?}: {:?}", pixel(20));
+        assert_eq!(pixel(24), [0, 0, 255, 255], "{samples:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn blended_outline_uses_fractional_and_zero_material_alpha() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    let texture = half_coverage_texture(&mut world);
+    world.spawn((
+        quad(
+            Vec3::new(-1.5, -1.0, 0.0),
+            Vec3::new(1.5, 1.0, 0.0),
+            MeshAttributes {
+                tex_coords_0: Some(QUAD_UVS.to_vec()),
+                ..Default::default()
+            },
+        ),
+        unlit(
+            Color::rgba(0.0, 1.0, 0.0, 0.5),
+            Some(texture),
+            MaterialAlphaMode::Blend,
+        ),
+        Outline3d::VISIBLE,
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
+
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (pixels, _) = render_image(&mut renderer, &world, &packet);
+        let [red, green, blue, alpha] = pixels[16 * 32 + 10];
+        assert_eq!([red, blue, alpha], [0, 0, 255], "{samples:?}");
+        assert!((170..=210).contains(&green), "{samples:?}: {green}");
+        let edge = pixels[16 * 32 + 16];
+        assert!((170..=210).contains(&edge[0]), "{samples:?}: {edge:?}");
+        assert_eq!(pixels[16 * 32 + 27], [0, 0, 0, 255], "{samples:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn outline_is_composited_inside_the_letterboxed_world_canvas() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    world.spawn((
+        solid_quad(
+            Vec3::new(-3.0, -1.0, 0.0),
+            Vec3::new(-0.75, 1.0, 0.0),
+            Color::rgb(0.0, 1.0, 0.0),
+        ),
+        Outline3d::VISIBLE,
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    let canvas = WorldCanvas::new(32, 32)
+        .unwrap()
+        .with_bar_color(Color::rgb(0.0, 0.0, 1.0))
+        .unwrap();
+    let extent = Extent2d::new(80, 64).unwrap();
+    let window = Window::new("3D outline canvas", WindowResolution::new(80, 64));
+    let mut views = ExtractedViews::default();
+    views.push(orthographic_view(
+        camera,
+        RenderTarget::Window(window.id),
+        ViewportRect::from_extent(canvas.extent()).unwrap(),
+        0,
+        0.0,
+    ));
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        Some(canvas),
+    )
+    .unwrap()
+    .unwrap()
+    .with_image_target(image_target(extent))
+    .unwrap();
+    let (pixels, _) = render_image(&mut renderer, &world, &packet);
+
+    for row in pixels.chunks_exact(80) {
+        assert_eq!(&row[..8], &[[0, 0, 255, 255]; 8]);
+        assert_eq!(&row[72..], &[[0, 0, 255, 255]; 8]);
+    }
+    let pixel = |x: usize, y: usize| pixels[y * 80 + x];
+    assert_eq!(pixel(8, 32), [0, 255, 0, 255]);
+    let edge = pixel(26, 32);
+    assert!(edge[0] > 230, "{edge:?}");
+    // The fixed raster expands each outline texel to a 2x2 block.
+    assert_eq!(pixel(27, 32), edge);
+    assert_eq!(pixel(26, 33), edge);
+    assert_eq!(pixel(27, 33), edge);
+    assert_eq!(pixel(30, 32), [0, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mixed_sample_views_keep_both_masks_in_one_target() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    world.spawn((
+        solid_quad(
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Color::rgb(0.0, 1.0, 0.0),
+        ),
+        Outline3d::VISIBLE,
+    ));
+    let image = image_target(Extent2d::new(76, 40).unwrap());
+    let target = RenderTarget::Image(image.image());
+    let left = world.spawn(Camera3d::default()).id();
+    let right = world.spawn(Camera3d::default()).id();
+    let packet = image_frame(
+        image,
+        [
+            orthographic_view(
+                left,
+                target,
+                ViewportRect::new(4, 4, 32, 32).unwrap(),
+                0,
+                0.0,
+            ),
+            orthographic_view(
+                right,
+                target,
+                ViewportRect::new(40, 4, 32, 32).unwrap(),
+                1,
+                0.0,
+            ),
+        ],
+    );
+
+    for (left_samples, right_samples) in [
+        (MsaaSamples::Off, MsaaSamples::X4),
+        (MsaaSamples::X4, MsaaSamples::Off),
+    ] {
+        world.get_mut::<Camera3d>(left).unwrap().msaa = left_samples;
+        world.get_mut::<Camera3d>(right).unwrap().msaa = right_samples;
+        let (pixels, _) = render_image(&mut renderer, &world, &packet);
+        let row = &pixels[20 * 76..21 * 76];
+        for (x, samples) in [(4_usize, left_samples), (40, right_samples)] {
+            assert!(row[x + 8][0] > 230, "view {x}, {samples:?}");
+            assert_eq!(row[x + 16], [0, 255, 0, 255], "view {x}, {samples:?}");
+        }
+        assert!(row[36..40].iter().all(|pixel| *pixel == [0, 0, 0, 255]));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn outline_without_a_consumer_costs_no_draws_or_gpu_allocations() {
+    let gpu = request_gpu();
+    let mut world = scene_world();
+    let selected = world
+        .spawn(solid_quad(
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Color::rgb(0.0, 1.0, 0.0),
+        ))
+        .id();
+    let camera = world.spawn(Camera3d::default()).id();
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        for (mode, register_outline) in [
+            (PostProcessMode::Disabled, true),
+            (PostProcessMode::Inherit, false),
+        ] {
+            let image = image_target(Extent2d::new(32, 32).unwrap()).with_post_process_mode(mode);
+            let packet = single_view_frame(image, camera);
+            let target = packet.target();
+
+            // Compare cold renderers so that pooling cannot hide additional mask allocations.
+            world.entity_mut(selected).insert(Outline3d::VISIBLE);
+            let (marked, marked_report) = render_image(
+                &mut selection_renderer(&gpu, register_outline),
+                &world,
+                &packet,
+            );
+            world.entity_mut(selected).remove::<Outline3d>();
+            let (plain, plain_report) = render_image(
+                &mut selection_renderer(&gpu, register_outline),
+                &world,
+                &packet,
+            );
+            assert_eq!(
+                marked_report.draw_calls(target),
+                plain_report.draw_calls(target),
+                "{mode:?}, {samples:?}"
+            );
+            assert_eq!(
+                marked_report.work, plain_report.work,
+                "{mode:?}, {samples:?}"
+            );
+            assert!(marked == plain, "{mode:?}, {samples:?}: pixels changed");
+            assert_eq!(plain[16 * 32 + 16], [0, 255, 0, 255]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    world.spawn((
+        solid_quad(
+            Vec3::new(-2.0, -2.0, 0.0),
+            Vec3::new(2.0, 2.0, 0.0),
+            Color::rgb(0.0, 1.0, 0.0),
+        ),
+        Outline3d::VISIBLE,
+    ));
+    let image = image_target(Extent2d::new(64, 48).unwrap());
+    let target = RenderTarget::Image(image.image());
+    let main = world.spawn(Camera3d::default()).id();
+    let inset = world.spawn(Camera3d::default()).id();
+    let packet = image_frame(
+        image,
+        [
+            orthographic_view(
+                main,
+                target,
+                ViewportRect::from_extent(image.extent()).unwrap(),
+                0,
+                0.0,
+            ),
+            orthographic_view(
+                inset,
+                target,
+                ViewportRect::new(32, 12, 24, 24).unwrap(),
+                1,
+                8.0,
+            ),
+        ],
+    );
+
+    for samples in SAMPLE_MODES {
+        for camera in [main, inset] {
+            world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        }
+        let (uncovered, _) = render_image(&mut renderer, &world, &packet);
+        // This edge of the main view will fall inside the inset after adding its skybox.
+        assert!(uncovered[32 * 64 + 48][0] > 230, "{samples:?}");
+
+        world.entity_mut(inset).insert(Skybox {
+            color: Color::rgb(0.0, 0.0, 1.0),
+            ..Default::default()
+        });
+        let (covered, _) = render_image(&mut renderer, &world, &packet);
+        for y in 12_usize..36 {
+            let row = &covered[y * 64..(y + 1) * 64];
+            assert_eq!(
+                &row[32..56],
+                &[[0, 0, 255, 255]; 24],
+                "{samples:?}, row {y}"
+            );
+        }
+        assert!(covered[24 * 64 + 16][0] > 230, "{samples:?}");
+        // The main view has uniform selected coverage to the left of this boundary.
+        assert_eq!(covered[24 * 64 + 31], [0, 255, 0, 255], "{samples:?}");
+
+        let inset_selection = world
+            .spawn((
+                solid_quad(
+                    Vec3::new(8.0, -0.5, 0.0),
+                    Vec3::new(9.0, 0.5, 0.0),
+                    Color::rgb(0.0, 1.0, 0.0),
+                ),
+                Outline3d::VISIBLE,
+            ))
+            .id();
+        let (with_inset_selection, _) = render_image(&mut renderer, &world, &packet);
+        assert!(with_inset_selection[24 * 64 + 44][0] > 230, "{samples:?}");
+        assert_eq!(
+            with_inset_selection[32 * 64 + 48],
+            [0, 0, 255, 255],
+            "{samples:?}"
+        );
+        assert_eq!(
+            with_inset_selection[24 * 64 + 31],
+            [0, 255, 0, 255],
+            "{samples:?}"
+        );
+        world.despawn(inset_selection);
+        world.entity_mut(inset).remove::<Skybox>();
+    }
+}
+
+fn request_gpu() -> GpuContext {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    println!(
+        "3D selection readback on {:?}",
+        gpu.adapter().get_info().backend
+    );
+    gpu
+}
+
+fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
+    let mut renderer = Renderer::new(gpu.clone());
+    let passes = renderer.passes_mut();
+    passes
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    if register_outline {
+        passes
+            .register_post_process(
+                OUTLINE,
+                PostProcessStage::AfterToneMapping,
+                SelectionOutline::from_view_mask(Color::rgb(1.0, 0.0, 0.0), Outline3d::MASK_LABEL),
+            )
+            .unwrap();
+    }
+    renderer
+}
+
+fn scene_world() -> World {
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world
+}
+
+fn image_target(extent: Extent2d) -> RenderImagePacket {
+    RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()
+}
+
+fn orthographic_view(
+    camera: Entity,
+    target: RenderTarget,
+    viewport: ViewportRect,
+    order: i32,
+    camera_x: f32,
+) -> ExtractedView {
+    let projection = Projection3d::Orthographic {
+        viewport_height: viewport.physical_height as f32 / 8.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let transform = Mat4::from_translation(Vec3::new(camera_x, 0.0, 3.0));
+    ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target,
+        order,
+        viewport,
+        mapping: projection.view_mapping(transform, viewport).unwrap().into(),
+        load: if order == 0 {
+            ViewLoadOp::Clear(Color::BLACK)
+        } else {
+            ViewLoadOp::Load
+        },
+    }
+}
+
+fn image_frame(
+    image: RenderImagePacket,
+    views: impl IntoIterator<Item = ExtractedView>,
+) -> RenderFramePacket {
+    let mut extracted = ExtractedViews::default();
+    for view in views {
+        extracted.push(view);
+    }
+    build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &extracted,
+        image,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn single_view_frame(image: RenderImagePacket, camera: Entity) -> RenderFramePacket {
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    image_frame(
+        image,
+        [orthographic_view(
+            camera,
+            RenderTarget::Image(image.image()),
+            viewport,
+            0,
+            0.0,
+        )],
+    )
+}
+
+fn render_image(
+    renderer: &mut Renderer,
+    world: &World,
+    packet: &RenderFramePacket,
+) -> (Vec<[u8; 4]>, RenderReport) {
+    let input = RenderInput::capture(world, packet.clone());
+    let (output, report) = renderer.render_to_image(world, &input).unwrap();
+    let pixels = read_image(renderer.context(), &output);
+    renderer.check_errors().unwrap();
+    (pixels, report)
+}
+
+fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
+    let model = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_anonymous::<ModelAsset>()
+        .unwrap();
+    let model = world.spawn(ModelScene3d::new(model)).id();
+    let texture = MaterialTexture {
+        uv_transform: UvTransform2d {
+            offset: Vec2::X,
+            scale: Vec2::new(-1.0, 1.0),
+            rotation: 0.0,
+        },
+        ..half_coverage_texture(world)
+    };
+
+    let (rigid, green) = solid_quad(
+        Vec3::new(-2.3, -0.9, 0.0),
+        Vec3::new(-0.75, 0.9, 0.0),
+        Color::rgb(0.0, 1.0, 0.0),
+    );
+    world.spawn((rigid.clone(), green.clone(), ChildOf(model)));
+    world.spawn((rigid, green, Transform3d::from_translation(-1.7 * Vec3::Y)));
+    world.spawn(solid_quad(
+        Vec3::new(-1.75, -0.3, 0.4),
+        Vec3::new(-1.12, 0.3, 0.4),
+        Color::rgb(0.0, 0.0, 1.0),
+    ));
+    let masked = quad(
+        Vec3::new(-1.0, -0.75, 0.0),
+        Vec3::new(1.0, 0.75, 0.0),
+        MeshAttributes {
+            tex_coords_0: Some(QUAD_UVS.to_vec()),
+            skin: Some(vec![
+                VertexSkin {
+                    joints: [0; 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+                4
+            ]),
+            ..Default::default()
+        },
+    );
+    let mesh = (*masked.0)
+        .clone()
+        .with_morph_targets(
+            vec![MeshMorphTarget {
+                positions: Some(MorphDelta3d::Dense(vec![Vec3::new(0.35, 0.55, 0.0); 4])),
+                ..Default::default()
+            }],
+            vec![0.0],
+        )
+        .unwrap();
+    let joint_position = Vec3::new(0.75, -0.20, 0.0);
+    let masked = world
+        .spawn((
+            Mesh3d(Arc::new(mesh)),
+            unlit(
+                Color::rgb(0.0, 0.0, 1.0),
+                Some(texture),
+                MaterialAlphaMode::Mask { cutoff: 0.5 },
+            ),
+            SkinnedMesh::new(vec![Mat4::from_translation(joint_position)]).unwrap(),
+            MorphWeights3d { weights: vec![1.0] },
+        ))
+        .id();
+    let joint = world
+        .spawn(Transform3d::from_translation(joint_position))
+        .id();
+    let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+        name: "joint".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        inverse_bind: Affine3A::IDENTITY,
+    }])
+    .unwrap();
+    propagate_scene(world);
+    (
+        model,
+        masked,
+        MeshSkin3d::new(Arc::new(skeleton), vec![joint]).unwrap(),
+    )
+}
+
+fn propagate_scene(world: &mut World) {
+    register_spatial_3d(world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(world);
+}
+
+fn half_coverage_texture(world: &mut World) -> MaterialTexture {
+    let image = AssetProductRef::from_bytes([1; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(image)
+        .unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, 255, 255, 255, 255, 0],
+        )
+        .unwrap(),
+    );
+    MaterialTexture {
+        image,
+        sampler: SamplerDescriptor::NEAREST_CLAMP,
+        uv_set: TextureUvSet::Uv0,
+        uv_transform: UvTransform2d::IDENTITY,
+    }
+}
+
+fn solid_quad(min: Vec3, max: Vec3, color: Color) -> (Mesh3d, StandardMaterial) {
+    (
+        quad(min, max, MeshAttributes::default()),
+        unlit(color, None, MaterialAlphaMode::Opaque),
+    )
+}
+
+fn quad(min: Vec3, max: Vec3, attributes: MeshAttributes) -> Mesh3d {
+    let mesh = MeshAsset::new(
+        vec![
+            min,
+            Vec3::new(max.x, min.y, min.z),
+            max,
+            Vec3::new(min.x, max.y, max.z),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        attributes,
+    )
+    .unwrap();
+    Mesh3d(Arc::new(mesh))
+}
+
+fn unlit(
+    base_color: Color,
+    base_color_texture: Option<MaterialTexture>,
+    alpha_mode: MaterialAlphaMode,
+) -> StandardMaterial {
+    StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            shading_model: ShadingModel3d::Unlit,
+            base_color,
+            base_color_texture,
+            alpha_mode,
+            ..Default::default()
+        })
+        .unwrap(),
+    ))
+}

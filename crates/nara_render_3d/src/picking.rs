@@ -421,4 +421,5 @@ fn geometry_retired(event: InputWindowEvent) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/picking/tests.rs"]
 mod tests;

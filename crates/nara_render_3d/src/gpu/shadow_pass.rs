@@ -1,9 +1,10 @@
+use crate::{RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
 use nara_core::Aabb3d;
 use nara_render_core::gpu::{GraphPass, RenderPassContext, WgpuRenderError};
 
 use super::{
-    DeviceData, DrawCommand, DrawPass, ViewRecord, begin_depth_pass, frame::ShadowCamera,
-    local_shadows, set_viewport, shadows,
+    DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass,
+    frame::ShadowCamera, local_shadows, set_viewport, shadows,
 };
 
 impl DeviceData {
@@ -12,6 +13,8 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
+        feature_base: FeatureViewBase<'_>,
+        features: &mut [FeatureSlice<'_>],
     ) -> Result<(), WgpuRenderError> {
         let texture = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
         let camera_group = shadow_camera(record)?;
@@ -32,6 +35,25 @@ impl DeviceData {
                 array_layer_count: Some(1),
                 ..Default::default()
             });
+            let mut feature_view = feature_base.build(context.target.format, None, None, None);
+            feature_view.sample_count = 1;
+            let cascade = RenderFeature3dShadowCasterView {
+                camera: feature_view,
+                cascade_index: layer,
+                world_to_clip: camera.world_to_clip,
+                resolution: texture.width(),
+            };
+            let mut gpu = RenderFeature3dPrepare {
+                context,
+                scratch: None,
+            };
+            for feature in features
+                .iter_mut()
+                .flat_map(|stage| stage.iter_mut())
+                .filter(|f| f.casts_shadows() && f.is_active_for_view(record.view))
+            {
+                feature.prepare_shadow_caster(&cascade, &mut gpu)?;
+            }
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", &depth);
             pass.set_bind_group(0, camera_group, &[camera.offset]);
             pass.set_bind_group(1, &record.data.geometry, &[]);
@@ -39,6 +61,16 @@ impl DeviceData {
                 if command.visible_in & (1 << layer) != 0 {
                     draws += command.draw.draw_one(&mut pass, record.scene);
                 }
+            }
+            for feature in features
+                .iter_mut()
+                .flat_map(|stage| stage.iter_mut())
+                .filter(|f| f.casts_shadows() && f.is_active_for_view(record.view))
+            {
+                let size = cascade.resolution;
+                pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, size, size);
+                feature.record_shadow_caster(&cascade, &mut pass)?;
             }
         }
         context.record_draw_calls(draws);

@@ -209,7 +209,6 @@ struct LightBindings {
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
     pub(super) offset: u32,
-    #[cfg(feature = "debug-draw")]
     pub(super) world_to_clip: Mat4,
 }
 
@@ -232,7 +231,6 @@ impl ShadowCamera {
         Ok(Self {
             frustum,
             offset,
-            #[cfg(feature = "debug-draw")]
             world_to_clip: matrix,
         })
     }
@@ -246,7 +244,11 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, csm_consumer): (&wgpu::Buffer, &mut GeometryBindings, bool),
+        (draws, geometry, csm_consumer): (
+            &wgpu::Buffer,
+            &mut GeometryBindings,
+            impl Fn(&nara_render_core::ExtractedView) -> bool,
+        ),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
         if scene.instances.morph.capacity_exceeded {
@@ -332,7 +334,7 @@ impl FrameData {
             let first_cascade = if let Some(cascades) = batches.cascades_for(
                 scene,
                 shadows::resolution(scene.shadow_config, context.device),
-                csm_consumer,
+                csm_consumer(view),
             ) {
                 cascades.write_view(&mut data, camera);
                 shadow_views

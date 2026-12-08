@@ -517,7 +517,10 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
         material_slots.sort_unstable();
         assert_eq!(
             material_slots,
-            (0..2 * tier.material_texture_slots() as u32).collect::<Vec<_>>()
+            (0..2 * tier.material_texture_slots() as u32)
+                .filter(|binding| tier != MaterialLayoutTier::FullPbr
+                    || !matches!(binding, 11 | 12 | 13 | 18 | 19))
+                .collect::<Vec<_>>()
         );
         for (index, entry) in module.entry_points.iter().enumerate() {
             let name = entry.name.as_str();
@@ -577,10 +580,10 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                 let slots = tier.material_texture_slots();
                 assert_eq!(
                     resources,
-                    if tier == MaterialLayoutTier::UnlitCustom {
-                        [1, 2, slots, slots]
-                    } else {
-                        [2, 7, slots + 5, slots + 2]
+                    match tier {
+                        MaterialLayoutTier::UnlitCustom => [1, 2, slots, slots],
+                        MaterialLayoutTier::LeanPbr => [2, 7, slots + 5, slots + 2],
+                        MaterialLayoutTier::FullPbr => [2, 7, 13, 9],
                     }
                 );
             }

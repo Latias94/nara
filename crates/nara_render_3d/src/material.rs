@@ -417,4 +417,5 @@ pub enum Material3dShaderError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/material/tests.rs"]
 mod tests;

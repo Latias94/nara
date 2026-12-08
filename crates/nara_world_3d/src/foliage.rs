@@ -5,14 +5,17 @@ mod gpu;
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use nara_app::VirtualTime;
-use nara_core::{Color, Vec2};
+use nara_core::{Aabb3d, Color, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
-use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_3d::{
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
+};
 use nara_render_core::{
-    RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension, gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
+    gpu::WgpuRenderError,
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
@@ -20,7 +23,7 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 use crate::{
     Heightfield3dAsset, Terrain3d,
     clipmap::{effective_ring_count, ring_resolution},
-    gpu::Surface,
+    gpu::{Surface, shadow_view},
 };
 use gpu::{FoliageGpu, FoliageUniform};
 
@@ -169,13 +172,20 @@ pub struct FoliageFeature3d {
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
     draws: Range<usize>,
+    depth_draws: HashMap<RenderViewId, Range<usize>>,
     pipeline: Option<wgpu::RenderPipeline>,
+    lighting: Option<wgpu::BindGroup>,
     gpu: Option<FoliageGpu>,
 }
 
 impl RenderFeature3d for FoliageFeature3d {
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.stamp = Some(frame.presentation_stamp());
+        let stamp = frame.presentation_stamp();
+        self.stamp = Some(stamp);
+        self.depth_draws.clear();
+        if stamp.submission_id.is_some() {
+            self.begin_recording_submission();
+        }
         self.elapsed = frame
             .captured_time()
             .map(|time| time.virtual_time())
@@ -241,13 +251,131 @@ impl RenderFeature3d for FoliageFeature3d {
         }
     }
 
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.view_layers.get(&view.id).is_some_and(|mask| {
+            self.fields
+                .iter()
+                .any(|field| mask.intersects(field.layers))
+        })
+    }
+
+    fn participates_in_depth_prepass(&self) -> bool {
+        true
+    }
+    fn casts_shadows(&self) -> bool {
+        true
+    }
+    fn needs_shadow_cascades(&self) -> bool {
+        true
+    }
+
+    fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
+        let Some(&mask) = self.view_layers.get(&view.id) else {
+            return;
+        };
+        for field in self
+            .fields
+            .iter()
+            .filter(|field| mask.intersects(field.layers))
+        {
+            let terrain = field
+                .clipmap(mask)
+                .map_or(&field.surface.component.heightfield, |clipmap| {
+                    &clipmap.heightfield
+                });
+            let half = terrain.size() * 0.5;
+            let (low, high) = terrain.height_range();
+            if let Some(bounds) = Aabb3d::new(
+                Vec3::new(-half.x, low, -half.y),
+                Vec3::new(half.x, high, half.y),
+            )
+            .and_then(|bounds| bounds.transformed(field.surface.world_from_local))
+            {
+                let extent = Vec3::splat(192.0);
+                if let Some(bounds) = Aabb3d::new(bounds.min() - extent, bounds.max() + extent) {
+                    visit(bounds);
+                }
+            }
+        }
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.prepare_blades(view, gpu, false, false)?;
+        self.depth_draws.insert(view.view.id, self.draws.clone());
+        Ok(())
+    }
+
+    fn record_depth_prepass(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.record(view, pass)
+    }
+
+    fn prepare_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.prepare_blades(&shadow_view(cascade), gpu, false, true)
+    }
+
+    fn record_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.record(&cascade.camera, pass)
+    }
+
     fn prepare(
         &mut self,
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        // The renderer extracts both for planning and for recording. Only actual recording
-        // ages the slots, once for all views and destinations in the submission.
+        let Some(draws) = self.depth_draws.remove(&view.view.id) else {
+            return self.prepare_blades(view, gpu, true, false);
+        };
+        self.draws = draws;
+        self.prepare_pipeline(view, gpu, true, false)
+    }
+
+    fn record(
+        &mut self,
+        _: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if let (Some(pipeline), Some(state)) = (&self.pipeline, &self.gpu) {
+            pass.set_pipeline(pipeline);
+            if let Some(lighting) = &self.lighting {
+                pass.set_bind_group(1, lighting, &[]);
+            }
+            state.draw(pass, self.draws.clone());
+        }
+        Ok(())
+    }
+
+    fn clear_caches(&mut self) {
+        self.stamp = None;
+        self.recording_stamp = None;
+        self.next_slot = 0;
+        self.draws = 0..0;
+        self.depth_draws.clear();
+        self.pipeline = None;
+        self.gpu = None;
+        self.lighting = None;
+    }
+}
+
+impl FoliageFeature3d {
+    // Recording ages the slots once for the whole submission, including when all fields
+    // are disabled. Planning snapshots do not have a submission ID.
+    fn begin_recording_submission(&mut self) {
         let same_submission = match self.stamp.and_then(|stamp| stamp.submission_id) {
             Some(id) => self.recording_stamp.and_then(|stamp| stamp.submission_id) == Some(id),
             None => self.recording_stamp == self.stamp,
@@ -259,7 +387,18 @@ impl RenderFeature3d for FoliageFeature3d {
                 state.begin_submission();
             }
         }
+    }
+
+    fn prepare_blades(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        color: bool,
+        shadow: bool,
+    ) -> Result<(), WgpuRenderError> {
+        self.begin_recording_submission();
         self.pipeline = None;
+        self.lighting = None;
         self.draws = self.next_slot..self.next_slot;
         let Some(&mask) = self.view_layers.get(&view.view.id) else {
             return Ok(());
@@ -309,29 +448,30 @@ impl RenderFeature3d for FoliageFeature3d {
             self.next_slot += 1;
         }
         self.draws.end = self.next_slot;
-        self.pipeline = Some(state.pipeline(gpu.device(), view));
+        self.prepare_pipeline(view, gpu, color, shadow)
+    }
+
+    fn prepare_pipeline(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        color: bool,
+        shadow: bool,
+    ) -> Result<(), WgpuRenderError> {
+        self.pipeline = None;
+        self.lighting = None;
+        if self.draws.is_empty() {
+            return Ok(());
+        }
+        let state = self
+            .gpu
+            .as_mut()
+            .expect("prepared foliage has resident blades");
+        self.pipeline = Some(state.pipeline(gpu.device(), view, color, shadow));
+        if color {
+            self.lighting = Some(state.lighting.prepare(gpu, view)?);
+        }
         gpu.record_draw_calls(self.draws.len());
         Ok(())
-    }
-
-    fn record(
-        &mut self,
-        _: &RenderFeature3dView<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        if let (Some(pipeline), Some(state)) = (&self.pipeline, &self.gpu) {
-            pass.set_pipeline(pipeline);
-            state.draw(pass, self.draws.clone());
-        }
-        Ok(())
-    }
-
-    fn clear_caches(&mut self) {
-        self.stamp = None;
-        self.recording_stamp = None;
-        self.next_slot = 0;
-        self.draws = 0..0;
-        self.pipeline = None;
-        self.gpu = None;
     }
 }

@@ -19,6 +19,7 @@ use super::{
 mod geometry;
 mod pipeline;
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/vfx/tests.rs"]
 mod tests;
 
 use geometry::{Instance, PreparedItem, ViewInstances, ViewUniform};

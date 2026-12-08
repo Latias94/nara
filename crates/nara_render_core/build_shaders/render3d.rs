@@ -2,6 +2,10 @@ use super::{BuiltinCapabilities, BuiltinShader, PBR_HOOKS};
 
 pub(super) const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("PBR_PACK_LAYER", "pbr::pack_layer")
+    },
+    BuiltinShader {
         name: "PBR",
         entry: "pbr::mesh",
         hooks: &[],

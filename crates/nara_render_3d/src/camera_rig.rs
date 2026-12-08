@@ -396,4 +396,5 @@ fn damping_weight(damping: f32, seconds: f32) -> f32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/camera_rig/tests.rs"]
 mod tests;

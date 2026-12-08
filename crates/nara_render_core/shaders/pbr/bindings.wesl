@@ -71,6 +71,17 @@ struct UvRows {
     v: vec4f,
 };
 
+struct ScalarSource {
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    first_texel: u32,
+    address_u: u32,
+    address_v: u32,
+    filters: u32,
+    anisotropy: u32,
+}
+
 struct SurfaceData {
     base_color: vec4<f32>,
     emissive_cutoff: vec4<f32>,
@@ -80,6 +91,7 @@ struct SurfaceData {
     // UV1 selection, derivative tangents, normal-map encoding, material flags.
     flags: vec4u,
     uv_transform: array<UvRows, 10>,
+    layer_sources: array<ScalarSource, 3>,
 };
 
 const MATERIAL_UNLIT: u32 = 1u;
@@ -129,13 +141,7 @@ const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 @if(PBR_LIT)
 @group(2) @binding(9) var emissive_sampler: sampler;
 @if(PBR_FULL)
-@group(2) @binding(10) var coat_image: texture_2d<f32>;
-@if(PBR_FULL)
-@group(2) @binding(11) var coat_sampler: sampler;
-@if(PBR_FULL)
-@group(2) @binding(12) var coat_rough_image: texture_2d<f32>;
-@if(PBR_FULL)
-@group(2) @binding(13) var coat_rough_sampler: sampler;
+@group(2) @binding(10) var layer_scalars: texture_2d_array<f32>;
 @if(PBR_FULL)
 @group(2) @binding(14) var coat_normal_image: texture_2d<f32>;
 @if(PBR_FULL)
@@ -144,10 +150,6 @@ const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 @group(2) @binding(16) var sheen_image: texture_2d<f32>;
 @if(PBR_FULL)
 @group(2) @binding(17) var sheen_sampler: sampler;
-@if(PBR_FULL)
-@group(2) @binding(18) var sheen_rough_image: texture_2d<f32>;
-@if(PBR_FULL)
-@group(2) @binding(19) var sheen_rough_sampler: sampler;
 
 const DIRECTIONAL: u32 = 0u;
 const SPOT: u32 = 2u;

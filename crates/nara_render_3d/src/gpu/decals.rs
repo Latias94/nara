@@ -588,4 +588,5 @@ impl DecalPipelines {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/decals/tests.rs"]
 mod tests;

@@ -269,4 +269,5 @@ impl ClusterLists {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/clusters/tests.rs"]
 mod tests;

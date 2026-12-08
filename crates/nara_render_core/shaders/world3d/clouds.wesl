@@ -1,3 +1,4 @@
+import package::pbr::fog_profile::{ViewFog, fog_path};
 import package::core::math::PI;
 import package::post::fullscreen::fullscreen_position;
 
@@ -7,6 +8,9 @@ public struct VolumeView {
     viewport: vec4f,
     scene_bounds: vec4f,
     image_size: vec4u,
+    eye: vec4f,
+    forward: vec4f,
+    fog: ViewFog,
 }
 
 public struct VolumeRay {
@@ -32,6 +36,10 @@ public fn volume_ray(view: VolumeView, texel: vec2i) -> VolumeRay {
     let delta = far.xyz - origin * far.w;
     let scale = length(delta);
     return VolumeRay(origin, delta / scale, near.w, far.w, scale);
+}
+
+public fn volume_fog_transmission(view: VolumeView, point: vec3f) -> f32 {
+    return fog_path(point, view.fog, view.eye, view.forward.xyz).w * view.fog.near_center.w;
 }
 
 public fn volume_end(ray: VolumeRay, depth: f32, distance_cap: f32) -> f32 {
@@ -196,7 +204,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 let visibility = light_transmission(point, sun);
                 light += sunlight * (4.0 * phase + rim * (1.0 - clamp(density / clouds.layer.w, 0.0, 1.0))) * visibility;
             }
-            color += light * (transmittance * (1.0 - step_transmittance));
+            color += volume_fog_transmission(clouds.view, point) * light * (transmittance * (1.0 - step_transmittance));
             transmittance *= step_transmittance;
             if transmittance < 0.005 {
                 break;

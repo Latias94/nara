@@ -258,4 +258,5 @@ fn authored_draw(world: &mut World, level: LodLevel3d) -> Option<LodDraw> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/lod/tests.rs"]
 mod tests;

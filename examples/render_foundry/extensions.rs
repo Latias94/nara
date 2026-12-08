@@ -5,7 +5,7 @@ use std::{collections::HashMap, f32::consts::TAU};
 use nara::{
     core::Mat4,
     prelude::*,
-    render_core::{Extent2d, RenderFramePacket, RenderTarget, graph::PassId},
+    render_core::{Extent2d, ExtractedView, RenderFramePacket, RenderTarget, graph::PassId},
     render_wgpu::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, WgpuRenderError,
         begin_color_pass, wgpu,
@@ -260,6 +260,10 @@ pub struct ForcefieldRingFeature {
 }
 
 impl RenderFeature3d for ForcefieldRingFeature {
+    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
+        self.enabled
+    }
+
     fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
@@ -275,9 +279,6 @@ impl RenderFeature3d for ForcefieldRingFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.prepared_bind_groups.clear();
-        if !self.enabled {
-            return Ok(());
-        }
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.53, 0.031, 64, [1.0, 1.0, 1.0, 1.0]);
             self.vertex_count = vertices.len() as u32;
@@ -389,6 +390,10 @@ pub struct ScannerBeamFeature {
 }
 
 impl RenderFeature3d for ScannerBeamFeature {
+    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
+        self.enabled
+    }
+
     fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
@@ -404,9 +409,6 @@ impl RenderFeature3d for ScannerBeamFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.prepared_bind_group = None;
-        if !self.enabled {
-            return Ok(());
-        }
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.0, 0.08, 72, [1.0, 1.0, 1.0, 1.0]);
             self.vertex_count = vertices.len() as u32;

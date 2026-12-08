@@ -421,4 +421,5 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/camera/tests.rs"]
 mod tests;

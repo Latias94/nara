@@ -1,8 +1,10 @@
-use nara_core::{Mat4, Vec3, Vec4};
+use std::sync::Weak;
+
+use nara_core::{Aabb3d, Mat4, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewportRect,
-    gpu::{GpuContext, RenderPassContext, WgpuRenderError},
+    gpu::{GpuContext, PooledTextureDescriptor, RenderPassContext, WgpuRenderError},
 };
 
 use crate::Fog3d;
@@ -61,6 +63,13 @@ pub struct RenderFeature3dCascades<'a> {
     pub shadow_map: &'a wgpu::TextureView,
     /// World-to-light-clip matrices for each cascade (`0..3`).
     pub matrices: [Mat4; 3],
+    /// World-space unit direction of light travel.
+    pub light_direction: Vec3,
+    pub light_radiance: Vec3,
+    /// Whether this caster is also the dominant directional light.
+    pub is_dominant: bool,
+    /// Depth bias, normal bias, and filtering radius in texels.
+    pub filter: Vec3,
     /// View-space split distances `[s0, s1, s2]` and cascade blend overlap in `w`.
     pub splits: Vec4,
     /// World-space texel size for each cascade (`0..3`).
@@ -71,8 +80,17 @@ pub struct RenderFeature3dCascades<'a> {
     pub depth_axis: Vec4,
 }
 
+/// Projection and target parameters for one directional CSM layer.
+#[derive(Clone, Debug)]
+pub struct RenderFeature3dShadowCasterView<'a> {
+    pub camera: RenderFeature3dView<'a>,
+    pub cascade_index: usize,
+    pub world_to_clip: Mat4,
+    pub resolution: u32,
+}
+
 /// Camera and attachment information shared by a feature's preparation and recording.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
     pub view: &'a ExtractedView,
     pub view_proj: Mat4,
@@ -103,14 +121,36 @@ pub struct RenderFeature3dView<'a> {
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
+    /// Weak allocation tokens for caches holding graph texture bindings.
+    pub opaque_scene_color_residency: Option<Weak<()>>,
+    pub opaque_depth_residency: Option<Weak<()>>,
+    pub shadow_cascades_residency: Option<Weak<()>>,
+    /// Stock camera visibility, available to opaque feature shading when GTAO runs.
+    pub ambient_visibility: Option<&'a wgpu::TextureView>,
+    /// Sanitized camera fog and linear exposure in the stock WESL `ViewFog` layout.
+    pub fog_uniform: [[f32; 4]; 5],
+    pub eye: Vec4,
+    pub forward: Vec3,
 }
 
 /// GPU services available before beginning the active raster pass.
 pub struct RenderFeature3dPrepare<'a, 'frame> {
     pub(crate) context: &'a mut RenderPassContext<'frame>,
+    pub(crate) scratch: Option<(&'a wgpu::TextureView, Weak<()>)>,
 }
 
-impl<'frame> RenderFeature3dPrepare<'_, 'frame> {
+impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
+    /// Borrows the pooled transient declared by this feature for its current color stage.
+    /// The view handle identifies its physical allocation across submissions.
+    pub fn scratch_texture(&self) -> Option<&'a wgpu::TextureView> {
+        self.scratch.as_ref().map(|(view, _)| *view)
+    }
+
+    /// Expires when the graph pool retires the scratch allocation.
+    pub fn scratch_residency(&self) -> Option<Weak<()>> {
+        self.scratch.as_ref().map(|(_, token)| token.clone())
+    }
+
     /// Shared device/adapter context for the active submission.
     pub fn gpu_context(&self) -> &'frame GpuContext {
         self.context.gpu_context()
@@ -184,6 +224,65 @@ impl<'frame> RenderFeature3dPrepare<'_, 'frame> {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// The answer must remain stable from extraction through recording.
+    fn is_active_for_view(&self, _view: &ExtractedView) -> bool {
+        true
+    }
+
+    /// Skips the feature when directional cascades cannot be produced for the view.
+    fn requires_shadow_cascades(&self) -> bool {
+        false
+    }
+
+    /// Declares scratch used within the feature's color stage. Compute or copy into it during
+    /// preparation before sampling it during recording.
+    fn scratch_texture(&self, _view: &ExtractedView) -> Option<PooledTextureDescriptor> {
+        None
+    }
+
+    fn participates_in_depth_prepass(&self) -> bool {
+        false
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        _view: &RenderFeature3dView<'_>,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    fn record_depth_prepass(
+        &mut self,
+        _view: &RenderFeature3dView<'_>,
+        _pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    fn casts_shadows(&self) -> bool {
+        false
+    }
+
+    /// Supplies conservative world bounds to include off-camera casters in the cascades.
+    fn shadow_caster_bounds(&self, _view: &ExtractedView, _visit: &mut dyn FnMut(Aabb3d)) {}
+
+    fn prepare_shadow_caster(
+        &mut self,
+        _cascade: &RenderFeature3dShadowCasterView<'_>,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    fn record_shadow_caster(
+        &mut self,
+        _cascade: &RenderFeature3dShadowCasterView<'_>,
+        _pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Requests a single-sample opaque scene color snapshot for `BeforeTransparent` or
     /// `AfterTransparent` features.
     fn needs_scene_color(&self) -> bool {

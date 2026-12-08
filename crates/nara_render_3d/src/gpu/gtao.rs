@@ -334,4 +334,5 @@ fn create_pipeline(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/gtao/tests.rs"]
 mod tests;

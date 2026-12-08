@@ -1,3 +1,4 @@
+import package::pbr::view_lighting::hemisphere_radiance;
 import package::core::math::{PI, unit};
 import package::pbr::bindings::view;
 @if(!CUSTOM_MATERIAL) import package::pbr::bindings::{sky_image, sky_sampler};
@@ -63,7 +64,7 @@ fn brdf_lookup(cosine: f32, roughness: f32) -> vec3f {
 
 fn procedural_environment(direction: vec3f) -> vec4f {
     let pole = select(view.sky_ground, view.sky_zenith, direction.y >= 0.0);
-    return mix(view.sky_color, pole, abs(direction.y));
+    return vec4f(hemisphere_radiance(view.sky_color.rgb, pole.rgb, vec3f(direction.x, abs(direction.y), direction.z)), mix(view.sky_color.a, pole.a, abs(direction.y)));
 }
 
 @if(!CUSTOM_MATERIAL)

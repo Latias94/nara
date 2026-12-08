@@ -1,5 +1,5 @@
 import package::core::math::{PI, unit};
-import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog};
+import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog, world_visibility, world_ao, unshadowed_sun};
 
 struct Foliage {
     view: WorldView,
@@ -39,7 +39,7 @@ struct Blade {
 @group(0) @binding(1) var<storage, read> blades: array<Blade>;
 
 struct BladeVertex {
-    @builtin(position) position: vec4f,
+    @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) terrain_normal: vec3f,
@@ -96,24 +96,29 @@ fn henyey_greenstein(cos_theta: f32) -> f32 {
     return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
 }
 
-@fragment fn fs_main(input: BladeVertex) -> @location(0) vec4f {
-    let t = input.height_fraction;
-    let v = to_eye(grass.view, input.world);
-    let light = grass.view.sun_direction.xyz;
-    let plane_normal = unit(input.normal, input.terrain_normal);
-    let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
-    let n = normalize(mix(facing, input.terrain_normal, 0.36));
-    let dry = smoothstep(0.43, 0.88, input.tint) * 0.75;
-    let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
-    let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
-    let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
-    let diffuse = max(dot(n, light), 0.0) * 0.46 + 0.13 * max(dot(input.terrain_normal, light), 0.0);
+fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: vec3f, t: f32, light: vec3f) -> vec3f {
+    let diffuse = max(dot(n, light), 0.0) * 0.46 + 0.13 * max(dot(terrain_normal, light), 0.0);
     let h = unit(light + v, n);
     let specular = pow(max(dot(n, h), 0.0), 24.0) * diffuse * 0.15;
     let backlight = max(-dot(facing, light), 0.0);
     let scattering = henyey_greenstein(dot(-light, v)) * backlight * (0.17 + 0.83 * t);
-    let direct = (base * diffuse + specular + grass.colors[3].rgb * scattering) * grass.view.sun_radiance.rgb;
+    return base * diffuse + specular + grass.colors[3].rgb * scattering;
+}
+
+@fragment fn fs_main(input: BladeVertex) -> @location(0) vec4f {
+    let t = input.height_fraction;
+    let v = to_eye(grass.view, input.world);
+    let plane_normal = unit(input.normal, input.terrain_normal);
+    let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
+    let n = normalize(mix(facing, input.terrain_normal, 0.36));
+    let visibility = world_visibility(grass.view, input.world, n, input.position.xy);
+    let dry = smoothstep(0.43, 0.88, input.tint) * 0.75;
+    let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
+    let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
+    let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
+    let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz) * unshadowed_sun(grass.view)
+        + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * grass.view.caster_radiance.rgb * visibility;
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let indirect = base * (grass.view.ambient.rgb + hemisphere) * ambient_occlusion;
-    return vec4f(world_fog(grass.view, direct + indirect, input.world), 1.0);
+    return vec4f(world_fog(grass.view, direct + indirect * world_ao(input.position.xy), input.world), 1.0);
 }

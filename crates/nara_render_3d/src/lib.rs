@@ -1,5 +1,8 @@
 //! Three-dimensional cameras, mesh instances, lighting, and physically based rendering.
 
+#[cfg(all(test, not(target_family = "wasm")))]
+extern crate self as nara_render_3d;
+
 mod authored;
 mod camera;
 #[cfg(feature = "interaction")]
@@ -66,7 +69,7 @@ pub use pose::{
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dStage, RenderFeature3dView,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView,
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};

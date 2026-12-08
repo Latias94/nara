@@ -7,8 +7,8 @@ use nara_asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, Skybox,
-    StandardMaterial, geometry,
+    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, GtaoSettings, Mesh3d, MsaaSamples,
+    NotShadowCaster, Projection3d, ShadowConfig3d, Skybox, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -624,6 +624,188 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         assert!(
             right_underwater[1] < center_water[1].saturating_add(25),
             "underwater transparent mesh must be occluded by water depth under {samples:?}, got underwater={right_underwater:?}, water={center_water:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
+    let gpu = request_gpu();
+    let gpu_info = gpu.adapter().get_info();
+    println!(
+        "Terrain CSM readback on {:?} ({})",
+        gpu_info.backend, gpu_info.name
+    );
+    let mut renderer = new_world_renderer(&gpu);
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 512,
+        shadow_distance: 40.0,
+        ..Default::default()
+    });
+    let sun_pose = Transform3d::looking_at(Vec3::new(-8.0, 8.0, 0.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let light = world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 4.0,
+                shadows_enabled: true,
+            },
+            GlobalTransform3d::from_transform(sun_pose),
+        ))
+        .id();
+    let material = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::WHITE,
+        roughness: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    world.spawn((
+        Mesh3d(geometry::plane(Vec2::splat(15.0)).unwrap()),
+        StandardMaterial(Arc::new(material)),
+        Transform3d::IDENTITY,
+        GlobalTransform3d::IDENTITY,
+        NotShadowCaster,
+    ));
+    let mut terrain = Terrain3d::new(Arc::new(
+        Heightfield3dAsset::flat(17, 17, Vec2::splat(2.5), 2.5).unwrap(),
+    ));
+    terrain.ring_grid_resolution = 16;
+    terrain.skirt_depth = 0.0;
+    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    let camera = world
+        .spawn((Camera3d::default(), GtaoSettings::default()))
+        .id();
+    let extent = Extent2d::new(96, 96).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let pose = Transform3d::looking_at(Vec3::Y * 10.0, Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap()
+        .affine()
+        .into();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 12.0,
+        near: 0.1,
+        far: 25.0,
+    };
+    let frame = |frame_index| FrameView {
+        image,
+        generation,
+        frame_index,
+        camera_entity: camera,
+        camera_pose: pose,
+        projection,
+        clear: Color::BLACK,
+    };
+    let (shadowed, _) = render_readback(&gpu, &mut renderer, &world, frame(0));
+    world
+        .get_mut::<DirectionalLight>(light)
+        .unwrap()
+        .shadows_enabled = false;
+    let (unshadowed, _) = render_readback(&gpu, &mut renderer, &world, frame(1));
+    let index = |x: usize, y: usize| y * 96 + x;
+    let shadow = index(68, 48);
+    let outside = index(21, 48);
+    assert!(
+        unshadowed[shadow][0] > shadowed[shadow][0].saturating_add(65),
+        "receiver under terrain shadow: {:?} -> {:?}",
+        shadowed[shadow],
+        unshadowed[shadow]
+    );
+    assert_eq!(
+        shadowed[outside], unshadowed[outside],
+        "unoccluded stock receiver"
+    );
+    if let Some(directory) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
+        let mut ppm = b"P6\n96 96\n255\n".to_vec();
+        ppm.extend(shadowed.iter().flat_map(|pixel| pixel[..3].iter().copied()));
+        std::fs::write(
+            std::path::Path::new(&directory).join("terrain-csm.ppm"),
+            ppm,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn underwater_refraction_applies_camera_exposure_once() {
+    let gpu = request_gpu();
+    let mut renderer = new_world_renderer(&gpu);
+    let mut world = World::new();
+    let receiver = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::rgb(0.15, 0.2, 0.27),
+        shading_model: ShadingModel3d::Unlit,
+        ..Default::default()
+    })
+    .unwrap();
+    let above = Transform3d {
+        rotation: nara_core::Quat::from_rotation_x(std::f32::consts::PI),
+        ..Transform3d::from_translation(Vec3::Y * 2.0)
+    };
+    world.spawn((
+        Mesh3d(geometry::plane(Vec2::splat(12.0)).unwrap()),
+        GlobalTransform3d::from_transform(above),
+        StandardMaterial(Arc::new(receiver)),
+    ));
+    let water = Water3d {
+        size: Vec2::splat(12.0),
+        wave_amplitude: 0.0,
+        absorption: Vec3::splat(0.3),
+        shallow_color: Color::BLACK,
+        deep_color: Color::BLACK,
+        foam_depth: 0.0,
+        fresnel_f0: 0.0,
+        refraction_strength: 0.0,
+        ..Default::default()
+    };
+    let camera = world.spawn(Camera3d::default()).id();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(64, 64).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let pose = Transform3d::looking_at(-Vec3::Y * 3.0, Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap()
+        .affine()
+        .into();
+    let frame = |frame_index| FrameView {
+        image,
+        generation,
+        frame_index,
+        camera_entity: camera,
+        camera_pose: pose,
+        projection: Projection3d::Orthographic {
+            viewport_height: 6.0,
+            near: 0.1,
+            far: 25.0,
+        },
+        clear: Color::BLACK,
+    };
+    let (dry, _) = render_readback(&gpu, &mut renderer, &world, frame(0));
+    world.spawn((water, GlobalTransform3d::IDENTITY));
+    let center = 32 * 64 + 32;
+    let refracted = [0.0, 1.0].map(|ev| {
+        world.get_mut::<Camera3d>(camera).unwrap().exposure = ev;
+        let (pixels, _) = render_readback(&gpu, &mut renderer, &world, frame(ev as u64 + 1));
+        pixels[center]
+    });
+    assert!(
+        refracted[0][0] > 30 && refracted[0][0] + 12 < dry[center][0],
+        "underwater absorption should be visible: dry {:?}, wet {:?}",
+        dry[center],
+        refracted[0]
+    );
+    let linear = |channel: u8| ((f32::from(channel) / 255.0 + 0.055) / 1.055).powf(2.4);
+    for (base, exposed) in refracted[0][..3].iter().zip(&refracted[1][..3]) {
+        assert!(
+            (linear(*exposed) - 2.0 * linear(*base)).abs() < 0.008,
+            "0 EV {:?}, +1 EV {:?}",
+            refracted[0],
+            refracted[1]
         );
     }
 }

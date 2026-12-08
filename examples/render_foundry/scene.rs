@@ -15,7 +15,7 @@ use nara::{
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::{
-        Gpu3dPass, RenderFeature3dStage, geometry,
+        Gpu3dPass, geometry,
         vfx::{
             Decal3d, DecalCoverage3d, LifetimeCurve, ParticleEmitter3d, ParticleSettings3d,
             ParticleShape3d, Ribbon3d, TrailSettings3d,
@@ -29,14 +29,12 @@ use nara::{
 };
 
 use crate::{
-    custom_pipeline::ToonCustomPipeline,
+    custom_pipeline::{ToonCustomPipeline, install_stock_features},
     exhibits::{
         REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits,
         stock_surface as mat_pbr,
     },
-    extensions::{
-        ForcefieldRingFeature, FoundryConfig, ScannerBeamFeature, TacticalEdgePostProcess,
-    },
+    extensions::{FoundryConfig, TacticalEdgePostProcess},
     materials::{AnimatedDisplay, FoundryMaterials},
     prewarm::{FoundryPrewarm, PsoCounts},
 };
@@ -227,14 +225,7 @@ pub fn setup_foundry(
             let pass3d = registry
                 .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
                 .ok_or("missing stock 3D view pass")?;
-            pass3d.register_feature(
-                RenderFeature3dStage::AfterOpaque,
-                ForcefieldRingFeature::default(),
-            );
-            pass3d.register_feature(
-                RenderFeature3dStage::AfterTransparent,
-                ScannerBeamFeature::default(),
-            );
+            install_stock_features(pass3d);
             if interactive && let Some(inventory) = prewarm.take() {
                 inventory.queue_for_window(pass3d)?;
             }

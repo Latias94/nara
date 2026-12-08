@@ -50,6 +50,7 @@ pub struct Heightfield3dAsset {
     columns: usize,
     size: Vec2,
     height_scale: f32,
+    height_range: (f32, f32),
     heights: Arc<[f32]>,
     splat_weights: Option<Arc<[[u8; 4]]>>,
 }
@@ -132,6 +133,12 @@ impl Heightfield3dAsset {
             columns,
             size,
             height_scale,
+            height_range: heights
+                .iter()
+                .map(|height| height * height_scale)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), height| {
+                    (low.min(height), high.max(height))
+                }),
             heights,
             splat_weights,
         })
@@ -158,6 +165,10 @@ impl Heightfield3dAsset {
     pub const fn heights(&self) -> &Arc<[f32]> {
         &self.heights
     }
+    pub(crate) fn height_range(&self) -> (f32, f32) {
+        self.height_range
+    }
+
     pub const fn splat_weights(&self) -> Option<&Arc<[[u8; 4]]>> {
         self.splat_weights.as_ref()
     }
