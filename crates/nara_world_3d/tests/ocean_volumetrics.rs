@@ -715,19 +715,28 @@ mod native {
         sun(&mut world, Vec3::new(5.0, 11.0, -9.0), 4.0, false);
         let eye = Vec3::Y * 2.0;
         let offset = Vec3::new(33_554_432.0, 0.0, -33_554_432.0);
-        let views = [Vec3::ZERO, offset].map(|offset| {
-            test.view(
-                world.spawn(Camera3d::default()).id(),
-                ViewportRect::new(if offset == Vec3::ZERO { 0 } else { 129 }, 0, 129, 81).unwrap(),
-                Mat4::from_translation(eye + offset),
-                Projection3d::Perspective {
-                    fov_y: 0.11,
-                    near: 0.1,
-                    far: None,
-                },
-                ViewLoadOp::ClearViewport(twilight()),
-            )
-        });
+        let cameras = [
+            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera3d::default()).id(),
+        ];
+        let views = [Vec3::ZERO, offset]
+            .into_iter()
+            .zip(cameras)
+            .map(|(offset, camera)| {
+                test.view(
+                    camera,
+                    ViewportRect::new(if offset == Vec3::ZERO { 0 } else { 129 }, 0, 129, 81)
+                        .unwrap(),
+                    Mat4::from_translation(eye + offset),
+                    Projection3d::Perspective {
+                        fov_y: 0.11,
+                        near: 0.1,
+                        far: None,
+                    },
+                    ViewLoadOp::ClearViewport(twilight()),
+                )
+            })
+            .collect::<Vec<_>>();
         let clear = test.draw(&world, &views);
         world.spawn(VolumetricClouds3d {
             coverage: 1.0,
@@ -751,6 +760,29 @@ mod native {
         }
         let error = split_rgb_delta(&cloudy);
         assert!(error < 0.04, "horizon changed at large world XZ: {error}");
+
+        // Atmospheric distance fog must attenuate horizon cloud opacity alongside cloud radiance
+        // so distant clouds dissolve into the bright horizon sky instead of compositing black.
+        for cam in cameras {
+            world.entity_mut(cam).insert(nara_render_3d::Fog3d {
+                mode: nara_render_3d::FogMode3d::Exponential { density: 0.002 },
+                height_falloff: 0.02,
+                color: Color::rgb(0.45, 0.62, 0.80),
+                ..Default::default()
+            });
+        }
+        let fogged = test.draw(&world, &views);
+        fogged.capture("curved-cloud-horizon-fogged");
+        for y in [38, 39, 40, 41, 42] {
+            for x in (8..120).step_by(8) {
+                let sky_luma = brightness(clear.pixel(x, y));
+                let fog_luma = brightness(fogged.pixel(x, y));
+                assert!(
+                    fog_luma + 6 >= sky_luma,
+                    "horizon pixel ({x}, {y}) darkened under fogged clouds: clear={sky_luma}, fogged={fog_luma}"
+                );
+            }
+        }
     }
 
     #[test]

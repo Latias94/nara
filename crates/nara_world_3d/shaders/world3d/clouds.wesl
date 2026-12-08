@@ -43,8 +43,12 @@ public fn volume_ray(view: VolumeView, texel: vec2i) -> VolumeRay {
     return VolumeRay(origin, delta / scale, near.w, far.w, scale);
 }
 
+public fn volume_fog_transmittance(view: VolumeView, point: vec3f) -> f32 {
+    return fog_path(point + view.origin.xyz, view.fog, view.eye, view.forward.xyz).w;
+}
+
 public fn volume_fog_transmission(view: VolumeView, point: vec3f) -> f32 {
-    return fog_path(point + view.origin.xyz, view.fog, view.eye, view.forward.xyz).w * view.fog.near_center.w;
+    return volume_fog_transmittance(view, point) * view.fog.near_center.w;
 }
 
 public fn volume_end(ray: VolumeRay, depth: f32, distance_cap: f32) -> f32 {
@@ -406,6 +410,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         let rim = clouds.shape.w * pow(max(angle, 0.0), 8.0);
         let sunlight = clouds.sun_radiance.rgb * weather_tint * smoothstep(-0.08, 0.06, sun.y);
         var color = vec3f(0.0);
+        var visible_opacity = 0.0;
         var transmittance = 1.0;
         var weighted_distance = 0.0;
         for (var i = 0u; i < clouds.steps.x; i += 1u) {
@@ -422,7 +427,9 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                     light += sunlight * (4.0 * phase + rim * (1.0 - clamp(density / clouds.layer.w, 0.0, 1.0))) * visibility;
                 }
                 let relative = ray.origin + ray.direction * distance;
-                color += volume_fog_transmission(clouds.view, relative) * light * weight;
+                let fog_t = volume_fog_transmittance(clouds.view, relative);
+                color += (fog_t * clouds.view.fog.near_center.w) * light * weight;
+                visible_opacity += fog_t * weight;
                 weighted_distance += distance * weight;
                 transmittance *= step_transmittance;
                 if transmittance < 0.005 {
@@ -435,7 +442,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
             hit = weighted_distance / opacity;
             let start = shell_distance(segment, 0.0);
             let fade = 1.0 - smoothstep(0.78, 1.0, start / clouds.view.reprojection.x);
-            result = vec4f(min(color, vec3f(65504.0)), opacity) * fade;
+            result = vec4f(min(color, vec3f(65504.0)), min(visible_opacity, opacity)) * fade;
         }
     }
     if all(id.xy < textureDimensions(geometry_output)) {
