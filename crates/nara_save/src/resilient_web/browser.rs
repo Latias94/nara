@@ -1,0 +1,265 @@
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use bevy_ecs::prelude::Resource;
+use nara_app::{App, PluginError};
+use nara_core::DocumentId;
+use send_wrapper::SendWrapper;
+use web_sys::{
+    BroadcastChannel, MessageEvent, StorageManager,
+    js_sys::{
+        Reflect,
+        futures::{JsFuture, spawn_local},
+    },
+    wasm_bindgen::{JsCast, JsValue, closure::Closure},
+};
+
+use super::{LockedBackend, WebSaveBackendKind};
+use crate::{
+    IndexedDbSaveBackend, LoadedSaveSlot, SaveBackend, SaveCapabilities, SaveCommitReceipt,
+    SaveCommitRequest, SaveError, SaveFuture, SaveOperationId, SaveSlotKey,
+};
+
+const CHANGE_NOTICE: &str = "nara.save.changed.v1";
+
+/// The storage kind for the installed browser save role. The backend resource reports
+/// write capability and the reason if its startup write probe failed.
+#[derive(Debug, Clone, Resource)]
+pub enum WebSaveStatus {
+    IndexedDb,
+    MemoryFallback { reason: SaveError },
+}
+
+impl WebSaveStatus {
+    pub fn kind(&self) -> WebSaveBackendKind {
+        match self {
+            Self::IndexedDb => WebSaveBackendKind::IndexedDb,
+            Self::MemoryFallback { .. } => WebSaveBackendKind::MemoryFallback,
+        }
+    }
+
+    pub fn fallback_reason(&self) -> Option<&SaveError> {
+        match self {
+            Self::IndexedDb => None,
+            Self::MemoryFallback { reason } => Some(reason),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WebSaveInstallError {
+    #[error(transparent)]
+    Open(#[from] SaveError),
+    #[error(transparent)]
+    Install(#[from] PluginError),
+}
+
+/// Probes IndexedDB and installs the backend and its status as ECS resources.
+/// Call from the browser main thread before running the app. For additional roles, open
+/// a `ResilientWebSaveBackend` explicitly and keep it in a game-owned resource.
+pub async fn install_web_save_backend(
+    app: &mut App,
+    project: DocumentId,
+    role: &str,
+) -> Result<WebSaveStatus, WebSaveInstallError> {
+    ResilientWebSaveBackend::open(project, role)
+        .await?
+        .install(app)
+        .map_err(WebSaveInstallError::from)
+}
+
+/// Browser save storage scoped to a stable project ID and role.
+///
+/// Startup checks IndexedDB read and write access. Clones share the selected backend for
+/// their lifetime. Use this resource on the browser main thread.
+#[derive(Debug, Clone, Resource)]
+pub struct ResilientWebSaveBackend {
+    selected: Arc<LockedBackend<IndexedDbSaveBackend>>,
+    changes: Option<Arc<SendWrapper<ChangeChannel>>>,
+}
+
+impl ResilientWebSaveBackend {
+    /// Opens IndexedDB for the given role. Permission and quota failures during the write
+    /// probe leave readable storage accessible and disable writes on the returned backend.
+    /// Retry a blocked open after the other connection closes. Reopen to refresh write access.
+    /// An incompatible database version or corrupt database metadata fails the open.
+    pub async fn open(project: DocumentId, role: &str) -> Result<Self, SaveError> {
+        let backend = IndexedDbSaveBackend::new(project, role)?.probe().await?;
+        if backend.capabilities().writable {
+            request_persistence();
+        }
+        let changes = ChangeChannel::open(&format!("nara.save.{project}:{role}"))
+            .map(|channel| Arc::new(SendWrapper::new(channel)));
+        Ok(Self {
+            selected: Arc::new(LockedBackend::IndexedDb(backend)),
+            changes,
+        })
+    }
+
+    /// Creates an empty, session-only store by explicit host choice. The host supplies the
+    /// reason, which is available through `fallback_reason`.
+    #[must_use]
+    pub fn memory_fallback(reason: SaveError) -> Self {
+        Self {
+            selected: Arc::new(LockedBackend::memory_fallback(reason)),
+            changes: None,
+        }
+    }
+
+    /// Installs this backend and its status as resources before the app runs.
+    pub fn install(self, app: &mut App) -> Result<WebSaveStatus, PluginError> {
+        let status = self.status();
+        let world = app.world_mut()?;
+        world.insert_resource(self);
+        world.insert_resource(status.clone());
+        Ok(status)
+    }
+
+    pub fn kind(&self) -> WebSaveBackendKind {
+        self.selected.kind()
+    }
+
+    pub fn fallback_reason(&self) -> Option<&SaveError> {
+        self.selected.fallback_reason()
+    }
+
+    /// The typed cause when IndexedDB is readable but the startup probe could not write.
+    pub fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        match &*self.selected {
+            LockedBackend::IndexedDb(backend) => backend.write_unavailable_reason(),
+            LockedBackend::MemoryFallback { .. } => None,
+        }
+    }
+
+    pub fn status(&self) -> WebSaveStatus {
+        self.fallback_reason()
+            .map_or(WebSaveStatus::IndexedDb, |reason| {
+                WebSaveStatus::MemoryFallback {
+                    reason: reason.clone(),
+                }
+            })
+    }
+
+    /// Takes a coalesced reread hint for this role, shared by clones. Reload the relevant
+    /// slots to obtain their revisions. A browser without BroadcastChannel can still save.
+    pub fn take_change_hint(&self) -> bool {
+        self.changes
+            .as_ref()
+            .is_some_and(|changes| changes.received.replace(false))
+    }
+
+    pub fn new_operation_id(&self) -> Result<SaveOperationId, SaveError> {
+        self.selected
+            .new_operation_id(IndexedDbSaveBackend::new_operation_id)
+    }
+
+    /// Explicitly imports the old localStorage save, using the same commit and change hint
+    /// as any other IndexedDB write. A memory session leaves that import available for later.
+    pub async fn import_legacy_local_storage(
+        &self,
+        namespace: &str,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let LockedBackend::IndexedDb(backend) = &*self.selected else {
+            return Ok(None);
+        };
+        match backend.legacy_import_request(namespace, key, operation_id)? {
+            Some(request) => self.commit(request).await.map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+impl SaveBackend for ResilientWebSaveBackend {
+    fn capabilities(&self) -> SaveCapabilities {
+        self.selected.backend().capabilities()
+    }
+
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        self.selected.backend().load_slot(key)
+    }
+
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        match &*self.selected {
+            LockedBackend::IndexedDb(backend) => {
+                let on_commit = self.changes.clone().map(|changes| {
+                    Box::new(move || {
+                        let _ = changes
+                            .channel
+                            .post_message(&JsValue::from_str(CHANGE_NOTICE));
+                    }) as Box<dyn FnOnce()>
+                });
+                backend.commit_notifying(request, on_commit)
+            }
+            LockedBackend::MemoryFallback { backend, .. } => backend.commit(request),
+        }
+    }
+
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        self.selected.backend().inspect_operation(key, operation_id)
+    }
+}
+
+#[derive(Debug)]
+struct ChangeChannel {
+    channel: BroadcastChannel,
+    received: Rc<Cell<bool>>,
+    _listener: Closure<dyn FnMut(MessageEvent)>,
+}
+
+impl ChangeChannel {
+    fn open(name: &str) -> Option<Self> {
+        let channel = BroadcastChannel::new(name).ok()?;
+        let received = Rc::new(Cell::new(false));
+        let listener = Closure::<dyn FnMut(MessageEvent)>::own_assert_unwind_safe({
+            let received = received.clone();
+            move |event: MessageEvent| {
+                if event.data().as_string().as_deref() == Some(CHANGE_NOTICE) {
+                    received.set(true);
+                }
+            }
+        });
+        channel.set_onmessage(Some(listener.as_ref().unchecked_ref()));
+        Some(Self {
+            channel,
+            received,
+            _listener: listener,
+        })
+    }
+}
+
+impl Drop for ChangeChannel {
+    fn drop(&mut self) {
+        self.channel.set_onmessage(None);
+        self.channel.close();
+    }
+}
+
+fn request_persistence() {
+    thread_local! {
+        static REQUESTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if REQUESTED.with(|requested| requested.replace(true)) {
+        return;
+    }
+    if let Some(window) = web_sys::window()
+        && let Ok(storage) =
+            Reflect::get(window.navigator().as_ref(), &JsValue::from_str("storage"))
+        && let Ok(storage) = storage.dyn_into::<StorageManager>()
+        && let Ok(promise) = storage.persist()
+    {
+        spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
+}

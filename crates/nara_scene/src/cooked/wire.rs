@@ -298,7 +298,9 @@ impl<'a> Reader<'a> {
                 return Err(CookedSceneError::Format("duplicate animation target owner"));
             }
         }
-        Ok(AnimationTargetBindings { scopes, players })
+        AnimationTargetBindings::from_parts(scopes, players).ok_or(CookedSceneError::Format(
+            "invalid animation target bindings",
+        ))
     }
 
     pub(crate) fn finish(self) -> Result<(), CookedSceneError> {

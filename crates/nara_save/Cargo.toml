@@ -1,0 +1,46 @@
+[package]
+name = "nara_save"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+nara_app = { workspace = true, features = ["tasks"] }
+nara_core.workspace = true
+nara_reflect = { workspace = true, features = ["postcard"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+bevy_ecs.workspace = true
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+tempfile = "3.27"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+bevy_ecs = { workspace = true, optional = true }
+send_wrapper = { version = "0.6", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+    "BroadcastChannel",
+    "Crypto",
+    "DomException",
+    "Event",
+    "EventTarget",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "MessageEvent",
+    "Navigator",
+    "Storage",
+    "StorageManager",
+    "Window",
+    "console",
+] }
+
+[features]
+web-save = ["dep:bevy_ecs", "dep:send_wrapper", "dep:web-sys"]

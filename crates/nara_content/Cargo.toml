@@ -1,0 +1,23 @@
+[package]
+name = "nara_content"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset.workspace = true
+nara_core.workspace = true
+nara_reflect.workspace = true
+ron = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+authoring = ["dep:ron", "dep:serde", "nara_reflect/serde"]
+cooked = ["dep:blake3", "nara_reflect/postcard"]
+cook = ["authoring", "cooked", "nara_asset/authoring"]
+runtime = ["cooked", "dep:bevy_ecs", "dep:nara_app", "nara_asset/runtime", "nara_asset/cooked"]

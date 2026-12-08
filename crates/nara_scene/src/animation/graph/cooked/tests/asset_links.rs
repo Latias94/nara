@@ -24,7 +24,7 @@ use crate::{
         AnimationPlugin, PropertyAnimationClip,
         graph::{
             AnimationGraph, AnimationGraphPlayer,
-            tests::{app, ms, player, pose, translation},
+            fixtures::{app, ms, player, pose, translation},
         },
     },
     spatial::Transform3d,

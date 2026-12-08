@@ -1,31 +1,50 @@
 //! Scene data and spatial propagation over the Bevy hierarchy.
 
+#[cfg(all(test, feature = "runtime"))]
+extern crate self as nara_scene;
+
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod animation;
-#[cfg(feature = "authoring")]
-pub mod authoring;
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-pub mod components;
 #[cfg(feature = "cook")]
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
-mod lifecycle;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
-pub mod loc;
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-mod prefab_identity;
+pub use nara_content::{loc, table};
+#[cfg(feature = "cooked")]
+use nara_scene_data::prefab_identity;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "save")]
-pub mod save;
-pub mod spatial;
+pub use nara_save as save;
+#[cfg(feature = "authoring")]
+pub mod authoring {
+    #[cfg(any(unix, windows))]
+    pub use nara_scene_data::authoring::read_document_digest;
+    pub use nara_scene_data::authoring::{
+        AUTHORING_SPATIAL_SNAPSHOT_VERSION, AuthoringSpatialSnapshot, ColliderSource,
+        CompactValueError, PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneComponentError,
+        SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind, SpatialSnapshotEntity,
+        SpatialUnresolvedPrefab, SpriteSource, TilemapSource, UnknownComponent,
+        builtin_component_schemas, document_digest, spatial_snapshot,
+    };
+
+    pub mod prefab {
+        pub use nara_scene_data::authoring::prefab::{
+            DeferredPrefabOverride, ExpandedScene, MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH,
+            PrefabDocumentError, PrefabError, PrefabOverrideError, PrefabOverridePath,
+            PrefabProvenance, decode_override_value, encode_override_value, expand_prefabs,
+            expand_prefabs_for_editor,
+        };
+    }
+}
 #[cfg(any(feature = "authoring", feature = "cooked"))]
-pub mod table;
+pub use nara_scene_data::components;
+pub use nara_scene_data::spatial;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod timeline;
 
-pub use lifecycle::{DespawnAfter, Tags};
+pub use nara_scene_data::{DespawnAfter, Tags};
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,

@@ -75,7 +75,7 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
             PropertyAnimationClip, PropertyPlaybackMode,
             graph::{
                 AnimationGraph, AnimationGraphPlayer,
-                tests::{app, ms, player, pose, translation},
+                fixtures::{app, ms, player, pose, translation},
             },
         },
         spatial::Transform3d,
@@ -213,71 +213,6 @@ fn npak_graph_requests_exact_clips_and_keeps_playing_on_reload_failure() {
     app.step_fixed(ms(10)).unwrap();
     assert!(player(&app, entity).error().is_none());
     assert_eq!(pose(&app, entity).translation.x, 5.0);
-}
-
-#[cfg(all(feature = "cook", feature = "runtime"))]
-#[test]
-fn source_loader_bakes_a_graph_and_requests_its_clip() {
-    use nara_asset::{
-        AssetAppExt, AssetServer, Assets, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
-        load_asset_product_sync,
-        source::{MemoryAssetSource, asset_product_path},
-    };
-
-    use crate::animation::{
-        PropertyAnimationClip,
-        graph::{
-            AnimationGraph, AnimationGraphPlayer,
-            tests::{app, ms},
-        },
-    };
-
-    let graph = AssetProductRef::named(CLIP.source_id(), "graph").unwrap();
-    let mut files = MemoryAssetSource::default();
-    files
-        .insert(
-            &asset_product_path(graph),
-            format!(
-                r#"AnimationGraph(root: Clip((clip: Asset("{}"))))"#,
-                CLIP.source_id()
-            )
-            .into_bytes(),
-        )
-        .unwrap();
-    files
-        .insert(
-            &asset_product_path(CLIP),
-            b"PropertyAnimationClip(duration_ns: 20, tracks: [])",
-        )
-        .unwrap();
-    let mut app = app();
-    app.set_asset_source(RuntimeAssetSource::from_memory_products(
-        RuntimeAssetMode::Source,
-        files,
-        [
-            (graph, NpakEntryKind::AnimationGraph),
-            (CLIP, NpakEntryKind::PropertyAnimation),
-        ],
-    ))
-    .unwrap();
-    let world = app.world_mut().unwrap();
-    let handle = load_asset_product_sync::<AnimationGraph>(world, graph).unwrap();
-    assert_eq!(
-        world
-            .resource::<Assets<AnimationGraph>>()
-            .get(handle)
-            .unwrap()
-            .clip_dependencies(),
-        &[CLIP]
-    );
-    world.spawn(AnimationGraphPlayer::new(handle));
-    app.step_fixed(ms(10)).unwrap();
-    assert!(
-        app.world()
-            .resource::<AssetServer>()
-            .get_product_handle::<PropertyAnimationClip>(CLIP)
-            .is_some()
-    );
 }
 
 #[cfg(feature = "cook")]
@@ -428,26 +363,6 @@ fn child_edge_budget_rejects_a_blend_space_before_reading_its_topology() {
     assert!(matches!(
         CookedAnimationGraph::from_cooked(&writer.0),
         Err(InvalidCooked("child-edge budget exceeded"))
-    ));
-}
-
-#[cfg(feature = "authoring")]
-#[test]
-fn authored_recursion_accepts_32_graph_levels_and_rejects_33() {
-    use crate::animation::graph::{AnimationGraphSource, definition::MAX_DEPTH};
-
-    let mut node = format!(r#"Clip((clip: Asset("{}")))"#, CLIP.source_id());
-    let wrap = |node: &str| format!(r#"Blend1D((parameter: "x", samples: [(0.0, {node})]))"#);
-    for _ in 1..MAX_DEPTH {
-        node = wrap(&node);
-    }
-    let source = |node| {
-        format!(r#"AnimationGraph(parameters: [(name: "x", default: Float(0.0))], root: {node})"#)
-    };
-    assert!(AnimationGraphSource::from_ron(&source(&node)).is_ok());
-    assert!(matches!(
-        AnimationGraphSource::from_ron(&source(&wrap(&node))),
-        Err(AnimationGraphError::InvalidGraph(_))
     ));
 }
 

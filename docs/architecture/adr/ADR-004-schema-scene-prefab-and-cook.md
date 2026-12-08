@@ -94,7 +94,8 @@ store the codec actually used.
 
 ### Player saves
 
-`nara_scene::save` owns `NSAV` v2 independently of scene and asset codecs. `SaveStore` validates
+`nara_save` owns `NSAV` v2 independently of scene and asset codecs. `nara_scene::save` re-exports
+its API. `SaveStore` validates
 a 64-byte header with the schema version and hash, zero format flags, payload length, and BLAKE3
 digest (Postcard payloads capped at 16 MiB). The game defines its save Schema, optional `migrate`
 hook for older versions, and commits explicitly at gameplay checkpoints rather than browser exit

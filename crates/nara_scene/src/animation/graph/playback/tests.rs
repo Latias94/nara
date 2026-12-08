@@ -3,7 +3,7 @@ use nara_core::Vec3;
 use super::super::{
     AddLayerNode, AnimParam, AnimParameter, AnimationGraphError, AnimationGraphPlayer,
     AnimationNode, LayerMode, LayerWeight,
-    tests::{app, graph, ms, once, player, pose, set_parameter, translation},
+    fixtures::{app, graph, ms, once, player, pose, set_parameter, translation},
 };
 use crate::{
     animation::{AnimationTargetEntities, PropertyAnimationError},
