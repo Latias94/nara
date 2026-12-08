@@ -9,10 +9,11 @@ use nara_ecs::{
 };
 
 use crate::{
-    ActionBuffer, ActionMaps, ActionState, ActiveInputDevice, ButtonInput, GamepadInput,
-    GamepadRumble, ImeEvent, InputCapture, InputEdge, InputFrame, KeyCode, MouseButton, MouseWheel,
-    PointerState, TextInput, TouchInput,
+    ActionBuffer, ActionMaps, ActionState, ActiveInputDevice, ButtonInput, DeviceCalibrations,
+    GamepadInput, GamepadRumble, ImeEvent, InputCapture, InputEdge, InputFrame, KeyCode,
+    MouseButton, MouseWheel, PointerState, TextInput, TouchInput,
     actions::resolve_actions,
+    calibration::pipeline::{CalibratedInput, calibrate_input},
     capture::capture_input,
     physical::{PhysicalInput, project_input},
 };
@@ -31,7 +32,9 @@ pub enum InputSet {
     RouteWorldUi,
     /// Dispatches scene picks for pointer edges not claimed by UI.
     PickWorld,
-    /// Resolves gameplay actions in `PreUpdate`, before `FrameIntent` and `FixedUpdate`.
+    /// Applies device profiles to routed physical samples before gameplay resolution.
+    CalibrateInput,
+    /// Resolves gameplay actions in `PreUpdate` or during `FrameIntent` for exact steps.
     ResolveActions,
 }
 
@@ -54,6 +57,8 @@ impl Plugin for InputPlugin {
         app.init_resource::<InputCapture>()?;
         app.init_resource::<ActiveInputDevice>()?;
         app.init_resource::<PhysicalInput>()?;
+        app.init_resource::<DeviceCalibrations>()?;
+        app.init_resource::<CalibratedInput>()?;
         app.init_resource::<ActionState>()?;
         app.init_resource::<ButtonInput<KeyCode>>()?;
         app.init_resource::<ButtonInput<MouseButton>>()?;
@@ -86,6 +91,7 @@ impl Plugin for InputPlugin {
                 InputSet::QueryWorldPointer,
                 InputSet::RouteWorldUi,
                 InputSet::PickWorld,
+                InputSet::CalibrateInput,
                 InputSet::ResolveActions,
             )
                 .chain()
@@ -98,9 +104,16 @@ impl Plugin for InputPlugin {
                 capture_input.in_set(InputSet::CaptureInput),
             ),
         )?
+        .configure_sets(
+            CoreStage::PreUpdate,
+            (InputSet::CalibrateInput, InputSet::ResolveActions).chain(),
+        )?
         .add_systems(
             CoreStage::PreUpdate,
-            resolve_actions.in_set(InputSet::ResolveActions),
+            (
+                calibrate_input.in_set(InputSet::CalibrateInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
+            ),
         )?
         .add_systems(
             FrameIntent,
@@ -109,12 +122,17 @@ impl Plugin for InputPlugin {
                     .in_set(InputSet::ProjectInput)
                     .run_if(needs_input_projection),
                 capture_input.in_set(InputSet::CaptureInput),
+                calibrate_input.in_set(InputSet::CalibrateInput),
                 resolve_actions.in_set(InputSet::ResolveActions),
             ),
         )?
         .add_systems(
             FrameCleanup,
-            (resolve_actions, clear_frame)
+            (
+                calibrate_input.in_set(InputSet::CalibrateInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
+                clear_frame,
+            )
                 .chain()
                 .in_set(FrameCleanupSet::Prepare),
         )?;
@@ -128,12 +146,14 @@ pub(crate) fn needs_input_projection(frame: Res<InputFrame>) -> bool {
 
 pub(crate) fn clear_frame(
     mut frame: ResMut<InputFrame>,
+    mut calibrated: ResMut<CalibratedInput>,
     mut actions: ResMut<ActionState>,
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut pointers: ResMut<PointerState>,
 ) {
     frame.clear();
+    calibrated.clear_frame();
     actions.clear_edges();
     keyboard.clear_transitions();
     mouse.clear_transitions();

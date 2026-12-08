@@ -1,4 +1,4 @@
-//! Direct physical input, window device messages, and action mapping.
+//! Raw physical input, per-device calibration, and gameplay action mapping.
 
 mod action_types;
 mod actions;
@@ -6,6 +6,7 @@ mod active_device;
 mod axis;
 mod binding;
 mod buffer;
+mod calibration;
 mod capture;
 mod control;
 mod definition;
@@ -42,6 +43,11 @@ pub use active_device::{ActiveInputDevice, InputDeviceKind};
 pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
 pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
 pub use buffer::ActionBuffer;
+pub use calibration::{
+    CalibrationError, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
+    DeviceCalibrations, PointerCalibration, StickCalibration, StickCalibrationSession,
+    TriggerCalibration,
+};
 pub use capture::{InputCapture, InputCaptureResult};
 pub use definition::ActionMapLimits as InputLimits;
 pub use definition::{

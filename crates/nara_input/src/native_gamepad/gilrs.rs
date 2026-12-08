@@ -89,7 +89,17 @@ impl Backend {
             EventType::AxisChanged(Axis::LeftZ | Axis::RightZ, _, code)
                 if self.gilrs.gamepad(raw.id).deadzone(code).is_some()
         );
-        let event = if analog_trigger {
+        let stick = matches!(
+            raw.event,
+            EventType::AxisChanged(
+                Axis::LeftStickX | Axis::LeftStickY | Axis::RightStickX | Axis::RightStickY,
+                _,
+                _
+            )
+        );
+        // Calibration and rebinding need the normalized stick sample before Gilrs rounds it
+        // into its hardware dead zone. Keep the D-pad and digital mappings on their usual path.
+        let event = if analog_trigger || stick {
             Some(raw)
         } else {
             Some(raw)

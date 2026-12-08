@@ -1,0 +1,356 @@
+use std::collections::BTreeMap;
+
+use nara_app::RealTime;
+use nara_core::Vec2;
+use nara_ecs::{Res, ResMut, Resource};
+
+use crate::{
+    AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadInputKind, InputBinding, InputDeviceKind,
+    InputEdgeKind, InputFrame, InputSeatId, InputWindowId, PointerState,
+    control::{Control, ControlLoss, Device, Sample},
+    relative::RelativeInput,
+};
+
+use super::{DeviceCalibrationProfile, DeviceCalibrations, scale_delta};
+
+/// Ordered device samples for the action layer. Calibration owns the raw axis history needed
+/// to recompute a whole stick when a provider reports just one component.
+#[derive(Default, Resource)]
+pub(crate) struct CalibratedInput {
+    gamepads: BTreeMap<PadAddress, PadAxes>,
+    pub(crate) edges: Vec<CalibratedEdge>,
+    pub(crate) relative: Vec<(InputSeatId, Control, Vec2)>,
+}
+
+type PadAddress = (InputWindowId, InputSeatId, u64);
+
+pub(crate) enum CalibratedEdge {
+    Control {
+        seat: InputSeatId,
+        control: Control,
+        sample: CalibratedSample,
+        consumed: bool,
+    },
+    Loss(ControlLoss),
+    #[cfg(feature = "replay")]
+    Relative(InputSeatId, Control, Vec2),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CalibratedSample {
+    Button(ButtonTransitionPhase),
+    Axis(AxisValue, Option<CompanionAxis>),
+    Relative(Vec2),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CompanionAxis {
+    pub(crate) input: InputBinding,
+    pub(crate) value: AxisValue,
+    /// A binding containing both components already received this pair on the primary update.
+    pub(crate) secondary: bool,
+}
+
+#[derive(Default)]
+struct PadAxes {
+    raw: [Option<AxisValue>; 6],
+    profile: Option<DeviceCalibrationProfile>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AxisUpdate {
+    value: AxisValue,
+    companion: Option<(GamepadAxis, AxisValue)>,
+}
+
+impl PadAxes {
+    fn sample(&self, axis: GamepadAxis) -> AxisUpdate {
+        use GamepadAxis::{LeftStickX, LeftStickY, LeftZ, RightStickX, RightStickY, RightZ};
+
+        let raw = |axis: GamepadAxis| self.raw[usize::from(axis.code())];
+        let raw_value = raw(axis).unwrap_or_default();
+        let Some(profile) = self.profile else {
+            return AxisUpdate {
+                value: raw_value,
+                companion: stick_pair(axis)
+                    .map(|(_, _, other)| (other, raw(other).unwrap_or_default())),
+            };
+        };
+        if let Some((x, y, other)) = stick_pair(axis) {
+            let settings = if x == LeftStickX {
+                profile.left_stick
+            } else {
+                profile.right_stick
+            };
+            let vector = settings.apply_validated(Vec2::new(
+                raw(x).map_or(settings.center_bias.x, AxisValue::get),
+                raw(y).map_or(settings.center_bias.y, AxisValue::get),
+            ));
+            let [x_value, y_value] = vector.to_array().map(axis_value);
+            let (value, sibling) = if axis == x {
+                (x_value, y_value)
+            } else {
+                (y_value, x_value)
+            };
+            return AxisUpdate {
+                value,
+                companion: Some((other, sibling)),
+            };
+        }
+        let value = match axis {
+            LeftZ => profile.left_trigger.apply(raw_value.get()),
+            RightZ => profile.right_trigger.apply(raw_value.get()),
+            // Only stick and trigger axes have calibration slots.
+            LeftStickX
+            | LeftStickY
+            | RightStickX
+            | RightStickY
+            | GamepadAxis::DPadX
+            | GamepadAxis::DPadY => raw_value.get(),
+        };
+        AxisUpdate {
+            value: axis_value(value),
+            companion: None,
+        }
+    }
+}
+
+fn stick_pair(axis: GamepadAxis) -> Option<(GamepadAxis, GamepadAxis, GamepadAxis)> {
+    use GamepadAxis::*;
+    match axis {
+        LeftStickX => Some((LeftStickX, LeftStickY, LeftStickY)),
+        LeftStickY => Some((LeftStickX, LeftStickY, LeftStickX)),
+        RightStickX => Some((RightStickX, RightStickY, RightStickY)),
+        RightStickY => Some((RightStickX, RightStickY, RightStickX)),
+        _ => None,
+    }
+}
+
+fn axis_value(value: f32) -> AxisValue {
+    AxisValue::new(value.clamp(-1.0, 1.0)).unwrap_or_default()
+}
+
+impl CalibratedInput {
+    pub(crate) fn clear_gamepads_at(&mut self, window: InputWindowId, seat: InputSeatId) {
+        self.gamepads
+            .retain(|&(owner, player, _), _| (owner, player) != (window, seat));
+    }
+
+    pub(crate) fn clear_frame(&mut self) {
+        self.edges.clear();
+        self.relative.clear();
+    }
+
+    fn observe_axis(
+        &mut self,
+        address: PadAddress,
+        axis: GamepadAxis,
+        value: AxisValue,
+        consumed: bool,
+        profiles: &DeviceCalibrations,
+    ) {
+        if matches!(axis, GamepadAxis::DPadX | GamepadAxis::DPadY) {
+            self.edges
+                .push(axis_edge(address, axis, value, None, consumed));
+            return;
+        }
+        let (_, seat, gamepad) = address;
+        let pad = self.gamepads.entry(address).or_insert_with(|| PadAxes {
+            profile: profiles
+                .resolve_for_seat(seat, InputDeviceKind::Gamepad(gamepad))
+                .copied(),
+            ..PadAxes::default()
+        });
+        let index = usize::from(axis.code());
+        let previous = pad.sample(axis);
+        let raw = pad.raw[index];
+        pad.raw[index] = if consumed && value == AxisValue::ZERO {
+            None
+        } else {
+            Some(value)
+        };
+        if pad.profile.is_none() {
+            if consumed && value != AxisValue::ZERO {
+                pad.raw[index] = raw;
+            }
+            self.edges
+                .push(axis_edge(address, axis, value, None, consumed));
+            return;
+        }
+
+        let update = pad.sample(axis);
+        if consumed && update.value != AxisValue::ZERO {
+            // Still offer the sample to scalar action-level dead zones so an existing hold can
+            // release. A suppressed movement cannot feed the other component on a later edge.
+            pad.raw[index] = raw;
+            self.edges
+                .push(axis_edge(address, axis, update.value, None, true));
+        } else {
+            push_update(&mut self.edges, address, axis, previous, update, consumed);
+        }
+    }
+
+    fn refresh_profiles(&mut self, profiles: &DeviceCalibrations) {
+        use GamepadAxis::{LeftStickX, LeftZ, RightStickX, RightZ};
+
+        for (&address @ (_, seat, gamepad), pad) in &mut self.gamepads {
+            let profile = profiles
+                .resolve_for_seat(seat, InputDeviceKind::Gamepad(gamepad))
+                .copied();
+            if pad.profile == profile {
+                continue;
+            }
+            let axes = [LeftStickX, RightStickX, LeftZ, RightZ];
+            let before = axes.map(|axis| pad.sample(axis));
+            pad.profile = profile;
+            for (axis, previous) in axes.into_iter().zip(before) {
+                let update = pad.sample(axis);
+                if previous != update {
+                    push_update(&mut self.edges, address, axis, previous, update, false);
+                }
+            }
+        }
+    }
+}
+
+fn axis_edge(
+    address: PadAddress,
+    axis: GamepadAxis,
+    value: AxisValue,
+    companion: Option<CompanionAxis>,
+    consumed: bool,
+) -> CalibratedEdge {
+    let (window, seat, gamepad) = address;
+    CalibratedEdge::Control {
+        seat,
+        control: Control {
+            window,
+            device: Device::Gamepad(gamepad),
+            binding: InputBinding::GamepadAxis(axis.code()),
+        },
+        sample: CalibratedSample::Axis(value, companion),
+        consumed,
+    }
+}
+
+fn push_update(
+    edges: &mut Vec<CalibratedEdge>,
+    address: PadAddress,
+    axis: GamepadAxis,
+    previous: AxisUpdate,
+    update: AxisUpdate,
+    consumed: bool,
+) {
+    let companion = update.companion.map(|(axis, value)| CompanionAxis {
+        input: InputBinding::GamepadAxis(axis.code()),
+        value,
+        secondary: false,
+    });
+    edges.push(axis_edge(address, axis, update.value, companion, consumed));
+    if let Some((other, value)) = update
+        .companion
+        .filter(|_| previous.companion != update.companion)
+    {
+        edges.push(axis_edge(
+            address,
+            other,
+            value,
+            Some(CompanionAxis {
+                input: InputBinding::GamepadAxis(axis.code()),
+                value: update.value,
+                secondary: true,
+            }),
+            consumed,
+        ));
+    }
+}
+
+pub(crate) fn calibrate_input(
+    frame: Res<InputFrame>,
+    profiles: Res<DeviceCalibrations>,
+    pointers: Res<PointerState>,
+    clock: Res<RealTime>,
+    mut output: ResMut<CalibratedInput>,
+    #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
+) {
+    if frame.resolved {
+        return;
+    }
+    let output = &mut *output;
+    output.clear_frame();
+    output.refresh_profiles(&profiles);
+    let mut relative = RelativeInput::default();
+    #[cfg(feature = "replay")]
+    let raw = replay
+        .filter(|replay| replay.accepts_live_input())
+        .map(|_| crate::relative::raw_pointers(&frame));
+
+    for (index, edge) in frame.edges().iter().enumerate() {
+        let consumed = frame.is_consumed(index);
+        if let InputEdgeKind::Gamepad {
+            gamepad,
+            kind: GamepadInputKind::Axis { axis, value },
+        } = edge.kind
+        {
+            output.observe_axis(
+                (edge.window, edge.seat, gamepad),
+                axis,
+                value,
+                consumed,
+                &profiles,
+            );
+        } else if let Some((control, Sample::Button(phase))) = Control::sample(edge) {
+            output.edges.push(CalibratedEdge::Control {
+                seat: edge.seat,
+                control,
+                sample: CalibratedSample::Button(phase),
+                consumed,
+            });
+        } else if let Some(loss) = ControlLoss::from_edge(edge) {
+            output.gamepads.retain(|&(window, seat, pad), _| {
+                !loss.affects_device(window, seat, Device::Gamepad(pad))
+            });
+            output.edges.push(CalibratedEdge::Loss(loss));
+            relative.apply_loss(loss);
+        } else {
+            relative.observe(&frame, index);
+            #[cfg(feature = "replay")]
+            if let Some(raw) = &raw {
+                output.edges.extend(
+                    crate::relative::event_controls(&frame, index, raw).map(
+                        |(seat, control, delta)| CalibratedEdge::Relative(seat, control, delta),
+                    ),
+                );
+            }
+        }
+    }
+
+    let apply_pointer = |seat, control: Control, delta| {
+        if let InputBinding::MouseMotionAxis(_) = control.binding
+            && let Some(profile) = profiles.resolve_for_seat(seat, InputDeviceKind::KeyboardMouse)
+            && let Device::Pointer(pointer) = control.device
+        {
+            // Use the same frame motion and clock for both frame actions and the ordered
+            // pieces buffered for fixed steps. Wheel deltas retain their original units.
+            let motion = relative.motion_at(control.window, seat, pointer, &pointers);
+            return scale_delta(delta, profile.pointer.gain(motion, clock.delta_seconds()));
+        }
+        delta
+    };
+    output
+        .relative
+        .extend(
+            relative
+                .controls(Some(&pointers))
+                .filter_map(|(seat, control, delta)| {
+                    let delta = apply_pointer(seat, control, delta);
+                    (delta != Vec2::ZERO).then_some((seat, control, delta))
+                }),
+        );
+    #[cfg(feature = "replay")]
+    for edge in &mut output.edges {
+        if let CalibratedEdge::Relative(seat, control, delta) = edge {
+            *delta = apply_pointer(*seat, *control, *delta);
+        }
+    }
+}

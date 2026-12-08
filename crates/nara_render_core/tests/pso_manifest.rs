@@ -1,4 +1,13 @@
-use super::*;
+#![cfg(feature = "material")]
+
+use nara_asset::{AssetProductRef, model::MeshTopology};
+use nara_render_core::material::{
+    MaterialLayoutTier,
+    pso_manifest::{
+        MAX_PSO_MANIFEST_COOKED_BYTES, PsoAlphaMode, PsoManifest, PsoManifestEntry,
+        PsoManifestError, PsoPassMask,
+    },
+};
 
 const HEADER_BYTES: usize = 12;
 const ROW_BYTES: usize = 69;
