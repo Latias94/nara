@@ -20,8 +20,8 @@ use nara_render_core::{
     RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache,
-        RenderPassContext, RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass,
-        premultiplied_clear_color,
+        RenderPassContext, RenderViewPass, View3dMetadata, ViewGraph, WgpuRenderError,
+        begin_color_pass, premultiplied_clear_color,
     },
     material::{Material3dShaderAsset, PsoManifest},
 };
@@ -872,6 +872,29 @@ impl RenderViewPass for Gpu3dPass {
         let scene_color_bounds =
             nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
         let feature_lighting = self.scene.feature_lighting(view.id);
+        if context.view_3d_metadata(view.id).is_none() {
+            let view_fog = self.scene.view_fog(view.id, batches.camera);
+            let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
+            context.publish_view_3d_metadata(
+                view.id,
+                View3dMetadata {
+                    view_proj: batches.camera.mapping.world_to_clip_matrix(),
+                    inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
+                    camera_position: batches.camera.position(settings),
+                    viewport: view.viewport,
+                    attachment_extent,
+                    scene_color_bounds,
+                    sun_direction: feature_lighting.sun_direction,
+                    sun_radiance: feature_lighting.sun_radiance,
+                    ambient_color: feature_lighting.ambient_color,
+                    sky_horizon: feature_lighting.sky_horizon,
+                    sky_zenith: feature_lighting.sky_zenith,
+                    fog_color,
+                    fog_params,
+                    fog_mode,
+                },
+            );
+        }
         let background = settings.and_then(|view| view.background.as_ref());
         let feature_base = FeatureViewBase {
             view,

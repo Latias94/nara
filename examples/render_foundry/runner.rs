@@ -1,12 +1,11 @@
-//! Headless GPU verification (`--verify`) and per-pass benchmark (`--bench`) harness with
-//! a zero-dependency RGBA PNG writer for visual inspection.
+//! Headless GPU verification (`--verify`) and per-pass benchmark (`--bench`) harness using
+//! the engine's shared RGBA8 readback and PNG writer.
 
 use std::{
     collections::BTreeMap,
     error::Error,
     fs,
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -18,7 +17,7 @@ use nara::{
     },
     render_wgpu::{
         GpuContext, RenderDiagnostics, RenderFrameOutput, RenderPassRegistry, RenderReport,
-        Renderer, WgpuImageOutput, wgpu,
+        Renderer, WgpuImageOutput, readback_rgba8, wgpu, write_rgba8_png,
     },
     render3d::Gpu3dPass,
 };
@@ -50,12 +49,8 @@ pub fn run_verify(out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = &out_dir {
         for (name, capture) in captures {
             let path = dir.join(name);
-            write_rgba_png(
-                &path,
-                capture.extent.width,
-                capture.extent.height,
-                &capture.pixels,
-            )?;
+            let bytes: Vec<u8> = capture.pixels.iter().flatten().copied().collect();
+            write_rgba8_png(&path, capture.extent.width, capture.extent.height, &bytes)?;
             println!("Saved screenshot: {}", path.display());
         }
     }
@@ -367,54 +362,16 @@ fn render_all_targets(
 fn read_image(
     context: &GpuContext,
     output: &WgpuImageOutput,
-    extent: Extent2d,
+    _extent: Extent2d,
 ) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
     let texture = output
         .native_texture()
         .ok_or("GPU device lost during readback")?;
-    let stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("foundry.readback"),
-        size: u64::from(stride) * u64::from(extent.height),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        wgpu::Extent3d {
-            width: extent.width,
-            height: extent.height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let submission = context.queue().submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    context.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(Duration::from_secs(10)),
-    })?;
-    rx.recv_timeout(Duration::from_secs(10))??;
-    let mapped = buffer.slice(..).get_mapped_range()?;
-    let pixels = mapped
-        .chunks_exact(stride as usize)
-        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
+    let bytes = readback_rgba8(context, texture)?;
+    Ok(bytes
+        .chunks_exact(4)
         .map(|px| [px[0], px[1], px[2], px[3]])
-        .collect();
-    drop(mapped);
-    buffer.unmap();
-    Ok(pixels)
+        .collect())
 }
 
 fn verify_captures(captures: &[(&str, Capture)]) -> Result<(), Box<dyn Error>> {
@@ -483,86 +440,4 @@ fn format_stats(samples: &mut [Duration]) -> String {
         pct(95),
         pct(99),
     )
-}
-
-/// Minimal zero-dependency RGBA8 PNG encoder using uncompressed zlib stored blocks.
-fn write_rgba_png(
-    path: &Path,
-    width: u32,
-    height: u32,
-    pixels: &[[u8; 4]],
-) -> Result<(), Box<dyn Error>> {
-    let row_bytes = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
-    for row in pixels.chunks_exact(width as usize) {
-        raw.push(0); // PNG filter type 0 (None)
-        for px in row {
-            raw.extend_from_slice(px);
-        }
-    }
-
-    // Wrap raw scanlines in a valid zlib stream of uncompressed deflate stored blocks.
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]); // CMF/FLG (deflate, fastest)
-    let mut offset = 0;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(65_535);
-        let is_final = u8::from(offset + len == raw.len());
-        zlib.push(is_final);
-        let l16 = len as u16;
-        zlib.extend_from_slice(&l16.to_le_bytes());
-        zlib.extend_from_slice(&(!l16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    let adler = adler32(&raw);
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    fs::write(path, png)?;
-    Ok(())
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut crc = crc32_update(0xFFFF_FFFF, chunk_type);
-    crc = crc32_update(crc, data) ^ 0xFFFF_FFFF;
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
 }
