@@ -1,9 +1,14 @@
-use nara_asset::{AssetServer, Assets, model::MeshAsset};
+use nara_asset::{
+    AssetServer, Assets,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    model::{MaterialAlphaMode, MeshAsset},
+};
 use nara_core::Color;
 use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 
 #[test]
 fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
+    let mut texture_hashes = std::collections::HashSet::new();
     for preset in [
         TreePreset::Oak,
         TreePreset::Pine,
@@ -38,20 +43,102 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         for mesh in &first.canopy {
             let uv = mesh.attributes().tex_coords_0.as_ref().unwrap();
             let tangents = mesh.attributes().tangents.as_ref().unwrap();
-            let mut underside = false;
+            assert!(
+                uv.iter()
+                    .all(|uv| (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y))
+            );
+            assert!(uv.contains(&nara_core::Vec2::ZERO));
+            assert!(uv.contains(&nara_core::Vec2::ONE));
+            assert!(
+                mesh.attributes()
+                    .colors
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .all(|color| color.w == 1.0)
+            );
+            let flutter = mesh.attributes().tex_coords_1.as_ref().unwrap();
+            assert!(flutter.iter().any(|uv| uv.x > 0.9));
+            assert!(flutter.iter().any(|uv| uv.x < 0.6));
             for triangle in triangles(mesh) {
                 let [a, b, c] = triangle.map(|index| uv[index]);
                 let handedness = (b - a).perp_dot(c - a).signum();
-                underside |= handedness < 0.0;
+                assert!(handedness > 0.0);
                 for index in triangle {
                     assert_eq!(tangents[index].w, handedness, "{preset:?}");
                 }
             }
-            assert!(underside);
         }
 
         let another_seed = ProceduralTree3d::generate(&TreeParams { seed: 43, ..params }).unwrap();
         assert_ne!(first.canopy[0], another_seed.canopy[0], "{preset:?}");
+        for (first, second, other_seed, space) in [
+            (
+                &first.bark_albedo,
+                &second.bark_albedo,
+                &another_seed.bark_albedo,
+                ImageColorSpace::Srgb,
+            ),
+            (
+                &first.bark_normal,
+                &second.bark_normal,
+                &another_seed.bark_normal,
+                ImageColorSpace::Linear,
+            ),
+            (
+                &first.canopy_albedo,
+                &second.canopy_albedo,
+                &another_seed.canopy_albedo,
+                ImageColorSpace::Srgb,
+            ),
+        ] {
+            assert_eq!(first.content_hash(), second.content_hash(), "{preset:?}");
+            assert_ne!(
+                first.content_hash(),
+                other_seed.content_hash(),
+                "{preset:?}"
+            );
+            assert!(texture_hashes.insert(first.content_hash()));
+            assert_eq!(first.extent(), ImageExtent::new(256, 256));
+            assert_eq!(first.format(), ImageFormat::Rgba8);
+            assert_eq!(first.color_space(), space);
+            assert_eq!(first.mip_level_count(), 9);
+        }
+        let descriptor = first.canopy_material.0.descriptor();
+        assert!(descriptor.double_sided);
+        let MaterialAlphaMode::Mask { cutoff } = descriptor.alpha_mode else {
+            panic!("{preset:?} canopy must use alpha masking");
+        };
+        let coverage = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .filter(|p| f32::from(p[3]) / 255.0 >= cutoff)
+                .count() as f32
+                / (bytes.len() / 4) as f32
+        };
+        let base = coverage(first.canopy_albedo.pixels());
+        assert!(
+            (0.07..0.67).contains(&base),
+            "{preset:?} base coverage={base}"
+        );
+        for mip in first.canopy_albedo.mips().take(6) {
+            assert!(
+                (coverage(mip.bytes) - base).abs() < 0.045,
+                "{preset:?} mip {:?}",
+                mip.extent
+            );
+        }
+        let normals = first.bark_normal.pixels();
+        assert!(
+            normals
+                .chunks_exact(4)
+                .any(|p| p[0].abs_diff(128) > 16 || p[1].abs_diff(128) > 16)
+        );
+        assert!(normals.chunks_exact(4).all(|p| {
+            let xyz =
+                nara_core::Vec3::new(p[0].into(), p[1].into(), p[2].into()) * (2.0 / 255.0) - 1.0;
+            (xyz.length_squared() - 1.0).abs() < 0.016 && xyz.z > 0.0 && p[3] == 255
+        }));
     }
 }
 
@@ -160,6 +247,122 @@ fn rejects_invalid_tree_parameters_and_preserves_lod_order_at_minimal_detail() {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
+    use nara_asset::{
+        AssetMeta, AssetSourcePath, ImportContext,
+        model::{Material3dAsset, ModelAsset},
+    };
+
+    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Aspen, 37)).unwrap();
+    let bytes = tree.export_glb().unwrap();
+    for image in [&tree.bark_albedo, &tree.canopy_albedo, &tree.bark_normal] {
+        let extent = image.extent();
+        let png =
+            nara_render_core::gpu::encode_rgba8_png(extent.width, extent.height, image.pixels())
+                .unwrap();
+        let signature = &png[..8];
+        assert!(
+            bytes
+                .windows(8)
+                .enumerate()
+                .filter(|(_, window)| *window == signature)
+                .any(|(start, _)| bytes[start..].starts_with(&png))
+        );
+    }
+    let path = AssetSourcePath::new("assets/aspen.glb").unwrap();
+    let meta = AssetMeta::from_ron(
+        r#"(id: "036d94a6-5967-11ed-aebe-0242ac120002", importer: "nara.baozi", settings: ())"#,
+    )
+    .unwrap();
+    let context = ImportContext::new(&meta, "test").with_source_path(&path);
+    let bundle = nara_import_baozi::import_with_report(&bytes, &context)
+        .unwrap()
+        .bundle;
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    assert_eq!(
+        model
+            .nodes()
+            .iter()
+            .map(|node| node.primitives.len())
+            .sum::<usize>(),
+        2
+    );
+    for (name, source, standard, albedo, normal) in [
+        (
+            "Bark",
+            &tree.bark[0],
+            &tree.bark_material,
+            &tree.bark_albedo,
+            Some(&tree.bark_normal),
+        ),
+        (
+            "Canopy",
+            &tree.canopy[0],
+            &tree.canopy_material,
+            &tree.canopy_albedo,
+            None,
+        ),
+    ] {
+        let node = model.nodes().iter().find(|node| node.name == name).unwrap();
+        let primitive = &node.primitives[0];
+        let imported = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+        assert_eq!(imported.positions(), source.positions(), "{name}");
+        assert!(
+            imported.indices().iter().eq(source.indices().iter()),
+            "{name}"
+        );
+        let attrs = imported.attributes();
+        let original = source.attributes();
+        assert_eq!(attrs.tex_coords_0, original.tex_coords_0, "{name}");
+        assert_eq!(attrs.tex_coords_1, original.tex_coords_1, "{name}");
+        assert_eq!(attrs.colors, original.colors, "{name}");
+        assert!(
+            attrs
+                .normals
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(original.normals.as_ref().unwrap())
+                .all(|(a, b)| a.abs_diff_eq(*b, 1e-6)),
+            "{name}"
+        );
+
+        let product = primitive.material.unwrap();
+        let material = Material3dAsset::from_cooked(&bundle.get(product).unwrap().bytes).unwrap();
+        let mut actual = material.descriptor().clone();
+        let mut expected = standard.0.descriptor().clone();
+        for (actual, expected, image) in [
+            (
+                actual.base_color_texture.take(),
+                expected.base_color_texture.take(),
+                Some(albedo),
+            ),
+            (
+                actual.normal_texture.take(),
+                expected.normal_texture.take(),
+                normal,
+            ),
+        ] {
+            match (actual, expected, image) {
+                (Some(actual), Some(expected), Some(image)) => {
+                    assert_eq!(actual.sampler, expected.sampler, "{name}");
+                    assert_eq!(actual.uv_set, expected.uv_set, "{name}");
+                    let imported =
+                        ImageAsset::from_cooked(&bundle.get(actual.image).unwrap().bytes).unwrap();
+                    assert_eq!(imported.extent(), image.extent());
+                    assert_eq!(imported.color_space(), image.color_space());
+                    assert_eq!(imported.mip_level_count(), image.mip_level_count());
+                }
+                (None, None, None) => {}
+                _ => panic!("{name} material lost a texture mapping"),
+            }
+        }
+        assert_eq!(actual, expected, "{name} material factors");
+    }
+}
+
 #[test]
 fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let oak = TreeParams::from_preset(TreePreset::Oak, 42);
@@ -182,6 +385,32 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     assert_eq!(
         regenerated.to_lod_groups([0.4, 0.15, 0.0]).unwrap(),
         (bark.clone(), canopy)
+    );
+    let mut images = Assets::default();
+    tree.register_lod_assets(&mut server, &mut meshes, &mut images)
+        .unwrap();
+    let bark_descriptor = tree.bark_material.0.descriptor();
+    let canopy_descriptor = tree.canopy_material.0.descriptor();
+    let products = [
+        bark_descriptor.base_color_texture,
+        bark_descriptor.normal_texture,
+        canopy_descriptor.base_color_texture,
+    ];
+    let handles = products.map(|texture| server.resolve_product(texture.unwrap().image).unwrap());
+    for (handle, image) in
+        handles
+            .into_iter()
+            .zip([&tree.bark_albedo, &tree.bark_normal, &tree.canopy_albedo])
+    {
+        assert_eq!(images.get(handle), Some(image.as_ref()));
+    }
+    let revisions = handles.map(|handle| images.slot_revision(handle));
+    regenerated
+        .register_lod_assets(&mut server, &mut meshes, &mut images)
+        .unwrap();
+    assert_eq!(
+        handles.map(|handle| images.slot_revision(handle)),
+        revisions
     );
     let revised = ProceduralTree3d::generate(&TreeParams {
         height: 10.0,
@@ -227,27 +456,57 @@ fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
     }
 }
 
+#[test]
+fn tree_wind_material_reuses_the_shipping_vertex_hook() {
+    use nara_render_3d::Material3dShaderAsset;
+    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Pine, 8)).unwrap();
+    let source = ProceduralTree3d::wind_sway_shader().unwrap();
+    let cooked = Material3dShaderAsset::from_cooked(&source.encode_cooked().unwrap()).unwrap();
+    assert!(cooked.compiled().hooks().vertex_displace);
+    assert_eq!(source.compiled().digest(), cooked.compiled().digest());
+    let (bark, canopy) = tree.wind_sway_materials().unwrap();
+    assert_eq!(bark.material_gen(), canopy.material_gen());
+    assert_eq!(
+        bark.material_gen(),
+        tree.wind_sway_materials().unwrap().0.material_gen()
+    );
+}
+
 #[cfg(not(target_family = "wasm"))]
 mod gpu {
     use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
 
-    use nara_app::VirtualTime;
+    use nara_app::{App, VirtualTime};
+    use nara_asset::{
+        AssetPlugin, AssetServer, Assets,
+        image::ImageAsset,
+        model::{
+            Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+        },
+    };
     use nara_core::{Color, Vec2, Vec3};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d,
+        AmbientLight, CLOUD_SHADOW_LABEL, Camera3d, CloudShadowProjection, DirectionalLight,
+        Gpu3dPass, Material3d, Mesh3d, MsaaSamples, NotShadowCaster, Projection3d, Render3dPlugin,
+        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+        ShadowConfig3d, StandardMaterial, WorldWind3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
-        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-        ViewportRect,
-        gpu::{GpuContext, RenderReport, Renderer, WgpuImageOutput, post_process::HdrSettings},
+        RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
+        ViewDimension, ViewLoadOp, ViewportRect,
+        gpu::{
+            GpuContext, PooledTextureDescriptor, RenderReport, Renderer, WgpuImageOutput,
+            WgpuRenderError, post_process::HdrSettings, write_rgba8_png,
+        },
     };
-    use nara_render_data::RenderLayers;
-    use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+    use nara_render_data::{MaterialInstanceData3d, RenderLayers};
+    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
     use nara_world_3d::{
-        FoliageField3d, Heightfield3dAsset, ProceduralTree3d, Terrain3d, TreeParams, TreePreset,
-        install_world_3d_features,
+        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, InteractorShape3d, ProceduralTree3d,
+        Terrain3d, TreeParams, TreePreset, World3dPlugin, WorldInteractor3d,
+        WorldInteractorState3d, install_world_3d_features,
     };
 
     struct Capture {
@@ -262,6 +521,10 @@ mod gpu {
 
     impl Capture {
         fn new(width: u32, height: u32) -> Self {
+            Self::with_features(width, height, |_| {})
+        }
+
+        fn with_features(width: u32, height: u32, extra: impl FnOnce(&mut Gpu3dPass)) -> Self {
             let gpu = GpuContext::request(
                 wgpu::Instance::new(
                     wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
@@ -269,9 +532,18 @@ mod gpu {
                 None,
             )
             .expect("native WGPU adapter");
+            let adapter = gpu.adapter().get_info();
+            eprintln!(
+                "{} {:?} ({})",
+                adapter.name, adapter.backend, adapter.driver_info
+            );
+            if std::env::var("WGPU_BACKEND").as_deref() == Ok("vulkan") {
+                assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+            }
             let mut renderer = Renderer::new(gpu.clone());
             let mut pass = Gpu3dPass::default();
             install_world_3d_features(&mut pass);
+            extra(&mut pass);
             renderer
                 .passes_mut()
                 .register_view_pass(ViewDimension::ThreeD, pass)
@@ -387,8 +659,13 @@ mod gpu {
 
     fn scene() -> World {
         let mut world = World::new();
+        populate_scene(&mut world);
+        world
+    }
+
+    fn populate_scene(world: &mut World) {
         world.insert_resource(HdrSettings::default());
-        world.insert_resource(VirtualTime::default());
+        world.init_resource::<VirtualTime>();
         world.spawn((
             AmbientLight {
                 color: Color::WHITE,
@@ -407,7 +684,6 @@ mod gpu {
             ),
             RenderLayers::ALL,
         ));
-        world
     }
 
     fn view(
@@ -922,8 +1198,14 @@ mod gpu {
             ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Oak, 42)).unwrap();
         let mut capture = Capture::new(384, 256);
         let mut world = scene();
+        register_tree_assets(&mut world, &tree);
         world.spawn((Mesh3d(Arc::clone(&tree.bark[0])), tree.bark_material));
-        world.spawn((Mesh3d(Arc::clone(&tree.canopy[0])), tree.canopy_material));
+        let canopy = world
+            .spawn((
+                Mesh3d(Arc::clone(&tree.canopy[0])),
+                tree.canopy_material.clone(),
+            ))
+            .id();
         let camera = world
             .spawn(Camera3d {
                 msaa: MsaaSamples::X4,
@@ -960,17 +1242,674 @@ mod gpu {
             foliage > 3_000 && trunk > 300,
             "canopy pixels={foliage}, bark pixels={trunk}"
         );
+        let mut opaque = tree.canopy_material.0.descriptor().clone();
+        opaque.alpha_mode = MaterialAlphaMode::Opaque;
+        world.entity_mut(canopy).insert(StandardMaterial(Arc::new(
+            Material3dAsset::new(opaque).unwrap(),
+        )));
+        let (solid, _) = capture.draw(&world, &[image], &[view]);
+        let holes = images[0]
+            .iter()
+            .zip(&solid[0])
+            .filter(|(masked, opaque)| !green(**masked) && green(**opaque))
+            .count();
+        assert!(holes > 800, "only {holes} visible alpha cutouts");
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn world_wind_moves_neighboring_blades_and_repeats_without_allocations() {
+        let mut capture = Capture::new(512, 288);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(0.70, 0.65), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.max_blades = 1;
+        grass.spacing = 0.35;
+        grass.blade_width = 0.28;
+        grass.blade_height_min = 1.15;
+        grass.blade_height_max = 1.15;
+        grass.wind_strength = 0.58;
+        let green_color = Color::rgb(0.025, 0.33, 0.02);
+        grass.root_color = green_color;
+        grass.tip_color = green_color;
+        grass.dry_tip_color = green_color;
+        let patches = [-1.35, 0.0, 1.35];
+        let fields = patches.map(|x| {
+            let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, 0.0));
+            world.spawn((grass.clone(), pose)).id()
+        });
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(0.0, 1.52, 6.0),
+            Vec3::new(0.0, 1.52, 0.0),
+            orthographic(3.2),
+        );
+        let wind = WorldWind3d {
+            direction: Vec2::X,
+            speed: 4.0,
+            gust_strength: 0.75,
+            gust_frequency: 0.5,
+            noise_scale: 8.0,
+            turbulence: 0.7,
+        };
+        world.insert_resource(WorldWind3d { speed: 0.0, ..wind });
+        let (still, _) = capture.draw(&world, &[image], &[view]);
+        save_capture("grass-world-wind-rest", capture.extent, &still[0]);
+        let centerline = |pixels: &[[u8; 4]], center: f32, height: f32| {
+            let pixels_per_meter = 288.0 / 3.2;
+            let bounds =
+                [center - 0.65, center + 0.65].map(|x| (256.0 + pixels_per_meter * x) as usize);
+            let rows = pixels
+                .chunks_exact(512)
+                .map(|row| &row[bounds[0]..bounds[1]]);
+            let contains_blade = |row: &[[u8; 4]]| row.iter().copied().any(green);
+            let tip = rows.clone().position(contains_blade).unwrap();
+            let base = rows.clone().rposition(contains_blade).unwrap();
+            let sample = base - ((base - tip) as f32 * height).round() as usize;
+            let (mut sum, mut count) = (0, 0);
+            for row in rows.skip(sample - 3).take(7) {
+                let xs = row.iter().enumerate().filter(|(_, p)| green(**p));
+                for (x, _) in xs {
+                    sum += x + bounds[0];
+                    count += 1;
+                }
+            }
+            assert!(
+                count > 3,
+                "only {count} blade pixels at {center}, height={height}"
+            );
+            (sum as f32 / count as f32 - 256.0) / pixels_per_meter
+        };
+        let height = 2.0_f32 / 3.0;
+        let roots = patches.map(|x| centerline(&still[0], x, 0.03));
+        let rest = patches.map(|x| centerline(&still[0], x, height));
+        world.insert_resource(wind);
+        let mut snapshots = Vec::new();
+        for time in [0.0, 0.41, 2.0] {
+            world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs_f32(time);
+            let (frames, report) = capture.draw(&world, &[image], &[view]);
+            assert_no_gpu_allocations(&report);
+            let pixels = &frames[0];
+            let mut shifts = [0.0; 3];
+            for (i, x) in patches.into_iter().enumerate() {
+                let velocity = wind.sample_wind(Vec2::new(roots[i], 0.0), time);
+                let expected =
+                    height * height * grass.blade_height_min * grass.wind_strength * velocity.x
+                        / (2.0 + velocity.length());
+                shifts[i] = centerline(pixels, x, height) - rest[i];
+                assert!(
+                    (shifts[i] - expected).abs() < 0.07,
+                    "blade {i} at {time}: expected {expected:.3} m, got {:.3} m",
+                    shifts[i]
+                );
+            }
+            assert!(
+                shifts.iter().filter(|&&shift| shift > 0.10).count() >= 2,
+                "{shifts:?}"
+            );
+            snapshots.push(frames.into_iter().next().unwrap());
+        }
+        let changed = |a: &[[u8; 4]], b: &[[u8; 4]]| {
+            a.iter()
+                .zip(b)
+                .filter(|(a, b)| green(**a) != green(**b))
+                .count()
+        };
+        assert!(changed(&snapshots[0], &snapshots[1]) > 120);
+        assert!(changed(&snapshots[0], &snapshots[2]) <= 2);
+        save_capture("grass-world-wind", capture.extent, &snapshots[1]);
+
+        for entity in fields {
+            let mut grass = world.get_mut::<FoliageField3d>(entity).unwrap();
+            grass.use_world_wind = false;
+            grass.wind_direction = -Vec2::X;
+            grass.wind_gust_scale = 0.0;
+        }
+        world.resource_mut::<VirtualTime>().elapsed = Duration::ZERO;
+        let (local, report) = capture.draw(&world, &[image], &[view]);
+        assert_no_gpu_allocations(&report);
+        for (x, still) in patches.into_iter().zip(rest) {
+            assert!(centerline(&local[0], x, height) < still - 0.09);
+        }
+    }
+
+    fn assert_no_gpu_allocations(report: &RenderReport) {
+        assert_eq!(report.work.created_buffer_calls, 0, "{:?}", report.work);
+        assert_eq!(report.work.created_texture_calls, 0, "{:?}", report.work);
+        assert_eq!(
+            report.work.created_geometry_bind_group_calls, 0,
+            "{:?}",
+            report.work
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn sphere_and_capsule_trample_grass_and_leave_recovering_footprints() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+            .unwrap();
+        #[cfg(feature = "physics")]
+        app.add_plugins(nara_physics3d::Physics3dPlugin).unwrap();
+        app.add_plugins(World3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        populate_scene(world);
+        let mut capture = Capture::new(560, 288);
+        let map = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(2.6, 1.3), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(map);
+        grass.spacing = 0.135;
+        grass.wind_strength = 0.0;
+        grass.blade_width = 0.082;
+        grass.blade_height_min = 0.95;
+        grass.blade_height_max = 1.10;
+        for x in [-1.6, 1.6] {
+            world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0)));
+        }
+        let eye = Vec3::new(0.0, 2.7, 7.0);
+        let focus = Vec3::new(0.0, 1.45, 0.0);
+        let camera = world
+            .spawn((
+                Camera3d::default(),
+                Transform3d::looking_at(eye, focus, Vec3::Y).unwrap(),
+            ))
+            .id();
+        let shapes = [
+            InteractorShape3d::Sphere { radius: 0.40 },
+            InteractorShape3d::Capsule {
+                half_height: 0.54,
+                radius: 0.20,
+                axis: Vec3::Z,
+            },
+        ];
+        let interactors = shapes.map(|shape| {
+            world
+                .spawn((
+                    WorldInteractor3d {
+                        shape,
+                        radius_falloff: 0.52,
+                        ..Default::default()
+                    },
+                    Transform3d::from_xyz(8.0, 1.35, 0.0),
+                ))
+                .id()
+        });
+        let image = capture.image();
+        let camera_view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            eye,
+            focus,
+            orthographic(3.6),
+        );
+        let step = |app: &mut App, n| {
+            for _ in 0..n {
+                app.update_with_delta(Duration::from_millis(50)).unwrap();
+            }
+        };
+        step(&mut app, 1);
+        let (still, _) = capture.draw(app.world(), &[image], &[camera_view]);
+        let band = |pixels: &[[u8; 4]]| {
+            [-1.6, 1.6].map(|x| {
+                rectangle(
+                    &camera_view,
+                    pixels,
+                    560,
+                    Vec3::new(x - 0.42, 1.65, 0.0),
+                    Vec3::new(x + 0.42, 2.11, 0.0),
+                )
+                .into_iter()
+                .filter(|&p| green(p))
+                .count()
+            })
+        };
+        let baseline = band(&still[0]);
+        let place = |app: &mut App, offset: f32, z: f32| {
+            for (entity, x) in interactors.into_iter().zip([-1.6, 1.6]) {
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<Transform3d>(entity)
+                    .unwrap()
+                    .translation = Vec3::new(x + offset, 1.38, z);
+            }
+        };
+        place(&mut app, -0.40, -0.17);
+        step(&mut app, 1);
+        let (enter, report) = capture.draw(app.world(), &[image], &[camera_view]);
+        assert_no_gpu_allocations(&report);
+        place(&mut app, 0.0, 0.0);
+        step(&mut app, 1);
+        let rows = app.world().resource::<WorldInteractorState3d>().rows();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.velocity_strength[0] > 7.0));
+        let (contact, report) = capture.draw(app.world(), &[image], &[camera_view]);
+        assert_no_gpu_allocations(&report);
+        let pressed = band(&contact[0]);
+        assert_ne!(band(&enter[0]), pressed);
+        for i in 0..2 {
+            assert!(
+                baseline[i] > 600 && pressed[i] < baseline[i] / 2,
+                "{i}: baseline {baseline:?} -> pressed {pressed:?}"
+            );
+        }
+        save_capture("grass-trampled", capture.extent, &contact[0]);
+
+        place(&mut app, 9.0, 0.0);
+        let mut recovery = Vec::new();
+        for steps in [1, 7, 14, 24] {
+            step(&mut app, steps);
+            let (frames, report) = capture.draw(app.world(), &[image], &[camera_view]);
+            assert_no_gpu_allocations(&report);
+            recovery.push(band(&frames[0]));
+            if steps == 7 {
+                save_capture("grass-rebound", capture.extent, &frames[0]);
+            }
+            if steps == 24 {
+                assert_eq!(frames[0], still[0]);
+            }
+        }
+        for i in 0..2 {
+            assert!(
+                recovery[0][i] < recovery[1][i]
+                    && recovery[1][i] < recovery[2][i]
+                    && recovery[2][i] <= recovery[3][i],
+                "recovery {recovery:?}"
+            );
+        }
+    }
+
+    struct TestCloudShadow;
+
+    impl RenderFeature3d for TestCloudShadow {
+        fn shared_texture_outputs(
+            &self,
+            _: &ExtractedView,
+        ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+            vec![(
+                CLOUD_SHADOW_LABEL,
+                PooledTextureDescriptor::target(
+                    Extent2d::new(4, 4).unwrap(),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                ),
+            )]
+        }
+
+        fn cloud_shadow_projection(&self, _: &ExtractedView) -> Option<CloudShadowProjection> {
+            Some(CloudShadowProjection {
+                origin_xz: Vec2::new(-5.0, -2.5),
+                inv_extent: 0.2,
+                strength: 1.0,
+            })
+        }
+
+        fn prepare_shared_textures(
+            &mut self,
+            _: &RenderFeature3dView<'_>,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            let (map, _) = gpu.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
+            gpu.encoder()
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("test_grass_cloud_shadow"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: map,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &RenderFeature3dView<'_>,
+            _: &mut wgpu::RenderPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn grass_receives_cloud_transmittance_with_and_without_cascades() {
+        let mut clear = Capture::new(384, 256);
+        let mut shaded = Capture::with_features(384, 256, |pass| {
+            pass.register_feature(RenderFeature3dStage::AfterOpaque, TestCloudShadow);
+        });
+        let mut world = scene();
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 512,
+            shadow_distance: 35.0,
+            ..Default::default()
+        });
+        let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::splat(9.0), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.wind_strength = 0.0;
+        world.spawn(grass);
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = clear.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(clear.extent).unwrap(),
+            Vec3::new(0.0, 7.0, 7.0),
+            Vec3::Y,
+            orthographic(8.2),
+        );
+        for cascades in [false, true] {
+            let mut lights = world.query::<&mut DirectionalLight>();
+            lights.single_mut(&mut world).unwrap().shadows_enabled = cascades;
+            let (clear_pixels, _) = clear.draw(&world, &[image], &[view]);
+            let (shaded_pixels, _) = shaded.draw(&world, &[image], &[view]);
+            let strip = |pixels, left, right| {
+                rectangle(
+                    &view,
+                    pixels,
+                    384,
+                    Vec3::new(left, 1.45, -1.5),
+                    Vec3::new(right, 1.45, 1.5),
+                )
+            };
+            let unshadowed = &clear_pixels[0];
+            let shadowed = &shaded_pixels[0];
+            let shaded_grass = strip(unshadowed, -3.7, -0.6)
+                .into_iter()
+                .zip(strip(shadowed, -3.7, -0.6))
+                .filter(|(a, b)| green(*a) && a[1] > b[1].saturating_add(12))
+                .count();
+            assert!(
+                shaded_grass > 800,
+                "{shaded_grass} darkened blade pixels with CSM={cascades}"
+            );
+            assert_eq!(strip(unshadowed, 0.6, 3.7), strip(shadowed, 0.6, 3.7));
+            if cascades {
+                save_capture("grass-cloud-shadow", shaded.extent, shadowed);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn procedural_tree_instances_sway_with_matching_cascade_shadows() {
+        let mut capture = Capture::new(640, 400);
+        let mut world = World::new();
+        world.insert_resource(HdrSettings::default());
+        world.insert_resource(VirtualTime::default());
+        world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.46,
+        });
+        world.spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 2.5,
+                shadows_enabled: true,
+            },
+            GlobalTransform3d::from_transform(
+                Transform3d::looking_at(Vec3::new(-2.1, 9.0, -8.0), Vec3::ZERO, Vec3::Y).unwrap(),
+            ),
+        ));
+        world.insert_resource(ShadowConfig3d {
+            shadow_distance: 48.0,
+            cascade_resolution: 1024,
+            normal_bias: 0.0,
+            ..Default::default()
+        });
+        let wind = WorldWind3d {
+            direction: Vec2::X,
+            speed: 4.0,
+            gust_frequency: 0.5,
+            gust_strength: 0.8,
+            turbulence: 0.45,
+            ..Default::default()
+        };
+        world.insert_resource(wind);
+        let tree = ProceduralTree3d::generate(&TreeParams {
+            height: 6.4,
+            branch_levels: 2,
+            branch_count: 10,
+            ..TreeParams::from_preset(TreePreset::Oak, 42)
+        })
+        .unwrap();
+        register_tree_assets(&mut world, &tree);
+        let (bark_sway, canopy_sway) = tree.wind_sway_materials().unwrap();
+        let data =
+            [0.0, std::f32::consts::PI].map(|phase| tree.wind_sway_instance(phase, 1.4, 0.20));
+        let trees = std::array::from_fn::<_, 2, _>(|i| {
+            let x = [-4.2, 4.2][i];
+            let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, -2.0));
+            [
+                world
+                    .spawn((
+                        Mesh3d(Arc::clone(&tree.bark[0])),
+                        tree.bark_material.clone(),
+                        bark_sway.clone(),
+                        data[i],
+                        pose,
+                    ))
+                    .id(),
+                world
+                    .spawn((
+                        Mesh3d(Arc::clone(&tree.canopy[0])),
+                        tree.canopy_material.clone(),
+                        canopy_sway.clone(),
+                        data[i],
+                        pose,
+                    ))
+                    .id(),
+            ]
+        });
+        let ground = MeshAsset::new(
+            vec![
+                Vec3::new(-20.0, 0.0, -16.0),
+                Vec3::new(-20.0, 0.0, 21.0),
+                Vec3::new(20.0, 0.0, 21.0),
+                Vec3::new(20.0, 0.0, -16.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Y; 4]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        world.spawn((
+            Mesh3d(Arc::new(ground)),
+            StandardMaterial(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    base_color: Color::rgb(0.27, 0.27, 0.27),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+            NotShadowCaster,
+        ));
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(0.0, 8.0, 16.0),
+            Vec3::new(0.0, 2.8, 0.0),
+            orthographic(11.5),
+        );
+        let (still, _) = capture.draw(&world, &[image], &[view]);
+        let time = 0.5;
+        world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs_f32(time);
+        let (moved, phased_report) = capture.draw(&world, &[image], &[view]);
+        for entity in trees[1] {
+            world.entity_mut(entity).insert(data[0]);
+        }
+        let (_, uniform_report) = capture.draw(&world, &[image], &[view]);
+        let target = RenderFrameTarget::Image(image);
+        assert_eq!(
+            phased_report.draw_calls(target),
+            uniform_report.draw_calls(target)
+        );
+        assert_eq!(
+            phased_report.world_instances(target),
+            uniform_report.world_instances(target)
+        );
+        let canopy_x = |pixels: &[[u8; 4]], start, end| {
+            let (sum, count) = pixels
+                .iter()
+                .enumerate()
+                .filter(|(i, pixel)| (start..end).contains(&(i % 640)) && green(**pixel))
+                .fold((0, 0), |(sum, count), (i, _)| (sum + i % 640, count + 1));
+            assert!(count > 1_400, "only {count} canopy pixels");
+            sum as f32 / count as f32
+        };
+        let delta = [(0, 320), (320, 640)]
+            .map(|(start, end)| canopy_x(&moved[0], start, end) - canopy_x(&still[0], start, end));
+        assert!(
+            delta[0] > 15.0 && delta[1] < -15.0,
+            "per-tree screen displacement {delta:?}"
+        );
+        save_capture("trees-sway-rest", capture.extent, &still[0]);
+        save_capture("trees-sway-displaced", capture.extent, &moved[0]);
+
+        let control = Material3d::from_wgsl_with_options(
+            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+                return VertexDisplaceOutput(input.world_position, input.world_normal, input.world_tangent);
+            }", ProceduralTree3d::wind_sway_shader().unwrap().compiled().options(),
+        ).unwrap();
+        for (pair, custom) in trees.into_iter().zip(data) {
+            for (entity, mesh) in pair.into_iter().zip([&tree.bark[0], &tree.canopy[0]]) {
+                world
+                    .entity_mut(entity)
+                    .insert((baked_sway(mesh, custom, wind, time), control.clone()));
+            }
+        }
+        let (baked, _) = capture.draw(&world, &[image], &[view]);
+        for entity in trees.into_iter().flatten() {
+            world.entity_mut(entity).insert(NotShadowCaster);
+        }
+        let (no_shadow, _) = capture.draw(&world, &[image], &[view]);
+        let shadow = |pixel: [u8; 4], clear: [u8; 4]| {
+            clear[0].abs_diff(clear[1]) <= 2
+                && clear[1].abs_diff(clear[2]) <= 2
+                && clear[1] > 100
+                && clear[1] > pixel[1].saturating_add(32)
+        };
+        let (mut shadows, mut shadow_mismatches, mut moved_shadows, mut canopy_mismatches) =
+            (0, 0, 0, 0);
+        for (((&moved, &baked), &clear), &still) in moved[0]
+            .iter()
+            .zip(&baked[0])
+            .zip(&no_shadow[0])
+            .zip(&still[0])
+        {
+            if green(moved) != green(baked) {
+                canopy_mismatches += 1;
+            }
+            let actual = shadow(moved, clear);
+            shadows += usize::from(actual);
+            shadow_mismatches += usize::from(actual != shadow(baked, clear));
+            if actual && !shadow(still, clear) && !green(still) && !brown(still) {
+                moved_shadows += 1;
+            }
+        }
+        assert!(
+            shadows > 2_600 && moved_shadows > 250,
+            "shadow pixels {shadows}, newly covered {moved_shadows}"
+        );
+        assert!(
+            canopy_mismatches <= 4,
+            "swapped {canopy_mismatches} canopy pixels against baked geometry"
+        );
+        assert!(
+            shadow_mismatches <= 4,
+            "mismatched {shadow_mismatches} of {shadows} CSM pixels against baked geometry"
+        );
+    }
+
+    fn baked_sway(
+        mesh: &MeshAsset,
+        instance: MaterialInstanceData3d,
+        wind: WorldWind3d,
+        time: f32,
+    ) -> Mesh3d {
+        let [phase, sway, flutter, height] = instance.0.to_array();
+        let direction = Vec3::new(wind.direction.x, 0.0, wind.direction.y);
+        let lateral = Vec3::new(-wind.direction.y * 0.96, 0.28, wind.direction.x * 0.96);
+        let sway = sway
+            * (0.25
+                + (0.5 + 0.25 * wind.gust_strength)
+                    * (std::f32::consts::TAU * wind.gust_frequency * time + phase).sin());
+        let attrs = mesh.attributes();
+        let mut displaced = Vec::new();
+        let mut normals = Vec::new();
+        let mut tangents = Vec::new();
+        for (i, &local) in mesh.positions().iter().enumerate() {
+            let flex = attrs.tex_coords_1.as_ref().map_or(0.0, |uv| uv[i].x);
+            let h = (local.y / height).clamp(0.0, 1.0);
+            let angle = time * (10.0 + 12.0 * wind.turbulence)
+                + phase * 1.73
+                + local.dot(Vec3::new(2.4, 1.6, -1.9));
+            let amplitude = flutter * (0.4 + 0.6 * wind.turbulence) * flex;
+            let ripple = amplitude * angle.sin();
+            let position = local + direction * (sway * h * h) + lateral * (ripple * h);
+            if local.y == 0.0 {
+                assert_eq!(position, local);
+            }
+            displaced.push(position);
+            let dh = if local.y > 0.0 && local.y < height {
+                height.recip()
+            } else {
+                0.0
+            };
+            let slope = direction * (2.0 * sway * h * dh)
+                + lateral * (ripple * dh + 1.6 * h * amplitude * angle.cos());
+            let n = attrs.normals.as_ref().unwrap()[i];
+            let t = attrs.tangents.as_ref().unwrap()[i];
+            normals.push((n - Vec3::Y * (slope.dot(n) / (1.0 + slope.y))).normalize());
+            tangents.push((t.truncate() + slope * t.y).normalize().extend(t.w));
+        }
+        Mesh3d(Arc::new(
+            MeshAsset::new(
+                displaced,
+                mesh.indices().iter().collect(),
+                MeshAttributes {
+                    normals: Some(normals),
+                    tangents: Some(tangents),
+                    ..attrs.clone()
+                },
+            )
+            .unwrap(),
+        ))
+    }
+
+    fn register_tree_assets(world: &mut World, tree: &GeneratedTreeLods) {
+        let mut server = AssetServer::default();
+        let mut meshes = Assets::<MeshAsset>::default();
+        let mut images = Assets::<ImageAsset>::default();
+        tree.register_lod_assets(&mut server, &mut meshes, &mut images)
+            .unwrap();
+        world.insert_resource(server);
+        world.insert_resource(meshes);
+        world.insert_resource(images);
     }
 
     fn save_capture(name: &str, extent: Extent2d, pixels: &[[u8; 4]]) {
-        use std::io::Write;
-        if let Some(dir) = std::env::var_os("NARA_9C_CAPTURE") {
-            let path = std::path::PathBuf::from(dir).join(format!("{name}.ppm"));
-            let mut writer = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-            writeln!(writer, "P6\n{} {}\n255", extent.width, extent.height).unwrap();
-            for pixel in pixels {
-                writer.write_all(&pixel[..3]).unwrap();
-            }
+        if let Some(dir) = std::env::var_os("NARA_10C3_CAPTURE") {
+            let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+            write_rgba8_png(
+                path,
+                extent.width,
+                extent.height,
+                bytemuck::cast_slice(pixels),
+            )
+            .unwrap();
         }
     }
 }

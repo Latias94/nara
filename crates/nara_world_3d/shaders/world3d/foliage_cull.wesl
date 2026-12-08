@@ -304,7 +304,8 @@ fn candidate(priority: u32) -> Candidate {
     let lod = smoothstep(0.0, max(0.0001, min(0.16, (1.0 - density) * 0.5)), density - rank);
     let height = mix(grass.blade.y, grass.blade.z, random(seed ^ 0x0b9d263du)) * lod;
     let width = grass.blade.x * mix(0.70, 1.27, random(seed ^ 0xb8e168abu)) * lod;
-    if !in_frustum(root, height * (1.37 + grass.wind.z * 1.2) + width) {
+    let maximum_bend = max(0.97, grass.wind.z + 0.31);
+    if !in_frustum(root, height * (1.0 + maximum_bend) + width) {
         return Candidate();
     }
     return Candidate(root, normal, height, width, cell, seed);

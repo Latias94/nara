@@ -7,13 +7,16 @@ use std::{
 use crate::shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
-use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::gpu::WgpuRenderError;
+use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView, WorldWind3dView};
+use nara_render_core::gpu::{GpuContext, WgpuRenderError};
 
 use crate::{
-    Heightfield3dAsset,
+    GpuWorldInteractor3d, Heightfield3dAsset, WorldInteractorGpuBuffer,
     clipmap::{MAX_RINGS, ring_transforms},
-    gpu::{Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb},
+    gpu::{
+        Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
+        sampler_entry, sampler_layout, texture_entry, texture_layout,
+    },
 };
 
 use super::{FoliageField3d, TerrainClipmap};
@@ -47,6 +50,9 @@ pub(super) struct FoliageUniform {
     limits: [f32; 4],
     blade: [f32; 4],
     wind: [f32; 4],
+    world_wind: [f32; 4],
+    wind_tile: [f32; 4],
+    interactors: [u32; 4],
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
 }
@@ -58,6 +64,7 @@ impl FoliageUniform {
         view: &RenderFeature3dView<'_>,
         elapsed: f64,
         device_capacity: u32,
+        interactor_count: u32,
     ) -> Option<Self> {
         let field = &surface.component;
         let splats = &field.heightfield;
@@ -114,6 +121,31 @@ impl FoliageUniform {
         let rolling = (phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let gust =
             (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
+        let (world_wind, wind_tile) = if field.use_world_wind {
+            let wind = view.wind.params;
+            let time = f64::from(view.wind.time_seconds);
+            let uv = (Vec2::new(camera.x, camera.z).as_dvec2()
+                - wind.direction.as_dvec2() * (f64::from(wind.speed) * time))
+                / f64::from(wind.noise_scale);
+            let phase = (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32
+                * std::f32::consts::TAU;
+            (
+                [
+                    wind.direction.x,
+                    wind.direction.y,
+                    wind.speed,
+                    wind.turbulence,
+                ],
+                [
+                    uv.x.rem_euclid(1.0) as f32,
+                    uv.y.rem_euclid(1.0) as f32,
+                    wind.noise_scale.recip(),
+                    wind.gust_strength * phase.cos(),
+                ],
+            )
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
         let minimum_height = finite(field.blade_height_min, 0.38).clamp(0.01, 64.0);
 
         // Rebase the clip transform in f64 before the shader adds centimeter-scale offsets.
@@ -214,6 +246,9 @@ impl FoliageUniform {
                 finite(field.wind_strength, 0.30).clamp(0.0, 1.5),
                 frequency,
             ],
+            world_wind,
+            wind_tile,
+            interactors: [interactor_count, 0, 0, 0],
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
                 field.root_color,
@@ -376,6 +411,11 @@ struct CullScratch {
     bindings: wgpu::BindGroup,
 }
 
+struct MotionBindings {
+    noise_residency: Weak<()>,
+    group: wgpu::BindGroup,
+}
+
 pub(super) struct FoliageGpu {
     compute: [wgpu::ComputePipeline; 3],
     compute_layout: wgpu::BindGroupLayout,
@@ -383,6 +423,10 @@ pub(super) struct FoliageGpu {
     scratch: Option<CullScratch>,
     render_shader: wgpu::ShaderModule,
     render_layout: wgpu::BindGroupLayout,
+    motion_layout: wgpu::BindGroupLayout,
+    wind_sampler: wgpu::Sampler,
+    interactors: WorldInteractorGpuBuffer,
+    motion: Option<MotionBindings>,
     pipeline_layout: wgpu::PipelineLayout,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
@@ -393,9 +437,10 @@ pub(super) struct FoliageGpu {
 }
 
 impl FoliageGpu {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(gpu: &GpuContext) -> Self {
         use wgpu::BufferBindingType::{Storage, Uniform};
 
+        let device = gpu.device();
         let read = Storage { read_only: true };
         let write = Storage { read_only: false };
         let compute_entries = [Uniform, read, read, write, write];
@@ -441,10 +486,44 @@ impl FoliageGpu {
                 },
             ],
         });
+        let vertex = wgpu::ShaderStages::VERTEX;
+        let motion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_motion"),
+            entries: &[
+                texture_layout(
+                    0,
+                    vertex,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2,
+                ),
+                sampler_layout(1, vertex, wgpu::SamplerBindingType::Filtering),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: vertex,
+                    ..buffer_layout(2, read)
+                },
+            ],
+        });
+        let wind_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_foliage3d_wind_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let lighting = crate::gpu::WorldLighting::new(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_foliage3d_draw"),
-            bind_group_layouts: &[Some(&render_layout), Some(&lighting.layout)],
+            bind_group_layouts: &[
+                Some(&render_layout),
+                Some(&lighting.layout),
+                Some(&motion_layout),
+            ],
+            immediate_size: 0,
+        });
+        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_foliage3d_depth"),
+            bind_group_layouts: &[Some(&render_layout), None, Some(&motion_layout)],
             immediate_size: 0,
         });
         Self {
@@ -454,14 +533,70 @@ impl FoliageGpu {
             scratch: None,
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D),
             pipeline_layout,
-            depth_layout: pipeline_layout_one(device, &render_layout, "nara_foliage3d_depth"),
+            depth_layout,
             lighting,
             render_layout,
+            motion_layout,
+            wind_sampler,
+            interactors: WorldInteractorGpuBuffer::new(gpu),
+            motion: None,
             pipelines: HashMap::new(),
             fields: HashMap::new(),
             slots: Vec::new(),
             submission: 0,
         }
+    }
+
+    /// Updates the fixed-capacity buffer shared by all views of this snapshot via the frame ring.
+    pub(super) fn upload_interactors(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        rows: &[GpuWorldInteractor3d],
+    ) -> Result<(), WgpuRenderError> {
+        if !rows.is_empty() {
+            let count = rows.len().min(crate::interactors::MAX_WORLD_INTERACTORS);
+            let mut staged =
+                [GpuWorldInteractor3d::zeroed(); crate::interactors::MAX_WORLD_INTERACTORS];
+            staged[..count].copy_from_slice(&rows[..count]);
+            let bytes = bytemuck::cast_slice(&staged);
+            let source = gpu.upload_buffer(
+                "nara_foliage_interactors_upload",
+                wgpu::BufferUsages::COPY_SRC,
+                bytes,
+            )?;
+            gpu.encoder().copy_buffer_to_buffer(
+                &source,
+                0,
+                self.interactors.buffer(),
+                0,
+                (count * size_of::<GpuWorldInteractor3d>()) as u64,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_motion(&mut self, device: &wgpu::Device, wind: &WorldWind3dView<'_>) {
+        if self.motion.as_ref().is_some_and(|cached| {
+            cached.noise_residency.strong_count() > 0
+                && Weak::ptr_eq(&cached.noise_residency, &wind.noise_residency)
+        }) {
+            return;
+        }
+        self.motion = Some(MotionBindings {
+            noise_residency: wind.noise_residency.clone(),
+            group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nara_foliage3d_motion"),
+                layout: &self.motion_layout,
+                entries: &[
+                    texture_entry(0, wind.noise),
+                    sampler_entry(1, &self.wind_sampler),
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.interactors.buffer().as_entire_binding(),
+                    },
+                ],
+            }),
+        });
     }
 
     pub(super) fn blade_limit(device: &wgpu::Device) -> u32 {
@@ -487,7 +622,14 @@ impl FoliageGpu {
         }
     }
 
-    pub(super) fn prune_heightfields(&mut self) {
+    pub(super) fn prune_bindings(&mut self) {
+        if self
+            .motion
+            .as_ref()
+            .is_some_and(|motion| motion.noise_residency.strong_count() == 0)
+        {
+            self.motion = None;
+        }
         self.fields
             .retain(|_, field| field.source.strong_count() > 0);
         for slot in &mut self.slots {
@@ -703,6 +845,11 @@ impl FoliageGpu {
     }
 
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, draws: Range<usize>) {
+        let motion = self
+            .motion
+            .as_ref()
+            .expect("prepared foliage has motion bindings");
+        pass.set_bind_group(2, &motion.group, &[]);
         for slot in &self.slots[draws] {
             pass.set_bind_group(0, &slot.render, &[]);
             pass.draw_indirect(&slot.indirect, 0);
@@ -714,18 +861,6 @@ fn shader(device: &wgpu::Device, label: &str, source: &'static str) -> wgpu::Sha
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
-    })
-}
-
-fn pipeline_layout_one(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    label: &str,
-) -> wgpu::PipelineLayout {
-    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
     })
 }
 

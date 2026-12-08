@@ -2,10 +2,14 @@
 
 mod gpu;
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use nara_app::VirtualTime;
-use nara_core::{Aabb3d, Color, Vec2, Vec3};
+use nara_core::{Aabb3d, Color, Vec2, Vec3, Vec4};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
@@ -21,7 +25,8 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 
 use crate::{
-    Heightfield3dAsset, Terrain3d,
+    GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
+    WorldInteractorState3d,
     clipmap::{effective_ring_count, ring_resolution},
     gpu::{Surface, shadow_view},
 };
@@ -54,8 +59,13 @@ pub struct FoliageField3d {
     pub tip_color: Color,
     pub dry_tip_color: Color,
     pub subsurface_color: Color,
+    /// Use the global wind velocity field. Set to `false` to author a local breeze.
+    pub use_world_wind: bool,
+    /// Local breeze direction when `use_world_wind` is `false`.
     pub wind_direction: Vec2,
+    /// Relative blade bend under either wind source. Zero disables wind displacement.
     pub wind_strength: f32,
+    /// Local breeze angular speed and spatial frequency.
     pub wind_speed: f32,
     pub wind_gust_scale: f32,
     pub seed: u32,
@@ -81,6 +91,7 @@ impl FoliageField3d {
             tip_color: Color::rgb(0.15, 0.38, 0.062),
             dry_tip_color: Color::rgb(0.47, 0.40, 0.115),
             subsurface_color: Color::rgb(0.34, 0.45, 0.085),
+            use_world_wind: true,
             wind_direction: Vec2::new(0.85, 0.52).normalize(),
             wind_strength: 0.30,
             wind_speed: 1.8,
@@ -110,6 +121,7 @@ impl PartialEq for FoliageField3d {
             && self.tip_color == other.tip_color
             && self.dry_tip_color == other.dry_tip_color
             && self.subsurface_color == other.subsurface_color
+            && self.use_world_wind == other.use_world_wind
             && self.wind_direction == other.wind_direction
             && self.wind_strength == other.wind_strength
             && self.wind_speed == other.wind_speed
@@ -159,6 +171,99 @@ impl ExtractedField {
     }
 }
 
+const FOOTPRINT_LIFETIME: f64 = 2.2;
+
+struct Footprint {
+    row: GpuWorldInteractor3d,
+    last_contact: f64,
+}
+
+#[derive(Default)]
+struct FootprintTrail {
+    footprints: VecDeque<Footprint>,
+    rows: Vec<GpuWorldInteractor3d>,
+    last_sample: Option<(WorldId, f64)>,
+}
+
+impl FootprintTrail {
+    fn extract(&mut self, world: &World, time: f64) {
+        if self
+            .last_sample
+            .is_some_and(|(id, last)| id != world.id() || time < last)
+        {
+            self.footprints.clear();
+        }
+        self.last_sample = Some((world.id(), time));
+        while self
+            .footprints
+            .front()
+            .is_some_and(|footprint| time - footprint.last_contact >= FOOTPRINT_LIFETIME)
+        {
+            self.footprints.pop_front();
+        }
+
+        self.rows.clear();
+        let active = world
+            .get_resource::<WorldInteractorState3d>()
+            .map_or(&[][..], WorldInteractorState3d::rows);
+        if !active.is_empty() && self.rows.capacity() == 0 {
+            self.rows.reserve_exact(MAX_WORLD_INTERACTORS);
+            self.footprints.reserve_exact(MAX_WORLD_INTERACTORS);
+        }
+        for &row in active.iter().filter(|row| row.velocity_strength[3] > 0.0) {
+            self.rows.push(row);
+            self.stamp(row, time);
+        }
+        let remaining = MAX_WORLD_INTERACTORS - self.rows.len();
+        self.rows.extend(
+            self.footprints
+                .iter()
+                .rev()
+                .filter(|footprint| footprint.last_contact < time)
+                .take(remaining)
+                .map(|footprint| {
+                    let age = (time - footprint.last_contact) as f32;
+                    let mut row = footprint.row;
+                    let end = (-2.2 * FOOTPRINT_LIFETIME as f32).exp();
+                    row.velocity_strength[3] *= ((-2.2 * age).exp() - end) / (1.0 - end);
+                    row
+                }),
+        );
+    }
+
+    fn stamp(&mut self, row: GpuWorldInteractor3d, time: f64) {
+        let center = Vec4::from_array(row.position_radius).truncate();
+        let spacing = (0.45 * (row.position_radius[3] + row.params[0])).clamp(0.12, 1.0);
+        let nearby = self.footprints.iter().rposition(|footprint| {
+            let previous = footprint.row;
+            let old_center = Vec4::from_array(previous.position_radius).truncate();
+            let axis = Vec4::from_array(row.axis_half_height);
+            let old_axis = Vec4::from_array(previous.axis_half_height);
+            center.distance_squared(old_center) <= spacing * spacing
+                && (axis.w - old_axis.w).abs() <= spacing
+                && (axis.w + old_axis.w < spacing
+                    || axis.truncate().dot(old_axis.truncate()).abs() > 0.85)
+        });
+        let footprint = if let Some(mut footprint) = nearby.and_then(|i| self.footprints.remove(i))
+        {
+            let anchor = footprint.row.position_radius;
+            footprint.row = row;
+            footprint.row.position_radius[..3].copy_from_slice(&anchor[..3]);
+            footprint.last_contact = time;
+            footprint
+        } else {
+            if self.footprints.len() == MAX_WORLD_INTERACTORS {
+                self.footprints.pop_front();
+            }
+            Footprint {
+                row,
+                last_contact: time,
+            }
+        };
+        self.footprints.push_back(footprint);
+    }
+}
+
 /// Computes and draws visible grass in the stock 3D opaque pass.
 #[derive(Default)]
 pub struct FoliageFeature3d {
@@ -168,6 +273,8 @@ pub struct FoliageFeature3d {
     pending: Vec<usize>,
     view_layers: HashMap<RenderViewId, RenderLayers>,
     elapsed: f64,
+    footprints: FootprintTrail,
+    upload_interactors: bool,
     stamp: Option<RenderPresentationStamp>,
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
@@ -197,7 +304,7 @@ impl RenderFeature3d for FoliageFeature3d {
             .map_or(0.0, |time| time.elapsed_seconds());
         self.fields.clear();
         if let Some(state) = &mut self.gpu {
-            state.prune_heightfields();
+            state.prune_bindings();
         }
         self.view_layers.clear();
         self.view_layers.extend(
@@ -252,6 +359,10 @@ impl RenderFeature3d for FoliageFeature3d {
                     })
                 },
             ));
+        }
+        if !self.fields.is_empty() {
+            self.footprints.extract(world, self.elapsed);
+            self.upload_interactors = true;
         }
     }
 
@@ -373,6 +484,7 @@ impl RenderFeature3d for FoliageFeature3d {
         self.pipeline = None;
         self.gpu = None;
         self.lighting = None;
+        self.upload_interactors = true;
     }
 }
 
@@ -420,6 +532,7 @@ impl FoliageFeature3d {
                 view,
                 self.elapsed,
                 device_capacity,
+                self.footprints.rows.len() as u32,
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
@@ -435,7 +548,10 @@ impl FoliageFeature3d {
         )?;
         let state = self
             .gpu
-            .get_or_insert_with(|| FoliageGpu::new(gpu.device()));
+            .get_or_insert_with(|| FoliageGpu::new(gpu.gpu_context()));
+        if std::mem::take(&mut self.upload_interactors) {
+            state.upload_interactors(gpu, &self.footprints.rows)?;
+        }
         for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
             let field = &self.fields[index];
             let splats = &field.surface.component.heightfield;
@@ -471,6 +587,7 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
+        state.prepare_motion(gpu.device(), &view.wind);
         self.pipeline = Some(state.pipeline(gpu.device(), view, color, shadow));
         if color {
             self.lighting = Some(state.lighting.prepare(gpu, view)?);
