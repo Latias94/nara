@@ -48,7 +48,7 @@ pub use collider::{
 pub use dynamics::{
     Ccd3d, ColliderMass3d, Damping3d, Dominance3d, ExternalForce3d, ExternalForceAtPoint3d,
     ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d,
-    Sleeping3d, Velocity3d,
+    Sleeping3d, StepForce3d, Velocity3d,
 };
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
 pub use motor::{CharacterMotor3d, CharacterState3d};

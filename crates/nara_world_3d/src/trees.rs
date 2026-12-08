@@ -7,7 +7,8 @@ use std::sync::Arc;
 use nara_asset::{
     AssetError, AssetProductRef, AssetServer, Assets,
     model::{
-        Material3dAsset, Material3dAssetError, Material3dDescriptor, MeshAsset, MeshAssetError,
+        GlbExportError, GlbExportMaterial, GlbExportMesh, Material3dAsset, Material3dAssetError,
+        Material3dDescriptor, MeshAsset, MeshAssetError, export_scene_to_glb,
     },
 };
 use nara_core::{AssetId, Color, Vec4};
@@ -224,6 +225,22 @@ pub struct GeneratedTreeLods {
 }
 
 impl GeneratedTreeLods {
+    /// Exports the highest-detail bark and canopy with their runtime PBR factors.
+    pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
+        export_scene_to_glb(&[
+            tree_glb_mesh("Bark", &self.bark[0], &self.bark_material),
+            tree_glb_mesh("Canopy", &self.canopy[0], &self.canopy_material),
+        ])
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn export_glb_to_path(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), GlbExportError> {
+        nara_asset::model::write_glb_file(path, &self.export_glb()?)
+    }
+
     /// Prepares the six mesh products for use with the stock renderer's authored LOD groups.
     /// Call this with the game's `AssetServer` and `Assets<MeshAsset>` before spawning the groups.
     pub fn register_lod_meshes(
@@ -283,9 +300,33 @@ impl GeneratedTreeLods {
     }
 }
 
-pub struct ProceduralTree3d;
+pub struct ProceduralTree3d {
+    lods: GeneratedTreeLods,
+}
 
 impl ProceduralTree3d {
+    pub fn new(params: &TreeParams) -> Result<Self, TreeGenerationError> {
+        Ok(Self {
+            lods: Self::generate(params)?,
+        })
+    }
+
+    pub fn lods(&self) -> &GeneratedTreeLods {
+        &self.lods
+    }
+
+    pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
+        self.lods.export_glb()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn export_glb_to_path(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), GlbExportError> {
+        self.lods.export_glb_to_path(path)
+    }
+
     pub fn generate(params: &TreeParams) -> Result<GeneratedTreeLods, TreeGenerationError> {
         params.validate()?;
         let leaf = color_vec(params.leaf_color);
@@ -334,4 +375,89 @@ fn tree_material(color: Color, roughness: f32) -> Result<StandardMaterial, Mater
             ..Default::default()
         },
     )?)))
+}
+
+fn tree_glb_mesh<'a>(
+    name: &'a str,
+    mesh: &'a MeshAsset,
+    material: &StandardMaterial,
+) -> GlbExportMesh<'a> {
+    let descriptor = material.0.descriptor();
+    GlbExportMesh {
+        name,
+        mesh,
+        material: GlbExportMaterial {
+            name,
+            base_color: descriptor.base_color,
+            roughness: descriptor.roughness,
+            metallic: descriptor.metallic,
+            double_sided: descriptor.double_sided,
+            alpha_mode: descriptor.alpha_mode,
+            base_color_texture: None,
+        },
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn tree_glb_round_trips_through_baozi() {
+    use nara_asset::{AssetMeta, AssetSourcePath, ImportContext, model::ModelAsset};
+
+    let tree = ProceduralTree3d::new(&TreeParams::from_preset(TreePreset::Sakura, 23)).unwrap();
+    let bytes = tree.export_glb().unwrap();
+    let path = AssetSourcePath::new("assets/tree.glb").unwrap();
+    let meta = AssetMeta::from_ron(
+        r#"(id: "036d94a6-5967-11ed-aebe-0242ac120002", importer: "nara.baozi", settings: ())"#,
+    )
+    .unwrap();
+    let ctx = ImportContext::new(&meta, "test").with_source_path(&path);
+    let bundle = nara_import_baozi::import_with_report(&bytes, &ctx)
+        .unwrap()
+        .bundle;
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    let lods = tree.lods();
+    assert_eq!(
+        model
+            .nodes()
+            .iter()
+            .map(|node| node.primitives.len())
+            .sum::<usize>(),
+        2
+    );
+    for (name, mesh, material) in [
+        ("Bark", &lods.bark[0], &lods.bark_material),
+        ("Canopy", &lods.canopy[0], &lods.canopy_material),
+    ] {
+        let node = model.nodes().iter().find(|node| node.name == name).unwrap();
+        let primitive = &node.primitives[0];
+        let imported = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
+        assert_eq!(imported.positions(), mesh.positions(), "{name}");
+        assert!(
+            imported.indices().iter().eq(mesh.indices().iter()),
+            "{name}"
+        );
+        assert_eq!(
+            imported.attributes().tex_coords_0,
+            mesh.attributes().tex_coords_0,
+            "{name}"
+        );
+        assert_eq!(
+            imported.attributes().colors,
+            mesh.attributes().colors,
+            "{name}"
+        );
+        let actual = imported.attributes().normals.as_ref().unwrap();
+        let expected = mesh.attributes().normals.as_ref().unwrap();
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff_eq(*b, 1e-6)),
+            "{name}"
+        );
+        let decoded =
+            Material3dAsset::from_cooked(&bundle.get(primitive.material.unwrap()).unwrap().bytes)
+                .unwrap();
+        assert_eq!(decoded.descriptor(), material.0.descriptor(), "{name}");
+    }
 }

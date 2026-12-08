@@ -8,12 +8,17 @@ use nara_scene::spatial::{GlobalTransform3d, SpatialSet, Transform3d};
 
 mod curve;
 mod decal;
+mod gpu_particles;
 mod particle;
 mod scene;
 mod trail;
 
 pub use curve::{LifetimeCurve, LifetimeCurveError};
 pub use decal::{Decal3d, DecalCoverage3d, DecalMaterial3d, NotDecalReceiver};
+pub(crate) use gpu_particles::GpuParticleSpawnClock;
+pub use gpu_particles::{
+    GpuParticleEmitter3d, GpuParticleSpawnShape3d, MAX_GPU_PARTICLES_PER_EMITTER,
+};
 pub use particle::{
     EmissionShape3d, MAX_PARTICLES_PER_EMITTER, ParticleEmitter3d, ParticleSettings3d,
     ParticleShape3d,
@@ -85,7 +90,7 @@ pub struct VfxSimulationSet;
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::PostUpdate,
-        (advance_particles, record_trails)
+        (advance_particles, record_trails, gpu_particles::advance)
             .after(SpatialSet::PostUpdate)
             .in_set(VfxSimulationSet),
     )?;
@@ -109,7 +114,7 @@ fn record_trails(time: Res<VirtualTime>, mut trails: Query<(&GlobalTransform3d, 
     }
 }
 
-fn nonnegative(value: f32) -> f32 {
+pub(crate) fn nonnegative(value: f32) -> f32 {
     if value.is_finite() {
         value.max(0.0)
     } else {
@@ -117,7 +122,7 @@ fn nonnegative(value: f32) -> f32 {
     }
 }
 
-fn visible_color(color: Color) -> [f32; 4] {
+pub(crate) fn visible_color(color: Color) -> [f32; 4] {
     [
         nonnegative(color.r),
         nonnegative(color.g),

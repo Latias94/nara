@@ -1,0 +1,433 @@
+use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
+use nara_core::{Vec2, Vec3};
+use nara_ecs::{
+    Component, Entity, bevy_ecs,
+    prelude::{Commands, IntoScheduleConfigs, Query, Res},
+};
+use nara_physics3d::{MassProperties3d, Physics3dSet, RigidBody3d, StepForce3d, Velocity3d};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d, propagate_spatial_3d};
+
+use crate::{Water3d, WaterSurfaceSample};
+
+/// Samples water under a dynamic hull and applies hydrostatic buoyancy and drag through
+/// [`StepForce3d`] so Rapier integrates buoyancy alongside gravity and user [`ExternalForce3d`](nara_physics3d::ExternalForce3d)
+/// in the same substep accumulator, then clears the fluid contribution after the step.
+#[derive(Clone, Debug, Component)]
+#[require(Transform3d, Velocity3d)]
+pub struct WaterFloater3d {
+    pub sample_points: Vec<Vec3>,
+    /// Total buoyancy at the maximum draft, per unit fluid density.
+    pub buoyancy_force: f32,
+    /// Fluid density multiplier (1.0 for fresh water).
+    pub fluid_density: f32,
+    /// Point drag coefficient. It scales a combination of linear and quadratic drag.
+    pub linear_drag: f32,
+    pub angular_drag: f32,
+    pub max_submersion_depth: f32,
+    pub enabled: bool,
+}
+
+impl Default for WaterFloater3d {
+    fn default() -> Self {
+        Self {
+            sample_points: vec![Vec3::ZERO],
+            buoyancy_force: 30.0,
+            fluid_density: 1.0,
+            linear_drag: 5.0,
+            angular_drag: 2.0,
+            max_submersion_depth: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+impl WaterFloater3d {
+    /// Four probes on a rectangle at local Y = `draft_offset_y`.
+    pub fn hull_box(half_extents: Vec3, draft_offset_y: f32) -> Self {
+        Self {
+            sample_points: [-1.0, 1.0]
+                .into_iter()
+                .flat_map(|x| {
+                    [-1.0, 1.0].into_iter().map(move |z| {
+                        Vec3::new(x * half_extents.x, draft_offset_y, z * half_extents.z)
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    nara_scene::spatial::register_spatial_3d(app.world_mut()?);
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (propagate_spatial_3d, apply_water_forces)
+            .chain()
+            .in_set(FixedUpdateSet::Simulate)
+            .before(Physics3dSet::Step),
+    )?;
+    Ok(())
+}
+
+#[derive(nara_ecs::bevy_ecs::query::QueryData)]
+#[query_data(mutable)]
+struct FloaterBody {
+    entity: Entity,
+    floater: &'static WaterFloater3d,
+    transform: &'static GlobalTransform3d,
+    body: &'static RigidBody3d,
+    velocity: &'static Velocity3d,
+    mass: Option<&'static MassProperties3d>,
+    step_force: Option<&'static mut StepForce3d>,
+}
+
+fn apply_water_forces(
+    mut commands: Commands,
+    time: Res<FixedTime>,
+    waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
+    mut hulls: Query<FloaterBody>,
+) {
+    let seconds = time.elapsed().as_secs_f64();
+    for hull in &mut hulls {
+        let floater = hull.floater;
+        let mut force = Vec3::ZERO;
+        let mut torque = Vec3::ZERO;
+
+        if floater.enabled
+            && !floater.sample_points.is_empty()
+            && *hull.body == RigidBody3d::Dynamic
+        {
+            let density = positive(floater.fluid_density);
+            let depth = positive(floater.max_submersion_depth);
+            if density > 0.0 && depth > 0.0 {
+                let transform = hull.transform.affine();
+                let center = hull.mass.and_then(|mass| mass.center_of_mass).map_or_else(
+                    || hull.transform.translation(),
+                    |center| transform.transform_point3(center),
+                );
+                let weight = density / floater.sample_points.len() as f32;
+                for &local in &floater.sample_points {
+                    let point = transform.transform_point3(local);
+                    let Some(surface) = highest_surface(&waters, point, seconds) else {
+                        continue;
+                    };
+                    let submerged = (surface.height - point.y).clamp(0.0, depth);
+                    if submerged <= 0.0 {
+                        continue;
+                    }
+                    let immersed = (submerged / depth) * weight;
+                    // Apply hydrostatic buoyancy at the submerged column midpoint along +Y
+                    // (projected onto the probe column) for physically stable righting torque.
+                    let buoyancy_point = point + Vec3::Y * (0.5 * submerged);
+                    let arm = buoyancy_point - center;
+                    let relative =
+                        hull.velocity.linear + hull.velocity.angular.cross(arm) - surface.velocity;
+                    let drag =
+                        relative * (positive(floater.linear_drag) * (1.0 + relative.length()));
+                    let load = (Vec3::Y * positive(floater.buoyancy_force) - drag) * immersed;
+                    force += load;
+                    torque += arm.cross(load)
+                        - hull.velocity.angular * (positive(floater.angular_drag) * immersed);
+                }
+            }
+        }
+
+        if !force.is_finite()
+            || !torque.is_finite()
+            || (force == Vec3::ZERO && torque == Vec3::ZERO)
+        {
+            continue;
+        }
+        if let Some(mut step_force) = hull.step_force {
+            step_force.force += force;
+            step_force.torque += torque;
+        } else {
+            commands
+                .entity(hull.entity)
+                .insert(StepForce3d { force, torque });
+        }
+    }
+}
+
+fn highest_surface(
+    waters: &Query<(Entity, &Water3d, &GlobalTransform3d)>,
+    point: Vec3,
+    time: f64,
+) -> Option<WaterSurfaceSample> {
+    if !point.is_finite() {
+        return None;
+    }
+    waters
+        .iter()
+        .filter_map(|(entity, water, transform)| {
+            if !water.size.is_finite() || water.size.min_element() <= 0.0 {
+                return None;
+            }
+            let (xz, sample) =
+                water.evaluate_surface(transform.affine(), Vec2::new(point.x, point.z), time)?;
+            xz.abs()
+                .cmple(water.size * 0.5)
+                .all()
+                .then_some((entity, sample))
+        })
+        .max_by(|(a, first), (b, second)| first.height.total_cmp(&second.height).then(b.cmp(a)))
+        .map(|(_, surface)| surface)
+}
+
+fn positive(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_core::Quat;
+    use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsWorld3d};
+
+    use super::*;
+
+    fn run_hull(
+        water: Water3d,
+        start: Vec3,
+        drift: Vec3,
+        steps: usize,
+    ) -> (Vec3, Quat, Velocity3d) {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        install(&mut app).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(water);
+        let hull = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(0.6, 0.1, 0.6),
+                },
+                MassProperties3d::mass(1.0),
+                Transform3d::from_translation(start),
+                Velocity3d {
+                    linear: drift,
+                    angular: Vec3::ZERO,
+                },
+                WaterFloater3d {
+                    linear_drag: 12.0,
+                    angular_drag: 2.0,
+                    ..WaterFloater3d::hull_box(Vec3::splat(0.55), -0.1)
+                },
+            ))
+            .id();
+        for _ in 0..steps {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let world = app.world();
+        let pose = world.resource::<PhysicsWorld3d>().body_pose(hull).unwrap();
+        (
+            pose.translation,
+            pose.rotation,
+            *world.get::<Velocity3d>(hull).unwrap(),
+        )
+    }
+
+    #[test]
+    fn dropped_hull_reaches_its_equilibrium_draft() {
+        let (position, _, velocity) = run_hull(
+            Water3d {
+                wave_amplitude: 0.0,
+                ..Default::default()
+            },
+            Vec3::Y * 2.0,
+            Vec3::ZERO,
+            420,
+        );
+        let equilibrium = 0.1 - 9.81 / WaterFloater3d::default().buoyancy_force;
+        assert!((position.y - equilibrium).abs() < 0.01, "{position:?}");
+        assert!(velocity.linear.length() < 0.01, "{velocity:?}");
+    }
+
+    #[test]
+    fn probes_pitch_and_roll_toward_the_wave_normal() {
+        let water = Water3d {
+            wave_speed: 0.0,
+            wave_amplitude: 0.3,
+            ..Default::default()
+        };
+        let (position, rotation, _) = run_hull(water, Vec3::Y, Vec3::ZERO, 420);
+        let expected = water
+            .sample_surface(Vec2::new(position.x, position.z), 0.0)
+            .normal;
+        let head = rotation * Vec3::Y;
+        assert!(
+            expected.x.abs() > 0.05 && expected.z.abs() > 0.05,
+            "{expected:?}"
+        );
+        assert!(
+            head.x * expected.x > 0.0 && head.z * expected.z > 0.0,
+            "{head:?} vs {expected:?}"
+        );
+        assert!(head.dot(expected) > 0.998, "{head:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn water_drag_damps_horizontal_drift() {
+        let (position, _, velocity) = run_hull(
+            Water3d {
+                wave_amplitude: 0.0,
+                ..Default::default()
+            },
+            -Vec3::Y * 0.2,
+            Vec3::X * 3.0,
+            180,
+        );
+        assert!((0.05..1.0).contains(&position.x), "{position:?}");
+        assert!(velocity.linear.x.abs() < 0.025, "{velocity:?}");
+    }
+
+    #[test]
+    fn user_external_force_replacement_and_removal_preserve_buoyancy() {
+        use nara_physics3d::ExternalForce3d;
+
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        install(&mut app).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(Water3d {
+            wave_amplitude: 0.0,
+            ..Default::default()
+        });
+        let hull = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(0.6, 0.1, 0.6),
+                },
+                MassProperties3d::mass(1.0),
+                Transform3d::from_translation(Vec3::new(0.0, -0.2, 0.0)),
+                ExternalForce3d {
+                    force: Vec3::new(4.0, 0.0, 0.0),
+                    torque: Vec3::ZERO,
+                },
+                WaterFloater3d {
+                    linear_drag: 12.0,
+                    angular_drag: 2.0,
+                    ..WaterFloater3d::hull_box(Vec3::splat(0.55), -0.1)
+                },
+            ))
+            .id();
+
+        for _ in 0..30 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        // User ExternalForce3d must remain completely untouched by buoyancy.
+        assert_eq!(
+            app.world().get::<ExternalForce3d>(hull).unwrap().force,
+            Vec3::new(4.0, 0.0, 0.0)
+        );
+        // Replace user ExternalForce3d, disable floater, and verify user force is not corrupted.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(hull)
+            .insert(ExternalForce3d {
+                force: Vec3::new(-2.0, 0.0, 0.0),
+                torque: Vec3::ZERO,
+            });
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WaterFloater3d>(hull)
+            .unwrap()
+            .enabled = false;
+        for _ in 0..20 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        assert_eq!(
+            app.world().get::<ExternalForce3d>(hull).unwrap().force,
+            Vec3::new(-2.0, 0.0, 0.0)
+        );
+        let vx_after_disable = app.world().get::<Velocity3d>(hull).unwrap().linear.x;
+        let vy_after_disable = app.world().get::<Velocity3d>(hull).unwrap().linear.y;
+        assert!(
+            vy_after_disable < -1.0,
+            "disabled floater must sink: {vy_after_disable}"
+        );
+
+        // Remove ExternalForce3d and re-enable buoyancy; hull must float back to equilibrium.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(hull)
+            .remove::<ExternalForce3d>();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WaterFloater3d>(hull)
+            .unwrap()
+            .enabled = true;
+        for _ in 0..300 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let pose = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(hull)
+            .unwrap();
+        let equilibrium = 0.1 - 9.81 / WaterFloater3d::default().buoyancy_force;
+        assert!(
+            (pose.translation.y - equilibrium).abs() < 0.02,
+            "re-enabled buoyancy should recover equilibrium (vx_before={vx_after_disable}): {pose:?}"
+        );
+    }
+
+    #[test]
+    fn removing_floater_immediately_stops_water_force() {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        install(&mut app).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn(Water3d {
+            wave_amplitude: 0.0,
+            ..Default::default()
+        });
+        let hull = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(0.6, 0.1, 0.6),
+                },
+                MassProperties3d::mass(1.0),
+                Transform3d::from_translation(Vec3::new(0.0, -0.25, 0.0)),
+                WaterFloater3d::hull_box(Vec3::splat(0.55), -0.1),
+            ))
+            .id();
+
+        for _ in 0..120 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let settled_y = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(hull)
+            .unwrap()
+            .translation
+            .y;
+        app.world_mut()
+            .unwrap()
+            .entity_mut(hull)
+            .remove::<WaterFloater3d>();
+        for _ in 0..30 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let after_y = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(hull)
+            .unwrap()
+            .translation
+            .y;
+        let vel = *app.world().get::<Velocity3d>(hull).unwrap();
+        assert!(
+            after_y < settled_y - 0.8 && vel.linear.y < -3.0,
+            "removing WaterFloater3d must stop buoyancy immediately: settled={settled_y}, after={after_y}, vel={vel:?}"
+        );
+    }
+}

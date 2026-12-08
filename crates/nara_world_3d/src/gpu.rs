@@ -136,6 +136,37 @@ pub(crate) fn virtual_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
         .map_or(0.0, |time| time.elapsed_seconds())
 }
 
+/// Returns the fixed-step interpolated clock so rendered water waves remain phase-locked with
+/// fixed-step buoyancy even when `DiscardExcess` drops catch-up steps during frame hitches.
+/// Falls back to virtual time only when the fixed clock has not been driven (headless render tests).
+pub(crate) fn water_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
+    water_elapsed_from_time(world, frame.captured_time())
+}
+
+pub(crate) fn water_elapsed_from_time(
+    world: &World,
+    captured: Option<nara_render_core::CapturedRenderTime>,
+) -> f64 {
+    if let Some(render) = captured
+        .map(|time| time.render())
+        .or_else(|| world.get_resource::<nara_app::RenderTime>().copied())
+    {
+        let fixed = render.fixed().elapsed();
+        let remainder = render.remainder();
+        if !fixed.is_zero() || !remainder.is_zero() {
+            return fixed.as_secs_f64() + remainder.as_secs_f64();
+        }
+    } else if let Some(fixed) = world.get_resource::<nara_app::FixedTime>()
+        && !fixed.elapsed().is_zero()
+    {
+        return fixed.elapsed().as_secs_f64();
+    }
+    captured
+        .map(|time| time.virtual_time())
+        .or_else(|| world.get_resource::<VirtualTime>().copied())
+        .map_or(0.0, |time| time.elapsed_seconds())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct ViewUniform {

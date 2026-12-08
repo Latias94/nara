@@ -23,7 +23,7 @@ use rapier3d::prelude::{
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, ExternalImpulse3d,
     ExternalImpulseAtPoint3d, MassProperties3d, PhysicsError, PhysicsMaterial3d, PhysicsPose3d,
-    RigidBody3d, Sensor3d, Sleeping3d, Teleport3d, Velocity3d,
+    RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
     collider::{collider_from_mesh, validate_shape_pose},
     dynamics::{ConsumedImpulses, DynamicsInput},
     joint::{JointInputs, JointState},
@@ -686,6 +686,9 @@ pub(super) fn step_physics(
                     commands
                         .entity(entity)
                         .insert(ExternalImpulseAtPoint3d::default());
+                }
+                if consumed.step_force {
+                    commands.entity(entity).insert(StepForce3d::default());
                 }
             }
             Err(error) => {
