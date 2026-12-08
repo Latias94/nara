@@ -18,9 +18,16 @@ fn sample_lightmap(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec3f {
     let scale = draw.lightmap_uv_rect.xy;
     let offset = draw.lightmap_uv_rect.zw;
     let uv = select(uv0, uv1, (flags & USE_UV1) != 0u) * scale + offset;
-    // Keep bilinear taps in the chart. Subtexel charts sample their center.
-    let inset = min(0.5 / vec2f(textureDimensions(lightmap_array, 0)), 0.5 * scale);
-    let clamped = clamp(uv, offset + inset, offset + (scale - inset));
+    // Clamp to the first and last texel centers strictly inside the chart so bilinear
+    // taps never bleed across fractional texel boundaries; subtexel charts snap to center.
+    let dims = vec2f(textureDimensions(lightmap_array, 0));
+    let lo_px = ceil(offset * dims - 0.5);
+    let hi_px = floor((offset + scale) * dims - 0.5);
+    let center_px = clamp(floor((offset + 0.5 * scale) * dims), vec2f(0.0), dims - 1.0);
+    let valid = lo_px <= hi_px;
+    let min_uv = select((center_px + 0.5) / dims, (lo_px + 0.5) / dims, valid);
+    let max_uv = select((center_px + 0.5) / dims, (hi_px + 0.5) / dims, valid);
+    let clamped = clamp(uv, min_uv, max_uv);
     return textureSampleLevel(lightmap_array, ibl_sampler, clamped, i32(draw.lightmap_meta.x), 0.0).rgb
         * bitcast<f32>(draw.lightmap_meta.z);
 }

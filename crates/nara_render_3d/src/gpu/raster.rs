@@ -268,7 +268,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
         ibl: &IblBindings,
-        probes: &wgpu::Buffer,
+        probes: &super::reflections::ProbeBinding,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = lit && !record.data.cascades(record.view.id).is_empty();

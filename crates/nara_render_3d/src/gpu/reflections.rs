@@ -117,11 +117,27 @@ pub(super) struct ProbeBufferLayout {
     first_word: [u32; 4],
 }
 
+#[derive(Clone)]
+pub(super) struct ProbeBinding {
+    buffer: wgpu::Buffer,
+    size: u64,
+}
+
+impl ProbeBinding {
+    pub(super) fn resource(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(self.size),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProbeBuffer {
     bytes: Vec<u8>,
-    empty: Option<wgpu::Buffer>,
-    target: Option<wgpu::Buffer>,
+    empty: Option<ProbeBinding>,
+    target: Option<ProbeBinding>,
 }
 
 impl ProbeBuffer {
@@ -134,13 +150,13 @@ impl ProbeBuffer {
         context: &mut RenderPassContext<'_>,
         cache: &mut IblCache,
         scene: &Scene,
-    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+    ) -> Result<ProbeBinding, WgpuRenderError> {
         const LABEL: &str = "nara_3d_probes";
         const HEADER_SIZE: usize = size_of::<ProbeHeader>();
         const REFLECTION_STRIDE: usize = size_of::<ReflectionProbeData>();
         const WORD_SIZE: usize = size_of::<[u32; 4]>();
-        if let Some(buffer) = &self.target {
-            return Ok(buffer.clone());
+        if let Some(binding) = &self.target {
+            return Ok(binding.clone());
         }
         let environments = scene.environments(context.device);
         if environments.sources.is_empty() && scene.irradiance_probes.is_empty() {
@@ -148,12 +164,16 @@ impl ProbeBuffer {
             return Ok(self
                 .empty
                 .get_or_insert_with(|| {
-                    context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(LABEL),
-                        size: size_of::<ProbeBufferLayout>() as u64,
-                        usage: wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
-                    })
+                    let size = size_of::<ProbeBufferLayout>() as u64;
+                    ProbeBinding {
+                        buffer: context.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(LABEL),
+                            size,
+                            usage: wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        }),
+                        size,
+                    }
                 })
                 .clone());
         }
@@ -168,11 +188,9 @@ impl ProbeBuffer {
             .filter(|&size| size <= limit.saturating_sub(HEADER_SIZE))
             .ok_or(WgpuRenderError::Capacity("3D reflection probes"))?;
         let irradiance_start = HEADER_SIZE + reflection_bytes;
-        let irradiance_count = scene
-            .irradiance_probes
-            .len()
-            .min((limit - irradiance_start) / IrradianceProbe::STRIDE);
-        let irradiance = &scene.irradiance_probes[..irradiance_count];
+        let max_irradiance = (limit - irradiance_start) / IrradianceProbe::STRIDE;
+        let selected_indices = select_irradiance_probes(&scene.irradiance_probes, max_irradiance);
+        let irradiance_count = selected_indices.len();
         let size = (irradiance_start + irradiance_count * IrradianceProbe::STRIDE)
             .max(size_of::<ProbeBufferLayout>());
         if size > limit {
@@ -189,9 +207,9 @@ impl ProbeBuffer {
             reflection_count: probes.len() as u32,
             irradiance_offset: (reflection_bytes / WORD_SIZE) as u32,
             irradiance_count: irradiance_count as u32,
-            irradiance_views: irradiance
-                .iter()
-                .fold(0, |mask, probe| mask | probe.views()),
+            irradiance_views: selected_indices.iter().fold(0, |mask, &index| {
+                mask | scene.irradiance_probes[index].views()
+            }),
             camera_slots: [0; MAX_VIEWS_PER_TARGET],
         };
         for (&id, slot) in scene.view_order.iter().zip(&mut header.camera_slots) {
@@ -209,14 +227,56 @@ impl ProbeBuffer {
             self.bytes
                 .extend_from_slice(bytemuck::bytes_of(&probe.data(slot)));
         }
-        for probe in irradiance {
-            self.bytes.extend_from_slice(probe.bytes());
+        for &index in &selected_indices {
+            self.bytes
+                .extend_from_slice(scene.irradiance_probes[index].bytes());
         }
         self.bytes.resize(size, 0);
         let buffer = context.upload_buffer(LABEL, wgpu::BufferUsages::STORAGE, &self.bytes)?;
-        self.target = Some(buffer.clone());
-        Ok(buffer)
+        let binding = ProbeBinding {
+            buffer,
+            size: size as u64,
+        };
+        self.target = Some(binding.clone());
+        Ok(binding)
     }
+}
+
+/// Preserves priority ordering while preventing one view's many probes from starving another
+/// lit view on the same target when storage buffer capacity truncates the list.
+fn select_irradiance_probes(probes: &[IrradianceProbe], max_count: usize) -> Vec<usize> {
+    if probes.len() <= max_count {
+        return (0..probes.len()).collect();
+    }
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::with_capacity(max_count);
+    let mut chosen = vec![false; probes.len()];
+    let mut covered_views = 0u32;
+    for (index, probe) in probes.iter().enumerate() {
+        let uncovered = probe.views() & !covered_views;
+        if uncovered != 0 {
+            selected.push(index);
+            chosen[index] = true;
+            covered_views |= probe.views();
+            if selected.len() == max_count {
+                break;
+            }
+        }
+    }
+    if selected.len() < max_count {
+        for (index, &picked) in chosen.iter().enumerate() {
+            if !picked {
+                selected.push(index);
+                if selected.len() == max_count {
+                    break;
+                }
+            }
+        }
+    }
+    selected.sort_unstable();
+    selected
 }
 
 fn baked_slot(cache: &mut IblCache, source: IblSource<'_>) -> Result<u32, WgpuRenderError> {

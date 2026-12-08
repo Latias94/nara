@@ -15,6 +15,12 @@ const HAS_LIGHTMAP: u32 = 1;
 const USE_UV1: u32 = 1 << 1;
 const REPLACES_DIFFUSE_IBL: u32 = 1 << 2;
 const LABEL: &str = "nara_3d_lightmap_array";
+// Cap the resident Rgba16Float lightmap array to 256 MiB (8 bytes per texel) so mixed-size
+// atlases cannot trigger multi-gigabyte allocations on ordinary GPUs.
+const MAX_LIGHTMAP_ARRAY_BYTES: u64 = 256 * 1024 * 1024;
+const BYTES_PER_TEXEL: u64 = 8;
+const IDLE_EVICT_FRAMES: u32 = 8;
+const SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 
 #[derive(Default)]
 pub(super) struct LightmapViews {
@@ -68,7 +74,7 @@ impl LightmapViews {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Page {
     generation: u64,
     layer: u32,
@@ -85,10 +91,12 @@ pub(super) struct LightmapCache {
     prepared: bool,
     resident: Option<LightmapArray>,
     fallback: Option<wgpu::TextureView>,
-    atlas_draws: HashMap<u64, usize>,
-    ordered: Vec<u64>,
+    page_draws: HashMap<Page, usize>,
+    ordered: Vec<Page>,
     layers: HashMap<Page, u32>,
     scratch: Vec<[u16; 4]>,
+    idle_frames: u32,
+    underused_frames: u32,
 }
 
 impl LightmapCache {
@@ -105,16 +113,22 @@ impl LightmapCache {
         if std::mem::replace(&mut self.prepared, true) {
             return;
         }
-        self.atlas_draws.clear();
+        self.page_draws.clear();
         self.ordered.clear();
         self.layers.clear();
         for (index, draw) in instances.draws.iter().enumerate() {
             if let Some(map) = &draw.lightmap
-                && let Entry::Vacant(slot) = self.atlas_draws.entry(map.atlas.generation())
                 && views.sees(draw)
             {
-                slot.insert(index);
-                self.ordered.push(map.atlas.generation());
+                let layer = map.layer.min(map.atlas.layer_count() - 1);
+                let page = Page {
+                    generation: map.atlas.generation(),
+                    layer,
+                };
+                if let Entry::Vacant(slot) = self.page_draws.entry(page) {
+                    slot.insert(index);
+                    self.ordered.push(page);
+                }
             }
         }
         let atlas_at = |draw: usize| {
@@ -127,39 +141,79 @@ impl LightmapCache {
         };
         let limits = context.device.limits();
         let mut size = array_size(1, 1, 0);
-        // Admit whole atlases in immutable generation order. A rejected atlas leaves its
-        // draws on the regular probe/sky path. Smaller atlases can still fill remaining slots.
+        // Admit only actually-referenced pages in deterministic (generation, layer) order while
+        // enforcing both hardware limits and the array byte budget.
         self.ordered.sort_unstable();
-        self.ordered.retain(|generation| {
-            let atlas = atlas_at(self.atlas_draws[generation]);
+        self.ordered.retain(|&page| {
+            let atlas = atlas_at(self.page_draws[&page]);
             let extent = atlas.extent();
+            let next_width = size.width.max(extent.width);
+            let next_height = size.height.max(extent.height);
+            let next_layers = size.depth_or_array_layers + 1;
+            let next_bytes = array_bytes(array_size(next_width, next_height, next_layers));
             if extent.width.max(extent.height) > limits.max_texture_dimension_2d
-                || atlas.layer_count()
-                    > limits.max_texture_array_layers - size.depth_or_array_layers
+                || next_layers > limits.max_texture_array_layers
+                || next_bytes.is_none_or(|bytes| bytes > MAX_LIGHTMAP_ARRAY_BYTES)
             {
-                self.atlas_draws.remove(generation);
+                self.page_draws.remove(&page);
                 return false;
             }
-            size.width = size.width.max(extent.width);
-            size.height = size.height.max(extent.height);
-            size.depth_or_array_layers += atlas.layer_count();
+            size.width = next_width;
+            size.height = next_height;
+            size.depth_or_array_layers = next_layers;
             true
         });
 
-        if size.depth_or_array_layers != 0 {
-            let replace = self.resident.as_ref().is_none_or(|array| {
+        if size.depth_or_array_layers == 0 {
+            self.underused_frames = 0;
+            self.idle_frames = self.idle_frames.saturating_add(1);
+            if self.idle_frames >= IDLE_EVICT_FRAMES {
+                self.resident = None;
+                self.scratch = Vec::new();
+            }
+        } else {
+            self.idle_frames = 0;
+            let needed_bytes = array_bytes(size).unwrap_or(u64::MAX);
+            let must_grow = self.resident.as_ref().is_none_or(|array| {
                 let current = array.texture.size();
                 size.width > current.width
                     || size.height > current.height
                     || size.depth_or_array_layers > current.depth_or_array_layers
             });
+            let should_shrink = if must_grow {
+                self.underused_frames = 0;
+                false
+            } else if let Some(array) = &self.resident {
+                let current_bytes = array_bytes(array.texture.size()).unwrap_or(0);
+                if needed_bytes.saturating_mul(4) <= current_bytes {
+                    self.underused_frames = self.underused_frames.saturating_add(1);
+                    self.underused_frames >= SHRINK_HYSTERESIS_FRAMES
+                } else {
+                    self.underused_frames = 0;
+                    false
+                }
+            } else {
+                false
+            };
+            let replace = must_grow || should_shrink;
             if replace {
+                self.underused_frames = 0;
                 let (texture, view) = create_array(context, size);
-                let mut pages = self
-                    .resident
-                    .take()
-                    .map_or_else(Vec::new, |array| array.pages);
-                pages.resize(size.depth_or_array_layers as usize, None);
+                let mut pages = if should_shrink {
+                    vec![None; size.depth_or_array_layers as usize]
+                } else {
+                    let mut prior = self
+                        .resident
+                        .take()
+                        .map_or_else(Vec::new, |array| array.pages);
+                    prior.resize(size.depth_or_array_layers as usize, None);
+                    prior
+                };
+                if should_shrink {
+                    self.scratch = Vec::new();
+                } else {
+                    pages.truncate(size.depth_or_array_layers as usize);
+                }
                 self.resident = Some(LightmapArray {
                     texture,
                     view,
@@ -169,7 +223,7 @@ impl LightmapCache {
             let array = self.resident.as_mut().expect("resident lightmap array");
             for (layer, slot) in array.pages.iter_mut().enumerate() {
                 if let Some(page) = *slot
-                    && self.atlas_draws.contains_key(&page.generation)
+                    && self.page_draws.contains_key(&page)
                 {
                     self.layers.insert(page, layer as u32);
                 } else {
@@ -181,29 +235,25 @@ impl LightmapCache {
                 .iter_mut()
                 .enumerate()
                 .filter(|(_, page)| page.is_none());
-            for &generation in &self.ordered {
-                let atlas = atlas_at(self.atlas_draws[&generation]);
-                for layer in 0..atlas.layer_count() {
-                    let page = Page { generation, layer };
-                    let (slice, upload) = match self.layers.entry(page) {
-                        Entry::Occupied(entry) => (*entry.get(), replace),
-                        Entry::Vacant(entry) => {
-                            let (index, slot) =
-                                free.next().expect("array capacity admits all pages");
-                            *slot = Some(page);
-                            (*entry.insert(index as u32), true)
-                        }
-                    };
-                    if upload {
-                        upload_page(
-                            context,
-                            &array.texture,
-                            atlas,
-                            layer,
-                            slice,
-                            &mut self.scratch,
-                        );
+            for &page in &self.ordered {
+                let atlas = atlas_at(self.page_draws[&page]);
+                let (slice, upload) = match self.layers.entry(page) {
+                    Entry::Occupied(entry) => (*entry.get(), replace),
+                    Entry::Vacant(entry) => {
+                        let (index, slot) = free.next().expect("array capacity admits all pages");
+                        *slot = Some(page);
+                        (*entry.insert(index as u32), true)
                     }
+                };
+                if upload {
+                    upload_page(
+                        context,
+                        &array.texture,
+                        atlas,
+                        page.layer,
+                        slice,
+                        &mut self.scratch,
+                    );
                 }
             }
         }
@@ -261,6 +311,13 @@ impl LightmapCache {
         self.fallback
             .get_or_insert_with(|| create_array(context, array_size(1, 1, 1)).1)
     }
+}
+
+fn array_bytes(size: wgpu::Extent3d) -> Option<u64> {
+    u64::from(size.width)
+        .checked_mul(u64::from(size.height))?
+        .checked_mul(u64::from(size.depth_or_array_layers))?
+        .checked_mul(BYTES_PER_TEXEL)
 }
 
 fn array_size(width: u32, height: u32, depth_or_array_layers: u32) -> wgpu::Extent3d {

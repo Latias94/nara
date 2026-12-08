@@ -19,7 +19,7 @@ use super::{
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
-    reflections::Probe,
+    reflections::{Probe, ProbeBinding},
     scene::Scene,
     shadows::{self, CASCADE_COUNT},
 };
@@ -417,7 +417,7 @@ impl FrameData {
             &IblBindings,
             &wgpu::TextureView,
             &wgpu::TextureView,
-            &wgpu::Buffer,
+            &ProbeBinding,
         ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
@@ -456,7 +456,7 @@ impl FrameData {
                 },
                 wgpu::BindGroupEntry {
                     binding: 16,
-                    resource: probes.as_entire_binding(),
+                    resource: probes.resource(),
                 },
             ],
         }))
@@ -469,7 +469,7 @@ impl FrameData {
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
         ibl: &IblBindings,
-        probes: &wgpu::Buffer,
+        probes: &ProbeBinding,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let main = self.view_bindings(id)?.main;
         let sky = images.view(context, sky)?;
@@ -497,7 +497,7 @@ impl FrameData {
                     ibl_sampler,
                     wgpu::BindGroupEntry {
                         binding: 16,
-                        resource: probes.as_entire_binding(),
+                        resource: probes.resource(),
                     },
                 ],
             }))
