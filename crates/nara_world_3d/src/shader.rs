@@ -70,6 +70,8 @@ mod tests {
                 builtin::CLOUDS_3D,
                 &[
                     (Compute, "raymarch"),
+                    (Compute, "resolve_history"),
+                    (Compute, "project_shadow"),
                     (Vertex, "vs_main"),
                     (Fragment, "fs_main"),
                 ][..],
@@ -79,6 +81,7 @@ mod tests {
                 builtin::GODRAYS_3D,
                 &[
                     (Compute, "raymarch"),
+                    (Compute, "resolve_history"),
                     (Vertex, "vs_main"),
                     (Fragment, "fs_main"),
                 ][..],

@@ -100,6 +100,33 @@ fn intermediate_moon_phase_uses_equatorial_right_ascension() {
 }
 
 #[test]
+fn sidereal_frame_tracks_solar_time_season_and_latitude() {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+
+    let mut cycle = DayNightCycle3d {
+        time_of_day_hours: 12.0,
+        day_of_year: 172.0 - 365.2422 * 0.25,
+        latitude_deg: -31.0,
+        ..Default::default()
+    };
+    let mut sky = AtmosphericSky3d::default();
+    cycle.apply_to_sky(&mut sky);
+    let equinox = sky.sidereal_angle_rad;
+    assert!(equinox.min(TAU - equinox) < 1e-6);
+    assert_eq!(sky.observer_latitude_rad, (-31.0_f32).to_radians());
+    cycle.time_of_day_hours = 18.0;
+    cycle.apply_to_sky(&mut sky);
+    assert!((sky.sidereal_angle_rad - FRAC_PI_2).abs() < 1e-6);
+
+    cycle.time_of_day_hours = 12.0;
+    cycle.day_of_year = 172.0;
+    cycle.latitude_deg = 120.0;
+    cycle.apply_to_sky(&mut sky);
+    assert_eq!(sky.observer_latitude_rad, FRAC_PI_2);
+    assert!((sky.sidereal_angle_rad - FRAC_PI_2).abs() < 1e-6);
+}
+
+#[test]
 fn nonfinite_orbital_and_atmospheric_inputs_have_finite_fallbacks() {
     let cycle = DayNightCycle3d {
         time_of_day_hours: f32::NAN,
@@ -511,6 +538,7 @@ fn twilight_visibility_preserves_authored_star_brightness() {
 #[cfg(not(target_family = "wasm"))]
 mod gpu_tests {
     use std::{
+        f32::consts::FRAC_PI_2,
         future::Future,
         pin::pin,
         sync::{Arc, Mutex, mpsc},
@@ -518,6 +546,7 @@ mod gpu_tests {
     };
 
     use nara_asset::model::{Material3dAsset, Material3dDescriptor};
+    use nara_core::Vec2;
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Gpu3dPass, Mesh3d, MsaaSamples, ProceduralSky, Projection3d, RenderFeature3d,
@@ -779,6 +808,14 @@ mod gpu_tests {
         pixels[(SIDE / 2 * width + view * SIDE + SIDE / 2) as usize]
     }
 
+    fn capture(name: &str, pixels: &[[u8; 4]]) {
+        if let Some(directory) = std::env::var_os("NARA_ATMOSPHERE_TEST_CAPTURES") {
+            let path = std::path::Path::new(&directory).join(format!("{name}.png"));
+            nara_render_core::gpu::write_rgba8_png(path, SIDE, SIDE, bytemuck::cast_slice(pixels))
+                .unwrap();
+        }
+    }
+
     fn record_sky() -> (Gpu3dPass, Arc<Mutex<LightingProbe>>) {
         let probe = Arc::new(Mutex::new(LightingProbe::default()));
         let mut pass = Gpu3dPass::default();
@@ -933,6 +970,8 @@ mod gpu_tests {
             moon_intensity: 0.0,
             moon_angular_radius: 0.0001,
             star_intensity: 0.0,
+            milky_way_intensity: 0.0,
+            cirrus_coverage: 0.0,
             ..AtmosphericSky3d::midnight()
         };
         let mut cycle = DayNightCycle3d {
@@ -941,6 +980,7 @@ mod gpu_tests {
             ..Default::default()
         };
         cycle.apply_to_sky(&mut sky);
+        let sidereal_angle = sky.sidereal_angle_rad;
         let camera = world.spawn((Camera3d::default(), sky)).id();
         let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.7)];
         let target = RenderFrameTarget::Image(render.image);
@@ -965,6 +1005,7 @@ mod gpu_tests {
         for (time, expect_bake) in [(0.0, true), (18.65, true), (18.67, false)] {
             cycle.time_of_day_hours = time;
             cycle.apply_to_sky(&mut sky);
+            sky.sidereal_angle_rad = sidereal_angle;
             world.entity_mut(camera).insert(sky);
             let (output, report) = render.render(&world, &views).unwrap();
             assert_eq!(report.pass_ids(target).contains(&BAKE), expect_bake);
@@ -981,6 +1022,158 @@ mod gpu_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn sidereal_rotation_turns_the_starfield_about_the_celestial_pole() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        let mut world = World::new();
+        let mut sky = AtmosphericSky3d {
+            sun_direction: Vec3::NEG_Y,
+            moon_direction: Vec3::NEG_Y,
+            star_intensity: 2.0,
+            sidereal_angle_rad: 0.0,
+            observer_latitude_rad: FRAC_PI_2,
+            milky_way_intensity: 0.0,
+            cirrus_coverage: 0.0,
+            ibl_update_interval_frames: 1,
+            ..AtmosphericSky3d::midnight()
+        };
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.9)];
+        let (output, _) = render.render(&world, &views).unwrap();
+        let initial = render.pixels(&output);
+        drop(output);
+        sky.sidereal_angle_rad = FRAC_PI_2;
+        world.entity_mut(camera).insert(sky);
+        let (output, report) = render.render(&world, &views).unwrap();
+        let shifted = render.pixels(&output);
+        assert!(
+            report
+                .pass_ids(RenderFrameTarget::Image(render.image))
+                .contains(&BAKE)
+        );
+
+        let side = SIDE as usize;
+        let mut bright = 0;
+        let mut rotated = 0;
+        let mut moved = 0;
+        for (index, pixel) in shifted
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[2] > 26)
+        {
+            let (column, row) = (index % side, index / side);
+            let reference = initial[column * side + side - 1 - row];
+            bright += 1;
+            rotated += usize::from(pixel[2].abs_diff(reference[2]) < 10);
+            moved += usize::from(initial[index][2] < 16);
+        }
+        assert!(
+            bright > 20 && rotated * 10 > bright * 8 && moved * 2 > bright,
+            "bright={bright}, matching the quarter turn={rotated}, moved={moved}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn milky_way_forms_a_band_and_fades_with_moon_occlusion_and_twilight() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        let mut world = World::new();
+        let mut sky = AtmosphericSky3d {
+            sun_direction: Vec3::NEG_Y,
+            sun_intensity: 0.0,
+            moon_direction: Vec3::NEG_Y,
+            moon_intensity: 0.0,
+            star_intensity: 0.0,
+            sidereal_angle_rad: (-0.873437_f32).atan2(-0.054876),
+            observer_latitude_rad: (-0.483835_f32).asin(),
+            milky_way_intensity: 0.0,
+            cirrus_coverage: 0.0,
+            ..AtmosphericSky3d::midnight()
+        };
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 1.32)];
+        let mut draw = |sky| {
+            world.entity_mut(camera).insert(sky);
+            let (output, _) = render.render(&world, &views).unwrap();
+            render.pixels(&output)
+        };
+        let dark = draw(sky);
+        sky.milky_way_intensity = 1.0;
+        let band = draw(sky);
+        let glowing = band
+            .iter()
+            .zip(&dark)
+            .filter(|(lit, base)| lit[2] > base[2] + 6)
+            .count();
+        assert!(
+            glowing > 1000 && glowing < band.len() / 2,
+            "glowing pixels: {glowing}"
+        );
+        assert!(center(&band, SIDE, 0)[0] > center(&dark, SIDE, 0)[0] + 10);
+        sky.star_intensity = 1.0;
+        capture("milky-way-and-stars", &draw(sky));
+        sky.star_intensity = 0.0;
+        sky.moon_direction = Vec3::Y;
+        sky.moon_angular_radius = 0.085;
+        let occulted = draw(sky);
+        assert_eq!(center(&occulted, SIDE, 0), center(&dark, SIDE, 0));
+        sky.sun_direction = Vec3::new(1.0, -0.02, 0.0).normalize();
+        let twilight = draw(sky);
+        assert!(
+            twilight.iter().eq(&dark),
+            "the galactic band survived twilight"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn cirrus_changes_the_sunset_and_advects_while_the_horizon_stays_clear() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        let mut world = World::new();
+        let mut sky = AtmosphericSky3d {
+            cirrus_coverage: 0.0,
+            ibl_update_interval_frames: 1,
+            ..AtmosphericSky3d::sunset()
+        };
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let direction = Vec3::new(sky.sun_direction.x, 0.31, sky.sun_direction.z).normalize();
+        let views = [render.camera(camera, 0, direction, Vec3::ZERO, 0.88)];
+        let target = RenderFrameTarget::Image(render.image);
+        let mut draw = |sky| {
+            world.entity_mut(camera).insert(sky);
+            let (output, report) = render.render(&world, &views).unwrap();
+            assert!(report.pass_ids(target).contains(&BAKE));
+            render.pixels(&output)
+        };
+        let clear = draw(sky);
+        sky.cirrus_coverage = 0.52;
+        let lit = draw(sky);
+        let warmer = lit
+            .iter()
+            .zip(&clear)
+            .filter(|(cloud, sky)| {
+                let red = i16::from(cloud[0]) - i16::from(sky[0]);
+                let blue = i16::from(cloud[2]) - i16::from(sky[2]);
+                red > 7 && red > blue + 5
+            })
+            .count();
+        assert!(warmer > 300, "warm illuminated cirrus pixels: {warmer}");
+        let horizon = lit.len() - SIDE as usize * 5;
+        assert_eq!(&lit[horizon..], &clear[horizon..]);
+        sky.cirrus_wind_offset = Vec2::new(3250.0, 1900.0);
+        let drifted = draw(sky);
+        let changed = drifted
+            .iter()
+            .zip(&lit)
+            .filter(|(after, before)| after[0].abs_diff(before[0]) > 8)
+            .count();
+        assert!(changed > 300, "advected cirrus pixels: {changed}");
+        capture("sunset-without-cirrus", &clear);
+        capture("sunset-with-cirrus", &lit);
+        capture("sunset-drifted-cirrus", &drifted);
     }
 
     #[test]

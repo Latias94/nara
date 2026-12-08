@@ -11,6 +11,10 @@ struct AtmosphereParams {
     ground_turbidity: vec4f,
     // Synodic phase, horizon haze, star intensity, and exposure in stops.
     appearance: vec4f,
+    // Cosine and sine of local sidereal angle, then cosine and sine of latitude.
+    celestial_frame: vec4f,
+    // Galactic intensity, cirrus coverage, and the wrapped XZ cirrus wind offset.
+    sky_layers: vec4f,
 };
 
 struct Scattering {
@@ -153,10 +157,15 @@ fn star_hash(cell: vec3i) -> u32 {
     return hash ^ (hash >> 16u);
 }
 
-fn atmosphere_stars(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, texel_angle: f32) -> vec3f {
-    // Apply twilight visibility to the authored brightness at evaluation time.
-    let visibility = 1.0 - smoothstep(-0.23, -0.035, sky.sun.y);
-    if sky.appearance.z <= 0.0 || visibility <= 0.0 { return vec3f(0.0); }
+// Local axes are east (+X), up (+Y), and north (-Z). Rotate from the local meridian
+// into the same equatorial frame used to calculate the sun and moon on the CPU.
+fn equatorial_ray(ray: vec3f, frame: vec4f) -> vec3f {
+    let meridian = ray.y * frame.z + ray.z * frame.w;
+    return vec3f(meridian * frame.x - ray.x * frame.y,
+        meridian * frame.y + ray.x * frame.x, ray.y * frame.w - ray.z * frame.z);
+}
+
+fn stellar_radiance(ray: vec3f, texel_angle: f32) -> vec3f {
     // A grid over unit directions avoids the pole singularities of a longitude/latitude map.
     const GRID: f32 = 112.0;
     let point = ray * GRID;
@@ -170,9 +179,151 @@ fn atmosphere_stars(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, texe
     let coverage = 1.0 - smoothstep(0.04, min(footprint, 0.24), dist);
     let flux = (radius / footprint) * (radius / footprint);
     let tint = mix(vec3f(0.70, 0.83, 1.0), vec3f(1.0, 0.85, 0.63), center.x / 255.0);
+    return tint * (variation * flux * coverage);
+}
+
+fn sky_lattice(cell: vec3i) -> f32 {
+    return f32(star_hash(cell) & 65535u) / 65535.0;
+}
+
+fn galactic_noise(p: vec3f) -> f32 {
+    let cell = vec3i(floor(p));
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    var value = 0.0;
+    for (var z = 0; z <= 1; z += 1) {
+        for (var y = 0; y <= 1; y += 1) {
+            for (var x = 0; x <= 1; x += 1) {
+                let offset = vec3i(x, y, z);
+                let weight = select(1.0 - w, w, offset == vec3i(1));
+                value += sky_lattice(cell + offset) * weight.x * weight.y * weight.z;
+            }
+        }
+    }
+    return value;
+}
+
+fn milky_way(ray: vec3f, texel_angle: f32) -> vec3f {
+    // Equatorial J2000 Galactic north pole and center. The plane is tilted 62.87 degrees.
+    const POLE: vec3f = vec3f(-0.867666, -0.198076, 0.455984);
+    const CORE: vec3f = vec3f(-0.054876, -0.873437, -0.483835);
+    let galactic = vec3f(dot(ray, CORE), dot(ray, cross(POLE, CORE)), dot(ray, POLE));
+    let latitude = galactic.z;
+    if abs(latitude) > 0.40 { return vec3f(0.0); }
+    let core = pow(max(galactic.x, 0.0), 8.0);
+    let latitude_squared = latitude * latitude;
+    let halo = exp(-58.0 * latitude_squared) * (0.24 + 0.42 * core);
+    let disk = exp(-216.0 * latitude_squared) * (0.58 + 0.88 * core);
+
+    let p = galactic * vec3f(8.0, 8.0, 20.0) + vec3f(8.0, 3.0, -10.0);
+    let coarse = galactic_noise(p);
+    let knots = galactic_noise(p * 2.63 + vec3f(-2.0, 7.0, 4.0));
+    let fine = galactic_noise(p * 6.11);
+    let emission = 0.34 + 0.62 * coarse + 0.33 * knots + 0.11 * fine;
+
+    let meander = (galactic_noise(vec3f(galactic.xy * 13.0, 7.25)) - 0.5) * 0.075;
+    let lane_a = (latitude - meander) * 39.0;
+    let lane_b = (latitude + 0.062 + 0.7 * meander) * 53.0;
+    let rift = exp(-lane_a * lane_a) * (0.27 + 0.43 * knots)
+        + exp(-lane_b * lane_b) * (0.15 + 0.24 * fine);
+    let dust = exp(-2.7 * rift);
+    let cluster_noise = galactic_noise(galactic * 121.0 + vec3f(7.1, -12.3, 4.7));
+    let cluster_filter = 1.0 - smoothstep(0.004, 0.024, texel_angle);
+    let clusters = disk * pow(cluster_noise, 10.0) * 0.62 * cluster_filter;
+    let tint = mix(vec3f(0.59, 0.74, 1.0), vec3f(1.0, 0.77, 0.54), core * (0.65 + 0.35 * coarse));
+    let edge = 1.0 - smoothstep(0.30, 0.40, abs(latitude));
+    return 0.038 * edge * (tint * (halo + disk * emission * dust) + vec3f(0.85, 0.91, 1.0) * clusters);
+}
+
+fn atmosphere_night(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, texel_angle: f32) -> vec3f {
+    let visibility = 1.0 - smoothstep(-0.23, -0.035, sky.sun.y);
+    if visibility <= 0.0 || (sky.appearance.z <= 0.0 && sky.sky_layers.x <= 0.0) {
+        return vec3f(0.0);
+    }
+    let ray_equatorial = equatorial_ray(ray, sky.celestial_frame);
+    var light = vec3f(0.0);
+    if sky.appearance.z > 0.0 {
+        light += stellar_radiance(ray_equatorial, texel_angle) * sky.appearance.z;
+    }
+    if sky.sky_layers.x > 0.0 {
+        light += milky_way(ray_equatorial, texel_angle) * (sky.sky_layers.x * smoothstep(0.0, 0.045, ray.y));
+    }
+    var moon_transmission = 1.0;
+    if dot(ray, sky.moon.xyz) > 0.0 {
+        moon_transmission -= disk_coverage(length(cross(ray, sky.moon.xyz)), sin(sky.moon.w), texel_angle);
+    }
     let extinction = exp(-atmospheric_depth(scatter, atmospheric_air_mass(ray.y)));
-    let moon_occludes = dot(ray, sky.moon.xyz) > 0.0 && length(cross(ray, sky.moon.xyz)) < sin(sky.moon.w);
-    return select(tint * (visibility * sky.appearance.z * variation * flux * coverage) * extinction, vec3f(0.0), moon_occludes);
+    return light * extinction * (visibility * moon_transmission);
+}
+
+fn cirrus_noise(p: vec2f, period: vec2u, seed: i32) -> f32 {
+    let cell = bitcast<vec2u>(vec2i(floor(p)));
+    let mask = period - 1u;
+    let f = fract(p);
+    let w = f * f * f * (f * (6.0 * f - 15.0) + 10.0);
+    let a = sky_lattice(vec3i(vec2i(cell & mask), seed));
+    let b = sky_lattice(vec3i(vec2i((cell + vec2u(1, 0)) & mask), seed));
+    let c = sky_lattice(vec3i(vec2i((cell + vec2u(0, 1)) & mask), seed));
+    let d = sky_lattice(vec3i(vec2i((cell + 1u) & mask), seed));
+    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+}
+
+fn cirrus_octave(p: vec2f, period: vec2u, seed: i32, footprint: f32) -> f32 {
+    let weight = 1.0 - smoothstep(0.25, 1.0, footprint * f32(max(period.x, period.y)));
+    if weight <= 0.0 { return 0.5; }
+    return mix(0.5, cirrus_noise(p * vec2f(period), period, seed), weight);
+}
+
+const CIRRUS_PLANET_RADIUS: f32 = 6371000.0;
+// Matches the host's wrapped wind offset in AtmosphereParams.
+const CIRRUS_TILE_METRES: f32 = 262144.0;
+
+fn cirrus_shell_distance(up: f32, altitude: f32) -> f32 {
+    let radial_distance = CIRRUS_PLANET_RADIUS * up;
+    let gap = altitude * (2.0 * CIRRUS_PLANET_RADIUS + altitude);
+    return gap / (sqrt(radial_distance * radial_distance + gap) + radial_distance);
+}
+
+fn cirrus_light(ray: vec3f, body: vec4f, light: vec4f, up: f32, scatter: Scattering) -> vec3f {
+    let cosine = dot(ray, body.xyz);
+    let forward = 0.09 + 0.28 * pow(max(cosine, 0.0), 7.0);
+    let column = atmospheric_air_mass(up) * vec3f(0.40, 0.045, 0.72);
+    let transmission = exp(-atmospheric_depth(scatter, column));
+    return light.rgb * transmission * (light.w * forward * smoothstep(-0.065, 0.055, up));
+}
+
+fn atmosphere_cirrus(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, moon_fraction: f32, texel_angle: f32) -> vec4f {
+    let coverage = sky.sky_layers.y;
+    let horizon = smoothstep(0.014, 0.16, ray.y);
+    if coverage <= 0.0 || horizon <= 0.0 { return vec4f(0.0); }
+    let bottom = cirrus_shell_distance(ray.y, 8200.0);
+    let top = cirrus_shell_distance(ray.y, 9800.0);
+    let midpoint = (bottom + top) * 0.5;
+    let distance_slope = CIRRUS_PLANET_RADIUS * midpoint / (midpoint + CIRRUS_PLANET_RADIUS * ray.y);
+    let elevation_stretch = ray.y * midpoint + (1.0 - ray.y * ray.y) * distance_slope;
+    let footprint = texel_angle * max(midpoint, elevation_stretch) * (sqrt(2.0) / CIRRUS_TILE_METRES);
+    let uv = ray.xz * (midpoint / CIRRUS_TILE_METRES) - sky.sky_layers.zw;
+    // A periodic shear and smoothly warped, stretched octaves trace long ice filaments.
+    let shear = vec2f(uv.x + uv.y, uv.y - uv.x);
+    let warp = cirrus_octave(shear, vec2u(8), 11, footprint) - 0.5;
+    let p = shear + vec2f(0.025, 0.055) * warp;
+    let broad = cirrus_octave(p, vec2u(8, 64), 19, footprint);
+    let streak = cirrus_octave(p, vec2u(16, 128), 41, footprint);
+    let fine = cirrus_octave(p, vec2u(32, 256), 27, footprint);
+    let filaments = 0.58 * broad + 0.29 * streak + 0.13 * fine;
+    let threshold = mix(0.80, 0.25, coverage);
+    let profile = smoothstep(threshold - 0.06, threshold + 0.14, filaments) * smoothstep(0.0, 0.14, coverage);
+    let slant = min((top - bottom) / 1600.0, 5.0);
+    let opacity = (1.0 - exp(-profile * slant * 0.58)) * horizon;
+    let shell_up = normalize(ray * midpoint + vec3f(0.0, CIRRUS_PLANET_RADIUS, 0.0));
+    let sun_up = dot(shell_up, sky.sun.xyz);
+    let sun_tint = mix(vec3f(1.0, 0.37, 0.19), vec3f(0.88, 0.95, 1.0), smoothstep(-0.025, 0.28, sun_up));
+    let sunlight = cirrus_light(ray, sky.sun, sky.sun_light, sun_up, scatter) * sun_tint;
+    let moonlight = cirrus_light(ray, sky.moon, sky.moon_light, dot(shell_up, sky.moon.xyz), scatter)
+        * moon_fraction * vec3f(0.66, 0.79, 1.0);
+    let column = atmospheric_air_mass(ray.y) * vec3f(0.80, 0.97, 0.45);
+    let aerial = exp(-atmospheric_depth(scatter, column));
+    return vec4f((sunlight + moonlight) * aerial, opacity);
 }
 
 fn atmospheric_sky(
@@ -201,9 +352,11 @@ fn atmospheric_sky(
             result = mix(result, atmosphere_diffuse(ray, sky, scatter, moon_fraction), smoothstep(-0.045, 0.0, ray.y));
         }
     } else {
+        let cirrus = atmosphere_cirrus(ray, sky, scatter, moon_fraction, texel_angle);
+        let background = atmosphere_disks(ray, sky, scatter, phase_angle, texel_angle, sun_filter, moon_filter)
+            + atmosphere_night(ray, sky, scatter, texel_angle);
         result = atmosphere_diffuse(ray, sky, scatter, moon_fraction)
-            + atmosphere_disks(ray, sky, scatter, phase_angle, texel_angle, sun_filter, moon_filter)
-            + atmosphere_stars(ray, sky, scatter, texel_angle);
+            + mix(background, cirrus.rgb, cirrus.a);
     }
     return min(result * exposure, vec3f(MAX_SKY_RADIANCE));
 }

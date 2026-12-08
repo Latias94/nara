@@ -114,12 +114,19 @@ impl AtmosphericEnvironment {
         }
     }
 
-    fn radiance_key(&self) -> [i32; 32] {
+    fn radiance_key(&self) -> [i32; 40] {
         let mut params = self.params;
         // Position has its own angular threshold relative to the last baked directions.
         params.sun[..3].fill(0.0);
         params.moon[..3].fill(0.0);
-        bytemuck::cast::<AtmosphereParams, [f32; 32]>(params)
+        // Match atmosphere_night's twilight cutoff so invisible sidereal rotation during daytime
+        // or with zero star/Milky Way intensity never triggers unnecessary IBL rebakes.
+        let night_visible = self.params.sun[1] < -0.035
+            && (self.params.appearance[2] > 0.0 || self.params.sky_layers[0] > 0.0);
+        if !night_visible {
+            params.celestial_frame = [0.0; 4];
+        }
+        bytemuck::cast::<AtmosphereParams, [f32; 40]>(params)
             .map(|channel| (channel * 16384.0).round() as i32)
     }
 
@@ -139,7 +146,7 @@ impl AtmosphericEnvironment {
 
 #[derive(Clone, Copy)]
 struct BakedAtmosphere {
-    radiance_key: [i32; 32],
+    radiance_key: [i32; 40],
     sun: Vec3,
     moon: Vec3,
     frame: u64,

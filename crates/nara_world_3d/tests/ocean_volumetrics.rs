@@ -55,12 +55,19 @@ fn clouds_sanitize_layer_density_and_step_counts() {
     let defaults = VolumetricClouds3d::default();
     let clouds = VolumetricClouds3d {
         enabled: false,
+        planet_radius: f32::INFINITY,
         base_altitude: f32::NAN,
         layer_thickness: -5.0,
         coverage: 2.0,
         density: -1.0,
         wind_velocity: Vec2::new(f32::NAN, -2.0),
         cloud_scale: 0.0,
+        weather_scale: f32::NAN,
+        weather_contrast: -0.1,
+        anvil_bias: 2.0,
+        temporal_blend: -1.0,
+        shadow_strength: 1.5,
+        shadow_extent: 0.0,
         ray_steps: 0,
         light_steps: 300,
         forward_scattering: 3.0,
@@ -69,7 +76,25 @@ fn clouds_sanitize_layer_density_and_step_counts() {
     }
     .sanitized();
     assert!(!clouds.enabled);
+    assert_eq!(clouds.planet_radius, 500_000.0);
     assert_eq!(clouds.base_altitude, defaults.base_altitude);
+    assert_eq!(clouds.weather_scale, defaults.weather_scale);
+    assert_eq!(clouds.weather_contrast, 0.0);
+    assert_eq!(clouds.anvil_bias, 1.0);
+    assert_eq!(clouds.temporal_blend, 0.0);
+    assert_eq!(clouds.shadow_strength, 1.0);
+    assert!(clouds.shadow_extent > 0.0);
+    for (radius, expected) in [(0.0, 10_000.0), (f32::MAX, 100_000_000.0)] {
+        assert_eq!(
+            VolumetricClouds3d {
+                planet_radius: radius,
+                ..defaults
+            }
+            .sanitized()
+            .planet_radius,
+            expected
+        );
+    }
     assert!(clouds.layer_thickness > 0.0 && clouds.cloud_scale > 0.0);
     assert_eq!((clouds.coverage, clouds.density), (1.0, 0.0));
     assert_eq!(
@@ -87,6 +112,9 @@ fn godrays_sanitize_distances_steps_and_radiance() {
     let rays = VolumetricGodrays3d {
         intensity: -2.0,
         density: f32::NAN,
+        dust_scale: f32::INFINITY,
+        dust_strength: 2.0,
+        temporal_blend: f32::NAN,
         anisotropy: -3.0,
         max_distance: -5.0,
         ray_steps: 200,
@@ -98,6 +126,9 @@ fn godrays_sanitize_distances_steps_and_radiance() {
     assert_eq!(rays.intensity, 0.0);
     assert_eq!(rays.density, defaults.density);
     assert!(rays.anisotropy > -1.0);
+    assert_eq!(rays.dust_scale, defaults.dust_scale);
+    assert_eq!(rays.dust_strength, 1.0);
+    assert_eq!(rays.temporal_blend, 0.78);
     assert_eq!(rays.max_distance, 0.0);
     assert_eq!(rays.ray_steps, 48);
     assert_eq!(
@@ -116,8 +147,8 @@ mod native {
     use nara_core::{Color, Mat4};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster, Projection3d,
-        ShadowConfig3d, StandardMaterial, geometry,
+        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
+        Projection3d, ShadowConfig3d, StandardMaterial, WorldWind3d, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -184,6 +215,7 @@ mod native {
                 None,
             )
             .expect("native WGPU adapter");
+            eprintln!("Adapter: {:?}", gpu.adapter().get_info());
             let mut renderer = Renderer::new(gpu.clone());
             let mut pass = Gpu3dPass::default();
             install_world_3d_features(&mut pass);
@@ -359,6 +391,105 @@ mod native {
             .zip(&reference.rgba)
             .filter(|(a, b)| brightness(**a) > brightness(**b) + threshold)
             .count()
+    }
+
+    fn rgb_delta(a: [u8; 4], b: [u8; 4]) -> u32 {
+        (0..3)
+            .map(|channel| u32::from(a[channel].abs_diff(b[channel])))
+            .sum()
+    }
+
+    fn mean_rgb_delta(a: &Frame, b: &Frame) -> f64 {
+        let sum: u64 = a
+            .rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(&a, &b)| u64::from(rgb_delta(a, b)))
+            .sum();
+        sum as f64 / a.rgba.len() as f64
+    }
+
+    fn split_rgb_delta(frame: &Frame) -> f64 {
+        let width = frame.extent.width as usize / 2;
+        let sum: u64 = frame
+            .rgba
+            .chunks_exact(2 * width)
+            .flat_map(|row| {
+                row[..width]
+                    .iter()
+                    .zip(&row[width..])
+                    .map(|(&a, &b)| u64::from(rgb_delta(a, b)))
+            })
+            .sum();
+        2.0 * sum as f64 / frame.rgba.len() as f64
+    }
+
+    fn split_frame_delta(before: &Frame, after: &Frame, half: usize) -> f64 {
+        let width = before.extent.width as usize / 2;
+        let range = half * width..(half + 1) * width;
+        let sum: u64 = before
+            .rgba
+            .chunks_exact(2 * width)
+            .zip(after.rgba.chunks_exact(2 * width))
+            .flat_map(|(before, after)| before[range.clone()].iter().zip(&after[range.clone()]))
+            .map(|(&a, &b)| u64::from(rgb_delta(a, b)))
+            .sum();
+        2.0 * sum as f64 / before.rgba.len() as f64
+    }
+
+    fn assert_volume_history(
+        test: &mut RenderTest,
+        world: &mut World,
+        initial_views: &[ExtractedView; 2],
+        views: &[ExtractedView; 2],
+        capture: &str,
+    ) {
+        let previous = test.draw(world, initial_views);
+        for _ in 0..3 {
+            test.draw(world, initial_views);
+        }
+        let reset = |world: &mut World, index: usize| {
+            world
+                .entity_mut(views[index].camera_entity)
+                .insert(CameraCut3d::default());
+        };
+        reset(world, 0);
+        let mut last = test.draw(world, views);
+        assert!(
+            split_rgb_delta(&last) > 0.05,
+            "{capture}: history had no effect"
+        );
+        if views[0].mapping != initial_views[0].mapping {
+            assert!(
+                mean_rgb_delta(&last, &previous) > 1.0,
+                "{capture}: no visible camera pan"
+            );
+        }
+        let mut smoothed_delta = 0.0;
+        let mut unfiltered_delta = 0.0;
+        for _ in 0..8 {
+            reset(world, 0);
+            let frame = test.draw(world, views);
+            unfiltered_delta += split_frame_delta(&last, &frame, 0);
+            smoothed_delta += split_frame_delta(&last, &frame, 1);
+            last = frame;
+        }
+        assert!(
+            smoothed_delta < unfiltered_delta * 0.9,
+            "{capture}: smoothed frame delta {smoothed_delta}, unfiltered {unfiltered_delta}"
+        );
+        last.capture(capture);
+        reset(world, 0);
+        reset(world, 1);
+        let cut_delta = split_rgb_delta(&test.draw(world, views));
+        assert!(
+            cut_delta < 0.04,
+            "{capture}: cut pair differed by {cut_delta}"
+        );
+        test.draw(world, views);
+        for _ in 0..5 {
+            test.draw(world, views).assert_no_allocations();
+        }
     }
 
     fn twilight() -> Color {
@@ -569,9 +700,292 @@ mod native {
             for _ in 0..8 {
                 let steady = test.draw(&world, &views);
                 steady.assert_no_allocations();
-                assert_eq!(steady.rgba, cloudy.rgba);
+                assert_eq!(steady.pixel(47, 48), obstacle);
+                assert_eq!(steady.pixel(120, 48), clear.pixel(120, 48));
+                assert!(brighter_pixels(&steady, &clear, 36) > 600);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn curved_cloud_deck_reaches_the_horizon_and_stops_at_the_planet() {
+        let mut test = RenderTest::new(258, 81);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(5.0, 11.0, -9.0), 4.0, false);
+        let eye = Vec3::Y * 2.0;
+        let offset = Vec3::new(33_554_432.0, 0.0, -33_554_432.0);
+        let views = [Vec3::ZERO, offset].map(|offset| {
+            test.view(
+                world.spawn(Camera3d::default()).id(),
+                ViewportRect::new(if offset == Vec3::ZERO { 0 } else { 129 }, 0, 129, 81).unwrap(),
+                Mat4::from_translation(eye + offset),
+                Projection3d::Perspective {
+                    fov_y: 0.11,
+                    near: 0.1,
+                    far: None,
+                },
+                ViewLoadOp::ClearViewport(twilight()),
+            )
+        });
+        let clear = test.draw(&world, &views);
+        world.spawn(VolumetricClouds3d {
+            coverage: 1.0,
+            density: 0.09,
+            cloud_scale: 1.0 / 512.0,
+            weather_scale: 1.0 / 16_384.0,
+            shadow_strength: 0.0,
+            resolution_scale: 1.0,
+            ..Default::default()
+        });
+        let cloudy = test.draw(&world, &views);
+        cloudy.capture("curved-cloud-horizon");
+        for y in [39, 40, 41] {
+            let visible = (0..129)
+                .filter(|&x| brightness(cloudy.pixel(x, y)) > brightness(clear.pixel(x, y)) + 12)
+                .count();
+            assert!(visible > 100, "row {y}: only {visible} cloudy pixels");
+        }
+        for x in 0..129 {
+            assert_eq!(cloudy.pixel(x, 45), clear.pixel(x, 45));
+        }
+        let error = split_rgb_delta(&cloudy);
+        assert!(error < 0.04, "horizon changed at large world XZ: {error}");
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn cloud_shadow_darkens_a_lit_pbr_receiver_and_clears_when_disabled() {
+        let mut test = RenderTest::new(129, 97);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(4.0, 11.0, -3.0), 2.5, false);
+        let pose = Transform3d::from_translation(Vec3::NEG_Y * 0.5);
+        world.spawn((
+            Mesh3d(geometry::cuboid(Vec3::new(120.0, 1.0, 120.0)).unwrap()),
+            StandardMaterial::default(),
+            pose,
+            GlobalTransform3d::from_transform(pose),
+        ));
+        let camera = world.spawn(Camera3d::default()).id();
+        let view = test.view(
+            camera,
+            ViewportRect::from_extent(test.image.extent()).unwrap(),
+            camera_pose(Vec3::new(0.0, 16.0, 18.0), Vec3::ZERO),
+            Projection3d::default(),
+            ViewLoadOp::Clear(twilight()),
+        );
+        let clear = test.draw(&world, &[view]);
+        let clouds = world
+            .spawn(VolumetricClouds3d {
+                coverage: 1.0,
+                density: 0.12,
+                ..Default::default()
+            })
+            .id();
+        let shadow = test.draw(&world, &[view]);
+        clear.capture("cloud-shadow-clear");
+        shadow.capture("cloud-shadow-pbr");
+        assert!(brightness(clear.pixel(64, 48)) > 180);
+        assert!(brightness(shadow.pixel(64, 48)) + 90 < brightness(clear.pixel(64, 48)));
+        assert!(
+            shadow
+                .passes
+                .iter()
+                .any(|pass| pass.0 == "3d.shared_prepare")
+        );
+        world.get_mut::<VolumetricClouds3d>(clouds).unwrap().enabled = false;
+        let disabled = test.draw(&world, &[view]);
+        assert_eq!(disabled.rgba, clear.rgba);
+        assert!(
+            !disabled
+                .passes
+                .iter()
+                .any(|pass| pass.0 == "3d.shared_prepare")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn cloud_history_smooths_jitter_and_camera_cuts_discard_it() {
+        let mut test = RenderTest::new(258, 81);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(4.0, 7.0, -6.0), 3.0, false);
+        world.spawn(VolumetricClouds3d {
+            coverage: 0.72,
+            ray_steps: 8,
+            light_steps: 3,
+            shadow_strength: 0.0,
+            ..Default::default()
+        });
+        let make_view = |x, camera, dx| {
+            test.view(
+                camera,
+                ViewportRect::new(x, 0, 129, 81).unwrap(),
+                camera_pose(Vec3::Y * 2.0, Vec3::new(dx, 5.0, -10.0)),
+                Projection3d::default(),
+                ViewLoadOp::ClearViewport(twilight()),
+            )
+        };
+        let cameras = [
+            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera3d::default()).id(),
+        ];
+        let views = [
+            make_view(0, cameras[0], 0.0),
+            make_view(129, cameras[1], 0.0),
+        ];
+        let panned = std::array::from_fn::<_, 2, _>(|i| ExtractedView {
+            id: views[i].id,
+            ..make_view(i as u32 * 129, cameras[i], 0.5)
+        });
+        assert_volume_history(
+            &mut test,
+            &mut world,
+            &views,
+            &panned,
+            "cloud-temporal-pair",
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn godray_history_smooths_jitter_and_camera_cuts_discard_it() {
+        let mut test = RenderTest::new(258, 81);
+        let mut world = World::new();
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 256,
+            shadow_distance: 65.0,
+            ..Default::default()
+        });
+        sun(&mut world, Vec3::new(0.0, 13.0, -20.0), 3.0, true);
+        box_mesh(
+            &mut world,
+            Vec3::new(0.0, 3.9, -13.0),
+            Vec3::new(2.5, 7.0, 1.6),
+            Color::rgb(0.17, 0.13, 0.10),
+        );
+        world.spawn(VolumetricGodrays3d {
+            intensity: 1.4,
+            density: 0.046,
+            anisotropy: 0.55,
+            max_distance: 35.0,
+            ray_steps: 8,
+            dust_strength: 0.95,
+            dust_scale: 0.14,
+            ..Default::default()
+        });
+        let cameras = [
+            world.spawn(Camera3d::default()).id(),
+            world.spawn(Camera3d::default()).id(),
+        ];
+        let views = std::array::from_fn::<_, 2, _>(|i| {
+            test.view(
+                cameras[i],
+                ViewportRect::new(i as u32 * 129, 0, 129, 81).unwrap(),
+                camera_pose(Vec3::new(0.0, 1.7, 6.0), Vec3::new(0.0, 1.7, -4.0)),
+                Projection3d::Perspective {
+                    fov_y: 0.74,
+                    near: 0.1,
+                    far: None,
+                },
+                ViewLoadOp::ClearViewport(twilight()),
+            )
+        });
+        assert_volume_history(
+            &mut test,
+            &mut world,
+            &views,
+            &views,
+            "godrays-temporal-pair",
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn weather_and_dust_follow_global_wind_when_local_cloud_wind_is_zero() {
+        let mut test = RenderTest::new(129, 97);
+        let mut world = World::new();
+        world.insert_resource(VirtualTime::default());
+        world.insert_resource(WorldWind3d {
+            direction: Vec2::new(1.0, 0.3),
+            speed: 9.0,
+            ..Default::default()
+        });
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 256,
+            shadow_distance: 65.0,
+            ..Default::default()
+        });
+        sun(&mut world, Vec3::new(2.0, 9.0, -24.0), 4.0, true);
+        box_mesh(
+            &mut world,
+            Vec3::new(0.0, 4.0, -12.0),
+            Vec3::new(2.0, 5.0, 1.1),
+            Color::rgb(0.1, 0.07, 0.04),
+        );
+        let camera = world.spawn(Camera3d::default()).id();
+        let view = test.view(
+            camera,
+            ViewportRect::from_extent(test.image.extent()).unwrap(),
+            camera_pose(Vec3::Y * 2.0, Vec3::new(0.0, 6.0, -10.0)),
+            Projection3d::default(),
+            ViewLoadOp::Clear(twilight()),
+        );
+        let clouds = world
+            .spawn(VolumetricClouds3d {
+                wind_velocity: Vec2::ZERO,
+                weather_scale: 0.003,
+                weather_contrast: 1.6,
+                shadow_strength: 0.0,
+                temporal_blend: 0.0,
+                ..Default::default()
+            })
+            .id();
+        let before = test.draw(&world, &[view]);
+        world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs(37);
+        let advected = test.draw(&world, &[view]);
+        assert!(mean_rgb_delta(&before, &advected) > 16.0);
+        advected.capture("advected-cumulus");
+        world
+            .get_mut::<VolumetricClouds3d>(clouds)
+            .unwrap()
+            .coverage = 1.0;
+        let overcast = test.draw(&world, &[view]);
+        assert!(brighter_pixels(&overcast, &advected, 24) > 800);
+        overcast.capture("tall-overcast");
+        world
+            .get_mut::<VolumetricClouds3d>(clouds)
+            .unwrap()
+            .coverage = 0.0;
+        let clear = test.draw(&world, &[view]);
+        assert!(brighter_pixels(&advected, &clear, 24) > 500);
+        clear.capture("weather-clear");
+
+        let rays = world
+            .spawn(VolumetricGodrays3d {
+                intensity: 1.2,
+                density: 0.04,
+                anisotropy: 0.6,
+                max_distance: 30.0,
+                dust_strength: 0.95,
+                dust_scale: 0.12,
+                temporal_blend: 0.0,
+                ray_steps: 48,
+                ..Default::default()
+            })
+            .id();
+        let dusty = test.draw(&world, &[view]);
+        world.resource_mut::<VirtualTime>().elapsed += Duration::from_secs(2);
+        let drifted = test.draw(&world, &[view]);
+        assert!(mean_rgb_delta(&dusty, &drifted) > 1.8);
+        assert!(brighter_pixels(&drifted, &clear, 20) > 600);
+        world
+            .get_mut::<VolumetricGodrays3d>(rays)
+            .unwrap()
+            .dust_strength = 0.0;
+        let uniform = test.draw(&world, &[view]);
+        assert!(mean_rgb_delta(&drifted, &uniform) > 1.8);
+        drifted.capture("wind-driven-dust-shafts");
     }
 
     #[test]
@@ -718,9 +1132,10 @@ mod native {
             let brighter = sun(&mut world, Vec3::new(30.0, 5.0, 9.0), 20.0, false);
             world.get_mut::<DirectionalLight>(brighter).unwrap().color = Color::rgb(0.1, 0.3, 1.0);
             let with_brighter_light = test.draw(&world, &views);
-            assert_eq!(
-                with_brighter_light.rgba, shadowed.rgba,
-                "a different, brighter light changed the shafts"
+            let distractor_delta = mean_rgb_delta(&with_brighter_light, &shadowed);
+            assert!(
+                distractor_delta < 3.5,
+                "a different light changed the shafts: {distractor_delta}"
             );
             assert!(world.despawn(brighter));
             shadowed.capture(capture);
@@ -743,16 +1158,15 @@ mod native {
                 lit > shadow + 40 && same_pixel_unshadowed > shadow + 40,
                 "{samples:?}: lit={lit}, shadow={shadow}, same pixel without caster={same_pixel_unshadowed}"
             );
-            assert_eq!(
-                shadowed.pixel(120, 68),
-                unshadowed.pixel(120, 68),
+            assert!(
+                rgb_delta(shadowed.pixel(120, 68), unshadowed.pixel(120, 68)) <= 8,
                 "the adjoining view must remain sunlit"
             );
             let steady = test.draw(&world, &views);
             for _ in 0..8 {
                 let frame = test.draw(&world, &views);
                 frame.assert_no_allocations();
-                assert_eq!(frame.rgba, steady.rgba);
+                assert!(mean_rgb_delta(&frame, &steady) < 3.5);
             }
         }
     }

@@ -1,16 +1,16 @@
 use crate::shader::builtin::GODRAYS_3D;
 use bytemuck::{Pod, Zeroable};
-use nara_core::Color;
+use nara_core::{Color, Vec2};
 use nara_ecs::{Component, World};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 
 use crate::gpu::{
     CascadeUniform, ComponentQuery, VolumeInputs, VolumePass, VolumeView, finite, rgb,
-    sampler_layout, sanitized_tint, texture_layout, volume_extent, volume_texture,
+    sampler_layout, sanitized_tint, shader_module, texture_layout, volume_extent, volume_texture,
 };
 
-/// Directional light scattering in a homogeneous medium. The first enabled component in ECS
+/// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
 /// query order supplies the settings for all views with a directional shadow map.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct VolumetricGodrays3d {
@@ -18,6 +18,10 @@ pub struct VolumetricGodrays3d {
     pub intensity: f32,
     pub density: f32,
     pub anisotropy: f32,
+    pub temporal_blend: f32,
+    pub dust_strength: f32,
+    /// Base dust noise frequency in inverse metres.
+    pub dust_scale: f32,
     pub max_distance: f32,
     pub ray_steps: u32,
     pub tint: Color,
@@ -31,6 +35,9 @@ impl Default for VolumetricGodrays3d {
             intensity: 0.42,
             density: 0.022,
             anisotropy: 0.78,
+            temporal_blend: 0.78,
+            dust_strength: 0.52,
+            dust_scale: 0.11,
             max_distance: 110.0,
             ray_steps: 24,
             tint: Color::WHITE,
@@ -49,6 +56,9 @@ impl VolumetricGodrays3d {
             intensity: finite(self.intensity, defaults.intensity).clamp(0.0, 64.0),
             density: finite(self.density, defaults.density).clamp(0.0, 2.0),
             anisotropy: finite(self.anisotropy, defaults.anisotropy).clamp(-0.95, 0.95),
+            temporal_blend: finite(self.temporal_blend, defaults.temporal_blend).clamp(0.0, 0.97),
+            dust_strength: finite(self.dust_strength, defaults.dust_strength).clamp(0.0, 1.0),
+            dust_scale: finite(self.dust_scale, defaults.dust_scale).clamp(1e-4, 4.0),
             max_distance: finite(self.max_distance, defaults.max_distance).clamp(0.0, 20_000.0),
             ray_steps: self.ray_steps.clamp(8, 48),
             tint: sanitized_tint(self.tint),
@@ -66,6 +76,7 @@ struct GodrayUniform {
     sun_direction: [f32; 4],
     radiance: [f32; 4],
     scattering: [f32; 4],
+    dust: [f32; 4],
     steps: [u32; 4],
 }
 
@@ -94,12 +105,16 @@ impl GodrayGpu {
         let pass = VolumePass::new::<GodrayUniform>(
             gpu,
             LABEL,
-            GODRAYS_3D,
+            shader_module(gpu.device(), LABEL, GODRAYS_3D),
             wgpu::BlendState {
                 color: additive,
                 alpha: additive,
             },
             [
+                "nara.world3d.godrays.history",
+                "nara.world3d.godrays.geometry",
+            ],
+            &[
                 texture_layout(
                     4,
                     compute,
@@ -171,12 +186,21 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
-        let uniform = GodrayUniform {
-            view: VolumeView::new(view, extent),
+        let phase = VolumeView::advected_phase(view, Vec2::ZERO, 0.0, rays.dust_scale, 256.0);
+        let vertical_phase = (f64::from(VolumeView::origin(view).y) * f64::from(rays.dust_scale))
+            .rem_euclid(256.0) as f32;
+        let mut uniform = GodrayUniform {
+            view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
             csm: cascades.into(),
             sun_direction: (-cascades.light_direction).extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
-            scattering: [rays.density, rays.anisotropy, rays.max_distance, 0.0],
+            scattering: [
+                rays.density,
+                rays.anisotropy,
+                rays.dust_strength,
+                rays.dust_scale,
+            ],
+            dust: [phase.x, vertical_phase, phase.y, 0.0],
             steps: [rays.ray_steps, 0, 0, 0],
         };
         let state = self.gpu.get_or_insert_with(|| GodrayGpu::new(gpu));
@@ -188,8 +212,12 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 depth,
                 source: cascades.shadow_map,
                 sampler: &state.sampler,
+                weather: None,
             },
-            &uniform,
+            |valid| {
+                uniform.view = uniform.view.with_history(valid);
+                uniform
+            },
         )
     }
 
