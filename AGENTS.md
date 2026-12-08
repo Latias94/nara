@@ -2,15 +2,14 @@
 
 ## Verified Commands
 
-Run from the repository root. Run one Cargo command at a time and reuse your configured, isolated
-`CARGO_TARGET_DIR` (or the existing build target directory). Use Rust 1.97.1 and one build job for
-local verification. `python ci/check_boundaries.py` and the `shared-viewport` check require the
-sibling Open-GPUI checkout until M15B retires it; the other Cargo commands run on a standalone Nara
-checkout.
+Run from the repository root. Run one Cargo command at a time per `CARGO_TARGET_DIR` and reuse your
+configured, isolated target directory. Use Rust 1.97.1 with Cargo's default multi-core build
+parallelism for local verification (do not throttle builds with `CARGO_BUILD_JOBS=1`).
+`python ci/check_boundaries.py` and the `shared-viewport` check require the sibling Open-GPUI
+checkout until M15B retires it; the other Cargo commands run on a standalone Nara checkout.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.97.1'
-$env:CARGO_BUILD_JOBS = '1'
 python ci/check_boundaries.py
 cargo +1.97.1 fmt --all -- --check
 cargo +1.97.1 nextest run --locked
