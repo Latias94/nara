@@ -3,15 +3,19 @@
 mod clipmap;
 #[cfg(feature = "physics")]
 mod collider;
+mod foliage;
 mod gpu;
 mod heightfield;
 mod terrain;
+mod trees;
 mod water;
 
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
+pub use foliage::{FoliageFeature3d, FoliageField3d};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
+pub use trees::{GeneratedTreeLods, ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 pub use water::{Water3d, WaterFeature3d, WaterPlanarReflections};
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -56,6 +60,10 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     pass.register_feature(
         RenderFeature3dStage::AfterOpaque,
         TerrainFeature3d::default(),
+    );
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        FoliageFeature3d::default(),
     );
     pass.register_feature(
         RenderFeature3dStage::BeforeTransparent,
