@@ -19,9 +19,9 @@ use nara_scene::{
 };
 
 use crate::{
-    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
-    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d, Skybox,
-    resolve_image_product,
+    AtmosphericSky3d, Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
+    GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d,
+    Skybox, resolve_image_product,
 };
 
 use super::{
@@ -29,7 +29,7 @@ use super::{
     batch::ViewDraws,
     clusters::ClusterView,
     fog::ViewFog,
-    ibl::IblSource,
+    ibl::{AtmosphericEnvironment, IblSource},
     instances::InstanceTable,
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
@@ -134,34 +134,87 @@ pub(super) struct ViewSettings {
     environment: EnvironmentSettings3d,
 }
 
-pub(super) struct Background {
-    color: Color,
-    pub(super) image: Option<ImageAsset>,
-    procedural: Option<ProceduralSky>,
-    hdr: Option<EnvironmentMap>,
+pub(super) enum Background {
+    Atmosphere(AtmosphericEnvironment),
+    Skybox {
+        color: Color,
+        image: Option<ImageAsset>,
+        procedural: Option<ProceduralSky>,
+        hdr: Option<EnvironmentMap>,
+    },
 }
 
 impl Background {
-    pub(super) fn is_opaque(&self) -> bool {
-        // Image skies sample RGB and supply full coverage in the sky shader.
-        if self.hdr.is_some() || self.image.is_some() {
-            return true;
+    fn capture(world: &World, camera: Entity) -> Option<Self> {
+        if let Some(sky) = world.get::<AtmosphericSky3d>(camera) {
+            return Some(Self::Atmosphere(AtmosphericEnvironment::new(
+                world.id(),
+                camera,
+                sky,
+            )));
         }
-        self.procedural.map_or_else(
-            || sky_color(self.color)[3] == 1.0,
-            |sky| {
-                [sky.horizon, sky.zenith, sky.ground]
-                    .iter()
-                    .all(|&color| sky_color(color)[3] == 1.0)
+        let hdr = world.get::<EnvironmentMap>(camera).cloned();
+        let sky = world.get::<Skybox>(camera).copied();
+        let procedural = world.get::<ProceduralSky>(camera).copied();
+        let environment = world.get::<EnvironmentMapSource>(camera);
+        (sky.is_some() || procedural.is_some() || hdr.is_some() || environment.is_some()).then(
+            || {
+                let sky = sky.unwrap_or_default();
+                let image = if hdr.is_none() {
+                    environment
+                        .and_then(|source| resolve_image_product(world, source.image))
+                        .or_else(|| {
+                            sky.image
+                                .and_then(|image| resolve_image_product(world, image))
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                Self::Skybox {
+                    color: sky.color,
+                    image,
+                    procedural: procedural.or(sky.procedural),
+                    hdr,
+                }
             },
         )
     }
 
+    pub(super) fn is_opaque(&self) -> bool {
+        match self {
+            Self::Atmosphere(_)
+            | Self::Skybox { hdr: Some(_), .. }
+            | Self::Skybox { image: Some(_), .. } => true,
+            Self::Skybox {
+                procedural: Some(sky),
+                ..
+            } => [sky.horizon, sky.zenith, sky.ground]
+                .iter()
+                .all(|&color| sky_color(color)[3] == 1.0),
+            Self::Skybox { color, .. } => sky_color(*color)[3] == 1.0,
+        }
+    }
+
     pub(super) fn ibl_source(&self) -> Option<IblSource<'_>> {
-        self.hdr
-            .as_ref()
-            .map(IblSource::Hdr)
-            .or_else(|| self.image.as_ref().map(IblSource::Ldr))
+        match self {
+            Self::Atmosphere(sky) => Some(IblSource::Atmospheric(sky)),
+            Self::Skybox { hdr, image, .. } => hdr
+                .as_ref()
+                .map(IblSource::Hdr)
+                .or_else(|| image.as_ref().map(IblSource::Ldr)),
+        }
+    }
+}
+
+impl ViewSettings {
+    fn environment_intensity(&self) -> f32 {
+        let intensity = self.environment.intensity;
+        if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -185,32 +238,7 @@ impl Scene {
             let camera = world.get::<Camera3d>(view.camera_entity);
             let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
-            let hdr = world.get::<EnvironmentMap>(view.camera_entity).cloned();
-            let sky = world.get::<Skybox>(view.camera_entity).copied();
-            let procedural = world.get::<ProceduralSky>(view.camera_entity).copied();
-            let environment = world.get::<EnvironmentMapSource>(view.camera_entity);
-            let background =
-                (sky.is_some() || procedural.is_some() || hdr.is_some() || environment.is_some())
-                    .then(|| {
-                        let sky = sky.unwrap_or_default();
-                        let image = if hdr.is_none() {
-                            environment
-                                .and_then(|source| resolve_image_product(world, source.image))
-                                .or_else(|| {
-                                    sky.image
-                                        .and_then(|image| resolve_image_product(world, image))
-                                })
-                                .cloned()
-                        } else {
-                            None
-                        };
-                        Background {
-                            color: sky.color,
-                            image,
-                            procedural: procedural.or(sky.procedural),
-                            hdr,
-                        }
-                    });
+            let background = Background::capture(world, view.camera_entity);
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,
@@ -360,20 +388,29 @@ impl Scene {
         } else {
             (Vec3::new(0.35, -0.85, -0.40).normalize(), Vec3::ZERO)
         };
-        let (sky_horizon, sky_zenith) = settings.and_then(|view| view.background.as_ref()).map_or(
-            (Vec3::ZERO, Vec3::ZERO),
-            |sky| {
-                if let Some(procedural) = sky.procedural {
-                    let h = sky_color(procedural.horizon);
-                    let z = sky_color(procedural.zenith);
-                    (Vec3::new(h[0], h[1], h[2]), Vec3::new(z[0], z[1], z[2]))
-                } else {
-                    let c = sky_color(sky.color);
-                    let rgb = Vec3::new(c[0], c[1], c[2]);
-                    (rgb, rgb)
-                }
-            },
-        );
+        let (sky_horizon, sky_zenith) = match settings.and_then(|view| view.background.as_ref()) {
+            Some(Background::Atmosphere(sky)) => {
+                let intensity = settings.map_or(1.0, ViewSettings::environment_intensity);
+                let (horizon, zenith) = sky.params.sample_horizon_zenith();
+                let limit = Vec3::splat(crate::sky::MAX_RADIANCE);
+                (
+                    (horizon * intensity).min(limit),
+                    (zenith * intensity).min(limit),
+                )
+            }
+            Some(Background::Skybox {
+                procedural: Some(sky),
+                ..
+            }) => (
+                Vec3::from_slice(&sky_color(sky.horizon)),
+                Vec3::from_slice(&sky_color(sky.zenith)),
+            ),
+            Some(Background::Skybox { color, .. }) => {
+                let rgb = Vec3::from_slice(&sky_color(*color));
+                (rgb, rgb)
+            }
+            None => (Vec3::ZERO, Vec3::ZERO),
+        };
         crate::RenderFeature3dLighting {
             sun_direction,
             sun_radiance,
@@ -389,11 +426,7 @@ impl Scene {
         let lights = self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.layers));
         let environment =
             settings.map_or_else(EnvironmentSettings3d::default, |view| view.environment);
-        let intensity = if environment.intensity.is_finite() {
-            environment.intensity.max(0.0)
-        } else {
-            1.0
-        };
+        let intensity = settings.map_or(1.0, ViewSettings::environment_intensity);
         let (sin, cos) = if environment.rotation_y.is_finite() {
             environment.rotation_y.sin_cos()
         } else {
@@ -421,18 +454,32 @@ impl Scene {
             ],
             ..ViewData::zeroed()
         };
-        if let Some(sky) = settings.and_then(|view| view.background.as_ref()) {
-            data.sky_color = sky_color(sky.color);
-            if sky.hdr.is_some() {
+        match settings.and_then(|view| view.background.as_ref()) {
+            Some(Background::Atmosphere(_)) => {
+                // Atmospheric IBL uses the HDR cube path in mesh shading. Its orientation is
+                // tied to the world-space sun and moon used by the analytic background.
                 data.counts[1] = 3;
-            } else if sky.image.is_some() {
-                data.counts[1] = 1;
-            } else if let Some(procedural) = sky.procedural {
-                data.counts[1] = 2;
-                data.sky_color = sky_color(procedural.horizon);
-                data.sky_zenith = sky_color(procedural.zenith);
-                data.sky_ground = sky_color(procedural.ground);
+                data.environment = [intensity, 0.0, 1.0, 0.0];
             }
+            Some(Background::Skybox {
+                color,
+                image,
+                procedural,
+                hdr,
+            }) => {
+                data.sky_color = sky_color(*color);
+                if hdr.is_some() {
+                    data.counts[1] = 3;
+                } else if image.is_some() {
+                    data.counts[1] = 1;
+                } else if let Some(procedural) = procedural {
+                    data.counts[1] = 2;
+                    data.sky_color = sky_color(procedural.horizon);
+                    data.sky_zenith = sky_color(procedural.zenith);
+                    data.sky_ground = sky_color(procedural.ground);
+                }
+            }
+            None => {}
         }
         data
     }

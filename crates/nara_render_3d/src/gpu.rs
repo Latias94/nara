@@ -657,6 +657,11 @@ impl RenderViewPass for Gpu3dPass {
             || !self.before_transparent.is_empty()
             || !self.after_transparent.is_empty()
             || self.draws.uses_scene_color()
+            || self
+                .scene
+                .views
+                .values()
+                .any(|view| matches!(view.background, Some(Background::Atmosphere(_))))
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {

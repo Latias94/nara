@@ -202,7 +202,9 @@ impl DeviceData {
             mesh: None,
             unlit: None,
         };
-        if (!wireframe && record.batches.has_pbr) || record.background.is_some() {
+        if (!wireframe && record.batches.has_pbr)
+            || matches!(record.background, Some(Background::Skybox { .. }))
+        {
             let probes = self
                 .probe_buffer
                 .upload(context, &mut self.ibl, record.scene)?;
@@ -212,20 +214,34 @@ impl DeviceData {
             if !wireframe && record.batches.has_pbr {
                 bindings.mesh = Some(self.mesh_view(context, record, graph, &ibl, &probes)?);
             }
-            if let Some(background) = record.background {
-                let pipeline =
-                    self.pipelines
-                        .sky(attachments.color.format, record.samples, record.frame)?;
+            if let Some(Background::Skybox { image, .. }) = record.background {
+                let pipeline = self.pipelines.sky(
+                    attachments.color.format,
+                    record.samples,
+                    false,
+                    record.frame,
+                )?;
                 let binding = record.data.sky_view(
                     context,
                     &self.pipelines,
                     &mut self.images,
-                    (record.view.id, background.image.as_ref()),
+                    (record.view.id, image.as_ref()),
                     &ibl,
                     &probes,
                 )?;
                 sky = Some((pipeline, binding));
             }
+        }
+        if matches!(record.background, Some(Background::Atmosphere(_))) {
+            let pipeline =
+                self.pipelines
+                    .sky(attachments.color.format, record.samples, true, record.frame)?;
+            let binding = record.data.atmospheric_sky_view(
+                context.device,
+                &self.pipelines.atmospheric_sky_layout,
+                record.view.id,
+            )?;
+            sky = Some((pipeline, binding));
         }
         if wireframe {
             bindings.mesh = Some(record.data.uniform_view(

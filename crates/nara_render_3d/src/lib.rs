@@ -20,6 +20,7 @@ mod reflection_probe;
 mod render_feature;
 mod shadow;
 mod skin;
+mod sky;
 pub mod vfx;
 
 pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
@@ -69,8 +70,11 @@ pub use render_feature::{
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};
+pub use sky::{
+    AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
+};
 
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
 
@@ -105,6 +109,7 @@ impl Plugin for Render3dPlugin {
         camera::install(app)?;
         lod::install(app)?;
         vfx::install(app)?;
+        app.add_systems(CoreStage::Update, sky::update_day_night)?;
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         #[cfg(feature = "interaction")]

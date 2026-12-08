@@ -1,19 +1,25 @@
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
+    f32::consts::PI,
     mem::size_of,
 };
 
 use nara_asset::image::{AddressMode, ImageAsset, ImageContentHash, SamplerDescriptor};
+use nara_core::Vec3;
+use nara_ecs::{Entity, bevy_ecs::world::WorldId};
 use nara_render_core::{
     gpu::{
         PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
         texture_layout_entry,
     },
-    shader::builtin::IBL_BAKE,
+    shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE},
 };
 
-use crate::EnvironmentMap;
+use crate::{
+    AtmosphericSky3d, EnvironmentMap,
+    sky::{AtmosphereParams, DEFAULT_IBL_SUN_ANGLE},
+};
 
 mod atlas;
 
@@ -83,10 +89,65 @@ const fn buffer_layout_entry(
     }
 }
 
+pub(super) struct AtmosphericEnvironment {
+    camera: (WorldId, Entity),
+    pub(super) params: AtmosphereParams,
+    interval: u64,
+    displacement_squared: f32,
+}
+
+impl AtmosphericEnvironment {
+    pub(super) fn new(world: WorldId, camera: Entity, sky: &AtmosphericSky3d) -> Self {
+        let angle = sky.ibl_sun_angle_threshold_rad;
+        let angle = if angle.is_finite() {
+            angle.clamp(0.0, PI)
+        } else {
+            DEFAULT_IBL_SUN_ANGLE
+        };
+        Self {
+            camera: (world, camera),
+            params: sky.into(),
+            interval: u64::from(sky.ibl_update_interval_frames.max(1)),
+            displacement_squared: (2.0 * (angle * 0.5).sin()).powi(2),
+        }
+    }
+
+    fn radiance_key(&self) -> [i32; 32] {
+        let mut params = self.params;
+        // Position has its own angular threshold relative to the last baked directions.
+        params.sun[..3].fill(0.0);
+        params.moon[..3].fill(0.0);
+        bytemuck::cast::<AtmosphereParams, [f32; 32]>(params)
+            .map(|channel| (channel * 16384.0).round() as i32)
+    }
+
+    fn needs_update(&self, baked: &BakedAtmosphere, frame: u64) -> bool {
+        if frame.saturating_sub(baked.frame) < self.interval {
+            return false;
+        }
+        let moved = |current: [f32; 4], previous: Vec3| {
+            let distance = Vec3::from_slice(&current).distance_squared(previous);
+            distance > 0.0 && distance >= self.displacement_squared
+        };
+        self.radiance_key() != baked.radiance_key
+            || moved(self.params.sun, baked.sun)
+            || moved(self.params.moon, baked.moon)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BakedAtmosphere {
+    radiance_key: [i32; 32],
+    sun: Vec3,
+    moon: Vec3,
+    frame: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum IblSource<'a> {
     Hdr(&'a EnvironmentMap),
     Ldr(&'a ImageAsset),
+    Atmospheric(&'a AtmosphericEnvironment),
 }
 
 impl IblSource<'_> {
@@ -94,6 +155,7 @@ impl IblSource<'_> {
         match self {
             Self::Hdr(map) => CacheKey::Hdr(map.content_hash()),
             Self::Ldr(image) => CacheKey::Ldr(image.content_hash()),
+            Self::Atmospheric(sky) => CacheKey::Atmospheric(sky.camera),
         }
     }
 }
@@ -102,6 +164,7 @@ impl IblSource<'_> {
 pub(super) enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
+    Atmospheric((WorldId, Entity)),
 }
 
 pub(super) struct IblBindings {
@@ -138,6 +201,8 @@ struct CacheEntry {
     key: CacheKey,
     maps: EnvironmentViews,
     pending: bool,
+    atmosphere: Option<BakedAtmosphere>,
+    staged_atmosphere: Option<BakedAtmosphere>,
 }
 
 struct Lut {
@@ -148,6 +213,7 @@ struct Lut {
 /// Per-device IBL products. The host calls `abort_frame` for a rejected submission.
 #[derive(Default)]
 pub(super) struct IblCache {
+    frame: u64,
     entries: VecDeque<CacheEntry>,
     lut: Option<Lut>,
     fallback: Option<Fallback>,
@@ -161,12 +227,16 @@ pub(super) struct IblCache {
 
 impl IblCache {
     pub(super) fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
         if let Some(atlas) = self.staged_atlas.take() {
             self.atlas = Some(atlas);
         }
         self.replaced = None;
         for entry in &mut self.entries {
             entry.pending = false;
+            if let Some(atmosphere) = entry.staged_atmosphere.take() {
+                entry.atmosphere = Some(atmosphere);
+            }
         }
         if let Some(lut) = &mut self.lut {
             lut.pending = false;
@@ -179,15 +249,34 @@ impl IblCache {
         } else {
             self.entries.retain(|entry| !entry.pending);
         }
+        for entry in &mut self.entries {
+            entry.staged_atmosphere = None;
+        }
         self.staged_atlas = None;
         if self.lut.as_ref().is_some_and(|lut| lut.pending) {
             self.lut = None;
         }
     }
 
+    // Planning precedes begin_frame. Recording checks again against the active frame because
+    // another destination in the same submission may already have recorded this bake.
     pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
+        self.needs_bake_at(source, self.frame.saturating_add(1))
+    }
+
+    fn needs_bake_at(&self, source: IblSource<'_>, frame: u64) -> bool {
         let key = source.key();
-        !self.entries.iter().any(|entry| entry.key == key)
+        let Some(entry) = self.entries.iter().find(|entry| entry.key == key) else {
+            return true;
+        };
+        if let IblSource::Atmospheric(sky) = source {
+            return entry
+                .staged_atmosphere
+                .as_ref()
+                .or(entry.atmosphere.as_ref())
+                .is_none_or(|baked| sky.needs_update(baked, frame));
+        }
+        false
     }
 
     fn atlas(&self) -> Option<&SpecularAtlas> {
@@ -213,10 +302,22 @@ impl IblCache {
         radiance: &wgpu::Texture,
         target_environments: &HashSet<CacheKey>,
     ) -> Result<(), WgpuRenderError> {
-        if self.restore(context, source, target_environments)? {
+        self.restore(context, source, target_environments)?;
+        if !self.needs_bake_at(source, self.frame) {
             return Ok(());
         }
-        let slot = self.reserve_slot(context, target_environments)?;
+        let key = source.key();
+        let existing = self.entries.iter().position(|entry| entry.key == key);
+        let maps = if let Some(index) = existing {
+            self.entries[index].maps.clone()
+        } else {
+            let slot = self.reserve_slot(context, target_environments)?;
+            let irradiance = irradiance_buffer(
+                context,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            EnvironmentViews { irradiance, slot }
+        };
         let specular = &self
             .staged_atlas
             .as_ref()
@@ -227,12 +328,27 @@ impl IblCache {
             .texture;
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
-        let maps = baker.bake(context, source, &sampler, radiance, (specular, slot))?;
-        self.entries.push_back(CacheEntry {
-            key: source.key(),
-            maps,
-            pending: true,
-        });
+        baker.bake(context, source, &sampler, radiance, (specular, &maps))?;
+        let staged_atmosphere = match source {
+            IblSource::Atmospheric(sky) => Some(BakedAtmosphere {
+                radiance_key: sky.radiance_key(),
+                sun: Vec3::from_slice(&sky.params.sun),
+                moon: Vec3::from_slice(&sky.params.moon),
+                frame: self.frame,
+            }),
+            _ => None,
+        };
+        if let Some(index) = existing {
+            self.entries[index].staged_atmosphere = staged_atmosphere;
+        } else {
+            self.entries.push_back(CacheEntry {
+                key,
+                maps,
+                pending: true,
+                atmosphere: None,
+                staged_atmosphere,
+            });
+        }
         Ok(())
     }
 
@@ -267,6 +383,9 @@ impl IblCache {
         current.copy_from(context, previous, entry.maps.slot, slot);
         entry.maps.slot = slot;
         entry.pending = true;
+        // Restoring the original atlas restores the published sky. A graph whose camera needs
+        // a newer version records its bake again into this slot.
+        entry.staged_atmosphere = None;
         self.entries.push_back(entry);
         Ok(true)
     }
@@ -369,6 +488,7 @@ impl IblCache {
 struct Baker {
     project_hdr: BakePass,
     project_ldr: BakePass,
+    project_atmospheric: Option<BakePass>,
     downsample: BakePass,
     diffuse: BakePass,
     prefilter: BakePass,
@@ -381,6 +501,7 @@ impl Baker {
         Self {
             project_hdr: pass("project_hdr"),
             project_ldr: pass("project_ldr"),
+            project_atmospheric: None,
             downsample: pass("downsample_radiance"),
             diffuse: pass("project_diffuse"),
             prefilter: pass("prefilter_specular"),
@@ -388,13 +509,13 @@ impl Baker {
     }
 
     fn bake(
-        &self,
+        &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
         sampler: &wgpu::Sampler,
         radiance: &wgpu::Texture,
-        (specular, slot): (&wgpu::Texture, u32),
-    ) -> Result<EnvironmentViews, WgpuRenderError> {
+        (specular, maps): (&wgpu::Texture, &EnvironmentViews),
+    ) -> Result<(), WgpuRenderError> {
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
         match source {
             IblSource::Hdr(map) => {
@@ -421,6 +542,26 @@ impl Baker {
                     ],
                 );
             }
+            IblSource::Atmospheric(sky) => {
+                let uniform = context.upload_buffer(
+                    "nara_ibl_atmosphere",
+                    wgpu::BufferUsages::UNIFORM,
+                    bytemuck::bytes_of(&sky.params),
+                )?;
+                let project = self.project_atmospheric.get_or_insert_with(|| {
+                    let device = context.device;
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("nara_ibl_atmospheric_project"),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT)),
+                    });
+                    BakePass::new(device, &shader, "project_atmospheric_sky")
+                });
+                project.record(
+                    context,
+                    square(CUBE_SIZE, CUBE_LAYERS),
+                    &[texture_entry(0, &base), buffer_entry(7, &uniform)],
+                );
+            }
         }
         for mip in 1..CUBE_MIPS {
             let source = cube_view(radiance, mip - 1, Some(1));
@@ -429,10 +570,6 @@ impl Baker {
         }
 
         let source = cube_view(radiance, 0, None);
-        let irradiance = irradiance_buffer(
-            context,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        );
         self.diffuse.record(
             context,
             wgpu::Extent3d {
@@ -443,21 +580,21 @@ impl Baker {
             &[
                 texture_entry(3, &source),
                 sampler_entry(4, sampler),
-                buffer_entry(6, &irradiance),
+                buffer_entry(6, &maps.irradiance),
             ],
         );
 
         context.encoder.copy_texture_to_texture(
             radiance.as_image_copy(),
-            copy_slot(specular, slot, 0),
+            copy_slot(specular, maps.slot, 0),
             square(CUBE_SIZE, CUBE_LAYERS),
         );
         for mip in 1..CUBE_MIPS {
             self.prefilter
-                .record_cube(context, specular, slot, mip, &source, sampler);
+                .record_cube(context, specular, maps.slot, mip, &source, sampler);
         }
 
-        Ok(EnvironmentViews { irradiance, slot })
+        Ok(())
     }
 }
 

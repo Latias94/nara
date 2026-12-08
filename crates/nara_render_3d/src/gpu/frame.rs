@@ -20,7 +20,7 @@ use super::{
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     reflections::{Probe, ProbeBinding},
-    scene::Scene,
+    scene::{Background, Scene},
     shadows::{self, CASCADE_COUNT},
 };
 
@@ -193,6 +193,7 @@ pub(super) struct FrameData {
 
 struct ViewBindings {
     main: Binding,
+    atmosphere: Option<Binding>,
     cluster_words: Binding,
     first_cascade: Option<usize>,
     lighting: LightBindings,
@@ -351,10 +352,23 @@ impl FrameData {
                 None
             };
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
+            let atmosphere = match scene
+                .views
+                .get(&view.id)
+                .and_then(|settings| settings.background.as_ref())
+            {
+                Some(Background::Atmosphere(sky)) => Some(append(
+                    bytes,
+                    bytemuck::bytes_of(&sky.params),
+                    uniform_alignment,
+                )?),
+                _ => None,
+            };
             views.insert(
                 view.id,
                 ViewBindings {
                     main,
+                    atmosphere,
                     cluster_words,
                     first_cascade,
                     lighting: lighting.clone(),
@@ -502,6 +516,23 @@ impl FrameData {
                     },
                 ],
             }))
+    }
+
+    pub(super) fn atmospheric_sky_view(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        id: RenderViewId,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let view = self.view_bindings(id)?;
+        let sky = view
+            .atmosphere
+            .ok_or(WgpuRenderError::InvalidTarget("missing camera atmosphere"))?;
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_3d_atmospheric_sky_view"),
+            layout,
+            entries: &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
+        }))
     }
 
     pub(super) fn uniform_view(
