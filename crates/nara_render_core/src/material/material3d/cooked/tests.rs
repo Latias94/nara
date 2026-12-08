@@ -59,7 +59,7 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             let options = Material3dOptions {
                 tier,
                 vertex_bounds_padding: 0.5,
-                uses_scene_color: true,
+                uses_scene_color: tier != MaterialLayoutTier::FullPbr,
             };
             let compiled = compile_material_3d(&source, declared, options).unwrap();
             let shader = Material3dShaderAsset::from_compiled(compiled);
@@ -73,7 +73,11 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             assert_eq!(decoded.options(), options);
             assert_eq!(decoded.hooks(), original.hooks());
             assert_eq!(decoded.resource_layout(), original.resource_layout());
-            assert_eq!(decoded.resource_layout().bindings().len(), 6);
+            let expected_bindings = if options.uses_scene_color { 6 } else { 4 };
+            assert_eq!(
+                decoded.resource_layout().bindings().len(),
+                expected_bindings
+            );
             let layout = decoded.parameter_layout().unwrap();
             assert_eq!(layout.byte_size(), 16);
             assert_eq!(layout.fields()[0].name(), "tint");

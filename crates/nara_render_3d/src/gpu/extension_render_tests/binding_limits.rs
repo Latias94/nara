@@ -126,12 +126,18 @@ fn webgpu_default_limits_fullest_binding_combinations() {
     let readback = ImageReadback::new(&gpu, extent);
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    for (tier, stock_maps, extra_maps, spare_samplers) in [
-        (MaterialLayoutTier::FullPbr, 10, 0, true),
-        (MaterialLayoutTier::LeanPbr, 5, 5, true),
-        (MaterialLayoutTier::UnlitCustom, 1, 13, false),
+    for (tier, stock_maps, extra_maps, has_test_layers, spare_samplers) in [
+        (MaterialLayoutTier::FullPbr, 10, 0, false, true),
+        (MaterialLayoutTier::LeanPbr, 5, 4, true, true),
+        (MaterialLayoutTier::UnlitCustom, 1, 13, true, false),
     ] {
-        let custom = custom_material(tier, stock_maps, extra_maps, spare_samplers);
+        let custom = custom_material(
+            tier,
+            stock_maps,
+            extra_maps,
+            has_test_layers,
+            spare_samplers,
+        );
         world
             .entity_mut(surface)
             .insert((stock_material(tier, maps), custom));
@@ -155,9 +161,17 @@ fn webgpu_default_limits_fullest_binding_combinations() {
             assert_srgb(pixel(48, 21), Vec3::new(48.0 / 255.0, 0.25, blue), 2);
             assert_srgb(pixel(160, 21), Vec3::new(192.0 / 255.0, 0.5, blue), 2);
 
-            let custom_values = (0..extra_maps)
-                .map(extra_texel)
-                .chain(spare_samplers.then_some([96, 48]).into_iter().flatten());
+            let spare_expected = if has_test_layers {
+                [96, 48]
+            } else {
+                [160, 160]
+            };
+            let custom_values = (0..extra_maps).map(extra_texel).chain(
+                spare_samplers
+                    .then_some(spare_expected)
+                    .into_iter()
+                    .flatten(),
+            );
             assert_binding_row(pixel, 39, custom_values, "custom images and samplers");
             let stock_values = STOCK_MAPS[..stock_maps]
                 .iter()
@@ -310,9 +324,14 @@ fn custom_material(
     tier: MaterialLayoutTier,
     stock_maps: usize,
     extra_maps: usize,
+    has_test_layers: bool,
     spare_samplers: bool,
 ) -> Material3d {
-    let mut shader = String::from(BINDING_HOOKS);
+    let mut shader = String::from(if has_test_layers {
+        BINDING_HOOKS
+    } else {
+        BINDING_HOOKS_NO_LAYERS
+    });
     for index in 0..extra_maps {
         let binding = 6 + 2 * index;
         writeln!(
@@ -342,7 +361,11 @@ fn custom_material(
         .unwrap();
     }
 
-    shader.push_str(BINDING_LIGHTING);
+    shader.push_str(if has_test_layers {
+        BINDING_LIGHTING
+    } else {
+        BINDING_LIGHTING_NO_LAYERS
+    });
     let entries = extra_maps + 2 * usize::from(spare_samplers);
     writeln!(
         shader,
@@ -353,12 +376,21 @@ fn custom_material(
         writeln!(shader, "textureSampleLevel(test_image_{index}, test_sampler_{index}, vec2f(0.375, 0.5), 0.0).r,").unwrap();
     }
     if spare_samplers {
-        shader.push_str(
-            "textureSampleLevel(test_layers, test_linear, vec2f(0.375, 0.5), 0, 0.0).r,\n",
-        );
-        shader.push_str(
-            "textureSampleLevel(test_layers, test_repeat, vec2f(1.375, 0.5), 0, 0.0).r,\n",
-        );
+        if has_test_layers {
+            shader.push_str(
+                "textureSampleLevel(test_layers, test_linear, vec2f(0.375, 0.5), 0, 0.0).r,\n",
+            );
+            shader.push_str(
+                "textureSampleLevel(test_layers, test_repeat, vec2f(1.375, 0.5), 0, 0.0).r,\n",
+            );
+        } else {
+            shader.push_str(
+                "textureSampleLevel(base_image, test_linear, vec2f(0.375, 0.5), 0.0).r,\n",
+            );
+            shader.push_str(
+                "textureSampleLevel(base_image, test_repeat, vec2f(1.375, 0.5), 0.0).r,\n",
+            );
+        }
     }
     writeln!(
         shader,
@@ -410,12 +442,18 @@ fn custom_material(
     material
         .set_storage_bytes(bytemuck::cast_slice(&[0.5f32, 0.0, 0.0, 0.125]).to_vec())
         .unwrap();
-    material
-        .set_custom_image_array(4, vec![two_texels(48, 240), two_texels(192, 240)])
-        .unwrap();
-    material
-        .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
-        .unwrap();
+    if has_test_layers {
+        material
+            .set_custom_image_array(4, vec![two_texels(48, 240), two_texels(192, 240)])
+            .unwrap();
+        material
+            .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
+            .unwrap();
+    } else {
+        material
+            .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
+            .unwrap();
+    }
     for index in 0..extra_maps {
         let binding = 6 + 2 * index as u32;
         material
@@ -460,6 +498,33 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     return SurfaceOverrideOutput(base, input.world_normal, input.metallic, input.roughness,
         input.ao, input.emissive, input.alpha_cutoff);
 }
+";
+
+const BINDING_HOOKS_NO_LAYERS: &str = r"
+struct MaterialParameters { base_scale: vec4f }
+@group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+@group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
+@group(3) @binding(5) var test_layer_sampler: sampler;
+
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz,
+        input.world_normal, input.world_tangent);
+}
+
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    let base = vec4f(input.base_color.r * material_parameters.base_scale.x, input.base_color.gba);
+    return SurfaceOverrideOutput(base, input.world_normal, input.metallic, input.roughness,
+        input.ao, input.emissive, input.alpha_cutoff);
+}
+";
+
+const BINDING_LIGHTING_NO_LAYERS: &str = r"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    if input.uv0.y < 0.25 {
+        let tint_r = select(48.0 / 255.0, 192.0 / 255.0, input.uv0.x >= 0.5);
+        let scene = textureSampleLevel(scene_color_image, test_layer_sampler, input.screen_uv, 0.0);
+        return vec3f(tint_r, scene.g, input.base_color.r + material_storage[0].w);
+    }
 ";
 
 const BINDING_LIGHTING: &str = r"

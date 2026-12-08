@@ -19,7 +19,7 @@ use super::{
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
-    reflections::Probe,
+    reflections::{Probe, ProbeBinding},
     scene::Scene,
     shadows::{self, CASCADE_COUNT},
 };
@@ -413,7 +413,12 @@ impl FrameData {
         pipeline: &Pipelines,
         id: RenderViewId,
         [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
-        (ibl, ambient_visibility, reflections): (&IblBindings, &wgpu::TextureView, &wgpu::Buffer),
+        (ibl, ambient_visibility, lightmaps, probes): (
+            &IblBindings,
+            &wgpu::TextureView,
+            &wgpu::TextureView,
+            &ProbeBinding,
+        ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
@@ -446,8 +451,12 @@ impl FrameData {
                     resource: wgpu::BindingResource::TextureView(ambient_visibility),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(lightmaps),
+                },
+                wgpu::BindGroupEntry {
                     binding: 16,
-                    resource: reflections.as_entire_binding(),
+                    resource: probes.resource(),
                 },
             ],
         }))
@@ -460,7 +469,7 @@ impl FrameData {
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
         ibl: &IblBindings,
-        reflections: &wgpu::Buffer,
+        probes: &ProbeBinding,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let main = self.view_bindings(id)?.main;
         let sky = images.view(context, sky)?;
@@ -488,7 +497,7 @@ impl FrameData {
                     ibl_sampler,
                     wgpu::BindGroupEntry {
                         binding: 16,
-                        resource: reflections.as_entire_binding(),
+                        resource: probes.resource(),
                     },
                 ],
             }))

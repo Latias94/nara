@@ -721,7 +721,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         None,
         GpuDeviceRequirements {
             required_limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: 14,
+                max_sampled_textures_per_shader_stage: 15,
                 ..Default::default()
             },
             ..Default::default()

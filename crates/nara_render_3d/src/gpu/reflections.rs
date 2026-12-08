@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
@@ -20,6 +20,10 @@ use super::{
     ibl::{CacheKey, IblCache, IblSource, max_slots},
     scene::Scene,
 };
+
+mod irradiance;
+
+pub(super) use irradiance::{IrradianceExtractor, IrradianceProbe};
 
 pub(super) struct Environments {
     keys: HashSet<CacheKey>,
@@ -88,7 +92,7 @@ impl Environments {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ProbeData {
+pub(super) struct ReflectionProbeData {
     // WGSL mat3x3 stores each column in a vec4-sized stride.
     world_to_box: [[f32; 4]; 3],
     center_blend: [f32; 4],
@@ -97,20 +101,46 @@ pub(super) struct ProbeData {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ReflectionData {
-    info: [u32; 4],
+pub(super) struct ProbeHeader {
+    reflection_count: u32,
+    // Offsets into the shared vec4u array are in 16-byte words.
+    irradiance_offset: u32,
+    irradiance_count: u32,
+    irradiance_views: u32,
     camera_slots: [u32; MAX_VIEWS_PER_TARGET],
-    first: ProbeData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct ProbeBufferLayout {
+    header: ProbeHeader,
+    first_word: [u32; 4],
+}
+
+#[derive(Clone)]
+pub(super) struct ProbeBinding {
+    buffer: wgpu::Buffer,
+    size: u64,
+}
+
+impl ProbeBinding {
+    pub(super) fn resource(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(self.size),
+        })
+    }
 }
 
 #[derive(Default)]
-pub(super) struct ReflectionBuffer {
+pub(super) struct ProbeBuffer {
     bytes: Vec<u8>,
-    empty: Option<wgpu::Buffer>,
-    target: Option<wgpu::Buffer>,
+    empty: Option<ProbeBinding>,
+    target: Option<ProbeBinding>,
 }
 
-impl ReflectionBuffer {
+impl ProbeBuffer {
     pub(super) fn clear_target(&mut self) {
         self.target = None;
     }
@@ -120,25 +150,51 @@ impl ReflectionBuffer {
         context: &mut RenderPassContext<'_>,
         cache: &mut IblCache,
         scene: &Scene,
-    ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        const LABEL: &str = "nara_3d_reflections";
-        if let Some(buffer) = &self.target {
-            return Ok(buffer.clone());
+    ) -> Result<ProbeBinding, WgpuRenderError> {
+        const LABEL: &str = "nara_3d_probes";
+        const HEADER_SIZE: usize = size_of::<ProbeHeader>();
+        const REFLECTION_STRIDE: usize = size_of::<ReflectionProbeData>();
+        const WORD_SIZE: usize = size_of::<[u32; 4]>();
+        if let Some(binding) = &self.target {
+            return Ok(binding.clone());
         }
         let environments = scene.environments(context.device);
-        if environments.sources.is_empty() {
+        if environments.sources.is_empty() && scene.irradiance_probes.is_empty() {
             // WebGPU zero-initializes buffers before their first read.
             return Ok(self
                 .empty
                 .get_or_insert_with(|| {
-                    context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(LABEL),
-                        size: size_of::<ReflectionData>() as u64,
-                        usage: wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
-                    })
+                    let size = size_of::<ProbeBufferLayout>() as u64;
+                    ProbeBinding {
+                        buffer: context.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some(LABEL),
+                            size,
+                            usage: wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        }),
+                        size,
+                    }
                 })
                 .clone());
+        }
+        let probes = environments.probes(scene);
+        let limits = context.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size) as usize;
+        let reflection_bytes = probes
+            .len()
+            .checked_mul(REFLECTION_STRIDE)
+            .filter(|&size| size <= limit.saturating_sub(HEADER_SIZE))
+            .ok_or(WgpuRenderError::Capacity("3D reflection probes"))?;
+        let irradiance_start = HEADER_SIZE + reflection_bytes;
+        let max_irradiance = (limit - irradiance_start) / IrradianceProbe::STRIDE;
+        let selected_indices = select_irradiance_probes(&scene.irradiance_probes, max_irradiance);
+        let irradiance_count = selected_indices.len();
+        let size = (irradiance_start + irradiance_count * IrradianceProbe::STRIDE)
+            .max(size_of::<ProbeBufferLayout>());
+        if size > limit {
+            return Err(WgpuRenderError::Capacity(LABEL));
         }
         for source in environments.sources(scene) {
             if !cache.restore(context, source, environments.keys())? {
@@ -147,41 +203,80 @@ impl ReflectionBuffer {
                 ));
             }
         }
-        let probes = environments.probes(scene);
-        let probe_count = u32::try_from(probes.len())
-            .map_err(|_| WgpuRenderError::Capacity("3D reflection probes"))?;
-        let table_size = size_of::<ProbeData>() as u64 * u64::from(probe_count.max(1));
-        let size = (size_of::<ReflectionData>() - size_of::<ProbeData>()) as u64 + table_size;
-        if size > context.device.limits().max_storage_buffer_binding_size {
-            return Err(WgpuRenderError::Capacity("3D reflection probes"));
-        }
-        self.bytes.clear();
-        self.bytes
-            .try_reserve_exact(size as usize)
-            .map_err(|_| WgpuRenderError::Capacity("3D reflection probes"))?;
-        self.bytes
-            .extend_from_slice(bytemuck::bytes_of(&[probe_count, 0, 0, 0]));
-        let mut camera_slots = [0; MAX_VIEWS_PER_TARGET];
-        for (&id, slot) in scene.view_order.iter().zip(&mut camera_slots) {
+        let mut header = ProbeHeader {
+            reflection_count: probes.len() as u32,
+            irradiance_offset: (reflection_bytes / WORD_SIZE) as u32,
+            irradiance_count: irradiance_count as u32,
+            irradiance_views: selected_indices.iter().fold(0, |mask, &index| {
+                mask | scene.irradiance_probes[index].views()
+            }),
+            camera_slots: [0; MAX_VIEWS_PER_TARGET],
+        };
+        for (&id, slot) in scene.view_order.iter().zip(&mut header.camera_slots) {
             if let Some(source) = scene.camera_environment(id) {
                 *slot = baked_slot(cache, source)?;
             }
         }
+        self.bytes.clear();
         self.bytes
-            .extend_from_slice(bytemuck::bytes_of(&camera_slots));
+            .try_reserve_exact(size)
+            .map_err(|_| WgpuRenderError::Capacity(LABEL))?;
+        self.bytes.extend_from_slice(bytemuck::bytes_of(&header));
         for probe in probes {
             let slot = baked_slot(cache, probe.source())?;
             self.bytes
                 .extend_from_slice(bytemuck::bytes_of(&probe.data(slot)));
         }
-        if probe_count == 0 {
+        for &index in &selected_indices {
             self.bytes
-                .extend_from_slice(bytemuck::bytes_of(&ProbeData::zeroed()));
+                .extend_from_slice(scene.irradiance_probes[index].bytes());
         }
+        self.bytes.resize(size, 0);
         let buffer = context.upload_buffer(LABEL, wgpu::BufferUsages::STORAGE, &self.bytes)?;
-        self.target = Some(buffer.clone());
-        Ok(buffer)
+        let binding = ProbeBinding {
+            buffer,
+            size: size as u64,
+        };
+        self.target = Some(binding.clone());
+        Ok(binding)
     }
+}
+
+/// Preserves priority ordering while preventing one view's many probes from starving another
+/// lit view on the same target when storage buffer capacity truncates the list.
+fn select_irradiance_probes(probes: &[IrradianceProbe], max_count: usize) -> Vec<usize> {
+    if probes.len() <= max_count {
+        return (0..probes.len()).collect();
+    }
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::with_capacity(max_count);
+    let mut chosen = vec![false; probes.len()];
+    let mut covered_views = 0u32;
+    for (index, probe) in probes.iter().enumerate() {
+        let uncovered = probe.views() & !covered_views;
+        if uncovered != 0 {
+            selected.push(index);
+            chosen[index] = true;
+            covered_views |= probe.views();
+            if selected.len() == max_count {
+                break;
+            }
+        }
+    }
+    if selected.len() < max_count {
+        for (index, &picked) in chosen.iter().enumerate() {
+            if !picked {
+                selected.push(index);
+                if selected.len() == max_count {
+                    break;
+                }
+            }
+        }
+    }
+    selected.sort_unstable();
+    selected
 }
 
 fn baked_slot(cache: &mut IblCache, source: IblSource<'_>) -> Result<u32, WgpuRenderError> {
@@ -191,7 +286,7 @@ fn baked_slot(cache: &mut IblCache, source: IblSource<'_>) -> Result<u32, WgpuRe
 }
 
 pub(super) struct Probe {
-    data: ProbeData,
+    data: ReflectionProbeData,
     bounds: BoundingSphere,
     image: ProbeImage,
 }
@@ -225,7 +320,12 @@ pub(super) struct ReflectionExtractor {
 }
 
 impl ReflectionExtractor {
-    pub(super) fn capture(&mut self, world: &World, frusta: &[Frustum], probes: &mut Vec<Probe>) {
+    pub(super) fn capture<'a>(
+        &mut self,
+        world: &World,
+        frusta: impl Iterator<Item = &'a Frustum> + Clone,
+        probes: &mut Vec<Probe>,
+    ) {
         let mut candidates = Vec::new();
         for (entity, transform, probe, visibility) in self.runtime.iter(world) {
             if visibility.is_none_or(|visibility| visibility.get())
@@ -236,7 +336,7 @@ impl ReflectionExtractor {
                     || Some(ProbeImage::Hdr(probe.environment.clone())),
                 )
                 && frusta
-                    .iter()
+                    .clone()
                     .any(|frustum| frustum.intersects_sphere(value.bounds))
             {
                 candidates.push((probe.priority, entity, value));
@@ -256,7 +356,7 @@ impl ReflectionExtractor {
                     },
                 )
                 && frusta
-                    .iter()
+                    .clone()
                     .any(|frustum| frustum.intersects_sphere(value.bounds))
             {
                 candidates.push((probe.priority, entity, value));
@@ -276,7 +376,7 @@ impl Probe {
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) fn capture(world: &World, frusta: &[Frustum], probes: &mut Vec<Self>) {
         probes.clear();
-        ReflectionExtractor::default().capture(world, frusta, probes);
+        ReflectionExtractor::default().capture(world, frusta.iter(), probes);
     }
 
     fn new(
@@ -285,36 +385,22 @@ impl Probe {
         blend: f32,
         image: impl FnOnce() -> Option<ProbeImage>,
     ) -> Option<Self> {
-        if !extents.is_finite() || extents.min_element() <= 0.0 || !blend.is_finite() {
+        if !blend.is_finite() {
             return None;
         }
-        let box_to_world = transform * Mat4::from_scale(extents);
-        let center = box_to_world.w_axis.truncate();
-        let axes = Mat3::from_mat4(box_to_world);
-        let determinant = axes.determinant();
-        if !determinant.is_finite() || determinant == 0.0 {
-            return None;
-        }
-        let world_to_box = axes.try_inverse()?;
-        let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis].map(|axis| axis.as_dvec3());
-        // Opposite corners have equal radii. Four corners cover every affine image of the box.
-        let radius = [x + y + z, x - y - z, x - y + z, x + y - z]
-            .map(|corner| corner.length())
-            .into_iter()
-            .fold(0.0, f64::max);
-        let mut rounded = radius as f32;
-        if f64::from(rounded) < radius {
-            rounded = rounded.next_up();
-        }
+        let ProbeBox {
+            world_to_box,
+            bounds,
+        } = ProbeBox::new(transform, extents)?;
         Some(Self {
-            data: ProbeData {
+            data: ReflectionProbeData {
                 world_to_box: world_to_box
                     .to_cols_array_2d()
                     .map(|[x, y, z]| [x, y, z, 0.0]),
-                center_blend: center.extend(blend.clamp(0.0, 1.0)).to_array(),
+                center_blend: bounds.center().extend(blend.clamp(0.0, 1.0)).to_array(),
                 array_layer: [0; 4],
             },
-            bounds: BoundingSphere::new(center, rounded)?,
+            bounds,
             image: image()?,
         })
     }
@@ -330,9 +416,47 @@ impl Probe {
         (self.bounds.center(), self.bounds.radius())
     }
 
-    pub(super) fn data(&self, array_layer: u32) -> ProbeData {
+    pub(super) fn data(&self, array_layer: u32) -> ReflectionProbeData {
         let mut data = self.data;
         data.array_layer[0] = array_layer;
         data
+    }
+}
+
+struct ProbeBox {
+    world_to_box: Mat3,
+    bounds: BoundingSphere,
+}
+
+impl ProbeBox {
+    fn new(transform: Mat4, extents: Vec3) -> Option<Self> {
+        if !extents.is_finite() || extents.min_element() <= 0.0 {
+            return None;
+        }
+        let box_to_world = transform * Mat4::from_scale(extents);
+        let center = box_to_world.w_axis.truncate();
+        let axes = Mat3::from_mat4(box_to_world);
+        let determinant = axes.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let world_to_box = axes.try_inverse()?;
+        if !world_to_box.is_finite() {
+            return None;
+        }
+        let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis].map(|axis| axis.as_dvec3());
+        // Opposite corners have equal radii. Four corners cover every affine image of the box.
+        let radius = [x + y + z, x - y - z, x - y + z, x + y - z]
+            .map(|corner| corner.length())
+            .into_iter()
+            .fold(0.0, f64::max);
+        let mut rounded = radius as f32;
+        if f64::from(rounded) < radius {
+            rounded = rounded.next_up();
+        }
+        Some(Self {
+            world_to_box,
+            bounds: BoundingSphere::new(center, rounded)?,
+        })
     }
 }

@@ -632,7 +632,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
         None,
         GpuDeviceRequirements {
             required_limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: 14,
+                max_sampled_textures_per_shader_stage: 15,
                 ..Default::default()
             },
             ..Default::default()
@@ -641,7 +641,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     .unwrap();
     assert_eq!(
         gpu.device().limits().max_sampled_textures_per_shader_stage,
-        14
+        15
     );
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
@@ -702,7 +702,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
             assert_eq!(error.is_some(), rejected, "{error:?}");
             if rejected {
                 assert!(
-                    matches!(error, Some(WgpuRenderError::Validation(message)) if message.contains("14")),
+                    matches!(error, Some(WgpuRenderError::Validation(message)) if message.contains("15")),
                     "{error:?}"
                 );
             }

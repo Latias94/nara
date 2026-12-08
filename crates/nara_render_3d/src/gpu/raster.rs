@@ -204,14 +204,14 @@ impl DeviceData {
             unlit: None,
         };
         if (!wireframe && record.batches.has_pbr) || record.background.is_some() {
-            let reflections =
-                self.reflection_buffer
-                    .upload(context, &mut self.ibl, record.scene)?;
+            let probes = self
+                .probe_buffer
+                .upload(context, &mut self.ibl, record.scene)?;
             let ibl = self
                 .ibl
                 .bindings(context, record.background.and_then(Background::ibl_source))?;
             if !wireframe && record.batches.has_pbr {
-                bindings.mesh = Some(self.mesh_view(context, record, graph, &ibl, &reflections)?);
+                bindings.mesh = Some(self.mesh_view(context, record, graph, &ibl, &probes)?);
             }
             if let Some(background) = record.background {
                 let pipeline =
@@ -223,7 +223,7 @@ impl DeviceData {
                     &mut self.images,
                     (record.view.id, background.image.as_ref()),
                     &ibl,
-                    &reflections,
+                    &probes,
                 )?;
                 sky = Some((pipeline, binding));
             }
@@ -268,7 +268,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
         ibl: &IblBindings,
-        reflections: &wgpu::Buffer,
+        probes: &super::reflections::ProbeBinding,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = lit && !record.data.cascades(record.view.id).is_empty();
@@ -300,12 +300,13 @@ impl DeviceData {
         } else {
             context.white_image()?
         };
+        let lightmaps = self.lightmaps.view(context, lit);
         record.data.view(
             context.device,
             &self.pipelines,
             record.view.id,
             maps,
-            (ibl, &ambient_visibility, reflections),
+            (ibl, &ambient_visibility, lightmaps, probes),
         )
     }
 
