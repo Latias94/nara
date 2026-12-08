@@ -31,9 +31,9 @@ mod native {
         prelude::*,
         render_core::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
         render_wgpu::{
-            PostProcess2d, RenderPass, RenderPassContext, RenderPassRegistry,
-            RenderPresentationHook, ScreenFade2d, WgpuRenderError, desktop::DesktopPresentation,
-            wgpu,
+            GpuContext, PostProcess2d, RenderPass, RenderPassContext, RenderPassRegistry,
+            RenderPresentationHook, ScreenFade2d, TextureReadback, WgpuRenderError,
+            desktop::DesktopPresentation, wgpu,
         },
         ui::{UI_PLUGIN_ID, UiPlugin},
         window::{
@@ -42,6 +42,10 @@ mod native {
         },
     };
 
+    const COMPANION_EXTENT: Extent2d = Extent2d {
+        width: 16,
+        height: 16,
+    };
     const PANEL_START: u32 = 8;
     const PANEL_SIZE: u32 = 8;
     const SEAT: InputSeatId = InputSeatId::new(1);
@@ -87,14 +91,8 @@ mod native {
 
             // The swapchain is render-only. A companion image supports same-submission readback.
             let image = RenderImage2d::allocate_handle().map_err(setup_error)?;
-            let image_packet = RenderImagePacket::new(
-                image,
-                Extent2d {
-                    width: 16,
-                    height: 16,
-                },
-            )
-            .map_err(setup_error)?;
+            let image_packet =
+                RenderImagePacket::new(image, COMPANION_EXTENT).map_err(setup_error)?;
             let world = app.world_mut()?;
             let mut targets = world.resource_mut::<RenderImageTargets>();
             targets.insert(image_packet);
@@ -301,7 +299,7 @@ mod native {
 
     struct PanelPass {
         image: Handle<RenderImage2d>,
-        recorded: Option<(RenderFramePacket, wgpu::Device, wgpu::Buffer)>,
+        recorded: Option<(RenderFramePacket, GpuContext, TextureReadback)>,
         attempted_window: bool,
     }
 
@@ -319,31 +317,9 @@ mod native {
             draw_panel(context)?;
             if matches!(context.frame.target(), RenderFrameTarget::Window(_)) {
                 let image = context.frame_image(self.image).expect("companion image");
-                let pixels = context.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("UI composite readback"),
-                    size: 8,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                let mut source = image.texture().as_image_copy();
-                source.origin = wgpu::Origin3d {
-                    x: PANEL_START - 1,
-                    y: PANEL_START,
-                    z: 0,
-                };
-                context.encoder.copy_texture_to_buffer(
-                    source,
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &pixels,
-                        layout: Default::default(),
-                    },
-                    wgpu::Extent3d {
-                        width: 2,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                self.recorded = Some((context.frame.clone(), context.device.clone(), pixels));
+                let gpu = context.gpu_context();
+                let pixels = TextureReadback::record(gpu, context.encoder, image.texture())?;
+                self.recorded = Some((context.frame.clone(), gpu.clone(), pixels));
                 if !std::mem::replace(&mut self.attempted_window, true) {
                     return Err(WgpuRenderError::InvalidTarget(REJECTED_FRAME));
                 }
@@ -365,13 +341,14 @@ mod native {
             let RenderFrameTarget::Window(window) = frame.target() else {
                 return Ok(());
             };
-            let Some((_, device, pixels)) =
+            let Some((_, gpu, pixels)) =
                 self.recorded.take_if(|(recorded, ..)| *recorded == *frame)
             else {
                 return Ok(());
             };
             if world.resource::<UiState>().presented.is_none() {
-                check_pixels(&device, &pixels);
+                let pixels = pixels.read_timeout(&gpu, Duration::from_secs(5))?;
+                check_pixels(&pixels);
             }
 
             let scale = window.resolution.scale_factor as f32;
@@ -393,22 +370,13 @@ mod native {
         }
     }
 
-    fn check_pixels(device: &wgpu::Device, pixels: &wgpu::Buffer) {
-        let (send, receive) = mpsc::channel();
-        pixels.map_async(wgpu::MapMode::Read, .., move |result| {
-            send.send(result).unwrap()
-        });
-        let timeout = Duration::from_secs(5);
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(timeout),
-            })
-            .unwrap();
-        receive.recv_timeout(timeout).unwrap().unwrap();
-        let pixels = pixels.get_mapped_range(..).unwrap();
+    fn check_pixels(pixels: &[u8]) {
+        let offset = (PANEL_START * COMPANION_EXTENT.width + PANEL_START - 1) as usize * 4;
         // The green world fade survives outside the panel. The red panel is drawn above the fade.
-        assert_eq!(&pixels[..], &[0, 255, 0, 255, 255, 0, 0, 255]);
+        assert_eq!(
+            &pixels[offset..offset + 8],
+            &[0, 255, 0, 255, 255, 0, 0, 255]
+        );
     }
 
     fn draw_panel(context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {

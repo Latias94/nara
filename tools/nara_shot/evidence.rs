@@ -67,7 +67,7 @@ impl ViewWriter<'_> {
             .image
             .native_texture()
             .ok_or(CaptureError::MissingOutput)?;
-        let mut rgba = readback::image(gpu, texture)?;
+        let mut rgba = readback::readback_rgba8(gpu, texture)?;
         let raw_depth = buffers
             .depth
             .map(|readback| readback.read(gpu))

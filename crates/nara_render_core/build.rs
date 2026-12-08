@@ -97,6 +97,7 @@ fn build() -> Result<(), Box<dyn Error>> {
     let out = env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?;
     let out = Path::new(&out);
     let mut builtins = String::new();
+    let mut catalog = String::from("pub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
     for shader in build_shaders::all() {
         let name = shader.name;
         let entry = shader.entry;
@@ -143,7 +144,10 @@ fn build() -> Result<(), Box<dyn Error>> {
             builtins,
             "pub const {name}: &str = include_str!(\"{name}.wgsl\");"
         )?;
+        writeln!(catalog, "    ({name:?}, {name}),")?;
     }
+    catalog.push_str("];\n");
+    builtins.push_str(&catalog);
     fs::write(out.join("builtins.rs"), builtins)?;
 
     write_public_helpers(shaders, out)

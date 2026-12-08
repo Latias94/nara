@@ -1,12 +1,11 @@
 //! Headless GPU verification (`--verify`) and per-pass benchmark (`--bench`) harness for
-//! `toon_shrine`, with a zero-dependency RGBA PNG encoder for visual verification.
+//! `toon_shrine`.
 
 use std::{
     collections::BTreeMap,
     error::Error,
     fs,
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -17,8 +16,8 @@ use nara::{
         RenderImagePacket, RenderTarget,
     },
     render_wgpu::{
-        GpuContext, RenderDiagnostics, RenderFrameOutput, RenderPassRegistry, Renderer,
-        WgpuImageOutput, wgpu,
+        GpuContext, RenderDiagnostics, RenderFrameOutput, RenderPassRegistry, Renderer, poll_gpu,
+        readback_rgba8, wgpu, write_rgba8_png,
     },
 };
 
@@ -68,7 +67,7 @@ pub fn run_verify(out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         verify_visual_richness(label, &pixels)?;
         if let Some(dir) = &out_dir {
             let path = dir.join(filename);
-            write_rgba_png(&path, extent.width, extent.height, &pixels)?;
+            write_rgba8_png(&path, extent.width, extent.height, &pixels)?;
             println!("Saved screenshot: {}", path.display());
         }
     }
@@ -108,7 +107,7 @@ fn run_offscreen_session(
     style: ToonStyle,
     time_of_day: TimeOfDay,
     capture_final_pixels: bool,
-) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let context = GpuContext::request(instance, None)?;
@@ -175,15 +174,19 @@ fn run_offscreen_session(
         if capture_final_pixels && frame_index == total_frames {
             for (packet, image) in &output.images {
                 if packet.image() == main_packet.image() {
-                    final_pixels = read_image(&context, image, packet.extent())?;
+                    let texture = image
+                        .native_texture()
+                        .ok_or("GPU device lost during readback")?;
+                    final_pixels = readback_rgba8(&context, texture)?;
                 }
             }
         }
 
-        context.device().poll(wgpu::PollType::Wait {
-            submission_index: Some(output.report.submission),
-            timeout: Some(Duration::from_secs(10)),
-        })?;
+        poll_gpu(
+            &context,
+            Some(output.report.submission),
+            Duration::from_secs(10),
+        )?;
         renderer.poll_gpu()?;
 
         if is_steady {
@@ -249,60 +252,10 @@ fn render_all_targets(
     Ok(renderer.render_frame(world, &frame, &[])?)
 }
 
-fn read_image(
-    context: &GpuContext,
-    output: &WgpuImageOutput,
-    extent: Extent2d,
-) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
-    let texture = output
-        .native_texture()
-        .ok_or("GPU device lost during readback")?;
-    let stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("toon_shrine.readback"),
-        size: u64::from(stride) * u64::from(extent.height),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        wgpu::Extent3d {
-            width: extent.width,
-            height: extent.height,
-            depth_or_array_layers: 1,
-        },
-    );
-    let submission = context.queue().submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    context.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(Duration::from_secs(10)),
-    })?;
-    rx.recv_timeout(Duration::from_secs(10))??;
-    let mapped = buffer.slice(..).get_mapped_range()?;
-    let pixels = mapped
-        .chunks_exact(stride as usize)
-        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
-        .map(|px| [px[0], px[1], px[2], px[3]])
-        .collect();
-    drop(mapped);
-    buffer.unmap();
-    Ok(pixels)
-}
-
-fn verify_visual_richness(label: &str, pixels: &[[u8; 4]]) -> Result<(), Box<dyn Error>> {
+fn verify_visual_richness(label: &str, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
+    let (pixels, []) = rgba.as_chunks::<4>() else {
+        return Err(format!("{label}: incomplete RGBA8 pixel").into());
+    };
     if pixels.is_empty() {
         return Err(format!("{label}: empty pixel buffer").into());
     }
@@ -338,83 +291,4 @@ fn format_stats(samples: &mut [Duration]) -> String {
         pct(95),
         pct(99),
     )
-}
-
-fn write_rgba_png(
-    path: &Path,
-    width: u32,
-    height: u32,
-    pixels: &[[u8; 4]],
-) -> Result<(), Box<dyn Error>> {
-    let row_bytes = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
-    for row in pixels.chunks_exact(width as usize) {
-        raw.push(0);
-        for px in row {
-            raw.extend_from_slice(px);
-        }
-    }
-
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65_535 + 1) * 5 + 6);
-    zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut offset = 0;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(65_535);
-        let is_final = u8::from(offset + len == raw.len());
-        zlib.push(is_final);
-        let l16 = len as u16;
-        zlib.extend_from_slice(&l16.to_le_bytes());
-        zlib.extend_from_slice(&(!l16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8;
-    ihdr[9] = 6;
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
-    write_png_chunk(&mut png, b"IEND", &[]);
-    fs::write(path, png)?;
-    Ok(())
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut crc = crc32_update(0xFFFF_FFFF, chunk_type);
-    crc = crc32_update(crc, data) ^ 0xFFFF_FFFF;
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
 }

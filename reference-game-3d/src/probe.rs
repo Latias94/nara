@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeSet,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +15,7 @@ use nara::{
     render_wgpu::{
         GpuContext, RenderFrameOutput, Renderer,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
-        wgpu,
+        poll_gpu, readback_rgba8, wgpu,
     },
     scene::{
         animation::graph::{AnimationEvent, AnimationGraphPlayer},
@@ -252,7 +251,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .filter(|(a, b)| a != b)
                 .count();
         } else {
-            wait(&gpu, output.report.submission)?;
+            poll_gpu(&gpu, Some(output.report.submission), GPU_TIMEOUT)?;
         }
         if matches!(frame_index, 17 | 31 | 35) {
             let pose = rig
@@ -367,14 +366,6 @@ fn render(
     Ok(renderer.render_frame(world, &frame.build()?, &[])?)
 }
 
-fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) -> GameResult<()> {
-    gpu.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(GPU_TIMEOUT),
-    })?;
-    Ok(())
-}
-
 fn read(
     gpu: &GpuContext,
     output: &RenderFrameOutput,
@@ -388,44 +379,6 @@ fn read(
     let texture = image
         .native_texture()
         .ok_or("Relay Vault image is unavailable")?;
-    let size = texture.size();
-    let row = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let gpu_buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Relay Vault readback"),
-        size: u64::from(row) * u64::from(size.height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &gpu_buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            },
-        },
-        size,
-    );
-    let submission = gpu.queue().submit([encoder.finish()]);
-    let (send, receive) = mpsc::channel();
-    let slice = gpu_buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = send.send(result);
-    });
-    wait(gpu, submission)?;
-    receive.recv_timeout(GPU_TIMEOUT)??;
-    let bytes = slice.get_mapped_range()?;
-    Ok(bytes
-        .chunks_exact(row as usize)
-        .flat_map(|row| {
-            row[..size.width as usize * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-        })
-        .collect())
+    let rgba = readback_rgba8(gpu, texture)?;
+    Ok(rgba.as_chunks::<4>().0.to_vec())
 }

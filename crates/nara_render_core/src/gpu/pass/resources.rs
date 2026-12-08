@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use nara_asset::RuntimeAssetSource;
 
+use crate::RenderViewId;
+
 use crate::gpu::{
     FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuSubmission, PooledTextureDescriptor,
-    SamplerCache, TextureCache, TextureLease, WgpuNativeWorkStats, WgpuRenderError,
+    SamplerCache, TextureCache, TextureLease, View3dMetadata, WgpuNativeWorkStats, WgpuRenderError,
     work::GpuBoundary,
 };
 
@@ -14,6 +16,7 @@ pub struct GpuFrameResources {
     pub(super) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
     pub(super) frame: u64,
+    pub(in crate::gpu) view_3d_metadata: HashMap<RenderViewId, View3dMetadata>,
     pub(in crate::gpu) textures: TextureCache,
     transients: Vec<Arc<TextureLease>>,
 }
@@ -25,12 +28,14 @@ impl GpuFrameResources {
             images: GpuImageCache::new(context, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(context.device()),
             frame: 0,
+            view_3d_metadata: HashMap::new(),
             textures: TextureCache::default(),
             transients: Vec::new(),
         }
     }
 
     pub fn begin_frame(&mut self, epoch: GpuEpoch) {
+        self.view_3d_metadata.clear();
         self.frame = self.frame.saturating_add(1);
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);

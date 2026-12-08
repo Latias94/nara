@@ -21,7 +21,7 @@ use nara::{
     },
     render_wgpu::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, RenderViewPass,
-        ViewGraph, WgpuRenderError, wgpu,
+        View3dMetadata, ViewGraph, WgpuRenderError, wgpu,
     },
     render3d::Render3dShared,
     scene::spatial::{GlobalTransform3d, InheritedVisibility},
@@ -34,6 +34,7 @@ const STEP_OUTLINE: u8 = 3;
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MAX_POINT_LIGHTS: usize = 8;
+const FOG_START: f32 = 14.0;
 
 /// Visual shading mode selectable at runtime (`1` / `2` / `3`) or via CLI `--style`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,7 +584,7 @@ fn eval_cel_ramp(lit_factor: f32, style: f32) -> f32 {
 
 fn apply_aerial_fog(rgb: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let dist = length(world_pos - scene.camera_pos.xyz);
-    let fog_t = 1.0 - exp(-max(dist - 14.0, 0.0) * scene.bounce_tint_fog.w);
+    let fog_t = 1.0 - exp(-max(dist - scene.sky_horizon.w, 0.0) * scene.bounce_tint_fog.w);
     return mix(rgb, scene.fog_color_star.xyz, clamp(fog_t, 0.0, 0.62));
 }
 
@@ -1160,7 +1161,7 @@ impl ToonShrinePipeline {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<View3dMetadata, WgpuRenderError> {
         let mesh_keys: Vec<usize> = self
             .draws
             .iter()
@@ -1191,20 +1192,20 @@ impl ToonShrinePipeline {
         let preset = settings.time_of_day.lighting();
 
         let ViewMapping::ThreeD(mapping3d) = view.mapping else {
-            return Ok(());
+            return Err(WgpuRenderError::InvalidTarget(
+                "Toon Shrine requires a 3D view",
+            ));
         };
         let view_proj = mapping3d.world_to_clip_matrix();
-        let inv_view_proj = view_proj.inverse();
+        let inv_view_proj = mapping3d.clip_to_world_matrix();
         let normal_m3 = mapping3d
             .world_to_view_normal_matrix()
             .unwrap_or(Mat3::IDENTITY);
         let view_rot = Mat4::from_mat3(normal_m3);
-        let eye = view
-            .viewport_to_ray(Vec2::new(
-                view.viewport.physical_x as f32 + view.viewport.physical_width as f32 * 0.5,
-                view.viewport.physical_y as f32 + view.viewport.physical_height as f32 * 0.5,
-            ))
-            .map_or(Vec3::new(0.0, 5.0, 14.0), |ray| ray.origin());
+        let eye = mapping3d
+            .camera_world_position()
+            .or_else(|| mapping3d.ray(Vec2::ZERO).map(|ray| ray.origin()))
+            .unwrap_or(Vec3::new(0.0, 5.0, 14.0));
         let shadow_view_proj = Self::build_shadow_matrix(preset.sun_dir);
 
         let mut lights = [GpuPointLight {
@@ -1262,7 +1263,7 @@ impl ToonShrinePipeline {
                 preset.sky_horizon.x,
                 preset.sky_horizon.y,
                 preset.sky_horizon.z,
-                1.0,
+                FOG_START,
             ],
             cloud_lit: [
                 preset.cloud_lit.x,
@@ -1322,7 +1323,35 @@ impl ToonShrinePipeline {
                 ],
             });
         self.cached_view_bindings = Some((scene_bg, mesh_keys));
-        Ok(())
+        let viewport = view.viewport;
+        let attachment_extent = context.target.extent;
+        let size = Vec2::new(
+            attachment_extent.width as f32,
+            attachment_extent.height as f32,
+        );
+        let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+        let viewport_size = Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        );
+        let min = (origin + 0.5) / size;
+        let max = (origin + viewport_size - 0.5) / size;
+        Ok(View3dMetadata {
+            view_proj,
+            inv_view_proj,
+            camera_position: eye,
+            viewport,
+            attachment_extent,
+            scene_color_bounds: Vec4::new(min.x, min.y, max.x, max.y),
+            sun_direction: preset.sun_dir,
+            sun_radiance: preset.sun_color,
+            ambient_color: preset.bounce_tint,
+            sky_horizon: preset.sky_horizon,
+            sky_zenith: preset.sky_zenith,
+            fog_color: preset.fog_color,
+            fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
+            fog_mode: 2,
+        })
     }
 }
 
@@ -1488,9 +1517,12 @@ impl RenderViewPass for ToonShrinePipeline {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if step == STEP_SHADOW {
+        if step == STEP_SHADOW || self.cached_view_bindings.is_none() {
             self.cached_view_bindings = None;
-            self.prepare_view_gpu_data(context, view)?;
+            let metadata = self.prepare_view_gpu_data(context, view)?;
+            context.publish_view_3d_metadata(view.id, metadata);
+        }
+        if step == STEP_SHADOW {
             let shadow_target = pass.write(0)?.target;
             let (scene_bg, mesh_keys) = self
                 .cached_view_bindings
@@ -1536,10 +1568,6 @@ impl RenderViewPass for ToonShrinePipeline {
             drop(rpass);
             context.record_draw_calls(draws);
             return Ok(());
-        }
-
-        if self.cached_view_bindings.is_none() {
-            self.prepare_view_gpu_data(context, view)?;
         }
 
         match step {
@@ -1816,7 +1844,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(textureDimensions(scene_tex));
+    let dims = vec2<i32>(ink.params.yz);
     let coord = clamp(vec2<i32>(input.clip.xy), vec2<i32>(0), dims - vec2<i32>(1));
     let c0 = textureLoad(scene_tex, coord, 0);
 
@@ -2021,6 +2049,21 @@ impl PostProcessPass for InkCreasePostProcess {
         let depth_in = pass.read(1)?.target;
         let normal_in = pass.read(2)?.target;
         let color_out = pass.write(0)?.target;
+        let metadata = context
+            .frame
+            .views()
+            .iter()
+            .rev()
+            .find_map(|view| context.view_3d_metadata(view.id))
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing Toon Shrine 3D view metadata",
+            ))?;
+        let extent = metadata.attachment_extent;
+        if extent != color_out.extent {
+            return Err(WgpuRenderError::InvalidTarget(
+                "Toon Shrine 3D view metadata extent mismatch",
+            ));
+        }
 
         let preset = self.settings.time_of_day.lighting();
         let crease_strength = if !self.settings.outlines_enabled {
@@ -2042,12 +2085,7 @@ impl PostProcessPass for InkCreasePostProcess {
                 preset.ink_color.z,
                 crease_strength,
             ],
-            params: [
-                halftone,
-                color_out.extent.width as f32,
-                color_out.extent.height as f32,
-                0.0,
-            ],
+            params: [halftone, extent.width as f32, extent.height as f32, 0.0],
         };
         let ub = context.upload_buffer(
             "toon_shrine.ink_post.ub",
