@@ -11,10 +11,12 @@ use nara_render_core::{
     material::{
         CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
     },
-    shader::builtin::{PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT},
+    shader::builtin::{
+        ATMOSPHERIC_SKY, PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
+    },
 };
 
-use crate::MsaaSamples;
+use crate::{MsaaSamples, sky::AtmosphereParams};
 
 use super::{
     DrawPass,
@@ -98,7 +100,7 @@ struct PipelineKey(PassPipeline, MaterialPipelineKey);
 pub(super) enum PassPipeline {
     Mesh(MeshPipeline, wgpu::TextureFormat, MsaaSamples, DrawLayer),
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
-    Sky(wgpu::TextureFormat, MsaaSamples),
+    Sky(wgpu::TextureFormat, MsaaSamples, bool),
     Depth(MeshPipeline, MsaaSamples, bool),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
@@ -160,10 +162,12 @@ pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     shader: wgpu::ShaderModule,
+    atmospheric_shader: Option<wgpu::ShaderModule>,
     fallback_shaders: [Option<wgpu::ShaderModule>; 3],
     pub(super) view_layout: wgpu::BindGroupLayout,
     pub(super) unlit_view_layout: wgpu::BindGroupLayout,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
+    pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
     pub(super) depth_view_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     material_full_layout: wgpu::BindGroupLayout,
@@ -242,6 +246,13 @@ impl Pipelines {
                 storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
             ],
         );
+        let atmospheric_sky_layout = layout(
+            "nara_3d_atmospheric_sky_view",
+            &[
+                buffer_entry::<ViewData>(0, FRAGMENT, wgpu::BufferBindingType::Uniform),
+                buffer_entry::<AtmosphereParams>(1, FRAGMENT, wgpu::BufferBindingType::Uniform),
+            ],
+        );
         let view_entry = buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform);
         let unlit_view_layout = layout("nara_3d_unlit_view", &[view_entry]);
         let depth_view_layout = layout("nara_3d_depth_view", &[view_entry]);
@@ -303,10 +314,12 @@ impl Pipelines {
             device: device.clone(),
             pipeline_cache,
             shader,
+            atmospheric_shader: None,
             fallback_shaders: Default::default(),
             view_layout,
             unlit_view_layout,
             sky_view_layout,
+            atmospheric_sky_layout,
             depth_view_layout,
             geometry_layout,
             material_full_layout,
@@ -390,11 +403,12 @@ impl Pipelines {
         &mut self,
         format: wgpu::TextureFormat,
         samples: MsaaSamples,
+        atmosphere: bool,
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         Ok(self
             .fallback(
-                PassPipeline::Sky(format, samples),
+                PassPipeline::Sky(format, samples, atmosphere),
                 MaterialLayoutTier::FullPbr,
                 false,
                 frame,
@@ -428,7 +442,19 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let shader = self.stock_shader(tier, fallback);
+        let shader = if matches!(kind, PassPipeline::Sky(_, _, true)) {
+            self.atmospheric_shader
+                .get_or_insert_with(|| {
+                    self.device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("nara_3d_atmospheric_sky"),
+                            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(ATMOSPHERIC_SKY)),
+                        })
+                })
+                .clone()
+        } else {
+            self.stock_shader(tier, fallback)
+        };
         let pipeline = self.create_pipeline(kind, tier, &shader, None);
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
@@ -499,15 +525,19 @@ impl Pipelines {
                 wgpu::CompareFunction::GreaterEqual,
                 Some(color_target(format, false)),
             ),
-            PassPipeline::Sky(format, _) => (
-                &self.sky_view_layout,
+            PassPipeline::Sky(format, _, atmosphere) => (
+                if atmosphere {
+                    &self.atmospheric_sky_layout
+                } else {
+                    &self.sky_view_layout
+                },
                 false,
                 "vs_sky",
                 Some("fs_sky"),
                 wgpu::PrimitiveState::default(),
                 false,
                 wgpu::CompareFunction::Always,
-                Some(color_target(format, true)),
+                Some(color_target(format, !atmosphere)),
             ),
             PassPipeline::Depth(key, _, _) => (
                 &self.depth_view_layout,
@@ -584,7 +614,7 @@ impl Pipelines {
         let samples = match kind {
             PassPipeline::Mesh(_, _, samples, _)
             | PassPipeline::Wireframe(_, _, samples)
-            | PassPipeline::Sky(_, samples)
+            | PassPipeline::Sky(_, samples, _)
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Outline(_, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,

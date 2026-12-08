@@ -154,6 +154,8 @@ mod tests {
             ("PBR_FALLBACK_FULL", builtin::PBR_FALLBACK_FULL),
             ("PBR_FALLBACK_LEAN", builtin::PBR_FALLBACK_LEAN),
             ("PBR_FALLBACK_UNLIT", builtin::PBR_FALLBACK_UNLIT),
+            ("ATMOSPHERIC_SKY", builtin::ATMOSPHERIC_SKY),
+            ("IBL_ATMOSPHERIC_PROJECT", builtin::IBL_ATMOSPHERIC_PROJECT),
             ("IBL_BAKE", builtin::IBL_BAKE),
             ("MSAA_DEPTH", builtin::MSAA_DEPTH),
             ("GTAO", builtin::GTAO),

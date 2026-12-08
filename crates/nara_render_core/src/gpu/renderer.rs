@@ -896,6 +896,7 @@ impl Renderer {
                 let (world_instances, draw_calls) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]
                         {
                             timing = None;

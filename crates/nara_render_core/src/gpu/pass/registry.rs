@@ -329,6 +329,16 @@ impl RenderPassRegistry {
         }
     }
 
+    pub(in crate::gpu) fn finish_unpresented_target(
+        &mut self,
+        frame: &RenderFramePacket,
+        submitted: bool,
+    ) {
+        for pass in self.views.values_mut() {
+            pass.finish_unpresented_target(frame, submitted);
+        }
+    }
+
     pub(crate) fn abort_frame(&mut self) {
         for pass in self.views.values_mut() {
             pass.abort_frame();
@@ -483,6 +493,7 @@ impl RenderPassRegistry {
             RenderFrameTarget::Image(image) => {
                 let registration = frame.image_registration();
                 if registration.is_some_and(|registration| !registration.is_live()) {
+                    self.finish_unpresented_target(frame, true);
                     return;
                 }
                 let image = image.image();

@@ -2,6 +2,7 @@ use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use super::{CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, FORMAT, OUTPUT, SAMPLED, STORAGE, square};
 
+#[derive(Clone)]
 pub(super) struct SpecularAtlas {
     pub(super) texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
