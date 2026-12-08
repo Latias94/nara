@@ -204,6 +204,8 @@ pub enum TreeGenerationError {
         min: f32,
         max: f32,
     },
+    #[error("screen coverage must strictly decrease in 0..=1 and produce distinct LOD distances")]
+    InvalidScreenCoverage,
     #[error("invalid generated tree mesh: {0}")]
     Mesh(#[from] MeshAssetError),
     #[error("invalid generated tree material: {0}")]
@@ -247,15 +249,24 @@ impl GeneratedTreeLods {
         Ok(())
     }
 
-    /// Converts descending fractions of the viewport height to the stock LOD distance bands.
+    /// Converts strictly descending fractions in `0..=1` to the stock LOD distance bands.
     /// The conversion estimates coverage using the tree's bounding radius and a 90° vertical FOV.
     /// A zero final fraction keeps the far mesh visible at any distance. Use the returned groups
     /// on the bark and canopy entities with their respective materials and LOD 0 meshes.
-    pub fn to_lod_groups(&self, screen_coverage: [f32; 3]) -> (LodGroup3d, LodGroup3d) {
-        let cutoffs = screen_coverage.map(|fraction| {
-            let distance = self.radius / fraction;
-            (fraction.is_finite() && fraction > 0.0 && distance.is_finite()).then_some(distance)
-        });
+    pub fn to_lod_groups(
+        &self,
+        screen_coverage: [f32; 3],
+    ) -> Result<(LodGroup3d, LodGroup3d), TreeGenerationError> {
+        let [near, middle, far] = screen_coverage;
+        if !(near <= 1.0 && near > middle && middle > far && far >= 0.0) {
+            return Err(TreeGenerationError::InvalidScreenCoverage);
+        }
+        let cutoffs =
+            screen_coverage.map(|fraction| (fraction > 0.0).then(|| self.radius / fraction));
+        let [near, middle, far] = cutoffs.map(|distance| distance.unwrap_or(f32::INFINITY));
+        if !cutoffs.into_iter().flatten().all(f32::is_finite) || near >= middle || middle >= far {
+            return Err(TreeGenerationError::InvalidScreenCoverage);
+        }
         let [bark, canopy] = self.products.map(|products| LodGroup3d {
             levels: products
                 .into_iter()
@@ -268,7 +279,7 @@ impl GeneratedTreeLods {
                 .collect(),
             hysteresis: 0.0,
         });
-        (bark, canopy)
+        Ok((bark, canopy))
     }
 }
 

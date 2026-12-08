@@ -279,7 +279,7 @@ impl TreeBuilder<'_> {
                 self.bark.vertex(
                     center + outward * radius,
                     normal,
-                    tangent,
+                    tangent.extend(1.0),
                     Vec2::new(u, t * length),
                     Vec3::splat(shade).extend(1.0),
                 );
@@ -289,7 +289,7 @@ impl TreeBuilder<'_> {
             for side in 0..sides {
                 let a = first + row * (sides + 1) + side;
                 let b = a + sides + 1;
-                self.bark.indices.extend([a, a + 1, b, a + 1, b + 1, b]);
+                self.bark.indices.extend([[a, a + 1, b], [a + 1, b + 1, b]]);
             }
         }
         self.cap(branch, first + steps * (sides + 1), reference, 1.0);
@@ -309,7 +309,7 @@ impl TreeBuilder<'_> {
         self.bark.vertex(
             position,
             normal,
-            tangent,
+            tangent.extend(1.0),
             Vec2::splat(0.5),
             Vec4::splat(0.85),
         );
@@ -319,7 +319,7 @@ impl TreeBuilder<'_> {
             self.bark.vertex(
                 self.bark.positions[index],
                 normal,
-                tangent,
+                tangent.extend(1.0),
                 Vec2::new(cos, if tip { sin } else { -sin }) * 0.5 + 0.5,
                 self.bark.colors[index],
             );
@@ -327,7 +327,7 @@ impl TreeBuilder<'_> {
             let b = center + 1 + (side + 1) % sides;
             self.bark
                 .indices
-                .extend(if tip { [center, a, b] } else { [center, b, a] });
+                .push(if tip { [center, a, b] } else { [center, b, a] });
         }
     }
 
@@ -375,14 +375,14 @@ struct MeshBuilder {
     tangents: Vec<Vec4>,
     uv: Vec<Vec2>,
     colors: Vec<Vec4>,
-    indices: Vec<u32>,
+    indices: Vec<[u32; 3]>,
 }
 
 impl MeshBuilder {
-    fn vertex(&mut self, position: Vec3, normal: Vec3, tangent: Vec3, uv: Vec2, color: Vec4) {
+    fn vertex(&mut self, position: Vec3, normal: Vec3, tangent: Vec4, uv: Vec2, color: Vec4) {
         self.positions.push(position);
         self.normals.push(normal);
-        self.tangents.push(tangent.extend(1.0));
+        self.tangents.push(tangent);
         self.uv.push(uv);
         self.colors.push(color.clamp(Vec4::ZERO, Vec4::ONE));
     }
@@ -396,40 +396,46 @@ impl MeshBuilder {
         self.vertex(
             leaf.center + leaf.normal * leaf.radius * 0.28,
             leaf.normal,
-            x,
+            x.extend(1.0),
             Vec2::splat(0.5),
             leaf.color,
         );
         self.vertex(
             leaf.center - leaf.normal * leaf.radius * 0.16,
             -leaf.normal,
-            x,
+            x.extend(-1.0),
             Vec2::splat(0.5),
             tint,
         );
         for side in 0..sides {
             let (sin, cos) = sin_cos_turns(side as f32 / sides as f32);
-            let outline = (x * cos + y * (sin * leaf.aspect)) * rng.range_f32(0.78, 1.12);
-            let normal =
-                (outline + leaf.normal * 0.46 + leaf.outward * 0.37).normalize_or(leaf.normal);
-            let tangent = (x - normal * x.dot(normal)).normalize_or(perpendicular(normal));
-            self.vertex(
-                leaf.center + outline * leaf.radius,
-                normal,
-                tangent,
-                Vec2::new(cos, sin) * 0.5 + 0.5,
-                tint,
-            );
-            let a = top + 2 + side;
-            let b = top + 2 + (side + 1) % sides;
-            self.indices.extend([top, a, b, top + 1, b, a]);
+            let scale = rng.range_f32(0.78, 1.12);
+            let outline = (x * cos + y * (sin * leaf.aspect)) * scale;
+            let position = leaf.center + outline * leaf.radius;
+            let uv = Vec2::new(cos, sin) * (0.44 * scale) + 0.5;
+            // Both faces use the same UV axes. The flipped underside normal reverses the
+            // tangent frame's handedness, so each face needs its own rim vertices.
+            for sign in [1.0, -1.0] {
+                let face = leaf.normal * sign;
+                let normal = (outline + face * 0.46 + leaf.outward * 0.37).normalize_or(face);
+                let tangent = (x - normal * x.dot(normal)).normalize_or(perpendicular(normal));
+                self.vertex(position, normal, tangent.extend(sign), uv, tint);
+            }
+            let a = top + 2 + 2 * side;
+            let b = top + 2 + 2 * ((side + 1) % sides);
+            self.indices.extend([[top, a, b], [top + 1, b + 1, a + 1]]);
         }
     }
 
-    fn finish(self) -> Result<MeshAsset, MeshAssetError> {
+    fn finish(mut self) -> Result<MeshAsset, MeshAssetError> {
+        // Thin twig radii can disappear when added to the final f32 vertex positions.
+        self.indices.retain(|triangle| {
+            let [a, b, c] = triangle.map(|index| self.positions[index as usize]);
+            (b - a).cross(c - a).length_squared() > 0.0
+        });
         MeshAsset::new(
             self.positions,
-            self.indices,
+            self.indices.into_flattened(),
             MeshAttributes {
                 normals: Some(self.normals),
                 tangents: Some(self.tangents),

@@ -14,12 +14,15 @@ use nara_render_core::{
 
 use crate::{
     Heightfield3dAsset,
+    clipmap::{MAX_RINGS, ring_transforms},
     gpu::{Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb},
 };
 
-use super::FoliageField3d;
+use super::{FoliageField3d, TerrainClipmap};
 
-const WORKGROUP_EDGE: u32 = 8;
+const CULL_LANES: u32 = 64;
+const GROUP_SCAN_SIZE: u64 = 16;
+const RESIZE_DELAY: u64 = 60;
 const BLADE_SIZE: u64 = 48;
 const MAX_BLADES: u32 = 524_288;
 const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
@@ -28,15 +31,21 @@ const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct FoliageUniform {
     view: ViewUniform,
-    world_from_local: [[f32; 4]; 4],
+    grid_axes: [[f32; 4]; 3],
+    height_from_eye: [f32; 4],
     normal_from_local: [[f32; 4]; 3],
     frustum: [[f32; 4]; 6],
     local_from_grid: [[f32; 4]; 2],
     camera_spacing: [f32; 4],
-    grid_origin_eye: [f32; 4],
-    cells: [i32; 4],
+    grid_offsets: [f32; 4],
+    cell_origin: [u32; 4],
+    cells: [u32; 4],
     field: [u32; 4],
     terrain: [f32; 4],
+    splat_grid: [f32; 4],
+    clipmap: [u32; 4],
+    morph_bands: [f32; 4],
+    rings: [[f32; 4]; MAX_RINGS],
     limits: [f32; 4],
     blade: [f32; 4],
     wind: [f32; 4],
@@ -47,60 +56,91 @@ pub(super) struct FoliageUniform {
 impl FoliageUniform {
     pub(super) fn new(
         surface: &Surface<FoliageField3d>,
+        clipmap: Option<&TerrainClipmap>,
         view: &RenderFeature3dView<'_>,
         elapsed: f64,
+        device_capacity: u32,
     ) -> Option<Self> {
         let field = &surface.component;
-        let terrain = &field.heightfield;
+        let splats = &field.heightfield;
+        let terrain = clipmap.map_or(splats, |clipmap| &clipmap.heightfield);
         let distance = finite(field.view_distance, 85.0).clamp(0.1, 100_000.0);
-        // Bound dispatch work for very small spacing or very large fields. The effective grid
-        // stays the same wherever the camera moves.
-        let spacing = finite(field.spacing, 0.30).max(0.01).max(distance / 512.0);
-        let radius = (distance / spacing).ceil() + 1.0;
-
-        // The sampling plane is perpendicular to transformed local Y. It is world XZ on a
-        // level terrain, and maps back to local XZ even on a tilted or sheared heightfield.
+        // At most 1024 cells per axis, including the partial cells at both ends.
+        let spacing = finite(field.spacing, 0.30).max(0.01).max(distance / 511.0);
+        let camera = view.camera_position;
         let transform = surface.world_from_local;
+        let size = terrain.size();
+
+        // Project onto the plane perpendicular to local Y, including on tilted terrain.
         let up = Vec3::from(transform.matrix3.y_axis).try_normalize()?;
         let axis = if up.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
         let x = (axis - up * axis.dot(up)).normalize();
-        let z = x.cross(up);
-        let project = |v: Vec3| Vec2::new(x.dot(v), z.dot(v));
-        let eye = project(view.camera_position);
-        let origin = project(transform.translation.into());
-        let center = (eye / spacing).floor();
-        if !center.is_finite() || center.abs().max_element() > (1 << 22) as f32 {
-            return None;
-        }
-        let size = terrain.size();
-        let extent = project(transform.matrix3.x_axis.into()).abs() * (size.x * 0.5)
-            + project(transform.matrix3.z_axis.into()).abs() * (size.y * 0.5);
-        let min = (center - radius).max(((origin - extent) / spacing).floor());
-        let max = (center + radius).min(((origin + extent) / spacing).floor());
-        if !min.cmple(max).all() {
-            return None;
-        }
-        let cell_count = (max - min).as_ivec2() + 1;
-        let from_grid = [x, z].map(|axis| {
+        let axes = [x, x.cross(up)];
+        let origin = Vec3::from(transform.translation);
+        let eye_from_field = camera.as_dvec3() - origin.as_dvec3();
+        let [x, z] = axes.map(|axis| {
+            let axis = axis.as_dvec3();
+            let extent = axis
+                .dot(Vec3::from(transform.matrix3.x_axis).as_dvec3())
+                .abs()
+                * f64::from(size.x)
+                * 0.5
+                + axis
+                    .dot(Vec3::from(transform.matrix3.z_axis).as_dvec3())
+                    .abs()
+                    * f64::from(size.y)
+                    * 0.5;
+            GridAxis::new(
+                axis.dot(camera.as_dvec3()),
+                axis.dot(eye_from_field),
+                extent,
+                f64::from(spacing),
+                f64::from(distance),
+            )
+        });
+        let (x, z) = (x?, z?);
+        let from_grid = axes.map(|axis| {
             let local = surface.local_from_world.transform_vector3(axis);
             [local.x, local.z, 0.0, 0.0]
         });
-
+        let [x_bits, z_bits] =
+            [x.count, z.count].map(|count| count.next_power_of_two().trailing_zeros());
         let direction = field.wind_direction.try_normalize().unwrap_or(Vec2::X);
+        let frequency = finite(field.wind_gust_scale, 0.42).clamp(0.0, 16.0);
+        let gust_direction = direction * 0.63 + Vec2::new(-direction.y, direction.x) * 0.84;
+        let spatial_phase = |axis: Vec2| {
+            (f64::from(axis.x) * f64::from(camera.x) + f64::from(axis.y) * f64::from(camera.z))
+                * f64::from(frequency)
+        };
         let phase = f64::from(finite(field.wind_speed, 1.8)) * elapsed;
-        let rolling = phase.rem_euclid(std::f64::consts::TAU) as f32;
-        let gust = (phase * 0.61).rem_euclid(std::f64::consts::TAU) as f32;
+        let rolling = (phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU) as f32;
+        let gust =
+            (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let minimum_height = finite(field.blade_height_min, 0.38).clamp(0.01, 64.0);
+
+        // Rebase the clip transform in f64 before the shader adds centimeter-scale offsets.
+        let eye = camera.extend(1.0).as_dvec4();
         let [row_x, row_y, row_z, row_w] = view
             .view_proj
             .transpose()
             .to_cols_array_2d()
-            .map(Vec4::from_array);
+            .map(Vec4::from_array)
+            .map(|row| row.truncate().extend(row.as_dvec4().dot(eye) as f32));
+        let relative_view = RenderFeature3dView {
+            view_proj: Mat4::from_cols(row_x, row_y, row_z, row_w).transpose(),
+            ..*view
+        };
+        let pixel_x = 2.0 / view.viewport.physical_width as f32;
+        let pixel_y = 2.0 / view.viewport.physical_height as f32;
+        // The vertex shader widens edges by up to half a pixel. Expanding the clip inequalities
+        // before normalizing gives the corresponding world margin in perspective and orthographic views.
+        let side_x = row_w * (1.0 + 0.5 * pixel_x);
+        let side_y = row_w * (1.0 + 0.5 * pixel_y);
         let frustum = [
-            row_w + row_x,
-            row_w - row_x,
-            row_w + row_y,
-            row_w - row_y,
+            side_x + row_x,
+            side_x - row_x,
+            side_y + row_y,
+            side_y - row_y,
             row_z,
             row_w - row_z,
         ]
@@ -112,17 +152,32 @@ impl FoliageUniform {
                 [0.0; 4]
             }
         });
+        let height_from_eye =
+            (transform.matrix3.transpose() * up).extend(-up.as_dvec3().dot(eye_from_field) as f32);
+        let grid_axes = Mat3::from_cols(axes[0], up, axes[1]);
+        let (resolution, ring_count, rings) =
+            clipmap.map_or((0, 0, [[0.0; 4]; MAX_RINGS]), |clipmap| {
+                let local_eye = surface.local_from_world.transform_point3(camera);
+                (
+                    clipmap.resolution,
+                    clipmap.rings as u32,
+                    ring_transforms(terrain, local_eye, clipmap.resolution, clipmap.rings),
+                )
+            });
         Some(Self {
-            view: ViewUniform::new(view),
-            world_from_local: Mat4::from(transform).to_cols_array_2d(),
+            view: ViewUniform::new(&relative_view),
+            grid_axes: padded_mat3(grid_axes),
+            height_from_eye: height_from_eye.to_array(),
             normal_from_local: padded_mat3(
                 Mat3::from(surface.local_from_world.matrix3).transpose(),
             ),
             frustum,
             local_from_grid: from_grid,
-            camera_spacing: view.camera_position.extend(spacing).to_array(),
-            grid_origin_eye: [origin.x, origin.y, eye.x, eye.y],
-            cells: [min.x as i32, min.y as i32, cell_count.x, cell_count.y],
+            camera_spacing: camera.extend(spacing).to_array(),
+            grid_offsets: [x.from_eye, z.from_eye, x.from_field, z.from_field],
+            // The low bits identify the absolute world cell for the shader's wrapping hash.
+            cell_origin: [x.first as u32, z.first as u32, 0, 0],
+            cells: [x.count, z.count, x_bits, z_bits],
             field: [
                 terrain.columns() as u32,
                 terrain.rows() as u32,
@@ -135,6 +190,16 @@ impl FoliageUniform {
                 terrain.height_scale(),
                 finite(field.min_elevation, 0.35),
             ],
+            splat_grid: [
+                splats.columns() as f32,
+                splats.rows() as f32,
+                splats.size().x,
+                splats.size().y,
+            ],
+            clipmap: [resolution, ring_count, 0, 0],
+            // Matches the snap blend and height morph bands in world3d::terrain.
+            morph_bands: [0.50, 0.72, 0.75, 1.0],
+            rings,
             limits: [
                 finite(field.max_slope_cos, 0.78).clamp(0.0, 1.0),
                 finite(field.splat_threshold, 0.25).clamp(0.0, 1.0),
@@ -145,20 +210,15 @@ impl FoliageUniform {
                 finite(field.blade_width, 0.07).clamp(0.002, 16.0),
                 minimum_height,
                 finite(field.blade_height_max, 0.85).clamp(minimum_height, 64.0),
-                0.0,
+                field.max_blades.clamp(1, MAX_BLADES).min(device_capacity) as f32,
             ],
             wind: [
                 direction.x,
                 direction.y,
                 finite(field.wind_strength, 0.30).clamp(0.0, 1.5),
-                finite(field.wind_gust_scale, 0.42).clamp(0.0, 16.0),
+                frequency,
             ],
-            phases: [
-                rolling,
-                gust,
-                2.0 / view.viewport.physical_width as f32,
-                2.0 / view.viewport.physical_height as f32,
-            ],
+            phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
                 field.root_color,
                 field.tip_color,
@@ -166,6 +226,50 @@ impl FoliageUniform {
                 field.subsurface_color,
             ]
             .map(|color| rgb(color).extend(0.0).to_array()),
+        })
+    }
+
+    fn workgroups(&self) -> u32 {
+        (1u32 << (self.cells[2] + self.cells[3])).div_ceil(CULL_LANES)
+    }
+}
+
+struct GridAxis {
+    first: i64,
+    count: u32,
+    from_eye: f32,
+    from_field: f32,
+}
+
+impl GridAxis {
+    fn new(
+        eye: f64,
+        eye_from_field: f64,
+        extent: f64,
+        spacing: f64,
+        distance: f64,
+    ) -> Option<Self> {
+        let center = (eye / spacing).floor();
+        if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&center) {
+            return None;
+        }
+        let eye_offset = (-spacing).mul_add(center, eye);
+        let field_offset = eye_offset - eye_from_field;
+        let first = ((eye_offset - distance) / spacing)
+            .floor()
+            .max(((field_offset - extent) / spacing).floor());
+        let last = ((eye_offset + distance) / spacing)
+            .floor()
+            .min(((field_offset + extent) / spacing).floor());
+        if first > last {
+            return None;
+        }
+        let from_eye = spacing.mul_add(first, -eye_offset);
+        Some(Self {
+            first: (center as i64).checked_add(first as i64)?,
+            count: (last - first) as u32 + 1,
+            from_eye: from_eye as f32,
+            from_field: (from_eye + eye_from_field) as f32,
         })
     }
 }
@@ -183,7 +287,9 @@ struct Slot {
     blades: wgpu::Buffer,
     indirect: wgpu::Buffer,
     render: wgpu::BindGroup,
-    cull: Option<(HeightfieldKey, wgpu::BindGroup)>,
+    cull: Option<([HeightfieldKey; 2], wgpu::BindGroup)>,
+    last_used: u64,
+    lower_demand: Option<(u64, u32)>,
 }
 
 impl Slot {
@@ -191,6 +297,7 @@ impl Slot {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         layout: &wgpu::BindGroupLayout,
         capacity: u32,
+        submission: u64,
     ) -> Result<Self, WgpuRenderError> {
         let parameters = gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nara_foliage3d_uniform"),
@@ -198,12 +305,7 @@ impl Slot {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let blades = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_foliage3d_blades"),
-            size: u64::from(capacity) * BLADE_SIZE,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let blades = blade_buffer(gpu, capacity);
         let indirect = immutable_buffer(
             gpu,
             "nara_foliage3d_indirect",
@@ -224,19 +326,72 @@ impl Slot {
             indirect,
             render,
             cull: None,
+            last_used: submission,
+            lower_demand: None,
         })
+    }
+
+    fn resize_if_needed(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        layout: &wgpu::BindGroupLayout,
+        capacity: u32,
+        submission: u64,
+    ) {
+        let resident = (self.blades.size() / BLADE_SIZE) as u32;
+        if submission - self.last_used > 1 || capacity > resident / 2 {
+            self.lower_demand = None;
+        }
+        self.last_used = submission;
+        let replacement = if capacity > resident {
+            Some(capacity)
+        } else if capacity <= resident / 2 {
+            let (since, peak) = self.lower_demand.get_or_insert((submission, capacity));
+            *peak = (*peak).max(capacity);
+            (submission - *since >= RESIZE_DELAY).then_some(*peak)
+        } else {
+            None
+        };
+        if let Some(replacement) = replacement {
+            self.blades = blade_buffer(gpu, replacement);
+            self.render = bind_buffers(
+                gpu.device(),
+                "nara_foliage3d_draw",
+                layout,
+                [&self.parameters, &self.blades],
+            );
+            self.cull = None;
+            self.lower_demand = None;
+        }
     }
 }
 
+fn blade_buffer(gpu: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32) -> wgpu::Buffer {
+    gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_foliage3d_blades"),
+        size: u64::from(capacity) * BLADE_SIZE,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+struct CullScratch {
+    workgroups: u32,
+    bindings: wgpu::BindGroup,
+}
+
 pub(super) struct FoliageGpu {
-    compute: wgpu::ComputePipeline,
+    compute: [wgpu::ComputePipeline; 3],
     compute_layout: wgpu::BindGroupLayout,
+    scratch_layout: wgpu::BindGroupLayout,
+    scratch: Option<CullScratch>,
     render_shader: wgpu::ShaderModule,
     render_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
     slots: Vec<Slot>,
+    submission: u64,
 }
 
 impl FoliageGpu {
@@ -254,15 +409,29 @@ impl FoliageGpu {
             label: Some("nara_foliage3d_cull"),
             entries: &compute_entries,
         });
+        let scratch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_scan"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ..buffer_layout(0, write)
+            }],
+        });
         let compute_pipeline_layout =
-            pipeline_layout(device, &compute_layout, "nara_foliage3d_cull");
-        let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("nara_foliage3d_cull"),
-            layout: Some(&compute_pipeline_layout),
-            module: &shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D),
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: None,
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_foliage3d_cull"),
+                bind_group_layouts: &[Some(&compute_layout), Some(&scratch_layout)],
+                immediate_size: 0,
+            });
+        let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D);
+        let compute = ["cs_count", "cs_scan", "cs_main"].map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&compute_pipeline_layout),
+                module: &cull_shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         });
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_draw"),
@@ -277,12 +446,38 @@ impl FoliageGpu {
         Self {
             compute,
             compute_layout,
+            scratch_layout,
+            scratch: None,
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D),
             pipeline_layout: pipeline_layout(device, &render_layout, "nara_foliage3d_draw"),
             render_layout,
             pipelines: HashMap::new(),
             fields: HashMap::new(),
             slots: Vec::new(),
+            submission: 0,
+        }
+    }
+
+    pub(super) fn blade_limit(device: &wgpu::Device) -> u32 {
+        let limits = device.limits();
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        (bytes / BLADE_SIZE).min(u64::from(MAX_BLADES)) as u32
+    }
+
+    pub(super) fn begin_submission(&mut self) {
+        self.submission = self.submission.saturating_add(1);
+        // Each submission uses a contiguous prefix, so only its idle suffix can expire.
+        while self
+            .slots
+            .last()
+            .is_some_and(|slot| self.submission - slot.last_used > RESIZE_DELAY)
+        {
+            self.slots.pop();
+        }
+        if self.slots.is_empty() {
+            self.scratch = None;
         }
     }
 
@@ -293,21 +488,18 @@ impl FoliageGpu {
             if slot
                 .cull
                 .as_ref()
-                .is_some_and(|(key, _)| !self.fields.contains_key(key))
+                .is_some_and(|(keys, _)| keys.iter().any(|key| !self.fields.contains_key(key)))
             {
                 slot.cull = None;
             }
         }
     }
 
-    pub(super) fn prepare_draw(
+    fn cache_heightfield(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        index: usize,
-        field: &FoliageField3d,
-        uniform: &FoliageUniform,
-    ) -> Result<(), WgpuRenderError> {
-        let asset = &field.heightfield;
+        asset: &Arc<Heightfield3dAsset>,
+    ) -> Result<HeightfieldKey, WgpuRenderError> {
         let key = (
             Arc::as_ptr(asset) as usize,
             asset.heights().len(),
@@ -344,58 +536,98 @@ impl FoliageGpu {
             );
         }
 
-        let limits = gpu.device().limits();
-        let device_capacity = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size)
-            / BLADE_SIZE;
-        let capacity = u64::from(field.max_blades.clamp(1, MAX_BLADES)).min(device_capacity) as u32;
+        Ok(key)
+    }
+
+    pub(super) fn prepare_draw(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        index: usize,
+        [heights, splats]: [&Arc<Heightfield3dAsset>; 2],
+        uniform: &FoliageUniform,
+        (upload, offset): (&wgpu::Buffer, u64),
+    ) -> Result<(), WgpuRenderError> {
+        let capacity = uniform.blade[3] as u32;
         if capacity == 0 {
             return Err(WgpuRenderError::Capacity("nara_foliage3d_blades"));
         }
+        let height_key = self.cache_heightfield(gpu, heights)?;
+        let splat_key = self.cache_heightfield(gpu, splats)?;
+        let keys = [height_key, splat_key];
+        let workgroups = uniform.workgroups();
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|scratch| scratch.workgroups < workgroups)
+        {
+            let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_foliage3d_scan"),
+                size: u64::from(workgroups) * GROUP_SCAN_SIZE,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.scratch = Some(CullScratch {
+                workgroups,
+                bindings: bind_buffers(
+                    gpu.device(),
+                    "nara_foliage3d_scan",
+                    &self.scratch_layout,
+                    [&buffer],
+                ),
+            });
+        }
         if index == self.slots.len() {
-            self.slots
-                .push(Slot::new(gpu, &self.render_layout, capacity)?);
-        } else if self.slots[index].blades.size() < u64::from(capacity) * BLADE_SIZE {
-            self.slots[index] = Slot::new(gpu, &self.render_layout, capacity)?;
+            self.slots.push(Slot::new(
+                gpu,
+                &self.render_layout,
+                capacity,
+                self.submission,
+            )?);
         }
         let slot = &mut self.slots[index];
-        let mut uniform = *uniform;
-        uniform.blade[3] = capacity as f32;
-        gpu.write_buffer(&slot.parameters, 0, bytemuck::bytes_of(&uniform));
-        gpu.encoder().clear_buffer(&slot.indirect, 4, Some(4));
-        if slot.cull.as_ref().is_some_and(|(cached, _)| *cached != key) {
+        slot.resize_if_needed(gpu, &self.render_layout, capacity, self.submission);
+        gpu.encoder().copy_buffer_to_buffer(
+            upload,
+            offset,
+            &slot.parameters,
+            0,
+            size_of::<FoliageUniform>() as u64,
+        );
+        if slot
+            .cull
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached != keys)
+        {
             slot.cull = None;
         }
         let (_, bindings) = slot.cull.get_or_insert_with(|| {
-            let samples = &self.fields[&key];
             (
-                key,
+                keys,
                 bind_buffers(
                     gpu.device(),
                     "nara_foliage3d_cull",
                     &self.compute_layout,
                     [
                         &slot.parameters,
-                        &samples.heights,
-                        &samples.splats,
+                        &self.fields[&height_key].heights,
+                        &self.fields[&splat_key].splats,
                         &slot.blades,
                         &slot.indirect,
                     ],
                 ),
             )
         });
+        let scratch = self.scratch.as_ref().expect("cull scan buffer is resident");
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("nara_foliage3d_cull"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.compute);
         pass.set_bind_group(0, &*bindings, &[]);
-        pass.dispatch_workgroups(
-            (uniform.cells[2] as u32).div_ceil(WORKGROUP_EDGE),
-            (uniform.cells[3] as u32).div_ceil(WORKGROUP_EDGE),
-            1,
-        );
+        pass.set_bind_group(1, &scratch.bindings, &[]);
+        for (pipeline, count) in self.compute.iter().zip([workgroups, 1, workgroups]) {
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(count, 1, 1);
+        }
         Ok(())
     }
 

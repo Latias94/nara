@@ -3,15 +3,21 @@ import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog};
 
 struct Foliage {
     view: WorldView,
-    world_from_local: mat4x4f,
+    grid_axes: mat3x3f, // X, up, and Z axes of the world sampling grid.
+    height_from_eye: vec4f, // Projects local terrain coordinates onto the grid's up axis.
     normal_from_local: mat3x3f,
     frustum: array<vec4f, 6>,
     local_from_grid: array<vec4f, 2>,
     camera_spacing: vec4f, // World-space eye and grid cell size.
-    grid_origin_eye: vec4f, // Field origin and eye projected into the sampling plane.
-    cells: vec4i, // Minimum world cell and dispatch size.
+    grid_offsets: vec4f, // First grid cell relative to the eye and to the field origin.
+    cell_origin: vec4u, // Low integer bits of the first absolute world cell.
+    cells: vec4u, // Cell counts and ceil(log2(count)) on X and Z.
     field: vec4u, // Source columns, rows, seed, and splat channel (4+ disables filtering).
     terrain: vec4f, // Source XZ extent, height scale, and minimum world elevation.
+    splat_grid: vec4f, // Splat columns, rows, and XZ extent.
+    clipmap: vec4u, // Ring resolution and effective count. Zero count uses source triangles.
+    morph_bands: vec4f, // Anchor blend start/end, height blend start/end.
+    rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     limits: vec4f, // Minimum up cosine, minimum splat weight, view and LOD distances.
     blade: vec4f, // Width, minimum and maximum height, capacity.
     wind: vec4f, // XZ direction, strength relative to blade height, and spatial frequency.
@@ -20,7 +26,7 @@ struct Foliage {
 }
 
 struct Blade {
-    world_pos: vec3f,
+    position_from_eye: vec3f,
     height: f32,
     facing_sin_cos: vec2f,
     width: f32,
@@ -55,7 +61,7 @@ fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
     let blade_up = normalize(mix(vec3f(0.0, 1.0, 0.0), blade.terrain_normal, 0.22));
     let breeze = grass.wind.xy;
     let wind_side = vec2f(-breeze.y, breeze.x);
-    let uv = blade.world_pos.xz * grass.wind.w;
+    let uv = blade.position_from_eye.xz * grass.wind.w;
     let wave = sin(dot(uv, breeze) - grass.phases.x);
     let gust = sin(dot(uv, breeze * 0.63 + wind_side * 0.84) - grass.phases.y + blade.tint);
     let displacement = grass.wind.z * (breeze * (0.42 + 0.48 * wave) + wind_side * (0.24 * gust));
@@ -63,15 +69,15 @@ fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
     let bend = displacement + lean;
     let span = blade_up * (blade.height / sqrt(1.0 + dot(bend, bend)));
     let curve = vec3f(bend.x, 0.0, bend.y) * blade.height;
-    let center = blade.world_pos + span * t + curve * (t * t);
+    let center = blade.position_from_eye + span * t + curve * (t * t);
     let tangent = span + curve * (2.0 * t);
     let normal = unit(cross(across, tangent), blade.terrain_normal);
     let side = select(-1.0, 1.0, vertex % 2u == 1u);
     let taper = (1.0 - t) * (1.0 + t * 0.62);
     let edge = across * (0.5 * blade.width * taper);
-    let world = center + side * edge;
+    let point = center + side * edge;
     let center_clip = grass.view.view_proj * vec4f(center, 1.0);
-    var clip = grass.view.view_proj * vec4f(world, 1.0);
+    var clip = grass.view.view_proj * vec4f(point, 1.0);
     if center_clip.w > 0.0 && t < 1.0 {
         let vertical = screen_direction(center_clip, tangent);
         let lateral = unit(vec3f(vertical.y, -vertical.x, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
@@ -81,7 +87,7 @@ fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
         let delta = lateral * grass.phases.zw * (select(-side, side, half_width >= 0.0) * widening * clip.w);
         clip = vec4f(clip.xy + delta, clip.zw);
     }
-    return BladeVertex(clip, world, normal, blade.terrain_normal, t, blade.tint);
+    return BladeVertex(clip, point + grass.camera_spacing.xyz, normal, blade.terrain_normal, t, blade.tint);
 }
 
 fn henyey_greenstein(cos_theta: f32) -> f32 {

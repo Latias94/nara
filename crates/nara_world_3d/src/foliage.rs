@@ -1,4 +1,4 @@
-//! GPU-cullable single-blade grass anchored to a heightfield's source triangles.
+//! GPU-cullable single-blade grass anchored to terrain or a standalone heightfield.
 
 mod gpu;
 
@@ -7,7 +7,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use nara_app::VirtualTime;
 use nara_core::{Color, Vec2};
 use nara_ecs::{
-    Component, World,
+    Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
@@ -17,12 +17,17 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 
-use crate::{Heightfield3dAsset, gpu::Surface};
+use crate::{
+    Heightfield3dAsset, Terrain3d,
+    clipmap::{effective_ring_count, ring_resolution},
+    gpu::Surface,
+};
 use gpu::{FoliageGpu, FoliageUniform};
 
 /// Grass covering a heightfield. Place this on the terrain entity or use its world transform.
 /// Spacing and blade sizes are in world units. This component honors inherited visibility and
-/// the entity's optional [`RenderLayers`].
+/// the entity's optional [`RenderLayers`]. A paired [`Terrain3d`] supplies the rendered surface
+/// in views that draw it. This component's heightfield still supplies the splat mask.
 #[derive(Clone, Debug, Component)]
 #[require(Transform3d)]
 pub struct FoliageField3d {
@@ -112,20 +117,56 @@ impl PartialEq for FoliageField3d {
 }
 
 type FieldQuery = (
+    Entity,
     &'static FoliageField3d,
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
-    Option<&'static RenderLayers>,
 );
+
+struct TerrainClipmap {
+    heightfield: Arc<Heightfield3dAsset>,
+    resolution: u32,
+    rings: usize,
+    layers: RenderLayers,
+}
+
+impl From<&Terrain3d> for TerrainClipmap {
+    fn from(terrain: &Terrain3d) -> Self {
+        let resolution = ring_resolution(terrain.ring_grid_resolution);
+        Self {
+            heightfield: Arc::clone(&terrain.heightfield),
+            resolution,
+            rings: effective_ring_count(&terrain.heightfield, resolution, terrain.lod_rings),
+            layers: terrain.render_layers,
+        }
+    }
+}
+
+struct ExtractedField {
+    surface: Surface<FoliageField3d>,
+    layers: RenderLayers,
+    terrain: Option<TerrainClipmap>,
+}
+
+impl ExtractedField {
+    fn clipmap(&self, mask: RenderLayers) -> Option<&TerrainClipmap> {
+        self.terrain
+            .as_ref()
+            .filter(|terrain| mask.intersects(terrain.layers))
+    }
+}
 
 /// Computes and draws visible grass in the stock 3D opaque pass.
 #[derive(Default)]
 pub struct FoliageFeature3d {
     query: Option<(WorldId, QueryState<FieldQuery>)>,
-    fields: Vec<(Surface<FoliageField3d>, RenderLayers)>,
+    fields: Vec<ExtractedField>,
+    uniforms: Vec<FoliageUniform>,
+    pending: Vec<usize>,
     view_layers: HashMap<RenderViewId, RenderLayers>,
     elapsed: f64,
     stamp: Option<RenderPresentationStamp>,
+    recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
     draws: Range<usize>,
     pipeline: Option<wgpu::RenderPipeline>,
@@ -134,17 +175,7 @@ pub struct FoliageFeature3d {
 
 impl RenderFeature3d for FoliageFeature3d {
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        // Extraction runs per destination. Queue writes precede all commands in the submission,
-        // so even across destinations each queued draw needs a different uniform/indirect slot.
-        let stamp = frame.presentation_stamp();
-        let same_submission = match stamp.submission_id {
-            Some(id) => self.stamp.and_then(|previous| previous.submission_id) == Some(id),
-            None => self.stamp == Some(stamp),
-        };
-        if !same_submission {
-            self.next_slot = 0;
-        }
-        self.stamp = Some(stamp);
+        self.stamp = Some(frame.presentation_stamp());
         self.elapsed = frame
             .captured_time()
             .map(|time| time.virtual_time())
@@ -179,7 +210,7 @@ impl RenderFeature3d for FoliageFeature3d {
         }
         if let Some((_, query)) = &self.query {
             self.fields.extend(query.iter_manual(world).filter_map(
-                |(field, transform, visibility, layers)| {
+                |(entity, field, transform, visibility)| {
                     if !field.enabled || !visibility.get() {
                         return None;
                     }
@@ -192,15 +223,17 @@ impl RenderFeature3d for FoliageFeature3d {
                         return None;
                     }
                     let local_from_world = world_from_local.inverse();
-                    local_from_world.is_finite().then(|| {
-                        (
-                            Surface {
-                                component: field.clone(),
-                                world_from_local,
-                                local_from_world,
-                            },
-                            layers.copied().unwrap_or_default(),
-                        )
+                    local_from_world.is_finite().then(|| ExtractedField {
+                        surface: Surface {
+                            component: field.clone(),
+                            world_from_local,
+                            local_from_world,
+                        },
+                        layers: world
+                            .get::<RenderLayers>(entity)
+                            .copied()
+                            .unwrap_or_default(),
+                        terrain: world.get::<Terrain3d>(entity).map(TerrainClipmap::from),
                     })
                 },
             ));
@@ -212,31 +245,71 @@ impl RenderFeature3d for FoliageFeature3d {
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        // The renderer extracts both for planning and for recording. Only actual recording
+        // ages the slots, once for all views and destinations in the submission.
+        let same_submission = match self.stamp.and_then(|stamp| stamp.submission_id) {
+            Some(id) => self.recording_stamp.and_then(|stamp| stamp.submission_id) == Some(id),
+            None => self.recording_stamp == self.stamp,
+        };
+        if !same_submission {
+            self.recording_stamp = self.stamp;
+            self.next_slot = 0;
+            if let Some(state) = &mut self.gpu {
+                state.begin_submission();
+            }
+        }
         self.pipeline = None;
         self.draws = self.next_slot..self.next_slot;
         let Some(&mask) = self.view_layers.get(&view.view.id) else {
             return Ok(());
         };
-        for (field, layers) in &self.fields {
-            if !mask.intersects(*layers) {
+        self.uniforms.clear();
+        self.pending.clear();
+        let device_capacity = FoliageGpu::blade_limit(gpu.device());
+        for (index, field) in self.fields.iter().enumerate() {
+            if !mask.intersects(field.layers) {
                 continue;
             }
-            let Some(uniform) = FoliageUniform::new(field, view, self.elapsed) else {
-                continue;
-            };
-            let state = self
-                .gpu
-                .get_or_insert_with(|| FoliageGpu::new(gpu.device()));
-            state.prepare_draw(gpu, self.next_slot, &field.component, &uniform)?;
+            if let Some(uniform) = FoliageUniform::new(
+                &field.surface,
+                field.clipmap(mask),
+                view,
+                self.elapsed,
+                device_capacity,
+            ) {
+                self.uniforms.push(uniform);
+                self.pending.push(index);
+            }
+        }
+        if self.uniforms.is_empty() {
+            return Ok(());
+        }
+        let upload = gpu.upload_buffer(
+            "nara_foliage3d_uniforms",
+            wgpu::BufferUsages::COPY_SRC,
+            bytemuck::cast_slice(&self.uniforms),
+        )?;
+        let state = self
+            .gpu
+            .get_or_insert_with(|| FoliageGpu::new(gpu.device()));
+        for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
+            let field = &self.fields[index];
+            let splats = &field.surface.component.heightfield;
+            let heights = field
+                .clipmap(mask)
+                .map_or(splats, |terrain| &terrain.heightfield);
+            state.prepare_draw(
+                gpu,
+                self.next_slot,
+                [heights, splats],
+                uniform,
+                (&upload, (ordinal * size_of::<FoliageUniform>()) as u64),
+            )?;
             self.next_slot += 1;
         }
         self.draws.end = self.next_slot;
-        if !self.draws.is_empty()
-            && let Some(state) = &mut self.gpu
-        {
-            self.pipeline = Some(state.pipeline(gpu.device(), view));
-            gpu.record_draw_calls(self.draws.len());
-        }
+        self.pipeline = Some(state.pipeline(gpu.device(), view));
+        gpu.record_draw_calls(self.draws.len());
         Ok(())
     }
 
@@ -254,6 +327,7 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn clear_caches(&mut self) {
         self.stamp = None;
+        self.recording_stamp = None;
         self.next_slot = 0;
         self.draws = 0..0;
         self.pipeline = None;

@@ -1,4 +1,4 @@
-use nara_asset::{AssetServer, Assets};
+use nara_asset::{AssetServer, Assets, model::MeshAsset};
 use nara_core::Color;
 use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 
@@ -31,18 +31,69 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
                     assert!(normal[index].dot(tangent[index].truncate()).abs() < 0.0001);
                     assert!(uv[index].is_finite());
                 }
-                let mut indices = mesh.indices().iter();
-                while let (Some(a), Some(b), Some(c)) =
-                    (indices.next(), indices.next(), indices.next())
-                {
-                    let [a, b, c] = [a, b, c].map(|index| mesh.positions()[index as usize]);
-                    assert!((b - a).cross(c - a).length_squared() > 0.0, "{preset:?}");
+                assert_triangles_have_area(mesh);
+            }
+        }
+
+        for mesh in &first.canopy {
+            let uv = mesh.attributes().tex_coords_0.as_ref().unwrap();
+            let tangents = mesh.attributes().tangents.as_ref().unwrap();
+            let mut underside = false;
+            for triangle in triangles(mesh) {
+                let [a, b, c] = triangle.map(|index| uv[index]);
+                let handedness = (b - a).perp_dot(c - a).signum();
+                underside |= handedness < 0.0;
+                for index in triangle {
+                    assert_eq!(tangents[index].w, handedness, "{preset:?}");
                 }
             }
+            assert!(underside);
         }
 
         let another_seed = ProceduralTree3d::generate(&TreeParams { seed: 43, ..params }).unwrap();
         assert_ne!(first.canopy[0], another_seed.canopy[0], "{preset:?}");
+    }
+}
+
+fn triangles(mesh: &MeshAsset) -> impl Iterator<Item = [usize; 3]> + '_ {
+    let mut indices = mesh.indices().iter();
+    std::iter::from_fn(move || {
+        Some([
+            indices.next()? as usize,
+            indices.next()? as usize,
+            indices.next()? as usize,
+        ])
+    })
+}
+
+fn assert_triangles_have_area(mesh: &MeshAsset) {
+    for (index, triangle) in triangles(mesh).enumerate() {
+        let [a, b, c] = triangle.map(|vertex| mesh.positions()[vertex]);
+        assert!(
+            (b - a).cross(c - a).length_squared() > 0.0,
+            "triangle {index}"
+        );
+    }
+}
+
+#[test]
+fn tall_thin_oak_keeps_only_non_degenerate_triangles() {
+    let tree = ProceduralTree3d::generate(&TreeParams {
+        height: 128.0,
+        trunk_radius: 0.01,
+        trunk_taper: 0.98,
+        branch_count: 32,
+        branch_levels: 3,
+        gnarliness: 1.0,
+        ..TreeParams::from_preset(TreePreset::Oak, 0)
+    })
+    .unwrap();
+    for lods in [&tree.bark, &tree.canopy] {
+        let [near, middle, far] = lods.each_ref().map(|mesh| mesh.indices().len());
+        assert!(near > middle && middle > far && far > 0);
+        for mesh in lods {
+            assert_triangles_have_area(mesh);
+        }
     }
 }
 
@@ -116,7 +167,7 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let mut server = AssetServer::default();
     let mut meshes = Assets::default();
     tree.register_lod_meshes(&mut server, &mut meshes).unwrap();
-    let (bark, canopy) = tree.to_lod_groups([0.4, 0.15, 0.0]);
+    let (bark, canopy) = tree.to_lod_groups([0.4, 0.15, 0.0]).unwrap();
     assert_eq!(bark.levels.len(), 3);
     assert_eq!(canopy.levels.len(), 3);
     for (group, source) in [(&bark, &tree.bark), (&canopy, &tree.canopy)] {
@@ -129,7 +180,7 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     }
     let regenerated = ProceduralTree3d::generate(&oak).unwrap();
     assert_eq!(
-        regenerated.to_lod_groups([0.4, 0.15, 0.0]),
+        regenerated.to_lod_groups([0.4, 0.15, 0.0]).unwrap(),
         (bark.clone(), canopy)
     );
     let revised = ProceduralTree3d::generate(&TreeParams {
@@ -138,9 +189,42 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     })
     .unwrap();
     assert_ne!(
-        revised.to_lod_groups([0.4, 0.15, 0.0]).0.levels[0].mesh,
+        revised.to_lod_groups([0.4, 0.15, 0.0]).unwrap().0.levels[0].mesh,
         bark.levels[0].mesh
     );
+}
+
+#[test]
+fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
+    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Oak, 42)).unwrap();
+    for coverage in [
+        [0.5, 0.5, 0.0],
+        [0.2, 0.5, 0.0],
+        [0.5, 0.2, 0.3],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.2, -0.1],
+        [1.1, 0.5, 0.0],
+        [f32::INFINITY, 0.2, 0.0],
+        [0.5, f32::NAN, 0.0],
+        [0.5, 0.2, f32::from_bits(1)],
+    ] {
+        assert!(
+            matches!(
+                tree.to_lod_groups(coverage),
+                Err(TreeGenerationError::InvalidScreenCoverage)
+            ),
+            "{coverage:?}"
+        );
+    }
+    let (bark, canopy) = tree.to_lod_groups([1.0, 0.4, 0.1]).unwrap();
+    for group in [bark, canopy] {
+        let distances: Vec<_> = group
+            .levels
+            .iter()
+            .map(|band| band.max_distance.unwrap())
+            .collect();
+        assert!(distances.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -597,6 +681,238 @@ mod gpu {
                 .count()
                 > 1_000
         );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn grass_roots_follow_the_coarse_clipmap_morph() {
+        let mut capture = Capture::new(768, 288);
+        let mut world = scene();
+        // Ring 2 covers x=24..32 near z=0. At x=28 the source is 4m high, but the
+        // vertex is halfway through its morph toward the zero-height next ring.
+        let field = Arc::new(
+            Heightfield3dAsset::from_fn(129, 129, Vec2::splat(128.0), 1.0, |x, _| {
+                if x.rem_euclid(8.0) == 4.0 { 4.0 } else { 0.0 }
+            })
+            .unwrap(),
+        );
+        let mut terrain = Terrain3d::new(Arc::clone(&field));
+        terrain.ring_grid_resolution = 16;
+        terrain.lod_rings = 2;
+        for layer in &mut terrain.layers {
+            layer.base_color = Color::rgb(0.33, 0.155, 0.065);
+        }
+        let mut grass = FoliageField3d::new(field);
+        grass.min_elevation = 1.18;
+        grass.spacing = 0.13;
+        grass.blade_width = 0.13;
+        grass.wind_strength = 0.0;
+        let ground = world.spawn((terrain.clone(), grass)).id();
+        let camera = world
+            .spawn((
+                Camera3d::default(),
+                GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
+                    1.25, 24.0, 5.25,
+                ))),
+            ))
+            .id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(1.25, 24.0, 5.25),
+            Vec3::new(1.25, 0.0, 1.25),
+            orthographic(29.0),
+        );
+        let grass_count = |pixels: &[[u8; 4]], min_x, max_x| {
+            rectangle(
+                &view,
+                pixels,
+                768,
+                Vec3::new(min_x, 1.25, -6.0),
+                Vec3::new(max_x, 1.25, 6.0),
+            )
+            .into_iter()
+            .filter(|&pixel| green(pixel))
+            .count()
+        };
+        let (paired, _) = capture.draw(&world, &[image], &[view]);
+        let raised = grass_count(&paired[0], 26.5, 26.9);
+        let below_cutoff = grass_count(&paired[0], 25.4, 26.0);
+        assert!(
+            raised > 20,
+            "grass on the raised clipmap triangle: {raised}"
+        );
+        assert_eq!(below_cutoff, 0, "grass below the morphed elevation cutoff");
+
+        // Keep the rendered terrain in place and switch the grass to source sampling.
+        world.entity_mut(ground).remove::<Terrain3d>();
+        world.spawn(terrain);
+        let (standalone, _) = capture.draw(&world, &[image], &[view]);
+        assert_eq!(grass_count(&standalone[0], 26.5, 26.9), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn saturated_grass_emits_the_same_subset_across_frames_and_views() {
+        let mut capture = Capture::new(256, 192);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(16.0), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.max_blades = 32;
+        grass.spacing = 0.15;
+        grass.blade_width = 0.13;
+        let field = world.spawn(grass).id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let other = capture.image();
+        let viewport = ViewportRect::from_extent(capture.extent).unwrap();
+        let pose = [Vec3::new(0.0, 5.0, 8.0), Vec3::new(0.0, 0.8, 0.0)];
+        let front = view(
+            image,
+            camera,
+            viewport,
+            pose[0],
+            pose[1],
+            orthographic(11.0),
+        );
+        let side = view(
+            other,
+            camera,
+            viewport,
+            Vec3::new(7.0, 8.0, 1.0),
+            Vec3::ZERO,
+            orthographic(8.0),
+        );
+        let (frames, _) = capture.draw(&world, &[image], &[front]);
+        let reference = &frames[0];
+        let selected = reference
+            .iter()
+            .copied()
+            .filter(|&pixel| green(pixel))
+            .count();
+        assert!(selected > 75, "only {selected} grass pixels at capacity 32");
+        for _ in 0..8 {
+            let (frames, _) = capture.draw(&world, &[other, image], &[side, front]);
+            assert!(
+                frames[1] == *reference,
+                "a stationary view selected different blades"
+            );
+        }
+        world.get_mut::<FoliageField3d>(field).unwrap().max_blades = 8_192;
+        let (frames, _) = capture.draw(&world, &[image], &[front]);
+        let uncapped = frames[0]
+            .iter()
+            .copied()
+            .filter(|&pixel| green(pixel))
+            .count();
+        assert!(
+            uncapped > selected * 4,
+            "capacity test needs more than 32 eligible blades"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn centimeter_grass_grid_renders_at_large_world_coordinates() {
+        let mut capture = Capture::new(256, 192);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(1.9), 0.5).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.view_distance = 3.5;
+        grass.spacing = 0.01;
+        grass.blade_width = 0.006;
+        grass.blade_height_min = 0.055;
+        grass.blade_height_max = 0.10;
+        let field = world.spawn(grass).id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let viewport = ViewportRect::from_extent(capture.extent).unwrap();
+        let counts = [0.0, 42_000.0].map(|x| {
+            let translation = Vec3::X * x;
+            let eye = translation + Vec3::new(0.0, 1.9, 1.4);
+            world
+                .entity_mut(field)
+                .insert(GlobalTransform3d::from_transform(
+                    Transform3d::from_translation(translation),
+                ));
+            world
+                .entity_mut(camera)
+                .insert(GlobalTransform3d::from_transform(
+                    Transform3d::from_translation(eye),
+                ));
+            let view = view(
+                image,
+                camera,
+                viewport,
+                eye,
+                translation + Vec3::Y * 0.53,
+                orthographic(1.2),
+            );
+            let (frames, _) = capture.draw(&world, &[image], &[view]);
+            frames[0]
+                .iter()
+                .copied()
+                .filter(|&pixel| green(pixel))
+                .count()
+        });
+        assert!(
+            counts[0] > 5_000 && counts[1] > 5_000,
+            "near and far green coverage {counts:?}"
+        );
+        assert!(
+            counts[0].abs_diff(counts[1]) < counts[0] / 5,
+            "near and far green coverage {counts:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn grass_slots_shrink_and_expire_after_sustained_underuse() {
+        let mut capture = Capture::new(96, 64);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(10.0), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.max_blades = 4_096;
+        let field = world.spawn(grass).id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(0.0, 5.0, 8.0),
+            Vec3::ZERO,
+            orthographic(8.0),
+        );
+        let (initial, _) = capture.draw(&world, &[image], &[view]);
+        assert!(initial[0].iter().copied().any(green));
+        let mut buffers = |world: &World| {
+            capture
+                .draw(world, &[image], &[view])
+                .1
+                .work
+                .created_buffer_calls
+        };
+        assert_eq!(buffers(&world), 0);
+        world.get_mut::<FoliageField3d>(field).unwrap().max_blades = 32;
+        for _ in 0..60 {
+            assert_eq!(buffers(&world), 0);
+        }
+        assert_eq!(
+            buffers(&world),
+            1,
+            "replace only the oversized blade buffer"
+        );
+        assert_eq!(buffers(&world), 0);
+        world.get_mut::<FoliageField3d>(field).unwrap().enabled = false;
+        for _ in 0..61 {
+            assert_eq!(buffers(&world), 0);
+        }
+        world.get_mut::<FoliageField3d>(field).unwrap().enabled = true;
+        assert!(buffers(&world) >= 3, "rebuild the expired slot on return");
+        assert_eq!(buffers(&world), 0);
     }
 
     #[test]
