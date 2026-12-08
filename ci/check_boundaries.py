@@ -276,12 +276,13 @@ if __name__ == "__main__":
     wasm = ("--target", "wasm32-unknown-unknown")
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_nav|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
         "nav-2d": shipping.pattern,
         "nav-3d": shipping.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other})$"
+        extra_opposite = "|nara_world_3d" if other == "3d" else ""
+        opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
@@ -307,6 +308,8 @@ if __name__ == "__main__":
         navigation = packages("-p", "nara", "--no-default-features", "--features", profile, edges="normal")
         if "nara_nav" not in navigation:
             raise SystemExit(f"{profile} must include cooked navigation")
+        if profile == "full-3d" and "nara_world_3d" not in navigation:
+            raise SystemExit("full-3d must include nara_world_3d")
     nav_presentation = rf"{fret}|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
     check_dependencies("nara_nav", re.compile(nav_presentation), "--all-features")
     check_dependencies("nara_nav", re.compile(
@@ -372,6 +375,7 @@ if __name__ == "__main__":
     for renderer in ("nara_render_core", "nara_render_2d"):
         check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")
     check_dependencies("nara_render_3d", re.compile(r"^(nara_ui|nara_render_2d)$"), "--all-features")
+    check_dependencies("nara_world_3d", re.compile(r"^(nara_ui|nara_render_2d|winit)$"), "--all-features")
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{editor}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),

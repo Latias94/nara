@@ -218,6 +218,8 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
+        #[cfg(feature = "world-3d")]
+        let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
         let plugins = plugins
             .add_default::<nara_render_3d::CameraRig3dPlugin>()

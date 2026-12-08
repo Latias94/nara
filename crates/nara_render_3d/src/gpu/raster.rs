@@ -161,7 +161,10 @@ impl DeviceData {
         features: &mut [Box<dyn RenderFeature3d>],
     ) -> Result<(), WgpuRenderError> {
         let post_snapshot = !record.batches.scene_color_opaque().is_empty();
-        let later_color = post_snapshot || record.transparent || record.after_transparent;
+        let later_color = post_snapshot
+            || record.before_transparent
+            || record.transparent
+            || record.after_transparent;
         let wants_scene_color = record.batches.uses_scene_color || record.feature_needs_scene_color;
         let load = match record.view.load {
             ViewLoadOp::ClearViewport(_) => {
@@ -322,12 +325,12 @@ impl DeviceData {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D scene-color opaque pass requires its opaque bindings",
             ))?;
-        let attachments = ColorAttachments::new(
-            graph,
-            record.samples == MsaaSamples::X4 && !record.transparent && !record.after_transparent,
-            wgpu::LoadOp::Load,
-            true,
-        )?;
+        let later_after_scene_color_opaque =
+            record.before_transparent || record.transparent || record.after_transparent;
+        let resolves = record.samples == MsaaSamples::X4
+            && (!later_after_scene_color_opaque || record.feature_needs_scene_color);
+        let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
+        attachments.preserve_color = later_after_scene_color_opaque;
         self.record_color(
             context,
             record,
@@ -478,12 +481,17 @@ impl DeviceData {
     }
 }
 
-pub(super) fn record_after_transparent<'a>(
+pub(super) struct FeatureStageRecord {
+    pub(super) label: &'static str,
+    pub(super) resolves: bool,
+    pub(super) needs_scene_color: bool,
+    pub(super) needs_opaque_depth: bool,
+}
+
+pub(super) fn record_feature_stage<'a>(
     context: &mut RenderPassContext<'_>,
     graph: GraphPass<'a>,
-    samples: MsaaSamples,
-    needs_scene_color: bool,
-    needs_opaque_depth: bool,
+    stage: FeatureStageRecord,
     feature_view: impl FnOnce(
         wgpu::TextureFormat,
         Option<&'a wgpu::TextureView>,
@@ -491,21 +499,22 @@ pub(super) fn record_after_transparent<'a>(
     ) -> RenderFeature3dView<'a>,
     features: &mut [Box<dyn RenderFeature3d>],
 ) -> Result<(), WgpuRenderError> {
-    let attachments =
-        ColorAttachments::new(graph, samples == MsaaSamples::X4, wgpu::LoadOp::Load, true)?;
-    let opaque_scene_color = needs_scene_color
+    let attachments = ColorAttachments::new(graph, stage.resolves, wgpu::LoadOp::Load, true)?;
+    let opaque_scene_color = stage
+        .needs_scene_color
         .then(|| graph.read(2).map(|read| read.target.view))
         .transpose()?;
-    let opaque_depth = needs_opaque_depth
+    let opaque_depth = stage
+        .needs_opaque_depth
         .then(|| {
             graph
-                .read(2 + usize::from(needs_scene_color))
+                .read(2 + usize::from(stage.needs_scene_color))
                 .map(|read| read.target.view)
         })
         .transpose()?;
     let view = feature_view(attachments.color.format, opaque_scene_color, opaque_depth);
     prepare_features(context, &view, features)?;
-    let mut pass = attachments.begin(context.encoder, "nara_3d_after_transparent");
+    let mut pass = attachments.begin(context.encoder, stage.label);
     record_features(&mut pass, &view, features)
 }
 

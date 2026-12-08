@@ -43,6 +43,7 @@ pub(super) const DEPTH_RECOVER: u8 = 26;
 pub(super) const HIZ_HISTORY: u8 = 27;
 pub(super) const CLEAR_VIEWPORT: u8 = 28;
 pub(super) const DEPTH_COPY: u8 = 29;
+pub(super) const BEFORE_TRANSPARENT: u8 = 30;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -62,18 +63,30 @@ pub(super) fn plan(
     let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = !renderer.after_opaque.is_empty();
+    let before_transparent = !renderer.before_transparent.is_empty();
     let after_transparent = !renderer.after_transparent.is_empty();
-    let feature_needs_scene_color = renderer
+    let before_needs_scene_color = renderer
+        .before_transparent
+        .iter()
+        .any(|feature| feature.needs_scene_color());
+    let before_needs_opaque_depth = renderer
+        .before_transparent
+        .iter()
+        .any(|feature| feature.needs_opaque_depth());
+    let after_needs_scene_color = renderer
         .after_transparent
         .iter()
         .any(|feature| feature.needs_scene_color());
-    let feature_needs_opaque_depth = renderer
+    let after_needs_opaque_depth = renderer
         .after_transparent
         .iter()
         .any(|feature| feature.needs_opaque_depth());
+    let feature_needs_scene_color = before_needs_scene_color || after_needs_scene_color;
+    let feature_needs_opaque_depth = before_needs_opaque_depth || after_needs_opaque_depth;
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
-    let continues_color = scene_color_opaque || transparent || after_transparent;
+    let continues_color =
+        scene_color_opaque || before_transparent || transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
@@ -101,6 +114,7 @@ pub(super) fn plan(
         && background.is_none()
         && !needs_vfx
         && !after_opaque
+        && !before_transparent
         && !after_transparent
     {
         match view.load {
@@ -175,7 +189,7 @@ pub(super) fn plan(
     let multisampled = samples == MsaaSamples::X4;
     let resolve_final = multisampled
         && needs_final_depth
-        && (after_opaque || scene_color_opaque || after_transparent);
+        && (after_opaque || scene_color_opaque || before_transparent || after_transparent);
     let resolve_early = multisampled && (needs_gtao || needs_final_depth && !resolve_final);
     let indirect = batches.indirect_arguments != 0;
     if indirect {
@@ -338,21 +352,37 @@ pub(super) fn plan(
             &[copy],
         );
     }
+    let mut feature_scene_color = scene_color_copy;
     if scene_color_opaque {
         let copy = scene_color_copy.ok_or(WgpuRenderError::InvalidTarget(
             "3D scene-color opaque pass requires a color snapshot",
         ))?;
         let color = graph.next_version(mesh_color);
         let next_depth = graph.next_version(raster_depth);
-        let resolves = multisampled && !transparent && !after_transparent;
-        scene_color = if resolves {
+        let later_after_scene_color_opaque = before_transparent || transparent || after_transparent;
+        let resolves_final = multisampled && !later_after_scene_color_opaque;
+        let post_opaque_copy =
+            (later_after_scene_color_opaque && feature_needs_scene_color).then(|| {
+                graph.transient(
+                    "3d.post_opaque_scene_color_copy",
+                    PooledTextureDescriptor::target(extent, graph.format()),
+                )
+            });
+        let resolves_snapshot = multisampled && post_opaque_copy.is_some();
+        let resolves = resolves_final || resolves_snapshot;
+        scene_color = if resolves_final {
             graph.next_version(prior_scene)
         } else {
             color
         };
+        let resolve_target = if resolves_final {
+            scene_color
+        } else {
+            post_opaque_copy.unwrap_or(next_depth)
+        };
         let writes = [
             color,
-            if resolves { scene_color } else { next_depth },
+            if resolves { resolve_target } else { next_depth },
             next_depth,
         ];
         let mut late_reads = reads;
@@ -368,6 +398,17 @@ pub(super) fn plan(
         );
         mesh_color = color;
         raster_depth = next_depth;
+        if let Some(post_copy) = post_opaque_copy {
+            if !multisampled {
+                graph.add_pass(
+                    PassId("3d.post_opaque_scene_color_copy"),
+                    SCENE_COLOR_COPY,
+                    &[mesh_color],
+                    &[post_copy],
+                );
+            }
+            feature_scene_color = Some(post_copy);
+        }
     }
     if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
         let has_draws = !batches.outlines.is_empty();
@@ -384,6 +425,61 @@ pub(super) fn plan(
                 replace,
             )?;
         }
+    }
+    if before_transparent {
+        let feature_depth = before_needs_opaque_depth.then(|| {
+            let snapshot = graph.transient(
+                "3d.before_transparent_opaque_depth",
+                depth_descriptor(extent, MsaaSamples::Off, true),
+            );
+            if multisampled {
+                graph.add_pass(
+                    PassId("3d.before_transparent_depth_resolve"),
+                    DEPTH_RESOLVE,
+                    &[raster_depth],
+                    &[snapshot],
+                );
+            } else {
+                graph.add_pass(
+                    PassId("3d.before_transparent_depth_copy"),
+                    DEPTH_COPY,
+                    &[raster_depth],
+                    &[snapshot],
+                );
+            }
+            snapshot
+        });
+        let color = graph.next_version(mesh_color);
+        let resolves = multisampled && !transparent && !after_transparent;
+        scene_color = if resolves {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        let next_depth = graph.next_version(raster_depth);
+        let writes = [
+            color,
+            if resolves { scene_color } else { next_depth },
+            next_depth,
+        ];
+        let mut stage_reads = [raster_depth, mesh_color, raster_depth, raster_depth];
+        let mut stage_read_count = 2;
+        if before_needs_scene_color && let Some(copy) = feature_scene_color {
+            stage_reads[stage_read_count] = copy;
+            stage_read_count += 1;
+        }
+        if let Some(depth_copy) = feature_depth {
+            stage_reads[stage_read_count] = depth_copy;
+            stage_read_count += 1;
+        }
+        graph.add_pass(
+            PassId("3d.before_transparent"),
+            BEFORE_TRANSPARENT,
+            &stage_reads[..stage_read_count],
+            &writes[..2 + usize::from(resolves)],
+        );
+        mesh_color = color;
+        raster_depth = next_depth;
     }
     if transparent {
         let color = graph.next_version(mesh_color);
@@ -412,7 +508,7 @@ pub(super) fn plan(
     if after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before
         // granting writable depth to features.
-        let feature_depth = feature_needs_opaque_depth.then(|| {
+        let feature_depth = after_needs_opaque_depth.then(|| {
             let snapshot = graph.transient(
                 "3d.feature_opaque_depth",
                 depth_descriptor(extent, MsaaSamples::Off, true),
@@ -452,7 +548,7 @@ pub(super) fn plan(
         ];
         let mut after_reads = [raster_depth, mesh_color, raster_depth, raster_depth];
         let mut after_read_count = 2;
-        if feature_needs_scene_color && let Some(copy) = scene_color_copy {
+        if after_needs_scene_color && let Some(copy) = feature_scene_color {
             after_reads[after_read_count] = copy;
             after_read_count += 1;
         }

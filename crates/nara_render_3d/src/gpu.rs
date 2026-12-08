@@ -183,6 +183,7 @@ pub struct Gpu3dPass {
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
+    before_transparent: Vec<Box<dyn RenderFeature3d>>,
     after_transparent: Vec<Box<dyn RenderFeature3d>>,
 }
 
@@ -409,6 +410,7 @@ impl Gpu3dPass {
     pub fn register_feature(&mut self, stage: RenderFeature3dStage, feature: impl RenderFeature3d) {
         match stage {
             RenderFeature3dStage::AfterOpaque => &mut self.after_opaque,
+            RenderFeature3dStage::BeforeTransparent => &mut self.before_transparent,
             RenderFeature3dStage::AfterTransparent => &mut self.after_transparent,
         }
         .push(Box::new(feature));
@@ -418,6 +420,7 @@ impl Gpu3dPass {
         for feature in self
             .after_opaque
             .iter_mut()
+            .chain(&mut self.before_transparent)
             .chain(&mut self.after_transparent)
         {
             feature.clear_caches();
@@ -484,6 +487,7 @@ impl Gpu3dPass {
         for feature in self
             .after_opaque
             .iter_mut()
+            .chain(&mut self.before_transparent)
             .chain(&mut self.after_transparent)
         {
             feature.extract(world, frame);
@@ -643,6 +647,7 @@ impl RenderViewPass for Gpu3dPass {
 
     fn requires_linear_scene(&self) -> bool {
         !self.after_opaque.is_empty()
+            || !self.before_transparent.is_empty()
             || !self.after_transparent.is_empty()
             || self.draws.uses_scene_color()
     }
@@ -721,18 +726,30 @@ impl RenderViewPass for Gpu3dPass {
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
+        let before_transparent = !self.before_transparent.is_empty();
         let after_transparent = !self.after_transparent.is_empty();
-        let feature_needs_scene_color = self
+        let before_needs_scene_color = self
+            .before_transparent
+            .iter()
+            .any(|feature| feature.needs_scene_color());
+        let before_needs_opaque_depth = self
+            .before_transparent
+            .iter()
+            .any(|feature| feature.needs_opaque_depth());
+        let after_needs_scene_color = self
             .after_transparent
             .iter()
             .any(|feature| feature.needs_scene_color());
-        let feature_needs_opaque_depth = self
+        let after_needs_opaque_depth = self
             .after_transparent
             .iter()
             .any(|feature| feature.needs_opaque_depth());
+        let feature_needs_scene_color = before_needs_scene_color || after_needs_scene_color;
         let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
-        let continues_color =
-            !batches.scene_color_opaque().is_empty() || transparent || after_transparent;
+        let continues_color = !batches.scene_color_opaque().is_empty()
+            || before_transparent
+            || transparent
+            || after_transparent;
         if step == schedule::DECALS {
             let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
                 .then(|| pass.write(1))
@@ -804,13 +821,30 @@ impl RenderViewPass for Gpu3dPass {
             opaque_depth,
             lighting: feature_lighting,
         };
-        if step == schedule::AFTER_TRANSPARENT {
-            return raster::record_after_transparent(
+        if step == schedule::BEFORE_TRANSPARENT {
+            return raster::record_feature_stage(
                 context,
                 pass,
-                samples,
-                feature_needs_scene_color,
-                feature_needs_opaque_depth,
+                raster::FeatureStageRecord {
+                    label: "nara_3d_before_transparent",
+                    resolves: samples == MsaaSamples::X4 && !transparent && !after_transparent,
+                    needs_scene_color: before_needs_scene_color,
+                    needs_opaque_depth: before_needs_opaque_depth,
+                },
+                feature_view,
+                &mut self.before_transparent,
+            );
+        }
+        if step == schedule::AFTER_TRANSPARENT {
+            return raster::record_feature_stage(
+                context,
+                pass,
+                raster::FeatureStageRecord {
+                    label: "nara_3d_after_transparent",
+                    resolves: samples == MsaaSamples::X4,
+                    needs_scene_color: after_needs_scene_color,
+                    needs_opaque_depth: after_needs_opaque_depth,
+                },
                 feature_view,
                 &mut self.after_transparent,
             );
@@ -991,6 +1025,7 @@ impl RenderViewPass for Gpu3dPass {
             background,
             samples,
             decals,
+            before_transparent,
             transparent,
             after_transparent,
             feature_needs_scene_color,
@@ -1328,6 +1363,7 @@ struct ViewRecord<'a> {
     background: Option<&'a Background>,
     samples: MsaaSamples,
     decals: bool,
+    before_transparent: bool,
     transparent: bool,
     after_transparent: bool,
     feature_needs_scene_color: bool,

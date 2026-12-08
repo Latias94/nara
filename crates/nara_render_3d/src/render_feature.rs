@@ -14,6 +14,11 @@ pub enum RenderFeature3dStage {
     /// transparent meshes, and VFX. Later depth tests observe writes from this stage.
     /// GTAO evaluates against the stock opaque depth prepass before `AfterOpaque`.
     AfterOpaque,
+    /// After opaque meshes, decals, and scene-color opaque meshes, but before transparent meshes
+    /// and VFX. Loads color and writable depth at the camera's sample count so surfaces such as
+    /// refractive water can read the finalized opaque scene color and depth while writing their own
+    /// depth for foreground transparent draws and VFX to test against.
+    BeforeTransparent,
     /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
     /// The pass loads the same color and depth attachments at the camera's sample count.
     AfterTransparent,
@@ -69,11 +74,12 @@ pub struct RenderFeature3dView<'a> {
     /// `Depth32Float`, cleared to zero. Use `Greater` or `GreaterEqual` for reverse-Z tests.
     pub depth_format: wgpu::TextureFormat,
     pub sample_count: u32,
-    /// Single-sample opaque HDR scene color copy when an `AfterTransparent` feature requests
-    /// [`RenderFeature3d::needs_scene_color`].
+    /// Single-sample opaque HDR scene color copy when a `BeforeTransparent` or `AfterTransparent`
+    /// feature requests [`RenderFeature3d::needs_scene_color`].
     pub opaque_scene_color: Option<&'a wgpu::TextureView>,
-    /// Single-sample reverse-Z opaque depth copy (including `AfterOpaque` features) when an
-    /// `AfterTransparent` feature requests [`RenderFeature3d::needs_opaque_depth`].
+    /// Single-sample reverse-Z opaque depth copy when a `BeforeTransparent` or `AfterTransparent`
+    /// feature requests [`RenderFeature3d::needs_opaque_depth`]. Includes prior `AfterOpaque` draws
+    /// (and `BeforeTransparent` depth writes when observed from `AfterTransparent`).
     pub opaque_depth: Option<&'a wgpu::TextureView>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
@@ -124,13 +130,14 @@ impl RenderFeature3dPrepare<'_, '_> {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
-    /// Requests a single-sample opaque scene color snapshot for `AfterTransparent` features.
+    /// Requests a single-sample opaque scene color snapshot for `BeforeTransparent` or
+    /// `AfterTransparent` features.
     fn needs_scene_color(&self) -> bool {
         false
     }
 
-    /// Requests a single-sample reverse-Z opaque depth snapshot (including `AfterOpaque` draws)
-    /// for `AfterTransparent` features.
+    /// Requests a single-sample reverse-Z opaque depth snapshot for `BeforeTransparent` or
+    /// `AfterTransparent` features.
     fn needs_opaque_depth(&self) -> bool {
         false
     }

@@ -400,6 +400,28 @@ impl NormalizedViewport {
         })
     }
 
+    /// Validates a nonempty normalized rectangle from explicit `[left, right]` and `[top, bottom]`
+    /// edges within `[0, 1]`.
+    #[must_use]
+    pub fn from_edges(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
+        let valid = left.is_finite()
+            && top.is_finite()
+            && right.is_finite()
+            && bottom.is_finite()
+            && left >= 0.0
+            && top >= 0.0
+            && right <= 1.0
+            && bottom <= 1.0
+            && right > left
+            && bottom > top;
+        valid.then_some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
     /// Horizontal split-screen slice (`index` in `0..count`, left-to-right).
     #[must_use]
     pub fn horizontal_split(index: u32, count: u32) -> Option<Self> {
@@ -413,7 +435,7 @@ impl NormalizedViewport {
         } else {
             (index + 1) as f32 * step
         };
-        Self::new(x, 0.0, end - x, 1.0)
+        Self::from_edges(x, 0.0, end, 1.0)
     }
 
     /// Vertical split-screen slice (`index` in `0..count`, top-to-bottom).
@@ -429,7 +451,7 @@ impl NormalizedViewport {
         } else {
             (index + 1) as f32 * step
         };
-        Self::new(0.0, y, 1.0, end - y)
+        Self::from_edges(0.0, y, 1.0, end)
     }
 
     /// Four-player split-screen quadrant (`0` = top-left, `1` = top-right, `2` = bottom-left, `3` = bottom-right).
@@ -474,10 +496,10 @@ impl NormalizedViewport {
         let h = extent.height as f64;
         let x0 = (f64::from(self.x) * w).round().clamp(0.0, w) as u32;
         let y0 = (f64::from(self.y) * h).round().clamp(0.0, h) as u32;
-        let x1 = ((f64::from(self.x) + f64::from(self.width)) * w)
+        let x1 = (f64::from((self.x + self.width).clamp(0.0, 1.0)) * w)
             .round()
             .clamp(0.0, w) as u32;
-        let y1 = ((f64::from(self.y) + f64::from(self.height)) * h)
+        let y1 = (f64::from((self.y + self.height).clamp(0.0, 1.0)) * h)
             .round()
             .clamp(0.0, h) as u32;
         let pw = x1.saturating_sub(x0);
@@ -714,5 +736,51 @@ mod tests {
         assert!(view.world_to_viewport(Vec2::ZERO).is_none());
         assert!(view.world_to_viewport_3d(Vec3::Z).is_none());
         assert!(ViewMapping3d::new(Mat4::ZERO).is_none());
+    }
+
+    #[test]
+    fn normalized_viewport_from_edges_partitions_odd_extents_without_gap_or_overlap() {
+        assert!(NormalizedViewport::from_edges(-0.1, 0.0, 0.5, 1.0).is_none());
+        assert!(NormalizedViewport::from_edges(0.5, 0.0, 0.5, 1.0).is_none());
+        assert!(NormalizedViewport::from_edges(0.0, 0.0, 1.1, 1.0).is_none());
+        assert!(NormalizedViewport::from_edges(0.0, f32::NAN, 1.0, 1.0).is_none());
+
+        for (width, height) in [(101, 77), (127, 99), (1919, 1079), (1366, 768)] {
+            let extent = Extent2d::new(width, height).unwrap();
+            for count in 2..=7u32 {
+                let mut cursor = 0u32;
+                for index in 0..count {
+                    let vp = NormalizedViewport::horizontal_split(index, count)
+                        .unwrap()
+                        .resolve(extent)
+                        .unwrap();
+                    assert_eq!(
+                        vp.physical_x, cursor,
+                        "gap/overlap at {width}x{height} split {index}/{count}"
+                    );
+                    assert_eq!(vp.physical_y, 0);
+                    assert_eq!(vp.physical_height, height);
+                    cursor += vp.physical_width;
+                }
+                assert_eq!(cursor, width);
+            }
+
+            let left = NormalizedViewport::from_edges(0.0, 0.0, 0.3, 1.0)
+                .unwrap()
+                .resolve(extent)
+                .unwrap();
+            let mid = NormalizedViewport::from_edges(0.3, 0.0, 0.7, 1.0)
+                .unwrap()
+                .resolve(extent)
+                .unwrap();
+            let right = NormalizedViewport::from_edges(0.7, 0.0, 1.0, 1.0)
+                .unwrap()
+                .resolve(extent)
+                .unwrap();
+            assert_eq!(left.physical_x, 0);
+            assert_eq!(left.physical_width, mid.physical_x);
+            assert_eq!(mid.physical_x + mid.physical_width, right.physical_x);
+            assert_eq!(right.physical_x + right.physical_width, width);
+        }
     }
 }

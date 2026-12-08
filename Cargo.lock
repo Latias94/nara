@@ -2595,6 +2595,7 @@ dependencies = [
  "nara_scene",
  "nara_ui",
  "nara_window",
+ "nara_world_3d",
  "raw-window-handle",
  "serde_json",
  "tempfile",

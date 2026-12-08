@@ -27,7 +27,7 @@ share exact component identities without linking `wgpu` or `winit`; `headless` e
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
 `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 26 member crates under `crates/`.
+The root facade exposes `DefaultPlugins` and `prelude` alongside 27 member crates under `crates/`.
 The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
@@ -40,7 +40,7 @@ The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` exec
 | `2d` | 2D rendering and Rapier 2D with no desktop shell, UI, audio devices, or 3D renderer and physics. |
 | `3d` | 3D rendering, Rapier 3D, input, and `ScenePlugin` for cooked scene loading. The profile stays free of Winit, UI, audio, navigation, and 2D rendering and physics. |
 | `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked loading, cooked 2D navigation, and `save`. |
-| `full-3d` | 3D plus the same presentation, delivery, and save services and cooked 3D navigation. |
+| `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
 Keep editor, `nara_project`, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, and the development channel outside all five shipping profiles.

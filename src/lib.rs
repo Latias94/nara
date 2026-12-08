@@ -36,6 +36,8 @@ pub use nara_render_core::gpu as render_wgpu;
     feature = "render-wgpu"
 ))]
 pub use nara_render_data as render_data;
+#[cfg(feature = "world-3d")]
+pub use nara_world_3d as world3d;
 /// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
@@ -207,10 +209,13 @@ pub mod prelude {
     pub use nara_input::{
         ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMapBuilder,
         ActionMaps, ActionState, ActionTrigger, ActiveInputDevice, Axis2dBinding, AxisDirection,
-        ButtonInput, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout,
-        GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture, InputCaptureResult,
-        InputDeviceKind, InputSeatId, KeyCode, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit,
-        PointerState, RadialDeadZone, RebindPolicy, TextInput, TouchInput, TouchPhase,
+        ButtonInput, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
+        DeviceCalibrations, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind,
+        GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture,
+        InputCaptureResult, InputDeviceKind, InputSeatId, KeyCode, MouseAxis, MouseButton,
+        MouseWheel, MouseWheelUnit, PointerCalibration, PointerState, RadialDeadZone, RebindPolicy,
+        StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
+        TriggerCalibration,
     };
     #[cfg(feature = "nav-2d")]
     pub use nara_nav::{
@@ -265,8 +270,9 @@ pub mod prelude {
     pub use nara_render_2d::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::camera::{
-        CameraBounds2d, CameraRig2d, CameraRig2dPlugin, CameraShake2d, CameraShake2dState,
-        CameraTarget2d, ParallaxLayer2d,
+        CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
+        CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d,
+        ParallaxLayer2d, VirtualCamera2d,
     };
     #[cfg(feature = "presentation-2d")]
     pub use nara_render_2d::lighting::{
@@ -315,10 +321,11 @@ pub mod prelude {
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
         AmbientLight, BaseColorRenderImage, BoneSocket, BoneSocketTarget, Camera3d,
-        CameraShading3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d,
-        GtaoSettings, IkPole3d, LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles,
-        LodState, LookAtIk3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
-        MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
+        CameraShading3d, CameraShake3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
+        Fog3d, FogMode3d, GtaoSettings, IkPole3d, IrradianceProbe3d, IrradianceSh3d, Lightmap3d,
+        LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d,
+        LodLevel3dHandles, LodState, LookAtIk3d, Material3d, Material3dOptions, MaterialLayoutTier,
+        Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
         ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
         OrbitCamera3d, Outline3d, PointLight, PosePostProcessPlugin, PosePostProcessSet,
         ProceduralSky, Projection3d, ReflectionProbe3d, Render3dPlugin, Render3dShared,
@@ -328,8 +335,9 @@ pub mod prelude {
     };
     #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
     pub use nara_render_3d::{
-        CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, OrbitCameraState3d, Pickable3d,
-        PointerPickEvent3d, RayPick3d, RayPick3dPlugin, SpringArmState3d,
+        CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
+        OrbitCameraState3d, Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
+        SpringArmState3d, VirtualCamera3d,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -353,8 +361,8 @@ pub mod prelude {
         feature = "render-wgpu"
     ))]
     pub use nara_render_core::{
-        Extent2d, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
-        RenderTarget, RenderTargetDependency,
+        Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket,
+        RenderImageTargets, RenderTarget, RenderTargetDependency, ViewLoadOp,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -431,5 +439,12 @@ pub mod prelude {
         CursorGrabMode, CursorOptions, FileDropEvent, MonitorInfo, Monitors, PresentMode,
         PrimaryWindow, Window, WindowId, WindowLevel, WindowMode, WindowResolution,
         WindowSafeAreaInsets,
+    };
+    #[cfg(all(feature = "world-3d", feature = "physics-3d"))]
+    pub use nara_world_3d::TerrainCollider3d;
+    #[cfg(feature = "world-3d")]
+    pub use nara_world_3d::{
+        Heightfield3dAsset, Terrain3d, TerrainLayer3d, Water3d, WaterPlanarReflections,
+        World3dPlugin,
     };
 }

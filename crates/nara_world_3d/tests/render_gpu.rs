@@ -3,10 +3,12 @@
 use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
 
 use nara_app::VirtualTime;
+use nara_asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ShadingModel3d};
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MsaaSamples, Projection3d, Skybox,
+    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, Skybox,
+    StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -500,4 +502,128 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         clamped_deep, sky,
         "clamped wave_frequency water must remain visible and finite"
     );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn foreground_transparent_mesh_blends_over_water_depth() {
+    let gpu = request_gpu();
+    let mut renderer = new_world_renderer(&gpu);
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world.insert_resource(WaterPlanarReflections::default());
+    world.insert_resource(VirtualTime::default());
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.7,
+    });
+
+    // Flat basin floor at y = -4 so water at y = 0 has clear depth everywhere.
+    let field =
+        Heightfield3dAsset::from_fn(17, 17, Vec2::new(24.0, 24.0), 1.0, |_x, _z| -4.0).unwrap();
+    world.spawn((
+        Terrain3d::new(Arc::new(field)),
+        Transform3d::IDENTITY,
+        GlobalTransform3d::IDENTITY,
+    ));
+    world.spawn((
+        Water3d {
+            size: Vec2::new(24.0, 24.0),
+            subdivisions: 8,
+            shallow_color: Color::rgb(0.05, 0.25, 0.75),
+            deep_color: Color::rgb(0.02, 0.08, 0.35),
+            wave_amplitude: 0.0,
+            ..Default::default()
+        },
+        Transform3d::IDENTITY,
+        GlobalTransform3d::IDENTITY,
+    ));
+
+    // Left foreground transparent quad sits above water (y = +2.0) and must blend visibly over water.
+    let fg_mesh = Mesh3d(geometry::quad(Vec2::splat(3.5)).unwrap());
+    let fg_material = StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgba(1.0, 0.05, 0.05, 0.75),
+            alpha_mode: MaterialAlphaMode::Blend,
+            shading_model: ShadingModel3d::Unlit,
+            double_sided: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let fg_tf = Transform3d::from_translation(Vec3::new(-2.2, 2.0, 0.0)).with_rotation(
+        nara_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    );
+    world.spawn((
+        fg_mesh,
+        fg_material,
+        fg_tf,
+        GlobalTransform3d::from_transform(fg_tf),
+    ));
+
+    // Right underwater transparent quad sits below water (y = -2.0) and must be occluded by water's depth write.
+    let bg_mesh = Mesh3d(geometry::quad(Vec2::splat(3.5)).unwrap());
+    let bg_material = StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgba(0.05, 1.0, 0.05, 0.9),
+            alpha_mode: MaterialAlphaMode::Blend,
+            shading_model: ShadingModel3d::Unlit,
+            double_sided: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let bg_tf = Transform3d::from_translation(Vec3::new(2.2, -2.0, 0.0)).with_rotation(
+        nara_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    );
+    world.spawn((
+        bg_mesh,
+        bg_material,
+        bg_tf,
+        GlobalTransform3d::from_transform(bg_tf),
+    ));
+
+    let camera = world.spawn(Camera3d::default()).id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let pose = Transform3d::looking_at(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap()
+        .affine()
+        .into();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 10.0,
+        near: 0.1,
+        far: 40.0,
+    };
+
+    for (frame, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (pixels, _) = render_readback(
+            &gpu,
+            &mut renderer,
+            &world,
+            FrameView {
+                image,
+                generation,
+                frame_index: frame as u64,
+                camera_entity: camera,
+                camera_pose: pose,
+                projection,
+                clear: Color::BLACK,
+            },
+        );
+        let at = |x: usize, y: usize| pixels[y * 64 + x];
+        let left_fg = at(18, 32);
+        let center_water = at(32, 32);
+        let right_underwater = at(46, 32);
+        assert!(
+            left_fg[0] > left_fg[2].saturating_add(60),
+            "foreground transparent mesh must blend over water under {samples:?}, got fg={left_fg:?}, water={center_water:?}"
+        );
+        assert!(
+            right_underwater[1] < center_water[1].saturating_add(25),
+            "underwater transparent mesh must be occluded by water depth under {samples:?}, got underwater={right_underwater:?}, water={center_water:?}"
+        );
+    }
 }

@@ -58,7 +58,7 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
         TerrainFeature3d::default(),
     );
     pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
+        RenderFeature3dStage::BeforeTransparent,
         WaterFeature3d::default(),
     );
 }

@@ -141,7 +141,8 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
             .register_view_pass(ViewDimension::ThreeD, SceneColorGraphProbe::default())
             .unwrap();
         for (tier, mode) in passes {
-            let mut material = Material3d::from_wgsl_with_options(
+            let has_extra_texture = tier != MaterialLayoutTier::FullPbr;
+            let shader = if has_extra_texture {
                 r#"
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 @group(3) @binding(4) var tint_layers: texture_2d_array<f32>;
@@ -161,18 +162,50 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let tint = textureSampleLevel(tint_layers, tint_sampler, input.uv0, 0, 0.0);
     return vec3f(color.g * tint.r, 0.0, 0.0);
 }
-"#,
-                Material3dOptions { tier, uses_scene_color: true, vertex_bounds_padding: 0.25 },
-            ).unwrap();
+"#
+            } else {
+                // FullPbr reserves 15 stock textures (including lightmap array), leaving 1 custom
+                // sampled texture slot consumed here by `scene_color_image`.
+                r#"
+@group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
+
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz, input.world_normal, input.world_tangent);
+}
+
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    return SurfaceOverrideOutput(vec4f(input.base_color.rgb, 0.75), input.world_normal,
+        input.metallic, input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}
+
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    let color = textureSampleLevel(scene_color_image, scene_color_sampler, input.screen_uv, 0.0);
+    return vec3f(color.g * material_storage[1].x, 0.0, 0.0);
+}
+"#
+            };
+            let mut material = Material3d::from_wgsl_with_options(
+                shader,
+                Material3dOptions {
+                    tier,
+                    uses_scene_color: true,
+                    vertex_bounds_padding: 0.25,
+                },
+            )
+            .unwrap();
             material
-                .set_storage_bytes(bytemuck::cast_slice(&[0.25f32, 0.0, 0.0, 0.0]).to_vec())
+                .set_storage_bytes(
+                    bytemuck::cast_slice(&[0.25f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]).to_vec(),
+                )
                 .unwrap();
-            material
-                .set_custom_image_array(4, vec![asset.clone()])
-                .unwrap();
-            material
-                .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
-                .unwrap();
+            if has_extra_texture {
+                material
+                    .set_custom_image_array(4, vec![asset.clone()])
+                    .unwrap();
+                material
+                    .set_custom_sampler(5, SamplerDescriptor::NEAREST_CLAMP)
+                    .unwrap();
+            }
             world
                 .entity_mut(refractor)
                 .insert((unlit(Color::WHITE, mode), material));

@@ -27,7 +27,8 @@ pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
 pub use camera_rig::SpringArmCollision3d;
 #[cfg(feature = "interaction")]
 pub use camera_rig::{
-    CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, OrbitCameraState3d, SpringArmState3d,
+    CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
+    OrbitCameraState3d, SpringArmState3d, VirtualCamera3d,
 };
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
@@ -52,7 +53,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use nara_render_data::{
-    GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
+    CameraShake3d, GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
 };
 pub use nara_scene::components::MeshColliderMode;
 #[cfg(feature = "interaction")]
