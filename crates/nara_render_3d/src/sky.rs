@@ -2,7 +2,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{
     ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, With,
 };
@@ -15,6 +15,8 @@ use crate::{AmbientLight, Camera3d, DirectionalLight, EnvironmentSettings3d, Fog
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
 const LUNAR_MONTH_DAYS: f32 = 29.53059;
+// The GPU evaluates the cirrus pattern in this periodic world-space domain.
+const CIRRUS_TILE_METRES: f64 = 262_144.0;
 pub(crate) const DEFAULT_IBL_SUN_ANGLE: f32 = 0.025;
 pub(crate) const MAX_RADIANCE: f32 = 65_504.0;
 
@@ -44,6 +46,14 @@ pub struct AtmosphericSky3d {
     pub ground_albedo: Color,
     pub horizon_haze: f32,
     pub star_intensity: f32,
+    /// Local sidereal angle of the meridian, measured eastward from the equinox.
+    pub sidereal_angle_rad: f32,
+    /// Observer latitude in radians, positive north of the equator.
+    pub observer_latitude_rad: f32,
+    pub milky_way_intensity: f32,
+    pub cirrus_coverage: f32,
+    /// Horizontal advection of the cirrus pattern in world-space XZ metres.
+    pub cirrus_wind_offset: Vec2,
     /// Exposure in stops applied to the sky and its environment lighting.
     pub exposure: f32,
     /// Minimum number of rendered frames between environment updates. Zero permits every frame.
@@ -77,6 +87,11 @@ impl AtmosphericSky3d {
         ground_albedo: Color::rgb(0.19, 0.17, 0.14),
         horizon_haze: 0.28,
         star_intensity: 1.0,
+        sidereal_angle_rad: 0.0,
+        observer_latitude_rad: 35.0_f32.to_radians(),
+        milky_way_intensity: 1.0,
+        cirrus_coverage: 0.28,
+        cirrus_wind_offset: Vec2::ZERO,
         exposure: 0.0,
         ibl_update_interval_frames: 8,
         ibl_sun_angle_threshold_rad: DEFAULT_IBL_SUN_ANGLE,
@@ -189,7 +204,7 @@ impl DayNightCycle3d {
         AtmosphereParams::from(&sky).day_night_sample(1.0)
     }
 
-    /// Updates the celestial directions and moon phase using the controller's orbital settings.
+    /// Updates directions, moon phase, and the local celestial frame from the orbital settings.
     pub fn apply_to_sky(&self, sky: &mut AtmosphericSky3d) {
         let defaults = Self::default();
         let hours = wrapped(
@@ -239,6 +254,8 @@ impl DayNightCycle3d {
         sky.sun_direction = direction(sun_dec, hour_angle);
         sky.moon_direction = direction(moon_dec, hour_angle + sun_ra - moon_ra);
         sky.moon_phase = phase;
+        sky.sidereal_angle_rad = wrapped(f64::from(hour_angle) + f64::from(sun_ra), TAU);
+        sky.observer_latitude_rad = latitude;
     }
 }
 
@@ -389,7 +406,7 @@ pub(crate) fn propagate_celestial_lights(spatial: SpatialPropagation3d) {
 }
 
 /// Matches `AtmosphereParams` in `pbr/atmosphere.wesl`.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct AtmosphereParams {
     pub(crate) sun: [f32; 4],
@@ -399,7 +416,9 @@ pub(crate) struct AtmosphereParams {
     rayleigh_mie: [f32; 4],
     ozone_anisotropy: [f32; 4],
     ground_turbidity: [f32; 4],
-    appearance: [f32; 4],
+    pub(crate) appearance: [f32; 4],
+    pub(crate) celestial_frame: [f32; 4],
+    pub(crate) sky_layers: [f32; 4],
 }
 
 impl From<&AtmosphericSky3d> for AtmosphereParams {
@@ -412,6 +431,16 @@ impl From<&AtmosphericSky3d> for AtmosphereParams {
             Vec3::from_array(std::array::from_fn(|i| scalar(a[i], b[i], max)))
         };
         let radius = |value, default| finite(value, default).clamp(0.0001, 0.25);
+        let sidereal = wrapped(
+            f64::from(finite(sky.sidereal_angle_rad, clear.sidereal_angle_rad)),
+            TAU,
+        );
+        let latitude = finite(sky.observer_latitude_rad, clear.observer_latitude_rad)
+            .clamp(-FRAC_PI_2, FRAC_PI_2);
+        let (sin_sidereal, cos_sidereal) = sidereal.sin_cos();
+        let (sin_latitude, cos_latitude) = latitude.sin_cos();
+        let cirrus_phase =
+            |offset| (f64::from(finite(offset, 0.0)) / CIRRUS_TILE_METRES).rem_euclid(1.0) as f32;
         Self {
             sun: unit(sky.sun_direction, clear.sun_direction)
                 .extend(radius(sky.sun_angular_radius, clear.sun_angular_radius))
@@ -444,6 +473,13 @@ impl From<&AtmosphericSky3d> for AtmosphereParams {
                 scalar(sky.star_intensity, clear.star_intensity, 8.0),
                 finite(sky.exposure, clear.exposure).clamp(-16.0, 16.0),
             ],
+            celestial_frame: [cos_sidereal, sin_sidereal, cos_latitude, sin_latitude],
+            sky_layers: [
+                scalar(sky.milky_way_intensity, clear.milky_way_intensity, 8.0),
+                scalar(sky.cirrus_coverage, clear.cirrus_coverage, 1.0),
+                cirrus_phase(sky.cirrus_wind_offset.x),
+                cirrus_phase(sky.cirrus_wind_offset.y),
+            ],
         }
     }
 }
@@ -475,7 +511,7 @@ impl AtmosphereParams {
             ambient_color: rgb(ambient / peak.max(1e-6)),
             ambient_intensity: peak * 0.35,
             horizon_fog_color: rgb(horizon),
-            // Same twilight multiplier as atmosphere_stars in WESL.
+            // Same twilight multiplier as atmosphere_night in WESL.
             star_visibility: 1.0 - smoothstep(-0.23, -0.035, sun.y),
         }
     }
