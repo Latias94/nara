@@ -23,7 +23,10 @@ struct Foliage {
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     limits: vec4f, // Minimum up cosine, minimum splat weight, view and LOD distances.
     blade: vec4f, // Width, minimum and maximum height, capacity.
-    wind: vec4f, // XZ direction, strength relative to blade height, and spatial frequency.
+    wind: vec4f,
+    world_wind: vec4f,
+    wind_tile: vec4f,
+    interactors: vec4u,
     phases: vec4f, // Rolling wind and gust phases, then NDC units per viewport pixel.
     colors: array<vec4f, 4>, // Root, tip, dry tip, and subsurface colors in linear RGB.
 }
@@ -41,6 +44,17 @@ struct Blade {
 @group(0) @binding(0) var<uniform> grass: Foliage;
 @group(0) @binding(1) var<storage, read> blades: array<Blade>;
 
+struct Interactor {
+    position_radius: vec4f,
+    axis_half_height: vec4f,
+    velocity_strength: vec4f,
+    params: vec4f,
+}
+
+@group(2) @binding(0) var wind_noise: texture_2d<f32>;
+@group(2) @binding(1) var wind_repeat: sampler;
+@group(2) @binding(2) var<storage, read> interactors: array<Interactor>;
+
 struct BladeVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
@@ -48,6 +62,8 @@ struct BladeVertex {
     @location(2) @interpolate(flat) terrain_normal: vec3f,
     @location(3) height_fraction: f32,
     @location(4) @interpolate(flat) tint: f32,
+    @location(5) blade_side: f32,
+    @location(6) @interpolate(flat) across: vec3f,
 }
 
 // Project a world direction into the screen plane at the current point. The common
@@ -57,21 +73,77 @@ fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
     return (clip_delta.xy * point_clip.w - point_clip.xy * clip_delta.w) / grass.phases.zw;
 }
 
-@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BladeVertex {
-    let blade = blades[instance];
-    let t = f32(vertex / 2u) / 3.0;
-    let across = vec3f(blade.facing_sin_cos.y, 0.0, blade.facing_sin_cos.x);
-    let blade_up = normalize(mix(vec3f(0.0, 1.0, 0.0), blade.terrain_normal, 0.22));
+fn wind_bend(blade: Blade) -> vec2f {
+    if grass.wind.z == 0.0 {
+        return vec2f(0.0);
+    }
+    if grass.wind_tile.z > 0.0 {
+        if grass.world_wind.z == 0.0 {
+            return vec2f(0.0);
+        }
+        let uv = grass.wind_tile.xy + blade.position_from_eye.xz * grass.wind_tile.z;
+        let noise = textureSampleLevel(wind_noise, wind_repeat, uv, 0.0) * 2.0 - 1.0;
+        let gust = (0.75 * noise.x + 0.25 * noise.y) * grass.wind_tile.w;
+        let velocity = (grass.world_wind.xy * (1.0 + gust) + noise.zw * grass.world_wind.w)
+            * grass.world_wind.z;
+        return grass.wind.z * velocity / (2.0 + length(velocity));
+    }
     let breeze = grass.wind.xy;
     let wind_side = vec2f(-breeze.y, breeze.x);
     let uv = blade.position_from_eye.xz * grass.wind.w;
     let wave = sin(dot(uv, breeze) - grass.phases.x);
     let gust = sin(dot(uv, breeze * 0.63 + wind_side * 0.84) - grass.phases.y + blade.tint);
-    let displacement = grass.wind.z * (breeze * (0.42 + 0.48 * wave) + wind_side * (0.24 * gust));
-    let lean = vec2f(-across.z, across.x) * blade.lean;
-    let bend = displacement + lean;
-    let span = blade_up * (blade.height / sqrt(1.0 + dot(bend, bend)));
-    let curve = vec3f(bend.x, 0.0, bend.y) * blade.height;
+    return grass.wind.z * (breeze * (0.42 + 0.48 * wave) + wind_side * (0.24 * gust));
+}
+
+fn terrain_tangent(v: vec3f, normal: vec3f) -> vec3f {
+    return v - normal * dot(v, normal);
+}
+
+fn trample(blade: Blade, up: vec3f) -> vec4f {
+    var strongest = 0.0;
+    var push = vec3f(0.0);
+    var total_weight = 0.0;
+    for (var i = 0u; i < grass.interactors.x; i += 1u) {
+        let row = interactors[i];
+        let delta = blade.position_from_eye - (row.position_radius.xyz - grass.camera_spacing.xyz);
+        let half_height = row.axis_half_height.w;
+        let falloff = max(row.params.x, 1.0e-4);
+        let reach = row.position_radius.w + falloff + half_height + blade.height;
+        if dot(delta, delta) >= reach * reach {
+            continue;
+        }
+        let axis = row.axis_half_height.xyz;
+        let parallel = dot(up, axis);
+        let axial = dot(delta, axis);
+        let vertical = dot(delta, up);
+        let along_blade = clamp((parallel * axial - vertical) / max(1.0 - parallel * parallel, 1.0e-5), 0.0, blade.height);
+        let along_axis = clamp(axial + parallel * along_blade, -half_height, half_height);
+        let blade_contact = clamp(parallel * along_axis - vertical, 0.0, blade.height);
+        let separation = delta + up * blade_contact - axis * along_axis;
+        let outside = length(separation) - row.position_radius.w;
+        let weight = clamp(row.velocity_strength.w * (1.0 - smoothstep(0.0, falloff, outside)), 0.0, 1.0);
+        let outward = terrain_tangent(separation, blade.terrain_normal);
+        push += (outward / max(0.05, length(outward))) * weight * weight;
+        total_weight += weight * weight;
+        strongest = max(strongest, weight);
+    }
+    return vec4f(push / max(total_weight, 1.0e-6), strongest);
+}
+
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BladeVertex {
+    let blade = blades[instance];
+    let t = f32(vertex / 2u) / 3.0;
+    let horizontal = vec3f(blade.facing_sin_cos.y, 0.0, blade.facing_sin_cos.x);
+    let across = unit(terrain_tangent(horizontal, blade.terrain_normal), horizontal);
+    let blade_up = normalize(mix(vec3f(0.0, 1.0, 0.0), blade.terrain_normal, 0.22));
+    let lean = vec2f(-horizontal.z, horizontal.x) * blade.lean;
+    let bend = wind_bend(blade) + lean;
+    let contact = trample(blade, blade_up);
+    let upright = (1.0 - 0.91 * contact.w) / sqrt(1.0 + dot(bend, bend));
+    let span = blade_up * (blade.height * upright);
+    let breeze = terrain_tangent(vec3f(bend.x, 0.0, bend.y), blade.terrain_normal);
+    let curve = mix(breeze, contact.xyz * 0.97, contact.w) * blade.height;
     let center = blade.position_from_eye + span * t + curve * (t * t);
     let tangent = span + curve * (2.0 * t);
     let normal = unit(cross(across, tangent), blade.terrain_normal);
@@ -90,7 +162,8 @@ fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
         let delta = lateral * grass.phases.zw * (select(-side, side, half_width >= 0.0) * widening * clip.w);
         clip = vec4f(clip.xy + delta, clip.zw);
     }
-    return BladeVertex(clip, point + grass.camera_spacing.xyz, normal, blade.terrain_normal, t, blade.tint);
+    return BladeVertex(clip, point + grass.camera_spacing.xyz, normal, blade.terrain_normal,
+        t, blade.tint, select(side, 0.0, t == 1.0), across);
 }
 
 fn henyey_greenstein(cos_theta: f32) -> f32 {
@@ -113,7 +186,8 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
     let v = to_eye(grass.view, input.world);
     let plane_normal = unit(input.normal, input.terrain_normal);
     let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
-    let n = normalize(mix(facing, input.terrain_normal, 0.36));
+    let rounded = normalize(facing + input.across * (input.blade_side * 0.38));
+    let n = normalize(mix(rounded, input.terrain_normal, 0.36));
     let visibility = world_visibility(grass.view, input.world, n, input.position.xy);
     let dry = smoothstep(0.43, 0.88, input.tint) * 0.75;
     let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
