@@ -15,8 +15,8 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    RenderFeature3dCascades, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    RenderFeature3dView,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3dCascades, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dView,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
@@ -182,6 +182,7 @@ pub(crate) struct ViewUniform {
     csm: CascadeUniform,
     caster_direction: [f32; 4],
     caster_radiance: [f32; 4],
+    cloud_shadow_bounds: [f32; 4],
 }
 
 #[repr(C)]
@@ -242,6 +243,9 @@ impl ViewUniform {
             csm,
             caster_direction,
             caster_radiance,
+            cloud_shadow_bounds: view
+                .cloud_shadow
+                .map_or([0.0; 4], CloudShadowProjection::uniform),
         }
     }
 }
@@ -256,16 +260,29 @@ pub(crate) fn shadow_view<'a>(
     view
 }
 
+struct WorldLightingEntry {
+    shadow: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    cloud_shadow: wgpu::TextureView,
+    csm_token: Option<Weak<()>>,
+    cloud_token: Option<Weak<()>>,
+    group: wgpu::BindGroup,
+}
+
+fn weak_matches(cached: Option<&Weak<()>>, current: Option<&Weak<()>>) -> bool {
+    match (cached, current) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.strong_count() > 0 && Weak::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
 pub(crate) struct WorldLighting {
     pub(crate) layout: wgpu::BindGroupLayout,
     comparison: wgpu::Sampler,
+    linear_clamp: wgpu::Sampler,
     fallback: wgpu::TextureView,
-    bindings: VecDeque<(
-        wgpu::TextureView,
-        wgpu::TextureView,
-        Option<Weak<()>>,
-        wgpu::BindGroup,
-    )>,
+    bindings: VecDeque<WorldLightingEntry>,
 }
 
 impl WorldLighting {
@@ -287,10 +304,23 @@ impl WorldLighting {
                     wgpu::TextureSampleType::Float { filterable: false },
                     wgpu::TextureViewDimension::D2,
                 ),
+                texture_layout(
+                    3,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2,
+                ),
+                sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::GreaterEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let linear_clamp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_world_cloud_shadow_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
@@ -314,6 +344,7 @@ impl WorldLighting {
         Self {
             layout,
             comparison,
+            linear_clamp,
             fallback,
             bindings: VecDeque::new(),
         }
@@ -324,8 +355,15 @@ impl WorldLighting {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        self.bindings.retain(|(_, _, token, _)| {
-            token.as_ref().is_none_or(|token| token.strong_count() != 0)
+        self.bindings.retain(|entry| {
+            entry
+                .csm_token
+                .as_ref()
+                .is_none_or(|token| token.strong_count() != 0)
+                && entry
+                    .cloud_token
+                    .as_ref()
+                    .is_none_or(|token| token.strong_count() != 0)
         });
         let shadow = view
             .shadow_cascades
@@ -334,10 +372,23 @@ impl WorldLighting {
             Some(ao) => ao.clone(),
             None => gpu.white_image()?,
         };
+        let (cloud_shadow, cloud_token) = match view.shared_texture(CLOUD_SHADOW_LABEL) {
+            Some((tex, token)) => (tex.clone(), Some(token)),
+            None => (gpu.white_image()?, None),
+        };
         let entry = self
             .bindings
             .iter()
-            .position(|(map, visibility, _, _)| map == shadow && *visibility == ao)
+            .position(|entry| {
+                entry.shadow == *shadow
+                    && entry.ao == ao
+                    && entry.cloud_shadow == cloud_shadow
+                    && weak_matches(
+                        entry.csm_token.as_ref(),
+                        view.shadow_cascades_residency.as_ref(),
+                    )
+                    && weak_matches(entry.cloud_token.as_ref(), cloud_token.as_ref())
+            })
             .and_then(|index| self.bindings.remove(index))
             .unwrap_or_else(|| {
                 let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
@@ -347,16 +398,20 @@ impl WorldLighting {
                         texture_entry(0, shadow),
                         sampler_entry(1, &self.comparison),
                         texture_entry(2, &ao),
+                        texture_entry(3, &cloud_shadow),
+                        sampler_entry(4, &self.linear_clamp),
                     ],
                 });
-                (
-                    shadow.clone(),
+                WorldLightingEntry {
+                    shadow: shadow.clone(),
                     ao,
-                    view.shadow_cascades_residency.clone(),
+                    cloud_shadow,
+                    csm_token: view.shadow_cascades_residency.clone(),
+                    cloud_token,
                     group,
-                )
+                }
             });
-        let group = entry.3.clone();
+        let group = entry.group.clone();
         if self.bindings.len() == 16 {
             self.bindings.pop_front();
         }

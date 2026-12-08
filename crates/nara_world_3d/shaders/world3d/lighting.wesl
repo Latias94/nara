@@ -1,4 +1,7 @@
-import package::pbr::view_lighting::{DirectionalCascades, directional_visibility, hemisphere_radiance, shadow_rotation};
+import package::pbr::view_lighting::{
+    DirectionalCascades, cloud_shadow_visibility, directional_visibility, hemisphere_radiance,
+    shadow_rotation,
+};
 import package::core::math::unit;
 import package::pbr::fog_profile::{ViewFog, apply_fog_with};
 
@@ -15,6 +18,7 @@ struct WorldView {
     csm: DirectionalCascades,
     caster_direction: vec4f,
     caster_radiance: vec4f,
+    cloud_shadow_bounds: vec4f,
 }
 
 fn to_eye(view: WorldView, world: vec3f) -> vec3f {
@@ -35,14 +39,26 @@ fn world_fog(view: WorldView, shaded: vec3f, world: vec3f) -> vec3f {
 @group(1) @binding(0) var world_csm: texture_depth_2d_array;
 @group(1) @binding(1) var world_csm_sampler: sampler_comparison;
 @group(1) @binding(2) var ambient_visibility: texture_2d<f32>;
+@group(1) @binding(3) var world_cloud_shadow: texture_2d<f32>;
+@group(1) @binding(4) var world_cloud_shadow_sampler: sampler;
+
+fn world_cloud_visibility(view: WorldView, world: vec3f) -> f32 {
+    return cloud_shadow_visibility(
+        world_cloud_shadow,
+        world_cloud_shadow_sampler,
+        view.cloud_shadow_bounds,
+        world.xz,
+    );
+}
 
 fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
     let dx = dpdx(world);
     let dy = dpdy(world);
+    let cloud = world_cloud_visibility(view, world);
     if view.caster_direction.w == 0.0 {
-        return 1.0;
+        return cloud;
     }
-    return directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
+    return cloud * directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
         view.caster_direction.xyz, shadow_rotation(pixel), dx, dy, 16u);
 }
 

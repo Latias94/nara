@@ -1,6 +1,9 @@
 import package::core::math::unit;
 import package::pbr::brdf::{direct_brdf, fresnel};
-import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog, world_visibility, unshadowed_sun};
+import package::world3d::lighting::{
+    WorldView, sky_radiance, to_eye, unshadowed_sun, world_cloud_visibility, world_fog,
+    world_visibility,
+};
 
 struct Water {
     view: WorldView,
@@ -219,7 +222,8 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec
     }
     let f0 = vec3f(surface.optical.y);
     let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
-    let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.sun_direction.xyz) * unshadowed_sun(surface.view)
+    let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.sun_direction.xyz)
+        * (unshadowed_sun(surface.view) * world_cloud_visibility(surface.view, input.world))
         + direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.caster_direction.xyz) * surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, n, input.position.xy);
     var color = mix(transmitted, reflection, reflectance) + highlight;
     if surface.foam.w > 0.0 && behind_water {

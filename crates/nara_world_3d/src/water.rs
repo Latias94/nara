@@ -737,6 +737,10 @@ pub struct WaterFeature3d {
 }
 
 impl RenderFeature3d for WaterFeature3d {
+    fn shared_texture_inputs(&self) -> &'static [&'static str] {
+        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    }
+
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.extraction
             .view_layers

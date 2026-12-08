@@ -20,7 +20,7 @@ pub struct CloudShadowProjection {
 }
 
 impl CloudShadowProjection {
-    pub(crate) fn uniform(self) -> [f32; 4] {
+    pub fn uniform(self) -> [f32; 4] {
         if self.origin_xz.is_finite()
             && self.inv_extent.is_finite()
             && self.inv_extent > 0.0
@@ -164,6 +164,8 @@ pub struct RenderFeature3dView<'a> {
     pub lighting: RenderFeature3dLighting,
     /// Global wind field captured for this submission.
     pub wind: WorldWind3dView<'a>,
+    /// World-XZ projection of the active [`CLOUD_SHADOW_LABEL`] texture, if produced for this view.
+    pub cloud_shadow: Option<CloudShadowProjection>,
     pub(crate) shared: &'a [SharedTexture<'a>],
     /// Weak allocation tokens for caches holding graph texture bindings.
     pub opaque_scene_color_residency: Option<Weak<()>>,

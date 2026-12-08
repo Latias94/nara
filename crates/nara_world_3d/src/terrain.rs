@@ -257,6 +257,10 @@ pub struct TerrainFeature3d {
 }
 
 impl RenderFeature3d for TerrainFeature3d {
+    fn shared_texture_inputs(&self) -> &'static [&'static str] {
+        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    }
+
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
         if let Some(gpu) = &mut self.gpu {

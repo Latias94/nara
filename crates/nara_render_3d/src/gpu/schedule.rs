@@ -174,11 +174,11 @@ impl SharedPlan {
     }
 }
 
-pub(super) fn cloud_bounds(
+pub(super) fn cloud_projection(
     stages: [&[Box<dyn RenderFeature3d>]; 3],
     view: &ExtractedView,
     has_csm: bool,
-) -> [f32; 4] {
+) -> Option<crate::CloudShadowProjection> {
     stages
         .into_iter()
         .flatten()
@@ -190,7 +190,14 @@ pub(super) fn cloud_bounds(
                 .any(|entry| entry.0 == crate::CLOUD_SHADOW_LABEL)
         })
         .and_then(|feature| feature.cloud_shadow_projection(view))
-        .map_or([0.0; 4], crate::CloudShadowProjection::uniform)
+}
+
+pub(super) fn cloud_bounds(
+    stages: [&[Box<dyn RenderFeature3d>]; 3],
+    view: &ExtractedView,
+    has_csm: bool,
+) -> [f32; 4] {
+    cloud_projection(stages, view, has_csm).map_or([0.0; 4], crate::CloudShadowProjection::uniform)
 }
 
 pub(super) fn scratch_count(

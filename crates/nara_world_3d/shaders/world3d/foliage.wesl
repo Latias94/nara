@@ -1,5 +1,8 @@
 import package::core::math::{PI, unit};
-import package::world3d::lighting::{WorldView, to_eye, sky_radiance, world_fog, world_visibility, world_ao, unshadowed_sun};
+import package::world3d::lighting::{
+    WorldView, sky_radiance, to_eye, unshadowed_sun, world_ao, world_cloud_visibility, world_fog,
+    world_visibility,
+};
 
 struct Foliage {
     view: WorldView,
@@ -116,7 +119,8 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
     let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
     let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
     let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
-    let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz) * unshadowed_sun(grass.view)
+    let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
+        * (unshadowed_sun(grass.view) * world_cloud_visibility(grass.view, input.world))
         + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * grass.view.caster_radiance.rgb * visibility;
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let indirect = base * (grass.view.ambient.rgb + hemisphere) * ambient_occlusion;

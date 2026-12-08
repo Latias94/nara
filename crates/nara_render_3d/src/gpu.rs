@@ -1006,9 +1006,12 @@ impl RenderViewPass for Gpu3dPass {
             }
             _ => 0,
         };
+        let cloud_shadow =
+            schedule::cloud_projection(self.feature_stages(), view, active_cascades.is_some());
         let shared_textures = shared_plan.textures(pass, scratch_count)?;
         let feature_base = FeatureViewBase {
             wind: (self.wind, self.wind_time, wind_noise),
+            cloud_shadow,
             shared: &shared_textures,
             view,
             view_proj: batches.camera.mapping.world_to_clip_matrix(),
@@ -1617,6 +1620,7 @@ impl DeviceData {
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
     wind: (crate::WorldWind3d, f32, &'a crate::wind::WindNoise),
+    cloud_shadow: Option<crate::CloudShadowProjection>,
     shared: &'a [crate::render_feature::SharedTexture<'a>],
     view: &'a ExtractedView,
     view_proj: nara_core::Mat4,
@@ -1661,6 +1665,7 @@ impl<'a> FeatureViewBase<'a> {
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
             lighting: self.lighting,
             wind: self.wind.2.view(self.wind.0, self.wind.1),
+            cloud_shadow: self.cloud_shadow,
             shared: self.shared,
             opaque_scene_color_residency: None,
             opaque_depth_residency: None,

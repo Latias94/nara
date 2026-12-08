@@ -179,6 +179,10 @@ pub struct FoliageFeature3d {
 }
 
 impl RenderFeature3d for FoliageFeature3d {
+    fn shared_texture_inputs(&self) -> &'static [&'static str] {
+        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    }
+
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         let stamp = frame.presentation_stamp();
         self.stamp = Some(stamp);
