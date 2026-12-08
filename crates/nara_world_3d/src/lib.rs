@@ -1,2 +1,64 @@
-//! 3D terrain heightfields, clipmap rendering, physics collider synchronization, and water
-//! surfaces built on [`nara_render_3d::RenderFeature3d`].
+//! Cooked heightfields, camera-centered terrain, and refractive water for the 3D renderer.
+
+mod clipmap;
+#[cfg(feature = "physics")]
+mod collider;
+mod gpu;
+mod heightfield;
+mod terrain;
+mod water;
+
+#[cfg(feature = "physics")]
+pub use collider::TerrainCollider3d;
+pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
+pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
+pub use water::{Water3d, WaterFeature3d, WaterPlanarReflections};
+
+use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_asset::AssetAppExt;
+use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID, RenderFeature3dStage};
+use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
+
+pub const WORLD_3D_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d");
+
+/// Adds terrain and water to the stock 3D view pass and registers the cooked heightfield loader.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct World3dPlugin;
+
+impl Plugin for World3dPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(WORLD_3D_PLUGIN_ID, PluginCategory::Render)
+                .requires_plugins(&[RENDER_3D_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        let mut registry = app.world_mut()?.non_send_mut::<RenderPassRegistry>();
+        let pass = registry
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .ok_or_else(|| PluginError::SetupFailed {
+                plugin: WORLD_3D_PLUGIN_ID,
+                message: "World3dPlugin requires a registered Gpu3dPass".into(),
+            })?;
+        install_world_3d_features(pass);
+
+        app.register_asset_loader(Heightfield3dLoader)?
+            .init_resource::<WaterPlanarReflections>()?;
+        #[cfg(feature = "physics")]
+        collider::install(app)?;
+        Ok(())
+    }
+}
+
+/// Registers the world features once on a stock pass, including for offscreen renderers.
+pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        TerrainFeature3d::default(),
+    );
+    pass.register_feature(
+        RenderFeature3dStage::AfterTransparent,
+        WaterFeature3d::default(),
+    );
+}

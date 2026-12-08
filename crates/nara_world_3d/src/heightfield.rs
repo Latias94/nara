@@ -1,0 +1,437 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use nara_asset::{AssetLoadContext, AssetLoader, NpakEntryKind};
+use nara_core::{Vec2, Vec3};
+use nara_scene::spatial::GlobalTransform3d;
+
+const MAGIC: [u8; 4] = *b"NTER";
+const VERSION: u16 = 1;
+const SPLAT_FLAG: u16 = 1;
+const HEADER_LEN: usize = 28;
+const MAX_CELLS: usize = 4096 * 4096;
+const BASE_SPLAT: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HeightfieldError {
+    #[error("NTER header is truncated or has invalid magic")]
+    InvalidHeader,
+    #[error("unsupported NTER version {0}")]
+    UnsupportedVersion(u16),
+    #[error("unknown NTER flags {0:#06x}")]
+    UnknownFlags(u16),
+    #[error("a heightfield needs at least two rows and two columns and at most {MAX_CELLS} cells")]
+    InvalidDimensions,
+    #[error("heightfield size and height scale must be finite and positive")]
+    InvalidScale,
+    #[error("heightfield sample {0} has a non-finite raw or scaled height")]
+    InvalidHeight(usize),
+    #[error("expected {expected} heightfield samples, got {actual}")]
+    SampleCount { expected: usize, actual: usize },
+    #[error("expected {expected} NTER bytes, got {actual}")]
+    ByteCount { expected: usize, actual: usize },
+    #[error("could not reserve memory for NTER data")]
+    Allocation,
+    #[error("heightfield revision identifiers are exhausted")]
+    RevisionExhausted,
+}
+
+/// Immutable, centered XZ heightfield. Samples are row-major, with Z indexing rows and X indexing
+/// columns. Heights are in source units until multiplied by [`Self::height_scale`].
+#[derive(Clone, Debug)]
+pub struct Heightfield3dAsset {
+    id: u64,
+    generation: u64,
+    rows: usize,
+    columns: usize,
+    size: Vec2,
+    height_scale: f32,
+    heights: Arc<[f32]>,
+    splat_weights: Option<Arc<[[u8; 4]]>>,
+}
+
+impl Heightfield3dAsset {
+    pub fn new(
+        rows: usize,
+        columns: usize,
+        size: Vec2,
+        height_scale: f32,
+        heights: Arc<[f32]>,
+    ) -> Result<Self, HeightfieldError> {
+        let count = validate_grid(rows, columns, size, height_scale)?;
+        check_sample_count(count, heights.len())?;
+        validate_heights(heights.iter().copied(), height_scale)?;
+        Self::from_validated(rows, columns, size, height_scale, heights, None)
+    }
+
+    /// Creates a constant-height grid in local units.
+    pub fn flat(
+        rows: usize,
+        columns: usize,
+        size: Vec2,
+        height: f32,
+    ) -> Result<Self, HeightfieldError> {
+        Self::from_fn(rows, columns, size, 1.0, |_, _| height)
+    }
+
+    /// Evaluates `f(local_x, local_z)` at grid vertices, including both footprint edges.
+    pub fn from_fn(
+        rows: usize,
+        columns: usize,
+        size: Vec2,
+        height_scale: f32,
+        f: impl Fn(f32, f32) -> f32,
+    ) -> Result<Self, HeightfieldError> {
+        let count = validate_grid(rows, columns, size, height_scale)?;
+        let mut heights = Vec::new();
+        heights
+            .try_reserve_exact(count)
+            .map_err(|_| HeightfieldError::Allocation)?;
+        for z in 0..rows {
+            let local_z = grid_coordinate(z, rows, size.y);
+            for x in 0..columns {
+                let height = f(grid_coordinate(x, columns, size.x), local_z);
+                if !(height * height_scale).is_finite() {
+                    return Err(HeightfieldError::InvalidHeight(heights.len()));
+                }
+                heights.push(height);
+            }
+        }
+        Self::from_validated(rows, columns, size, height_scale, heights.into(), None)
+    }
+
+    /// Adds a splat revision while sharing the original height samples and heightfield ID.
+    pub fn with_splat_weights(
+        mut self,
+        weights: impl Into<Arc<[[u8; 4]]>>,
+    ) -> Result<Self, HeightfieldError> {
+        let weights = weights.into();
+        check_sample_count(self.heights.len(), weights.len())?;
+        self.generation = next_revision()?;
+        self.splat_weights = Some(weights);
+        Ok(self)
+    }
+
+    fn from_validated(
+        rows: usize,
+        columns: usize,
+        size: Vec2,
+        height_scale: f32,
+        heights: Arc<[f32]>,
+        splat_weights: Option<Arc<[[u8; 4]]>>,
+    ) -> Result<Self, HeightfieldError> {
+        let id = next_revision()?;
+        Ok(Self {
+            id,
+            generation: id,
+            rows,
+            columns,
+            size,
+            height_scale,
+            heights,
+            splat_weights,
+        })
+    }
+
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+    pub const fn columns(&self) -> usize {
+        self.columns
+    }
+    pub const fn size(&self) -> Vec2 {
+        self.size
+    }
+    pub const fn height_scale(&self) -> f32 {
+        self.height_scale
+    }
+    pub const fn heights(&self) -> &Arc<[f32]> {
+        &self.heights
+    }
+    pub const fn splat_weights(&self) -> Option<&Arc<[[u8; 4]]>> {
+        self.splat_weights.as_ref()
+    }
+
+    /// Encodes NTER v1. All numeric fields are little-endian. The header contains magic, u16
+    /// version, u16 flags, u32 rows and columns, f32 X and Z extents, and f32 height scale.
+    /// The header is followed by the f32 grid and, when bit 0 is set, one RGBA8 value per sample.
+    pub fn encode_cooked(&self) -> Result<Vec<u8>, HeightfieldError> {
+        let splat = self.splat_weights.is_some();
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(cooked_len(self.heights.len(), splat))
+            .map_err(|_| HeightfieldError::Allocation)?;
+        bytes.extend(MAGIC);
+        bytes.extend(VERSION.to_le_bytes());
+        bytes.extend((u16::from(splat) * SPLAT_FLAG).to_le_bytes());
+        bytes.extend((self.rows as u32).to_le_bytes());
+        bytes.extend((self.columns as u32).to_le_bytes());
+        for value in [self.size.x, self.size.y, self.height_scale] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for &height in self.heights.iter() {
+            bytes.extend(height.to_le_bytes());
+        }
+        if let Some(weights) = &self.splat_weights {
+            bytes.extend_from_slice(weights.as_flattened());
+        }
+        Ok(bytes)
+    }
+
+    /// Validates the whole wire representation before allocating its grids.
+    pub fn from_cooked(bytes: &[u8]) -> Result<Self, HeightfieldError> {
+        let (header, payload) = bytes
+            .split_first_chunk::<HEADER_LEN>()
+            .ok_or(HeightfieldError::InvalidHeader)?;
+        if header[..4] != MAGIC {
+            return Err(HeightfieldError::InvalidHeader);
+        }
+        let version = u16::from_le_bytes([header[4], header[5]]);
+        if version != VERSION {
+            return Err(HeightfieldError::UnsupportedVersion(version));
+        }
+        let flags = u16::from_le_bytes([header[6], header[7]]);
+        if flags & !SPLAT_FLAG != 0 {
+            return Err(HeightfieldError::UnknownFlags(flags));
+        }
+        let word = |offset| {
+            [
+                header[offset],
+                header[offset + 1],
+                header[offset + 2],
+                header[offset + 3],
+            ]
+        };
+        let rows = u32::from_le_bytes(word(8)) as usize;
+        let columns = u32::from_le_bytes(word(12)) as usize;
+        let size = Vec2::new(f32::from_le_bytes(word(16)), f32::from_le_bytes(word(20)));
+        let height_scale = f32::from_le_bytes(word(24));
+        let count = validate_grid(rows, columns, size, height_scale)?;
+        let splat = flags & SPLAT_FLAG != 0;
+        let expected = cooked_len(count, splat);
+        if bytes.len() != expected {
+            return Err(HeightfieldError::ByteCount {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        let (heights, weights) = payload.split_at(count * size_of::<f32>());
+        let heights = heights
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes);
+        validate_heights(heights.clone(), height_scale)?;
+        Self::from_validated(
+            rows,
+            columns,
+            size,
+            height_scale,
+            heights.collect(),
+            splat.then(|| Arc::from(weights.as_chunks::<4>().0)),
+        )
+    }
+
+    /// Samples the exact source-grid triangle, including the outer edges.
+    pub fn sample_height(&self, local_x: f32, local_z: f32) -> Option<f32> {
+        let ([base, east, south], [x, z], _) = self.triangle(local_x, local_z)?;
+        Some(((base * (1.0 - x - z) + east * x + south * z) * f64::from(self.height_scale)) as f32)
+    }
+
+    /// Returns the upward-facing geometric normal of the same triangle as [`Self::sample_height`].
+    /// On the diagonal, the triangle adjacent to the cell's minimum X/Z corner takes precedence.
+    pub fn sample_normal(&self, local_x: f32, local_z: f32) -> Option<Vec3> {
+        let ([base, x, z], _, direction) = self.triangle(local_x, local_z)?;
+        let rise = f64::from(self.height_scale) * direction;
+        let dx = (x - base) * rise * (self.columns - 1) as f64 / f64::from(self.size.x);
+        let dz = (z - base) * rise * (self.rows - 1) as f64 / f64::from(self.size.y);
+        let length = dx.hypot(dz).hypot(1.0);
+        Some(Vec3::new(
+            (-dx / length) as f32,
+            (1.0 / length) as f32,
+            (-dz / length) as f32,
+        ))
+    }
+
+    /// Bilinearly blends and normalizes the four channels. Missing, zero, and outside weights
+    /// select layer zero.
+    pub fn sample_splat(&self, local_x: f32, local_z: f32) -> [f32; 4] {
+        let Some((weights, ([a, b, c, d], [x, z]))) =
+            self.splat_weights.as_ref().zip(self.cell(local_x, local_z))
+        else {
+            return BASE_SPLAT;
+        };
+        let blended = std::array::from_fn(|layer| {
+            let [a, b, c, d] = [a, b, c, d].map(|i| f64::from(weights[i][layer]));
+            (a * (1.0 - x) + b * x) * (1.0 - z) + (c * (1.0 - x) + d * x) * z
+        });
+        let total: f64 = blended.iter().sum();
+        if total > 0.0 {
+            blended.map(|w| (w / total) as f32)
+        } else {
+            BASE_SPLAT
+        }
+    }
+
+    /// Projects a world position along the transformed local Y axis onto this heightfield.
+    pub fn sample_surface_world(
+        &self,
+        transform: &GlobalTransform3d,
+        position: Vec3,
+    ) -> Option<Vec3> {
+        let local = world_to_local(transform, position)?;
+        let height = self.sample_height(local.x, local.z)?;
+        let world = transform.transform_point(Vec3::new(local.x, height, local.z));
+        world.is_finite().then_some(world)
+    }
+
+    /// Returns the world Y of [`Self::sample_surface_world`].
+    pub fn sample_height_world(
+        &self,
+        transform: &GlobalTransform3d,
+        position: Vec3,
+    ) -> Option<f32> {
+        Some(self.sample_surface_world(transform, position)?.y)
+    }
+
+    pub fn sample_normal_world(
+        &self,
+        transform: &GlobalTransform3d,
+        position: Vec3,
+    ) -> Option<Vec3> {
+        let local = world_to_local(transform, position)?;
+        let normal = self.sample_normal(local.x, local.z)?;
+        (transform.affine().matrix3.inverse().transpose() * normal).try_normalize()
+    }
+
+    pub fn sample_splat_world(&self, transform: &GlobalTransform3d, position: Vec3) -> [f32; 4] {
+        world_to_local(transform, position)
+            .map_or(BASE_SPLAT, |local| self.sample_splat(local.x, local.z))
+    }
+
+    fn cell(&self, x: f32, z: f32) -> Option<([usize; 4], [f64; 2])> {
+        let x = grid_position(x, self.size.x, self.columns)?;
+        let z = grid_position(z, self.size.y, self.rows)?;
+        let column = (x as usize).min(self.columns - 2);
+        let row = (z as usize).min(self.rows - 2);
+        let a = row * self.columns + column;
+        let c = a + self.columns;
+        Some(([a, a + 1, c, c + 1], [x - column as f64, z - row as f64]))
+    }
+
+    fn triangle(&self, x: f32, z: f32) -> Option<([f64; 3], [f64; 2], f64)> {
+        // Parry's default heightfield diagonal runs from (x+1, z) to (x, z+1).
+        let ([a, b, c, d], [x, z]) = self.cell(x, z)?;
+        let (indices, fractions, direction) = if x + z <= 1.0 {
+            ([a, b, c], [x, z], 1.0)
+        } else {
+            ([d, c, b], [1.0 - x, 1.0 - z], -1.0)
+        };
+        Some((
+            indices.map(|i| f64::from(self.heights[i])),
+            fractions,
+            direction,
+        ))
+    }
+}
+
+/// Loader for cooked `nara.world.heightfield` products. Games can also decode NTER directly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Heightfield3dLoader;
+
+impl Heightfield3dLoader {
+    pub fn kind() -> NpakEntryKind {
+        NpakEntryKind::custom("nara.world.heightfield").expect("valid Nara heightfield kind")
+    }
+}
+
+impl AssetLoader for Heightfield3dLoader {
+    type Asset = Heightfield3dAsset;
+    type Error = HeightfieldError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(Self::kind())
+    }
+
+    fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
+        Heightfield3dAsset::from_cooked(bytes)
+    }
+}
+
+fn validate_grid(
+    rows: usize,
+    columns: usize,
+    size: Vec2,
+    scale: f32,
+) -> Result<usize, HeightfieldError> {
+    let count = rows
+        .checked_mul(columns)
+        .filter(|&count| rows >= 2 && columns >= 2 && count <= MAX_CELLS)
+        .ok_or(HeightfieldError::InvalidDimensions)?;
+    if !size.is_finite() || size.min_element() <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return Err(HeightfieldError::InvalidScale);
+    }
+    Ok(count)
+}
+
+fn validate_heights(
+    mut heights: impl Iterator<Item = f32>,
+    scale: f32,
+) -> Result<(), HeightfieldError> {
+    match heights.position(|height| !(height * scale).is_finite()) {
+        Some(index) => Err(HeightfieldError::InvalidHeight(index)),
+        None => Ok(()),
+    }
+}
+
+fn check_sample_count(expected: usize, actual: usize) -> Result<(), HeightfieldError> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(HeightfieldError::SampleCount { expected, actual })
+    }
+}
+
+fn next_revision() -> Result<u64, HeightfieldError> {
+    NEXT_REVISION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| HeightfieldError::RevisionExhausted)
+}
+
+fn cooked_len(count: usize, splat: bool) -> usize {
+    HEADER_LEN + count * (size_of::<f32>() + usize::from(splat) * 4)
+}
+
+fn grid_coordinate(index: usize, samples: usize, extent: f32) -> f32 {
+    ((index as f64 / (samples - 1) as f64 - 0.5) * f64::from(extent)) as f32
+}
+
+fn grid_position(pos: f32, extent: f32, samples: usize) -> Option<f64> {
+    if !pos.is_finite() || pos.abs() > extent * 0.5 {
+        return None;
+    }
+    // The representable f32 endpoints are included even for subnormal extents.
+    let last = (samples - 1) as f64;
+    Some(((f64::from(pos) / f64::from(extent) + 0.5) * last).clamp(0.0, last))
+}
+
+fn world_to_local(transform: &GlobalTransform3d, position: Vec3) -> Option<Vec3> {
+    let affine = transform.affine();
+    let determinant = affine.matrix3.determinant();
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let local = affine.inverse().transform_point3(position);
+    local.is_finite().then_some(local)
+}
