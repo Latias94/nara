@@ -300,6 +300,11 @@ path = "examples/archipelago_stress/main.rs"
 required-features = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
 
 [[example]]
+name = "painterly_world"
+path = "examples/painterly_world/main.rs"
+required-features = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
+
+[[example]]
 name = "external_ui_smoke"
 required-features = ["desktop-winit", "presentation-ui"]
 
