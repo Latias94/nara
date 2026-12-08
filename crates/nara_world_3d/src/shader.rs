@@ -58,6 +58,7 @@ mod tests {
                     (Compute, "ifft_rows"),
                     (Compute, "ifft_cols"),
                     (Compute, "pack_ocean_maps"),
+                    (Compute, "update_foam"),
                 ][..],
             ),
             (
