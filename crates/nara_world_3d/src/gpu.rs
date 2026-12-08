@@ -1,23 +1,33 @@
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use bytemuck::{Pod, Zeroable};
+use nara_app::VirtualTime;
 use nara_core::{Affine3A, Color, Mat3, Vec2, Vec3};
 use nara_ecs::{
-    Component, World,
+    Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{FogMode3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
+use nara_render_core::{Extent2d, RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
+    pub(crate) entity: Entity,
     pub(crate) component: T,
     pub(crate) world_from_local: Affine3A,
     pub(crate) local_from_world: Affine3A,
 }
 
 type SurfaceQuery<T> = (
+    Entity,
     &'static T,
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
@@ -67,7 +77,7 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
         }
         if let Some((_, query)) = &self.query {
             self.surfaces.extend(query.iter_manual(world).filter_map(
-                |(component, transform, visibility)| {
+                |(entity, component, transform, visibility)| {
                     let world_from_local = transform.affine();
                     let determinant = world_from_local.matrix3.determinant();
                     if !visibility.get()
@@ -79,6 +89,7 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
                     }
                     let local_from_world = world_from_local.inverse();
                     local_from_world.is_finite().then(|| Surface {
+                        entity,
                         component: component.clone(),
                         world_from_local,
                         local_from_world,
@@ -87,6 +98,36 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
             ));
         }
     }
+}
+
+pub(crate) struct ComponentQuery<T: Component>(Option<(WorldId, QueryState<&'static T>)>);
+
+impl<T: Component> Default for ComponentQuery<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Component + Copy> ComponentQuery<T> {
+    pub(crate) fn first_enabled(
+        &mut self,
+        world: &World,
+        enabled: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        match &mut self.0 {
+            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
+        }
+        self.0.as_ref()?.1.iter_manual(world).copied().find(enabled)
+    }
+}
+
+pub(crate) fn virtual_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
+    frame
+        .captured_time()
+        .map(|time| time.virtual_time())
+        .or_else(|| world.get_resource::<VirtualTime>().copied())
+        .map_or(0.0, |time| time.elapsed_seconds())
 }
 
 #[repr(C)]
@@ -190,6 +231,11 @@ impl ViewUniform {
 
 pub(crate) fn rgb(color: Color) -> Vec3 {
     Vec3::new(color.r, color.g, color.b).map(|value| finite(value, 0.0).clamp(0.0, 65_504.0))
+}
+
+pub(crate) fn sanitized_tint(color: Color) -> Color {
+    let [r, g, b] = rgb(color).to_array();
+    Color::rgba(r, g, b, finite(color.a, 1.0).clamp(0.0, 1.0))
 }
 
 pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
@@ -304,12 +350,13 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
 }
 
 impl PipelineKey {
-    pub(crate) fn create(
+    fn create(
         self,
         device: &wgpu::Device,
         label: &str,
         shader: &wgpu::ShaderModule,
         bindings: &wgpu::PipelineLayout,
+        blend: Option<wgpu::BlendState>,
     ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -323,8 +370,12 @@ impl PipelineKey {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: self.depth,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                depth_write_enabled: Some(blend.is_none()),
+                depth_compare: Some(if blend.is_some() {
+                    wgpu::CompareFunction::Always
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -338,7 +389,7 @@ impl PipelineKey {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: self.color,
-                    blend: None,
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -353,6 +404,7 @@ pub(crate) struct SurfacePipeline {
     layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    blend: Option<wgpu::BlendState>,
 }
 
 impl SurfacePipeline {
@@ -361,6 +413,22 @@ impl SurfacePipeline {
         label: &str,
         shader: &'static str,
         entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Self {
+        Self::with_blend(
+            device,
+            label,
+            shader_module(device, label, shader),
+            entries,
+            None,
+        )
+    }
+
+    fn with_blend(
+        device: &wgpu::Device,
+        label: &str,
+        shader: wgpu::ShaderModule,
+        entries: &[wgpu::BindGroupLayoutEntry],
+        blend: Option<wgpu::BlendState>,
     ) -> Self {
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
@@ -371,15 +439,12 @@ impl SurfacePipeline {
             bind_group_layouts: &[Some(&bindings)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(shader.into()),
-        });
         Self {
             bindings,
             layout,
             shader,
             pipelines: HashMap::new(),
+            blend,
         }
     }
 
@@ -391,7 +456,383 @@ impl SurfacePipeline {
     ) -> wgpu::RenderPipeline {
         self.pipelines
             .entry(key)
-            .or_insert_with(|| key.create(device, label, &self.shader, &self.layout))
+            .or_insert_with(|| key.create(device, label, &self.shader, &self.layout, self.blend))
             .clone()
+    }
+}
+
+pub(crate) fn shader_module(
+    device: &wgpu::Device,
+    label: &str,
+    source: &'static str,
+) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: Option<&wgpu::PipelineLayout>,
+    entry: &'static str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout,
+        module: shader,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+pub(crate) fn texture_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    sample_type: wgpu::TextureSampleType,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn sampler_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::SamplerBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(ty),
+        count: None,
+    }
+}
+
+pub(crate) fn storage_image_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
+pub(crate) fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Sampler(sampler),
+    }
+}
+
+pub(crate) fn hdr_storage_image(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    label: &str,
+    extent: Extent2d,
+    extra_usage: wgpu::TextureUsages,
+) -> wgpu::TextureView {
+    gpu.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | extra_usage,
+        view_formats: &[],
+    })
+    .create_view(&Default::default())
+}
+
+pub(crate) fn uniform_buffer<T: Pod>(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    label: &str,
+) -> wgpu::Buffer {
+    gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size_of::<T>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+pub(crate) fn copy_uniform<T: Pod>(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    label: &'static str,
+    buffer: &wgpu::Buffer,
+    uniform: &T,
+) -> Result<(), WgpuRenderError> {
+    // The same scratch buffer can serve consecutive views, even within a single submission.
+    let upload = gpu.upload_buffer(
+        label,
+        wgpu::BufferUsages::COPY_SRC,
+        bytemuck::bytes_of(uniform),
+    )?;
+    gpu.encoder()
+        .copy_buffer_to_buffer(&upload, 0, buffer, 0, size_of::<T>() as u64);
+    Ok(())
+}
+
+/// An encoded initialization can be reused by later commands in queue order. Dropping a failed
+/// encoder also drops its callback, which allows a later frame to retry the initialization.
+#[derive(Default)]
+pub(crate) struct GpuInitialization(Arc<AtomicBool>);
+
+impl GpuInitialization {
+    pub(crate) fn run(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        encode: impl FnOnce(&mut RenderFeature3dPrepare<'_, '_>),
+    ) {
+        if Arc::strong_count(&self.0) == 1 && !self.0.load(Ordering::Acquire) {
+            encode(gpu);
+            let ready = Arc::clone(&self.0);
+            gpu.encoder()
+                .on_submitted_work_done(move || ready.store(true, Ordering::Release));
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct VolumeView {
+    clip_to_world: [[f32; 4]; 4],
+    viewport: [f32; 4],
+    scene_bounds: [f32; 4],
+    image_size: [u32; 4],
+}
+
+impl VolumeView {
+    pub(crate) fn new(view: &RenderFeature3dView<'_>, extent: Extent2d) -> Self {
+        let vp = view.viewport;
+        Self {
+            clip_to_world: view.inv_view_proj.to_cols_array_2d(),
+            viewport: [
+                vp.physical_x as f32,
+                vp.physical_y as f32,
+                vp.physical_width as f32,
+                vp.physical_height as f32,
+            ],
+            scene_bounds: view.scene_color_bounds.to_array(),
+            image_size: [extent.width, extent.height, 0, 0],
+        }
+    }
+}
+
+pub(crate) fn volume_extent(view: &RenderFeature3dView<'_>, scale: f32) -> Extent2d {
+    Extent2d {
+        width: (view.viewport.physical_width as f32 * scale)
+            .ceil()
+            .max(1.0) as u32,
+        height: (view.viewport.physical_height as f32 * scale)
+            .ceil()
+            .max(1.0) as u32,
+    }
+}
+
+pub(crate) struct VolumeInputs<'a> {
+    pub(crate) extent: Extent2d,
+    pub(crate) depth: &'a wgpu::TextureView,
+    pub(crate) source: &'a wgpu::TextureView,
+    pub(crate) sampler: &'a wgpu::Sampler,
+}
+
+struct VolumeBindings {
+    depth: wgpu::TextureView,
+    source: wgpu::TextureView,
+    compute: wgpu::BindGroup,
+    composite: wgpu::BindGroup,
+}
+
+pub(crate) struct VolumePass {
+    label: &'static str,
+    compute_layout: wgpu::BindGroupLayout,
+    compute: wgpu::ComputePipeline,
+    composite: SurfacePipeline,
+    uniform: wgpu::Buffer,
+    image: Option<(Extent2d, wgpu::TextureView)>,
+    bindings: VecDeque<VolumeBindings>,
+    draw: Option<wgpu::RenderPipeline>,
+}
+
+impl VolumePass {
+    pub(crate) fn new<T: Pod>(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        label: &'static str,
+        source: &'static str,
+        blend: wgpu::BlendState,
+        extra: [wgpu::BindGroupLayoutEntry; 2],
+    ) -> Self {
+        let device = gpu.device();
+        let shader = shader_module(device, label, source);
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let depth_layout = |stage| {
+            texture_layout(
+                1,
+                stage,
+                wgpu::TextureSampleType::Depth,
+                wgpu::TextureViewDimension::D2,
+            )
+        };
+        let uniform = |visibility| wgpu::BindGroupLayoutEntry {
+            visibility,
+            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+        };
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[
+                uniform(compute),
+                depth_layout(compute),
+                storage_image_layout(3),
+                extra[0],
+                extra[1],
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&compute_layout)],
+            immediate_size: 0,
+        });
+        Self {
+            label,
+            compute: compute_pipeline(device, &shader, Some(&layout), "raymarch"),
+            compute_layout,
+            composite: SurfacePipeline::with_blend(
+                device,
+                label,
+                shader,
+                &[
+                    uniform(fragment),
+                    depth_layout(fragment),
+                    texture_layout(
+                        2,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                        wgpu::TextureViewDimension::D2,
+                    ),
+                ],
+                Some(blend),
+            ),
+            uniform: uniform_buffer::<T>(gpu, label),
+            image: None,
+            bindings: VecDeque::new(),
+            draw: None,
+        }
+    }
+
+    pub(crate) fn clear_draw(&mut self) {
+        self.draw = None;
+    }
+
+    pub(crate) fn prepare<T: Pod>(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        input: VolumeInputs<'_>,
+        uniform: &T,
+    ) -> Result<(), WgpuRenderError> {
+        let device = gpu.device();
+        let (capacity, image) = self.image.get_or_insert_with(|| {
+            (
+                input.extent,
+                hdr_storage_image(gpu, self.label, input.extent, wgpu::TextureUsages::empty()),
+            )
+        });
+        // A single image serves all views. A smaller viewport only touches its active rectangle.
+        if input.extent.width > capacity.width || input.extent.height > capacity.height {
+            *capacity = Extent2d {
+                width: capacity.width.max(input.extent.width),
+                height: capacity.height.max(input.extent.height),
+            };
+            *image = hdr_storage_image(gpu, self.label, *capacity, wgpu::TextureUsages::empty());
+            self.bindings.clear();
+        }
+        let bindings = self
+            .bindings
+            .iter()
+            .position(|entry| &entry.depth == input.depth && &entry.source == input.source)
+            .and_then(|index| self.bindings.remove(index))
+            .unwrap_or_else(|| VolumeBindings {
+                depth: input.depth.clone(),
+                source: input.source.clone(),
+                compute: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(self.label),
+                    layout: &self.compute_layout,
+                    entries: &[
+                        uniform_entry::<T>(&self.uniform, 0),
+                        texture_entry(1, input.depth),
+                        texture_entry(3, image),
+                        texture_entry(4, input.source),
+                        sampler_entry(5, input.sampler),
+                    ],
+                }),
+                composite: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(self.label),
+                    layout: &self.composite.bindings,
+                    entries: &[
+                        uniform_entry::<T>(&self.uniform, 0),
+                        texture_entry(1, input.depth),
+                        texture_entry(2, image),
+                    ],
+                }),
+            });
+        copy_uniform(gpu, self.label, &self.uniform, uniform)?;
+        {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.compute);
+            pass.set_bind_group(0, &bindings.compute, &[]);
+            pass.dispatch_workgroups(
+                input.extent.width.div_ceil(8),
+                input.extent.height.div_ceil(8),
+                1,
+            );
+        }
+        const MAX_BINDINGS: usize = 8;
+        if self.bindings.len() == MAX_BINDINGS {
+            self.bindings.pop_front();
+        }
+        self.bindings.push_back(bindings);
+        self.draw = Some(self.composite.pipeline(device, self.label, view.into()));
+        gpu.record_draw_calls(1);
+        Ok(())
+    }
+
+    pub(crate) fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(pipeline), Some(bindings)) = (&self.draw, self.bindings.back()) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings.composite, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }

@@ -18,6 +18,10 @@ struct Water {
     absorption: vec4f,
     foam: vec4f, // RGB and contact depth.
     optical: vec4f, // Refraction strength, F0, roughness, planar reflection available.
+    patch_inv_size: f32,
+    ocean_foam_strength: f32,
+    caustic_strength: f32,
+    wave_mode: u32,
 }
 
 @group(0) @binding(0) var<uniform> surface: Water;
@@ -25,6 +29,9 @@ struct Water {
 @group(0) @binding(2) var opaque_depth: texture_depth_2d;
 @group(0) @binding(3) var planar_reflection: texture_2d<f32>;
 @group(0) @binding(4) var reflection_sampler: sampler;
+@group(0) @binding(5) var ocean_displacement: texture_2d<f32>;
+@group(0) @binding(6) var ocean_normal: texture_2d<f32>;
+@group(0) @binding(7) var ocean_sampler: sampler;
 
 struct WaterVertex {
     @builtin(position) position: vec4f,
@@ -53,13 +60,21 @@ fn gerstner(octave: u32, xz: vec2f) -> Wave {
     return Wave(vec3f(d.x * horizontal * c, a * s, d.y * horizontal * c), derivative * d.x, derivative * d.y);
 }
 
+fn ocean_uv(xz: vec2f) -> vec2f {
+    return xz * surface.patch_inv_size + 0.5 / vec2f(textureDimensions(ocean_displacement));
+}
+
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> WaterVertex {
     let divisions = u32(surface.geometry.z);
     let stride = divisions + 1u;
     let xz = (vec2f(f32(index % stride), f32(index / stride)) / f32(divisions) - 0.5) * surface.geometry.xy;
     var displacement = vec3f(0.0);
-    for (var i = 0u; i < 3u; i += 1u) {
-        displacement += gerstner(i, xz).displacement;
+    if surface.wave_mode == 1u {
+        displacement = textureSampleLevel(ocean_displacement, ocean_sampler, ocean_uv(xz), 0.0).xyz;
+    } else {
+        for (var i = 0u; i < 3u; i += 1u) {
+            displacement += gerstner(i, xz).displacement;
+        }
     }
     let world = surface.world_from_local * vec4f(vec3f(xz.x, 0.0, xz.y) + displacement, 1.0);
     return WaterVertex(surface.view.view_proj * world, world.xyz, xz);
@@ -122,6 +137,25 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     return vec4f(rgb, 1.0);
 }
 
+fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec3f {
+    let sun = surface.view.sun_direction.xyz;
+    let elevation = max(dot(up, sun), 0.0);
+    let light_ray = refract(-sun, up, 0.75);
+    let surface_point = bottom - light_ray * (column / max(-dot(light_ray, up), 0.25));
+    let local = transpose(surface.normal_from_local) * (surface_point - surface.world_from_local[3].xyz);
+    let p = local.xz * 4.0 + normal.xz * (1.5 + column);
+    let t = surface.phase.x;
+    // Three moving wavefronts form intersecting bright filaments on the bottom.
+    let a = sin(dot(p, vec2f(1.0, 0.32)) + sin(p.y - t) + t);
+    let b = cos(dot(p, vec2f(-0.44, 0.96)) + cos(p.x + t) - 2.0 * t);
+    let c = sin(dot(p, vec2f(0.62, -0.74)) + t);
+    let ridge = 1.0 - smoothstep(0.035, 0.5, abs((a + b + c) / 3.0));
+    let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
+    let focus = ridge * ridge * (0.6 + 0.4 * clamp(normal.w, 0.0, 1.0));
+    return surface.view.sun_radiance.rgb * vec3f(0.56, 0.95, 0.87) *
+        (surface.caustic_strength * elevation * shallows * focus);
+}
+
 @fragment fn fs_main(input: WaterVertex) -> @location(0) vec4f {
     let pixel = input.position.xy;
     let texel = viewport_texel(vec2i(pixel));
@@ -130,14 +164,28 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let v = to_eye(surface.view, input.world);
     let facing = select(-1.0, 1.0, dot(up, v) >= 0.0);
-    let n = wave_normal(input.xz, up) * facing;
+    var n: vec3f;
+    var crest_foam = 0.0;
+    var ocean_surface = vec4f(0.0);
+    if surface.wave_mode == 1u {
+        let uv = ocean_uv(input.xz);
+        ocean_surface = textureSample(ocean_normal, ocean_sampler, uv);
+        crest_foam = textureSample(ocean_displacement, ocean_sampler, uv).w * surface.ocean_foam_strength;
+        n = unit(surface.normal_from_local * ocean_surface.xyz, up) * facing;
+    } else {
+        n = wave_normal(input.xz, up) * facing;
+    }
     var column = 1000.0;
     var path = 1000.0;
+    var caustics = vec3f(0.0);
     if behind_water {
         let behind = unproject(vec2f(texel) + 0.5, depth);
         let water_to_bottom = behind - input.world;
         column = max(dot(water_to_bottom, -up * facing), 0.0);
         path = max(dot(water_to_bottom, -v), 0.0);
+        if surface.wave_mode == 1u && facing > 0.0 && surface.caustic_strength > 0.0 {
+            caustics = shallow_caustics(behind, up, ocean_surface, column);
+        }
     }
 
     let nv = unit(surface.world_normal_to_view * n, vec3f(0.0, 1.0, 0.0));
@@ -174,6 +222,10 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
         let foam = 1.0 - smoothstep(0.0, surface.foam.w, column);
         let flecks = 0.85 + 0.15 * sin(dot(input.xz, vec2f(13.1, 7.7)) + surface.phase.x);
         color = mix(color, surface.foam.rgb, foam * flecks);
+    }
+    if surface.wave_mode == 1u {
+        color += caustics * extinction * (vec3f(1.0) - reflectance);
+        color = mix(color, surface.foam.rgb, crest_foam);
     }
     return vec4f(world_fog(surface.view, color, input.world), 1.0);
 }

@@ -1,23 +1,96 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use nara_app::VirtualTime;
 use nara_asset::Handle;
 use nara_core::{Color, Mat3, Mat4, Vec2, Vec3};
-use nara_ecs::{Component, Resource, World};
+use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
-    RenderFramePacket, RenderImage2d, RenderTarget,
+    Extent2d, RenderFramePacket, RenderImage2d, RenderTarget,
     gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
-    shader::builtin::WATER_3D,
+    shader::builtin::{FFT_OCEAN_3D, WATER_3D},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Transform3d;
 
 use crate::gpu::{
-    SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, buffer_layout, finite,
-    grid_cell, immutable_buffer, padded_mat3, rgb, uniform_entry,
+    GpuInitialization, SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform,
+    buffer_layout, compute_pipeline, copy_uniform, finite, grid_cell, hdr_storage_image,
+    immutable_buffer, padded_mat3, rgb, sampler_entry, sampler_layout, shader_module,
+    storage_image_layout, texture_entry, texture_layout, uniform_buffer, uniform_entry,
+    virtual_elapsed,
 };
+
+/// Directional deep-water spectrum on a repeating square patch in water-local space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OceanSpectrumConfig {
+    /// Number of frequency samples per axis (64, 128, or 256).
+    pub resolution: u32,
+    pub patch_size: f32,
+    pub wind_speed: f32,
+    pub wind_direction: Vec2,
+    pub choppiness: f32,
+    pub amplitude_scale: f32,
+    pub foam_threshold: f32,
+    pub foam_strength: f32,
+    pub caustic_strength: f32,
+    pub seed: u32,
+}
+
+impl Default for OceanSpectrumConfig {
+    fn default() -> Self {
+        Self {
+            resolution: 128,
+            patch_size: 64.0,
+            wind_speed: 10.0,
+            wind_direction: Vec2::new(0.85, 0.52).normalize(),
+            choppiness: 1.15,
+            amplitude_scale: 1.0,
+            foam_threshold: 0.35,
+            foam_strength: 0.85,
+            caustic_strength: 0.25,
+            seed: 0,
+        }
+    }
+}
+
+impl OceanSpectrumConfig {
+    /// Rounds to the nearest supported grid and bounds optical and wave parameters for the GPU.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        let largest = self.wind_direction.abs().max_element();
+        let wind_direction = if self.wind_direction.is_finite() && largest > 0.0 {
+            (self.wind_direction / largest).normalize()
+        } else {
+            defaults.wind_direction
+        };
+        Self {
+            resolution: match self.resolution {
+                0..=95 => 64,
+                96..=191 => 128,
+                _ => 256,
+            },
+            patch_size: finite(self.patch_size, defaults.patch_size).clamp(1.0, 16_384.0),
+            wind_speed: finite(self.wind_speed, defaults.wind_speed).clamp(0.0, 80.0),
+            wind_direction,
+            choppiness: finite(self.choppiness, defaults.choppiness).clamp(0.0, 4.0),
+            amplitude_scale: finite(self.amplitude_scale, defaults.amplitude_scale).clamp(0.0, 8.0),
+            foam_threshold: finite(self.foam_threshold, defaults.foam_threshold).clamp(0.0, 1.0),
+            foam_strength: finite(self.foam_strength, defaults.foam_strength).clamp(0.0, 1.0),
+            caustic_strength: finite(self.caustic_strength, defaults.caustic_strength)
+                .clamp(0.0, 1.0),
+            seed: self.seed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum WaterWaveModel {
+    #[default]
+    Gerstner,
+    FftSpectrum(OceanSpectrumConfig),
+}
 
 /// A finite local XZ water surface. Size is measured before wave displacement.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
@@ -32,10 +105,11 @@ pub struct Water3d {
     pub foam_color: Color,
     /// Maximum perpendicular distance from the water surface that receives contact foam.
     pub foam_depth: f32,
+    pub wave_model: WaterWaveModel,
     pub wave_amplitude: f32,
     /// Base wave number in radians per local unit.
     pub wave_frequency: f32,
-    /// Base phase velocity in radians per virtual second.
+    /// Gerstner base phase velocity in radians per virtual second, or FFT time multiplier.
     pub wave_speed: f32,
     /// Maximum distortion scale relative to the viewport dimensions.
     pub refraction_strength: f32,
@@ -60,6 +134,7 @@ impl Default for Water3d {
             absorption: Vec3::new(0.8, 0.30, 0.14),
             foam_color: Color::rgb(0.82, 0.95, 0.94),
             foam_depth: 0.35,
+            wave_model: WaterWaveModel::Gerstner,
             wave_amplitude: 0.10,
             wave_frequency: 1.2,
             wave_speed: 1.0,
@@ -142,6 +217,10 @@ struct WaterUniform {
     absorption: [f32; 4],
     foam: [f32; 4],
     optical: [f32; 4],
+    patch_inv_size: f32,
+    ocean_foam_strength: f32,
+    caustic_strength: f32,
+    wave_mode: u32,
 }
 
 struct WaterGrid {
@@ -152,36 +231,36 @@ struct WaterGrid {
 struct WaterGpu {
     pipeline: SurfacePipeline,
     sampler: wgpu::Sampler,
+    ocean_sampler: wgpu::Sampler,
     grids: HashMap<u32, WaterGrid>,
+    ocean_compute: Option<OceanCompute>,
+    oceans: HashMap<Entity, OceanMaps>,
 }
 
 impl WaterGpu {
     fn new(device: &wgpu::Device) -> Self {
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let texture =
+            |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
+        let filtered = wgpu::TextureSampleType::Float { filterable: true };
         let pipeline = SurfacePipeline::new(
             device,
             "nara_water3d",
             WATER_3D,
             &[
                 buffer_layout(0, wgpu::BufferBindingType::Uniform),
-                texture(1, wgpu::TextureSampleType::Float { filterable: false }),
-                texture(2, wgpu::TextureSampleType::Depth),
-                texture(3, wgpu::TextureSampleType::Float { filterable: true }),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                texture(
+                    1,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture(2, fragment, wgpu::TextureSampleType::Depth),
+                texture(3, fragment, filtered),
+                sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+                texture(5, both, filtered),
+                texture(6, fragment, filtered),
+                sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
             ],
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -190,10 +269,21 @@ impl WaterGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let ocean_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_ocean_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             pipeline,
             sampler,
+            ocean_sampler,
             grids: HashMap::new(),
+            ocean_compute: None,
+            oceans: HashMap::new(),
         }
     }
 
@@ -224,12 +314,228 @@ impl WaterGpu {
             }
         })
     }
+
+    fn ocean(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: Entity,
+        config: OceanSpectrumConfig,
+        time: f32,
+    ) -> Result<&OceanMaps, WgpuRenderError> {
+        let compute = self
+            .ocean_compute
+            .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+        let maps = self
+            .oceans
+            .entry(entity)
+            .or_insert_with(|| OceanMaps::new(gpu, compute, config.resolution));
+        if maps.resolution != config.resolution {
+            *maps = OceanMaps::new(gpu, compute, config.resolution);
+        }
+        if !maps.updated {
+            maps.update(gpu, compute, config, time)?;
+            maps.updated = true;
+        }
+        Ok(maps)
+    }
+}
+
+const OCEAN_LABEL: &str = "nara_ocean_spectrum";
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OceanUniform {
+    resolution: u32,
+    seed: u32,
+    patch_size: f32,
+    wind_speed: f32,
+    wind_direction: [f32; 2],
+    seconds: f32,
+    choppiness: f32,
+    amplitude_scale: f32,
+    foam_threshold: f32,
+    padding: [f32; 2],
+}
+
+struct OceanCompute {
+    layout: wgpu::BindGroupLayout,
+    init: wgpu::ComputePipeline,
+    update: [wgpu::ComputePipeline; 4],
+}
+
+impl OceanCompute {
+    fn new(device: &wgpu::Device) -> Self {
+        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ..buffer_layout(binding, ty)
+        };
+        let storage = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(OCEAN_LABEL),
+            entries: &[
+                buffer(0, wgpu::BufferBindingType::Uniform),
+                buffer(1, storage),
+                buffer(2, storage),
+                storage_image_layout(3),
+                storage_image_layout(4),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(OCEAN_LABEL),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D);
+        let pipeline = |entry| compute_pipeline(device, &shader, Some(&pipeline_layout), entry);
+        Self {
+            layout,
+            init: pipeline("init_h0"),
+            update: [
+                "evolve_spectrum",
+                "ifft_rows",
+                "ifft_cols",
+                "pack_ocean_maps",
+            ]
+            .map(pipeline),
+        }
+    }
+}
+
+struct OceanMaps {
+    resolution: u32,
+    displacement: wgpu::TextureView,
+    normal: wgpu::TextureView,
+    uniform: wgpu::Buffer,
+    bindings: wgpu::BindGroup,
+    spectrum: Option<(u32, f32, f32, Vec2)>,
+    initialization: GpuInitialization,
+    updated: bool,
+}
+
+impl OceanMaps {
+    fn new(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        compute: &OceanCompute,
+        resolution: u32,
+    ) -> Self {
+        let extent = Extent2d {
+            width: resolution,
+            height: resolution,
+        };
+        let usage = wgpu::TextureUsages::COPY_DST;
+        let displacement = hdr_storage_image(gpu, "nara_ocean_displacement", extent, usage);
+        let normal = hdr_storage_image(gpu, "nara_ocean_normal", extent, usage);
+        let uniform = uniform_buffer::<OceanUniform>(gpu, OCEAN_LABEL);
+        let mut storage = |label, stride| {
+            gpu.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: u64::from(resolution * resolution) * stride,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let spectrum = storage("nara_ocean_h0", 16);
+        let coefficients = storage("nara_ocean_coefficients", 32);
+        let bindings = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(OCEAN_LABEL),
+            layout: &compute.layout,
+            entries: &[
+                uniform_entry::<OceanUniform>(&uniform, 0),
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: spectrum.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: coefficients.as_entire_binding(),
+                },
+                texture_entry(3, &displacement),
+                texture_entry(4, &normal),
+            ],
+        });
+        Self {
+            resolution,
+            displacement,
+            normal,
+            uniform,
+            bindings,
+            spectrum: None,
+            initialization: GpuInitialization::default(),
+            updated: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        compute: &OceanCompute,
+        config: OceanSpectrumConfig,
+        seconds: f32,
+    ) -> Result<(), WgpuRenderError> {
+        let uniform = OceanUniform {
+            resolution: config.resolution,
+            seed: config.seed,
+            patch_size: config.patch_size,
+            wind_speed: config.wind_speed,
+            wind_direction: config.wind_direction.to_array(),
+            seconds,
+            choppiness: config.choppiness,
+            amplitude_scale: config.amplitude_scale,
+            foam_threshold: config.foam_threshold,
+            padding: [0.0; 2],
+        };
+        copy_uniform(gpu, OCEAN_LABEL, &self.uniform, &uniform)?;
+        let spectrum = (
+            config.seed,
+            config.patch_size,
+            config.wind_speed,
+            config.wind_direction,
+        );
+        if self.spectrum != Some(spectrum) {
+            self.spectrum = Some(spectrum);
+            self.initialization = GpuInitialization::default();
+        }
+        let tiles = self.resolution.div_ceil(8);
+        self.initialization.run(gpu, |gpu| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_ocean_init"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&compute.init);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(tiles, tiles, 1);
+        });
+        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(OCEAN_LABEL),
+            timestamp_writes: None,
+        });
+        for (pipeline, (x, y)) in compute.update.iter().zip([
+            (tiles, tiles),
+            (self.resolution, 1),
+            (self.resolution, 1),
+            (tiles, tiles),
+        ]) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        Ok(())
+    }
 }
 
 struct WaterDraw {
     bindings: wgpu::BindGroup,
     index: wgpu::Buffer,
     count: u32,
+}
+
+struct PendingWater {
+    entity: Entity,
+    resolution: u32,
+    offset: u64,
+    reflection: Option<wgpu::TextureView>,
+    spectrum: Option<OceanSpectrumConfig>,
+    time: f32,
 }
 
 /// Composites water with the opaque scene's color and single-sample reverse-Z depth snapshots.
@@ -239,9 +545,10 @@ pub struct WaterFeature3d {
     reflections: HashMap<Handle<RenderImage2d>, PlanarReflection>,
     elapsed: f64,
     gpu: Option<WaterGpu>,
+    world_id: Option<WorldId>,
     pipeline: Option<wgpu::RenderPipeline>,
     bytes: UniformBytes,
-    pending: Vec<(u32, u64, Option<wgpu::TextureView>)>,
+    pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
 }
 
@@ -255,11 +562,18 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
-        self.elapsed = frame
-            .captured_time()
-            .map(|time| time.virtual_time())
-            .or_else(|| world.get_resource::<VirtualTime>().copied())
-            .map_or(0.0, |time| time.elapsed_seconds());
+        self.elapsed = virtual_elapsed(world, frame);
+        if let Some(gpu) = &mut self.gpu {
+            if self.world_id == Some(world.id()) {
+                gpu.oceans.retain(|&entity, maps| {
+                    maps.updated = false;
+                    world.get::<Water3d>(entity).is_some()
+                });
+            } else {
+                gpu.oceans.clear();
+            }
+        }
+        self.world_id = Some(world.id());
         self.reflections.clear();
         if let Some(reflections) = world.get_resource::<WaterPlanarReflections>() {
             for surface in &self.extraction.surfaces {
@@ -315,7 +629,15 @@ impl RenderFeature3d for WaterFeature3d {
                 .filter(|reflection| &reflection.device == gpu.device())
                 .and_then(|reflection| reflection.output.native_view().cloned());
             let resolution = water.subdivisions.clamp(2, 256);
-            let phase = f64::from(finite(water.wave_speed, 1.0)) * self.elapsed;
+            let wave_speed = finite(water.wave_speed, 1.0).clamp(-1024.0, 1024.0);
+            let phase = f64::from(wave_speed) * self.elapsed;
+            // Keep FFT dispersion phase `omega * seconds` strictly finite for all resolutions
+            // (`max_omega <= 300 rad/s` at patch_size >= 1 m, resolution <= 256 -> `300 * 1e6 << f32::MAX`).
+            let time = if phase.is_finite() {
+                phase.rem_euclid(1_000_000.0) as f32
+            } else {
+                0.0
+            };
             let phase = [1.0, 1.37, 1.79, 0.0]
                 .map(|octave| (phase * octave).rem_euclid(std::f64::consts::TAU) as f32);
             let max_freq = (1.0e5 / water.size.max_element().max(1.0)).min(1024.0);
@@ -329,6 +651,10 @@ impl RenderFeature3d for WaterFeature3d {
                 }
             } else {
                 0.0
+            };
+            let spectrum = match water.wave_model {
+                WaterWaveModel::Gerstner => None,
+                WaterWaveModel::FftSpectrum(config) => Some(config.sanitized()),
             };
             let uniform = WaterUniform {
                 view: view_uniform,
@@ -364,9 +690,19 @@ impl RenderFeature3d for WaterFeature3d {
                     finite(water.roughness, 0.16).clamp(0.045, 1.0),
                     reflection_mode,
                 ],
+                patch_inv_size: spectrum.map_or(0.0, |spectrum| spectrum.patch_size.recip()),
+                ocean_foam_strength: spectrum.map_or(0.0, |spectrum| spectrum.foam_strength),
+                caustic_strength: spectrum.map_or(0.0, |spectrum| spectrum.caustic_strength),
+                wave_mode: u32::from(spectrum.is_some()),
             };
-            self.pending
-                .push((resolution, self.bytes.push(&uniform, alignment), reflection));
+            self.pending.push(PendingWater {
+                entity: surface.entity,
+                resolution,
+                offset: self.bytes.push(&uniform, alignment),
+                reflection,
+                spectrum,
+                time,
+            });
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -383,19 +719,25 @@ impl RenderFeature3d for WaterFeature3d {
                 .pipeline
                 .pipeline(gpu.device(), "nara_water3d", view.into()),
         );
-        for (resolution, offset, reflection) in self.pending.drain(..) {
-            let grid = state.grid(gpu, resolution)?;
+        for draw in self.pending.drain(..) {
+            let grid = state.grid(gpu, draw.resolution)?;
             let index = grid.indices.clone();
             let count = grid.count;
+            let (displacement, normal) = if let Some(config) = draw.spectrum {
+                let maps = state.ocean(gpu, draw.entity, config, draw.time)?;
+                (maps.displacement.clone(), maps.normal.clone())
+            } else {
+                (color.clone(), color.clone())
+            };
             let entries = [
-                uniform_entry::<WaterUniform>(&uniforms, offset),
+                uniform_entry::<WaterUniform>(&uniforms, draw.offset),
                 texture_entry(1, color),
                 texture_entry(2, depth),
-                texture_entry(3, reflection.as_ref().unwrap_or(color)),
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&state.sampler),
-                },
+                texture_entry(3, draw.reflection.as_ref().unwrap_or(color)),
+                sampler_entry(4, &state.sampler),
+                texture_entry(5, &displacement),
+                texture_entry(6, &normal),
+                sampler_entry(7, &state.ocean_sampler),
             ];
             let bindings = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_water3d"),
@@ -433,13 +775,6 @@ impl RenderFeature3d for WaterFeature3d {
         self.pending.clear();
         self.reflections.clear();
         self.gpu = None;
-    }
-}
-
-fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
     }
 }
 

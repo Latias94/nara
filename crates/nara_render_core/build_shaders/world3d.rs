@@ -9,4 +9,20 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Empty,
         ..BuiltinShader::stock("WATER_3D", "world3d::water")
     },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("FFT_OCEAN_3D", "world3d::fft_ocean")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("CLOUDS_NOISE_3D", "world3d::clouds_noise")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("CLOUDS_3D", "world3d::clouds")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("GODRAYS_3D", "world3d::godrays")
+    },
 ];
