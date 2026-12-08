@@ -1,6 +1,8 @@
 //! Cooked heightfields, camera-centered terrain, foliage, procedural trees, ocean water, and
 //! atmospheric volumetrics for the 3D renderer.
 
+#[cfg(feature = "physics")]
+mod buoyancy;
 mod clipmap;
 mod clouds;
 #[cfg(feature = "physics")]
@@ -9,20 +11,28 @@ mod foliage;
 mod godrays;
 mod gpu;
 mod heightfield;
+pub mod interactors;
 mod terrain;
 mod trees;
 mod water;
 
+#[cfg(feature = "physics")]
+pub use buoyancy::WaterFloater3d;
 pub use clouds::{VolumetricClouds3d, VolumetricCloudsFeature3d};
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
 pub use foliage::{FoliageFeature3d, FoliageField3d};
 pub use godrays::{VolumetricGodrays3d, VolumetricGodraysFeature3d};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
+pub use interactors::{
+    GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
+    WorldInteractorGpuBuffer, WorldInteractorState3d,
+};
 pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
 pub use trees::{GeneratedTreeLods, ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 pub use water::{
-    OceanSpectrumConfig, Water3d, WaterFeature3d, WaterPlanarReflections, WaterWaveModel,
+    OceanSpectrumConfig, Water3d, WaterFeature3d, WaterPlanarReflections, WaterSurfaceSample,
+    WaterWaveModel,
 };
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -57,7 +67,11 @@ impl Plugin for World3dPlugin {
         app.register_asset_loader(Heightfield3dLoader)?
             .init_resource::<WaterPlanarReflections>()?;
         #[cfg(feature = "physics")]
-        collider::install(app)?;
+        {
+            collider::install(app)?;
+            buoyancy::install(app)?;
+        }
+        interactors::install(app)?;
         Ok(())
     }
 }

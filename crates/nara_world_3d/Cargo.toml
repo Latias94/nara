@@ -29,3 +29,6 @@ nara_shader_build.workspace = true
 
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"] }
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+nara_import_baozi.workspace = true

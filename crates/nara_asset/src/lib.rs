@@ -18,6 +18,7 @@ mod load_state;
 #[cfg(feature = "authoring")]
 mod meta;
 pub mod model;
+pub use model::{export_mesh_to_glb, export_scene_to_glb};
 #[cfg(feature = "runtime")]
 mod plugin;
 mod product_identity;

@@ -48,6 +48,18 @@ pub struct ExternalForce3d {
     pub torque: Vec3,
 }
 
+/// One-step continuous world-space force at the center of mass and torque, summed with
+/// [`ExternalForce3d`] during the next fixed step and zeroed afterward.
+///
+/// Subsystems such as buoyancy write here so they integrate continuously alongside gravity across
+/// every solver substep without colliding with user-authored [`ExternalForce3d`].
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
+pub struct StepForce3d {
+    pub force: Vec3,
+    pub torque: Vec3,
+}
+
 /// One-time world-space impulse at the center of mass and angular impulse.
 ///
 /// Physics zeroes the fields when applied. They remain queued while the body is invalid,
@@ -291,6 +303,7 @@ pub struct Dominance3d(pub i8);
 pub(super) struct ConsumedImpulses {
     pub(super) center: bool,
     pub(super) at_point: bool,
+    pub(super) step_force: bool,
 }
 
 /// Optional sleep control and readback for dynamic bodies.
@@ -339,6 +352,7 @@ impl Sleeping3d {
 pub(super) struct DynamicsInput {
     velocity: Option<&'static Velocity3d>,
     force: Option<&'static ExternalForce3d>,
+    step_force: Option<&'static StepForce3d>,
     impulse: Option<&'static ExternalImpulse3d>,
     force_at_point: Option<&'static ExternalForceAtPoint3d>,
     impulse_at_point: Option<&'static ExternalImpulseAtPoint3d>,
@@ -356,6 +370,11 @@ impl DynamicsInputItem<'_, '_> {
             return Err(PhysicsError::InvalidVelocity);
         }
         if let Some(force) = self.force
+            && (!force.force.is_finite() || !force.torque.is_finite())
+        {
+            return Err(PhysicsError::InvalidForce);
+        }
+        if let Some(force) = self.step_force
             && (!force.force.is_finite() || !force.torque.is_finite())
         {
             return Err(PhysicsError::InvalidForce);
@@ -421,6 +440,7 @@ impl DynamicsInputItem<'_, '_> {
         let damping = self.damping.copied().unwrap_or_default();
         let gravity_scale = self.gravity_scale.copied().unwrap_or_default().0;
         let force = self.force.copied().unwrap_or_default();
+        let step_force = self.step_force.copied().unwrap_or_default();
         let force_at_point = self.force_at_point.copied().unwrap_or_default();
         let impulse = self
             .impulse
@@ -438,9 +458,10 @@ impl DynamicsInputItem<'_, '_> {
             // Force application points and impulses use the updated center of mass immediately.
             body.recompute_mass_properties_from_colliders(&native.colliders);
         }
-        let linear_force = native_vector(force.force + force_at_point.force);
+        let linear_force = native_vector(force.force + step_force.force + force_at_point.force);
         let lever = native_vector(force_at_point.point) - body.center_of_mass();
-        let torque = native_vector(force.torque) + lever.cross(native_vector(force_at_point.force));
+        let torque = native_vector(force.torque + step_force.torque)
+            + lever.cross(native_vector(force_at_point.force));
         if !linear_force.is_finite() || !torque.is_finite() {
             return Err(PhysicsError::InvalidForce);
         }
@@ -468,8 +489,12 @@ impl DynamicsInputItem<'_, '_> {
             body.reset_torques(true);
             body.add_torque(torque, true);
         }
+        let step_force_consumed = step_force != StepForce3d::default();
         if body.mass() <= 0.0 {
-            return Ok(ConsumedImpulses::default());
+            return Ok(ConsumedImpulses {
+                step_force: step_force_consumed,
+                ..ConsumedImpulses::default()
+            });
         }
         if let Some(impulse) = impulse_at_point {
             let point = native_vector(impulse.point);
@@ -487,6 +512,7 @@ impl DynamicsInputItem<'_, '_> {
         Ok(ConsumedImpulses {
             center: impulse.is_some(),
             at_point: impulse_at_point.is_some(),
+            step_force: step_force_consumed,
         })
     }
 }

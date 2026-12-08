@@ -20,6 +20,7 @@ mod shadow;
 mod skin;
 mod sky;
 pub mod vfx;
+pub use vfx::{GpuParticleEmitter3d, GpuParticleSpawnShape3d};
 
 pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
 pub use components::*;

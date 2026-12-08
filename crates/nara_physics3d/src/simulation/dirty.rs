@@ -17,7 +17,7 @@ use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, Damping3d,
     Dominance3d, ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d,
     ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d, PhysicsMaterial3d,
-    RigidBody3d, Sensor3d, Sleeping3d, Teleport3d, Velocity3d,
+    RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
 };
 
 use super::{BodyFilter, PhysicsWorld3d};
@@ -166,6 +166,7 @@ pub(crate) struct BodyEdits<'w, 's> {
     mass: Edits<'w, 's, MassProperties3d>,
     dominance: Edits<'w, 's, Dominance3d>,
     force: Edits<'w, 's, ExternalForce3d>,
+    step_force: Edits<'w, 's, StepForce3d>,
     force_at_point: Query<'w, 's, (Entity, &'static ExternalForceAtPoint3d), BodyFilter>,
     removed_force_at_point: RemovedComponents<'w, 's, ExternalForceAtPoint3d>,
     impulse: Edits<'w, 's, ExternalImpulse3d>,
@@ -232,6 +233,7 @@ impl BodyEdits<'_, '_> {
             self.mass.collect(ticks, &mut scans, dirty),
             self.dominance.collect(ticks, &mut scans, dirty),
             self.force.collect(ticks, &mut scans, dirty),
+            self.step_force.collect(ticks, &mut scans, dirty),
             self.impulse.collect(ticks, &mut scans, dirty),
             self.impulse_at_point.collect(ticks, &mut scans, dirty),
             self.teleport.collect(ticks, &mut scans, dirty),

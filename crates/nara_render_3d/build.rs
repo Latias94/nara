@@ -41,6 +41,7 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
+    BuiltinShader::stock("GPU_PARTICLES", "pbr::gpu_particles"),
     BuiltinShader {
         name: "PBR_VFX",
         entry: "pbr::vfx",

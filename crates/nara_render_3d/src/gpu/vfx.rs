@@ -7,7 +7,7 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 
-use crate::vfx::{VfxScene, VfxStyle};
+use crate::vfx::{VfxBlendMode, VfxScene, VfxStyle};
 
 use super::{
     fog::ViewFog,
@@ -17,6 +17,7 @@ use super::{
 };
 
 mod geometry;
+pub(super) mod gpu_particles;
 mod pipeline;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/vfx/tests.rs"]
@@ -357,5 +358,19 @@ impl DrawCommand {
             pass.draw(0..6, instances);
             1
         }
+    }
+}
+
+fn blend_state(blend: VfxBlendMode) -> wgpu::BlendState {
+    match blend {
+        VfxBlendMode::Alpha => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        VfxBlendMode::Additive => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
     }
 }

@@ -3,7 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
-use nara_core::{Color, Mat3, Mat4, Vec2, Vec3};
+use nara_core::{Affine3A, Color, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
@@ -18,7 +18,7 @@ use crate::gpu::{
     buffer_layout, compute_pipeline, copy_uniform, finite, grid_cell, hdr_storage_image,
     immutable_buffer, padded_mat3, rgb, sampler_entry, sampler_layout, shader_module,
     storage_image_layout, texture_entry, texture_layout, uniform_buffer, uniform_entry,
-    virtual_elapsed,
+    water_elapsed,
 };
 
 /// Directional deep-water spectrum on a repeating square patch in water-local space.
@@ -145,6 +145,168 @@ impl Default for Water3d {
             planar_reflection_flip_x: true,
             render_layers: RenderLayers::DEFAULT,
         }
+    }
+}
+
+/// World-space geometry and material-point velocity of the sampled water surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterSurfaceSample {
+    pub height: f32,
+    pub normal: Vec3,
+    pub velocity: Vec3,
+}
+
+const WAVE_SPEEDS: [f64; 3] = [1.0, 1.37, 1.79];
+
+struct Gerstner {
+    phase: [f32; 3],
+    speed: f32,
+    amplitude: f32,
+    frequency: f32,
+}
+
+impl Gerstner {
+    fn new(water: &Water3d, seconds: f64) -> Self {
+        let speed = finite(water.wave_speed, 1.0).clamp(-1024.0, 1024.0);
+        let phase = f64::from(speed) * if seconds.is_finite() { seconds } else { 0.0 };
+        let phase = if phase.is_finite() { phase } else { 0.0 };
+        let max_freq = (1.0e5 / water.size.max_element().max(1.0)).min(1024.0);
+        Self {
+            phase: WAVE_SPEEDS.map(|octave| {
+                let value = phase * octave;
+                if value.is_finite() {
+                    value.rem_euclid(std::f64::consts::TAU) as f32
+                } else {
+                    0.0
+                }
+            }),
+            speed,
+            amplitude: finite(water.wave_amplitude, 0.1).clamp(0.0, 1024.0),
+            frequency: finite(water.wave_frequency, 1.2).clamp(0.0, max_freq),
+        }
+    }
+
+    fn evaluate(&self, xz: Vec2) -> (Vec3, Vec3, Vec3, Vec3) {
+        let mut position = Vec3::new(xz.x, 0.0, xz.y);
+        let (mut dx, mut dz, mut velocity) = (Vec3::X, Vec3::Z, Vec3::ZERO);
+        // Mirrors gerstner() in water.wesl. Derivatives are in the undisplaced lattice.
+        for (i, direction) in [
+            Vec2::new(0.8, 0.6),
+            Vec2::new(-0.6, 0.8),
+            Vec2::new(0.28, -0.96),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = self.frequency * [1.0, 1.91, 3.23][i];
+            let a = self.amplitude * [0.55, 0.29, 0.16][i];
+            let horizontal = (a * 0.50).min(0.24 / k.max(0.0001));
+            let (sin, cos) = (k * direction.dot(xz) - self.phase[i]).sin_cos();
+            position += Vec3::new(
+                direction.x * horizontal * cos,
+                a * sin,
+                direction.y * horizontal * cos,
+            );
+            let derivative = Vec3::new(
+                -direction.x * horizontal * sin,
+                a * cos,
+                -direction.y * horizontal * sin,
+            );
+            dx += derivative * (k * direction.x);
+            dz += derivative * (k * direction.y);
+            velocity -= derivative * (self.speed * WAVE_SPEEDS[i] as f32);
+        }
+        (position, dx, dz, velocity)
+    }
+}
+
+impl Water3d {
+    /// Samples a water body placed at the origin, with its base plane at Y=0.
+    /// For a placed body, use [`Self::sample_transformed_surface`]. FFT water supplies its mean plane.
+    pub fn sample_surface(&self, world_xz: Vec2, time_seconds: f32) -> WaterSurfaceSample {
+        self.sample_transformed_surface(Affine3A::IDENTITY, world_xz, f64::from(time_seconds))
+            .unwrap_or(WaterSurfaceSample {
+                height: 0.0,
+                normal: Vec3::Y,
+                velocity: Vec3::ZERO,
+            })
+    }
+
+    /// Samples a placed body at horizontal world coordinates. Returns `None` when the surface
+    /// cannot be projected along world Y, or the solver cannot find a local solution.
+    pub fn sample_transformed_surface(
+        &self,
+        transform: Affine3A,
+        world_xz: Vec2,
+        seconds: f64,
+    ) -> Option<WaterSurfaceSample> {
+        self.evaluate_surface(transform, world_xz, seconds)
+            .map(|(_, sample)| sample)
+    }
+
+    pub(crate) fn evaluate_surface(
+        &self,
+        transform: Affine3A,
+        world_xz: Vec2,
+        seconds: f64,
+    ) -> Option<(Vec2, WaterSurfaceSample)> {
+        if !transform.is_finite() || !world_xz.is_finite() || !seconds.is_finite() {
+            return None;
+        }
+        // Match render extraction: reject singular full-affine transforms (including flattened Y scale).
+        let det3 = transform.matrix3.determinant();
+        if !det3.is_finite() || det3.abs() <= 1e-7 {
+            return None;
+        }
+        let horizontal = |v: Vec3| Vec2::new(v.x, v.z);
+        let x = transform.transform_vector3(Vec3::X);
+        let z = transform.transform_vector3(Vec3::Z);
+        let y = transform.transform_vector3(Vec3::Y);
+        let solve = |x: Vec2, z: Vec2, rhs: Vec2| {
+            let det = x.perp_dot(z);
+            if !det.is_finite() || det.abs() <= 1e-7 {
+                return None;
+            }
+            Some(Vec2::new(rhs.perp_dot(z), x.perp_dot(rhs)) / det)
+        };
+        let mut xz = solve(
+            horizontal(x),
+            horizontal(z),
+            world_xz - horizontal(transform.translation.into()),
+        )?;
+        let waves =
+            (self.wave_model == WaterWaveModel::Gerstner).then(|| Gerstner::new(self, seconds));
+        // Reverse horizontal Gerstner displacement so a hull probe samples at its own world XZ.
+        for _ in 0..16 {
+            let (position, dx, dz, velocity) = waves.as_ref().map_or_else(
+                || (Vec3::new(xz.x, 0.0, xz.y), Vec3::X, Vec3::Z, Vec3::ZERO),
+                |waves| waves.evaluate(xz),
+            );
+            let position = transform.transform_point3(position);
+            let dx = transform.transform_vector3(dx);
+            let dz = transform.transform_vector3(dz);
+            let error = world_xz - horizontal(position);
+            if !error.is_finite() || !position.is_finite() {
+                break;
+            }
+            if error.abs().max_element() <= (world_xz.abs().max_element() * 2e-7).max(1e-5) {
+                let normal = dz.cross(dx).normalize_or(Vec3::Y);
+                let world_velocity = transform.transform_vector3(velocity);
+                if !world_velocity.is_finite() || !position.y.is_finite() {
+                    return None;
+                }
+                return Some((
+                    xz,
+                    WaterSurfaceSample {
+                        height: position.y,
+                        normal: if normal.dot(y) < 0.0 { -normal } else { normal },
+                        velocity: world_velocity,
+                    },
+                ));
+            }
+            xz += solve(horizontal(dx), horizontal(dz), error)?;
+        }
+        None
     }
 }
 
@@ -602,7 +764,7 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
-        self.elapsed = virtual_elapsed(world, frame);
+        self.elapsed = water_elapsed(world, frame);
         if let Some(gpu) = &mut self.gpu {
             if self.world_id == Some(world.id()) {
                 gpu.oceans.retain(|&entity, maps| {
@@ -677,11 +839,7 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 0.0
             };
-            let phase = [1.0, 1.37, 1.79, 0.0]
-                .map(|octave| (phase * octave).rem_euclid(std::f64::consts::TAU) as f32);
-            let max_freq = (1.0e5 / water.size.max_element().max(1.0)).min(1024.0);
-            let wave_amplitude = finite(water.wave_amplitude, 0.1).clamp(0.0, 1024.0);
-            let wave_frequency = finite(water.wave_frequency, 1.2).clamp(0.0, max_freq);
+            let waves = Gerstner::new(&water, self.elapsed);
             let reflection_mode = if reflection.is_some() {
                 if water.planar_reflection_flip_x {
                     -1.0
@@ -710,9 +868,14 @@ impl RenderFeature3d for WaterFeature3d {
                     water.size.x,
                     water.size.y,
                     resolution as f32,
-                    wave_amplitude,
+                    waves.amplitude,
                 ],
-                phase: [phase[0], phase[1], phase[2], wave_frequency],
+                phase: [
+                    waves.phase[0],
+                    waves.phase[1],
+                    waves.phase[2],
+                    waves.frequency,
+                ],
                 shallow: rgb(water.shallow_color).extend(0.0).to_array(),
                 deep: rgb(water.deep_color).extend(0.0).to_array(),
                 absorption: water
@@ -900,4 +1063,80 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
     let right = (view.inv_view_proj.project_point3(Vec3::X + Vec3::Z) - near).normalize_or(Vec3::X);
     let up = (view.inv_view_proj.project_point3(Vec3::Y + Vec3::Z) - near).normalize_or(Vec3::Y);
     Mat3::from_cols(right, up, right.cross(up)).transpose()
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn sample_recovers_displaced_coordinates_height_normal_and_velocity() {
+        let water = Water3d {
+            wave_amplitude: 0.3,
+            ..Default::default()
+        };
+        let t = 0.75;
+        let xz = Vec2::new(1.3, -0.75);
+        let waves = Gerstner::new(&water, t);
+        let (point, dx, dz, _) = waves.evaluate(xz);
+        let transform = Affine3A::from_translation(Vec3::new(4.0, 3.0, -2.0));
+        let world = transform.transform_point3(point);
+        let sample = water
+            .sample_transformed_surface(transform, Vec2::new(world.x, world.z), t)
+            .unwrap();
+        assert!((sample.height - world.y).abs() < 1e-5);
+        assert!(sample.normal.abs_diff_eq(dz.cross(dx).normalize(), 1e-5));
+        let before = Gerstner::new(&water, t - 0.001).evaluate(xz).0;
+        let after = Gerstner::new(&water, t + 0.001).evaluate(xz).0;
+        assert!(sample.velocity.abs_diff_eq((after - before) / 0.002, 1e-4));
+    }
+
+    #[test]
+    fn sample_rejects_singular_flattened_transform_and_keeps_extreme_time_finite() {
+        let water = Water3d {
+            wave_amplitude: 0.3,
+            ..Default::default()
+        };
+        let flattened = Affine3A::from_scale(Vec3::new(1.0, 0.0, 1.0));
+        assert!(
+            water
+                .sample_transformed_surface(flattened, Vec2::ZERO, 1.0)
+                .is_none()
+        );
+        let extreme = water.sample_surface(Vec2::new(2.0, -1.0), f32::MAX);
+        assert!(extreme.height.is_finite());
+        assert!(extreme.normal.is_finite());
+        assert!(extreme.velocity.is_finite());
+    }
+
+    #[test]
+    fn water_clock_tracks_fixed_time_across_discard_excess_hitches() {
+        use std::time::Duration;
+        let mut app = nara_app::App::new();
+        // Default DiscardExcess drops backlog beyond max_steps_per_frame during a 250ms hitch.
+        app.update_with_delta(Duration::from_millis(250)).unwrap();
+        let world = app.world();
+        let real = *world.resource::<nara_app::RealTime>();
+        let fixed = *world.resource::<nara_app::FixedTime>();
+        let render = *world.resource::<nara_app::RenderTime>();
+        let virtual_time = *world.resource::<nara_app::VirtualTime>();
+        let settings = *world.resource::<nara_app::RuntimeTimeSettings>();
+        assert!(
+            virtual_time.elapsed > fixed.elapsed() + Duration::from_millis(100),
+            "expected DiscardExcess hitch gap between virtual and fixed clocks"
+        );
+        let expected = fixed.elapsed().as_secs_f64() + render.remainder().as_secs_f64();
+        let captured =
+            nara_render_core::CapturedRenderTime::new(real, virtual_time, render, settings);
+        let actual_captured = crate::gpu::water_elapsed_from_time(world, Some(captured));
+        let actual_world = crate::gpu::water_elapsed_from_time(world, None);
+        assert!(
+            (actual_captured - expected).abs() < 1e-9,
+            "{actual_captured} vs {expected}"
+        );
+        assert!(
+            (actual_world - expected).abs() < 1e-9,
+            "{actual_world} vs {expected}"
+        );
+    }
 }

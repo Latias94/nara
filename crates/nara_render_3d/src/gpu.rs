@@ -168,6 +168,7 @@ pub struct Gpu3dPass {
     vfx_queries: VfxQueries,
     decal_scene: DecalScene,
     vfx: GpuVfx,
+    gpu_particles_installed: bool,
     decals: GpuDecals,
     draws: ViewDraws,
     light_clusters: ClusterLists,
@@ -493,6 +494,13 @@ impl Gpu3dPass {
             .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
         self.vfx_scene
             .capture_with_queries(world, layers, &mut self.vfx_queries);
+        if !self.gpu_particles_installed {
+            self.register_feature(
+                RenderFeature3dStage::AfterTransparent,
+                vfx::gpu_particles::GpuParticles::default(),
+            );
+            self.gpu_particles_installed = true;
+        }
         for feature in self
             .after_opaque
             .iter_mut()

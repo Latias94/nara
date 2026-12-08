@@ -5,6 +5,7 @@ use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
 
+use super::blend_state;
 use crate::vfx::VfxBlendMode;
 
 use super::{
@@ -192,20 +193,6 @@ impl Pipelines {
                 },
             ],
         })
-    }
-}
-
-fn blend_state(blend: VfxBlendMode) -> wgpu::BlendState {
-    match blend {
-        VfxBlendMode::Alpha => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        VfxBlendMode::Additive => wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        },
     }
 }
 

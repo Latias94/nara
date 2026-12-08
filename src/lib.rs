@@ -183,7 +183,7 @@ pub mod prelude {
     pub use nara_asset::{
         Asset, AssetAppExt, AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind,
         AssetHandleId, AssetLease, AssetServer, Assets, Handle, RuntimeAssetSource,
-        load_asset_sync,
+        export_mesh_to_glb, export_scene_to_glb, load_asset_sync,
     };
     #[cfg(feature = "audio")]
     pub use nara_audio::{
@@ -276,7 +276,7 @@ pub mod prelude {
         ExternalImpulseAtPoint3d, GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d,
         MassProperties3d, Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d,
         PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d, Velocity3d,
+        PointProjection3d, RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
         builtin_physics3d_schemas,
     };
     #[cfg(all(feature = "physics-3d", not(feature = "physics-2d")))]
@@ -328,8 +328,9 @@ pub mod prelude {
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::vfx::{
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, LifetimeCurve, NotDecalReceiver, ParticleEmitter3d, ParticleSettings3d,
-        ParticleShape3d, Ribbon3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
+        EmissionShape3d, GpuParticleEmitter3d, GpuParticleSpawnShape3d, LifetimeCurve,
+        NotDecalReceiver, ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Ribbon3d,
+        Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
     };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
@@ -447,13 +448,14 @@ pub mod prelude {
         PrimaryWindow, Window, WindowId, WindowLevel, WindowMode, WindowResolution,
         WindowSafeAreaInsets,
     };
-    #[cfg(all(feature = "world-3d", feature = "physics-3d"))]
-    pub use nara_world_3d::TerrainCollider3d;
     #[cfg(feature = "world-3d")]
     pub use nara_world_3d::{
-        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, OceanSpectrumConfig,
-        ProceduralTree3d, Terrain3d, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
-        VolumetricClouds3d, VolumetricGodrays3d, Water3d, WaterPlanarReflections, WaterWaveModel,
-        World3dPlugin,
+        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, InteractorShape3d,
+        OceanSpectrumConfig, ProceduralTree3d, Terrain3d, TerrainLayer3d, TreeGenerationError,
+        TreeParams, TreePreset, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
+        WaterPlanarReflections, WaterSurfaceSample, WaterWaveModel, World3dPlugin,
+        WorldInteractor3d,
     };
+    #[cfg(all(feature = "world-3d", feature = "physics-3d"))]
+    pub use nara_world_3d::{TerrainCollider3d, WaterFloater3d};
 }
