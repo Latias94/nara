@@ -3,7 +3,7 @@
 use std::{
     error::Error,
     ffi::OsStr,
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,8 @@ use nara::{
     render_core::{ExtractedViews, RenderFrameBuilder, ViewDimension, graph::PassId},
     render_wgpu::{
         Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderPass, RenderPassContext,
-        RenderPassRegistry, Renderer, WgpuRenderError, desktop::DesktopPresentation, wgpu,
+        RenderPassRegistry, Renderer, WgpuRenderError, desktop::DesktopPresentation, poll_gpu,
+        readback_rgba8, wgpu,
     },
     render3d::geometry,
 };
@@ -393,10 +394,11 @@ fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
                 adapter.backend, adapter.name
             );
         } else {
-            context.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(output.report.submission),
-                timeout: Some(Duration::from_secs(10)),
-            })?;
+            poll_gpu(
+                &context,
+                Some(output.report.submission),
+                Duration::from_secs(10),
+            )?;
         }
     }
     renderer.check_errors()?;
@@ -467,46 +469,13 @@ fn read_image(
     output: &RenderFrameOutput,
     extent: Extent2d,
 ) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
-    let [(_, image)] = output.images.as_slice() else {
+    let [(packet, image)] = output.images.as_slice() else {
         return Err("expected one rendered image".into());
     };
     let texture = image.native_texture().ok_or("image lease has no texture")?;
-    let row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pbr demo readback"),
-        size: u64::from(row) * u64::from(extent.height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    let submission = context.queue().submit([encoder.finish()]);
-    let (sender, receiver) = mpsc::channel();
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-    context.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(Duration::from_secs(10)),
-    })?;
-    receiver.recv_timeout(Duration::from_secs(5))??;
-    let bytes = buffer.slice(..).get_mapped_range()?;
-    Ok(bytes
-        .chunks_exact(row as usize)
-        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
-        .map(|pixel| pixel.try_into().unwrap())
-        .collect())
+    if packet.extent() != extent {
+        return Err("unexpected rendered image extent".into());
+    }
+    let rgba = readback_rgba8(context, texture)?;
+    Ok(rgba.as_chunks::<4>().0.to_vec())
 }

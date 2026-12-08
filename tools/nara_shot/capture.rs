@@ -115,8 +115,6 @@ pub enum CaptureError {
     IncompleteTarget,
     #[error("GPU capture did not return its offscreen image")]
     MissingOutput,
-    #[error("GPU image readback failed: {0}")]
-    Readback(#[source] Box<dyn std::error::Error>),
     #[error("the preview scene ran {actual} fixed steps, expected {expected}")]
     FixedSteps { actual: u64, expected: u32 },
     #[error("{0}")]
@@ -136,7 +134,7 @@ impl CaptureError {
             Self::Scene(_) | Self::ScenePayload(_) | Self::Assets(_) | Self::Model(_) => {
                 "nara.shot.scene_load_failed"
             }
-            Self::Gpu(_) | Self::MissingOutput | Self::Readback(_) => "nara.shot.gpu_failed",
+            Self::Gpu(_) | Self::MissingOutput => "nara.shot.gpu_failed",
             _ => "nara.shot.capture_failed",
         }
     }
@@ -415,7 +413,11 @@ fn render_frames(
         let frame = frame.build()?;
         let start = Instant::now();
         let output = renderer.render_frame(world, &frame, &[])?;
-        readback::poll(renderer.context(), Some(output.report.submission.clone()))?;
+        readback::poll_gpu(
+            renderer.context(),
+            Some(output.report.submission.clone()),
+            readback::GPU_TIMEOUT,
+        )?;
         let render_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         renderer.check_errors()?;
 

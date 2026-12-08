@@ -30,6 +30,7 @@ mod output;
 mod pass;
 mod pipeline_cache;
 pub mod post_process;
+mod readback;
 mod renderer;
 #[cfg(all(
     feature = "winit",
@@ -62,13 +63,16 @@ pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
-    RenderViewPass, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    RenderViewPass, View3dMetadata, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
     Bloom2d, ColorGrading, CustomPostProcess, Fxaa, LutDomain, PostProcess2d, PostProcessPass,
     PostProcessStage, ScreenFade2d, SelectionOutline, Vignette, Vignette2d,
 };
+pub use readback::{ReadbackError, encode_rgba8_png};
+#[cfg(not(target_family = "wasm"))]
+pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
 #[cfg(all(
     feature = "winit",

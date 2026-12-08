@@ -198,11 +198,7 @@ fn readback(
     let texture = input.texture.ok_or(WgpuRenderError::InvalidTarget(
         "capture scratch texture is missing",
     ))?;
-    Ok(TextureReadback::record(
-        context.device,
-        context.encoder,
-        texture,
-    ))
+    TextureReadback::record(context.gpu_context(), context.encoder, texture)
 }
 
 struct CopyPipelines {

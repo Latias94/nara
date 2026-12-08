@@ -874,6 +874,8 @@ impl Renderer {
                 );
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
+                let prior_metadata =
+                    isolate_targets.then(|| self.resources.view_3d_metadata.clone());
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
                 let result = self.record_target(
@@ -896,6 +898,9 @@ impl Renderer {
                 let (world_instances, draw_calls) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        if let Some(prior) = prior_metadata {
+                            self.resources.view_3d_metadata = prior;
+                        }
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]
                         {

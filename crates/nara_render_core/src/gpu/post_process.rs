@@ -46,6 +46,8 @@ pub enum PostProcessStage {
 /// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
 /// Write premultiplied linear RGBA across the entire output. A pass can encode multiple GPU
 /// commands using its declared scratch textures, available from write index 1 onward.
+/// Use [`RenderPassContext::view_3d_metadata`] with a view ID from the frame packet to read
+/// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
     /// Names required view-produced attachments for a target with an active plan. If a target
     /// does not produce every attachment, the effect is omitted. The latest versions are

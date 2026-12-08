@@ -1,6 +1,10 @@
 # Keep workflow files LF-normalized across platforms.
 .github/workflows/* text eol=lf
 
+# Match the vendored rustfmt newline configuration on Windows checkouts.
+vendor/winit/** text eol=lf
+vendor/winit/**/*.png binary
+
 # Keep the embedded shader library fingerprint identical across checkouts.
 crates/nara_render_core/shaders/**/*.wesl text eol=lf
 

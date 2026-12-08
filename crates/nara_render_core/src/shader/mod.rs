@@ -134,36 +134,7 @@ mod tests {
 
     #[test]
     fn builtin_shaders_keep_float_literals_within_strict_wgsl_f32_range() {
-        for (name, wgsl) in [
-            ("CANVAS", builtin::CANVAS),
-            ("POST_PROCESS", builtin::POST_PROCESS),
-            ("POST_EFFECTS", builtin::POST_EFFECTS),
-            ("DEBUG_LINES", builtin::DEBUG_LINES),
-            ("EDITOR_GIZMO", builtin::EDITOR_GIZMO),
-            ("EDITOR_GIZMO_3D", builtin::EDITOR_GIZMO_3D),
-            ("LIGHTING_2D", builtin::LIGHTING_2D),
-            ("TRAIL_VERTEX_2D", builtin::TRAIL_VERTEX_2D),
-            ("SPRITE_QUAD", builtin::SPRITE_QUAD),
-            ("SPRITE_QUAD_MATERIAL", builtin::SPRITE_QUAD_MATERIAL),
-            ("TILE_VERTEX_UNIFORM", builtin::TILE_VERTEX_UNIFORM),
-            ("TILE_VERTEX_IMMEDIATE", builtin::TILE_VERTEX_IMMEDIATE),
-            ("PBR", builtin::PBR),
-            ("PBR_MATERIAL_FULL", builtin::PBR_MATERIAL_FULL),
-            ("PBR_MATERIAL_LEAN", builtin::PBR_MATERIAL_LEAN),
-            ("PBR_MATERIAL_UNLIT", builtin::PBR_MATERIAL_UNLIT),
-            ("PBR_FALLBACK_FULL", builtin::PBR_FALLBACK_FULL),
-            ("PBR_FALLBACK_LEAN", builtin::PBR_FALLBACK_LEAN),
-            ("PBR_FALLBACK_UNLIT", builtin::PBR_FALLBACK_UNLIT),
-            ("ATMOSPHERIC_SKY", builtin::ATMOSPHERIC_SKY),
-            ("IBL_ATMOSPHERIC_PROJECT", builtin::IBL_ATMOSPHERIC_PROJECT),
-            ("IBL_BAKE", builtin::IBL_BAKE),
-            ("MSAA_DEPTH", builtin::MSAA_DEPTH),
-            ("GTAO", builtin::GTAO),
-            ("PBR_VFX", builtin::PBR_VFX),
-            ("PBR_VFX_MSAA", builtin::PBR_VFX_MSAA),
-            ("DECALS", builtin::DECALS),
-            ("DECALS_MSAA", builtin::DECALS_MSAA),
-        ] {
+        for &(name, wgsl) in builtin::ALL_BUILTINS {
             assert_wgsl_float_literals_fit_f32(name, wgsl);
         }
         assert!(
