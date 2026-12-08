@@ -50,9 +50,15 @@ impl CameraShake3dState {
         self.add_trauma(amount);
     }
 
-    /// Stops the shake and rewinds the noise phase.
+    /// Stops the shake, suppresses any unapplied initial trauma, and rewinds the noise phase.
     pub fn reset(&mut self) {
-        self.trauma.set(0.0);
+        self.trauma.reset();
+        self.elapsed = 0.0;
+    }
+
+    /// Stops the shake and records `settings.initial_trauma` as already applied.
+    pub fn clear(&mut self, settings: &CameraShake3d) {
+        self.trauma.clear(settings.initial_trauma);
         self.elapsed = 0.0;
     }
 

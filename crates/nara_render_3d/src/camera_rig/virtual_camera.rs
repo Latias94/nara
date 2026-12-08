@@ -119,7 +119,11 @@ impl CameraBrain3d {
             };
             let projection = settings
                 .projection
-                .filter(|projection| projection.projection_matrix(unit_viewport).is_some())
+                .filter(|projection| {
+                    projection
+                        .view_mapping(global.matrix(), unit_viewport)
+                        .is_some()
+                })
                 .unwrap_or(fallback.projection);
             (Some(entity), CameraShot3d::new(global.affine(), projection))
         });

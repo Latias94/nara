@@ -130,6 +130,7 @@ struct TargetSample {
     position: Vec2,
     velocity: Vec2,
     leading: [bool; 2],
+    sampled_at: std::time::Duration,
 }
 
 impl TargetSample {
@@ -137,7 +138,8 @@ impl TargetSample {
         entity: Entity,
         position: Vec2,
         previous: Option<Self>,
-        delta: f32,
+        elapsed: std::time::Duration,
+        delta: std::time::Duration,
         rig: &CameraRig2d,
     ) -> Self {
         let mut sample = Self {
@@ -145,14 +147,17 @@ impl TargetSample {
             position,
             velocity: Vec2::ZERO,
             leading: [false; 2],
+            sampled_at: elapsed,
         };
         if let Some(previous) = previous.filter(|previous| previous.entity == entity) {
-            if delta > 0.0 {
-                let raw = (position - previous.position) / delta;
+            let continuous = previous.sampled_at.checked_add(delta) == Some(elapsed);
+            let delta_seconds = delta.as_secs_f32();
+            if continuous && delta_seconds > 0.0 {
+                let raw = (position - previous.position) / delta_seconds;
                 if raw.is_finite() {
                     let smooth_time = finite_nonnegative(rig.look_ahead_smooth_time);
                     let weight = if smooth_time > 0.0 {
-                        -(-delta / smooth_time).exp_m1()
+                        -(-delta_seconds / smooth_time).exp_m1()
                     } else {
                         1.0
                     };
@@ -171,7 +176,7 @@ impl TargetSample {
                         leading(sample.velocity.y, previous.leading[1]),
                     ];
                 }
-            } else if position == previous.position {
+            } else if continuous && delta_seconds == 0.0 && position == previous.position {
                 return previous;
             }
         }
@@ -264,8 +269,9 @@ impl CameraRigExtraction<'_, '_> {
         view: RenderViewId,
         mut shot: CameraShot2d,
         viewport: ViewportRect,
-        delta: f32,
+        time: &VirtualTime,
     ) -> Option<CameraShot2d> {
+        let delta = time.delta_seconds();
         if self.enabled.is_none() {
             return Some(shot);
         }
@@ -323,12 +329,28 @@ impl CameraRigExtraction<'_, '_> {
                 .framing_zoom
                 .unwrap_or(shot.zoom)
                 .clamp(frame.min_zoom, frame.max_zoom);
-            shot.zoom = from * (1.0 - weight) + frame.zoom * weight;
-            current.framing_zoom = Some(shot.zoom);
+            let candidate_zoom = from * (1.0 - weight) + frame.zoom * weight;
+            let candidate = CameraShot2d {
+                zoom: candidate_zoom,
+                ..shot
+            };
+            if candidate.half_view(viewport).is_some() {
+                shot.zoom = candidate_zoom;
+                current.framing_zoom = Some(candidate_zoom);
+            }
         } else if let Some(zoom) = current.framing_zoom {
             let next = zoom * (1.0 - weight) + shot.zoom * weight;
-            current.framing_zoom = (next != shot.zoom).then_some(next);
-            shot.zoom = current.framing_zoom.unwrap_or(shot.zoom);
+            let candidate_zoom = if next != shot.zoom { next } else { shot.zoom };
+            let candidate = CameraShot2d {
+                zoom: candidate_zoom,
+                ..shot
+            };
+            if candidate.half_view(viewport).is_some() {
+                current.framing_zoom = (next != shot.zoom).then_some(next);
+                shot.zoom = candidate_zoom;
+            } else {
+                current.framing_zoom = None;
+            }
         }
 
         let half_footprint = world_half_footprint(base, shot.half_view(viewport)?);
@@ -347,7 +369,8 @@ impl CameraRigExtraction<'_, '_> {
                     target,
                     point,
                     current.target,
-                    delta,
+                    time.elapsed,
+                    time.delta,
                     &rig,
                 ))
             });

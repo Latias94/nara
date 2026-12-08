@@ -102,6 +102,7 @@ pub(crate) struct CameraEffects3d<'w, 's> {
 
 pub(crate) struct CameraPresentation3d {
     shot: virtual_camera::CameraShot3d,
+    fallback: virtual_camera::CameraShot3d,
     offset: Option<Mat4>,
 }
 
@@ -112,20 +113,23 @@ impl CameraEffects3d<'_, '_> {
         camera: &Camera3d,
         global: &GlobalTransform3d,
     ) -> CameraPresentation3d {
+        let fallback = virtual_camera::CameraShot3d::new(global.affine(), camera.projection);
         let shot = self
             .brains
             .get(entity)
             .ok()
             .and_then(CameraBrain3d::current_shot)
-            .unwrap_or_else(|| {
-                virtual_camera::CameraShot3d::new(global.affine(), camera.projection)
-            });
+            .unwrap_or(fallback);
         let offset = self
             .shakes
             .get_mut(entity)
             .ok()
             .and_then(|(settings, mut state)| state.advance(settings, &self.time));
-        CameraPresentation3d { shot, offset }
+        CameraPresentation3d {
+            shot,
+            fallback,
+            offset,
+        }
     }
 }
 
@@ -136,10 +140,16 @@ impl CameraPresentation3d {
         viewport: ViewportRect,
     ) -> Option<ViewMapping3d> {
         let pose: Mat4 = self.shot.pose.into();
-        let camera = camera.with_projection(self.shot.projection);
+        let shot_camera = camera.with_projection(self.shot.projection);
+        let fallback_pose: Mat4 = self.fallback.pose.into();
         self.offset
-            .and_then(|offset| camera.view_mapping(pose * offset, viewport))
-            .or_else(|| camera.view_mapping(pose, viewport))
+            .and_then(|offset| shot_camera.view_mapping(pose * offset, viewport))
+            .or_else(|| shot_camera.view_mapping(pose, viewport))
+            .or_else(|| {
+                self.offset
+                    .and_then(|offset| camera.view_mapping(fallback_pose * offset, viewport))
+            })
+            .or_else(|| camera.view_mapping(fallback_pose, viewport))
     }
 }
 

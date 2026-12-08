@@ -473,3 +473,77 @@ fn trauma_is_quadratic_and_uses_virtual_time_for_phase_and_decay() {
         0.5
     );
 }
+
+#[test]
+fn reset_before_first_extraction_suppresses_initial_trauma_until_reinserted() {
+    let mut app = app();
+    let base_pose = Transform3d::from_translation(Vec3::new(0.0, 2.0, 6.0));
+    let unshaken = Projection3d::default()
+        .view_mapping(base_pose.affine().into(), VIEWPORT)
+        .unwrap();
+    let cam = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            base_pose,
+            CameraShake3d {
+                initial_trauma: 0.9,
+                decay: 0.5,
+                max_translation: Vec3::ONE,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CameraShake3dState>(cam)
+        .unwrap()
+        .reset();
+    advance(&mut app, 0);
+    assert_eq!(mapping(&app, cam), unshaken);
+    assert_eq!(
+        app.world().get::<CameraShake3dState>(cam).unwrap().trauma(),
+        0.0
+    );
+
+    let world = app.world_mut().unwrap();
+    let settings = *world.get::<CameraShake3d>(cam).unwrap();
+    world
+        .entity_mut(cam)
+        .remove::<CameraShake3d>()
+        .insert(settings);
+    advance(&mut app, 0);
+    assert_ne!(mapping(&app, cam), unshaken);
+    assert_eq!(
+        app.world().get::<CameraShake3dState>(cam).unwrap().trauma(),
+        0.9
+    );
+}
+
+#[test]
+fn virtual_camera_with_non_invertible_near_plane_falls_back_cleanly() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let phys_pose = Transform3d::from_translation(Vec3::new(0.0, 1.0, 5.0));
+    let cam = world
+        .spawn((camera(), phys_pose, CameraBrain3d::default()))
+        .id();
+    world.spawn((
+        VirtualCamera3d {
+            priority: 100,
+            projection: Some(Projection3d::Perspective {
+                fov_y: std::f32::consts::FRAC_PI_3,
+                near: 1e-40,
+                far: None,
+            }),
+            ..Default::default()
+        },
+        Transform3d::default(),
+    ));
+    advance(&mut app, 16);
+    let expected = Projection3d::default()
+        .view_mapping(Transform3d::default().affine().into(), VIEWPORT)
+        .unwrap();
+    assert_eq!(mapping(&app, cam), expected);
+}

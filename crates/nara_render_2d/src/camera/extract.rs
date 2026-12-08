@@ -188,13 +188,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             let fallback = scene
                 .rigs
-                .track(
-                    entity,
-                    id,
-                    authored,
-                    viewport,
-                    scene.virtual_time.delta_seconds(),
-                )
+                .track(entity, id, authored, viewport, &scene.virtual_time)
                 .ok_or_else(invalid_projection)?;
             let shot = if let Some(mut brain) = brain
                 && scene.rigs.enabled.is_some()

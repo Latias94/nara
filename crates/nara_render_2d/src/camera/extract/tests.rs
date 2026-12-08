@@ -954,3 +954,45 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
     advance(&mut app, 250);
     assert!((center(&app) - 2.0).abs() < 1e-5);
 }
+
+#[test]
+fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
+    use crate::camera::{CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d};
+
+    let mut app = App::new();
+    app.add_plugins((
+        SpatialPlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        CameraRig2dPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(Window {
+        resolution: WindowResolution::new(320, 180),
+        ..Window::default()
+    });
+    let target = world
+        .spawn(Transform2d::from_translation(Vec2::new(4.0, 2.0)))
+        .id();
+    let camera = world
+        .spawn((
+            Camera2d {
+                viewport_height: 100.0,
+                ..Default::default()
+            },
+            Transform2d::default(),
+            CameraRig2d::default(),
+            CameraFraming2d {
+                min_zoom: f32::MIN_POSITIVE,
+                max_zoom: f32::MIN_POSITIVE,
+                ..Default::default()
+            },
+            CameraTargetGroup2d(vec![target]),
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let extracted = app.world().resource::<ExtractedViews>();
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted.as_slice()[0].camera_entity, camera);
+}

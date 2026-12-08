@@ -311,6 +311,7 @@ pub mod camera_effects {
     pub struct CameraTrauma {
         initial: Option<f32>,
         value: f32,
+        suppress_first_initial: bool,
     }
 
     impl CameraTrauma {
@@ -334,17 +335,29 @@ pub mod camera_effects {
 
         pub fn clear(&mut self, initial: f32) {
             self.initial = Some(finite_nonnegative(initial).min(1.0));
+            self.suppress_first_initial = false;
             self.value = 0.0;
+        }
+
+        /// Clears live trauma and suppresses any not-yet-admitted initial impulse.
+        pub fn reset(&mut self) {
+            self.value = 0.0;
+            if self.initial.is_none() {
+                self.suppress_first_initial = true;
+            }
         }
 
         /// Returns squared trauma for this frame and then consumes the elapsed decay.
         pub fn advance(&mut self, initial: f32, decay: f32, delta: f32) -> f32 {
             let initial = finite_nonnegative(initial).min(1.0);
-            if self.initial.replace(initial) != Some(initial) {
+            if self.initial.is_none() && self.suppress_first_initial {
+                self.initial = Some(initial);
+                self.suppress_first_initial = false;
+            } else if self.initial.replace(initial) != Some(initial) {
                 self.add(initial);
             }
             let strength = self.value * self.value;
-            self.set(self.value - finite_nonnegative(decay) * delta);
+            self.set(self.value - finite_nonnegative(decay) * finite_nonnegative(delta));
             strength
         }
     }

@@ -8,10 +8,11 @@ use nara_render_core::{
     RenderPresentationStamp, RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
     gpu::{
         GpuEpoch, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPassRegistry,
-        RenderPresentationHook, RenderTargetView, RenderViewPass, ViewGraph, WgpuRenderError,
-        begin_color_pass, premultiplied_clear_color,
+        RenderPipelineCache, RenderPresentationHook, RenderTargetView, RenderViewPass, ViewGraph,
+        WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
     graph::PassId,
+    shader::builtin::MSAA_DEPTH,
 };
 use nara_window::WindowId;
 
@@ -47,6 +48,7 @@ const SPRITES: u8 = 0;
 const SPRITE_LAYER: u8 = 1;
 const LIGHTING: u8 = 2;
 const UNLIT_LAYER: u8 = 3;
+const CLEAR_VIEWPORT: u8 = 4;
 
 /// Draws the packet's ordered 2D views into a scene attachment.
 #[derive(Default)]
@@ -458,8 +460,22 @@ impl RenderViewPass for SpriteTilePass {
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         let previous = graph.scene_color();
-        let color = graph.next_version(previous);
-        let load = view.load.preserves_outside();
+        let seed_prior = matches!(view.load, ViewLoadOp::Load)
+            || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
+        let (load, base_color) = if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
+            let cleared = graph.next_version(previous);
+            let reads = seed_prior.then_some(previous);
+            graph.add_pass(
+                PassId("nara.2d.clear_viewport"),
+                CLEAR_VIEWPORT,
+                reads.as_slice(),
+                &[cleared],
+            );
+            (true, cleared)
+        } else {
+            (matches!(view.load, ViewLoadOp::Load), previous)
+        };
+        let color = graph.next_version(base_color);
         let lighting = &self.view_lighting[graph.view_index()];
         self.stage_custom_pipelines(graph, lighting);
         if lighting.snapshot.is_some() {
@@ -477,7 +493,7 @@ impl RenderViewPass for SpriteTilePass {
                 reads.push(unlit);
             }
             if load {
-                reads.push(previous);
+                reads.push(base_color);
             }
             let mut writes = vec![color];
             if lighting.shadow_grid(view).is_some()
@@ -495,11 +511,11 @@ impl RenderViewPass for SpriteTilePass {
             }
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
         } else {
-            let previous = load.then_some(previous);
+            let prior = load.then_some(base_color);
             graph.add_pass(
                 PassId("nara.2d.sprites"),
                 SPRITES,
-                previous.as_slice(),
+                prior.as_slice(),
                 &[color],
             );
         }
@@ -527,6 +543,35 @@ impl RenderViewPass for SpriteTilePass {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "2D view does not belong to this frame",
             ))?;
+        if step == CLEAR_VIEWPORT {
+            let ViewLoadOp::ClearViewport(clear_color) = view.load else {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "2D viewport clear requires ViewLoadOp::ClearViewport",
+                ));
+            };
+            let viewport = view.viewport;
+            if viewport.extent().is_empty()
+                || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+                    > u64::from(ctx.target.extent.width)
+                || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+                    > u64::from(ctx.target.extent.height)
+            {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "scene viewport is outside its attachment",
+                ));
+            }
+            let target = pass.write(0)?.target;
+            let preserve_outside = index > 0;
+            let mut scene = self.native.borrow_mut();
+            let native = NativeScene::get(&mut scene, ctx.device, self.frame);
+            return native.clear_viewport_color(
+                ctx,
+                target,
+                viewport,
+                clear_color,
+                preserve_outside,
+            );
+        }
         if step == LIGHTING {
             let lighting = &self.view_lighting[index];
             let snapshot = lighting
@@ -812,6 +857,8 @@ struct NativeScene {
     meshes: MeshBuffers2d,
     tile_projection: Projection,
     uniforms: UniformBindings,
+    clear_shader: Option<wgpu::ShaderModule>,
+    clear_pipelines: RenderPipelineCache<wgpu::TextureFormat>,
 }
 
 impl NativeScene {
@@ -838,7 +885,105 @@ impl NativeScene {
             meshes: MeshBuffers2d::default(),
             tile_projection: Projection::for_tiles(device),
             uniforms: UniformBindings::default(),
+            clear_shader: None,
+            clear_pipelines: RenderPipelineCache::new(device, 8),
         }
+    }
+
+    fn clear_viewport_color(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        target: RenderTargetView<'_>,
+        viewport: ViewportRect,
+        color: Color,
+        preserve_outside: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let shader = self.clear_shader.get_or_insert_with(|| {
+            ctx.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("nara_2d_viewport_clear"),
+                    source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
+                })
+        });
+        let (pipeline, ()) =
+            self.clear_pipelines
+                .get_or_try_create(target.format, self.frame, |device| {
+                    let target_state = Some(wgpu::ColorTargetState {
+                        format: target.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    });
+                    Ok((
+                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some("nara_2d_viewport_clear_color"),
+                            layout: None,
+                            vertex: wgpu::VertexState {
+                                module: shader,
+                                entry_point: Some("vs_fullscreen"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
+                            },
+                            fragment: Some(wgpu::FragmentState {
+                                module: shader,
+                                entry_point: Some("fs_clear_color"),
+                                compilation_options: Default::default(),
+                                targets: &[target_state],
+                            }),
+                            primitive: Default::default(),
+                            depth_stencil: None,
+                            multisample: Default::default(),
+                            multiview_mask: None,
+                            cache: None,
+                        }),
+                        (),
+                    ))
+                })?;
+        let linear = premultiplied_clear_color(color);
+        let rgba = [
+            linear.r as f32,
+            linear.g as f32,
+            linear.b as f32,
+            linear.a as f32,
+        ];
+        let uniform = ctx.upload_buffer(
+            "nara_2d_viewport_clear_color",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&rgba),
+        )?;
+        let binding = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_2d_viewport_clear_color"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        let load = if preserve_outside {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+        let mut pass = begin_color_pass(ctx.encoder, target.view, "nara_2d_clear_viewport", load);
+        pass.set_viewport(
+            viewport.physical_x as f32,
+            viewport.physical_y as f32,
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_scissor_rect(
+            viewport.physical_x,
+            viewport.physical_y,
+            viewport.physical_width,
+            viewport.physical_height,
+        );
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &binding, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        ctx.record_draw_calls(1);
+        Ok(())
     }
 
     fn bind_view(

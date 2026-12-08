@@ -53,9 +53,19 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
         look_ahead_speed_threshold: 4.0,
         ..Default::default()
     };
-    let mut sample = TargetSample::capture(entity, Vec2::ZERO, None, 0.0, &settings);
+    let dt = std::time::Duration::from_millis(500);
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut sample = TargetSample::capture(
+        entity,
+        Vec2::ZERO,
+        None,
+        elapsed,
+        std::time::Duration::ZERO,
+        &settings,
+    );
     let mut capture = |x| {
-        sample = TargetSample::capture(entity, Vec2::X * x, Some(sample), 0.5, &settings);
+        elapsed += dt;
+        sample = TargetSample::capture(entity, Vec2::X * x, Some(sample), elapsed, dt, &settings);
         sample
     };
     let below_start = capture(2.0);
@@ -68,4 +78,20 @@ fn look_ahead_damps_speed_and_uses_a_lower_threshold_to_stop_leading() {
     assert!(hysteresis.predicted(Vec2::ONE).x > 8.5);
     let idle = capture(6.5);
     assert_eq!(idle.predicted(Vec2::ONE).x, 6.5);
+
+    // Skipping frames while the camera is disabled must reinitialize velocity instead of
+    // dividing the accumulated displacement by a single frame's delta.
+    let gap = std::time::Duration::from_secs(2);
+    let frame_dt = std::time::Duration::from_millis(16);
+    elapsed += gap;
+    let resumed = TargetSample::capture(
+        entity,
+        Vec2::X * 106.0,
+        Some(active),
+        elapsed,
+        frame_dt,
+        &settings,
+    );
+    assert_eq!(resumed.velocity, Vec2::ZERO);
+    assert_eq!(resumed.predicted(Vec2::ONE), Vec2::X * 106.0);
 }
