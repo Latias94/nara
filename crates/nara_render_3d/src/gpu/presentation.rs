@@ -14,18 +14,38 @@ use nara_render_data::RenderLayers;
 
 use super::instances::InstanceTable;
 
-pub(crate) struct PresentedMeshDraw {
-    pub(crate) entity: Entity,
-    pub(crate) mesh: Arc<MeshAsset>,
-    pub(crate) transform: Affine3A,
-    pub(crate) layers: RenderLayers,
-    pub(crate) alpha: MaterialAlphaMode,
-    pub(crate) double_sided: bool,
+/// Geometry and material state captured for one submitted view.
+pub struct PresentedMeshDraw {
+    entity: Entity,
+    mesh: Arc<MeshAsset>,
+    transform: Affine3A,
+    layers: RenderLayers,
+    alpha: MaterialAlphaMode,
+    double_sided: bool,
     fade: f32,
 }
 
 impl PresentedMeshDraw {
-    pub(crate) fn covers_pixel(&self, position: Vec2) -> bool {
+    pub fn entity(&self) -> Entity {
+        self.entity
+    }
+    pub fn mesh(&self) -> &MeshAsset {
+        &self.mesh
+    }
+    pub fn transform(&self) -> Affine3A {
+        self.transform
+    }
+    pub fn layers(&self) -> RenderLayers {
+        self.layers
+    }
+    pub fn alpha(&self) -> MaterialAlphaMode {
+        self.alpha
+    }
+    pub fn double_sided(&self) -> bool {
+        self.double_sided
+    }
+
+    pub fn covers_pixel(&self, position: Vec2) -> bool {
         if self.fade == 0.0 {
             return true;
         }
@@ -57,11 +77,13 @@ impl TargetMeshes {
     }
 }
 
+/// Opt-in snapshot of the meshes actually submitted and presented for each live view.
 #[derive(Default, Resource)]
-pub(crate) struct PresentedMeshes3d(RwLock<HashMap<RenderTarget, TargetMeshes>>);
+pub struct PresentedMeshes3d(RwLock<HashMap<RenderTarget, TargetMeshes>>);
 
 impl PresentedMeshes3d {
-    pub(crate) fn with_view<T>(
+    /// Reads the submitted geometry only when the view and presentation stamp are current.
+    pub fn with_view<T>(
         &self,
         ray: PresentedRay3d,
         query: impl FnOnce(&[PresentedMeshDraw]) -> T,

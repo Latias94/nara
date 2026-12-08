@@ -1,9 +1,6 @@
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 
-use nara_render_3d::{
-    DirectionalLight, LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, NotShadowCaster,
-    ShadowConfig3d, ShadowLodPolicy, SpotLight,
-};
+use nara_render_3d::{LodGroup3dHandles, LodLevel3dHandles};
 
 use super::*;
 
@@ -69,7 +66,6 @@ fn lod_view(world: &mut World, image: RenderImagePacket, x: u32, distance: f32) 
     )
 }
 
-#[cfg(feature = "interaction")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
@@ -79,9 +75,8 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     use nara_render_data::RenderLayers;
     use nara_window::{Window, WindowResolution};
 
-    use crate::{
-        Pickable3d, RayPick3d, gpu::presentation::PresentedMeshes3d, picking::RayPickQuery3d,
-    };
+    use nara_gameplay_3d::{Pickable3d, RayPick3d, picking::RayPickQuery3d};
+    use nara_render_3d::PresentedMeshes3d;
 
     let gpu = request_gpu();
     let mut renderer = renderer(&gpu, Gpu3dPass::default());

@@ -2227,6 +2227,7 @@ dependencies = [
  "nara_audio",
  "nara_core",
  "nara_ecs",
+ "nara_gameplay_3d",
  "nara_input",
  "nara_physics2d",
  "nara_physics3d",
@@ -2352,6 +2353,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "nara_gameplay_3d"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_window",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2487,7 +2505,6 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_input",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",

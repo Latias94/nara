@@ -9,6 +9,8 @@ mod audit;
 mod binding_limits;
 #[path = "extension_render_tests/hook_coverage.rs"]
 mod hook_coverage;
+#[path = "extension_render_tests/lod_presentation.rs"]
+mod lod_presentation;
 #[path = "extension_render_tests/lod_render_tests.rs"]
 mod lod_render_tests;
 #[path = "extension_render_tests/scale.rs"]

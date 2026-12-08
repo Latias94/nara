@@ -230,10 +230,10 @@ jobs:
       - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_ui --lib --tests
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_gameplay_3d -p nara_ui --lib --tests
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_render_3d/interaction,nara_render_3d/physics,nara_render_3d/shader-wesl
-          -E 'package(nara_render_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
+          --features nara/debug-draw,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_gameplay_3d/interaction,nara_gameplay_3d/physics,nara_render_3d/shader-wesl
+          -E 'package(nara_render_3d) | package(nara_gameplay_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
         env:

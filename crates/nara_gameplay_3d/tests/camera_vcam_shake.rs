@@ -6,13 +6,11 @@ use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Mat4, Quat, Vec2, Vec3};
 use nara_ecs::Entity;
-use nara_input::InputPlugin;
-use nara_render_3d::{
-    Camera3d, Projection3d, Render3dPlugin,
-    camera_rig::{
-        CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
-    },
+use nara_gameplay_3d::camera_rig::{
+    CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
+use nara_input::InputPlugin;
+use nara_render_3d::{Camera3d, Projection3d, Render3dPlugin};
 use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };

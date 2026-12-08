@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_3, PI};
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_core::{Color, Mat4, Ray3d, Vec2, camera::rh::proj::directx};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, SystemParam,
+    Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
@@ -310,34 +311,86 @@ impl Camera3d {
     }
 }
 
+/// A presentation-only camera pose, projection and local offset for the next extraction.
+#[derive(Clone, Copy, Debug)]
+pub struct CameraShotOverride3d {
+    pub world_from_camera: Mat4,
+    pub projection: Projection3d,
+    pub local_offset: Option<Mat4>,
+}
+
+impl CameraShotOverride3d {
+    fn mapping(
+        self,
+        camera: &Camera3d,
+        fallback: Mat4,
+        viewport: ViewportRect,
+    ) -> Option<ViewMapping3d> {
+        let shot = camera.with_projection(self.projection);
+        let pose = self.world_from_camera;
+        self.local_offset
+            .and_then(|offset| shot.view_mapping(pose * offset, viewport))
+            .or_else(|| shot.view_mapping(pose, viewport))
+            .or_else(|| {
+                self.local_offset
+                    .and_then(|offset| camera.view_mapping(fallback * offset, viewport))
+            })
+            .or_else(|| camera.view_mapping(fallback, viewport))
+    }
+}
+
+/// Per-camera overrides consumed by the next view extraction.
+#[derive(Default, Resource)]
+pub struct CameraShotOverrides3d(HashMap<Entity, CameraShotOverride3d>);
+
+impl CameraShotOverrides3d {
+    pub fn insert(&mut self, entity: Entity, shot: CameraShotOverride3d) {
+        self.0.insert(entity, shot);
+    }
+}
+
+/// Ordering seam for presentation-only camera producers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub enum Camera3dExtractSet {
+    PrepareOverrides,
+    ExtractViews,
+}
+
 type CameraIdentity = CameraViewIdentity<Camera3d>;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.init_resource::<AdditionalViews>()?.add_systems(
-        CoreStage::Extract,
-        (
-            propagate_spatial_3d
-                .after(propagate_spatial)
-                .before(RenderExtractSet::AdditionalViews),
-            extract_views
-                .in_set(RenderExtractSet::AdditionalViews)
-                .in_set(RenderExtractSet::Camera3d),
-        ),
-    )?;
+    app.init_resource::<AdditionalViews>()?
+        .init_resource::<CameraShotOverrides3d>()?
+        .configure_sets(
+            CoreStage::Extract,
+            (
+                Camera3dExtractSet::PrepareOverrides,
+                Camera3dExtractSet::ExtractViews,
+            )
+                .chain()
+                .after(propagate_spatial_3d)
+                .in_set(RenderExtractSet::Camera3d)
+                .in_set(RenderExtractSet::AdditionalViews),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            (
+                propagate_spatial_3d
+                    .after(propagate_spatial)
+                    .before(RenderExtractSet::AdditionalViews),
+                clear_shot_overrides
+                    .after(propagate_spatial_3d)
+                    .before(Camera3dExtractSet::PrepareOverrides)
+                    .in_set(RenderExtractSet::Camera3d)
+                    .in_set(RenderExtractSet::AdditionalViews),
+                extract_views.in_set(Camera3dExtractSet::ExtractViews),
+            ),
+        )?;
     Ok(())
 }
 
-#[cfg(feature = "interaction")]
-pub(crate) fn install_brains(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(
-        CoreStage::Extract,
-        crate::camera_rig::advance_brains
-            .after(propagate_spatial_3d)
-            .before(extract_views)
-            .in_set(RenderExtractSet::AdditionalViews)
-            .in_set(RenderExtractSet::Camera3d),
-    )?;
-    Ok(())
+fn clear_shot_overrides(mut overrides: ResMut<CameraShotOverrides3d>) {
+    overrides.0.clear();
 }
 
 #[derive(SystemParam)]
@@ -347,8 +400,7 @@ struct CameraExtraction<'w, 's> {
     canvas: Option<Res<'w, WorldCanvas>>,
     windows: Query<'w, 's, &'static Window>,
     image_targets: Option<Res<'w, RenderImageTargets>>,
-    #[cfg(feature = "interaction")]
-    effects: crate::camera_rig::CameraEffects3d<'w, 's>,
+    overrides: ResMut<'w, CameraShotOverrides3d>,
     cameras: Query<
         'w,
         's,
@@ -373,10 +425,9 @@ enum CameraExtractionError {
 fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     let canvas = scene.canvas.as_deref().copied();
+    let overrides = &mut scene.overrides.0;
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
         for (entity, camera, global, visibility, identity) in &mut scene.cameras {
-            #[cfg(feature = "interaction")]
-            let shot = scene.effects.sample(entity, camera, global);
             if !camera.enabled || !visibility.get() {
                 continue;
             }
@@ -394,10 +445,10 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             }) else {
                 continue;
             };
-            #[cfg(feature = "interaction")]
-            let mapping = shot.mapping(camera, viewport);
-            #[cfg(not(feature = "interaction"))]
-            let mapping = camera.view_mapping(global.matrix(), viewport);
+            let mapping = match overrides.get(&entity) {
+                Some(shot) => shot.mapping(camera, global.matrix(), viewport),
+                None => camera.view_mapping(global.matrix(), viewport),
+            };
             let mapping = mapping.ok_or(CameraExtractionError::InvalidMapping { entity })?;
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
@@ -417,6 +468,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
         }
         Ok::<_, CameraExtractionError>(())
     });
+    overrides.clear();
     captured.map_err(BevyError::error)
 }
 

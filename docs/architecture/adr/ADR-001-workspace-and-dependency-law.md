@@ -27,9 +27,9 @@ schemas, and spatial propagation. `nara_content` owns localization and typed gam
 components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
 share exact component identities without linking `wgpu` or `winit`; `headless` excludes it. The
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
-`nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`.
+`nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`. `nara_gameplay_3d` sits above `nara_render_3d` (zero direct `wgpu` usage) to own camera rigs, picking, and pose processing while keeping `nara_render_3d` free of input, physics, and gameplay middleware.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 29 member crates under `crates/`.
+The root facade exposes `DefaultPlugins` and `prelude` alongside 31 member crates under `crates/`.
 The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).

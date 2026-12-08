@@ -11,7 +11,3 @@ mod private_scale;
 mod pso;
 #[path = "extension_render_tests/scene_color_graph.rs"]
 mod scene_color_graph;
-
-#[cfg(feature = "interaction")]
-#[path = "extension_render_tests/lod_presentation.rs"]
-mod lod_presentation;

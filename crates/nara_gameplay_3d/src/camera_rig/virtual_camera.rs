@@ -9,7 +9,7 @@ use nara_scene::{
     spatial::{GlobalTransform3d, InheritedVisibility, Transform3d},
 };
 
-use crate::{Camera3d, Projection3d};
+use nara_render_3d::{Camera3d, Projection3d};
 
 /// A shot described by its world transform and an optional projection override.
 #[derive(Debug, Clone, Copy, Component)]

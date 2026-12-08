@@ -137,7 +137,7 @@ impl ModelInstance3d {
         &self.nodes
     }
 
-    pub(crate) fn skin_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+    pub fn skin_entities(&self) -> impl Iterator<Item = Entity> + '_ {
         self.nodes.iter().chain(&self.primitives).copied()
     }
 

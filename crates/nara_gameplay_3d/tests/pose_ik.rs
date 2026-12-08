@@ -20,10 +20,10 @@ use nara_ecs::{
     Entity, Query, World,
     bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
-use nara_render_3d::{
-    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, ModelScene3d,
-    PosePostProcessPlugin, Render3dPlugin, TwoBoneIk3d,
+use nara_gameplay_3d::{
+    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PosePostProcessPlugin, TwoBoneIk3d,
 };
+use nara_render_3d::{MeshSkin3d, ModelInstance3d, ModelScene3d, Render3dPlugin};
 use nara_scene::{
     animation::{AnimationClock, AnimationPlugin, Easing, Tween3d, TweenPlugin},
     spatial::{

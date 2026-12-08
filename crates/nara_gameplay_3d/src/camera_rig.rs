@@ -14,7 +14,7 @@ pub use shake::CameraShake3dState;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
-pub(crate) use virtual_camera::advance_brains;
+use virtual_camera::advance_brains;
 pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
 use std::f32::consts::FRAC_PI_2;
@@ -23,21 +23,23 @@ use nara_app::{
     App, CoreStage, FixedUpdateSet, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, VirtualTime,
 };
-use nara_core::{Mat4, Quat, Vec3};
+use nara_core::{Quat, Vec3};
 use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
-    Res, SystemParam, With, Without,
+    Res, ResMut, SystemParam, With, Without,
     bevy_ecs::{self, query::QueryData, schedule::common_conditions::any_match_filter},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
-use nara_render_core::{ViewMapping3d, ViewportRect};
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
 };
 use nara_scene::{SceneManager, SceneMember};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
-use crate::{Camera3d, RENDER_3D_PLUGIN_ID};
+use nara_render_3d::{
+    Camera3d, RENDER_3D_PLUGIN_ID,
+    camera::{Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d},
+};
 
 /// Installs the stock camera controller systems. Add a single rig alongside [`Camera3d`] on
 /// a scene root. Follow targets may be anywhere in the 3D scene hierarchy.
@@ -69,7 +71,12 @@ impl Plugin for CameraRig3dPlugin {
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         shake::install(app)?;
-        crate::camera::install_brains(app)?;
+        app.add_systems(
+            CoreStage::Extract,
+            (advance_brains, prepare_overrides)
+                .chain()
+                .in_set(Camera3dExtractSet::PrepareOverrides),
+        )?;
         app.add_systems(
             CoreStage::Extract,
             (
@@ -94,62 +101,40 @@ impl Plugin for CameraRig3dPlugin {
 
 /// The brain supplies the unshaken presentation pose. Shake is sampled once for the view.
 #[derive(SystemParam)]
-pub(crate) struct CameraEffects3d<'w, 's> {
+struct CameraEffects3d<'w, 's> {
     time: Res<'w, VirtualTime>,
     brains: Query<'w, 's, &'static CameraBrain3d>,
     shakes: Query<'w, 's, (&'static CameraShake3d, &'static mut CameraShake3dState)>,
 }
 
-pub(crate) struct CameraPresentation3d {
-    shot: virtual_camera::CameraShot3d,
-    fallback: virtual_camera::CameraShot3d,
-    offset: Option<Mat4>,
-}
-
-impl CameraEffects3d<'_, '_> {
-    pub(crate) fn sample(
-        &mut self,
-        entity: Entity,
-        camera: &Camera3d,
-        global: &GlobalTransform3d,
-    ) -> CameraPresentation3d {
+fn prepare_overrides(
+    mut effects: CameraEffects3d,
+    cameras: Query<(Entity, &Camera3d, &GlobalTransform3d)>,
+    mut overrides: ResMut<CameraShotOverrides3d>,
+) {
+    for (entity, camera, global) in &cameras {
         let fallback = virtual_camera::CameraShot3d::new(global.affine(), camera.projection);
-        let shot = self
+        let shot = effects
             .brains
             .get(entity)
             .ok()
-            .and_then(CameraBrain3d::current_shot)
-            .unwrap_or(fallback);
-        let offset = self
+            .and_then(CameraBrain3d::current_shot);
+        let offset = effects
             .shakes
             .get_mut(entity)
             .ok()
-            .and_then(|(settings, mut state)| state.advance(settings, &self.time));
-        CameraPresentation3d {
-            shot,
-            fallback,
-            offset,
+            .and_then(|(settings, mut state)| state.advance(settings, &effects.time));
+        if shot.is_some() || offset.is_some() {
+            let shot = shot.unwrap_or(fallback);
+            overrides.insert(
+                entity,
+                CameraShotOverride3d {
+                    world_from_camera: shot.pose.into(),
+                    projection: shot.projection,
+                    local_offset: offset,
+                },
+            );
         }
-    }
-}
-
-impl CameraPresentation3d {
-    pub(crate) fn mapping(
-        self,
-        camera: &Camera3d,
-        viewport: ViewportRect,
-    ) -> Option<ViewMapping3d> {
-        let pose: Mat4 = self.shot.pose.into();
-        let shot_camera = camera.with_projection(self.shot.projection);
-        let fallback_pose: Mat4 = self.fallback.pose.into();
-        self.offset
-            .and_then(|offset| shot_camera.view_mapping(pose * offset, viewport))
-            .or_else(|| shot_camera.view_mapping(pose, viewport))
-            .or_else(|| {
-                self.offset
-                    .and_then(|offset| camera.view_mapping(fallback_pose * offset, viewport))
-            })
-            .or_else(|| camera.view_mapping(fallback_pose, viewport))
     }
 }
 

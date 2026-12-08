@@ -45,7 +45,7 @@ impl MeshSkin3d {
         &self.skeleton
     }
 
-    pub(crate) fn joints_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Entity> + 'a {
+    pub fn joints_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Entity> + 'a {
         self.skeleton
             .joints()
             .iter()
@@ -53,6 +53,7 @@ impl MeshSkin3d {
             .filter_map(move |(joint, entity)| (joint.name == name).then_some(entity))
     }
 
+    /// Writes the completed joint palette in mesh space, or clears it if a joint is missing.
     pub(crate) fn write_palette(
         &self,
         world: &World,

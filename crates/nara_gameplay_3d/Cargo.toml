@@ -1,0 +1,24 @@
+[package]
+name = "nara_gameplay_3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nara_app.workspace = true
+nara_asset = { workspace = true, features = ["runtime", "cooked"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_render_core = { workspace = true, features = ["runtime"] }
+nara_render_data = { workspace = true, features = ["runtime"] }
+nara_render_3d.workspace = true
+nara_scene = { workspace = true, features = ["runtime"] }
+nara_window = { workspace = true, features = ["runtime"] }
+nara_input = { workspace = true, optional = true }
+nara_physics3d = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+interaction = ["dep:nara_input"]
+physics = ["dep:nara_physics3d"]

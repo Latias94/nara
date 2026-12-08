@@ -764,13 +764,13 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
 fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
     use nara::{
         ecs::bevy_ecs::system::SystemState,
+        gameplay3d::picking::RayPickQuery3d,
         render_core::{
             Extent2d, ExtractedView, ExtractedViews, PostProcessMode, PresentedRay3d,
             RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, ViewportRect,
             build_image_render_frame_packet,
         },
         render_wgpu::RenderInput,
-        render3d::picking::RayPickQuery3d,
     };
 
     let (mut app, entity, authored) = cooked_lod_fixture();
@@ -877,6 +877,7 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
             model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
         },
         ecs::bevy_ecs::{message::Messages, system::SystemState},
+        gameplay3d::picking::RayPickQuery3d,
         input::{
             ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId,
             InputWindowId,
@@ -888,9 +889,7 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
             runtime_integration::{WorldPointerHits3d, publish_presented_world_frame},
         },
         render_wgpu::{RenderTargetView, WgpuImageOutput, wgpu},
-        render3d::{
-            LodGroup3dHandles, LodLevel3dHandles, geometry::cuboid, picking::RayPickQuery3d,
-        },
+        render3d::{LodGroup3dHandles, LodLevel3dHandles, geometry::cuboid},
         ui::{UiActionEvent, UiDocument, parse_blueprint},
     };
 
