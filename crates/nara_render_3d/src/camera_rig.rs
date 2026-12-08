@@ -3,14 +3,19 @@
 mod fly;
 mod input;
 mod orbit;
+mod shake;
 mod spring_arm;
+mod virtual_camera;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
-pub use nara_render_data::{OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
+pub use nara_render_data::{CameraShake3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
 pub use orbit::OrbitCameraState3d;
+pub use shake::CameraShake3dState;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
+pub(crate) use virtual_camera::advance_brains;
+pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -18,13 +23,14 @@ use nara_app::{
     App, CoreStage, FixedUpdateSet, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, VirtualTime,
 };
-use nara_core::{Quat, Vec3};
+use nara_core::{Mat4, Quat, Vec3};
 use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
     Res, SystemParam, With, Without,
     bevy_ecs::{self, query::QueryData, schedule::common_conditions::any_match_filter},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
+use nara_render_core::{ViewMapping3d, ViewportRect};
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
 };
@@ -41,7 +47,8 @@ use crate::{Camera3d, RENDER_3D_PLUGIN_ID};
 /// Follow targets should be written before the corresponding scene spatial propagation.
 /// Stock fly and orbit controls see only the selected seat's unconsumed input in the target window.
 /// Image targets never read stock controls. Disable stock input on inactive rigs that share a
-/// window and seat.
+/// window and seat. A [`CameraBrain3d`] can blend virtual shots over the rig's pose, and
+/// [`CameraShake3d`] offsets the final extracted view in camera-local space.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CameraRig3dPlugin;
 
@@ -61,9 +68,15 @@ impl Plugin for CameraRig3dPlugin {
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
+        shake::install(app)?;
+        crate::camera::install_brains(app)?;
         app.add_systems(
             CoreStage::Extract,
-            (maintain_rig_state, advance_rigs)
+            (
+                maintain_rig_state,
+                shake::maintain_shake_state,
+                advance_rigs,
+            )
                 .chain()
                 .before(propagate_spatial_3d),
         )?
@@ -76,6 +89,67 @@ impl Plugin for CameraRig3dPlugin {
                 .run_if(any_match_filter::<HasRig>),
         )?;
         Ok(())
+    }
+}
+
+/// The brain supplies the unshaken presentation pose. Shake is sampled once for the view.
+#[derive(SystemParam)]
+pub(crate) struct CameraEffects3d<'w, 's> {
+    time: Res<'w, VirtualTime>,
+    brains: Query<'w, 's, &'static CameraBrain3d>,
+    shakes: Query<'w, 's, (&'static CameraShake3d, &'static mut CameraShake3dState)>,
+}
+
+pub(crate) struct CameraPresentation3d {
+    shot: virtual_camera::CameraShot3d,
+    fallback: virtual_camera::CameraShot3d,
+    offset: Option<Mat4>,
+}
+
+impl CameraEffects3d<'_, '_> {
+    pub(crate) fn sample(
+        &mut self,
+        entity: Entity,
+        camera: &Camera3d,
+        global: &GlobalTransform3d,
+    ) -> CameraPresentation3d {
+        let fallback = virtual_camera::CameraShot3d::new(global.affine(), camera.projection);
+        let shot = self
+            .brains
+            .get(entity)
+            .ok()
+            .and_then(CameraBrain3d::current_shot)
+            .unwrap_or(fallback);
+        let offset = self
+            .shakes
+            .get_mut(entity)
+            .ok()
+            .and_then(|(settings, mut state)| state.advance(settings, &self.time));
+        CameraPresentation3d {
+            shot,
+            fallback,
+            offset,
+        }
+    }
+}
+
+impl CameraPresentation3d {
+    pub(crate) fn mapping(
+        self,
+        camera: &Camera3d,
+        viewport: ViewportRect,
+    ) -> Option<ViewMapping3d> {
+        let pose: Mat4 = self.shot.pose.into();
+        let shot_camera = camera.with_projection(self.shot.projection);
+        let fallback_pose: Mat4 = self.fallback.pose.into();
+        self.offset
+            .and_then(|offset| shot_camera.view_mapping(pose * offset, viewport))
+            .or_else(|| shot_camera.view_mapping(pose, viewport))
+            .or_else(|| {
+                self.offset
+                    .and_then(|offset| camera.view_mapping(fallback_pose * offset, viewport))
+            })
+            .or_else(|| camera.view_mapping(fallback_pose, viewport))
     }
 }
 

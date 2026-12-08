@@ -131,6 +131,12 @@ pub struct CameraRig2d {
     pub smooth_time: f32,
     pub pixel_snap: Option<f32>,
     pub look_ahead: Vec2,
+    /// Seconds for the look-ahead velocity to approach a new sample exponentially.
+    #[schema(range(min_inclusive = 0.0))]
+    pub look_ahead_smooth_time: f32,
+    /// Per-axis speed needed to begin leading. Leading stops below half this speed.
+    #[schema(range(min_inclusive = 0.0))]
+    pub look_ahead_speed_threshold: f32,
 }
 
 impl CameraRig2d {
@@ -177,6 +183,57 @@ impl CameraRig2d {
     }
 }
 
+/// Frames a group using the rig's follow smoothing for both the center and the zoom.
+#[derive(Debug, Clone, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.CameraFraming2d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial,
+    validate = Self::validate_schema
+)]
+#[require(CameraRig2d)]
+pub struct CameraFraming2d {
+    /// Target origins in the same scene instance.
+    pub targets: Vec<EntityUuid>,
+    /// Padding on each side of the group in unzoomed camera-space units.
+    pub margin: Vec2,
+    #[schema(range(min_exclusive = 0.0))]
+    pub min_zoom: f32,
+    #[schema(range(min_exclusive = 0.0))]
+    pub max_zoom: f32,
+}
+
+impl Default for CameraFraming2d {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            margin: Vec2::splat(16.0),
+            min_zoom: 0.25,
+            max_zoom: 4.0,
+        }
+    }
+}
+
+impl CameraFraming2d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.margin.is_finite() || self.margin.min_element() < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "margin",
+                "finite nonnegative padding on both axes",
+            ));
+        }
+        if self.max_zoom < self.min_zoom {
+            return Err(ComponentCodecError::invalid_field(
+                "max_zoom",
+                "a zoom at least as large as min_zoom",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Authored settings for seeded view shake. The renderer tracks and decays live trauma.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(
@@ -192,6 +249,9 @@ pub struct CameraShake2d {
     pub decay: f32,
     pub max_translation: Vec2,
     pub max_rotation: f32,
+    /// Multiplies the stock axis frequencies. Zero holds the noise at a fixed phase.
+    #[schema(range(min_inclusive = 0.0))]
+    pub frequency: f32,
     pub seed: u32,
 }
 
@@ -202,6 +262,7 @@ impl Default for CameraShake2d {
             decay: 1.5,
             max_translation: Vec2::splat(6.0),
             max_rotation: 0.03,
+            frequency: 1.0,
             seed: 0,
         }
     }

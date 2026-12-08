@@ -9,7 +9,8 @@ use nara_ecs::{
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewMapping2d, WorldCanvas,
+    ExtractedView, RenderImageTargets, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
+    WorldCanvas,
     runtime_integration::{RenderExtractSet, ViewEntityTransform2d},
     view::{AdditionalViews, resolve_viewport},
 };
@@ -19,7 +20,11 @@ use nara_scene::spatial::{
 };
 use nara_window::{PrimaryWindowId, Window};
 
-use super::{Camera2d, CameraIdentity, CameraRigExtraction};
+use super::{
+    Camera2d, CameraBrain2d, CameraIdentity,
+    rig::{self, CameraRigExtraction},
+    virtual_camera::{self, CameraShot2d, VirtualCameras2d},
+};
 
 pub const CAMERA_2D_PLUGIN_ID: PluginId = PluginId::new("nara.camera-2d");
 
@@ -42,7 +47,7 @@ impl Plugin for Camera2dPlugin {
                 message: error.to_string(),
             }
         })?;
-        super::register_rig_requirements(app)?;
+        rig::register_rig_requirements(app)?;
         app.insert_resource(ViewEntityTransform2d(super::parallax::entity_transform))?;
         app.init_resource::<AdditionalViews>()?
             .init_resource::<CameraLayers2d>()?
@@ -50,7 +55,7 @@ impl Plugin for Camera2dPlugin {
                 CoreStage::Extract,
                 (
                     propagate_spatial.before(RenderExtractSet::AdditionalViews),
-                    (super::ensure_rig_state, extract_views)
+                    (rig::ensure_rig_state, extract_views)
                         .chain()
                         .in_set(RenderExtractSet::AdditionalViews)
                         .after(RenderExtractSet::Camera3d),
@@ -67,6 +72,17 @@ impl Plugin for Camera2dPlugin {
             }
         })
     }
+}
+
+pub(super) fn install_brains(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        CoreStage::Extract,
+        virtual_camera::queue_timeline_cuts
+            .in_set(RenderExtractSet::AdditionalViews)
+            .after(RenderExtractSet::Camera3d)
+            .before(extract_views),
+    )?;
+    Ok(())
 }
 
 #[derive(Default, Resource)]
@@ -115,6 +131,7 @@ type CameraQuery = (
     Option<&'static InheritedVisibility>,
     Option<&'static RenderLayers>,
     &'static mut CameraIdentity,
+    Option<&'static mut CameraBrain2d>,
 );
 
 #[derive(SystemParam)]
@@ -128,6 +145,7 @@ struct CameraExtraction<'w, 's> {
     windows: Query<'w, 's, &'static Window>,
     canvas: Option<Res<'w, WorldCanvas>>,
     rigs: CameraRigExtraction<'w, 's>,
+    virtual_cameras: VirtualCameras2d<'w, 's>,
     cameras: Query<'w, 's, CameraQuery>,
 }
 
@@ -136,7 +154,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let primary_window = scene.primary_window.as_deref().map(|resource| resource.0);
     scene.layer_scratch.clear();
     let captured = scene.views.capture(ViewDimension::TwoD, |views| {
-        for (entity, camera, global, visibility, layers, identity) in &mut scene.cameras {
+        for (entity, camera, global, visibility, layers, identity, brain) in &mut scene.cameras {
             let shake = scene.rigs.advance_shake(entity, &scene.virtual_time);
             if !camera.enabled
                 || !scene.rigs.is_active(entity)
@@ -152,38 +170,67 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 scene.windows.iter(),
                 canvas,
                 scene.image_targets.as_deref(),
-            ) else {
+            )
+            .and_then(|rect| match (camera.viewport, camera.normalized_viewport) {
+                (None, Some(normalized)) => normalized.resolve(rect.extent()),
+                _ => Some(rect),
+            }) else {
                 continue;
             };
             let base = global.matrix();
             validate_camera_transform(entity, base)?;
             let invalid_projection = || CameraExtractionError::InvalidProjection { entity };
-            let half_view = camera.half_view(viewport).ok_or_else(invalid_projection)?;
+            let authored = CameraShot2d::new(global.affine(), camera);
+            let authored_half = authored
+                .half_view(viewport)
+                .ok_or_else(invalid_projection)?;
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
-            let pose = scene.rigs.pose(
-                entity,
-                id,
-                global.affine(),
-                half_view,
-                shake,
-                scene.virtual_time.delta_seconds(),
-            );
-            let mapping = ViewMapping2d::from_orthographic_half_extents(pose.into(), half_view)
-                .or_else(|| ViewMapping2d::from_orthographic_half_extents(base, half_view))
+            let fallback = scene
+                .rigs
+                .track(entity, id, authored, viewport, &scene.virtual_time)
                 .ok_or_else(invalid_projection)?;
+            let shot = if let Some(mut brain) = brain
+                && scene.rigs.enabled.is_some()
+            {
+                brain.advance(
+                    &scene.virtual_cameras,
+                    fallback,
+                    scene.virtual_time.delta.as_secs_f64(),
+                )
+            } else {
+                fallback
+            };
+            let mapping =
+                shot.half_view(viewport)
+                    .and_then(|half_view| {
+                        let pose = scene.rigs.display_pose(entity, shot.pose, half_view, shake);
+                        ViewMapping2d::from_orthographic_half_extents(pose.into(), half_view)
+                            .or_else(|| {
+                                ViewMapping2d::from_orthographic_half_extents(
+                                    shot.pose.into(),
+                                    half_view,
+                                )
+                            })
+                    })
+                    .or_else(|| ViewMapping2d::from_orthographic_half_extents(base, authored_half))
+                    .ok_or_else(invalid_projection)?;
             scene
                 .layer_scratch
                 .insert(id, layers.copied().unwrap_or_default());
-            views.push(ExtractedView::from_camera(
+            views.push(ExtractedView {
                 id,
-                entity,
-                camera.target,
+                camera_entity: entity,
+                target: camera.target,
                 viewport,
-                mapping,
-                camera.order,
-                camera.clear_color,
-            ));
+                mapping: mapping.into(),
+                order: camera.order,
+                load: match camera.clear_color {
+                    Some(color) if camera.viewport_clear => ViewLoadOp::ClearViewport(color),
+                    Some(color) => ViewLoadOp::Clear(color),
+                    None => ViewLoadOp::Load,
+                },
+            });
         }
         Ok::<_, CameraExtractionError>(())
     });

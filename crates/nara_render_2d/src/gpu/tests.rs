@@ -971,3 +971,91 @@ fn rtt_picking_is_revoked_by_the_device_loss_callback_before_cache_clear() {
     assert!(renderer.context().is_lost());
     assert!(pick().is_none());
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn split_screen_viewport_clear_renders_unlit_and_lit_hdr_without_overwriting_other_views() {
+    use nara_render_core::NormalizedViewport;
+
+    for use_lighting in [false, true] {
+        let extent = Extent2d::new(32, 16).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin,
+            SpatialPlugin,
+            RenderPlugin::default(),
+            Camera2dPlugin,
+            ImagePreparePlugin,
+            SpriteRenderPlugin,
+        ))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<RenderImageTargets>().insert(image);
+        if use_lighting {
+            world.insert_resource(LightingDefaults2d(Lighting2d {
+                ambient: Color::WHITE,
+            }));
+        }
+        let target = RenderTarget::Image(image.image());
+        // First view clears only the left half to red via ClearViewport (must initialize
+        // transient HDR / offscreen attachments cleanly without MissingProducer).
+        world.spawn((
+            Camera2d::default()
+                .with_target(target)
+                .with_normalized_viewport(NormalizedViewport::new(0.0, 0.0, 0.5, 1.0).unwrap())
+                .with_clear_color(Color::rgb(1.0, 0.0, 0.0))
+                .with_viewport_clear(true)
+                .with_order(0),
+            Transform2d::default(),
+        ));
+        // Second view clears only the right half to blue via ClearViewport (must preserve red left).
+        world.spawn((
+            Camera2d::default()
+                .with_target(target)
+                .with_normalized_viewport(NormalizedViewport::new(0.5, 0.0, 0.5, 1.0).unwrap())
+                .with_clear_color(Color::rgb(0.0, 0.0, 1.0))
+                .with_viewport_clear(true)
+                .with_order(1),
+            Transform2d::default(),
+        ));
+        if use_lighting {
+            // Spawn a small white sprite at origin (center of each viewport) so the lighting pass runs.
+            world.spawn((
+                Sprite::from_color(Vec2::new(20.0, 20.0), Color::rgb(0.0, 1.0, 0.0)),
+                Transform2d::default(),
+            ));
+        }
+
+        let mut runtime = RuntimeInstance::start(app).unwrap();
+        let mut renderer = Renderer::new(
+            GpuContext::request(
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+                ),
+                None,
+            )
+            .unwrap(),
+        );
+        SpriteTilePass::register(renderer.passes_mut()).unwrap();
+
+        let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);
+        let (warm, work) = frame_pixels(&mut runtime, &mut renderer, image, 2);
+        assert_eq!(warm, pixels);
+        assert_eq!(work.created_texture_calls, 0);
+
+        // Corners away from the center sprite must retain exact left-red / right-blue viewport clears.
+        let left_corner = pixels[2 * 32 + 2];
+        let right_corner = pixels[2 * 32 + 29];
+        assert!(
+            left_corner[0] > 200 && left_corner[2] < 20,
+            "use_lighting={use_lighting}: expected red left viewport clear, got {left_corner:?}"
+        );
+        assert!(
+            right_corner[2] > 200 && right_corner[0] < 20,
+            "use_lighting={use_lighting}: expected blue right viewport clear, got {right_corner:?}"
+        );
+        runtime.finish().unwrap();
+    }
+}

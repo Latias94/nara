@@ -276,3 +276,130 @@ fn views(app: &App) -> &[ExtractedView] {
         .views(ViewDimension::ThreeD)
         .unwrap()
 }
+
+#[test]
+fn normalized_layouts_track_window_resize_and_keep_x4_clears_local() {
+    let mut app = fixture();
+    app.insert_resource(PrimaryWindowId(WindowId::PRIMARY))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let window = world
+        .spawn(Window::new("Split", WindowResolution::new(640, 480)))
+        .id();
+    let layouts = [
+        NormalizedViewport::horizontal_split(0, 2).unwrap(),
+        NormalizedViewport::horizontal_split(1, 2).unwrap(),
+        NormalizedViewport::vertical_split(0, 2).unwrap(),
+        NormalizedViewport::vertical_split(1, 2).unwrap(),
+        NormalizedViewport::quadrant(0).unwrap(),
+        NormalizedViewport::quadrant(1).unwrap(),
+        NormalizedViewport::quadrant(2).unwrap(),
+        NormalizedViewport::quadrant(3).unwrap(),
+        NormalizedViewport::new(0.75, 0.0, 0.25, 0.25).unwrap(),
+    ];
+    let cameras = layouts.map(|layout| {
+        world
+            .spawn(Camera3d {
+                msaa: MsaaSamples::X4,
+                ..Camera3d::default()
+                    .with_normalized_viewport(layout)
+                    .with_clear_color(Color::WHITE)
+                    .with_viewport_clear(true)
+            })
+            .id()
+    });
+    let view = |app: &App, entity| {
+        *views(app)
+            .iter()
+            .find(|view| view.camera_entity == entity)
+            .unwrap()
+    };
+    app.update().unwrap();
+    assert_eq!(
+        Some(view(&app, cameras[8]).viewport),
+        ViewportRect::new(480, 0, 160, 120)
+    );
+    let ids = cameras.map(|entity| view(&app, entity).id);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .resolution = WindowResolution::new(801, 603);
+    app.update().unwrap();
+    let rectangles = [
+        (0, 0, 401, 603),
+        (401, 0, 400, 603),
+        (0, 0, 801, 302),
+        (0, 302, 801, 301),
+        (0, 0, 401, 302),
+        (401, 0, 400, 302),
+        (0, 302, 401, 301),
+        (401, 302, 400, 301),
+        (601, 0, 200, 151),
+    ];
+    for ((entity, id), (x, y, width, height)) in cameras.into_iter().zip(ids).zip(rectangles) {
+        let captured = view(&app, entity);
+        assert_eq!(captured.id, id);
+        assert_eq!(
+            Some(captured.viewport),
+            ViewportRect::new(x, y, width, height)
+        );
+        assert_eq!(captured.load, ViewLoadOp::ClearViewport(Color::WHITE));
+    }
+    let manual = ViewportRect::new(10, 5, 80, 60).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera3d>(cameras[0])
+        .unwrap()
+        .viewport = Some(manual);
+    app.insert_resource(WorldCanvas::new(320, 180).unwrap())
+        .unwrap();
+    app.update().unwrap();
+    assert_eq!(view(&app, cameras[0]).viewport, manual);
+    assert_eq!(
+        Some(view(&app, cameras[8]).viewport),
+        ViewportRect::new(240, 0, 80, 45)
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .resolution = WindowResolution::new(1920, 1080);
+    app.update().unwrap();
+    assert_eq!(
+        Some(view(&app, cameras[8]).viewport),
+        ViewportRect::new(240, 0, 80, 45)
+    );
+}
+
+#[test]
+fn normalized_image_viewport_waits_for_and_tracks_registered_extent() {
+    let mut app = fixture();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    app.world_mut().unwrap().spawn(
+        Camera3d::default()
+            .with_target(RenderTarget::Image(image))
+            .with_normalized_viewport(NormalizedViewport::quadrant(3).unwrap())
+            .with_viewport_clear(true),
+    );
+    app.update().unwrap();
+    assert!(views(&app).is_empty());
+    let mut targets = RenderImageTargets::default();
+    targets.insert(RenderImagePacket::new(image, Extent2d::new(101, 81).unwrap()).unwrap());
+    app.insert_resource(targets).unwrap();
+    app.update().unwrap();
+    assert_eq!(
+        Some(views(&app)[0].viewport),
+        ViewportRect::new(51, 41, 50, 40)
+    );
+    assert_eq!(views(&app)[0].load, ViewLoadOp::Load);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RenderImageTargets>()
+        .insert(RenderImagePacket::new(image, Extent2d::new(64, 48).unwrap()).unwrap());
+    app.update().unwrap();
+    assert_eq!(
+        Some(views(&app)[0].viewport),
+        ViewportRect::new(32, 24, 32, 24)
+    );
+}
