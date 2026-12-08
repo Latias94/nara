@@ -126,17 +126,14 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     let pixel = input.position.xy;
     let texel = viewport_texel(vec2i(pixel));
     let depth = textureLoad(opaque_depth, texel, 0);
-    // A resolved MSAA foreground sample can cover just part of the water pixel.
-    if depth > input.position.z + 0.000001 {
-        discard;
-    }
+    let behind_water = depth > 0.0 && depth <= input.position.z + 0.000001;
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let v = to_eye(surface.view, input.world);
     let facing = select(-1.0, 1.0, dot(up, v) >= 0.0);
     let n = wave_normal(input.xz, up) * facing;
     var column = 1000.0;
     var path = 1000.0;
-    if depth > 0.0 {
+    if behind_water {
         let behind = unproject(vec2f(texel) + 0.5, depth);
         let water_to_bottom = behind - input.world;
         column = max(dot(water_to_bottom, -up * facing), 0.0);
@@ -149,8 +146,8 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     let uv = pixel * surface.attachment.zw;
     let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
         surface.scene_bounds.xy, surface.scene_bounds.zw);
-    var refracted = textureLoad(opaque_color, texel, 0).rgb;
-    if surface.optical.x > 0.0 && shallow_fade > 0.0 {
+    var refracted = select(surface.deep.rgb, textureLoad(opaque_color, texel, 0).rgb, behind_water);
+    if behind_water && surface.optical.x > 0.0 && shallow_fade > 0.0 {
         let candidate = scene_sample(refracted_uv, input.world, n);
         refracted = mix(refracted, candidate.rgb, candidate.a);
     }
@@ -160,8 +157,12 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     let transmitted = refracted * extinction + depth_tint * (vec3f(1.0) - extinction);
     let reflected_ray = reflect(-v, n);
     var reflection = sky_radiance(surface.view, reflected_ray);
-    if surface.optical.w > 0.0 {
-        let reflection_uv = clamp(view_uv(pixel) + offset * 0.25, vec2f(0.0), vec2f(1.0));
+    if surface.optical.w != 0.0 {
+        var base_uv = view_uv(pixel);
+        if surface.optical.w < 0.0 {
+            base_uv.x = 1.0 - base_uv.x;
+        }
+        let reflection_uv = clamp(base_uv + offset * 0.25, vec2f(0.0), vec2f(1.0));
         let planar = textureSampleLevel(planar_reflection, reflection_sampler, reflection_uv, 0.0);
         reflection = planar.rgb + reflection * (1.0 - planar.a);
     }
@@ -169,7 +170,7 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
     let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.sun_direction.xyz) * surface.view.sun_radiance.rgb;
     var color = mix(transmitted, reflection, reflectance) + highlight;
-    if surface.foam.w > 0.0 && depth > 0.0 {
+    if surface.foam.w > 0.0 && behind_water {
         let foam = 1.0 - smoothstep(0.0, surface.foam.w, column);
         let flecks = 0.85 + 0.15 * sin(dot(input.xz, vec2f(13.1, 7.7)) + surface.phase.x);
         color = mix(color, surface.foam.rgb, foam * flecks);

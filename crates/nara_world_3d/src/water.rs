@@ -44,6 +44,9 @@ pub struct Water3d {
     /// A mirrored camera's submitted output, published via [`WaterPlanarReflections`].
     /// Use a dedicated target that fills its texture with the reflected view.
     pub planar_reflection: Option<Handle<RenderImage2d>>,
+    /// Mirrors the reflection UV horizontally (`1 - u`), matching standard right-handed
+    /// mirrored reflection cameras. Set `false` if the reflection target is pre-flipped.
+    pub planar_reflection_flip_x: bool,
     pub render_layers: RenderLayers,
 }
 
@@ -64,6 +67,7 @@ impl Default for Water3d {
             fresnel_f0: 0.02,
             roughness: 0.16,
             planar_reflection: None,
+            planar_reflection_flip_x: true,
             render_layers: RenderLayers::DEFAULT,
         }
     }
@@ -314,6 +318,18 @@ impl RenderFeature3d for WaterFeature3d {
             let phase = f64::from(finite(water.wave_speed, 1.0)) * self.elapsed;
             let phase = [1.0, 1.37, 1.79, 0.0]
                 .map(|octave| (phase * octave).rem_euclid(std::f64::consts::TAU) as f32);
+            let max_freq = (1.0e5 / water.size.max_element().max(1.0)).min(1024.0);
+            let wave_amplitude = finite(water.wave_amplitude, 0.1).clamp(0.0, 1024.0);
+            let wave_frequency = finite(water.wave_frequency, 1.2).clamp(0.0, max_freq);
+            let reflection_mode = if reflection.is_some() {
+                if water.planar_reflection_flip_x {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             let uniform = WaterUniform {
                 view: view_uniform,
                 inv_view_proj: view.inv_view_proj.to_cols_array_2d(),
@@ -329,14 +345,9 @@ impl RenderFeature3d for WaterFeature3d {
                     water.size.x,
                     water.size.y,
                     resolution as f32,
-                    finite(water.wave_amplitude, 0.1).max(0.0),
+                    wave_amplitude,
                 ],
-                phase: [
-                    phase[0],
-                    phase[1],
-                    phase[2],
-                    finite(water.wave_frequency, 1.2).max(0.0),
-                ],
+                phase: [phase[0], phase[1], phase[2], wave_frequency],
                 shallow: rgb(water.shallow_color).extend(0.0).to_array(),
                 deep: rgb(water.deep_color).extend(0.0).to_array(),
                 absorption: water
@@ -351,7 +362,7 @@ impl RenderFeature3d for WaterFeature3d {
                     finite(water.refraction_strength, 0.025).clamp(0.0, 1.0),
                     finite(water.fresnel_f0, 0.02).clamp(0.0, 1.0),
                     finite(water.roughness, 0.16).clamp(0.045, 1.0),
-                    f32::from(reflection.is_some()),
+                    reflection_mode,
                 ],
             };
             self.pending

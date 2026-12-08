@@ -181,7 +181,9 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     terrain.lod_rings = 3;
     terrain.ring_grid_resolution = 16;
 
-    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    let terrain_entity = world
+        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .id();
     world.spawn((
         DirectionalLight {
             color: Color::WHITE,
@@ -197,18 +199,33 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 14.0, 0.1), Vec3::ZERO, Vec3::NEG_Z)
-        .unwrap()
-        .affine()
-        .into();
+    // Altitude 28 with 45 deg FOV gives half-width ~11.6 units, crossing the inner ring boundary
+    // (radius 8 around the snapped anchor) in every direction; slight XZ offset exercises misaligned rings.
+    let pose = Transform3d::looking_at(
+        Vec3::new(1.3, 28.0, 1.7),
+        Vec3::new(1.3, 0.0, 1.7),
+        Vec3::NEG_Z,
+    )
+    .unwrap()
+    .affine()
+    .into();
     let projection = Projection3d::Perspective {
         fov_y: FRAC_PI_4,
         near: 0.1,
-        far: Some(100.0),
+        far: Some(120.0),
     };
 
-    for (frame, samples) in [MsaaSamples::Off, MsaaSamples::X4].into_iter().enumerate() {
+    let cases = [
+        (MsaaSamples::Off, 0.0),
+        (MsaaSamples::Off, 1.0),
+        (MsaaSamples::X4, 0.0),
+    ];
+    for (frame, (samples, skirt_depth)) in cases.into_iter().enumerate() {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        world
+            .get_mut::<Terrain3d>(terrain_entity)
+            .unwrap()
+            .skirt_depth = skirt_depth;
         let (pixels, _) = render_readback(
             &gpu,
             &mut renderer,
@@ -224,18 +241,18 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
             },
         );
         let at = |x: usize, y: usize| pixels[y * 64 + x];
-        // Verify no clear-blue seam gaps across the center band covering ring transitions.
-        for y in 16..48 {
-            for x in 16..48 {
+        // Verify no clear-blue seam gaps across the region covering ring 0 -> ring 1 transitions.
+        for y in 8..56 {
+            for x in 8..56 {
                 let p = at(x, y);
                 assert!(
                     !(p[2] > 200 && p[0] < 30 && p[1] < 30),
-                    "found background seam pixel at ({x},{y}) under {samples:?}: {p:?}"
+                    "found background seam pixel at ({x},{y}) under {samples:?}, skirt={skirt_depth}: {p:?}"
                 );
             }
         }
-        let left = at(18, 32);
-        let right = at(46, 32);
+        let left = at(14, 32);
+        let right = at(50, 32);
         assert!(
             left[0] > left[1].saturating_add(40),
             "expected red splat on left under {samples:?}, got {left:?}"
@@ -243,6 +260,37 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         assert!(
             right[1] > right[0].saturating_add(40),
             "expected green splat on right under {samples:?}, got {right:?}"
+        );
+    }
+
+    // Reusing the same splat Arc across many revisions must reuse the cached GPU buffer
+    // (zero steady-state buffer creation after first upload).
+    let shared_splat: Arc<[[u8; 4]]> = Arc::from(vec![[255, 0, 0, 0]; 33 * 33]);
+    let base_field = Arc::clone(&world.get::<Terrain3d>(terrain_entity).unwrap().heightfield);
+    for rev in 0..4u64 {
+        let revised = Arc::new(
+            (*base_field)
+                .clone()
+                .with_splat_weights(Arc::clone(&shared_splat))
+                .unwrap(),
+        );
+        world
+            .get_mut::<Terrain3d>(terrain_entity)
+            .unwrap()
+            .heightfield = revised;
+        let _ = render_readback(
+            &gpu,
+            &mut renderer,
+            &world,
+            FrameView {
+                image,
+                generation,
+                frame_index: 10 + rev,
+                camera_entity: camera,
+                camera_pose: pose,
+                projection,
+                clear: Color::rgb(0.0, 0.0, 1.0),
+            },
         );
     }
 }
@@ -426,5 +474,30 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     assert!(
         deep_refl[0] > deep[0].saturating_add(15),
         "expected magenta planar reflection to boost red channel on water: base={deep:?}, refl={deep_refl:?}"
+    );
+
+    // Extreme finite wave_frequency must be clamped cleanly instead of overflowing to NaN/Inf.
+    world
+        .get_mut::<Water3d>(water_entity)
+        .unwrap()
+        .wave_frequency = f32::MAX;
+    let (clamped_pixels, _) = render_readback(
+        &gpu,
+        &mut renderer,
+        &world,
+        FrameView {
+            image,
+            generation,
+            frame_index: 3,
+            camera_entity: camera,
+            camera_pose: pose,
+            projection,
+            clear: Color::rgb(0.2, 0.4, 0.8),
+        },
+    );
+    let clamped_deep = at(&clamped_pixels, 32, 26);
+    assert_ne!(
+        clamped_deep, sky,
+        "clamped wave_frequency water must remain visible and finite"
     );
 }

@@ -13,7 +13,7 @@ use nara_scene::spatial::Transform3d;
 
 use crate::{
     Heightfield3dAsset,
-    clipmap::{MAX_RINGS, RingIndices, ring_count, ring_resolution, ring_transforms},
+    clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
         SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, buffer_layout, finite,
         immutable_buffer, padded_mat3, rgb, uniform_entry,
@@ -117,6 +117,8 @@ struct Grid {
     total_indices: u32,
 }
 
+type SampleKey = (usize, usize);
+
 struct Samples<T> {
     source: Weak<[T]>,
     buffer: wgpu::Buffer,
@@ -125,8 +127,8 @@ struct Samples<T> {
 struct TerrainGpu {
     pipeline: SurfacePipeline,
     grids: HashMap<u32, Grid>,
-    heights: HashMap<u64, Samples<f32>>,
-    splats: HashMap<u64, Samples<[u8; 4]>>,
+    heights: HashMap<SampleKey, Samples<f32>>,
+    splats: HashMap<SampleKey, Samples<[u8; 4]>>,
     default_splat: wgpu::Buffer,
 }
 
@@ -185,19 +187,14 @@ impl TerrainGpu {
         };
         let heights = resident_samples(
             &mut self.heights,
-            field.id(),
             field.heights(),
             gpu,
             "nara_terrain3d_heights",
         )?;
         let splats = match field.splat_weights() {
-            Some(source) => resident_samples(
-                &mut self.splats,
-                field.generation(),
-                source,
-                gpu,
-                "nara_terrain3d_splats",
-            )?,
+            Some(source) => {
+                resident_samples(&mut self.splats, source, gpu, "nara_terrain3d_splats")?
+            }
             None => &self.default_splat,
         };
         Ok((grid, heights, splats))
@@ -205,27 +202,31 @@ impl TerrainGpu {
 }
 
 fn resident_samples<'a, T: Pod>(
-    cache: &'a mut HashMap<u64, Samples<T>>,
-    key: u64,
+    cache: &'a mut HashMap<SampleKey, Samples<T>>,
     source: &Arc<[T]>,
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     label: &'static str,
 ) -> Result<&'a wgpu::Buffer, WgpuRenderError> {
-    use std::collections::hash_map::Entry;
-
-    let entry = match cache.entry(key) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => entry.insert(Samples {
-            source: Arc::downgrade(source),
-            buffer: immutable_buffer(
-                gpu,
-                label,
-                wgpu::BufferUsages::STORAGE,
-                bytemuck::cast_slice(source),
-            )?,
-        }),
-    };
-    Ok(&entry.buffer)
+    let key = (Arc::as_ptr(source) as *const T as usize, source.len());
+    let weak = Arc::downgrade(source);
+    let reuse = cache
+        .get(&key)
+        .is_some_and(|entry| entry.source.strong_count() > 0 && Weak::ptr_eq(&entry.source, &weak));
+    if !reuse {
+        cache.insert(
+            key,
+            Samples {
+                source: weak,
+                buffer: immutable_buffer(
+                    gpu,
+                    label,
+                    wgpu::BufferUsages::STORAGE,
+                    bytemuck::cast_slice(source),
+                )?,
+            },
+        );
+    }
+    Ok(&cache[&key].buffer)
 }
 
 struct TerrainDraw {
@@ -243,7 +244,7 @@ pub struct TerrainFeature3d {
     gpu: Option<TerrainGpu>,
     pipeline: Option<wgpu::RenderPipeline>,
     bytes: UniformBytes,
-    pending: Vec<(usize, u64)>,
+    pending: Vec<(usize, u64, u32)>,
     draws: Vec<TerrainDraw>,
 }
 
@@ -285,7 +286,7 @@ impl RenderFeature3d for TerrainFeature3d {
             }
             let field = &terrain.heightfield;
             let resolution = ring_resolution(terrain.ring_grid_resolution);
-            let count = ring_count(terrain.lod_rings);
+            let count = effective_ring_count(field, resolution, terrain.lod_rings);
             let slope = terrain
                 .slope_layer
                 .filter(|&layer| layer < 4)
@@ -320,7 +321,7 @@ impl RenderFeature3d for TerrainFeature3d {
                 layers: terrain.layers.map(LayerUniform::from),
             };
             self.pending
-                .push((index, self.bytes.push(&uniform, alignment)));
+                .push((index, self.bytes.push(&uniform, alignment), count as u32));
         }
         if self.pending.is_empty() {
             return Ok(());
@@ -337,7 +338,7 @@ impl RenderFeature3d for TerrainFeature3d {
                 .pipeline
                 .pipeline(gpu.device(), "nara_terrain3d", view.into()),
         );
-        for &(index, offset) in &self.pending {
+        for &(index, offset, rings) in &self.pending {
             let terrain = &self.extraction.surfaces[index].component;
             let (grid, heights, splats) = state.buffers(
                 gpu,
@@ -373,7 +374,7 @@ impl RenderFeature3d for TerrainFeature3d {
                 index,
                 total_indices,
                 center_indices,
-                rings: ring_count(terrain.lod_rings) as u32,
+                rings,
             });
         }
         Ok(())

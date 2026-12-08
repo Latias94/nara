@@ -14,7 +14,7 @@ struct Terrain {
     grid: vec4u, // Source columns/rows, ring resolution, ring count.
     terrain: vec4f, // XZ extent, height scale, skirt depth.
     slope: vec4f, // Cliff layer, slope start/end, has splat grid.
-    rings: array<vec4f, 6>, // Snapped source-grid center and XZ step per ring.
+    rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     layers: array<Layer, 4>,
 }
 
