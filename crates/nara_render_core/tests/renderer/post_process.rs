@@ -1,4 +1,6 @@
-use crate::gpu::{Bloom2d, RenderViewPass, ScreenFade2d, Vignette2d, premultiplied_clear_color};
+use nara_render_core::gpu::{
+    Bloom2d, RenderViewPass, ScreenFade2d, Vignette2d, premultiplied_clear_color,
+};
 
 use super::*;
 
@@ -313,87 +315,8 @@ fn vignette_bounds_hdr_before_attenuating_it() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
-    let context = gpu().context().clone();
-    let sample_extent = Extent2d::new(1, 1).unwrap();
-    for (width, height, frames) in [(3840, 2160, 2), (5120, 2880, 1)] {
-        let extent = Extent2d::new(width, height).unwrap();
-        let packet = window_packet(extent, None, Color::rgb(0.5, 0.0, 0.0));
-        let image =
-            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-        let mut world = World::new();
-        world.insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
-                threshold: 0.25,
-                intensity: 1.0,
-                radius: 8.0,
-            }),
-            ..Default::default()
-        });
-        let input = RenderInput::capture(&world, packet.with_image_target(image).unwrap());
-        let mut renderer = Renderer::new(context.clone());
-
-        for expected_creates in [4, 0] {
-            let mut intermediate_leases = Vec::new();
-            let mut outputs = Vec::new();
-            for frame in 0..frames {
-                let (output, report) = renderer.render_to_image(&world, &input).unwrap();
-                assert_eq!(
-                    report.work.created_texture_calls, expected_creates,
-                    "{width}x{height} frame {frame}"
-                );
-                if frame + 1 < frames {
-                    wait(context.device(), Some(report.submission));
-                    renderer.poll_gpu().unwrap();
-                    // Keep the first working set leased even if its producer finishes before
-                    // the next render polls WGPU.
-                    let mut work = WgpuNativeWorkStats::default();
-                    let plan = renderer
-                        .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT)
-                        .unwrap();
-                    intermediate_leases.extend(plan.frame.graph.slot_descriptors().iter().map(
-                        |&descriptor| {
-                            renderer
-                                .resources
-                                .textures
-                                .acquire(&context, descriptor, &mut work)
-                                .unwrap()
-                        },
-                    ));
-                    assert_eq!(work.created_texture_calls, 0);
-                }
-                outputs.push(output);
-            }
-            for held in outputs.windows(2) {
-                assert_ne!(held[0].native_texture(), held[1].native_texture());
-            }
-            for output in outputs {
-                let (readback, sampled) = copy_to_readback(
-                    context.device(),
-                    context.queue(),
-                    output.native_texture().unwrap(),
-                    sample_extent,
-                );
-                context.queue().on_submitted_work_done(move || drop(output));
-                let pixel = read_pixels(context.device(), readback, sampled, sample_extent)[0];
-                assert!(pixel[0].abs_diff(225) <= 1 && pixel[1..] == [0, 0, 255]);
-            }
-            drop(intermediate_leases);
-            wait(context.device(), None);
-            renderer.poll_gpu().unwrap();
-            assert_eq!(
-                renderer.texture_cache_stats().idle,
-                frames * 4,
-                "{width}x{height}"
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
 fn post_process_preserves_canvas_and_leased_image_targets() {
-    const MAX_ACTIVE_TEXTURES: usize = crate::gpu::TextureCache::MAX_ACTIVE;
+    const MAX_ACTIVE_TEXTURES: usize = nara_render_core::gpu::TextureCache::MAX_ACTIVE;
 
     let mut renderer = gpu();
     let context = renderer.context().clone();

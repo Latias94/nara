@@ -1,4 +1,4 @@
-use super::*;
+use nara_render_core::graph::*;
 
 fn pass_order<D, N>(compiled: &CompiledRenderGraph<D, N>) -> Vec<PassId> {
     compiled.passes().iter().map(|pass| pass.id).collect()
@@ -100,7 +100,8 @@ fn shares_slots_by_descriptor_after_last_use() {
 #[test]
 fn rejects_undeclared_reads_and_writes() {
     let pass = PassId("pass");
-    let missing = [ResourceId(0, "missing")];
+    let mut other = RenderGraph::<()>::new();
+    let missing = [other.import("missing")];
     for (reads, writes) in [(&missing[..], &[][..]), (&[][..], &missing[..])] {
         let mut graph = RenderGraph::<()>::new();
         graph.add_pass(pass, (), reads, writes, &[]);
@@ -118,7 +119,9 @@ fn rejects_undeclared_reads_and_writes() {
 #[test]
 fn rejects_an_undeclared_explicit_dependency() {
     let pass = PassId("pass");
-    let after = PassIndex(1);
+    let mut other = RenderGraph::<()>::new();
+    other.add_pass(PassId("other0"), (), &[], &[], &[]);
+    let after = other.add_pass(PassId("other1"), (), &[], &[], &[]);
     let mut graph = RenderGraph::<()>::new();
     graph.add_pass(pass, (), &[], &[], &[after]);
 

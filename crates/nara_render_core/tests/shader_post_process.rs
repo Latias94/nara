@@ -1,6 +1,8 @@
-use crate::material::MaterialParameterKind;
+#![cfg(feature = "material")]
 
-use super::*;
+use nara_render_core::material::MaterialParameterKind;
+
+use nara_render_core::shader::*;
 
 const BINDINGS: &str = r"
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -153,7 +155,7 @@ fn rejects_unused_or_illegal_resource_declarations_and_vertex_access() {
 #[cfg(feature = "shader-wesl")]
 #[test]
 fn lowered_abi_diagnostics_point_to_the_authored_declaration() {
-    use crate::shader::{WeslSource, compile_post_process_wesl};
+    use nara_render_core::shader::{WeslSource, compile_post_process_wesl};
 
     let valid = format!("{BINDINGS}{FRAGMENT}");
     let source = format!("{valid}\n@group(1) @binding(8) var unused_texture: texture_2d<f32>;");
@@ -195,7 +197,7 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
         )
         .unwrap();
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, crate::RenderPlugin::default()))
+    app.add_plugins((AssetPlugin, nara_render_core::RenderPlugin::default()))
         .unwrap();
     app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
         RuntimeAssetMode::Cooked,
@@ -218,7 +220,8 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
         if matches!(source.downcast_ref::<PostProcessShaderError>(), Some(PostProcessShaderError::Abi(_)))));
 
     let mut app = App::new();
-    app.add_plugin(crate::RenderPlugin::default()).unwrap();
+    app.add_plugin(nara_render_core::RenderPlugin::default())
+        .unwrap();
     app.add_plugin(AssetPlugin).unwrap();
     let runtime = RuntimeInstance::start(app).unwrap();
     assert!(

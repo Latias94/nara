@@ -609,6 +609,7 @@ impl Device {
                     name,
                     layout,
                     supports_rumble: haptics.is_some(),
+                    hardware_deadzones: [0.0; 4],
                 },
                 input: InputState::default(),
             },
@@ -868,6 +869,7 @@ mod tests {
                 name: "Controller".into(),
                 layout: crate::GamepadLayout::Generic,
                 supports_rumble: false,
+                hardware_deadzones: [0.0; 4],
             },
             input: InputState::default(),
         }

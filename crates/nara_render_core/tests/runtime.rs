@@ -1,13 +1,17 @@
+#![cfg(feature = "runtime")]
+
 use std::convert::Infallible;
 
-use nara_app::RuntimeInstance;
-use nara_core::{Mat3, Mat4};
-use nara_window::{Window, WindowId};
+use nara_app::{App, RealTime, RuntimeInstance};
+use nara_core::{Color, Mat3, Mat4};
+use nara_ecs::Entity;
+use nara_window::{PrimaryWindowId, Window, WindowId};
 
-use super::*;
-use crate::{
-    MAX_VIEWS_PER_TARGET, RenderFramePacketError, RenderImage2d, RenderImagePacket, RenderTarget,
-    RenderViewId, ViewMapping2d, ViewMapping3d, ViewportRect, build_render_frame_packet,
+use nara_render_core::{
+    ClearColor, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, RenderFramePacketError,
+    RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget, RenderViewId,
+    ViewDimension, ViewLoadOp, ViewMapping2d, ViewMapping3d, ViewportRect, WorldCanvas,
+    build_render_frame_packet, plugin, view::AdditionalViews,
 };
 
 #[test]

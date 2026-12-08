@@ -367,6 +367,3 @@ fn parameter_layout(
         .collect::<Result<_, _>>()?;
     MaterialParameterLayout::new(fields, size).map_err(|error| error.to_string())
 }
-
-#[cfg(test)]
-mod tests;

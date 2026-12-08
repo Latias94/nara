@@ -1,3 +1,5 @@
+#![cfg(all(feature = "wgpu", feature = "runtime", not(target_family = "wasm")))]
+
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -11,14 +13,25 @@ use nara_core::Mat3;
 use nara_ecs::Entity;
 use nara_window::{Window, WindowResolution};
 
-use crate::{
+use nara_render_core::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
     ViewLoadOp, ViewMapping2d, ViewportRect, WorldCanvas,
     build_render_frame_packet_with_world_canvas, graph::PassId,
 };
 
-use super::*;
-use crate::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
+use nara_core::Color;
+use nara_ecs::World;
+use nara_render_core::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
+use nara_render_core::{
+    Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension,
+    gpu::{
+        GpuContext, PooledTextureDescriptor, PostProcess2d, RenderInput, RenderPassContext,
+        RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats,
+        WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+        post_process::{BloomMode, HdrSettings, ToneMapping},
+    },
+};
+use std::sync::Arc;
 
 const EDITOR_PASS: PassId = PassId("test.editor");
 
@@ -44,9 +57,10 @@ fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() 
     let window = window_packet(extent, None, Color::BLACK);
     let frame = window.with_image_target(image).unwrap();
     let mut app = App::new();
-    app.add_plugin(crate::gpu::DebugDrawPlugin).unwrap();
+    app.add_plugin(nara_render_core::gpu::DebugDrawPlugin)
+        .unwrap();
     let world = app.world_mut().unwrap();
-    world.resource_mut::<crate::DebugDraw2d>().line(
+    world.resource_mut::<nara_render_core::DebugDraw2d>().line(
         nara_core::Vec2::new(-0.75, 0.25),
         nara_core::Vec2::new(0.75, 0.25),
         Color::WHITE,
@@ -126,14 +140,14 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
     let mut renderer = gpu();
     let (_, input, _) = frame(true);
     let mut world = World::new();
-    let mut diagnostics = crate::gpu::RenderDiagnostics::default();
+    let mut diagnostics = nara_render_core::gpu::RenderDiagnostics::default();
     diagnostics.set_enabled(true);
     world.insert_resource(diagnostics);
     let (_, report) = renderer.render_to_image(&world, &input).unwrap();
     wait(renderer.context().device(), Some(report.submission.clone()));
     renderer.poll_gpu().unwrap();
 
-    let mut diagnostics = world.resource_mut::<crate::gpu::RenderDiagnostics>();
+    let mut diagnostics = world.resource_mut::<nara_render_core::gpu::RenderDiagnostics>();
     diagnostics.presented(&renderer, input.packet(), &report);
     let frame = diagnostics.latest_frame().unwrap();
     assert_eq!(frame.frame_index, input.packet().frame_index());
@@ -147,7 +161,7 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
         .context()
         .device()
         .features()
-        .contains(crate::gpu::timing::FEATURES)
+        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     {
         let sampled = diagnostics.latest_pass_timings().unwrap();
         assert_eq!(sampled.frame.frame_index, frame.frame_index);
@@ -508,14 +522,15 @@ fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
-    struct ReplaceSceneColor;
+    struct ReplaceSceneColor(Arc<std::sync::Mutex<Vec<wgpu::TextureFormat>>>);
 
-    impl crate::gpu::RenderViewPass for ReplaceSceneColor {
+    impl nara_render_core::gpu::RenderViewPass for ReplaceSceneColor {
         fn plan(
             &self,
             graph: &mut ViewGraph<'_>,
             _: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
+            self.0.lock().unwrap().push(graph.format());
             let replacement = graph.transient(
                 "test.replacement",
                 PooledTextureDescriptor::target(graph.extent(), graph.format()),
@@ -536,10 +551,14 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         }
     }
 
+    let seen_formats = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut renderer = gpu();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, ReplaceSceneColor)
+        .register_view_pass(
+            ViewDimension::TwoD,
+            ReplaceSceneColor(Arc::clone(&seen_formats)),
+        )
         .unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
     let packet = window_packet(extent, None, Color::BLACK);
@@ -572,7 +591,6 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             });
         }
         let input = RenderInput::capture(&world, packet.clone());
-        assert_eq!(input.hdr.is_some(), hdr);
         assert!(matches!(
             renderer.render_to_view(&world, &input, target),
             Err(WgpuRenderError::InvalidTarget(
@@ -580,6 +598,10 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             ))
         ));
     }
+    assert_eq!(
+        *seen_formats.lock().unwrap(),
+        vec![format, wgpu::TextureFormat::Rgba16Float]
+    );
     assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
 }
 
@@ -700,7 +722,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
     use std::{cell::Cell, rc::Rc};
 
     struct ScratchView;
-    impl crate::gpu::RenderViewPass for ScratchView {
+    impl nara_render_core::gpu::RenderViewPass for ScratchView {
         fn plan(
             &self,
             graph: &mut ViewGraph<'_>,
@@ -797,7 +819,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
 #[ignore = "requires a native WGPU adapter"]
 fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
     struct ScratchTextures;
-    impl crate::gpu::RenderViewPass for ScratchTextures {
+    impl nara_render_core::gpu::RenderViewPass for ScratchTextures {
         fn plan(
             &self,
             graph: &mut ViewGraph<'_>,
@@ -919,69 +941,4 @@ fn read_pixels(
         .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
         .map(|pixel| pixel.try_into().unwrap())
         .collect()
-}
-
-#[test]
-fn same_frame_retry_skips_consumers_of_replaced_or_retired_images() {
-    let mut world = World::new();
-    let image = |size| {
-        RenderImagePacket::new(
-            RenderImage2d::allocate_handle().unwrap(),
-            Extent2d::new(size, size).unwrap(),
-        )
-        .unwrap()
-    };
-    let (producer, consumer, unrelated) = (image(8), image(8), image(8));
-    let mut targets = crate::RenderImageTargets::default();
-    for target in [producer, consumer, unrelated] {
-        targets.insert(target);
-    }
-    targets.add_dependency(RenderTargetDependency {
-        producer: producer.image(),
-        consumer: RenderTarget::Image(consumer.image()),
-    });
-    world.insert_resource(targets);
-    let views = ExtractedViews::default();
-    let mut builder = crate::RenderFrameBuilder::new(
-        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
-        1,
-        &views,
-    );
-    builder.add_image_targets(world.resource::<crate::RenderImageTargets>());
-    let frame = builder.build().unwrap();
-    let inputs: Vec<_> = frame
-        .packets()
-        .iter()
-        .map(|packet| RenderInput::capture(&world, packet.clone()))
-        .collect();
-    let jobs: Vec<_> = inputs.iter().map(|input| (input, None)).collect();
-    let selected = HashSet::from([consumer.image(), unrelated.image()]);
-    assert_eq!(
-        retry_jobs(&world, &jobs, &selected, &mut HashSet::new()).len(),
-        3
-    );
-    world
-        .resource_mut::<crate::RenderImageTargets>()
-        .remove(producer.image());
-    for replace in [false, true] {
-        if replace {
-            world
-                .resource_mut::<crate::RenderImageTargets>()
-                .insert(producer);
-        }
-        let mut deferred = HashSet::new();
-        let ready = retry_jobs(&world, &jobs, &selected, &mut deferred);
-        assert_eq!(
-            deferred,
-            HashSet::from([
-                RenderTarget::Image(producer.image()),
-                RenderTarget::Image(consumer.image())
-            ])
-        );
-        assert_eq!(ready.len(), 1);
-        assert_eq!(
-            ready[0].0.packet().target(),
-            RenderFrameTarget::Image(unrelated)
-        );
-    }
 }

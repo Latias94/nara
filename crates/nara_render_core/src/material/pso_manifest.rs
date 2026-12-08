@@ -189,6 +189,3 @@ pub fn stock_shader_digest(tier: MaterialLayoutTier) -> [u8; 32] {
     });
     DIGESTS[tier as usize]
 }
-
-#[cfg(test)]
-mod tests;

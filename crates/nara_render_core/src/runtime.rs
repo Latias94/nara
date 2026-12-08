@@ -191,6 +191,3 @@ fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

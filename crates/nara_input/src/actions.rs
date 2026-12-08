@@ -11,9 +11,9 @@ use nara_ecs::{Res, ResMut, Resource};
 use crate::{
     ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase,
     ActionTransform, ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase,
-    InputBinding, InputFrame, InputSeatId, PointerState, RadialDeadZone,
-    control::{Control, ControlLoss, Sample},
-    relative::RelativeInput,
+    InputBinding, InputFrame, InputSeatId, RadialDeadZone,
+    calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
+    control::Control,
     trigger::TriggerTiming,
 };
 
@@ -249,7 +249,7 @@ impl ActionState {
                     delta,
                 } => {
                     let Some((value, _)) =
-                        ActionSample::Relative(delta).value(control, &binding, Vec2::ZERO)
+                        CalibratedSample::Relative(delta).value(control, &binding, Vec2::ZERO)
                     else {
                         continue;
                     };
@@ -768,12 +768,7 @@ fn chord_held(
     })
 }
 
-enum ActionSample {
-    Physical(Sample),
-    Relative(Vec2),
-}
-
-impl ActionSample {
+impl CalibratedSample {
     fn value(
         &self,
         control: Control,
@@ -782,10 +777,21 @@ impl ActionSample {
     ) -> Option<(ActionValue, Vec2)> {
         if let ActionTransform::Axis2d { y, dead_zone } = *binding.base_transform() {
             let vector = match *self {
-                Self::Physical(Sample::Axis(value)) if control.binding == binding.input => {
-                    Vec2::new(value.get(), vector.y)
+                Self::Axis(value, companion) => {
+                    let primary = control.binding == binding.input;
+                    let other_input = if primary { y } else { binding.input };
+                    let previous = if primary { vector.y } else { vector.x };
+                    let other = match companion.filter(|axis| axis.input == other_input) {
+                        Some(axis) if axis.secondary => return None,
+                        Some(axis) => axis.value.get(),
+                        None => previous,
+                    };
+                    if primary {
+                        Vec2::new(value.get(), other)
+                    } else {
+                        Vec2::new(other, value.get())
+                    }
                 }
-                Self::Physical(Sample::Axis(value)) => Vec2::new(vector.x, value.get()),
                 Self::Relative(delta) if control.binding == binding.input => Vec2::new(
                     binding.input.relative_component(delta)?,
                     y.relative_component(delta)?,
@@ -802,8 +808,8 @@ impl ActionSample {
             return Some((ActionValue::Axis2d(dead_zone.apply(vector)), retained));
         }
         let value = match *self {
-            Self::Physical(Sample::Button(phase)) => binding.value_for_button(phase)?,
-            Self::Physical(Sample::Axis(value)) => binding.value_for_axis(value)?,
+            Self::Button(phase) => binding.value_for_button(phase)?,
+            Self::Axis(value, _) => binding.value_for_axis(value)?,
             Self::Relative(delta) => {
                 let value = control.binding.relative_component(delta)?;
                 binding.value_for_axis(AxisValue::new(value.clamp(-1.0, 1.0)).ok()?)?
@@ -872,15 +878,15 @@ impl ActionState {
         maps: &ActionMaps,
         seat: InputSeatId,
         control: Control,
-        sample: ActionSample,
+        sample: CalibratedSample,
         consumed: bool,
         clock: &RealTime,
     ) {
         match sample {
-            ActionSample::Physical(Sample::Button(ButtonTransitionPhase::Pressed)) if !consumed => {
+            CalibratedSample::Button(ButtonTransitionPhase::Pressed) if !consumed => {
                 self.pressed_controls.insert((seat, control));
             }
-            ActionSample::Physical(Sample::Button(ButtonTransitionPhase::Released)) => {
+            CalibratedSample::Button(ButtonTransitionPhase::Released) => {
                 self.pressed_controls.remove(&(seat, control));
             }
             _ => {}
@@ -932,7 +938,7 @@ impl ActionState {
                 let clear_axis_component = matches!(
                     binding.base_transform(),
                     ActionTransform::Axis2d { .. }
-                ) && matches!(sample, ActionSample::Physical(Sample::Axis(value)) if value == AxisValue::ZERO);
+                ) && matches!(sample, CalibratedSample::Axis(value, _) if value == AxisValue::ZERO);
                 if !clear_axis_component && (value.is_active() || vector != Vec2::ZERO) {
                     continue;
                 }
@@ -1005,7 +1011,7 @@ pub(crate) fn resolve_actions(
     mut frame: ResMut<InputFrame>,
     maps: Res<ActionMaps>,
     mut state: ResMut<ActionState>,
-    pointers: Res<PointerState>,
+    calibrated: Res<CalibratedInput>,
     (clock, virtual_time): (Res<RealTime>, Res<VirtualTime>),
     mut buffer: ResMut<ActionBuffer>,
     #[cfg(feature = "replay")] replay: Option<Res<FixedInputReplay>>,
@@ -1018,72 +1024,61 @@ pub(crate) fn resolve_actions(
     #[cfg(feature = "replay")]
     state.track_fixed_input(replay.is_some_and(|replay| replay.accepts_live_input()));
     state.advance(&maps, clock.elapsed);
-    let mut relative = RelativeInput::default();
-    #[cfg(feature = "replay")]
-    let raw = crate::relative::raw_pointers(&frame);
-    for (index, edge) in frame.edges().iter().enumerate() {
-        if let Some((control, sample)) = Control::sample(edge) {
-            state.apply(
-                &maps,
-                edge.seat,
+    for edge in &calibrated.edges {
+        match *edge {
+            CalibratedEdge::Control {
+                seat,
                 control,
-                ActionSample::Physical(sample),
-                frame.is_consumed(index),
-                &clock,
-            );
-        } else if let Some(loss) = ControlLoss::from_edge(edge) {
-            state.release(&maps, |seat, control| loss.affects(seat, control));
-            relative.apply_loss(loss);
-            #[cfg(feature = "replay")]
-            if let Some(pending) = &mut state.edges.pending {
-                pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
+                sample,
+                consumed,
+            } => {
+                state.apply(&maps, seat, control, sample, consumed, &clock);
             }
-        } else {
-            relative.observe(&frame, index);
-            #[cfg(feature = "replay")]
-            {
-                let state = &mut *state;
+            CalibratedEdge::Loss(loss) => {
+                state.release(&maps, |seat, control| loss.affects(seat, control));
+                #[cfg(feature = "replay")]
                 if let Some(pending) = &mut state.edges.pending {
-                    for (seat, control, delta) in
-                        crate::relative::event_controls(&frame, index, &raw)
-                    {
-                        let Some(map) = maps.get(seat) else {
-                            continue;
-                        };
-                        for slot in map.binding_indices_for_input(control.binding) {
-                            if map.binding_context_token(slot).is_none() {
-                                continue;
-                            }
-                            let binding = &map.bindings()[slot];
-                            if !chord_held(&state.pressed_controls, binding, seat, control)
-                                || ActionSample::Relative(delta)
-                                    .value(control, binding, Vec2::ZERO)
-                                    .is_none()
-                            {
-                                continue;
-                            }
-                            pending.relative(
-                                ActionKey {
-                                    seat,
-                                    context: binding.context.clone(),
-                                    action: binding.action.clone(),
-                                },
-                                control,
-                                binding,
-                                delta,
-                            );
-                        }
+                    pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
+                }
+            }
+            #[cfg(feature = "replay")]
+            CalibratedEdge::Relative(seat, control, delta) => {
+                let state = &mut *state;
+                let (Some(pending), Some(map)) = (&mut state.edges.pending, maps.get(seat)) else {
+                    continue;
+                };
+                for slot in map.binding_indices_for_input(control.binding) {
+                    if map.binding_context_token(slot).is_none() {
+                        continue;
                     }
+                    let binding = &map.bindings()[slot];
+                    if !chord_held(&state.pressed_controls, binding, seat, control)
+                        || CalibratedSample::Relative(delta)
+                            .value(control, binding, Vec2::ZERO)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    pending.relative(
+                        ActionKey {
+                            seat,
+                            context: binding.context.clone(),
+                            action: binding.action.clone(),
+                        },
+                        control,
+                        binding,
+                        delta,
+                    );
                 }
             }
         }
     }
-    for (seat, control, delta) in relative.controls(Some(&pointers)) {
+    for &(seat, control, delta) in &calibrated.relative {
         state.apply(
             &maps,
             seat,
             control,
-            ActionSample::Relative(delta),
+            CalibratedSample::Relative(delta),
             false,
             &clock,
         );

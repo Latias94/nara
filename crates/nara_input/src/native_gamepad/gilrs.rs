@@ -89,7 +89,17 @@ impl Backend {
             EventType::AxisChanged(Axis::LeftZ | Axis::RightZ, _, code)
                 if self.gilrs.gamepad(raw.id).deadzone(code).is_some()
         );
-        let event = if analog_trigger {
+        let stick = matches!(
+            raw.event,
+            EventType::AxisChanged(
+                Axis::LeftStickX | Axis::LeftStickY | Axis::RightStickX | Axis::RightStickY,
+                _,
+                _
+            )
+        );
+        // Calibration and rebinding need the normalized stick sample before Gilrs rounds it
+        // into its hardware dead zone. Keep the D-pad and digital mappings on their usual path.
+        let event = if analog_trigger || stick {
             Some(raw)
         } else {
             Some(raw)
@@ -150,11 +160,24 @@ impl Backend {
 }
 
 fn device_info(gamepad: Gamepad<'_>, force_feedback: bool) -> DeviceInfo {
+    let stick_dz = |axis| {
+        gamepad
+            .axis_code(axis)
+            .and_then(|code| gamepad.deadzone(code))
+            .filter(|dz| dz.is_finite() && *dz > 0.0 && *dz < 1.0)
+            .unwrap_or(0.0)
+    };
     DeviceInfo {
         id: gamepad.id(),
         name: gamepad.name().chars().take(128).collect(),
         layout: GamepadLayout::from_name_and_vendor(gamepad.name(), gamepad.vendor_id()),
         supports_rumble: force_feedback && gamepad.is_ff_supported(),
+        hardware_deadzones: [
+            stick_dz(Axis::LeftStickX),
+            stick_dz(Axis::LeftStickY),
+            stick_dz(Axis::RightStickX),
+            stick_dz(Axis::RightStickY),
+        ],
     }
 }
 

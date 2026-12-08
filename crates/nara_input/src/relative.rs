@@ -69,13 +69,9 @@ impl RelativeInput {
         self.0
             .iter()
             .flat_map(move |(&(window, seat, pointer), deltas)| {
-                let motion = match (deltas.raw, pointers) {
-                    (Some(_), Some(pointers)) if !deltas.filtered => {
-                        pointers.raw_delta_at(window, seat, pointer)
-                    }
-                    (Some(raw), _) => raw,
-                    (None, _) => deltas.cursor,
-                };
+                let physical =
+                    pointers.map(|pointers| pointers.raw_delta_at(window, seat, pointer));
+                let motion = deltas.motion(physical);
                 [
                     (InputBinding::MouseMotionAxis(MouseAxis::X), motion),
                     (InputBinding::MouseMotionAxis(MouseAxis::Y), motion),
@@ -95,6 +91,30 @@ impl RelativeInput {
                     ))
                 })
             })
+    }
+
+    pub(crate) fn motion_at(
+        &self,
+        window: InputWindowId,
+        seat: InputSeatId,
+        pointer: InputPointerId,
+        pointers: &PointerState,
+    ) -> Vec2 {
+        self.0
+            .get(&(window, seat, pointer))
+            .map_or(Vec2::ZERO, |deltas| {
+                deltas.motion(Some(pointers.raw_delta_at(window, seat, pointer)))
+            })
+    }
+}
+
+impl Deltas {
+    fn motion(&self, physical: Option<Vec2>) -> Vec2 {
+        match (self.raw, physical) {
+            (Some(_), Some(raw)) if !self.filtered => raw,
+            (Some(raw), _) => raw,
+            (None, _) => self.cursor,
+        }
     }
 }
 

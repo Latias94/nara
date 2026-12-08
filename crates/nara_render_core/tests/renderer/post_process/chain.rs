@@ -1,4 +1,4 @@
-use crate::{
+use nara_render_core::{
     PostProcessMode, RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
     gpu::{
         ColorGrading, Fxaa, LutDomain, PostProcessPass, PostProcessStage, SelectionOutline,
@@ -303,11 +303,11 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
 
 fn overlay_only_packet(extent: Extent2d) -> RenderFramePacket {
     let runtime = RuntimeInstance::start(App::new()).unwrap();
-    crate::runtime_integration::build_window_overlay_frame_packet(
+    nara_render_core::runtime_integration::build_window_overlay_frame_packet(
         runtime.generation(),
         1,
-        crate::RenderWindowPacket {
-            id: WindowId::new(2),
+        nara_render_core::RenderWindowPacket {
+            id: nara_window::WindowId::new(2),
             resolution: WindowResolution::new(extent.width, extent.height),
             present_mode: Default::default(),
         },
@@ -319,8 +319,8 @@ fn overlay_only_packet(extent: Extent2d) -> RenderFramePacket {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_post_process_skips_overlay_only_targets_by_default() {
-    use crate::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
     use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
 
     let extent = Extent2d::new(1, 1).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -355,13 +355,14 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
     let context = renderer.context().clone();
     let render = |renderer: &mut Renderer, input: &RenderInput| {
         let (output, report) = renderer.render_to_image(&world, input).unwrap();
+        assert!(report.presented_packet(input.packet().target()).is_some());
         let pixel = read(
             context.device(),
             context.queue(),
             output.native_texture().unwrap(),
             extent,
         )[0];
-        (pixel, report.targets[0].draw_calls)
+        (pixel, report.draw_calls(input.packet().target()))
     };
 
     let baseline = render(&mut renderer, &input);
@@ -390,10 +391,10 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_post_process_retains_the_last_good_effect_during_rejection() {
-    use crate::{
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{
         gpu::CustomPostProcess, material::MaterialParameters, shader::PostProcessShaderAsset,
     };
-    use nara_asset::{Assets, allocate_anonymous_handle};
 
     #[derive(MaterialParameters)]
     struct Tint {
@@ -538,12 +539,12 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
-    use crate::{
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{
         gpu::{CustomPostProcess, GpuDeviceRequirements},
         material::MaterialParameters,
         shader::PostProcessShaderAsset,
     };
-    use nara_asset::{Assets, allocate_anonymous_handle};
 
     #[derive(MaterialParameters)]
     struct Tint {
@@ -874,7 +875,7 @@ fn stock_shader_readback<'a>(
     let pipeline = fullscreen_test_pipeline(
         device,
         target.texture.format(),
-        crate::shader::builtin::POST_EFFECTS,
+        nara_render_core::shader::builtin::POST_EFFECTS,
         ["vs_main", fragment],
     );
     let view = source.create_view(&Default::default());
@@ -899,7 +900,7 @@ fn stock_shader_readback<'a>(
             size(extent),
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut pass = crate::gpu::begin_color_pass(
+        let mut pass = nara_render_core::gpu::begin_color_pass(
             &mut encoder,
             &target.view,
             "test stock effect",
@@ -1274,7 +1275,7 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         )
         .unwrap();
     let mut world = World::new();
-    world.insert_resource(ClearColor(Color::BLACK));
+    world.insert_resource(nara_render_core::ClearColor(Color::BLACK));
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
         ..Default::default()
@@ -1288,11 +1289,11 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     });
     #[cfg(feature = "shader-wesl")]
     let authored = {
-        use crate::{
+        use nara_asset::{Assets, allocate_anonymous_handle};
+        use nara_render_core::{
             gpu::CustomPostProcess,
             shader::{PostProcessShaderAsset, WeslSource, compile_post_process_wesl},
         };
-        use nara_asset::{Assets, allocate_anonymous_handle};
 
         let wgsl = compile_post_process_wesl(
             WeslSource::new(

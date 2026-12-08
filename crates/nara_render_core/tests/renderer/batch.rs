@@ -5,7 +5,7 @@ use std::{
 
 use nara_asset::Handle;
 
-use crate::{
+use nara_render_core::{
     RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
     gpu::{Bloom2d, begin_color_pass},
 };
@@ -92,140 +92,6 @@ fn invalid_second_target_scratch_is_rejected_before_recording_the_first() {
         ));
         assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
     }
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
-    struct UploadOverlay {
-        buffer: wgpu::Buffer,
-        descriptors: [PooledTextureDescriptor; 2],
-        prepares: Rc<Cell<usize>>,
-        prepared: Option<RenderFrameTarget>,
-    }
-
-    impl RenderPass for UploadOverlay {
-        fn prepare(&mut self, _: &World, frame: &RenderFramePacket) {
-            self.prepares.set(self.prepares.get() + 1);
-            self.prepared = Some(frame.target());
-        }
-
-        fn scratch_textures(
-            &self,
-            _: &World,
-            _: &RenderFramePacket,
-            _: Extent2d,
-            _: wgpu::TextureFormat,
-        ) -> Vec<PooledTextureDescriptor> {
-            assert_eq!(self.prepares.get(), 0);
-            self.descriptors.to_vec()
-        }
-
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            assert_eq!(self.prepared.take(), Some(context.frame.target()));
-            context.write_buffer(&self.buffer, 0, &[1, 2, 3, 4]);
-            Ok(())
-        }
-    }
-
-    let extent = Extent2d::new(8, 8).unwrap();
-    let views = ExtractedViews::default();
-    let mut builder = RenderFrameBuilder::new(
-        RenderFrameSourceGeneration::try_acquire().unwrap(),
-        1,
-        &views,
-    );
-    for _ in 0..2 {
-        builder.add_image(
-            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap(),
-        );
-    }
-    let batch = builder.build().unwrap();
-
-    let mut renderer = gpu();
-    let gpu = renderer.context().clone();
-    let device = gpu.device();
-    let output = PooledTextureDescriptor::target(extent, WgpuImageOutput::FORMAT);
-    let scratch = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm);
-    let upload = PooledTextureDescriptor {
-        usage: scratch.usage | wgpu::TextureUsages::COPY_DST,
-        ..scratch
-    };
-    let held_descriptor =
-        PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), WgpuImageOutput::FORMAT);
-    let mut cache_work = WgpuNativeWorkStats::default();
-    let mut held: Vec<_> = (0..TextureCache::MAX_ACTIVE - 4)
-        .map(|_| {
-            renderer
-                .resources
-                .textures
-                .acquire(&gpu, held_descriptor, &mut cache_work)
-                .unwrap()
-        })
-        .collect();
-    // Four leases are available. The two outputs, one reusable scratch and two upload
-    // scratches need five. The first target could take all three of these idle textures.
-    let idle = [output, scratch, upload].map(|descriptor| {
-        renderer
-            .resources
-            .textures
-            .acquire(&gpu, descriptor, &mut cache_work)
-            .unwrap()
-    });
-    drop(idle);
-    let cache = renderer.texture_cache_stats();
-    assert_eq!(cache.idle, 3);
-
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("batch upload sentinel"),
-        size: 4,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let prepares = Rc::new(Cell::new(0));
-    renderer
-        .passes_mut()
-        .register_overlay(
-            PassId("test.upload"),
-            UploadOverlay {
-                buffer: buffer.clone(),
-                descriptors: [scratch, upload],
-                prepares: Rc::clone(&prepares),
-                prepared: None,
-            },
-        )
-        .unwrap();
-
-    let world = World::new();
-    assert!(matches!(
-        renderer.render_frame(&world, &batch, &[]),
-        Err(WgpuRenderError::TargetsBusy)
-    ));
-    assert_eq!(renderer.texture_cache_stats(), cache);
-    assert_eq!(prepares.get(), 0);
-    gpu.queue().submit([]);
-    let (mapped, received) = mpsc::channel();
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            mapped.send(result).unwrap()
-        });
-    wait(device, None);
-    received
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    assert_eq!(&*buffer.slice(..).get_mapped_range().unwrap(), &[0; 4]);
-    buffer.unmap();
-
-    drop(held.pop().unwrap());
-    let retry = renderer.render_frame(&world, &batch, &[]).unwrap();
-    assert_eq!(retry.images.len(), 2);
-    assert_eq!(prepares.get(), 2);
-    assert_eq!(retry.report.work.issued_buffer_write_calls, 2);
-    assert_eq!(retry.report.work.created_texture_calls, 2);
-    wait(device, Some(retry.report.submission));
-    renderer.check_errors().unwrap();
 }
 
 #[test]
@@ -494,7 +360,10 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     drop(cold);
     wait(device, None);
     context.poll().unwrap();
-    assert_eq!(consumer.status(), crate::gpu::GpuWorkStatus::Complete);
+    assert_eq!(
+        consumer.status(),
+        nara_render_core::gpu::GpuWorkStatus::Complete
+    );
     assert_eq!(read(device, queue, &target, extent), expected);
     let warm = renderer.render_frame(&world, &batch, &attachment).unwrap();
     assert_eq!(warm.report.work.created_buffer_calls, 0);

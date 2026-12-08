@@ -26,9 +26,6 @@ use super::{
     post_process::{BloomMode, HdrSettings, SceneComposite, ToneMapping},
 };
 
-#[cfg(all(test, not(target_family = "wasm")))]
-mod tests;
-
 /// Immutable view packet and target-wide rendering settings for one destination.
 #[derive(Clone)]
 pub struct RenderInput {
@@ -1093,4 +1090,436 @@ fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
         .ok()
         .and_then(NonZeroU64::new)
         .ok_or(WgpuRenderError::Capacity("render presentation IDs"))
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::{
+        Extent2d, ExtractedViews, RenderFrameTarget, RenderImage2d, RenderImagePacket,
+        RenderTarget, RenderTargetDependency,
+    };
+
+    #[test]
+    fn render_input_captures_hdr_setting_presence() {
+        let extent = Extent2d::new(4, 4).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let packet = window_packet(extent, None, Color::BLACK)
+            .with_image_target(image)
+            .unwrap();
+        let mut world = World::new();
+        assert!(RenderInput::capture(&world, packet.clone()).hdr.is_none());
+        world.insert_resource(HdrSettings {
+            tone_mapping: ToneMapping::Aces,
+            ..Default::default()
+        });
+        assert!(RenderInput::capture(&world, packet).hdr.is_some());
+    }
+
+    #[test]
+    fn same_frame_retry_skips_consumers_of_replaced_or_retired_images() {
+        let mut world = World::new();
+        let image = |size| {
+            RenderImagePacket::new(
+                RenderImage2d::allocate_handle().unwrap(),
+                Extent2d::new(size, size).unwrap(),
+            )
+            .unwrap()
+        };
+        let (producer, consumer, unrelated) = (image(8), image(8), image(8));
+        let mut targets = crate::RenderImageTargets::default();
+        for target in [producer, consumer, unrelated] {
+            targets.insert(target);
+        }
+        targets.add_dependency(RenderTargetDependency {
+            producer: producer.image(),
+            consumer: RenderTarget::Image(consumer.image()),
+        });
+        world.insert_resource(targets);
+        let views = ExtractedViews::default();
+        let mut builder = crate::RenderFrameBuilder::new(
+            crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image_targets(world.resource::<crate::RenderImageTargets>());
+        let frame = builder.build().unwrap();
+        let inputs: Vec<_> = frame
+            .packets()
+            .iter()
+            .map(|packet| RenderInput::capture(&world, packet.clone()))
+            .collect();
+        let jobs: Vec<_> = inputs.iter().map(|input| (input, None)).collect();
+        let selected = HashSet::from([consumer.image(), unrelated.image()]);
+        assert_eq!(
+            retry_jobs(&world, &jobs, &selected, &mut HashSet::new()).len(),
+            3
+        );
+        world
+            .resource_mut::<crate::RenderImageTargets>()
+            .remove(producer.image());
+        for replace in [false, true] {
+            if replace {
+                world
+                    .resource_mut::<crate::RenderImageTargets>()
+                    .insert(producer);
+            }
+            let mut deferred = HashSet::new();
+            let ready = retry_jobs(&world, &jobs, &selected, &mut deferred);
+            assert_eq!(
+                deferred,
+                HashSet::from([
+                    RenderTarget::Image(producer.image()),
+                    RenderTarget::Image(consumer.image())
+                ])
+            );
+            assert_eq!(ready.len(), 1);
+            assert_eq!(
+                ready[0].0.packet().target(),
+                RenderFrameTarget::Image(unrelated)
+            );
+        }
+    }
+
+    use crate::{
+        RenderFrameBuilder, RenderFrameSourceGeneration,
+        gpu::{Bloom2d, RenderPass, RenderPassContext, WgpuNativeWorkStats},
+        graph::PassId,
+    };
+    use nara_window::{Window, WindowResolution};
+    use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
+
+    fn gpu() -> Renderer {
+        Renderer::new(
+            GpuContext::request(
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+                ),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn window_packet(
+        extent: Extent2d,
+        canvas: Option<crate::WorldCanvas>,
+        clear: Color,
+    ) -> RenderFramePacket {
+        let window = Window::new(
+            "test target",
+            WindowResolution::new(extent.width, extent.height),
+        );
+        let scene_extent = canvas.map_or(extent, crate::WorldCanvas::extent);
+        let viewport = crate::ViewportRect::from_extent(scene_extent).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(crate::ExtractedView {
+            id: crate::RenderViewId::try_acquire().unwrap(),
+            camera_entity: nara_ecs::Entity::PLACEHOLDER,
+            target: RenderTarget::Window(window.id),
+            order: 0,
+            viewport,
+            mapping: crate::ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: crate::ViewLoadOp::Clear(clear),
+        });
+        crate::frame::build_render_frame_packet_for_source(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+            canvas,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn size(extent: Extent2d) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        }
+    }
+
+    fn wait(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) {
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(Duration::from_secs(10)),
+        });
+    }
+
+    fn copy_to_readback(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: Extent2d,
+    ) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
+        let row_bytes = extent.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = row_bytes.div_ceil(align) * align;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("whitebox test readback"),
+            size: u64::from(padded_row) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(extent.height),
+                },
+            },
+            size(extent),
+        );
+        (buffer, queue.submit([encoder.finish()]))
+    }
+
+    fn read_pixels(
+        device: &wgpu::Device,
+        buffer: wgpu::Buffer,
+        submission: wgpu::SubmissionIndex,
+        extent: Extent2d,
+    ) -> Vec<[u8; 4]> {
+        let (tx, rx) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        wait(device, Some(submission));
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
+        buffer
+            .slice(..)
+            .get_mapped_range()
+            .unwrap()
+            .chunks_exact(row_stride)
+            .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
+            .map(|pixel| pixel.try_into().unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
+        struct UploadOverlay {
+            buffer: wgpu::Buffer,
+            descriptors: [PooledTextureDescriptor; 2],
+            prepares: Rc<Cell<usize>>,
+            prepared: Option<RenderFrameTarget>,
+        }
+
+        impl RenderPass for UploadOverlay {
+            fn prepare(&mut self, _: &World, frame: &RenderFramePacket) {
+                self.prepares.set(self.prepares.get() + 1);
+                self.prepared = Some(frame.target());
+            }
+
+            fn scratch_textures(
+                &self,
+                _: &World,
+                _: &RenderFramePacket,
+                _: Extent2d,
+                _: wgpu::TextureFormat,
+            ) -> Vec<PooledTextureDescriptor> {
+                assert_eq!(self.prepares.get(), 0);
+                self.descriptors.to_vec()
+            }
+
+            fn execute(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                assert_eq!(self.prepared.take(), Some(context.frame.target()));
+                context.write_buffer(&self.buffer, 0, &[1, 2, 3, 4]);
+                Ok(())
+            }
+        }
+
+        let extent = Extent2d::new(8, 8).unwrap();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        for _ in 0..2 {
+            builder.add_image(
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap(),
+            );
+        }
+        let batch = builder.build().unwrap();
+
+        let mut renderer = gpu();
+        let gpu = renderer.context().clone();
+        let device = gpu.device();
+        let output = PooledTextureDescriptor::target(extent, WgpuImageOutput::FORMAT);
+        let scratch = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm);
+        let upload = PooledTextureDescriptor {
+            usage: scratch.usage | wgpu::TextureUsages::COPY_DST,
+            ..scratch
+        };
+        let held_descriptor =
+            PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), WgpuImageOutput::FORMAT);
+        let mut cache_work = WgpuNativeWorkStats::default();
+        let mut held: Vec<_> = (0..TextureCache::MAX_ACTIVE - 4)
+            .map(|_| {
+                renderer
+                    .resources
+                    .textures
+                    .acquire(&gpu, held_descriptor, &mut cache_work)
+                    .unwrap()
+            })
+            .collect();
+        // Four leases are available. The two outputs, one reusable scratch and two upload
+        // scratches need five. The first target could take all three of these idle textures.
+        let idle = [output, scratch, upload].map(|descriptor| {
+            renderer
+                .resources
+                .textures
+                .acquire(&gpu, descriptor, &mut cache_work)
+                .unwrap()
+        });
+        drop(idle);
+        let cache = renderer.texture_cache_stats();
+        assert_eq!(cache.idle, 3);
+
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("batch upload sentinel"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let prepares = Rc::new(Cell::new(0));
+        renderer
+            .passes_mut()
+            .register_overlay(
+                PassId("test.upload"),
+                UploadOverlay {
+                    buffer: buffer.clone(),
+                    descriptors: [scratch, upload],
+                    prepares: Rc::clone(&prepares),
+                    prepared: None,
+                },
+            )
+            .unwrap();
+
+        let world = World::new();
+        assert!(matches!(
+            renderer.render_frame(&world, &batch, &[]),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert_eq!(renderer.texture_cache_stats(), cache);
+        assert_eq!(prepares.get(), 0);
+        gpu.queue().submit([]);
+        let (mapped, received) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                mapped.send(result).unwrap()
+            });
+        wait(device, None);
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*buffer.slice(..).get_mapped_range().unwrap(), &[0; 4]);
+        buffer.unmap();
+
+        drop(held.pop().unwrap());
+        let retry = renderer.render_frame(&world, &batch, &[]).unwrap();
+        assert_eq!(retry.images.len(), 2);
+        assert_eq!(prepares.get(), 2);
+        assert_eq!(retry.report.work.issued_buffer_write_calls, 2);
+        assert_eq!(retry.report.work.created_texture_calls, 2);
+        wait(device, Some(retry.report.submission));
+        renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
+        let context = gpu().context().clone();
+        let sample_extent = Extent2d::new(1, 1).unwrap();
+        for (width, height, frames) in [(3840, 2160, 2), (5120, 2880, 1)] {
+            let extent = Extent2d::new(width, height).unwrap();
+            let packet = window_packet(extent, None, Color::rgb(0.5, 0.0, 0.0));
+            let image =
+                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+            let mut world = World::new();
+            world.insert_resource(PostProcess2d {
+                bloom: Some(Bloom2d {
+                    threshold: 0.25,
+                    intensity: 1.0,
+                    radius: 8.0,
+                }),
+                ..Default::default()
+            });
+            let input = RenderInput::capture(&world, packet.with_image_target(image).unwrap());
+            let mut renderer = Renderer::new(context.clone());
+
+            for expected_creates in [4, 0] {
+                let mut intermediate_leases = Vec::new();
+                let mut outputs = Vec::new();
+                for frame in 0..frames {
+                    let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+                    assert_eq!(
+                        report.work.created_texture_calls, expected_creates,
+                        "{width}x{height} frame {frame}"
+                    );
+                    if frame + 1 < frames {
+                        wait(context.device(), Some(report.submission));
+                        renderer.poll_gpu().unwrap();
+                        // Keep the first working set leased even if its producer finishes before
+                        // the next render polls WGPU.
+                        let mut work = WgpuNativeWorkStats::default();
+                        let plan = renderer
+                            .compile_frame_plan(&world, &input, WgpuImageOutput::FORMAT)
+                            .unwrap();
+                        intermediate_leases.extend(plan.frame.graph.slot_descriptors().iter().map(
+                            |&descriptor| {
+                                renderer
+                                    .resources
+                                    .textures
+                                    .acquire(&context, descriptor, &mut work)
+                                    .unwrap()
+                            },
+                        ));
+                        assert_eq!(work.created_texture_calls, 0);
+                    }
+                    outputs.push(output);
+                }
+                for held in outputs.windows(2) {
+                    assert_ne!(held[0].native_texture(), held[1].native_texture());
+                }
+                for output in outputs {
+                    let (readback, sampled) = copy_to_readback(
+                        context.device(),
+                        context.queue(),
+                        output.native_texture().unwrap(),
+                        sample_extent,
+                    );
+                    context.queue().on_submitted_work_done(move || drop(output));
+                    let pixel = read_pixels(context.device(), readback, sampled, sample_extent)[0];
+                    assert!(pixel[0].abs_diff(225) <= 1 && pixel[1..] == [0, 0, 255]);
+                }
+                drop(intermediate_leases);
+                wait(context.device(), None);
+                renderer.poll_gpu().unwrap();
+                assert_eq!(
+                    renderer.texture_cache_stats().idle,
+                    frames * 4,
+                    "{width}x{height}"
+                );
+            }
+        }
+    }
 }

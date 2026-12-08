@@ -8,6 +8,7 @@ use crate::{
     GamepadButton, ImeEventKind, InputBinding, InputEdge, InputEdgeKind, InputFrame, InputSeatId,
     InputWindowId, KeyCode,
     axis::GAMEPAD_NEUTRAL,
+    calibration::pipeline::CalibratedInput,
     control::{Control, ControlLoss, Sample},
     devices::DeviceMessageWriters,
     physical::PhysicalInput,
@@ -185,12 +186,14 @@ impl InputCapture {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_input(
     mut frame: ResMut<InputFrame>,
     mut capture: ResMut<InputCapture>,
     mut physical: ResMut<PhysicalInput>,
     maps: Res<ActionMaps>,
     mut actions: ResMut<ActionState>,
+    mut calibrated: ResMut<CalibratedInput>,
     mut messages: DeviceMessageWriters,
     #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
@@ -212,6 +215,7 @@ pub(crate) fn capture_input(
                 .copied()
                 .filter(|(player, control)| (control.window, *player) == (window, seat)),
         );
+        calibrated.clear_gamepads_at(window, seat);
         actions.release(&maps, |player, control| {
             (control.window, player) == (window, seat)
         });

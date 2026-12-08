@@ -6,9 +6,6 @@
 
 use std::{collections::BTreeSet, fmt};
 
-#[cfg(test)]
-mod tests;
-
 /// A registration name and diagnostic label. Multiple instances can share a label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PassId(pub &'static str);
