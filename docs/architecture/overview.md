@@ -40,7 +40,7 @@ preserves earlier results.
 | Workflow and verification | `nara_project` owns the headless CLI, Schema discovery, Play, Cook, and Export. `nara_import_baozi` adapts Baozi. `tools/nara_shot` holds the standalone `nara-shot` GPU helper, built with the root `tool-shot` feature. |
 | Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
 
-Dependencies point inward toward the headless core. The main workspace contains 31 member crates
+Dependencies point inward toward the headless core. The main workspace contains 33 member crates
 under `crates/` plus the root facade (`nara_render_data` sits strictly one-way above `nara_scene`
 and stays excluded from `headless`). The current editor's two crates build in a standalone workspace.
 See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages) for the

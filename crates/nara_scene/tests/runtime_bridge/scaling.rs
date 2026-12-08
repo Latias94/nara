@@ -407,6 +407,11 @@ fn packed_transforms_reject_a_grant_for_an_unrelated_type() {
     exercise_transform_type_identity(execute_runtime_batch);
 }
 
+#[test]
+fn packed_transforms_default_near_zero_quaternion() {
+    exercise_default_quaternion(execute_runtime_batch);
+}
+
 pub(super) fn exercise_default_quaternion(execute: ExecuteBatch) {
     let mut fixture = Fixture::new();
     grant_transforms(&mut fixture);
