@@ -1,0 +1,834 @@
+use nara_core::{Affine3A, Vec2, Vec3};
+use nara_world_3d::{OceanSpectrumConfig, Water3d, WaterWaveModel};
+
+#[test]
+fn cascade_bands_partition_wavenumbers_and_cpu_swell_tracks_time() {
+    for resolution in [64, 128, 256] {
+        let spectrum = OceanSpectrumConfig {
+            resolution,
+            ..Default::default()
+        };
+        let bands = spectrum.cascade_bands();
+        assert_eq!(bands[0].1.start, 0.0);
+        for pair in bands.windows(2) {
+            assert_eq!(pair[0].1.end, pair[1].1.start);
+            assert!(!pair[0].1.contains(&pair[1].1.start));
+            assert!(pair[1].1.contains(&pair[0].1.end));
+            assert!(pair[1].0 < pair[0].0);
+        }
+        for (patch, band) in bands {
+            assert!(band.end > band.start);
+            assert!(band.end < std::f32::consts::PI * resolution as f32 / patch);
+        }
+    }
+    let water = Water3d {
+        wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default()),
+        ..Default::default()
+    };
+    let xz = Vec2::new(5.25, -7.0);
+    let sample = water.sample_surface(xz, 1.0);
+    assert_eq!(sample, water.sample_surface(xz, 1.0));
+    assert!(sample.velocity.length() > 0.01 && sample.normal.is_normalized());
+    assert!((sample.height - water.sample_surface(xz, 1.5).height).abs() > 0.005);
+    let translated = water
+        .sample_transformed_surface(Affine3A::from_translation(Vec3::Y * 2.0), xz, 1.0)
+        .unwrap();
+    assert!((translated.height - sample.height - 2.0).abs() < 1e-5);
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::{
+        f32::consts::FRAC_PI_4,
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
+
+    use nara_app::{App, RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
+    use nara_asset::{
+        AssetPlugin,
+        model::{Material3dAsset, Material3dDescriptor, ShadingModel3d},
+    };
+    use nara_core::{Color, Quat};
+    use nara_ecs::{Entity, World};
+    use nara_render_3d::{
+        Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
+        GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dPlugin,
+        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+        StandardMaterial, WorldWind3d, geometry,
+    };
+    use nara_render_core::{
+        CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
+        RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+        build_image_render_frame_packet,
+        gpu::{
+            GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
+            readback_rgba8, write_rgba8_png,
+        },
+    };
+    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+    use nara_world_3d::{
+        InteractorShape3d, WaterFeature3d, World3dPlugin, WorldInteractor3d, WorldInteractorState3d,
+    };
+
+    use super::*;
+
+    const WIDTH: u32 = 384;
+    const HEIGHT: u32 = 216;
+    const SKY: Color = Color::rgb(0.27, 0.49, 0.66);
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    struct HalfReadback {
+        buffer: wgpu::Buffer,
+        size: wgpu::Extent3d,
+        stride: u32,
+    }
+
+    impl HalfReadback {
+        fn copy(
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            image: &wgpu::Texture,
+            layers: std::ops::Range<u32>,
+        ) -> Self {
+            assert_eq!(image.format(), wgpu::TextureFormat::Rgba16Float);
+            let size = wgpu::Extent3d {
+                depth_or_array_layers: layers.len() as u32,
+                ..image.size()
+            };
+            let stride = (size.width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("water_ocean_10c_readback"),
+                size: u64::from(stride) * u64::from(size.height * size.depth_or_array_layers),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            gpu.encoder().copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        z: layers.start,
+                        ..Default::default()
+                    },
+                    ..image.as_image_copy()
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(size.height),
+                    },
+                },
+                size,
+            );
+            Self {
+                buffer,
+                size,
+                stride,
+            }
+        }
+
+        fn read(self, gpu: &GpuContext) -> Vec<Vec<[f32; 4]>> {
+            let slice = self.buffer.slice(..);
+            let (send, receive) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                send.send(result).unwrap()
+            });
+            poll_gpu(gpu, None, TIMEOUT).unwrap();
+            receive.recv_timeout(TIMEOUT).unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let pixels = mapped
+                .chunks_exact(self.stride as usize * self.size.height as usize)
+                .map(|layer| {
+                    layer
+                        .chunks_exact(self.stride as usize)
+                        .flat_map(|row| row[..self.size.width as usize * 8].chunks_exact(8))
+                        .map(|texel| {
+                            std::array::from_fn(|channel| {
+                                decode_half(u16::from_le_bytes([
+                                    texel[2 * channel],
+                                    texel[2 * channel + 1],
+                                ]))
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            drop(mapped);
+            self.buffer.unmap();
+            pixels
+        }
+    }
+
+    fn decode_half(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+        let fraction = f32::from(bits & 0x03ff) / 1024.0;
+        match (bits >> 10) & 31 {
+            0 => sign * fraction * 2.0_f32.powi(-14),
+            31 => f32::NAN,
+            exponent => sign * (1.0 + fraction) * 2.0_f32.powi(i32::from(exponent) - 15),
+        }
+    }
+
+    #[derive(Default)]
+    struct Capture {
+        requested: Option<Entity>,
+        ocean: Option<[HalfReadback; 2]>,
+        foam: Option<HalfReadback>,
+    }
+
+    struct WaterProbe {
+        water: WaterFeature3d,
+        capture: Arc<Mutex<Capture>>,
+    }
+
+    impl RenderFeature3d for WaterProbe {
+        fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+            self.water.extract(world, frame);
+        }
+
+        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+            self.water.is_active_for_view(view)
+        }
+
+        fn shared_texture_inputs(&self) -> &'static [&'static str] {
+            self.water.shared_texture_inputs()
+        }
+
+        fn needs_opaque_depth(&self) -> bool {
+            true
+        }
+        fn needs_scene_color(&self) -> bool {
+            true
+        }
+
+        fn prepare(
+            &mut self,
+            view: &RenderFeature3dView<'_>,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.water.prepare(view, gpu)?;
+            let mut capture = self.capture.lock().unwrap();
+            if let Some(entity) = capture.requested.take() {
+                capture.ocean = self.water.ocean_maps(entity).map(|(displacement, normal)| {
+                    [displacement, normal].map(|map| {
+                        let texture = map.texture();
+                        assert_eq!(texture.depth_or_array_layers(), 3);
+                        HalfReadback::copy(gpu, texture, 0..3)
+                    })
+                });
+                let (map, layer) = self.water.foam_history(entity).unwrap();
+                assert_eq!((map.texture().width(), map.texture().height()), (256, 256));
+                capture.foam = Some(HalfReadback::copy(gpu, map.texture(), layer..layer + 1));
+            }
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            view: &RenderFeature3dView<'_>,
+            pass: &mut wgpu::RenderPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.water.record(view, pass)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Shot {
+        eye: Vec3,
+        target: Vec3,
+        projection: Projection3d,
+        clear: Color,
+    }
+
+    impl Shot {
+        fn new(eye: Vec3, target: Vec3) -> Self {
+            Self {
+                eye,
+                target,
+                projection: Projection3d::Perspective {
+                    fov_y: FRAC_PI_4,
+                    near: 0.1,
+                    far: None,
+                },
+                clear: SKY,
+            }
+        }
+
+        fn mapping(self, viewport: ViewportRect) -> nara_render_core::ViewMapping3d {
+            let pose = Transform3d::looking_at(self.eye, self.target, Vec3::Y).unwrap();
+            self.projection
+                .view_mapping(pose.affine().into(), viewport)
+                .unwrap()
+        }
+    }
+
+    struct Frame {
+        rgba: Vec<u8>,
+        work: WgpuNativeWorkStats,
+    }
+
+    impl Frame {
+        fn changed(&self, other: &Self, threshold: u16) -> usize {
+            self.rgba
+                .chunks_exact(4)
+                .zip(other.rgba.chunks_exact(4))
+                .filter(|(left, right)| rgb_delta(left, right) > threshold)
+                .count()
+        }
+
+        fn assert_no_allocations(&self) {
+            assert_eq!(self.work.created_buffer_calls, 0, "{:?}", self.work);
+            assert_eq!(self.work.created_texture_calls, 0, "{:?}", self.work);
+        }
+
+        fn save(&self, name: &str) {
+            if let Some(directory) = std::env::var_os("NARA_WATER_10C_CAPTURES") {
+                let path = std::path::Path::new(&directory).join(format!("{name}.png"));
+                write_rgba8_png(&path, WIDTH, HEIGHT, &self.rgba).unwrap();
+            }
+        }
+    }
+
+    fn rgb_delta(left: &[u8], right: &[u8]) -> u16 {
+        left[..3]
+            .iter()
+            .zip(&right[..3])
+            .map(|(left, right)| u16::from(left.abs_diff(*right)))
+            .sum()
+    }
+
+    struct Harness {
+        gpu: GpuContext,
+        renderer: Renderer,
+        image: RenderImagePacket,
+        id: RenderViewId,
+        generation: RenderFrameSourceGeneration,
+        frame: u64,
+        capture: Arc<Mutex<Capture>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let gpu = GpuContext::request(
+                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+                }),
+                None,
+            )
+            .unwrap();
+            let adapter = gpu.adapter().get_info();
+            assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+            eprintln!("{} ({:?})", adapter.name, adapter.backend);
+            let mut renderer = Renderer::new(gpu.clone());
+            let capture = Arc::new(Mutex::new(Capture::default()));
+            let mut pass = Gpu3dPass::default();
+            pass.register_feature(
+                RenderFeature3dStage::BeforeTransparent,
+                WaterProbe {
+                    water: WaterFeature3d::default(),
+                    capture: Arc::clone(&capture),
+                },
+            );
+            renderer
+                .passes_mut()
+                .register_view_pass(ViewDimension::ThreeD, pass)
+                .unwrap();
+            let image = RenderImagePacket::new(
+                RenderImage2d::allocate_handle().unwrap(),
+                Extent2d::new(WIDTH, HEIGHT).unwrap(),
+            )
+            .unwrap()
+            .with_post_process_mode(PostProcessMode::Disabled);
+            Self {
+                gpu,
+                renderer,
+                image,
+                capture,
+                frame: 0,
+                id: RenderViewId::try_acquire().unwrap(),
+                generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+            }
+        }
+
+        fn viewport(&self) -> ViewportRect {
+            ViewportRect::from_extent(self.image.extent()).unwrap()
+        }
+
+        fn draw(&mut self, world: &mut World, camera: Entity, shot: Shot, seconds: f32) -> Frame {
+            let pose = Transform3d::looking_at(shot.eye, shot.target, Vec3::Y).unwrap();
+            world
+                .entity_mut(camera)
+                .insert(GlobalTransform3d::from_transform(pose));
+            let viewport = self.viewport();
+            let mut views = vec![ExtractedView {
+                id: self.id,
+                camera_entity: camera,
+                target: RenderTarget::Image(self.image.image()),
+                viewport,
+                mapping: shot.mapping(viewport).into(),
+                order: 0,
+                load: ViewLoadOp::Clear(shot.clear),
+            }];
+            let time = CapturedRenderTime::new(
+                RealTime::default(),
+                VirtualTime {
+                    elapsed: Duration::from_secs_f32(seconds),
+                    ..Default::default()
+                },
+                RenderTime::default(),
+                RuntimeTimeSettings::default(),
+            );
+            let mut extracted = ExtractedViews::default();
+            extracted.replace(&mut views, None, &Default::default(), time);
+            let packet = build_image_render_frame_packet(
+                self.generation,
+                self.frame,
+                &extracted,
+                self.image,
+            )
+            .unwrap()
+            .unwrap();
+            self.frame += 1;
+            let (output, report) = self
+                .renderer
+                .render_to_image(world, &RenderInput::capture(world, packet))
+                .unwrap();
+            let rgba = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
+            self.renderer.check_errors().unwrap();
+            Frame {
+                rgba,
+                work: report.work,
+            }
+        }
+
+        fn measure(&self, entity: Entity) {
+            self.capture.lock().unwrap().requested = Some(entity);
+        }
+
+        fn take_capture(&self) -> Capture {
+            std::mem::take(&mut *self.capture.lock().unwrap())
+        }
+    }
+
+    fn sun(world: &mut World, position: Vec3, intensity: f32) -> Entity {
+        let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Y).unwrap();
+        world
+            .spawn((
+                DirectionalLight {
+                    color: Color::WHITE,
+                    intensity,
+                    shadows_enabled: false,
+                },
+                transform,
+                GlobalTransform3d::from_transform(transform),
+            ))
+            .id()
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin,
+            SpatialPlugin,
+            Spatial3dPlugin,
+            Render3dPlugin,
+            World3dPlugin,
+        ))
+        .unwrap();
+        app
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn three_cascades_displace_and_evolve_without_steady_allocations() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        sun(&mut world, Vec3::new(5.0, 9.0, -8.0), 1.4);
+        let wind = WorldWind3d {
+            speed: 0.0,
+            ..Default::default()
+        };
+        world.insert_resource(wind);
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(24.0),
+                    subdivisions: 128,
+                    wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                        resolution: 64,
+                        wind_speed: 4.0,
+                        amplitude_scale: 2.3,
+                        ..Default::default()
+                    }),
+                    use_world_wind: true,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(0.0, 9.0, 25.0), Vec3::ZERO);
+        test.measure(water);
+        let calm = test.draw(&mut world, camera, shot, 0.0);
+        let [calm_displacement, _] = test.take_capture().ocean.unwrap();
+        assert!(
+            calm_displacement
+                .read(&test.gpu)
+                .iter()
+                .flatten()
+                .all(|texel| texel[1] == 0.0)
+        );
+
+        world.resource_mut::<WorldWind3d>().speed = 14.0;
+        test.measure(water);
+        let windy = test.draw(&mut world, camera, shot, 0.0);
+        let [displacement, normal] = test.take_capture().ocean.unwrap();
+        let energy = displacement
+            .read(&test.gpu)
+            .into_iter()
+            .map(|layer| {
+                assert!(layer.iter().flatten().all(|value| value.is_finite()));
+                let sum: f32 = layer.iter().map(|texel| texel[1].powi(2)).sum();
+                sum / layer.len() as f32
+            })
+            .collect::<Vec<_>>();
+        for layer in normal.read(&test.gpu) {
+            assert!(
+                layer
+                    .iter()
+                    .all(|texel| texel.iter().all(|value| value.is_finite()) && texel[1] >= 0.0)
+            );
+            assert!(
+                layer
+                    .iter()
+                    .any(|texel| texel[0].abs() > 0.01 && (texel[3] - 1.0).abs() > 0.01)
+            );
+        }
+        eprintln!("cascade height variances {energy:?}");
+        assert!(energy[0] > 0.003 && energy[1] > 1e-5 && energy[2] > 1e-7);
+        assert!(energy.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(windy.changed(&calm, 18) > 1_000);
+        let warm = test.draw(&mut world, camera, shot, 0.15);
+        for index in 1..=8 {
+            let frame = test.draw(&mut world, camera, shot, 0.15 + index as f32 * 0.16);
+            frame.assert_no_allocations();
+            assert!(frame.changed(&warm, 14) > 500, "time sample {index}");
+            if index == 8 {
+                frame.save("jonswap-cascades");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn clipmap_covers_oblique_horizon_and_reanchors_without_seams() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world
+            .spawn((
+                Camera3d {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                },
+                Fog3d {
+                    mode: FogMode3d::Linear {
+                        start: 180.0,
+                        end: 3500.0,
+                    },
+                    color: SKY,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let eye = Vec3::new(319.45, 14.5, -680.73);
+        let shot = Shot::new(eye, eye + Vec3::new(0.9, -0.06, -1.0));
+        let water = Water3d {
+            infinite_ocean: true,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default()),
+            ..Default::default()
+        };
+        sun(&mut world, Vec3::new(-12.0, 8.0, -22.0), 1.1);
+        let sky = test.draw(&mut world, camera, shot, 0.0);
+        world.spawn((water, GlobalTransform3d::IDENTITY));
+        for offset in [
+            Vec3::ZERO,
+            Vec3::new(0.62, 0.0, -0.45),
+            Vec3::new(1.1, 0.0, 0.38),
+        ] {
+            let shot = Shot {
+                eye: shot.eye + offset,
+                target: shot.target + offset,
+                ..shot
+            };
+            let frame = test.draw(&mut world, camera, shot, 1.1);
+            let clip_to_world = shot
+                .mapping(test.viewport())
+                .world_to_clip_matrix()
+                .inverse();
+            let mut far_water = 0;
+            for row in 0..HEIGHT {
+                for column in 0..WIDTH {
+                    let ndc = Vec3::new(
+                        2.0 * (column as f32 + 0.5) / WIDTH as f32 - 1.0,
+                        1.0 - 2.0 * (row as f32 + 0.5) / HEIGHT as f32,
+                        1.0,
+                    );
+                    let ray = (clip_to_world.project_point3(ndc) - shot.eye).normalize();
+                    let distance = -shot.eye.y / ray.y;
+                    let index = ((row * WIDTH + column) * 4) as usize;
+                    let delta = rgb_delta(&frame.rgba[index..], &sky.rgba[index..]);
+                    if (30.0..2500.0).contains(&distance) {
+                        assert!(
+                            delta > 4,
+                            "hole at {column},{row} ({distance:.1} m) with offset {offset:?}"
+                        );
+                        far_water += usize::from(distance > 700.0);
+                    }
+                }
+            }
+            assert!(far_water > WIDTH as usize * 2);
+            if offset == Vec3::ZERO {
+                frame.save("infinite-ocean-horizon");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn crest_history_accumulates_decays_and_resets_on_camera_cut() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        let spectrum = OceanSpectrumConfig {
+            resolution: 64,
+            amplitude_scale: 3.0,
+            foam_threshold: 0.65,
+            ..Default::default()
+        };
+        let water = world
+            .spawn((
+                Water3d {
+                    wave_speed: 0.0,
+                    wave_model: WaterWaveModel::FftSpectrum(spectrum),
+                    foam_decay_rate: 1.0,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(0.0, 7.0, 17.0), Vec3::ZERO);
+        let sample = |test: &mut Harness, world: &mut World, time: f32| {
+            test.measure(water);
+            let frame = test.draw(world, camera, shot, time);
+            let pixels = test
+                .take_capture()
+                .foam
+                .unwrap()
+                .read(&test.gpu)
+                .pop()
+                .unwrap();
+            assert!(
+                pixels
+                    .iter()
+                    .all(|texel| texel[0].is_finite() && texel[1] == 0.0)
+            );
+            (
+                pixels.iter().map(|texel| texel[0]).sum::<f32>() / pixels.len() as f32,
+                frame,
+            )
+        };
+        let (initial, _) = sample(&mut test, &mut world, 0.0);
+        let (early, _) = sample(&mut test, &mut world, 0.18);
+        let (built, following) = sample(&mut test, &mut world, 0.62);
+        assert_eq!(initial, 0.0);
+        assert!(
+            early > 0.01 && built > early * 1.4,
+            "foam {initial}, {early}, {built}"
+        );
+        following.save("crest-foam-accumulated");
+        world.get_mut::<Water3d>(water).unwrap().wave_model =
+            WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                wind_speed: 0.0,
+                ..spectrum
+            });
+        let mut previous = built;
+        for (time, step) in [(0.82_f32, 0.20_f32), (1.12, 0.30), (1.52, 0.40)] {
+            let (mass, frame) = sample(&mut test, &mut world, time);
+            assert!(
+                (mass / previous - (-step).exp()).abs() < 0.004,
+                "{mass} after {previous} over {step}"
+            );
+            previous = mass;
+            if time == 1.52 {
+                frame.save("crest-foam-decaying");
+            }
+        }
+        assert!(previous > 0.005);
+        world.entity_mut(camera).insert(CameraCut3d::default());
+        let (reset, _) = sample(&mut test, &mut world, 1.52);
+        assert_eq!(reset, 0.0);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn crest_transmission_and_contact_ripples_have_separate_visual_signals() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        let shot = Shot::new(Vec3::new(0.0, 3.5, 15.0), Vec3::ZERO);
+        let light = sun(&mut world, Vec3::new(0.0, 6.0, -24.0), 1.5);
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(30.0),
+                    subdivisions: 96,
+                    wave_amplitude: 0.42,
+                    wave_speed: 0.0,
+                    foam_depth: 0.0,
+                    subsurface_color: Color::BLACK,
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ))
+            .id();
+        let opaque = test.draw(&mut world, camera, shot, 0.0);
+        world.get_mut::<Water3d>(water).unwrap().subsurface_color =
+            Water3d::default().subsurface_color;
+        let backlit = test.draw(&mut world, camera, shot, 0.0);
+        let green_crests = backlit
+            .rgba
+            .chunks_exact(4)
+            .zip(opaque.rgba.chunks_exact(4))
+            .filter(|(lit, base)| {
+                lit[1] > base[1].saturating_add(22) && lit[0].abs_diff(base[0]) < 16
+            })
+            .count();
+        assert!(green_crests > 300, "{green_crests} emerald crest pixels");
+        backlit.save("backlit-emerald-crests");
+        world.despawn(light);
+        sun(&mut world, Vec3::new(0.0, 6.0, 24.0), 1.5);
+        let facing = test.draw(&mut world, camera, shot, 0.0);
+        world.get_mut::<Water3d>(water).unwrap().subsurface_color = Color::BLACK;
+        let facing_control = test.draw(&mut world, camera, shot, 0.0);
+        assert!(facing.changed(&facing_control, 12) < green_crests / 5);
+
+        let beach = Transform3d {
+            translation: Vec3::new(0.0, -0.22, -3.0),
+            rotation: Quat::from_rotation_x(0.18),
+            ..Default::default()
+        };
+        let sand = Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.50, 0.38, 0.20),
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        })
+        .unwrap();
+        world.spawn((
+            Mesh3d(geometry::cuboid(Vec3::new(25.0, 0.4, 29.0)).unwrap()),
+            StandardMaterial(Arc::new(sand)),
+            GlobalTransform3d::from_transform(beach),
+        ));
+        {
+            let mut water = world.get_mut::<Water3d>(water).unwrap();
+            water.wave_amplitude = 0.0;
+            water.foam_depth = 0.56;
+        }
+        let contact = test.draw(&mut world, camera, shot, 0.0);
+        let rolled = test.draw(&mut world, camera, shot, 0.48);
+        let animated = rolled.changed(&contact, 16);
+        assert!(animated > 140, "{animated} animated contact pixels");
+        rolled.save("tropical-shoreline-ripples");
+        world.get_mut::<Water3d>(water).unwrap().foam_depth = 0.0;
+        let no_ripples = test.draw(&mut world, camera, shot, 0.48);
+        let same = test.draw(&mut world, camera, shot, 1.14);
+        assert_eq!(no_ripples.rgba, same.rgba);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn moving_hull_creates_a_kelvin_wake_and_launches_gpu_spray() {
+        let mut test = Harness::new();
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let camera = world.spawn(Camera3d::default()).id();
+        let water_settings = Water3d {
+            wave_amplitude: 0.0,
+            foam_depth: 0.0,
+            subdivisions: 96,
+            size: Vec2::splat(40.0),
+            ..Default::default()
+        };
+        let water = world.spawn(water_settings).id();
+        let boat = world
+            .spawn((
+                WorldInteractor3d {
+                    shape: InteractorShape3d::Capsule {
+                        half_height: 0.85,
+                        radius: 0.60,
+                        axis: Vec3::Z,
+                    },
+                    wake_strength: 1.4,
+                    velocity_override: Some(Vec3::ZERO),
+                    ..Default::default()
+                },
+                Transform3d::from_xyz(0.0, 0.1, -6.0),
+            ))
+            .id();
+        let shot = Shot::new(Vec3::new(3.0, 8.0, 15.0), Vec3::new(0.0, 0.0, -3.0));
+        let step = Duration::from_millis(100);
+        app.update_with_delta(step).unwrap();
+        let stationary = test.draw(app.world_mut().unwrap(), camera, shot, 0.0);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<WorldInteractor3d>(boat)
+            .unwrap()
+            .velocity_override = Some(Vec3::NEG_Z * 8.0);
+        app.update_with_delta(step).unwrap();
+        test.measure(water);
+        let moving = test.draw(app.world_mut().unwrap(), camera, shot, 0.35);
+        let foam = test
+            .take_capture()
+            .foam
+            .unwrap()
+            .read(&test.gpu)
+            .pop()
+            .unwrap();
+        assert!(foam.iter().filter(|texel| texel[1] > 0.15).count() > 120);
+        assert!(moving.changed(&stationary, 20) > 500);
+        moving.save("kelvin-boat-wake");
+
+        let world = app.world_mut().unwrap();
+        let mut spray = water_settings.default_spray_emitter();
+        assert_eq!(spray.spawn_rate, 0.0);
+        let wind = WorldWind3d {
+            speed: 12.0,
+            direction: Vec2::X,
+            ..Default::default()
+        };
+        let emitter_pose = Transform3d::from_xyz(0.0, 0.0, -5.0);
+        let anchor = GlobalTransform3d::from_transform(emitter_pose);
+        water_settings.sync_spray_emitter(
+            &anchor,
+            &wind,
+            world.resource::<WorldInteractorState3d>(),
+            &mut spray,
+        );
+        assert!(spray.spawn_rate > 100.0 && spray.initial_velocity.x > 1.0);
+        assert!(
+            matches!(spray.spawn_shape, GpuParticleSpawnShape3d::Box { half_extents } if half_extents.y > 0.0)
+        );
+        let emitter = world.spawn((spray, emitter_pose)).id();
+        app.update_with_delta(step).unwrap();
+        // Step two frames so the GPU compute pass integrates the virtual-time-driven spray upward
+        // above the water depth plane before comparing against the no-spray frame.
+        let _ = test.draw(app.world_mut().unwrap(), camera, shot, 0.35);
+        app.update_with_delta(step).unwrap();
+        let with_spray = test.draw(app.world_mut().unwrap(), camera, shot, 0.45);
+        app.world_mut().unwrap().despawn(emitter);
+        let no_spray = test.draw(app.world_mut().unwrap(), camera, shot, 0.45);
+        assert!(with_spray.changed(&no_spray, 9) > 12);
+        with_spray.save("gpu-spray-over-wake");
+    }
+}

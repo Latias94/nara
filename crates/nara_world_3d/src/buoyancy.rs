@@ -5,6 +5,7 @@ use nara_ecs::{
     prelude::{Commands, IntoScheduleConfigs, Query, Res},
 };
 use nara_physics3d::{MassProperties3d, Physics3dSet, RigidBody3d, StepForce3d, Velocity3d};
+use nara_render_3d::WorldWind3d;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d, propagate_spatial_3d};
 
 use crate::{Water3d, WaterSurfaceSample};
@@ -85,10 +86,12 @@ struct FloaterBody {
 fn apply_water_forces(
     mut commands: Commands,
     time: Res<FixedTime>,
+    wind: Option<Res<WorldWind3d>>,
     waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
     mut hulls: Query<FloaterBody>,
 ) {
     let seconds = time.elapsed().as_secs_f64();
+    let world_wind = wind.as_deref().copied();
     for hull in &mut hulls {
         let floater = hull.floater;
         let mut force = Vec3::ZERO;
@@ -109,7 +112,7 @@ fn apply_water_forces(
                 let weight = density / floater.sample_points.len() as f32;
                 for &local in &floater.sample_points {
                     let point = transform.transform_point3(local);
-                    let Some(surface) = highest_surface(&waters, point, seconds) else {
+                    let Some(surface) = highest_surface(&waters, point, seconds, world_wind) else {
                         continue;
                     };
                     let submerged = (surface.height - point.y).clamp(0.0, depth);
@@ -154,6 +157,7 @@ fn highest_surface(
     waters: &Query<(Entity, &Water3d, &GlobalTransform3d)>,
     point: Vec3,
     time: f64,
+    wind: Option<WorldWind3d>,
 ) -> Option<WaterSurfaceSample> {
     if !point.is_finite() {
         return None;
@@ -161,14 +165,17 @@ fn highest_surface(
     waters
         .iter()
         .filter_map(|(entity, water, transform)| {
-            if !water.size.is_finite() || water.size.min_element() <= 0.0 {
+            if !water.infinite_ocean && (!water.size.is_finite() || water.size.min_element() <= 0.0)
+            {
                 return None;
             }
-            let (xz, sample) =
-                water.evaluate_surface(transform.affine(), Vec2::new(point.x, point.z), time)?;
-            xz.abs()
-                .cmple(water.size * 0.5)
-                .all()
+            let (xz, sample) = water.evaluate_surface(
+                transform.affine(),
+                Vec2::new(point.x, point.z),
+                time,
+                wind,
+            )?;
+            (water.infinite_ocean || xz.abs().cmple(water.size * 0.5).all())
                 .then_some((entity, sample))
         })
         .max_by(|(a, first), (b, second)| first.height.total_cmp(&second.height).then(b.cmp(a)))
