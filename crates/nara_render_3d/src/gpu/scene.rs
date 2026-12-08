@@ -9,13 +9,13 @@ use nara_asset::{image::ImageAsset, model::VertexSkin};
 use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewLoadOp, ViewMapping3d,
-    ViewportRect,
+    Extent2d, ExtractedView, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId, ViewLoadOp,
+    ViewMapping3d, ViewportRect,
 };
 use nara_render_data::RenderLayers;
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Children, Frustum, GlobalTransform3d},
+    spatial::{Children, GlobalTransform3d},
 };
 
 use crate::{
@@ -33,7 +33,7 @@ use super::{
     instances::InstanceTable,
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
-    reflections::{Environments, Probe, ReflectionExtractor},
+    reflections::{Environments, IrradianceExtractor, IrradianceProbe, Probe, ReflectionExtractor},
     shadows::CASCADE_COUNT,
 };
 
@@ -89,8 +89,10 @@ pub(super) struct Scene {
     outlined: Option<HashMap<Entity, bool>>,
     light_scene: SceneLights,
     reflection_extractor: ReflectionExtractor,
+    irradiance_extractor: IrradianceExtractor,
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
+    pub(super) irradiance_probes: Vec<IrradianceProbe>,
 }
 
 #[derive(Default)]
@@ -174,6 +176,7 @@ impl Scene {
         self.target.clear();
         self.environments.take();
         self.probes.clear();
+        self.irradiance_probes.clear();
         for view in frame
             .views()
             .iter()
@@ -295,23 +298,21 @@ impl Scene {
     pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
         self.environments.take();
         self.probes.clear();
+        self.irradiance_probes.clear();
         if self.instances.draws.is_empty() {
             return;
         }
-        let frusta: Vec<_> = self
-            .view_order
-            .iter()
-            .filter_map(|&id| {
-                let view = draws.view(id).ok()?;
-                if !view.needs_lighting() {
-                    return None;
-                }
-                Frustum::from_clip_matrix(view.camera.mapping.world_to_clip_matrix())
-            })
-            .collect();
-        if !frusta.is_empty() {
+        let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
+            let &id = self.view_order.get(index)?;
+            let view = draws.view(id).ok()?;
+            view.needs_lighting().then_some((view.layers, view.frustum))
+        });
+        let frusta = lit_views.iter().flatten().map(|(_, frustum)| frustum);
+        if frusta.clone().next().is_some() {
             self.reflection_extractor
-                .capture(world, &frusta, &mut self.probes);
+                .capture(world, frusta, &mut self.probes);
+            self.irradiance_extractor
+                .capture(world, &lit_views, &mut self.irradiance_probes);
         }
     }
 

@@ -25,7 +25,7 @@ use super::{
     local_shadows::TileData,
     material::{Alpha, SurfaceData, TEXTURE_SLOTS},
     mesh::Vertex,
-    reflections::ReflectionData,
+    reflections::ProbeBufferLayout,
     scene::ViewData,
 };
 
@@ -218,7 +218,17 @@ impl Pipelines {
                 ibl_sampler,
                 storage_entry::<u32>(13, FRAGMENT),
                 texture_layout_entry(14),
-                storage_entry::<ReflectionData>(16, FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
             ],
         );
         let sky_view_layout = layout(
@@ -229,7 +239,7 @@ impl Pipelines {
                 sampler_layout_entry(3),
                 specular,
                 ibl_sampler,
-                storage_entry::<ReflectionData>(16, FRAGMENT),
+                storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
             ],
         );
         let view_entry = buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform);
@@ -773,7 +783,11 @@ mod tests {
 
     use super::*;
     use crate::Material3d;
-    use crate::gpu::{clusters::ClusterView, fog::ViewFog, reflections::ProbeData};
+    use crate::gpu::{
+        clusters::ClusterView,
+        fog::ViewFog,
+        reflections::{ProbeHeader, ReflectionProbeData},
+    };
 
     #[test]
     fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
@@ -885,7 +899,7 @@ mod tests {
         let name = &entry.name;
         assert!(uniforms <= 12, "{name} uses {uniforms} uniform buffers");
         if entry.stage == ShaderStage::Fragment {
-            assert!(sampled <= 14, "{name} uses {sampled} sampled textures");
+            assert!(sampled <= 15, "{name} uses {sampled} sampled textures");
             assert!(storage <= 7, "{name} uses {storage} storage buffers");
             assert!(samplers <= 16, "{name} uses {samplers} samplers");
         } else {
@@ -921,8 +935,9 @@ mod tests {
             ("ViewData", size_of::<ViewData>()),
             ("ViewFog", size_of::<ViewFog>()),
             ("ClusterView", size_of::<ClusterView>()),
-            ("ReflectionData", size_of::<ReflectionData>()),
-            ("ReflectionProbeData", size_of::<ProbeData>()),
+            ("ProbeData", size_of::<ProbeBufferLayout>()),
+            ("ProbeHeader", size_of::<ProbeHeader>()),
+            ("ReflectionProbeData", size_of::<ReflectionProbeData>()),
             ("DrawData", size_of::<DrawData>()),
             ("SurfaceData", size_of::<SurfaceData>()),
             ("Light", size_of::<LightData>()),

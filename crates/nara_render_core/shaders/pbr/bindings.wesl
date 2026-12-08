@@ -51,14 +51,19 @@ struct LocalShadowTile {
 };
 
 struct DrawData {
-    world_from_local: mat4x4<f32>,
-    normal_from_local: mat4x4<f32>,
+    // Affine rows, stored as columns, with the implicit final row (0, 0, 0, 1).
+    world_from_local_rows: mat3x4f,
+    local_from_world_rows: mat3x4f,
     skin_offset: u32,
     skin_count: u32,
     surface_index: u32,
     flags: u32,
     // Mesh and weight word offsets, morph target count, and signed LOD dither threshold.
     morph: vec4u,
+    // Chart scale and offset in the bound array's UV space.
+    lightmap_uv_rect: vec4f,
+    // Array slice, UV selection and flags, intensity bits, reserved.
+    lightmap_meta: vec4u,
 };
 
 struct UvRows {

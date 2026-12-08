@@ -158,8 +158,8 @@ fn validates_padding_and_partitions_compiled_identity() {
 #[test]
 fn layout_tiers_accept_exact_texture_sampler_and_storage_budgets() {
     for (tier, textures, samplers) in [
-        (MaterialLayoutTier::FullPbr, 2, 4),
-        (MaterialLayoutTier::LeanPbr, 7, 9),
+        (MaterialLayoutTier::FullPbr, 1, 4),
+        (MaterialLayoutTier::LeanPbr, 6, 9),
         (MaterialLayoutTier::UnlitCustom, 15, 15),
     ] {
         for uses_scene_color in [false, true] {
@@ -349,8 +349,13 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
             "textureSampleLevel(custom_image, scene_color_sampler, input.uv0, 0.0).rgb"
         )
     );
+    let lean_scene_color = Material3dOptions {
+        tier: MaterialLayoutTier::LeanPbr,
+        uses_scene_color: true,
+        ..Default::default()
+    };
     assert!(matches!(
-        compile_material_3d(&sampler, None, options),
+        compile_material_3d(&sampler, None, lean_scene_color),
         Err(Material3dShaderError::HookResource {
             hook: "vertex_displace",
             binding: 3,
@@ -575,7 +580,7 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     if tier == MaterialLayoutTier::UnlitCustom {
                         [1, 2, slots, slots]
                     } else {
-                        [2, 7, slots + 4, slots + 2]
+                        [2, 7, slots + 5, slots + 2]
                     }
                 );
             }

@@ -16,11 +16,12 @@ import package::pbr::fragment::{
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(CUSTOM_MATERIAL) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
-@if(PBR_LIT) import package::pbr::ibl::{diffuse_environment, specular_environment};
-@if(PBR_FULL) import package::pbr::ibl::{brdf_lookup, environment_radiance};
+@if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_irradiance_probes};
+@if(PBR_LIT) import package::pbr::ibl::{brdf_lookup, specular_environment};
+@if(PBR_FULL) import package::pbr::ibl::environment_radiance;
 @if(!CUSTOM_MATERIAL) import package::pbr::ibl::environment;
 @if(PBR_FULL) import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
-@if(PBR_LIT) import package::pbr::reflections::reflection_data;
+@if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation};
 import package::pbr::vertex::{Varyings, mesh_varyings};
 
@@ -113,13 +114,16 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
     }
     var indirect = view.ambient.rgb * base * ((1.0 - metal) * visibility);
     @if(PBR_FULL) var coat_light = vec3f(0.0);
-    if view.counts.y != 0u || reflection_data.info.x != 0u {
+    let draw = draws[input.draw_index];
+    let has_lightmap = (draw.lightmap_meta.y & HAS_LIGHTMAP) != 0u;
+    let has_diffuse = view.counts.y != 0u || has_lightmap || has_irradiance_probes();
+    let has_specular = view.counts.y != 0u || probe_data.header.reflection_count != 0u;
+    var ks = vec3f(0.0);
+    var specular_light = vec3f(0.0);
+    if has_specular {
         let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
-        let ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
-        if view.counts.y != 0u {
-            indirect += diffuse_environment(n) * base * (vec3(1.0) - ks) * ((1.0 - metal) * visibility);
-        }
-        indirect += specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
+        ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
+        specular_light = specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         @if(PBR_FULL) if coat.amount > 0.0 {
             let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.world);
             let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
@@ -130,10 +134,18 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
             let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
             sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
         }
+    } else if has_diffuse {
+        let brdf = brdf_lookup(no_v, rough).xy;
+        ks = clamp(f0 * brdf.x + brdf.y, vec3f(0.0), vec3f(1.0));
     }
+    if has_diffuse {
+        let irradiance = diffuse_gi(draw, input.uv0, input.uv1, input.world, n);
+        indirect += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * visibility);
+    }
+    indirect += specular_light;
     @if(PBR_FULL) var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
     @if(!PBR_FULL) var outgoing = indirect * ao;
-    let receives_shadows = (draws[input.draw_index].flags & NO_SHADOW_RECEIVER) == 0u;
+    let receives_shadows = (draw.flags & NO_SHADOW_RECEIVER) == 0u;
     let rotation = shadow_rotation(input.position.xy);
     let local_range = cluster_lights(input.position.xy, input.world);
     let light_count = view.counts.w + local_range.y - local_range.x;

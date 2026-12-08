@@ -46,6 +46,7 @@ mod gtao_render_tests;
 mod ibl;
 mod instances;
 mod lighting;
+mod lightmap;
 mod local_shadows;
 mod lod;
 mod material;
@@ -80,6 +81,7 @@ use gpu_driven::{GpuDriven, IndirectView};
 pub use gpu_driven::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 use gtao::GtaoPipelines;
 use ibl::IblCache;
+use lightmap::{LightmapCache, LightmapViews};
 use lod::LodViews;
 use material::{Alpha, ImageBindings};
 use mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices};
@@ -92,7 +94,7 @@ pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
 pub use pso_delivery::{open_archive_with_pso, read_pso_manifest};
 use raster::{ColorBindings, DepthPhase, ShadowFallback};
-use reflections::ReflectionBuffer;
+use reflections::ProbeBuffer;
 use scene::{Background, CapturedScene, Scene};
 use shadow_pass::ShadowCommand;
 use vfx::GpuVfx;
@@ -159,6 +161,7 @@ pub struct Gpu3dPass {
     extraction_started: bool,
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
+    lightmap_views: LightmapViews,
     #[cfg(feature = "interaction")]
     mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
@@ -461,7 +464,7 @@ impl Gpu3dPass {
         self.capture_draws(world, frame, outlines);
         self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
-            gpu.reflection_buffer.clear_target();
+            gpu.probe_buffer.clear_target();
         }
         let layers = self
             .scene
@@ -511,6 +514,7 @@ impl RenderViewPass for Gpu3dPass {
         }
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
+        self.lightmap_views.capture(world, frames);
         self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
@@ -555,6 +559,7 @@ impl RenderViewPass for Gpu3dPass {
         if !std::mem::take(&mut self.extraction_started) {
             self.target_captures.clear();
             self.lod_views.clear();
+            self.lightmap_views.clear();
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
@@ -570,6 +575,7 @@ impl RenderViewPass for Gpu3dPass {
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(self.frame);
             gpu.ibl.begin_frame();
+            gpu.lightmaps.begin_frame();
             gpu.color_bindings = None;
         }
     }
@@ -584,7 +590,7 @@ impl RenderViewPass for Gpu3dPass {
         self.driven.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.abort_frame();
-            gpu.reflection_buffer.clear_target();
+            gpu.probe_buffer.clear_target();
             if let Some(gtao) = &mut gpu.gtao {
                 gtao.clear_pending();
             }
@@ -940,6 +946,8 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         if self.uploaded.is_none() {
+            gpu.lightmaps
+                .prepare(context, &mut self.scene.instances, &self.lightmap_views);
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
                 context,
@@ -1150,7 +1158,8 @@ struct DeviceData {
     shadow_fallback: Option<ShadowFallback>,
     color_bindings: Option<ColorBindings>,
     ibl: IblCache,
-    reflection_buffer: ReflectionBuffer,
+    lightmaps: LightmapCache,
+    probe_buffer: ProbeBuffer,
     gtao: Option<GtaoPipelines>,
     normal: Option<wgpu::RenderPipeline>,
     msaa: Option<MsaaPipelines>,
@@ -1175,7 +1184,8 @@ impl DeviceData {
             shadow_fallback: None,
             color_bindings: None,
             ibl: IblCache::default(),
-            reflection_buffer: ReflectionBuffer::default(),
+            lightmaps: LightmapCache::default(),
+            probe_buffer: ProbeBuffer::default(),
             gtao: None,
             normal: None,
             msaa: None,

@@ -22,8 +22,10 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let vertex = morph_vertex(base, vertex_index, draw.morph);
     let pose = skin(vertex, draw);
     let local = pose * vec4(vertex.position, 1.0);
-    let world = draw.world_from_local * vec4(local.xyz, 1.0);
-    let tangent = (draw.world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
+    let rows = draw.world_from_local_rows;
+    let world_from_local = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
+    let world = world_from_local * vec4(local.xyz, 1.0);
+    let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
     // Cofactors follow the deformed triangle winding. Compensate for the pipeline's
     // front-face flip when the draw shares one reflected pose, then orient per fragment.
     let a = cross(pose[1].xyz, pose[2].xyz);
@@ -31,7 +33,7 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let c = cross(pose[0].xyz, pose[1].xyz);
     let skin_sign = select(1.0, -1.0, (draw.flags & REFLECTED_SKIN) != 0u);
     let local_normal = (mat3x3(a, b, c) * vertex.normal) * skin_sign;
-    let normal = draw.normal_from_local * vec4(local_normal, 0.0);
+    let normal = draw.local_from_world_rows * local_normal;
     let world_sign = select(1.0, -1.0, (draw.flags & REFLECTED_TRANSFORM) != 0u);
     let world_normal = unit(normal.xyz, vec3f(0.0));
     let world_tangent = vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * world_sign * skin_sign);

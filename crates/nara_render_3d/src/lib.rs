@@ -9,6 +9,7 @@ mod environment_map;
 mod fog;
 pub mod geometry;
 mod gpu;
+mod lightmap;
 mod lod;
 pub mod material;
 mod model_scene;
@@ -37,6 +38,7 @@ pub use gpu::{
 };
 #[cfg(any(unix, windows))]
 pub use gpu::{open_archive_with_pso, read_pso_manifest};
+pub use lightmap::*;
 pub use lod::{
     LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
     ShadowLodPolicy,

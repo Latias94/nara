@@ -10,7 +10,7 @@ use nara_asset::{
     image::ImageAsset,
     model::{Material3dAsset, MeshAsset, MeshTopology},
 };
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::{
     Entity, Ref, World,
     bevy_ecs::{
@@ -20,12 +20,13 @@ use nara_ecs::{
 };
 use nara_render_core::{RenderImage2d, RenderViewId};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use crate::{
-    BaseColorRenderImage, LodGroup3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
-    MeshSkin3d, NotShadowCaster, NotShadowReceiver, SkinnedMesh, StandardMaterial,
-    model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
+    BaseColorRenderImage, Lightmap3d, LodGroup3d, Material3d, Material3dOptions,
+    MaterialLayoutTier, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster,
+    NotShadowReceiver, SkinnedMesh, StandardMaterial, model_scene::ModelMorphWeights,
+    vfx::NotDecalReceiver,
 };
 
 use super::{
@@ -61,14 +62,17 @@ type LodQuery = (
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct DrawData {
-    world_from_local: Matrix,
-    normal_from_local: Matrix,
+    // Each affine transform stores three rows; the last row is always (0, 0, 0, 1).
+    world_from_local_rows: [[f32; 4]; 3],
+    local_from_world_rows: [[f32; 4]; 3],
     skin_offset: u32,
     pub(super) skin_count: u32,
     surface_index: u32,
     flags: u32,
     // The fourth lane stores the signed LOD dither threshold.
     morph: [u32; 4],
+    pub(super) lightmap_uv_rect: [f32; 4],
+    pub(super) lightmap_meta: [u32; 4],
 }
 
 impl DrawData {
@@ -85,8 +89,15 @@ impl DrawData {
         }
         let normal = model.inverse().transpose();
         normal.is_finite().then(|| Self {
-            world_from_local: model.to_cols_array_2d(),
-            normal_from_local: normal.to_cols_array_2d(),
+            world_from_local_rows: *model
+                .transpose()
+                .to_cols_array_2d()
+                .first_chunk()
+                .expect("three affine rows"),
+            local_from_world_rows: *normal
+                .to_cols_array_2d()
+                .first_chunk()
+                .expect("three affine rows"),
             flags: u32::from(determinant < 0.0) * REFLECTED_TRANSFORM,
             ..Self::zeroed()
         })
@@ -113,6 +124,7 @@ pub(super) struct Draw {
     pub(super) no_shadow_caster: bool,
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
+    pub(super) lightmap: Option<Lightmap3d>,
     uncertain_winding: bool,
 }
 
@@ -344,6 +356,15 @@ impl InstanceTable {
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(material.shader, self.last_good.get(&entity.id()).copied());
+        let lightmap = if route.pbr && world.component_id::<Lightmap3d>().is_some() {
+            draw_lightmap(world, entity)
+                .filter(|map| {
+                    map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
+                })
+                .cloned()
+        } else {
+            None
+        };
         let material_changed =
             previous.is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
         self.order.try_reserve(1).map_err(|_| CAPACITY)?;
@@ -361,6 +382,7 @@ impl InstanceTable {
             draw.layers = layers;
             draw.no_shadow_caster = no_shadow_caster;
             draw.no_decal_receiver = no_decal_receiver;
+            draw.lightmap = lightmap;
             let flags = &mut self.data[slot].flags;
             if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
                 *flags ^= NO_SHADOW_RECEIVER;
@@ -382,7 +404,11 @@ impl InstanceTable {
             previous_data
         };
         let Some(mut data) = data else { return Ok(()) };
-        data.surface_index = previous_data.map_or(0, |data| data.surface_index);
+        if let Some(previous) = previous_data {
+            data.surface_index = previous.surface_index;
+            data.lightmap_uv_rect = previous.lightmap_uv_rect;
+            data.lightmap_meta = previous.lightmap_meta;
+        }
         let mesh = MeshKey(Arc::clone(mesh));
         let (bounds, uncertain_winding) = if deformed {
             self.deform(world, entity, &mesh, transform.affine(), &mut data)?
@@ -433,6 +459,7 @@ impl InstanceTable {
             no_shadow_caster,
             no_decal_receiver,
             transform: transform.affine(),
+            lightmap,
             uncertain_winding,
         };
         let slot = if let Some(slot) = slot {
@@ -524,7 +551,8 @@ impl InstanceTable {
         let palette = if skin.is_none() {
             &[][..]
         } else if let Some(binding) = entity.get::<MeshSkin3d>() {
-            let mesh_from_world = Mat4::from_cols_array_2d(&data.normal_from_local).transpose();
+            let [x, y, z] = data.local_from_world_rows.map(Vec4::from_array);
+            let mesh_from_world = Mat4::from_cols(x, y, z, Vec4::W).transpose();
             binding.write_palette(world, mesh_from_world, &mut self.skin_palette);
             self.skin_palette.as_slice()
         } else {
@@ -582,6 +610,24 @@ impl InstanceTable {
         });
         Ok((bounds, winding == SkinWinding::Uncertain))
     }
+}
+
+fn draw_lightmap<'a>(world: &'a World, entity: EntityRef<'a>) -> Option<&'a Lightmap3d> {
+    if let Some(lightmap) = entity.get::<Lightmap3d>() {
+        return Some(lightmap);
+    }
+    let mut parent = entity.get::<ChildOf>();
+    for _ in 0..world.entities().len() {
+        let ancestor = parent?.parent();
+        let ancestor = world.get_entity(ancestor).ok()?;
+        if (ancestor.contains::<ModelNode3d>() || ancestor.contains::<ModelScene3d>())
+            && let Some(lightmap) = ancestor.get::<Lightmap3d>()
+        {
+            return Some(lightmap);
+        }
+        parent = ancestor.get::<ChildOf>();
+    }
+    None
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

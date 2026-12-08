@@ -8,16 +8,34 @@ struct ReflectionProbeData {
     array_layer: vec4u,
 };
 
-struct ReflectionData {
-    // Number of local probes, followed by the camera layers in packet order.
-    info: vec4u,
+struct ProbeHeader {
+    reflection_count: u32,
+    irradiance_offset: u32,
+    irradiance_count: u32,
+    irradiance_views: u32,
     camera_slots: array<u32, 16>,
-    probes: array<ReflectionProbeData>,
+};
+
+struct ProbeData {
+    header: ProbeHeader,
+    // Reflection records followed by irradiance records. Offsets count vec4 words.
+    words: array<vec4u>,
 };
 
 @group(0) @binding(10) var ibl_specular_cube: texture_cube_array<f32>;
 @group(0) @binding(12) var ibl_sampler: sampler;
-@group(0) @binding(16) var<storage, read> reflection_data: ReflectionData;
+@group(0) @binding(16) var<storage, read> probe_data: ProbeData;
+
+fn reflection_probe(index: u32) -> ReflectionProbeData {
+    let first = index * 5u;
+    return ReflectionProbeData(
+        mat3x3f(bitcast<vec3f>(probe_data.words[first].xyz),
+            bitcast<vec3f>(probe_data.words[first + 1u].xyz),
+            bitcast<vec3f>(probe_data.words[first + 2u].xyz)),
+        bitcast<vec4f>(probe_data.words[first + 3u]),
+        probe_data.words[first + 4u],
+    );
+}
 
 fn sample_reflection(direction: vec3f, roughness: f32, layer: u32) -> vec3f {
     let mip = roughness * f32(textureNumLevels(ibl_specular_cube) - 1u);
@@ -25,7 +43,7 @@ fn sample_reflection(direction: vec3f, roughness: f32, layer: u32) -> vec3f {
 }
 
 fn sample_camera_reflection(direction: vec3f, roughness: f32) -> vec3f {
-    return sample_reflection(direction, roughness, reflection_data.camera_slots[view.reflection_view.x]);
+    return sample_reflection(direction, roughness, probe_data.header.camera_slots[view.reflection_view.x]);
 }
 
 fn box_project(probe: ReflectionProbeData, local: vec3f, origin_offset: vec3f, direction: vec3f) -> vec3f {
@@ -39,7 +57,7 @@ fn box_project(probe: ReflectionProbeData, local: vec3f, origin_offset: vec3f, d
 }
 
 fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fallback: vec3f) -> vec3f {
-    if reflection_data.info.x == 0u {
+    if probe_data.header.reflection_count == 0u {
         return fallback;
     }
     let start = view.reflection_view.y;
@@ -49,7 +67,7 @@ fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fall
     var remaining = 1.0;
     var radiance = vec3f(0.0);
     for (var index = first; index < end; index += 1u) {
-        let probe = reflection_data.probes[cluster_words[index]];
+        let probe = reflection_probe(cluster_words[index]);
         let origin_offset = world - probe.center_blend.xyz;
         let local = probe.world_to_box * origin_offset;
         let edge = 1.0 - max(abs(local.x), max(abs(local.y), abs(local.z)));

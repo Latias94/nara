@@ -257,7 +257,7 @@ fn check_texture_sampler_budgets(
     for (resource, max, count) in [
         (
             "sampled textures",
-            MAX_SAMPLED_TEXTURES - slots - if lit { 4 } else { 0 },
+            MAX_SAMPLED_TEXTURES - slots - if lit { 5 } else { 0 },
             textures,
         ),
         (
