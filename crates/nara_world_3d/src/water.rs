@@ -629,8 +629,15 @@ impl RenderFeature3d for WaterFeature3d {
                 .filter(|reflection| &reflection.device == gpu.device())
                 .and_then(|reflection| reflection.output.native_view().cloned());
             let resolution = water.subdivisions.clamp(2, 256);
-            let phase = f64::from(finite(water.wave_speed, 1.0)) * self.elapsed;
-            let time = finite(phase as f32, 0.0);
+            let wave_speed = finite(water.wave_speed, 1.0).clamp(-1024.0, 1024.0);
+            let phase = f64::from(wave_speed) * self.elapsed;
+            // Keep FFT dispersion phase `omega * seconds` strictly finite for all resolutions
+            // (`max_omega <= 300 rad/s` at patch_size >= 1 m, resolution <= 256 -> `300 * 1e6 << f32::MAX`).
+            let time = if phase.is_finite() {
+                phase.rem_euclid(1_000_000.0) as f32
+            } else {
+                0.0
+            };
             let phase = [1.0, 1.37, 1.79, 0.0]
                 .map(|octave| (phase * octave).rem_euclid(std::f64::consts::TAU) as f32);
             let max_freq = (1.0e5 / water.size.max_element().max(1.0)).min(1024.0);

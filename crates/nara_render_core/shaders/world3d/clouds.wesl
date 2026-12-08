@@ -71,16 +71,34 @@ public fn upsample_volume(
     let tolerance = max(0.35, limit * 0.08);
     var result = vec4f(0.0);
     var total = 0.0;
+    var best_sample = vec4f(0.0);
+    var best_limit = limit;
+    var best_diff = 1.0e20;
     for (var i = 0u; i < 4u; i += 1u) {
         let coord = clamp(first + taps[i], vec2i(0), vec2i(size) - 1);
         let sample_uv = (vec2f(coord) + 0.5) / vec2f(size);
         let texel = volume_texel(view, textureDimensions(depth_image), sample_uv);
-        let tap_limit = volume_end(ray, textureLoad(depth_image, texel, 0), distance_cap);
-        let weight = weights[i] * (1.0 - smoothstep(0.0, tolerance, abs(tap_limit - limit)));
-        result += textureLoad(volume, coord, 0) * weight;
+        let tap_ray = volume_ray(view, texel);
+        let tap_limit = volume_end(tap_ray, textureLoad(depth_image, texel, 0), distance_cap);
+        let sample_val = textureLoad(volume, coord, 0);
+        let diff = abs(tap_limit - limit);
+        if diff < best_diff {
+            best_diff = diff;
+            best_sample = sample_val;
+            best_limit = tap_limit;
+        }
+        // Reject taps integrating significantly past the current pixel's foreground occluder.
+        let behind_reject = select(1.0, 0.0, tap_limit > limit + tolerance);
+        let weight = weights[i] * behind_reject * (1.0 - smoothstep(0.0, tolerance, diff));
+        result += sample_val * weight;
         total += weight;
     }
-    return result / max(total, 1e-4);
+    if total > 1e-4 {
+        return result / total;
+    }
+    // Depth discontinuity fallback: preserve foreground scattering proportional to unoccluded depth.
+    let scale = clamp(limit / max(best_limit, 1e-3), 0.0, 1.0);
+    return best_sample * scale;
 }
 
 struct CloudUniform {
