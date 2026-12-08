@@ -22,6 +22,7 @@ use crate::{
     AtmosphericSky3d, Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
     GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d,
     Skybox, resolve_image_product,
+    sky::{environment_intensity, scale_atmosphere_radiance},
 };
 
 use super::{
@@ -207,17 +208,6 @@ impl Background {
     }
 }
 
-impl ViewSettings {
-    fn environment_intensity(&self) -> f32 {
-        let intensity = self.environment.intensity;
-        if intensity.is_finite() {
-            intensity.max(0.0)
-        } else {
-            1.0
-        }
-    }
-}
-
 impl Scene {
     pub(super) fn capture(
         &mut self,
@@ -390,12 +380,12 @@ impl Scene {
         };
         let (sky_horizon, sky_zenith) = match settings.and_then(|view| view.background.as_ref()) {
             Some(Background::Atmosphere(sky)) => {
-                let intensity = settings.map_or(1.0, ViewSettings::environment_intensity);
+                let intensity =
+                    settings.map_or(1.0, |view| environment_intensity(view.environment));
                 let (horizon, zenith) = sky.params.sample_horizon_zenith();
-                let limit = Vec3::splat(crate::sky::MAX_RADIANCE);
                 (
-                    (horizon * intensity).min(limit),
-                    (zenith * intensity).min(limit),
+                    scale_atmosphere_radiance(horizon, intensity),
+                    scale_atmosphere_radiance(zenith, intensity),
                 )
             }
             Some(Background::Skybox {
@@ -426,7 +416,7 @@ impl Scene {
         let lights = self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.layers));
         let environment =
             settings.map_or_else(EnvironmentSettings3d::default, |view| view.environment);
-        let intensity = settings.map_or(1.0, ViewSettings::environment_intensity);
+        let intensity = environment_intensity(environment);
         let (sin, cos) = if environment.rotation_y.is_finite() {
             environment.rotation_y.sin_cos()
         } else {

@@ -5,7 +5,7 @@ use nara_asset::image::ImageAsset;
 use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    MAX_VIEWS_PER_TARGET, RenderViewId,
+    MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
 use nara_scene::{
@@ -214,7 +214,7 @@ impl ProbeBuffer {
         };
         for (&id, slot) in scene.view_order.iter().zip(&mut header.camera_slots) {
             if let Some(source) = scene.camera_environment(id) {
-                *slot = baked_slot(cache, source)?;
+                *slot = baked_slot(cache, context.frame, source)?;
             }
         }
         self.bytes.clear();
@@ -223,7 +223,7 @@ impl ProbeBuffer {
             .map_err(|_| WgpuRenderError::Capacity(LABEL))?;
         self.bytes.extend_from_slice(bytemuck::bytes_of(&header));
         for probe in probes {
-            let slot = baked_slot(cache, probe.source())?;
+            let slot = baked_slot(cache, context.frame, probe.source())?;
             self.bytes
                 .extend_from_slice(bytemuck::bytes_of(&probe.data(slot)));
         }
@@ -279,10 +279,16 @@ fn select_irradiance_probes(probes: &[IrradianceProbe], max_count: usize) -> Vec
     selected
 }
 
-fn baked_slot(cache: &mut IblCache, source: IblSource<'_>) -> Result<u32, WgpuRenderError> {
-    cache.slot(source).ok_or(WgpuRenderError::InvalidTarget(
-        "3D environment must be baked before shading",
-    ))
+fn baked_slot(
+    cache: &mut IblCache,
+    frame: &RenderFramePacket,
+    source: IblSource<'_>,
+) -> Result<u32, WgpuRenderError> {
+    cache
+        .slot(frame, source)
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "3D environment must be baked before shading",
+        ))
 }
 
 pub(super) struct Probe {

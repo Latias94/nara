@@ -1,5 +1,5 @@
 import package::core::math::{PI};
-@if(ATMOSPHERIC_IBL) import package::pbr::atmosphere::{AtmosphereParams, atmospheric_sky};
+@if(ATMOSPHERIC_IBL) import package::pbr::atmosphere::{AtmosphereParams, DiskFilter, atmospheric_sky, disk_point_fraction};
 import package::pbr::charlie::{charlie_lambda, charlie_masking, charlie_smith};
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_band_weight, irradiance_basis};
 
@@ -148,14 +148,56 @@ fn project_ldr(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 @if(ATMOSPHERIC_IBL)
+fn cube_disk_filter(id: vec3u, direction: vec3f, texel_area: f32, side: u32, body: vec4f) -> DiskFilter {
+    let axis = abs(body.xyz);
+    let body_angle = 2.0 * max(axis.x, max(axis.y, axis.z)) / f32(side);
+    let point = disk_point_fraction(body.w, body_angle);
+    if point == 0.0 || dot(direction, body.xyz) <= 0.0 || length(cross(direction, body.xyz)) >= 2.0 * body_angle {
+        return DiskFilter(0.0, point);
+    }
+
+    // Splat the unresolved emitter to its four bilinear texels. Remapping off-face
+    // texels preserves their share of the solid angle at cube edges and corners.
+    let address = cube_address(body.xyz);
+    let position = address.uv * f32(side) - 0.5;
+    let origin = vec2i(floor(position));
+    let fraction = fract(position);
+    let limit = vec2i(i32(side) - 1);
+    var weight = 0.0;
+    for (var y = 0; y < 2; y += 1) {
+        for (var x = 0; x < 2; x += 1) {
+            let neighbor = origin + vec2i(x, y);
+            var texel = neighbor;
+            var face = address.face;
+            if any(neighbor < vec2i(0)) || any(neighbor > limit) {
+                let uv = face_uv(vec2f(neighbor) + 0.5, side);
+                let adjacent = cube_address(cube_direction(face, uv));
+                texel = clamp(vec2i(adjacent.uv * f32(side)), vec2i(0), limit);
+                face = adjacent.face;
+            }
+            if face == id.z && all(texel == vec2i(id.xy)) {
+                let bilinear = mix(1.0 - fraction, fraction, vec2f(f32(x), f32(y)));
+                weight += bilinear.x * bilinear.y;
+            }
+        }
+    }
+    return DiskFilter(weight / texel_area, point);
+}
+
+@if(ATMOSPHERIC_IBL)
 @compute @workgroup_size(8, 8)
 fn project_atmospheric_sky(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(output_cube);
     if any(id.xy >= size) { return; }
     let uv = face_uv(vec2f(id.xy) + 0.5, size.x);
     let direction = normalize(cube_direction(id.z, uv));
-    let footprint = 2.0 * inverseSqrt(1.0 + dot(uv, uv)) / f32(size.x);
-    textureStore(output_cube, id.xy, id.z, vec4f(atmospheric_sky(direction, atmosphere, footprint), 1.0));
+    let step = 2.0 / f32(size.x);
+    let footprint = step * inverseSqrt(1.0 + dot(uv, uv));
+    let texel_area = step * step * cube_jacobian(uv);
+    let sun = cube_disk_filter(id, direction, texel_area, size.x, atmosphere.sun);
+    let moon = cube_disk_filter(id, direction, texel_area, size.x, atmosphere.moon);
+    let radiance = atmospheric_sky(direction, atmosphere, footprint, sun, moon);
+    textureStore(output_cube, id.xy, id.z, vec4f(radiance, 1.0));
 }
 
 @if(!ATMOSPHERIC_IBL)

@@ -3,12 +3,14 @@ use std::{
     collections::{HashSet, VecDeque},
     f32::consts::PI,
     mem::size_of,
+    sync::Arc,
 };
 
 use nara_asset::image::{AddressMode, ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_core::Vec3;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};
 use nara_render_core::{
+    RenderFramePacket, RenderPresentationStamp, RenderTarget,
     gpu::{
         PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
         texture_layout_entry,
@@ -200,99 +202,128 @@ struct Fallback {
 struct CacheEntry {
     key: CacheKey,
     maps: EnvironmentViews,
-    pending: bool,
     atmosphere: Option<BakedAtmosphere>,
-    staged_atmosphere: Option<BakedAtmosphere>,
 }
 
-struct Lut {
-    buffer: wgpu::Buffer,
-    pending: bool,
+#[derive(Clone, Default)]
+struct IblResidency {
+    entries: VecDeque<CacheEntry>,
+    atlas: Option<SpecularAtlas>,
+    lut: Option<wgpu::Buffer>,
 }
 
-/// Per-device IBL products. The host calls `abort_frame` for a rejected submission.
+type TargetStamp = (RenderTarget, RenderPresentationStamp);
+
+struct StagedTarget {
+    stamp: TargetStamp,
+    before: Arc<IblResidency>,
+}
+
+/// GPU products shared by targets whose commands execute in queue order.
 #[derive(Default)]
 pub(super) struct IblCache {
     frame: u64,
-    entries: VecDeque<CacheEntry>,
-    lut: Option<Lut>,
+    published: Arc<IblResidency>,
+    recorded: Arc<IblResidency>,
+    staged: VecDeque<StagedTarget>,
     fallback: Option<Fallback>,
     baker: Option<Baker>,
-    atlas: Option<SpecularAtlas>,
-    staged_atlas: Option<SpecularAtlas>,
-    // Replacing a live layer edits a new atlas and keeps the old contents available to later
-    // target graphs and to the last successful frame if recording is rejected.
-    replaced: Option<VecDeque<CacheEntry>>,
 }
 
 impl IblCache {
     pub(super) fn begin_frame(&mut self) {
+        self.abort_frame();
         self.frame = self.frame.saturating_add(1);
-        if let Some(atlas) = self.staged_atlas.take() {
-            self.atlas = Some(atlas);
-        }
-        self.replaced = None;
-        for entry in &mut self.entries {
-            entry.pending = false;
-            if let Some(atmosphere) = entry.staged_atmosphere.take() {
-                entry.atmosphere = Some(atmosphere);
-            }
-        }
-        if let Some(lut) = &mut self.lut {
-            lut.pending = false;
-        }
     }
 
     pub(super) fn abort_frame(&mut self) {
-        if let Some(published) = self.replaced.take() {
-            self.entries = published;
-        } else {
-            self.entries.retain(|entry| !entry.pending);
+        self.staged.clear();
+        self.recorded = Arc::clone(&self.published);
+    }
+
+    fn stage(&mut self, frame: &RenderFramePacket) -> &mut IblResidency {
+        let stamp = Self::target_stamp(frame);
+        if self
+            .staged
+            .back()
+            .is_none_or(|target| target.stamp != stamp)
+        {
+            self.staged.push_back(StagedTarget {
+                stamp,
+                before: Arc::clone(&self.recorded),
+            });
         }
-        for entry in &mut self.entries {
-            entry.staged_atmosphere = None;
-        }
-        self.staged_atlas = None;
-        if self.lut.as_ref().is_some_and(|lut| lut.pending) {
-            self.lut = None;
+        Arc::make_mut(&mut self.recorded)
+    }
+
+    pub(super) fn submitted(&mut self, frame: &RenderFramePacket) {
+        let stamp = Self::target_stamp(frame);
+        if let Some(index) = self.staged.iter().position(|target| target.stamp == stamp) {
+            // The next target's starting state is this target's completed state. A rejected
+            // encoder is rolled back before a sibling can record against its GPU products.
+            let after = self
+                .staged
+                .get(index + 1)
+                .map_or(&self.recorded, |next| &next.before);
+            self.published = Arc::clone(after);
+            self.staged.drain(..=index);
         }
     }
 
-    // Planning precedes begin_frame. Recording checks again against the active frame because
-    // another destination in the same submission may already have recorded this bake.
+    pub(super) fn discard(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
+        // A recording rejection is reported before the next target starts. Later presentation
+        // invalidations can only refer to products that have already been submitted.
+        if self.staged.back().is_some_and(|pending| {
+            pending.stamp.0 == target && stamp.is_none_or(|stamp| pending.stamp.1 == stamp)
+        }) && let Some(pending) = self.staged.pop_back()
+        {
+            self.recorded = pending.before;
+        }
+    }
+
+    fn target_stamp(frame: &RenderFramePacket) -> TargetStamp {
+        (frame.target().logical_id(), frame.presentation_stamp())
+    }
+
     pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
-        self.needs_bake_at(source, self.frame.saturating_add(1))
+        Self::needs_bake_at(&self.published, source, self.frame.saturating_add(1))
     }
 
-    fn needs_bake_at(&self, source: IblSource<'_>, frame: u64) -> bool {
+    fn needs_bake_at(residency: &IblResidency, source: IblSource<'_>, frame: u64) -> bool {
         let key = source.key();
-        let Some(entry) = self.entries.iter().find(|entry| entry.key == key) else {
+        let Some(entry) = residency.entries.iter().find(|entry| entry.key == key) else {
             return true;
         };
         if let IblSource::Atmospheric(sky) = source {
             return entry
-                .staged_atmosphere
+                .atmosphere
                 .as_ref()
-                .or(entry.atmosphere.as_ref())
                 .is_none_or(|baked| sky.needs_update(baked, frame));
         }
         false
     }
 
-    fn atlas(&self) -> Option<&SpecularAtlas> {
-        self.staged_atlas.as_ref().or(self.atlas.as_ref())
+    pub(super) fn slot(&mut self, frame: &RenderFramePacket, source: IblSource<'_>) -> Option<u32> {
+        self.touch(frame, source).map(|maps| maps.slot)
     }
 
-    pub(super) fn slot(&mut self, source: IblSource<'_>) -> Option<u32> {
-        self.touch(source).map(|maps| maps.slot)
-    }
-
-    fn touch(&mut self, source: IblSource<'_>) -> Option<&EnvironmentViews> {
+    fn touch(
+        &mut self,
+        frame: &RenderFramePacket,
+        source: IblSource<'_>,
+    ) -> Option<&EnvironmentViews> {
         let key = source.key();
-        let index = self.entries.iter().position(|entry| entry.key == key)?;
-        let entry = self.entries.remove(index)?;
-        self.entries.push_back(entry);
-        self.entries.back().map(|entry| &entry.maps)
+        let index = self
+            .recorded
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)?;
+        if index + 1 != self.recorded.entries.len() {
+            let entries = &mut self.stage(frame).entries;
+            let entry = entries.remove(index)?;
+            entries.push_back(entry);
+        }
+        self.recorded.entries.back().map(|entry| &entry.maps)
     }
 
     pub(super) fn bake(
@@ -303,13 +334,17 @@ impl IblCache {
         target_environments: &HashSet<CacheKey>,
     ) -> Result<(), WgpuRenderError> {
         self.restore(context, source, target_environments)?;
-        if !self.needs_bake_at(source, self.frame) {
+        if !Self::needs_bake_at(&self.recorded, source, self.frame) {
             return Ok(());
         }
         let key = source.key();
-        let existing = self.entries.iter().position(|entry| entry.key == key);
+        let existing = self
+            .recorded
+            .entries
+            .iter()
+            .position(|entry| entry.key == key);
         let maps = if let Some(index) = existing {
-            self.entries[index].maps.clone()
+            self.recorded.entries[index].maps.clone()
         } else {
             let slot = self.reserve_slot(context, target_environments)?;
             let irradiance = irradiance_buffer(
@@ -319,9 +354,9 @@ impl IblCache {
             EnvironmentViews { irradiance, slot }
         };
         let specular = &self
-            .staged_atlas
+            .recorded
+            .atlas
             .as_ref()
-            .or(self.atlas.as_ref())
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing 3D environment cube array",
             ))?
@@ -329,7 +364,7 @@ impl IblCache {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
         baker.bake(context, source, &sampler, radiance, (specular, &maps))?;
-        let staged_atmosphere = match source {
+        let atmosphere = match source {
             IblSource::Atmospheric(sky) => Some(BakedAtmosphere {
                 radiance_key: sky.radiance_key(),
                 sun: Vec3::from_slice(&sky.params.sun),
@@ -338,15 +373,14 @@ impl IblCache {
             }),
             _ => None,
         };
+        let entries = &mut self.stage(context.frame).entries;
         if let Some(index) = existing {
-            self.entries[index].staged_atmosphere = staged_atmosphere;
+            entries[index].atmosphere = atmosphere;
         } else {
-            self.entries.push_back(CacheEntry {
+            entries.push_back(CacheEntry {
                 key,
                 maps,
-                pending: true,
-                atmosphere: None,
-                staged_atmosphere,
+                atmosphere,
             });
         }
         Ok(())
@@ -359,34 +393,36 @@ impl IblCache {
         target_environments: &HashSet<CacheKey>,
     ) -> Result<bool, WgpuRenderError> {
         let key = source.key();
-        if self.entries.iter().any(|entry| entry.key == key) {
+        if self.recorded.entries.iter().any(|entry| entry.key == key) {
             return Ok(true);
         }
         let Some(mut entry) = self
-            .replaced
-            .as_ref()
-            .and_then(|published| published.iter().find(|entry| entry.key == key))
+            .published
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
             .cloned()
         else {
             return Ok(false);
         };
         let slot = self.reserve_slot(context, target_environments)?;
-        let previous = self.atlas.as_ref().ok_or(WgpuRenderError::InvalidTarget(
-            "missing published 3D environment cube array",
-        ))?;
+        let previous = self
+            .published
+            .atlas
+            .as_ref()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing published 3D environment cube array",
+            ))?;
         let current = self
-            .staged_atlas
+            .recorded
+            .atlas
             .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing replacement 3D environment cube array",
             ))?;
         current.copy_from(context, previous, entry.maps.slot, slot);
         entry.maps.slot = slot;
-        entry.pending = true;
-        // Restoring the original atlas restores the published sky. A graph whose camera needs
-        // a newer version records its bake again into this slot.
-        entry.staged_atmosphere = None;
-        self.entries.push_back(entry);
+        self.stage(context.frame).entries.push_back(entry);
         Ok(true)
     }
 
@@ -401,39 +437,42 @@ impl IblCache {
         if required > maximum {
             return Err(CAPACITY);
         }
+        let published_atlas = self
+            .published
+            .atlas
+            .as_ref()
+            .map(|atlas| &atlas.texture)
+            .cloned();
+        let state = self.stage(context.frame);
         let available =
-            (0..maximum).find(|&slot| !self.entries.iter().any(|entry| entry.maps.slot == slot));
-        let (slot, replace_published) = if let Some(slot) = available {
-            (slot, false)
+            (0..maximum).find(|&slot| !state.entries.iter().any(|entry| entry.maps.slot == slot));
+        let slot = if let Some(slot) = available {
+            slot
         } else {
-            let oldest_unused = self
+            let oldest_unused = state
                 .entries
                 .iter()
                 .position(|entry| !target_environments.contains(&entry.key))
                 .ok_or(CAPACITY)?;
-            let replace_published = !self.entries[oldest_unused].pending;
-            if replace_published && self.replaced.is_none() {
-                self.replaced = Some(
-                    self.entries
-                        .iter()
-                        .filter(|entry| !entry.pending)
-                        .cloned()
-                        .collect(),
-                );
-            }
-            let entry = self.entries.remove(oldest_unused).ok_or(CAPACITY)?;
-            (entry.maps.slot, replace_published)
+            state
+                .entries
+                .remove(oldest_unused)
+                .ok_or(CAPACITY)?
+                .maps
+                .slot
         };
-        let current = self.atlas();
+        let current = state.atlas.as_ref();
         let required = required.max(slot + 1);
+        // Keep the submitted atlas available for later targets that planned before an eviction.
         if current.is_none_or(|atlas| required > atlas.slots)
-            || (replace_published && self.staged_atlas.is_none())
+            || (available.is_none()
+                && current.map(|atlas| &atlas.texture) == published_atlas.as_ref())
         {
-            self.staged_atlas = Some(SpecularAtlas::grow(
+            state.atlas = Some(SpecularAtlas::grow(
                 context,
                 current,
                 required.max(current.map_or(0, |atlas| atlas.slots)),
-                self.entries.iter().map(|entry| entry.maps.slot),
+                state.entries.iter().map(|entry| entry.maps.slot),
             )?);
         }
         Ok(slot)
@@ -445,37 +484,42 @@ impl IblCache {
         source: Option<IblSource<'_>>,
     ) -> Result<IblBindings, WgpuRenderError> {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let brdf_lut = self
-            .lut
-            .get_or_insert_with(|| Lut {
-                buffer: bake_lut(context),
-                pending: true,
-            })
-            .buffer
-            .clone();
+        let brdf_lut = if let Some(lut) = &self.recorded.lut {
+            lut.clone()
+        } else {
+            let lut = bake_lut(context);
+            self.stage(context.frame).lut = Some(lut.clone());
+            lut
+        };
         let Some(source) = source else {
             let fallback = self.fallback.get_or_insert_with(|| fallback(context));
-            let specular = self.staged_atlas.as_ref().or(self.atlas.as_ref());
             return Ok(IblBindings {
                 maps: EnvironmentViews {
                     irradiance: fallback.irradiance.clone(),
                     slot: 0,
                 },
-                specular: specular
+                specular: self
+                    .recorded
+                    .atlas
+                    .as_ref()
                     .map_or_else(|| fallback.specular.clone(), |atlas| atlas.view.clone()),
                 brdf_lut,
                 sampler,
             });
         };
         let maps = self
-            .touch(source)
+            .touch(context.frame, source)
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D environment must be baked before shading",
             ))?
             .clone();
-        let specular = self.atlas().ok_or(WgpuRenderError::InvalidTarget(
-            "3D environment is missing its cube array",
-        ))?;
+        let specular = self
+            .recorded
+            .atlas
+            .as_ref()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D environment is missing its cube array",
+            ))?;
         Ok(IblBindings {
             maps,
             specular: specular.view.clone(),

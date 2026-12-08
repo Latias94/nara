@@ -72,6 +72,10 @@ pub trait RenderViewPass: Any {
 
     fn abort_frame(&mut self) {}
 
+    /// Settles GPU state for a destination that receives no presentation submission callback.
+    /// Its commands were either dropped during recording or submitted for a retired image.
+    fn finish_unpresented_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
+
     /// Captures CPU data for a destination. The renderer calls this during planning and again
     /// after `begin_frame` before recording the destination.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}

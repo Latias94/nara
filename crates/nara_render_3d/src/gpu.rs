@@ -16,8 +16,8 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId,
-    ViewLoadOp, ViewportRect,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp,
+    RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache,
         RenderPassContext, RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass,
@@ -379,7 +379,10 @@ impl Gpu3dPass {
         self.driven.test_buffers(target, view)
     }
 
-    fn publish_gpu_driven(&mut self, frame: &RenderFramePacket) {
+    fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.ibl.submitted(frame);
+        }
         let pool = self.driven.pool.stats();
         self.driven.publish(frame, pool);
     }
@@ -606,6 +609,19 @@ impl RenderViewPass for Gpu3dPass {
             gpu.color_bindings = None;
             gpu.commands.clear();
             gpu.shadow_commands.clear();
+        }
+    }
+
+    fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            if submitted {
+                gpu.ibl.submitted(frame);
+            } else {
+                gpu.ibl.discard(
+                    frame.target().logical_id(),
+                    Some(frame.presentation_stamp()),
+                );
+            }
         }
     }
 
@@ -1135,19 +1151,22 @@ impl RenderViewPass for Gpu3dPass {
 
 impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.publish_gpu_driven(frame);
+        self.publish_submitted_target(frame);
         #[cfg(feature = "interaction")]
         self.mesh_presentation.window_submitted(frame);
     }
 
     fn on_window_discarded(
         &mut self,
-        _window: nara_window::WindowId,
-        _stamp: nara_render_core::RenderPresentationStamp,
+        window: nara_window::WindowId,
+        stamp: RenderPresentationStamp,
     ) {
+        let target = RenderTarget::Window(window);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.ibl.discard(target, Some(stamp));
+        }
         #[cfg(feature = "interaction")]
-        self.mesh_presentation
-            .discard(nara_render_core::RenderTarget::Window(_window), _stamp);
+        self.mesh_presentation.discard(target, stamp);
     }
 
     fn on_presented(
@@ -1161,7 +1180,7 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
     }
 
     fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.publish_gpu_driven(frame);
+        self.publish_submitted_target(frame);
         #[cfg(feature = "interaction")]
         self.mesh_presentation.submit_image(_world, frame);
     }
@@ -1170,14 +1189,17 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         &mut self,
         _world: &World,
         image: Handle<RenderImage2d>,
-        _stamp: Option<nara_render_core::RenderPresentationStamp>,
+        stamp: Option<RenderPresentationStamp>,
     ) {
         let target = RenderTarget::Image(image);
-        if self.driven.retire_target(target, _stamp) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.ibl.discard(target, stamp);
+        }
+        if self.driven.retire_target(target, stamp) {
             self.scene.instances.lods.retire_target(target);
         }
         #[cfg(feature = "interaction")]
-        self.mesh_presentation.invalidate(_world, target, _stamp);
+        self.mesh_presentation.invalidate(_world, target, stamp);
     }
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {

@@ -76,7 +76,13 @@ pub use sky::{
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
-use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
+use nara_ecs::{
+    IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
+};
+use nara_render_core::{
+    ViewDimension, gpu::RenderPassRegistry, runtime_integration::RenderExtractSet,
+};
+use nara_scene::spatial::propagate_spatial_3d;
 
 /// Adds camera extraction and the native 3D view pass to the render host.
 #[derive(Debug, Default)]
@@ -109,7 +115,15 @@ impl Plugin for Render3dPlugin {
         camera::install(app)?;
         lod::install(app)?;
         vfx::install(app)?;
-        app.add_systems(CoreStage::Update, sky::update_day_night)?;
+        app.add_systems(CoreStage::Update, sky::advance_day_night)?;
+        app.add_systems(
+            CoreStage::Extract,
+            (sky::update_day_night, sky::propagate_celestial_lights)
+                .chain()
+                .after(propagate_spatial_3d)
+                .before(RenderExtractSet::AdditionalViews)
+                .run_if(any_match_filter::<(With<Camera3d>, With<DayNightCycle3d>)>),
+        )?;
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         #[cfg(feature = "interaction")]

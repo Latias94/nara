@@ -67,6 +67,37 @@ fn atmosphere_diffuse(
     return (sun + moon) * integral + vec3f(0.00009, 0.00016, 0.00035);
 }
 
+// The point filter deposits integrated disk radiance over the angular footprint.
+// point_density is the texel's reconstruction weight divided by its solid angle.
+struct DiskFilter {
+    point_density: f32,
+    point_fraction: f32,
+};
+
+fn disk_point_fraction(radius: f32, texel_angle: f32) -> f32 {
+    return 1.0 - smoothstep(0.35, 1.2, sin(radius) / max(texel_angle, 0.000001));
+}
+
+fn disk_solid_angle(radius: f32) -> f32 {
+    let half_chord = sin(radius * 0.5);
+    return 4.0 * PI * half_chord * half_chord;
+}
+
+fn pixel_disk_filter(ray: vec3f, body: vec4f, dx: vec3f, dy: vec3f, texel_angle: f32) -> DiskFilter {
+    let point = disk_point_fraction(body.w, texel_angle);
+    let alignment = dot(ray, body.xyz);
+    if point == 0.0 || alignment <= 0.0 || length(cross(ray, body.xyz)) >= 2.0 * texel_angle {
+        return DiskFilter(0.0, point);
+    }
+    let right = cross(dy, ray);
+    let down = cross(ray, dx);
+    let area = dot(dx, right);
+    if abs(area) < 0.000000000001 { return DiskFilter(0.0, 0.0); }
+    let offset = vec2f(dot(body.xyz, right), dot(body.xyz, down)) / (area * alignment);
+    let weight = max(vec2f(0.0), 1.0 - abs(offset));
+    return DiskFilter(weight.x * weight.y / abs(area), point);
+}
+
 fn disk_coverage(distance: f32, radius: f32, texel_angle: f32) -> f32 {
     let width = clamp(texel_angle * 0.5, 0.00001, radius * 0.65);
     return 1.0 - smoothstep(radius - width, radius + width, distance);
@@ -74,32 +105,42 @@ fn disk_coverage(distance: f32, radius: f32, texel_angle: f32) -> f32 {
 
 fn atmosphere_disks(
     ray: vec3f, sky: AtmosphereParams, scatter: Scattering, phase_angle: f32, texel_angle: f32,
+    sun_filter: DiskFilter, moon_filter: DiskFilter,
 ) -> vec3f {
     var result = vec3f(0.0);
     let sun_radius = sin(sky.sun.w);
     let sun_distance = length(cross(ray, sky.sun.xyz));
-    if dot(ray, sky.sun.xyz) > 0.0 && sun_distance < 1.65 * sun_radius && sky.sun_light.w > 0.0 {
+    if sky.sun_light.w > 0.0 && sky.sun.y > -sun_radius && dot(ray, sky.sun.xyz) > 0.0
+        && (sun_distance < 1.65 * sun_radius || sun_filter.point_density > 0.0) {
         let coverage = disk_coverage(sun_distance, sun_radius, texel_angle);
         let inward = sun_distance / sun_radius;
         let limb = 0.40 + 0.60 * sqrt(max(0.0, 1.0 - inward * inward));
+        // The projected disk average of sqrt(1 - r*r) is 2/3.
+        let point = 0.80 * disk_solid_angle(sky.sun.w) * sun_filter.point_density;
+        let emission = mix(coverage * limb, point, sun_filter.point_fraction);
         let transmittance = exp(-atmospheric_depth(scatter, atmospheric_air_mass(sky.sun.y)));
-        result += sky.sun_light.rgb * (8.0 * sky.sun_light.w * coverage * limb) * transmittance;
+        result += sky.sun_light.rgb * (8.0 * sky.sun_light.w * emission) * transmittance;
     }
     let moon_radius = sin(sky.moon.w);
     let moon_distance = length(cross(ray, sky.moon.xyz));
     let alignment = dot(ray, sky.moon.xyz);
-    if alignment > 0.0 && moon_distance < 1.65 * moon_radius && sky.moon_light.w > 0.0 {
+    if sky.moon_light.w > 0.0 && sky.moon.y > -moon_radius && alignment > 0.0
+        && (moon_distance < 1.65 * moon_radius || moon_filter.point_density > 0.0) {
         let coverage = disk_coverage(moon_distance, moon_radius, texel_angle);
         let offset = (ray - sky.moon.xyz * alignment) / moon_radius;
         let normal = offset - sky.moon.xyz * sqrt(max(0.0, 1.0 - dot(offset, offset)));
         let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sky.moon.y) > 0.99);
         let toward_sun = sky.sun.xyz - dot(sky.sun.xyz, sky.moon.xyz) * sky.moon.xyz;
         let tangent = unit(toward_sun, normalize(cross(up, sky.moon.xyz)));
-        // Light the visible normal of a sphere with the requested Sun-Moon elongation.
         let light = tangent * abs(sin(phase_angle)) + sky.moon.xyz * cos(phase_angle);
         let illuminated = max(0.0, dot(normal, light));
+        // The Lambert phase law integrates the resolved crescent over the projected disk.
+        let phase = abs(PI - phase_angle);
+        let mean = max(0.0, (2.0 / (3.0 * PI)) * (sin(phase) + (PI - phase) * cos(phase)));
+        let point = mean * disk_solid_angle(sky.moon.w) * moon_filter.point_density;
+        let emission = mix(coverage * illuminated, point, moon_filter.point_fraction);
         let transmittance = exp(-atmospheric_depth(scatter, atmospheric_air_mass(sky.moon.y)));
-        result += sky.moon_light.rgb * (4.0 * sky.moon_light.w * illuminated * coverage) * transmittance;
+        result += sky.moon_light.rgb * (4.0 * sky.moon_light.w * emission) * transmittance;
     }
     return result;
 }
@@ -113,6 +154,7 @@ fn star_hash(cell: vec3i) -> u32 {
 }
 
 fn atmosphere_stars(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, texel_angle: f32) -> vec3f {
+    // Apply twilight visibility to the authored brightness at evaluation time.
     let visibility = 1.0 - smoothstep(-0.23, -0.035, sky.sun.y);
     if sky.appearance.z <= 0.0 || visibility <= 0.0 { return vec3f(0.0); }
     // A grid over unit directions avoids the pole singularities of a longitude/latitude map.
@@ -133,7 +175,9 @@ fn atmosphere_stars(ray: vec3f, sky: AtmosphereParams, scatter: Scattering, texe
     return select(tint * (visibility * sky.appearance.z * variation * flux * coverage) * extinction, vec3f(0.0), moon_occludes);
 }
 
-fn atmospheric_sky(ray: vec3f, sky: AtmosphereParams, texel_angle: f32) -> vec3f {
+fn atmospheric_sky(
+    ray: vec3f, sky: AtmosphereParams, texel_angle: f32, sun_filter: DiskFilter, moon_filter: DiskFilter,
+) -> vec3f {
     let scatter = Scattering(
         sky.rayleigh_mie.xyz,
         sky.rayleigh_mie.w * sky.ground_turbidity.w * (1.0 + sky.appearance.y),
@@ -158,7 +202,7 @@ fn atmospheric_sky(ray: vec3f, sky: AtmosphereParams, texel_angle: f32) -> vec3f
         }
     } else {
         result = atmosphere_diffuse(ray, sky, scatter, moon_fraction)
-            + atmosphere_disks(ray, sky, scatter, phase_angle, texel_angle)
+            + atmosphere_disks(ray, sky, scatter, phase_angle, texel_angle, sun_filter, moon_filter)
             + atmosphere_stars(ray, sky, scatter, texel_angle);
     }
     return min(result * exposure, vec3f(MAX_SKY_RADIANCE));

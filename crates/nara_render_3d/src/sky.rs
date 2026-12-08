@@ -3,10 +3,14 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
 use nara_core::{Color, Vec3};
-use nara_ecs::{ChildOf, Component, DetectChangesMut, Entity, Has, Or, Query, Res, With};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_ecs::{
+    ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, With,
+};
+use nara_scene::spatial::{
+    GlobalTransform3d, InheritedVisibility, SpatialPropagation3d, Transform3d, propagate_spatial_3d,
+};
 
-use crate::{AmbientLight, Camera3d, DirectionalLight, Fog3d};
+use crate::{AmbientLight, Camera3d, DirectionalLight, EnvironmentSettings3d, Fog3d};
 
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
@@ -72,7 +76,7 @@ impl AtmosphericSky3d {
         turbidity: 1.0,
         ground_albedo: Color::rgb(0.19, 0.17, 0.14),
         horizon_haze: 0.28,
-        star_intensity: 0.0,
+        star_intensity: 1.0,
         exposure: 0.0,
         ibl_update_interval_frames: 8,
         ibl_sun_angle_threshold_rad: DEFAULT_IBL_SUN_ANGLE,
@@ -105,15 +109,17 @@ impl AtmosphericSky3d {
     }
 
     /// Samples diffuse atmospheric radiance on the sunward horizon and at the zenith.
-    /// These scene-linear HDR values describe the broad sky for fog and other render features.
+    /// These scene-linear HDR values describe the broad sky before the camera's
+    /// [`EnvironmentSettings3d::intensity`] is applied.
     pub fn sample_horizon_zenith(&self) -> (Vec3, Vec3) {
         AtmosphereParams::from(self).sample_horizon_zenith()
     }
 }
 
 /// Solar and lunar controller for a camera. Each camera drives its own sky and fog.
-/// The camera with the lowest entity ID drives marked directional lights and scene ambient lights.
+/// The enabled, visible camera with the lowest entity index drives shared scene lights.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[require(DayNightClock)]
 pub struct DayNightCycle3d {
     /// Local solar time in hours, wrapping at 24.
     pub time_of_day_hours: f32,
@@ -169,43 +175,21 @@ pub struct DayNightSample {
     pub ambient_color: Color,
     pub ambient_intensity: f32,
     pub horizon_fog_color: Color,
+    /// Twilight visibility multiplier for the authored star intensity.
     pub star_visibility: f32,
 }
 
 impl DayNightCycle3d {
     /// Evaluates the local sky on a `+Y` up, `+X` east, `-Z` north coordinate system.
     /// The lunar orbit follows the ecliptic and assumes a uniform synodic month.
+    /// Lighting is evaluated with default clear-sky parameters.
     pub fn evaluate(&self) -> DayNightSample {
         let mut sky = AtmosphericSky3d::CLEAR;
         self.apply_to_sky(&mut sky);
-        let atmosphere = AtmosphereParams::from(&sky);
-        let (horizon, zenith) = atmosphere.sample_horizon_zenith();
-        let ambient = zenith.lerp(horizon, 0.2);
-        let peak = ambient.max_element();
-        let extinction = Scattering::new(atmosphere);
-        let sunlight = extinction.transmittance(air_mass(sky.sun_direction.y));
-        let moonlight = extinction.transmittance(air_mass(sky.moon_direction.y));
-        DayNightSample {
-            sun_direction: sky.sun_direction,
-            moon_direction: sky.moon_direction,
-            moon_phase: sky.moon_phase,
-            sun_elevation_rad: sky.sun_direction.y.clamp(-1.0, 1.0).asin(),
-            sun_color: rgb(rgb_vec(sky.sun_color) * sunlight),
-            sun_intensity: sky.sun_intensity * smoothstep(-0.008, 0.035, sky.sun_direction.y),
-            moon_color: rgb(rgb_vec(sky.moon_color) * moonlight),
-            moon_intensity: sky.moon_intensity
-                * moon_illuminated(sky.moon_phase)
-                * smoothstep(-0.008, 0.05, sky.moon_direction.y),
-            ambient_color: rgb(ambient / peak.max(1e-6)),
-            ambient_intensity: peak * 0.35,
-            horizon_fog_color: rgb(horizon),
-            star_visibility: sky.star_intensity,
-        }
+        AtmosphereParams::from(&sky).day_night_sample(1.0)
     }
 
-    /// Writes the solar and lunar directions, moon phase, and star visibility.
-    /// The sky uses extraterrestrial emitter settings. [`DayNightSample`] supplies light after
-    /// ground-level attenuation.
+    /// Updates the celestial directions and moon phase using the controller's orbital settings.
     pub fn apply_to_sky(&self, sky: &mut AtmosphericSky3d) {
         let defaults = Self::default();
         let hours = wrapped(
@@ -231,9 +215,17 @@ impl DayNightCycle3d {
         let hour_angle = (hours - 12.0) * (TAU / 24.0);
         let elongation = phase * TAU;
         let (sin_lat, cos_lat) = latitude.sin_cos();
-        let direction = |longitude: f32, angle: f32| {
-            let sin_dec = tilt.sin() * longitude.sin();
-            let cos_dec = (1.0 - sin_dec * sin_dec).max(0.0).sqrt();
+        let (sin_tilt, cos_tilt) = tilt.sin_cos();
+        let equatorial = |longitude: f32| {
+            let (sin_lon, cos_lon) = longitude.sin_cos();
+            let y = cos_tilt * sin_lon;
+            let z = sin_tilt * sin_lon;
+            let right_ascension = y.atan2(cos_lon);
+            let declination = z.atan2(cos_lon.hypot(y));
+            (right_ascension, declination)
+        };
+        let direction = |declination: f32, angle: f32| {
+            let (sin_dec, cos_dec) = declination.sin_cos();
             let (sin_hour, cos_hour) = angle.sin_cos();
             Vec3::new(
                 -cos_dec * sin_hour,
@@ -242,10 +234,46 @@ impl DayNightCycle3d {
             )
             .normalize()
         };
-        sky.sun_direction = direction(longitude, hour_angle);
-        sky.moon_direction = direction(longitude + elongation, hour_angle - elongation);
+        let (sun_ra, sun_dec) = equatorial(longitude);
+        let (moon_ra, moon_dec) = equatorial(longitude + elongation);
+        sky.sun_direction = direction(sun_dec, hour_angle);
+        sky.moon_direction = direction(moon_dec, hour_angle + sun_ra - moon_ra);
         sky.moon_phase = phase;
-        sky.star_intensity = 1.0 - smoothstep(-0.23, -0.035, sky.sun_direction.y);
+    }
+}
+
+// Keep the fractional remainder separate from the publicly editable f32 clock.
+#[derive(Component, Default, PartialEq)]
+pub(crate) struct DayNightClock {
+    hours: f64,
+    published_hours: f32,
+}
+
+pub(crate) fn advance_day_night(
+    time: Res<VirtualTime>,
+    mut clocks: Query<(&mut DayNightCycle3d, &mut DayNightClock), With<Camera3d>>,
+) {
+    for (mut cycle, mut clock) in &mut clocks {
+        let mut hours = if !cycle.is_added() && cycle.time_of_day_hours == clock.published_hours {
+            clock.hours
+        } else {
+            f64::from(finite(
+                cycle.time_of_day_hours,
+                DayNightCycle3d::default().time_of_day_hours,
+            ))
+        };
+        if !cycle.paused && cycle.day_length_seconds.is_finite() && cycle.day_length_seconds > 0.0 {
+            hours += time.delta.as_secs_f64() * 24.0 / f64::from(cycle.day_length_seconds);
+        }
+        let hours = hours.rem_euclid(24.0);
+        let published_hours = wrap_rounded(hours, 24.0);
+        clock.set_if_neq(DayNightClock {
+            hours,
+            published_hours,
+        });
+        if cycle.time_of_day_hours != published_hours {
+            cycle.time_of_day_hours = published_hours;
+        }
     }
 }
 
@@ -254,11 +282,13 @@ type CycleCamera<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static mut DayNightCycle3d,
+        &'static DayNightCycle3d,
+        &'static Camera3d,
+        &'static InheritedVisibility,
         Option<&'static mut AtmosphericSky3d>,
         Option<&'static mut Fog3d>,
+        Option<&'static EnvironmentSettings3d>,
     ),
-    With<Camera3d>,
 >;
 
 type CelestialLights<'w, 's> = Query<
@@ -274,50 +304,34 @@ type CelestialLights<'w, 's> = Query<
 >;
 
 pub(crate) fn update_day_night(
-    time: Res<VirtualTime>,
     mut cameras: CycleCamera,
     mut lights: CelestialLights,
     mut ambient: Query<&mut AmbientLight>,
     transforms: Query<&GlobalTransform3d>,
 ) {
     let mut scene_cycle = None;
-    for (entity, mut cycle, sky, fog) in &mut cameras {
-        let mut hours = f64::from(finite(
-            cycle.time_of_day_hours,
-            DayNightCycle3d::default().time_of_day_hours,
-        ));
-        if !cycle.paused && cycle.day_length_seconds.is_finite() && cycle.day_length_seconds > 0.0 {
-            hours += f64::from(time.delta_seconds()) * 24.0 / f64::from(cycle.day_length_seconds);
-        }
-        let hours = wrapped(hours, 24.0);
-        if cycle.time_of_day_hours != hours {
-            cycle.time_of_day_hours = hours;
-        }
-        let sample = cycle.evaluate();
-        let mut horizon = sample.horizon_fog_color;
+    for (entity, cycle, camera, visibility, sky, fog, environment) in &mut cameras {
+        let mut snapshot = sky.as_deref().copied().unwrap_or(AtmosphericSky3d::CLEAR);
+        cycle.apply_to_sky(&mut snapshot);
         if let Some(mut sky) = sky {
-            let snapshot = AtmosphericSky3d {
-                sun_direction: sample.sun_direction,
-                moon_direction: sample.moon_direction,
-                moon_phase: sample.moon_phase,
-                star_intensity: sample.star_visibility,
-                ..*sky
-            };
-            if cycle.drive_fog && fog.is_some() {
-                horizon = rgb(AtmosphereParams::from(&snapshot).sample_horizon());
-            }
             sky.set_if_neq(snapshot);
         }
+        let atmosphere = AtmosphereParams::from(&snapshot);
+        let scale = environment_intensity(environment.copied().unwrap_or_default());
+        let sample = atmosphere.day_night_sample(scale);
         if cycle.drive_fog
             && let Some(mut fog) = fog
         {
             let updated = Fog3d {
-                color: horizon,
+                color: sample.horizon_fog_color,
                 ..*fog
             };
             fog.set_if_neq(updated);
         }
-        if scene_cycle.is_none_or(|(key, _, _)| entity.index() < key) {
+        if camera.enabled
+            && visibility.get()
+            && scene_cycle.is_none_or(|(key, _, _)| entity.index() < key)
+        {
             scene_cycle = Some((entity.index(), sample, cycle.drive_ambient));
         }
     }
@@ -367,6 +381,11 @@ pub(crate) fn update_day_night(
             transform.set_if_neq(pose);
         }
     }
+}
+
+// This second spatial pass publishes the local celestial light edits before view extraction.
+pub(crate) fn propagate_celestial_lights(spatial: SpatialPropagation3d) {
+    propagate_spatial_3d(spatial);
 }
 
 /// Matches `AtmosphereParams` in `pbr/atmosphere.wesl`.
@@ -430,6 +449,37 @@ impl From<&AtmosphericSky3d> for AtmosphereParams {
 }
 
 impl AtmosphereParams {
+    fn day_night_sample(self, environment_intensity: f32) -> DayNightSample {
+        let sun = Vec3::from_slice(&self.sun);
+        let moon = Vec3::from_slice(&self.moon);
+        let moon_phase = self.appearance[0];
+        let (horizon, zenith) = self.sample_horizon_zenith();
+        let horizon = scale_atmosphere_radiance(horizon, environment_intensity);
+        let zenith = scale_atmosphere_radiance(zenith, environment_intensity);
+        let ambient = zenith.lerp(horizon, 0.2);
+        let peak = ambient.max_element();
+        let extinction = Scattering::new(self);
+        let sunlight = extinction.transmittance(air_mass(sun.y));
+        let moonlight = extinction.transmittance(air_mass(moon.y));
+        DayNightSample {
+            sun_direction: sun,
+            moon_direction: moon,
+            moon_phase,
+            sun_elevation_rad: sun.y.clamp(-1.0, 1.0).asin(),
+            sun_color: rgb(Vec3::from_slice(&self.sun_light) * sunlight),
+            sun_intensity: self.sun_light[3] * smoothstep(-0.008, 0.035, sun.y),
+            moon_color: rgb(Vec3::from_slice(&self.moon_light) * moonlight),
+            moon_intensity: self.moon_light[3]
+                * moon_illuminated(moon_phase)
+                * smoothstep(-0.008, 0.05, moon.y),
+            ambient_color: rgb(ambient / peak.max(1e-6)),
+            ambient_intensity: peak * 0.35,
+            horizon_fog_color: rgb(horizon),
+            // Same twilight multiplier as atmosphere_stars in WESL.
+            star_visibility: 1.0 - smoothstep(-0.23, -0.035, sun.y),
+        }
+    }
+
     pub(crate) fn sample_horizon_zenith(self) -> (Vec3, Vec3) {
         (self.sample_horizon(), self.sample_diffuse(Vec3::Y))
     }
@@ -537,8 +587,20 @@ fn finite(value: f32, fallback: f32) -> f32 {
 }
 
 fn wrapped(value: f64, period: f32) -> f32 {
-    let value = value.rem_euclid(f64::from(period)) as f32;
+    wrap_rounded(value.rem_euclid(f64::from(period)), period)
+}
+
+fn wrap_rounded(value: f64, period: f32) -> f32 {
+    let value = value as f32;
     if value < period { value } else { 0.0 }
+}
+
+pub(crate) fn environment_intensity(settings: EnvironmentSettings3d) -> f32 {
+    finite(settings.intensity, 1.0).max(0.0)
+}
+
+pub(crate) fn scale_atmosphere_radiance(radiance: Vec3, intensity: f32) -> Vec3 {
+    (radiance * intensity.min(MAX_RADIANCE)).min(Vec3::splat(MAX_RADIANCE))
 }
 
 fn unit(direction: Vec3, fallback: Vec3) -> Vec3 {

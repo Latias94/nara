@@ -1,14 +1,17 @@
 use std::time::Duration;
 
-use nara_app::App;
+use nara_app::{App, CoreStage};
 use nara_asset::AssetPlugin;
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Quat, Vec3};
+use nara_ecs::{ChildOf, Component, IntoScheduleConfigs, Query, With};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, Fog3d, Render3dPlugin,
+    DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dPlugin,
 };
 use nara_render_core::RenderPlugin;
-use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
+use nara_scene::spatial::{
+    GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility, propagate_spatial_3d,
+};
 
 #[test]
 fn solar_path_crosses_east_and_west_at_the_equinox() {
@@ -73,10 +76,27 @@ fn orbit_wraps_and_full_moon_is_opposite_the_sun() {
 
     let mut sky = AtmosphericSky3d::noon();
     cycle.apply_to_sky(&mut sky);
-    assert_eq!(sky.sun_direction, full.sun_direction);
-    assert_eq!(sky.moon_direction, full.moon_direction);
+    assert!(sky.sun_direction.abs_diff_eq(full.sun_direction, 1e-6));
+    assert!(sky.moon_direction.abs_diff_eq(full.moon_direction, 1e-6));
     assert_eq!(sky.moon_phase, full.moon_phase);
-    assert_eq!(sky.star_intensity, full.star_visibility);
+}
+
+#[test]
+fn intermediate_moon_phase_uses_equatorial_right_ascension() {
+    let sample = DayNightCycle3d {
+        time_of_day_hours: 9.0,
+        axial_tilt_deg: 23.44,
+        lunar_day: 29.53059 / 8.0,
+        ..Default::default()
+    }
+    .evaluate();
+    assert_eq!(sample.moon_phase, 0.125);
+    // Ecliptic longitude 135 degrees, local sidereal angle 45 degrees, latitude 35 degrees.
+    let expected = Vec3::new(0.958_738_57, 0.127_535_6, -0.254_076_8);
+    assert!(
+        sample.moon_direction.abs_diff_eq(expected, 1e-6),
+        "{sample:?}"
+    );
 }
 
 #[test]
@@ -115,8 +135,7 @@ fn nonfinite_orbital_and_atmospheric_inputs_have_finite_fallbacks() {
     assert!(zenith.is_finite());
 }
 
-#[test]
-fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
+fn day_night_app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
@@ -125,6 +144,12 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
         Render3dPlugin,
     ))
     .unwrap();
+    app
+}
+
+#[test]
+fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
+    let mut app = day_night_app();
     let world = app.world_mut().unwrap();
     let camera = world
         .spawn((
@@ -152,8 +177,8 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
     assert_eq!(cycle.time_of_day_hours, 0.5);
     let sample = cycle.evaluate();
     let sky = world.get::<AtmosphericSky3d>(camera).unwrap();
-    assert_eq!(sky.sun_direction, sample.sun_direction);
-    assert_eq!(sky.moon_direction, sample.moon_direction);
+    assert!(sky.sun_direction.abs_diff_eq(sample.sun_direction, 1e-6));
+    assert!(sky.moon_direction.abs_diff_eq(sample.moon_direction, 1e-6));
     assert_eq!(
         world.get::<Fog3d>(camera).unwrap().color,
         sample.horizon_fog_color
@@ -212,9 +237,285 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
     assert!(world.get::<DirectionalLight>(sun).unwrap().intensity > 0.0);
 }
 
+#[test]
+fn celestial_lighting_uses_the_camera_sky_even_with_zero_sun_intensity() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cycle = DayNightCycle3d {
+        paused: true,
+        time_of_day_hours: 12.0,
+        ..Default::default()
+    };
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            cycle,
+            AtmosphericSky3d {
+                sun_intensity: 0.0,
+                sun_color: Color::rgb(0.25, f32::NAN, 0.0),
+                ..AtmosphericSky3d::noon()
+            },
+            Fog3d::default(),
+        ))
+        .id();
+    let sun = world.spawn(DayNightSunLight).id();
+    let ambient = world.spawn(AmbientLight::default()).id();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let light = world.get::<DirectionalLight>(sun).unwrap();
+    assert_eq!(light.intensity, 0.0);
+    assert_eq!(light.color.b, 0.0);
+    assert!(light.color.g.is_finite());
+    let default_sky = cycle.evaluate();
+    assert!(default_sky.sun_intensity > 0.0);
+    let (horizon, _) = world
+        .get::<AtmosphericSky3d>(camera)
+        .unwrap()
+        .sample_horizon_zenith();
+    assert_eq!(
+        world.get::<Fog3d>(camera).unwrap().color,
+        Color::rgb(horizon.x, horizon.y, horizon.z)
+    );
+    assert!(
+        world.get::<AmbientLight>(ambient).unwrap().intensity
+            < default_sky.ambient_intensity * 0.01
+    );
+}
+
+#[test]
+fn the_day_clock_retains_fractional_steps_and_accepts_external_edits() {
+    let mut app = day_night_app();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            DayNightCycle3d {
+                time_of_day_hours: 20.0,
+                day_length_seconds: 86_400.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let delta = Duration::from_nanos(16_666_667);
+    for start in [20.0, 23.9999] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<DayNightCycle3d>(camera)
+            .unwrap()
+            .time_of_day_hours = start;
+        for _ in 0..60 {
+            app.update_with_delta(delta).unwrap();
+        }
+        let expected = (f64::from(start) + 60.0 * delta.as_secs_f64() / 3600.0).rem_euclid(24.0);
+        assert_eq!(
+            app.world()
+                .get::<DayNightCycle3d>(camera)
+                .unwrap()
+                .time_of_day_hours,
+            expected as f32
+        );
+    }
+}
+
+#[test]
+fn parented_celestial_lights_use_the_current_ancestor_transform() {
+    #[derive(Component)]
+    struct Rotating;
+
+    let mut app = day_night_app();
+    app.add_systems(
+        CoreStage::Extract,
+        (|mut parents: Query<&mut Transform3d, With<Rotating>>| {
+            for mut parent in &mut parents {
+                parent.rotation *= Quat::from_rotation_y(0.8);
+            }
+        })
+        .before(propagate_spatial_3d),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let cycle = DayNightCycle3d {
+        paused: true,
+        ..Default::default()
+    };
+    world.spawn((Camera3d::default(), cycle));
+    let ancestor = world
+        .spawn((
+            Rotating,
+            Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+        ))
+        .id();
+    let parent = world
+        .spawn((
+            ChildOf(ancestor),
+            Transform3d::from_translation(Vec3::X).with_scale(Vec3::new(2.0, 1.0, 0.5)),
+        ))
+        .id();
+    let sun = world.spawn((DayNightSunLight, ChildOf(parent))).id();
+    let moon = world.spawn((DayNightMoonLight, ChildOf(parent))).id();
+    let expected = cycle.evaluate();
+
+    for _ in 0..3 {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        for (light, direction) in [
+            (sun, expected.sun_direction),
+            (moon, expected.moon_direction),
+        ] {
+            let world_pose = app.world().get::<GlobalTransform3d>(light).unwrap();
+            assert!(world_pose.translation().abs_diff_eq(direction, 1e-5));
+            let forward = world_pose
+                .affine()
+                .transform_vector3(Vec3::NEG_Z)
+                .normalize();
+            assert!(
+                forward.abs_diff_eq(-direction, 1e-5),
+                "{forward} versus {direction}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_lights_follow_the_first_enabled_and_visible_camera() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cycle_at = |time_of_day_hours| DayNightCycle3d {
+        time_of_day_hours,
+        paused: true,
+        ..Default::default()
+    };
+    world.spawn((
+        Camera3d {
+            enabled: false,
+            ..Default::default()
+        },
+        cycle_at(0.0),
+    ));
+    let hidden = world
+        .spawn((Transform3d::default(), Visibility::Hidden))
+        .id();
+    world.spawn((Camera3d::default(), cycle_at(7.0), ChildOf(hidden)));
+    let visible_cycle = cycle_at(12.0);
+    let first_visible = world.spawn((Camera3d::default(), visible_cycle)).id();
+    let later_cycle = cycle_at(16.0);
+    world.spawn((Camera3d::default(), later_cycle, Fog3d::default()));
+    let sun = world.spawn(DayNightSunLight).id();
+    for (disable, expected) in [(false, visible_cycle), (true, later_cycle)] {
+        if disable {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Camera3d>(first_visible)
+                .unwrap()
+                .enabled = false;
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let pose = app.world().get::<GlobalTransform3d>(sun).unwrap();
+        assert!(
+            pose.forward()
+                .abs_diff_eq(-expected.evaluate().sun_direction, 1e-5)
+        );
+    }
+}
+
+#[test]
+fn auto_fog_scales_the_sky_horizon_by_environment_intensity() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cameras = [0.0, 0.4].map(|intensity| {
+        world
+            .spawn((
+                Camera3d::default(),
+                AtmosphericSky3d::sunset(),
+                DayNightCycle3d {
+                    time_of_day_hours: 17.92,
+                    paused: true,
+                    ..Default::default()
+                },
+                Fog3d::default(),
+                EnvironmentSettings3d {
+                    intensity,
+                    ..Default::default()
+                },
+            ))
+            .id()
+    });
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    for (camera, intensity) in cameras.into_iter().zip([0.0, 0.4]) {
+        let (horizon, _) = world
+            .get::<AtmosphericSky3d>(camera)
+            .unwrap()
+            .sample_horizon_zenith();
+        let scaled = horizon * intensity;
+        assert_eq!(
+            world.get::<Fog3d>(camera).unwrap().color,
+            Color::rgb(scaled.x, scaled.y, scaled.z)
+        );
+    }
+}
+
+#[test]
+fn twilight_visibility_preserves_authored_star_brightness() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cycle = DayNightCycle3d {
+        paused: true,
+        day_of_year: 172.0 - 365.2422 * 0.25,
+        time_of_day_hours: 0.0,
+        ..Default::default()
+    };
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            cycle,
+            AtmosphericSky3d {
+                star_intensity: 0.0,
+                ..AtmosphericSky3d::midnight()
+            },
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(cycle.evaluate().star_visibility, 1.0);
+    assert_eq!(
+        app.world()
+            .get::<AtmosphericSky3d>(camera)
+            .unwrap()
+            .star_intensity,
+        0.0
+    );
+
+    let twilight = DayNightCycle3d {
+        time_of_day_hours: 18.65,
+        ..cycle
+    };
+    let visibility = twilight.evaluate().star_visibility;
+    assert!(visibility > 0.0 && visibility < 1.0);
+    let world = app.world_mut().unwrap();
+    let mut sky = *world.get::<AtmosphericSky3d>(camera).unwrap();
+    sky.star_intensity = 0.37;
+    twilight.apply_to_sky(&mut sky);
+    assert_eq!(sky.star_intensity, 0.37);
+    world.entity_mut(camera).insert((twilight, sky));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<AtmosphericSky3d>(camera)
+            .unwrap()
+            .star_intensity,
+        0.37
+    );
+}
+
 #[cfg(not(target_family = "wasm"))]
 mod gpu_tests {
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{Arc, Mutex, mpsc},
+        task::{Context, Poll, Waker},
+    };
 
     use nara_asset::model::{Material3dAsset, Material3dDescriptor};
     use nara_ecs::{Entity, World};
@@ -224,12 +525,12 @@ mod gpu_tests {
         StandardMaterial, geometry,
     };
     use nara_render_core::{
-        Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-        ViewportRect, build_image_render_frame_packet,
+        Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
+        ViewDimension, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
         gpu::{
-            GpuContext, GpuDeviceRequirements, RenderInput, RenderReport, Renderer,
-            WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
+            GpuContext, GpuDeviceErrors, GpuDeviceRequirements, RenderInput, RenderReport,
+            Renderer, WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
         },
         graph::PassId,
     };
@@ -246,6 +547,7 @@ mod gpu_tests {
     struct LightingProbe {
         samples: Vec<RenderFeature3dLighting>,
         reject: bool,
+        busy_camera: Option<Entity>,
     }
 
     struct SkyProbe(Arc<Mutex<LightingProbe>>);
@@ -261,6 +563,10 @@ mod gpu_tests {
             probe.samples.push(view.lighting);
             if std::mem::take(&mut probe.reject) {
                 return Err(WgpuRenderError::InvalidTarget(REJECTED));
+            }
+            if probe.busy_camera == Some(view.view.camera_entity) {
+                probe.busy_camera = None;
+                return Err(WgpuRenderError::TargetsBusy);
             }
             Ok(())
         }
@@ -287,6 +593,10 @@ mod gpu_tests {
                 },
             )
             .unwrap();
+            Self::with_gpu(gpu, width, pass)
+        }
+
+        fn with_gpu(gpu: GpuContext, width: u32, pass: Gpu3dPass) -> Self {
             eprintln!("Adapter: {:?}", gpu.adapter().get_info());
             let mut renderer = Renderer::new(gpu.clone());
             renderer
@@ -428,6 +738,43 @@ mod gpu_tests {
         }
     }
 
+    fn device_without_bc() -> GpuContext {
+        #[derive(Default)]
+        struct SharedErrors(Mutex<Option<String>>);
+
+        impl GpuDeviceErrors for SharedErrors {
+            fn observe_error(&self, _: &mut u64) -> Option<String> {
+                self.0.lock().unwrap().take()
+            }
+
+            fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+        }
+
+        fn ready<T>(request: impl Future<Output = T>) -> T {
+            let Poll::Ready(result) = pin!(request).poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("expected a synchronous native WGPU request");
+            };
+            result
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+        assert!(
+            !device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        );
+        let errors = Arc::new(SharedErrors::default());
+        let take_error = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            *take_error.0.lock().unwrap() = Some(error.to_string());
+        }));
+        GpuContext::from_shared(instance, adapter, device, queue, errors)
+    }
+
     fn center(pixels: &[[u8; 4]], width: u32, view: u32) -> [u8; 4] {
         pixels[(SIDE / 2 * width + view * SIDE + SIDE / 2) as usize]
     }
@@ -453,7 +800,17 @@ mod gpu_tests {
             zenith: Color::rgb(0.0, 1.0, 0.0),
             ground: Color::rgb(0.0, 1.0, 0.0),
         };
-        let a = world.spawn((Camera3d::default(), noon, gradient)).id();
+        let a = world
+            .spawn((
+                Camera3d::default(),
+                noon,
+                gradient,
+                EnvironmentSettings3d {
+                    intensity: 0.5,
+                    ..Default::default()
+                },
+            ))
+            .id();
         let b = world
             .spawn((
                 Camera3d {
@@ -494,13 +851,31 @@ mod gpu_tests {
         let warm = center(&pixels, 2 * SIDE, 1);
         assert!(blue[2] > blue[0] + 20 && blue[3] == 255, "noon: {blue:?}");
         assert!(warm[0] > warm[2] + 20 && warm[3] == 255, "sunset: {warm:?}");
-        let probe = probe.lock().unwrap();
-        assert_eq!(probe.samples.len(), 2);
-        for (sample, sky) in probe.samples.iter().zip([noon, dusk]) {
-            let (horizon, zenith) = sky.sample_horizon_zenith();
-            assert!(sample.sky_horizon.abs_diff_eq(horizon, 1e-6));
-            assert!(sample.sky_zenith.abs_diff_eq(zenith, 1e-6));
+        {
+            let probe = probe.lock().unwrap();
+            assert_eq!(probe.samples.len(), 2);
+            for (sample, (sky, intensity)) in probe.samples.iter().zip([(noon, 0.5), (dusk, 1.0)]) {
+                let (horizon, zenith) = sky.sample_horizon_zenith();
+                assert!(sample.sky_horizon.abs_diff_eq(horizon * intensity, 1e-6));
+                assert!(sample.sky_zenith.abs_diff_eq(zenith * intensity, 1e-6));
+            }
         }
+        drop(output);
+        for (camera, intensity) in [(a, 1.0), (b, 0.0)] {
+            world.entity_mut(camera).insert(EnvironmentSettings3d {
+                intensity,
+                ..Default::default()
+            });
+        }
+        let (output, report) = render.render(&world, &views).unwrap();
+        assert!(!report.pass_ids(target).contains(&BAKE));
+        let pixels = render.pixels(&output);
+        let bright = center(&pixels, 2 * SIDE, 0);
+        assert!(bright[2] > blue[2], "{bright:?} versus {blue:?}");
+        assert_eq!(center(&pixels, 2 * SIDE, 1), [0, 0, 0, 255]);
+        let probe = probe.lock().unwrap();
+        assert_eq!(probe.samples[3].sky_horizon, Vec3::ZERO);
+        assert_eq!(probe.samples[3].sky_zenith, Vec3::ZERO);
     }
 
     #[test]
@@ -541,6 +916,188 @@ mod gpu_tests {
         assert!(
             sum < u64::from(SIDE * SIDE * 3 * 32),
             "mean night RGB is too high: {sum}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn twilight_attenuates_stars_once_without_invalidating_the_ibl_key() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        render.image = render
+            .image
+            .with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
+        let mut world = World::new();
+        let mut sky = AtmosphericSky3d {
+            ibl_update_interval_frames: 1,
+            sun_intensity: 0.0,
+            moon_intensity: 0.0,
+            moon_angular_radius: 0.0001,
+            star_intensity: 0.0,
+            ..AtmosphericSky3d::midnight()
+        };
+        let mut cycle = DayNightCycle3d {
+            day_of_year: 172.0 - 365.2422 * 0.25,
+            time_of_day_hours: 0.0,
+            ..Default::default()
+        };
+        cycle.apply_to_sky(&mut sky);
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let views = [render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.7)];
+        let target = RenderFrameTarget::Image(render.image);
+        let blue_energy = |pixels: &[[u8; 4]]| {
+            pixels
+                .iter()
+                .map(|pixel| {
+                    let srgb = f64::from(pixel[2]) / 255.0;
+                    if srgb <= 0.04045 {
+                        srgb / 12.92
+                    } else {
+                        ((srgb + 0.055) / 1.055).powf(2.4)
+                    }
+                })
+                .sum::<f64>()
+        };
+        let (output, _) = render.render(&world, &views).unwrap();
+        let dark = blue_energy(&render.pixels(&output));
+        drop(output);
+        let mut night_energy = 0.0;
+        sky.star_intensity = 0.37;
+        for (time, expect_bake) in [(0.0, true), (18.65, true), (18.67, false)] {
+            cycle.time_of_day_hours = time;
+            cycle.apply_to_sky(&mut sky);
+            world.entity_mut(camera).insert(sky);
+            let (output, report) = render.render(&world, &views).unwrap();
+            assert_eq!(report.pass_ids(target).contains(&BAKE), expect_bake);
+            let energy = blue_energy(&render.pixels(&output)) - dark;
+            if time == 0.0 {
+                night_energy = energy;
+                assert!(night_energy > 0.0);
+            } else {
+                let expected = f64::from(cycle.evaluate().star_visibility);
+                let observed = energy / night_energy;
+                assert!(
+                    (observed - expected).abs() < 0.04,
+                    "{observed} versus {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn discarded_target_retries_its_atmospheric_bake_after_a_sibling_submits() {
+        let (pass, probe) = record_sky();
+        let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
+        let mut world = World::new();
+        world.insert_resource(HdrSettings::default());
+        let sky = AtmosphericSky3d {
+            ibl_update_interval_frames: 1,
+            ..AtmosphericSky3d::noon()
+        };
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let sibling = world
+            .spawn((Camera3d::default(), AtmosphericSky3d::noon()))
+            .id();
+        let target = RenderFrameTarget::Image(render.image);
+        let other = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            render.image.extent(),
+        )
+        .unwrap();
+        let view = render.camera(camera, 0, Vec3::Y, Vec3::ZERO, 0.85);
+        let other_view = ExtractedView {
+            target: RenderTarget::Image(other.image()),
+            ..render.camera(sibling, 0, Vec3::Y, Vec3::ZERO, 0.85)
+        };
+        let mut extracted = ExtractedViews::default();
+        extracted.push(view);
+        extracted.push(other_view);
+
+        let dusk = AtmosphericSky3d {
+            ibl_update_interval_frames: 1,
+            ..AtmosphericSky3d::sunset()
+        };
+        for (sky, expect_sibling_bake) in [(sky, true), (dusk, false)] {
+            world.entity_mut(camera).insert(sky);
+            probe.lock().unwrap().busy_camera = Some(camera);
+            render.frame += 1;
+            let mut frame = RenderFrameBuilder::new(render.generation, render.frame, &extracted);
+            frame.add_image(render.image);
+            frame.add_image(other);
+            let output = render
+                .renderer
+                .render_frame(&world, &frame.build().unwrap(), &[])
+                .unwrap();
+            render.wait(output.report.submission.clone());
+            render.renderer.check_errors().unwrap();
+            assert_eq!(output.images.len(), 1);
+            assert_eq!(output.images[0].0, other);
+            assert!(output.report.pass_ids(target).is_empty());
+            assert_eq!(
+                output
+                    .report
+                    .pass_ids(RenderFrameTarget::Image(other))
+                    .contains(&BAKE),
+                expect_sibling_bake
+            );
+            assert!(probe.lock().unwrap().busy_camera.is_none());
+            drop(output);
+
+            let (_, retry) = render.render(&world, &[view]).unwrap();
+            assert!(retry.pass_ids(target).contains(&BAKE));
+            let (_, steady) = render.render(&world, &[view]).unwrap();
+            assert!(!steady.pass_ids(target).contains(&BAKE));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn subtexel_sun_and_moon_deposit_radiance_in_the_ibl_cube() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        let mut world = World::new();
+        world.insert_resource(HdrSettings::default());
+        // +Y hits the common corner of four texels on a 256 x 256 face.
+        let sky = AtmosphericSky3d {
+            sun_direction: Vec3::Y,
+            sun_angular_radius: 0.0005,
+            sun_color: Color::rgb(1.0, 0.0, 0.0),
+            sun_intensity: 32.0,
+            moon_direction: Vec3::Y,
+            moon_angular_radius: 0.0005,
+            moon_color: Color::rgb(0.0, 0.0, 1.0),
+            moon_intensity: 32.0,
+            moon_phase: 0.5,
+            star_intensity: 0.0,
+            rayleigh_scattering: Vec3::ZERO,
+            mie_scattering: 0.0,
+            ozone_absorption: Vec3::ZERO,
+            ground_albedo: Color::BLACK,
+            ..AtmosphericSky3d::noon()
+        };
+        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::WHITE,
+            metallic: 1.0,
+            roughness: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+        world.spawn((
+            Mesh3d(geometry::sphere(1.0, 64, 32).unwrap()),
+            StandardMaterial(Arc::new(material)),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let view = render.camera(camera, 0, Vec3::NEG_Y, Vec3::Y * 3.0, 0.85);
+        let (output, report) = render.render(&world, &[view]).unwrap();
+        assert_eq!(
+            report.world_instances(RenderFrameTarget::Image(render.image)),
+            1
+        );
+        let pixel = center(&render.pixels(&output), SIDE, 0);
+        assert!(
+            pixel[0] > pixel[1] + 15 && pixel[2] > pixel[1] + 15,
+            "{pixel:?}"
         );
     }
 
