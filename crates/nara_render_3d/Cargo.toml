@@ -13,8 +13,6 @@ nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
-nara_input = { workspace = true, optional = true }
-nara_physics3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, features = ["material", "wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
@@ -24,6 +22,7 @@ wgpu.workspace = true
 
 [features]
 debug-draw = ["nara_render_core/debug-draw"]
-interaction = ["dep:nara_input"]
-physics = ["dep:nara_physics3d"]
 shader-wesl = ["nara_render_core/shader-wesl"]
+
+[dev-dependencies]
+nara_gameplay_3d = { workspace = true, features = ["interaction"] }

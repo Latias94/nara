@@ -13,7 +13,7 @@ use nara_scene::spatial::{
 };
 
 use super::{MeshPicker, Pickable3d, RayPickHit3d};
-use crate::{Mesh3d, StandardMaterial, geometry::cuboid};
+use nara_render_3d::{Mesh3d, StandardMaterial, geometry::cuboid};
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
     Mesh3d(Arc::new(

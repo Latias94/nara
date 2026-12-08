@@ -14,7 +14,7 @@ use nara::{
     prelude::*,
     render_core::ExtractedViews,
     render_wgpu::desktop::DesktopPresentation,
-    render3d::picking::PickPointer3d,
+    gameplay3d::picking::PickPointer3d,
     ui::{FretAction, UiActionEvent, core::PseudoState},
     window::{Window, WindowId},
 };

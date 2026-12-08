@@ -346,7 +346,7 @@ if __name__ == "__main__":
         "nara", re.compile(r"^nara_input$"),
         "--no-default-features", "--features", "render-3d",
     )
-    check_dependencies("nara_render_3d", re.compile(r"^nara_input$"), "--no-default-features")
+    check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_gameplay_3d)$"), "--all-features")
     check_dependencies(
         "nara", shipping,
         "--no-default-features", "--features",

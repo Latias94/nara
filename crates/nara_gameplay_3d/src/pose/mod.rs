@@ -43,7 +43,7 @@ pub enum PosePostProcessSet {
 pub const POSE_POST_PROCESS_PLUGIN_ID: PluginId = PluginId::new("nara.render.pose-3d");
 
 /// Installs the 3D pose pipeline without requiring assets, a window, or a GPU. Automatically
-/// installed by [`crate::Render3dPlugin`]. Requires `Spatial3dPlugin`.
+/// installed by the facade’s `DefaultPlugins` when 3D rendering is enabled. Requires `Spatial3dPlugin`.
 #[derive(Debug, Default)]
 pub struct PosePostProcessPlugin;
 
@@ -60,7 +60,7 @@ impl Plugin for PosePostProcessPlugin {
     }
 }
 
-pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+fn install(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<PoseState>() {
         return Ok(());
     }
@@ -84,7 +84,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
                 PosePostProcessSet::SyncSockets,
             )
                 .chain()
-                .after(SpatialSet::PostUpdate),
+                .after(SpatialSet::PostUpdate)
+                .before(nara_render_3d::vfx::VfxSimulationSet),
         )?
         .add_systems(
             CoreStage::PostUpdate,

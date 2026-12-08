@@ -77,7 +77,6 @@ pub(super) struct DrawData {
 }
 
 impl DrawData {
-    #[cfg(feature = "interaction")]
     pub(super) fn lod_fade(self) -> f32 {
         f32::from_bits(self.morph[3])
     }
@@ -729,7 +728,6 @@ impl Material {
             })
     }
 
-    #[cfg(feature = "interaction")]
     pub(super) fn alpha_mode(&self) -> nara_asset::model::MaterialAlphaMode {
         self.source
             .as_ref()

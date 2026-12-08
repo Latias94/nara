@@ -4,9 +4,7 @@
 extern crate self as nara_render_3d;
 
 mod authored;
-mod camera;
-#[cfg(feature = "interaction")]
-pub mod camera_rig;
+pub mod camera;
 mod components;
 mod environment_map;
 mod fog;
@@ -16,9 +14,6 @@ mod lightmap;
 mod lod;
 pub mod material;
 mod model_scene;
-#[cfg(feature = "interaction")]
-pub mod picking;
-mod pose;
 mod reflection_probe;
 mod render_feature;
 mod shadow;
@@ -27,16 +22,10 @@ mod sky;
 pub mod vfx;
 
 pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
-#[cfg(all(feature = "interaction", feature = "physics"))]
-pub use camera_rig::SpringArmCollision3d;
-#[cfg(feature = "interaction")]
-pub use camera_rig::{
-    CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
-    OrbitCameraState3d, SpringArmState3d, VirtualCamera3d,
-};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
+pub use gpu::presentation::{PresentedMeshDraw, PresentedMeshes3d};
 pub use gpu::{
     Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
     Render3dShared, configure_pso_prewarm,
@@ -60,12 +49,6 @@ pub use nara_render_data::{
     CameraShake3d, GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
 };
 pub use nara_scene::components::MeshColliderMode;
-#[cfg(feature = "interaction")]
-pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
-pub use pose::{
-    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, POSE_POST_PROCESS_PLUGIN_ID,
-    PosePostProcessPlugin, PosePostProcessSet, TwoBoneIk3d,
-};
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
@@ -114,7 +97,6 @@ impl Plugin for Render3dPlugin {
         })?;
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
-        pose::install(app)?;
         camera::install(app)?;
         lod::install(app)?;
         vfx::install(app)?;
@@ -129,8 +111,6 @@ impl Plugin for Render3dPlugin {
         )?;
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
-        #[cfg(feature = "interaction")]
-        app.init_resource::<gpu::presentation::PresentedMeshes3d>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();
         world

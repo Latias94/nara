@@ -6,7 +6,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use crate::{LodGroup3d, Mesh3d, StandardMaterial, gpu::presentation::PresentedMeshes3d};
+use nara_render_3d::{LodGroup3d, Mesh3d, PresentedMeshDraw, PresentedMeshes3d, StandardMaterial};
 
 /// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
 /// Direct world rays use the authored mesh and its propagated world transform.
@@ -55,12 +55,19 @@ struct Candidate<'a> {
 }
 
 impl MeshPicker<'_, '_> {
-    pub(super) fn is_current(&self, ray: PresentedRay3d) -> bool {
-        ray.presentation.submission_id.is_none()
-            || self
-                .presented
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.with_view(ray, |_| ()).is_some())
+    /// Verifies that a submitted view stamp matches the current presented snapshot and runs
+    /// `query` under a single read lock. Unsubmitted rays skip the snapshot lock and pass `None`.
+    pub(super) fn with_presented_draws<R>(
+        &self,
+        ray: PresentedRay3d,
+        query: impl FnOnce(Option<&[PresentedMeshDraw]>) -> R,
+    ) -> Option<R> {
+        if ray.presentation.submission_id.is_none() {
+            return Some(query(None));
+        }
+        self.presented
+            .as_ref()?
+            .with_view(ray, |draws| query(Some(draws)))
     }
 
     /// Uses an inclusive limit and orders equal reported distances by entity.
@@ -69,7 +76,7 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: Option<RenderLayers>,
-        presented: Option<PresentedRay3d>,
+        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
     ) -> Option<RayPickHit3d> {
         self.closest_view(ray, max_distance, layers, presented, false)
     }
@@ -81,7 +88,7 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: RenderLayers,
-        presented: Option<PresentedRay3d>,
+        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
     ) -> Option<f32> {
         self.closest_view(ray, max_distance, Some(layers), presented, true)
             .map(|hit| hit.distance)
@@ -92,33 +99,35 @@ impl MeshPicker<'_, '_> {
         ray: Ray3d,
         max_distance: f32,
         layers: Option<RenderLayers>,
-        presented_ray: Option<PresentedRay3d>,
+        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
         depth: bool,
     ) -> Option<RayPickHit3d> {
-        if let Some(ray_info) = presented_ray.filter(|ray| ray.presentation.submission_id.is_some())
-        {
-            return self.presented.as_ref()?.with_view(ray_info, |draws| {
-                let candidates = draws.iter().filter_map(|draw| {
-                    if !self.entities.contains(draw.entity)
-                        || layers.is_some_and(|layers| !draw.layers.intersects(layers))
-                        || !draw.covers_pixel(ray_info.raster_position)
-                    {
-                        return None;
-                    }
-                    Some(Candidate {
-                        entity: draw.entity,
-                        mesh: &draw.mesh,
-                        transform: draw.transform,
-                        surface: self.surface(draw.entity, depth, draw.alpha, draw.double_sided)?,
-                    })
-                });
-                self.closest(ray, max_distance, candidates)
-            })?;
+        if let Some((ray_info, Some(draws))) = presented {
+            let candidates = draws.iter().filter_map(|draw| {
+                if !self.entities.contains(draw.entity())
+                    || layers.is_some_and(|layers| !draw.layers().intersects(layers))
+                    || !draw.covers_pixel(ray_info.raster_position)
+                {
+                    return None;
+                }
+                Some(Candidate {
+                    entity: draw.entity(),
+                    mesh: draw.mesh(),
+                    transform: draw.transform(),
+                    surface: self.surface(
+                        draw.entity(),
+                        depth,
+                        draw.alpha(),
+                        draw.double_sided(),
+                    )?,
+                })
+            });
+            return self.closest(ray, max_distance, candidates);
         }
         self.closest(
             ray,
             max_distance,
-            self.authored(layers, depth, presented_ray.is_some()),
+            self.authored(layers, depth, presented.is_some()),
         )
     }
 

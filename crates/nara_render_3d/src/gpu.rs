@@ -52,7 +52,7 @@ mod mesh_pool;
 mod morph;
 mod msaa;
 mod pipeline;
-#[cfg(feature = "interaction")]
+
 pub(crate) mod presentation;
 mod pso_delivery;
 mod raster;
@@ -160,7 +160,7 @@ pub struct Gpu3dPass {
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     lightmap_views: LightmapViews,
-    #[cfg(feature = "interaction")]
+
     mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
     scene: Scene,
@@ -556,7 +556,6 @@ impl RenderViewPass for Gpu3dPass {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        #[cfg(feature = "interaction")]
         self.mesh_presentation.set_enabled(world);
         self.driven.requested = world
             .get_resource::<GpuDrivenConfig>()
@@ -617,7 +616,7 @@ impl RenderViewPass for Gpu3dPass {
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.abort_recording();
         self.uploaded = None;
         self.vfx.begin_frame(self.frame);
@@ -635,7 +634,6 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn abort_frame(&mut self) {
-        #[cfg(feature = "interaction")]
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
@@ -1162,7 +1160,7 @@ impl RenderViewPass for Gpu3dPass {
             }
             schedule::OPAQUE => {
                 gpu.record_opaque(context, record, pass, feature_base, &mut self.after_opaque)?;
-                #[cfg(feature = "interaction")]
+
                 self.mesh_presentation.record(
                     context.frame,
                     view.id,
@@ -1194,7 +1192,6 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
-        #[cfg(feature = "interaction")]
         {
             self.mesh_presentation = presentation::MeshPresentation::default();
         }
@@ -1214,7 +1211,7 @@ impl RenderViewPass for Gpu3dPass {
 impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
     fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
         self.publish_submitted_target(frame);
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.window_submitted(frame);
     }
 
@@ -1227,7 +1224,7 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, Some(stamp));
         }
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.discard(target, stamp);
     }
 
@@ -1236,14 +1233,13 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         _world: &mut World,
         _frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
-        #[cfg(feature = "interaction")]
         self.mesh_presentation.present_window(_world, _frame);
         Ok(())
     }
 
     fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
         self.publish_submitted_target(frame);
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.submit_image(_world, frame);
     }
 
@@ -1260,7 +1256,7 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         if self.driven.retire_target(target, stamp) {
             self.scene.instances.lods.retire_target(target);
         }
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.invalidate(_world, target, stamp);
     }
 
@@ -1268,13 +1264,13 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         let target = RenderTarget::Window(window);
         self.driven.retire_target(target, None);
         self.scene.instances.lods.retire_target(target);
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.invalidate(_world, target, None);
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
         self.scene.instances.lods.clear_history();
-        #[cfg(feature = "interaction")]
+
         self.mesh_presentation.detach(_world);
     }
 }

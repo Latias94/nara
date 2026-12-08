@@ -403,3 +403,69 @@ fn normalized_image_viewport_waits_for_and_tracks_registered_extent() {
         ViewportRect::new(32, 24, 32, 24)
     );
 }
+
+#[test]
+fn shot_overrides_clear_before_prepare_even_when_extract_views_was_skipped() {
+    use nara_ecs::{Res, ResMut, Resource};
+
+    #[derive(Resource)]
+    struct Gate {
+        run_producer: bool,
+        run_extract: bool,
+    }
+
+    let mut app = fixture();
+    let window_id = WindowId::new(77);
+    app.insert_resource(PrimaryWindowId(window_id)).unwrap();
+    app.insert_resource(Gate {
+        run_producer: true,
+        run_extract: false,
+    })
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(Window::new("Gate", WindowResolution::new(100, 100)).with_id(window_id));
+    let camera = world
+        .spawn((Camera3d::default(), Transform3d::IDENTITY))
+        .id();
+
+    app.configure_sets(
+        CoreStage::Extract,
+        Camera3dExtractSet::ExtractViews.run_if(|gate: Res<Gate>| gate.run_extract),
+    )
+    .unwrap();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |mut overrides: ResMut<CameraShotOverrides3d>| {
+            overrides.insert(
+                camera,
+                CameraShotOverride3d {
+                    world_from_camera: Mat4::from_translation(Vec3::new(9.0, 0.0, 0.0)),
+                    projection: Projection3d::default(),
+                    local_offset: None,
+                },
+            );
+        })
+        .in_set(Camera3dExtractSet::PrepareOverrides)
+        .run_if(|gate: Res<Gate>| gate.run_producer),
+    )
+    .unwrap();
+
+    // Frame 1: producer writes override, ExtractViews is skipped.
+    app.update().unwrap();
+    assert!(views(&app).is_empty());
+
+    // Frame 2: producer is skipped, ExtractViews runs and must NOT see Frame 1's stale override.
+    let mut gate = app.world_mut().unwrap().resource_mut::<Gate>();
+    gate.run_producer = false;
+    gate.run_extract = true;
+    app.update().unwrap();
+    let [extracted] = views(&app) else {
+        panic!("expected one camera view on frame 2");
+    };
+    let ray = extracted.viewport_to_ray(Vec2::new(50.0, 50.0)).unwrap();
+    assert!(
+        ray.origin().x.abs() < 1e-4,
+        "expected un-overridden camera at x=0, got {:?}",
+        ray.origin()
+    );
+}

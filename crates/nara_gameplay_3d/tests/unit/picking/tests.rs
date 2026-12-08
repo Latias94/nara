@@ -13,7 +13,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 use nara_window::WindowResolution;
 
-use crate::{Mesh3d, Render3dPlugin, geometry::cuboid};
+use nara_render_3d::{Mesh3d, Render3dPlugin, geometry::cuboid};
 
 use super::*;
 
@@ -533,16 +533,18 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
         fixture.mesh
     );
     let world = fixture.app.world_mut().unwrap();
-    world.entity_mut(fixture.mesh).insert(crate::LodGroup3d {
-        levels: vec![crate::LodLevel3d {
-            max_distance: Some(0.1),
-            mesh: nara_asset::AssetProductRef::primary(
-                "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
-            ),
-            material: None,
-        }],
-        ..Default::default()
-    });
+    world
+        .entity_mut(fixture.mesh)
+        .insert(nara_render_3d::LodGroup3d {
+            levels: vec![nara_render_3d::LodLevel3d {
+                max_distance: Some(0.1),
+                mesh: nara_asset::AssetProductRef::primary(
+                    "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
+                ),
+                material: None,
+            }],
+            ..Default::default()
+        });
     fixture.send(true, [pointer_move(CENTER)]);
     assert_eq!(fixture.hits().get(0).unwrap().1, None);
     assert_eq!(fixture.hits().occluder_distance(0), None);

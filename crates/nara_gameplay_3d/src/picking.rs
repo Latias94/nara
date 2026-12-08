@@ -87,6 +87,10 @@ impl RayPickQuery3d<'_, '_> {
     }
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
+    ///
+    /// Submitted views require [`nara_render_3d::PresentedMeshes3d`] to be initialized before the
+    /// first render submission (automatically registered by [`RayPick3dPlugin`] and
+    /// `DefaultPlugins`).
     #[must_use]
     pub fn cast_presented(
         &self,
@@ -94,15 +98,14 @@ impl RayPickQuery3d<'_, '_> {
         mut options: RayPick3d,
         layers: RenderLayers,
     ) -> Option<RayPickHit3d> {
-        if !self.meshes.is_current(ray) {
-            return None;
-        }
         if let Some(far) = ray.far_distance
             && far < options.max_distance
         {
             options.max_distance = far;
         }
-        self.cast_with_layers(ray.ray, options, Some(layers), Some(ray))
+        self.meshes.with_presented_draws(ray, |draws| {
+            self.cast_with_layers(ray.ray, options, Some(layers), Some((ray, draws)))
+        })?
     }
 
     fn cast_with_layers(
@@ -110,7 +113,7 @@ impl RayPickQuery3d<'_, '_> {
         ray: Ray3d,
         options: RayPick3d,
         layers: Option<RenderLayers>,
-        presented: Option<PresentedRay3d>,
+        presented: Option<(PresentedRay3d, Option<&[nara_render_3d::PresentedMeshDraw]>)>,
     ) -> Option<RayPickHit3d> {
         if !options.max_distance.is_finite() || options.max_distance < 0.0 {
             return None;
@@ -142,24 +145,27 @@ impl RayPickQuery3d<'_, '_> {
     }
 
     /// Returns the nearest solid collider or opaque mesh that can obscure a depth-tested panel.
+    ///
+    /// Submitted views require [`nara_render_3d::PresentedMeshes3d`] to be initialized before the
+    /// first render submission (automatically registered by [`RayPick3dPlugin`] and
+    /// `DefaultPlugins`).
     #[must_use]
     pub fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
-        if !self.meshes.is_current(ray) {
-            return None;
-        }
         let far = ray.far_distance.unwrap_or(f32::MAX);
-        #[cfg(feature = "physics")]
-        {
-            let solid = self.collider_occluder_distance(ray.ray, far, layers);
-            self.meshes
-                .occluder_distance(ray.ray, solid.unwrap_or(far), layers, Some(ray))
-                .or(solid)
-        }
-        #[cfg(not(feature = "physics"))]
-        {
-            self.meshes
-                .occluder_distance(ray.ray, far, layers, Some(ray))
-        }
+        self.meshes.with_presented_draws(ray, |draws| {
+            #[cfg(feature = "physics")]
+            {
+                let solid = self.collider_occluder_distance(ray.ray, far, layers);
+                self.meshes
+                    .occluder_distance(ray.ray, solid.unwrap_or(far), layers, Some((ray, draws)))
+                    .or(solid)
+            }
+            #[cfg(not(feature = "physics"))]
+            {
+                self.meshes
+                    .occluder_distance(ray.ray, far, layers, Some((ray, draws)))
+            }
+        })?
     }
 
     /// A visible solid collider can act as an occlusion proxy independently of mesh alpha.
@@ -283,12 +289,13 @@ impl Plugin for RayPick3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.picking-3d"), PluginCategory::Input)
-                .requires_plugins(&[INPUT_PLUGIN_ID, crate::RENDER_3D_PLUGIN_ID]);
+                .requires_plugins(&[INPUT_PLUGIN_ID, nara_render_3d::RENDER_3D_PLUGIN_ID]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<WorldPointerHits3d>()?
+        app.init_resource::<nara_render_3d::PresentedMeshes3d>()?
+            .init_resource::<WorldPointerHits3d>()?
             .init_resource::<StaleWindows>()?
             .init_resource::<PointerRoutes>()?
             .add_message::<PointerPickEvent3d>()?

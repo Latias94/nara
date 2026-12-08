@@ -380,14 +380,18 @@ fn capture_admits_live_effects_only_on_active_layers() {
 
 #[test]
 fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
+    use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, LookAtIk3d, PosePostProcessPlugin};
     use nara_scene::spatial::{ChildOf, SpatialPlugin};
 
-    use crate::{BoneSocket, BoneSocketTarget, LookAtIk3d, PosePostProcessPlugin};
-
     let mut app = App::new();
-    app.add_plugins((SpatialPlugin, Spatial3dPlugin, PosePostProcessPlugin))
-        .unwrap();
-    install(&mut app).unwrap();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        crate::Render3dPlugin,
+        PosePostProcessPlugin,
+    ))
+    .unwrap();
     let world = app.world_mut().unwrap();
     let bone = world.spawn(LookAtIk3d::new(Vec3::X)).id();
     let socket = world
@@ -418,14 +422,16 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
             .unwrap()
             .particles()
             .last()
-            .unwrap();
-        assert!(particle.position.abs_diff_eq(expected, 1e-5));
+            .unwrap()
+            .position;
+        assert!(particle.abs_diff_eq(expected, 1e-5));
         let point = world
             .get::<Trail3d>(effect)
             .unwrap()
             .points()
             .back()
-            .unwrap();
-        assert!(point.position.abs_diff_eq(expected, 1e-5));
+            .unwrap()
+            .position;
+        assert!(point.abs_diff_eq(expected, 1e-5));
     }
 }

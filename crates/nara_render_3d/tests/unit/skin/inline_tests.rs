@@ -55,8 +55,7 @@ fn skin_palettes_use_completed_mesh_space_and_withdraw_when_a_joint_despawns() {
 #[test]
 fn extraction_palette_and_socket_share_the_completed_ik_pose() {
     use nara_app::CoreStage;
-
-    use crate::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin, TwoBoneIk3d};
+    use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin, TwoBoneIk3d};
 
     let mut app = App::new();
     app.add_plugins((SpatialPlugin, Spatial3dPlugin, PosePostProcessPlugin))

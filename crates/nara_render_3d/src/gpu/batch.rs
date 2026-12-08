@@ -398,7 +398,6 @@ impl ViewBatches {
         self.shading == CameraShading3d::Lit && (!self.opaque().is_empty() || after_opaque)
     }
 
-    #[cfg(feature = "interaction")]
     pub(super) fn mesh_slots<'a>(
         &'a self,
         instances: &'a [u32],

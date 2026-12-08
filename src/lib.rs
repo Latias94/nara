@@ -7,6 +7,8 @@ pub mod debug_draw;
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
 pub use nara_audio as audio;
+#[cfg(feature = "render-3d")]
+pub use nara_gameplay_3d as gameplay3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -201,6 +203,23 @@ pub mod prelude {
     pub use nara_ecs::{
         Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
     };
+    #[cfg(all(
+        feature = "render-3d",
+        feature = "runtime-input",
+        feature = "physics-3d"
+    ))]
+    pub use nara_gameplay_3d::SpringArmCollision3d;
+    #[cfg(feature = "render-3d")]
+    pub use nara_gameplay_3d::{
+        BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PosePostProcessPlugin,
+        PosePostProcessSet, TwoBoneIk3d,
+    };
+    #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
+    pub use nara_gameplay_3d::{
+        CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
+        OrbitCameraState3d, Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
+        SpringArmState3d, VirtualCamera3d,
+    };
     #[cfg(feature = "replay")]
     pub use nara_input::replay::{
         FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
@@ -306,12 +325,6 @@ pub mod prelude {
     };
     #[cfg(feature = "presentation-2d")]
     pub use nara_render_2d::{Trail2d, Trail2dState};
-    #[cfg(all(
-        feature = "render-3d",
-        feature = "runtime-input",
-        feature = "physics-3d"
-    ))]
-    pub use nara_render_3d::SpringArmCollision3d;
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::vfx::{
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
@@ -320,25 +333,18 @@ pub mod prelude {
     };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, AtmosphericSky3d, BaseColorRenderImage, BoneSocket, BoneSocketTarget,
-        Camera3d, CameraShading3d, CameraShake3d, DayNightCycle3d, DayNightMoonLight,
-        DayNightSample, DayNightSunLight, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
-        Fog3d, FogMode3d, GtaoSettings, IkPole3d, IrradianceProbe3d, IrradianceSh3d, Lightmap3d,
-        LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d,
-        LodLevel3dHandles, LodState, LookAtIk3d, Material3d, Material3dOptions, MaterialLayoutTier,
-        Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
-        ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
-        OrbitCamera3d, Outline3d, PointLight, PosePostProcessPlugin, PosePostProcessSet,
+        AmbientLight, AtmosphericSky3d, BaseColorRenderImage, Camera3d, CameraShading3d,
+        CameraShake3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
+        DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings,
+        IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapUvRect,
+        LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState,
+        Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, MeshColliderMode, MeshSkin3d,
+        ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d,
+        MsaaSamples, NotShadowCaster, NotShadowReceiver, OrbitCamera3d, Outline3d, PointLight,
         ProceduralSky, Projection3d, ReflectionProbe3d, Render3dPlugin, Render3dShared,
         RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
-        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial, TwoBoneIk3d,
-    };
-    #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
-    pub use nara_render_3d::{
-        CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
-        OrbitCameraState3d, Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
-        SpringArmState3d, VirtualCamera3d,
+        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial,
     };
     #[cfg(any(
         feature = "runtime-2d",

@@ -9,7 +9,7 @@ use nara_scene::spatial::{
     register_spatial_3d,
 };
 
-use crate::{MeshSkin3d, ModelInstance3d};
+use nara_render_3d::{MeshSkin3d, ModelInstance3d};
 
 use super::{PoseState, hierarchy_path, math, parent_affine, propagate};
 

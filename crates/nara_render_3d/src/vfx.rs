@@ -3,10 +3,8 @@
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
-use nara_ecs::{Component, IntoScheduleConfigs, Query, Res};
+use nara_ecs::{Component, IntoScheduleConfigs, Query, Res, SystemSet};
 use nara_scene::spatial::{GlobalTransform3d, SpatialSet, Transform3d};
-
-use crate::PosePostProcessSet;
 
 mod curve;
 mod decal;
@@ -80,12 +78,16 @@ impl Default for Billboard3d {
     }
 }
 
+/// World-space effects sample completed presentation transforms in this set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub struct VfxSimulationSet;
+
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         CoreStage::PostUpdate,
         (advance_particles, record_trails)
             .after(SpatialSet::PostUpdate)
-            .after(PosePostProcessSet::SyncSockets),
+            .in_set(VfxSimulationSet),
     )?;
     Ok(())
 }
