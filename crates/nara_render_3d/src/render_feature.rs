@@ -2,7 +2,7 @@ use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewportRect,
-    gpu::{RenderPassContext, WgpuRenderError},
+    gpu::{GpuContext, RenderPassContext, WgpuRenderError},
 };
 
 use crate::Fog3d;
@@ -54,6 +54,23 @@ impl Default for RenderFeature3dLighting {
     }
 }
 
+/// Directional cascaded shadow map view and projection parameters for custom 3D render features.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderFeature3dCascades<'a> {
+    /// `Depth32Float` `D2Array` texture view with 3 layers (`0..3`).
+    pub shadow_map: &'a wgpu::TextureView,
+    /// World-to-light-clip matrices for each cascade (`0..3`).
+    pub matrices: [Mat4; 3],
+    /// View-space split distances `[s0, s1, s2]` and cascade blend overlap in `w`.
+    pub splits: Vec4,
+    /// World-space texel size for each cascade (`0..3`).
+    pub texel_sizes: [f32; 3],
+    /// Inverse light-space depth span for each cascade (`0..3`).
+    pub inverse_depth_spans: [f32; 3],
+    /// Camera depth axis (`xyz`) and near-plane offset (`w`): `dot(world_pos, xyz) + w`.
+    pub depth_axis: Vec4,
+}
+
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderFeature3dView<'a> {
@@ -81,6 +98,9 @@ pub struct RenderFeature3dView<'a> {
     /// feature requests [`RenderFeature3d::needs_opaque_depth`]. Includes prior `AfterOpaque` draws
     /// (and `BeforeTransparent` depth writes when observed from `AfterTransparent`).
     pub opaque_depth: Option<&'a wgpu::TextureView>,
+    /// Active directional CSM shadow map and projection data when a feature requests
+    /// [`RenderFeature3d::needs_shadow_cascades`] and a shadow-casting directional light exists.
+    pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
 }
@@ -90,15 +110,49 @@ pub struct RenderFeature3dPrepare<'a, 'frame> {
     pub(crate) context: &'a mut RenderPassContext<'frame>,
 }
 
-impl RenderFeature3dPrepare<'_, '_> {
-    pub fn device(&self) -> &wgpu::Device {
+impl<'frame> RenderFeature3dPrepare<'_, 'frame> {
+    /// Shared device/adapter context for the active submission.
+    pub fn gpu_context(&self) -> &'frame GpuContext {
+        self.context.gpu_context()
+    }
+
+    pub fn device(&self) -> &'frame wgpu::Device {
         self.context.device
     }
 
     /// Queue writes run before the entire submission. Use [`Self::upload_buffer`] when
     /// different views in the same submission need different contents.
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub fn queue(&self) -> &'frame wgpu::Queue {
         self.context.queue
+    }
+
+    /// Active command encoder for recording compute passes or GPU buffer/texture copies before the
+    /// raster pass starts.
+    pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        self.context.encoder
+    }
+
+    /// Begins a compute pass on the active frame encoder before the raster pass starts.
+    pub fn begin_compute_pass<'pass>(
+        &'pass mut self,
+        descriptor: &wgpu::ComputePassDescriptor<'_>,
+    ) -> wgpu::ComputePass<'pass> {
+        self.context.encoder.begin_compute_pass(descriptor)
+    }
+
+    /// Writes bytes to a GPU buffer via the frame queue.
+    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        self.context.write_buffer(buffer, offset, data);
+    }
+
+    /// Records draw calls emitted by a custom feature into the frame render report.
+    pub fn record_draw_calls(&mut self, draws: usize) {
+        self.context.record_draw_calls(draws);
+    }
+
+    /// Returns the shared 1×1 white fallback texture view.
+    pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.context.white_image()
     }
 
     /// Uploads nonempty, four-byte-aligned data using the renderer's frame ring.
@@ -139,6 +193,12 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Requests a single-sample reverse-Z opaque depth snapshot for `BeforeTransparent` or
     /// `AfterTransparent` features.
     fn needs_opaque_depth(&self) -> bool {
+        false
+    }
+
+    /// Requests the active view's directional CSM shadow map (`Depth32Float` `D2Array`) and
+    /// cascade projection matrices when a shadow-casting directional light is present.
+    fn needs_shadow_cascades(&self) -> bool {
         false
     }
 

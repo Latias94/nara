@@ -329,9 +329,9 @@ pub mod prelude {
         ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
         OrbitCamera3d, Outline3d, PointLight, PosePostProcessPlugin, PosePostProcessSet,
         ProceduralSky, Projection3d, ReflectionProbe3d, Render3dPlugin, Render3dShared,
-        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-        ShadowBias3d, ShadowConfig3d, SkinnedMesh, Skybox, SpotLight, SpringArm3d,
-        SpringArmSweep3d, StandardMaterial, TwoBoneIk3d,
+        RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
+        RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
+        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial, TwoBoneIk3d,
     };
     #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
     pub use nara_render_3d::{

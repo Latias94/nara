@@ -8,9 +8,9 @@ use crate::{
 };
 
 use super::{
-    DeviceData, DrawPass, ViewRecord, begin_depth_pass_with_load, color_load, ibl::IblBindings,
-    msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport,
-    vfx::VfxDraws,
+    DeviceData, DrawPass, FeatureViewBase, ViewRecord, begin_depth_pass_with_load, color_load,
+    ibl::IblBindings, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background, schedule,
+    set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -153,11 +153,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'a>,
         graph: GraphPass<'_>,
-        feature_view: impl FnOnce(
-            wgpu::TextureFormat,
-            Option<&'a wgpu::TextureView>,
-            Option<&'a wgpu::TextureView>,
-        ) -> RenderFeature3dView<'a>,
+        feature_base: FeatureViewBase<'a>,
         features: &mut [Box<dyn RenderFeature3d>],
     ) -> Result<(), WgpuRenderError> {
         let post_snapshot = !record.batches.scene_color_opaque().is_empty();
@@ -244,8 +240,12 @@ impl DeviceData {
                 record.view.id,
             )?);
         }
-        let feature_view =
-            (!features.is_empty()).then(|| feature_view(attachments.color.format, None, None));
+        let feature_shadow_map = record
+            .after_opaque_needs_cascades
+            .then(|| graph.read(1).map(|read| read.target.view))
+            .transpose()?;
+        let feature_view = (!features.is_empty())
+            .then(|| feature_base.build(attachments.color.format, None, None, feature_shadow_map));
         self.record_color(
             context,
             record,
@@ -274,7 +274,7 @@ impl DeviceData {
         probes: &super::reflections::ProbeBinding,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
-        let has_csm = lit && !record.data.cascades(record.view.id).is_empty();
+        let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
         let has_gtao =
             schedule::needs_gtao(record.batches, record.scene.views.get(&record.view.id));
@@ -486,17 +486,14 @@ pub(super) struct FeatureStageRecord {
     pub(super) resolves: bool,
     pub(super) needs_scene_color: bool,
     pub(super) needs_opaque_depth: bool,
+    pub(super) needs_shadow_cascades: bool,
 }
 
-pub(super) fn record_feature_stage<'a>(
+pub(super) fn record_feature_stage(
     context: &mut RenderPassContext<'_>,
-    graph: GraphPass<'a>,
+    graph: GraphPass<'_>,
     stage: FeatureStageRecord,
-    feature_view: impl FnOnce(
-        wgpu::TextureFormat,
-        Option<&'a wgpu::TextureView>,
-        Option<&'a wgpu::TextureView>,
-    ) -> RenderFeature3dView<'a>,
+    feature_base: FeatureViewBase<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
 ) -> Result<(), WgpuRenderError> {
     let attachments = ColorAttachments::new(graph, stage.resolves, wgpu::LoadOp::Load, true)?;
@@ -512,7 +509,23 @@ pub(super) fn record_feature_stage<'a>(
                 .map(|read| read.target.view)
         })
         .transpose()?;
-    let view = feature_view(attachments.color.format, opaque_scene_color, opaque_depth);
+    let shadow_map = stage
+        .needs_shadow_cascades
+        .then(|| {
+            graph
+                .read(
+                    2 + usize::from(stage.needs_scene_color)
+                        + usize::from(stage.needs_opaque_depth),
+                )
+                .map(|read| read.target.view)
+        })
+        .transpose()?;
+    let view = feature_base.build(
+        attachments.color.format,
+        opaque_scene_color,
+        opaque_depth,
+        shadow_map,
+    );
     prepare_features(context, &view, features)?;
     let mut pass = attachments.begin(context.encoder, stage.label);
     record_features(&mut pass, &view, features)

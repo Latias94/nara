@@ -4,7 +4,7 @@ use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::ShadowConfig3d;
+use crate::{RenderFeature3dCascades, ShadowConfig3d};
 
 use super::{
     instances::Draw,
@@ -147,6 +147,23 @@ impl Cascades {
             .extend(-camera.near_center.dot(camera.depth_axis))
             .to_array();
         data.counts[2] = self.light as u32 + 1;
+    }
+
+    pub(super) fn to_feature_cascades<'a>(
+        &self,
+        shadow_map: &'a wgpu::TextureView,
+        camera: Camera,
+    ) -> RenderFeature3dCascades<'a> {
+        RenderFeature3dCascades {
+            shadow_map,
+            matrices: self.matrices,
+            splits: Vec4::new(self.splits[0], self.splits[1], self.splits[2], self.overlap),
+            texel_sizes: self.texel_sizes,
+            inverse_depth_spans: self.inverse_depth_spans,
+            depth_axis: camera
+                .depth_axis
+                .extend(-camera.near_center.dot(camera.depth_axis)),
+        }
     }
 }
 

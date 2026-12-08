@@ -81,6 +81,22 @@ pub(super) fn plan(
         .after_transparent
         .iter()
         .any(|feature| feature.needs_opaque_depth());
+    let after_opaque_needs_cascades = renderer
+        .after_opaque
+        .iter()
+        .any(|feature| feature.needs_shadow_cascades());
+    let before_needs_cascades = renderer
+        .before_transparent
+        .iter()
+        .any(|feature| feature.needs_shadow_cascades());
+    let after_needs_cascades = renderer
+        .after_transparent
+        .iter()
+        .any(|feature| feature.needs_shadow_cascades());
+    let feature_needs_cascades =
+        after_opaque_needs_cascades || before_needs_cascades || after_needs_cascades;
+    let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
+    let csm_consumer = feature_needs_cascades || publish_csm;
     let feature_needs_scene_color = before_needs_scene_color || after_needs_scene_color;
     let feature_needs_opaque_depth = before_needs_opaque_depth || after_needs_opaque_depth;
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
@@ -156,13 +172,24 @@ pub(super) fn plan(
 
     let mut csm = None;
     let mut atlas = None;
-    if batches.needs_lighting() {
+    if batches.needs_lighting() || csm_consumer {
         let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
-        if batches.cascades(&renderer.scene, resolution).is_some() {
-            let map = graph.transient("3d.cascades", shadows::descriptor(resolution));
+        if batches
+            .cascades_for(&renderer.scene, resolution, csm_consumer)
+            .is_some()
+        {
+            let (map, _) = plan_attachment(
+                graph,
+                Render3dShared::CSM_LABEL,
+                shadows::descriptor(resolution),
+                publish_csm,
+                false,
+            )?;
             graph.add_pass(PassId("3d.csm"), CSM, &[], &[map]);
             csm = Some(map);
         }
+    }
+    if batches.needs_lighting() {
         let max_dimension = graph.device().limits().max_texture_dimension_2d;
         if let Some(plan) = batches.local_shadows(&renderer.scene, view.id, max_dimension) {
             let descriptor = local_shadows::descriptor(plan.layout);
@@ -462,7 +489,13 @@ pub(super) fn plan(
             if resolves { scene_color } else { next_depth },
             next_depth,
         ];
-        let mut stage_reads = [raster_depth, mesh_color, raster_depth, raster_depth];
+        let mut stage_reads = [
+            raster_depth,
+            mesh_color,
+            raster_depth,
+            raster_depth,
+            raster_depth,
+        ];
         let mut stage_read_count = 2;
         if before_needs_scene_color && let Some(copy) = feature_scene_color {
             stage_reads[stage_read_count] = copy;
@@ -470,6 +503,10 @@ pub(super) fn plan(
         }
         if let Some(depth_copy) = feature_depth {
             stage_reads[stage_read_count] = depth_copy;
+            stage_read_count += 1;
+        }
+        if before_needs_cascades && let Some(shadow_map) = csm {
+            stage_reads[stage_read_count] = shadow_map;
             stage_read_count += 1;
         }
         graph.add_pass(
@@ -546,7 +583,13 @@ pub(super) fn plan(
             },
             next_depth,
         ];
-        let mut after_reads = [raster_depth, mesh_color, raster_depth, raster_depth];
+        let mut after_reads = [
+            raster_depth,
+            mesh_color,
+            raster_depth,
+            raster_depth,
+            raster_depth,
+        ];
         let mut after_read_count = 2;
         if after_needs_scene_color && let Some(copy) = feature_scene_color {
             after_reads[after_read_count] = copy;
@@ -554,6 +597,10 @@ pub(super) fn plan(
         }
         if let Some(depth_copy) = feature_depth {
             after_reads[after_read_count] = depth_copy;
+            after_read_count += 1;
+        }
+        if after_needs_cascades && let Some(shadow_map) = csm {
+            after_reads[after_read_count] = shadow_map;
             after_read_count += 1;
         }
         graph.add_pass(

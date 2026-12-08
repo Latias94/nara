@@ -396,7 +396,16 @@ impl ViewBatches {
     }
 
     pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
-        if !self.needs_lighting() || !self.shadow_casters {
+        self.cascades_for(scene, resolution, false)
+    }
+
+    pub(super) fn cascades_for(
+        &self,
+        scene: &Scene,
+        resolution: u32,
+        include_unlit_consumers: bool,
+    ) -> Option<&Cascades> {
+        if (!self.needs_lighting() && !include_unlit_consumers) || !self.shadow_casters {
             return None;
         }
         self.cascades

@@ -245,7 +245,7 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry): (&wgpu::Buffer, &mut GeometryBindings),
+        (draws, geometry, csm_consumer): (&wgpu::Buffer, &mut GeometryBindings, bool),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
         if scene.instances.morph.capacity_exceeded {
@@ -328,9 +328,10 @@ impl FrameData {
             } else {
                 empty_clusters
             };
-            let first_cascade = if let Some(cascades) = batches.cascades(
+            let first_cascade = if let Some(cascades) = batches.cascades_for(
                 scene,
                 shadows::resolution(scene.shadow_config, context.device),
+                csm_consumer,
             ) {
                 cascades.write_view(&mut data, camera);
                 shadow_views

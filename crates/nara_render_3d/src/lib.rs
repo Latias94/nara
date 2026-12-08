@@ -64,8 +64,8 @@ pub use pose::{
 };
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
-    RenderFeature3d, RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dStage,
-    RenderFeature3dView,
+    RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
+    RenderFeature3dStage, RenderFeature3dView,
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};
