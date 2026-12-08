@@ -522,7 +522,7 @@ fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
-    struct ReplaceSceneColor;
+    struct ReplaceSceneColor(Arc<std::sync::Mutex<Vec<wgpu::TextureFormat>>>);
 
     impl nara_render_core::gpu::RenderViewPass for ReplaceSceneColor {
         fn plan(
@@ -530,6 +530,7 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             graph: &mut ViewGraph<'_>,
             _: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
+            self.0.lock().unwrap().push(graph.format());
             let replacement = graph.transient(
                 "test.replacement",
                 PooledTextureDescriptor::target(graph.extent(), graph.format()),
@@ -550,10 +551,14 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         }
     }
 
+    let seen_formats = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut renderer = gpu();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, ReplaceSceneColor)
+        .register_view_pass(
+            ViewDimension::TwoD,
+            ReplaceSceneColor(Arc::clone(&seen_formats)),
+        )
         .unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
     let packet = window_packet(extent, None, Color::BLACK);
@@ -593,6 +598,10 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             ))
         ));
     }
+    assert_eq!(
+        *seen_formats.lock().unwrap(),
+        vec![format, wgpu::TextureFormat::Rgba16Float]
+    );
     assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
 }
 

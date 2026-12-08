@@ -114,6 +114,15 @@ pub(super) mod profiles {
         value: &Profiles,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        use serde::ser;
+
+        for key in value.keys() {
+            if matches!(key, DeviceCalibrationKey::DeviceToken(_)) {
+                return Err(ser::Error::custom(
+                    "DeviceToken calibration keys are session-scoped and cannot be persisted",
+                ));
+            }
+        }
         serializer.collect_seq(value)
     }
 
@@ -124,6 +133,11 @@ pub(super) mod profiles {
             Vec::<(DeviceCalibrationKey, DeviceCalibrationProfile)>::deserialize(deserializer)?;
         let mut profiles = BTreeMap::new();
         for (key, profile) in entries {
+            if matches!(key, DeviceCalibrationKey::DeviceToken(_)) {
+                return Err(de::Error::custom(
+                    "DeviceToken calibration keys are session-scoped and cannot be persisted",
+                ));
+            }
             if profiles.insert(key, profile).is_some() {
                 return Err(de::Error::custom(format_args!(
                     "duplicate calibration key {key:?}"

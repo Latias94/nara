@@ -355,6 +355,7 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
     let context = renderer.context().clone();
     let render = |renderer: &mut Renderer, input: &RenderInput| {
         let (output, report) = renderer.render_to_image(&world, input).unwrap();
+        assert!(report.presented_packet(input.packet().target()).is_some());
         let pixel = read(
             context.device(),
             context.queue(),

@@ -148,6 +148,7 @@ impl CalibratedInput {
         value: AxisValue,
         consumed: bool,
         profiles: &DeviceCalibrations,
+        hardware_deadzone: f32,
     ) {
         if matches!(axis, GamepadAxis::DPadX | GamepadAxis::DPadY) {
             self.edges
@@ -163,31 +164,51 @@ impl CalibratedInput {
         });
         let index = usize::from(axis.code());
         let previous = pad.sample(axis);
-        let raw = pad.raw[index];
-        pad.raw[index] = if consumed && value == AxisValue::ZERO {
-            None
-        } else {
-            Some(value)
-        };
+        let saved = pad.raw[index];
+
         if pad.profile.is_none() {
-            if consumed && value != AxisValue::ZERO {
-                pad.raw[index] = raw;
+            let filtered = if hardware_deadzone > 0.0 && value.get().abs() < hardware_deadzone {
+                AxisValue::ZERO
+            } else {
+                value
+            };
+            if consumed {
+                if filtered == AxisValue::ZERO {
+                    pad.raw[index] = None;
+                }
+            } else {
+                pad.raw[index] = Some(value);
             }
             self.edges
-                .push(axis_edge(address, axis, value, None, consumed));
+                .push(axis_edge(address, axis, filtered, None, consumed));
             return;
         }
 
-        let update = pad.sample(axis);
-        if consumed && update.value != AxisValue::ZERO {
-            // Still offer the sample to scalar action-level dead zones so an existing hold can
-            // release. A suppressed movement cannot feed the other component on a later edge.
-            pad.raw[index] = raw;
-            self.edges
-                .push(axis_edge(address, axis, update.value, None, true));
-        } else {
-            push_update(&mut self.edges, address, axis, previous, update, consumed);
+        if consumed {
+            // Evaluate the consumed sample solely to detect a release of an active hold without
+            // committing any consumed non-neutral raw value into `pad.raw` (which would leak
+            // into paired stick calibration when the orthogonal axis arrives unconsumed).
+            pad.raw[index] = if value == AxisValue::ZERO {
+                None
+            } else {
+                Some(value)
+            };
+            let update = pad.sample(axis);
+            if update.value != AxisValue::ZERO {
+                pad.raw[index] = saved;
+                self.edges
+                    .push(axis_edge(address, axis, update.value, None, true));
+            } else {
+                pad.raw[index] = None;
+                let released = pad.sample(axis);
+                push_update(&mut self.edges, address, axis, previous, released, true);
+            }
+            return;
         }
+
+        pad.raw[index] = Some(value);
+        let update = pad.sample(axis);
+        push_update(&mut self.edges, address, axis, previous, update, false);
     }
 
     fn refresh_profiles(&mut self, profiles: &DeviceCalibrations) {
@@ -265,12 +286,14 @@ fn push_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn calibrate_input(
     frame: Res<InputFrame>,
     profiles: Res<DeviceCalibrations>,
     pointers: Res<PointerState>,
     clock: Res<RealTime>,
     mut output: ResMut<CalibratedInput>,
+    #[cfg(feature = "gamepad")] gamepads: Option<Res<crate::native_gamepad::GamepadDevices>>,
     #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
     if frame.resolved {
@@ -292,12 +315,19 @@ pub(crate) fn calibrate_input(
             kind: GamepadInputKind::Axis { axis, value },
         } = edge.kind
         {
+            #[cfg(feature = "gamepad")]
+            let hardware_deadzone = gamepads
+                .as_deref()
+                .map_or(0.0, |devices| devices.hardware_deadzone(gamepad, axis));
+            #[cfg(not(feature = "gamepad"))]
+            let hardware_deadzone = 0.0;
             output.observe_axis(
                 (edge.window, edge.seat, gamepad),
                 axis,
                 value,
                 consumed,
                 &profiles,
+                hardware_deadzone,
             );
         } else if let Some((control, Sample::Button(phase))) = Control::sample(edge) {
             output.edges.push(CalibratedEdge::Control {

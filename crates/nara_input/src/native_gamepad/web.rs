@@ -200,5 +200,6 @@ fn device_info(id: DeviceId, name: &str) -> DeviceInfo {
         name: name.chars().take(128).collect(),
         layout: GamepadLayout::from_name_and_vendor(name, None),
         supports_rumble: false,
+        hardware_deadzones: [0.0; 4],
     }
 }

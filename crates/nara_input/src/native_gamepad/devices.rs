@@ -47,6 +47,7 @@ pub struct GamepadDevice {
     pub(super) emitted_route: Option<GamepadRoute>,
     pub(super) native: DeviceId,
     pub(super) supports_rumble: bool,
+    pub(super) hardware_deadzones: [f32; 4],
 }
 
 impl GamepadDevice {
@@ -128,6 +129,22 @@ impl GamepadDevices {
     #[must_use]
     pub fn connected(&self) -> &[GamepadDevice] {
         &self.devices
+    }
+
+    /// Returns the OS/hardware deadzone reported for a stick axis on a connected native gamepad.
+    #[must_use]
+    pub(crate) fn hardware_deadzone(&self, id: u64, axis: crate::GamepadAxis) -> f32 {
+        let slot = match axis {
+            crate::GamepadAxis::LeftStickX => 0,
+            crate::GamepadAxis::LeftStickY => 1,
+            crate::GamepadAxis::RightStickX => 2,
+            crate::GamepadAxis::RightStickY => 3,
+            _ => return 0.0,
+        };
+        self.devices
+            .iter()
+            .find(|device| device.id() == id)
+            .map_or(0.0, |device| device.hardware_deadzones[slot])
     }
 
     pub fn assign(

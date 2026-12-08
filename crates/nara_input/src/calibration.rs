@@ -18,6 +18,7 @@ pub use session::StickCalibrationSession;
 
 const VERSION: u16 = 1;
 const MAX_CENTER_BIAS: f32 = 0.4;
+const MAX_POINTER_GAIN: f32 = 10_000.0;
 
 /// Geometry of the dead zone in the drift-corrected stick coordinates.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -220,13 +221,19 @@ impl Default for PointerCalibration {
 
 impl PointerCalibration {
     pub fn validate(&self) -> Result<(), CalibrationError> {
-        if !self.sensitivity.is_finite() || self.sensitivity.min_element() <= 0.0 {
+        if !self.sensitivity.is_finite()
+            || self.sensitivity.min_element() <= 0.0
+            || self.sensitivity.max_element() > MAX_POINTER_GAIN
+        {
             return Err(CalibrationError::InvalidField("sensitivity"));
         }
         if !self.acceleration.is_finite() || self.acceleration < 0.0 {
             return Err(CalibrationError::InvalidField("acceleration"));
         }
-        if !self.max_multiplier.is_finite() || self.max_multiplier < 1.0 {
+        if !self.max_multiplier.is_finite()
+            || self.max_multiplier < 1.0
+            || self.max_multiplier > MAX_POINTER_GAIN
+        {
             return Err(CalibrationError::InvalidField("max_multiplier"));
         }
         Ok(())

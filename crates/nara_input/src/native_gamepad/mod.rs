@@ -68,6 +68,7 @@ struct DeviceInfo {
     name: String,
     layout: GamepadLayout,
     supports_rumble: bool,
+    hardware_deadzones: [f32; 4],
 }
 
 enum BackendEvent {
@@ -325,6 +326,7 @@ fn connect(
         emitted_route: None,
         native: info.id,
         supports_rumble: info.supports_rumble,
+        hardware_deadzones: info.hardware_deadzones,
     });
     Ok(Some(devices.devices.len() - 1))
 }

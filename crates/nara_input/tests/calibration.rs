@@ -225,6 +225,10 @@ fn device_calibrations_precedence_and_v1_serde_roundtrip() {
 
     #[cfg(feature = "serde")]
     {
+        // Ephemeral session-scoped DeviceToken keys must be rejected by persisted v1 serialization.
+        assert!(ron::to_string(&cals).is_err());
+
+        cals.remove(DeviceCalibrationKey::DeviceToken(42));
         let ron_text = ron::to_string(&cals).unwrap();
         let decoded: DeviceCalibrations = ron::from_str(&ron_text).unwrap();
         assert_eq!(decoded, cals);
@@ -349,4 +353,132 @@ fn three_layer_pipeline_calibrates_actions_while_preserving_raw_layer1_state() {
     let obs = app.world().resource::<ObservedFrame>();
     assert_eq!(obs.raw_delta, Vec2::new(5.0, 0.0));
     assert_eq!(obs.look_x, -1.0);
+}
+
+#[test]
+fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_never_leaks() {
+    use nara_ecs::schedule::IntoScheduleConfigs;
+    use nara_input::{ButtonTransitionPhase, InputFrame, InputSet, KeyCode};
+
+    let fire = ActionId::new("fire").unwrap();
+    let move_x = ActionId::new("move_x").unwrap();
+    let move_y = ActionId::new("move_y").unwrap();
+    let map = ActionMap::from_bindings([
+        ActionBinding::key(fire, KeyCode::Space),
+        ActionBinding::gamepad_axis_typed(
+            move_x,
+            GamepadAxis::LeftStickX,
+            AxisDeadZone::NONE,
+            false,
+        ),
+        ActionBinding::gamepad_axis_typed(
+            move_y,
+            GamepadAxis::LeftStickY,
+            AxisDeadZone::NONE,
+            false,
+        ),
+    ])
+    .unwrap();
+
+    #[derive(Default, Resource)]
+    struct Seen {
+        fired: bool,
+        x: f32,
+        y: f32,
+    }
+
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    app.insert_resource(ActionMaps::new(map)).unwrap();
+    app.init_resource::<Seen>().unwrap();
+    // Custom router ordered `.before(InputSet::ResolveActions)` in PreUpdate consumes Space and
+    // LeftStickX, while leaving LeftStickY unconsumed.
+    app.add_systems(
+        CoreStage::PreUpdate,
+        (|mut frame: ResMut<InputFrame>| {
+            for index in 0..frame.edges().len() {
+                match frame.edges()[index].kind {
+                    InputEdgeKind::Key {
+                        key: KeyCode::Space,
+                        ..
+                    }
+                    | InputEdgeKind::Gamepad {
+                        kind:
+                            GamepadInputKind::Axis {
+                                axis: GamepadAxis::LeftStickX,
+                                ..
+                            },
+                        ..
+                    } => {
+                        assert!(frame.consume(index));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .before(InputSet::ResolveActions),
+    )
+    .unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |actions: Res<ActionState>, mut seen: ResMut<Seen>| {
+            seen.fired = actions.pressed("fire");
+            seen.x = actions.axis("move_x");
+            seen.y = actions.axis("move_y");
+        },
+    )
+    .unwrap();
+
+    let pad_profile = DeviceCalibrationProfile {
+        left_stick: StickCalibration {
+            inner_deadzone: 0.4,
+            outer_deadzone: 1.0,
+            shape: DeadZoneShape::Radial,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<DeviceCalibrations>()
+        .set(DeviceCalibrationKey::DefaultGamepad, pad_profile)
+        .unwrap();
+
+    // Send Space (consumed before ResolveActions), LeftStickX = 0.3 (consumed inside radial
+    // deadzone), and LeftStickY = 0.6 (unconsumed).
+    let world = app.world_mut().unwrap();
+    world.write_message(InputEdge::primary(InputEdgeKind::Key {
+        key: KeyCode::Space,
+        phase: ButtonTransitionPhase::Pressed,
+    }));
+    world.write_message(InputEdge::primary(InputEdgeKind::Gamepad {
+        gamepad: 1,
+        kind: GamepadInputKind::Axis {
+            axis: GamepadAxis::LeftStickX,
+            value: AxisValue::new(0.3).unwrap(),
+        },
+    }));
+    world.write_message(InputEdge::primary(InputEdgeKind::Gamepad {
+        gamepad: 1,
+        kind: GamepadInputKind::Axis {
+            axis: GamepadAxis::LeftStickY,
+            value: AxisValue::new(0.6).unwrap(),
+        },
+    }));
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+
+    let seen = app.world().resource::<Seen>();
+    assert!(
+        !seen.fired,
+        "Space consumed before ResolveActions must not trigger gameplay action"
+    );
+    assert_eq!(
+        seen.x, 0.0,
+        "consumed LeftStickX inside deadzone must never leak into gameplay when Y arrives"
+    );
+    assert!(
+        seen.y > 0.25 && seen.y < 0.4,
+        "unconsumed LeftStickY must still calibrate cleanly, got {}",
+        seen.y
+    );
 }

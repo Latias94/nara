@@ -110,10 +110,9 @@ impl Plugin for InputPlugin {
         )?
         .add_systems(
             CoreStage::PreUpdate,
-            (
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
-            ),
+            (calibrate_input, resolve_actions)
+                .chain()
+                .in_set(InputSet::ResolveActions),
         )?
         .add_systems(
             FrameIntent,
@@ -122,15 +121,17 @@ impl Plugin for InputPlugin {
                     .in_set(InputSet::ProjectInput)
                     .run_if(needs_input_projection),
                 capture_input.in_set(InputSet::CaptureInput),
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
+                (calibrate_input, resolve_actions)
+                    .chain()
+                    .in_set(InputSet::ResolveActions),
             ),
         )?
         .add_systems(
             FrameCleanup,
             (
-                calibrate_input.in_set(InputSet::CalibrateInput),
-                resolve_actions.in_set(InputSet::ResolveActions),
+                (calibrate_input, resolve_actions)
+                    .chain()
+                    .in_set(InputSet::ResolveActions),
                 clear_frame,
             )
                 .chain()
