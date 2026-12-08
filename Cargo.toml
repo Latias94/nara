@@ -295,6 +295,11 @@ path = "examples/toon_shrine/main.rs"
 required-features = ["desktop-winit", "render-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
 
 [[example]]
+name = "archipelago_stress"
+path = "examples/archipelago_stress/main.rs"
+required-features = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
+
+[[example]]
 name = "external_ui_smoke"
 required-features = ["desktop-winit", "presentation-ui"]
 
