@@ -1351,6 +1351,15 @@ impl ToonShrinePipeline {
             fog_color: preset.fog_color,
             fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
             fog_mode: 2,
+            temporal: nara::render_wgpu::ViewTemporalContext {
+                prev_world_to_clip: view_proj,
+                prev_relative_world_to_clip: view_proj,
+                prev_origin: eye,
+                time_seconds: 0.0,
+                delta_seconds: 0.0,
+                frame_index: 0,
+                history_reset: true,
+            },
         })
     }
 }

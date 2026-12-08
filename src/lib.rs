@@ -333,18 +333,19 @@ pub mod prelude {
     };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::{
-        AmbientLight, AtmosphericSky3d, BaseColorRenderImage, Camera3d, CameraShading3d,
-        CameraShake3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
-        DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings,
-        IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapUvRect,
-        LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState,
-        Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, MeshColliderMode, MeshSkin3d,
-        ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d,
-        MsaaSamples, NotShadowCaster, NotShadowReceiver, OrbitCamera3d, Outline3d, PointLight,
-        ProceduralSky, Projection3d, ReflectionProbe3d, Render3dPlugin, Render3dShared,
-        RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-        RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
-        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial,
+        AmbientLight, AtmosphericSky3d, AutoExposure3d, BaseColorRenderImage, Camera3d,
+        CameraCut3d, CameraShading3d, CameraShake3d, DayNightCycle3d, DayNightMoonLight,
+        DayNightSample, DayNightSunLight, DirectionalLight, EnvironmentMap, EnvironmentSettings3d,
+        Fog3d, FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d, Lightmap3d,
+        LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d,
+        LodLevel3dHandles, LodState, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
+        MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d,
+        ModelSceneOverrides, MorphTargetNames3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
+        OrbitCamera3d, Outline3d, PointLight, ProceduralSky, Projection3d, ReflectionProbe3d,
+        Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dCascades,
+        RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+        ShadowBias3d, ShadowConfig3d, SkinnedMesh, Skybox, SpotLight, SpringArm3d,
+        SpringArmSweep3d, StandardMaterial, ViewTemporalContext,
     };
     #[cfg(any(
         feature = "runtime-2d",

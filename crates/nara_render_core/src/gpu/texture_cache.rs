@@ -260,14 +260,29 @@ struct CachedTexture {
     estimated_bytes: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TexturePool {
     epoch: Option<GpuEpoch>,
     textures: VecDeque<CachedTexture>,
     idle_budget_bytes: u64,
+    max_active: usize,
     active: usize,
     created: u64,
     reused: u64,
+}
+
+impl Default for TexturePool {
+    fn default() -> Self {
+        Self {
+            epoch: None,
+            textures: VecDeque::new(),
+            idle_budget_bytes: 0,
+            max_active: MAX_ACTIVE_TEXTURES,
+            active: 0,
+            created: 0,
+            reused: 0,
+        }
+    }
 }
 
 impl TexturePool {
@@ -306,8 +321,17 @@ impl TextureCache {
     /// Creates a cache with a byte budget for the estimated backing memory of idle textures.
     #[must_use]
     pub fn with_idle_budget_bytes(budget_bytes: u64) -> Self {
+        Self::with_limits(budget_bytes, MAX_ACTIVE_TEXTURES)
+    }
+
+    pub(super) fn with_max_active(max_active: usize) -> Self {
+        Self::with_limits(Self::DEFAULT_IDLE_BUDGET_BYTES, max_active.max(2))
+    }
+
+    fn with_limits(budget_bytes: u64, max_active: usize) -> Self {
         Self(Arc::new(Mutex::new(TexturePool {
             idle_budget_bytes: budget_bytes,
+            max_active,
             ..TexturePool::default()
         })))
     }
@@ -321,12 +345,11 @@ impl TextureCache {
     }
 
     pub(super) fn reset(&mut self) {
-        let budget = self
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .idle_budget_bytes;
-        *self = Self::with_idle_budget_bytes(budget);
+        let (budget, max_active) = {
+            let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            (pool.idle_budget_bytes, pool.max_active)
+        };
+        *self = Self::with_limits(budget, max_active);
     }
 
     pub fn stats(&self) -> TextureCacheStats {
@@ -349,11 +372,11 @@ impl TextureCache {
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires
     /// leases. The epoch owner returns completed leases before recording the next frame.
     pub fn check_available(&self, count: usize) -> Result<(), WgpuRenderError> {
-        if count > MAX_ACTIVE_TEXTURES {
+        let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if count > pool.max_active {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
         }
-        let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if count > MAX_ACTIVE_TEXTURES - pool.active {
+        if count > pool.max_active - pool.active {
             return Err(WgpuRenderError::TargetsBusy);
         }
         Ok(())
@@ -436,7 +459,7 @@ fn check_pool(pool: &TexturePool, epoch: GpuEpoch) -> Result<(), WgpuRenderError
             "texture pool belongs to another device",
         ));
     }
-    if pool.active == MAX_ACTIVE_TEXTURES {
+    if pool.active >= pool.max_active {
         return Err(WgpuRenderError::TargetsBusy);
     }
     Ok(())

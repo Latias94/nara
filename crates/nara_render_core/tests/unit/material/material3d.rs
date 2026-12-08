@@ -118,7 +118,7 @@ fn reject(uv: vec2f) -> vec3f {
         format!("{helper}{LIGHTING}"),
         format!("{helper}{}", LIGHTING.replace("input.shaded_color * vec3f(0.5)", "reject(input.uv0)")),
         VERTEX.replace("return VertexDisplaceOutput", "if input.uv0.x > 0.5 { discard; }\nreturn VertexDisplaceOutput"),
-        LIGHTING.replace("return input.shaded_color", "clip_lod(Varyings(vec4f(0.0), vec3f(0.0), vec3f(0.0), vec4f(0.0), vec2f(0.0), vec2f(0.0), vec4f(0.0), 0u));\nreturn input.shaded_color"),
+        LIGHTING.replace("return input.shaded_color", "clip_lod(Varyings(vec4f(0.0), vec3f(0.0), vec3f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), 0u, vec3f(0.0)));\nreturn input.shaded_color"),
     ] {
         assert!(matches!(material(&source), Err(Material3dShaderError::FragmentDiscard { .. })));
     }

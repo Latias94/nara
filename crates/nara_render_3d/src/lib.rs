@@ -21,7 +21,9 @@ mod skin;
 mod sky;
 pub mod vfx;
 
-pub use camera::{Camera3d, CameraShading3d, MsaaSamples, Projection3d};
+mod auto_exposure;
+pub use auto_exposure::AutoExposure3d;
+pub use camera::{Camera3d, CameraCut3d, CameraShading3d, MsaaSamples, Projection3d};
 pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
@@ -45,6 +47,7 @@ pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
     ModelSceneFailure, ModelSceneOverrides,
 };
+pub use nara_render_core::gpu::ViewTemporalContext;
 pub use nara_render_data::{
     CameraShake3d, GtaoSettings, OrbitCamera3d, RenderLayers, SpringArm3d, SpringArmSweep3d,
 };

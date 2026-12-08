@@ -299,7 +299,7 @@ impl Pipelines {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(size_of::<[[f32; 4]; 4]>() as u64),
+                    min_binding_size: wgpu::BufferSize::new(super::frame::SHADOW_UNIFORM_SIZE),
                 },
                 count: None,
             }],

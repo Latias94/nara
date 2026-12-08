@@ -27,4 +27,5 @@ pub struct View3dMetadata {
     pub fog_params: Vec4,
     /// 0 for disabled, 1 for linear, 2 for exponential, and 3 for exponential squared.
     pub fog_mode: u32,
+    pub temporal: super::ViewTemporalContext,
 }

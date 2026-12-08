@@ -25,6 +25,10 @@ struct ViewData {
     // Active viewport in normalized attachment coordinates, inset by half a texel.
     scene_color_bounds: vec4f,
     attachment_inverse_size: vec4f,
+    // --- Wave 10B-1: Temporal & Camera-Relative ---
+    prev_world_to_clip: mat4x4<f32>,
+    temporal: vec4<f32>,
+    camera_world_origin: vec4<f32>,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.
@@ -108,7 +112,12 @@ const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 @group(0) @binding(4) var shadow_map: texture_depth_2d_array;
 @if(PBR_LIT)
 @group(0) @binding(5) var shadow_sampler: sampler_comparison;
-@group(0) @binding(6) var<uniform> shadow_camera: mat4x4<f32>;
+struct ShadowView {
+    relative_to_clip: mat4x4<f32>,
+    world_origin: vec4<f32>,
+};
+
+@group(0) @binding(6) var<uniform> shadow_camera: ShadowView;
 @if(PBR_LIT)
 @group(0) @binding(7) var local_shadow_atlas: texture_depth_2d;
 @if(PBR_LIT)

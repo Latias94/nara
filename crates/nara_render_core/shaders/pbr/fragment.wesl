@@ -2,7 +2,7 @@ import package::core::math::{unit};
 import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, base_image, base_sampler};
 @if(PBR_LIT) import package::pbr::bindings::{
     emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
-    normal_image, normal_sampler, occlusion_image, occlusion_sampler,
+    normal_image, normal_sampler, occlusion_image, occlusion_sampler, view,
 };
 import package::pbr::hooks::{SurfaceOverrideInput, SurfaceOverrideOutput, surface_override};
 import package::pbr::vertex::{Varyings};
@@ -17,7 +17,7 @@ fn material_uv(uv0: vec2f, uv1: vec2f, surface: SurfaceData, slot: u32) -> vec2f
 }
 
 fn base_color(input: Varyings, surface: SurfaceData) -> vec4f {
-    let uv = material_uv(input.uv0, input.uv1, surface, 0u);
+    let uv = material_uv(input.uv.xy, input.uv.zw, surface, 0u);
     var sampled = textureSample(base_image, base_sampler, uv);
     if (surface.flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
         var straight = vec3f(0.0);
@@ -37,8 +37,7 @@ struct MaterialGradients {
 };
 
 fn material_gradients(input: Varyings) -> MaterialGradients {
-    let uv = vec4f(input.uv0, input.uv1);
-    return MaterialGradients(dpdx(input.world), dpdy(input.world), dpdx(uv), dpdy(uv));
+    return MaterialGradients(dpdx(input.relative), dpdy(input.relative), dpdx(input.uv), dpdy(input.uv));
 }
 
 struct TextureCoordinates {
@@ -51,7 +50,7 @@ fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradie
     let second = (surface.flags.x & (1u << slot)) != 0u;
     let rows = surface.uv_transform[slot];
     return TextureCoordinates(
-        transform_uv(vec3f(select(input.uv0, input.uv1, second), 1.0), rows),
+        transform_uv(vec3f(select(input.uv.xy, input.uv.zw, second), 1.0), rows),
         transform_uv(vec3f(select(g.uv_dx.xy, g.uv_dx.zw, second), 0.0), rows),
         transform_uv(vec3f(select(g.uv_dy.xy, g.uv_dy.zw, second), 0.0), rows),
     );
@@ -132,22 +131,22 @@ fn material_surface(input: Varyings, stock: SurfaceData, g: MaterialGradients, f
     let cutoff = stock.emissive_cutoff.w;
 
     var surface = surface_override(SurfaceOverrideInput(
-        input.world, normal, geometric, input.uv0, input.uv1, input.color, base, metal, rough, ao, emissive, cutoff, front,
+        input.world, normal, geometric, input.uv.xy, input.uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
     ));
     surface.base_color.a = coverage_value(surface.base_color.a, 0.0);
     surface.alpha_cutoff = coverage_value(surface.alpha_cutoff, 1.0);
     return surface;
 }
 
-fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {
+fn toward_light_relative(light: Light, relative: vec3<f32>) -> vec4<f32> {
     if light.kind == DIRECTIONAL {
         return vec4(-light.direction_outer.xyz, 1.0);
     }
-    let delta = light.position_range.xyz - world;
+    let delta = light.position_range.xyz - relative;
     let distance = length(delta);
     let l = unit(delta, vec3(0.0));
-    let relative = distance / light.position_range.w;
-    let window = max(0.0, 1.0 - pow(relative, 4.0));
+    let ratio = distance / light.position_range.w;
+    let window = max(0.0, 1.0 - pow(ratio, 4.0));
     var attenuation = window * window / max(distance * distance, 0.01);
     if light.kind == SPOT {
         let cos_angle = dot(-l, light.direction_outer.xyz);
@@ -156,4 +155,9 @@ fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {
         attenuation *= ramp * ramp;
     }
     return vec4(l, attenuation);
+}
+
+@if(PBR_LIT)
+fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {
+    return toward_light_relative(light, world - view.camera_world_origin.xyz);
 }

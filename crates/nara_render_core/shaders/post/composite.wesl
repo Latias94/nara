@@ -18,6 +18,7 @@ struct Settings {
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(1) @binding(0) var<uniform> settings: Settings;
 @group(2) @binding(0) var bloom: texture_2d<f32>;
+@group(3) @binding(0) var exposure: texture_2d<f32>;
 
 const HALF_FLOAT_MAX = 65504.0;
 
@@ -124,7 +125,7 @@ fn world_pixel(position: vec2f) -> vec2i {
     return clamp(vec2i(floor(uv * vec2f(size))), vec2i(0), vec2i(size) - vec2i(1));
 }
 
-fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
+fn composite(pixel: vec2i, glow: vec3f, multiplier: f32) -> vec4f {
     let scene = textureLoad(source, pixel, 0);
     let alpha = clamp(scene.a, 0.0, 1.0);
     let scene_rgb = clamp(scene.rgb, vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX));
@@ -135,7 +136,7 @@ fn composite(pixel: vec2i, glow: vec3f) -> vec4f {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
         rgb *= vignette_multiplier(uv, vec2f(1.0), settings.vignette_intensity, settings.vignette_smoothness);
     }
-    rgb = tone_map(rgb, alpha);
+    rgb = tone_map(rgb * multiplier, alpha);
     return vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
 }
 
@@ -148,12 +149,12 @@ fn output_color(color: vec4f) -> vec4f {
 
 @fragment
 fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return output_color(composite(world_pixel(position.xy), vec3f(0.0)));
+    return output_color(composite(world_pixel(position.xy), vec3f(0.0), 1.0));
 }
 
 @fragment
 fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return composite(vec2i(position.xy), vec3f(0.0));
+    return composite(vec2i(position.xy), vec3f(0.0), 1.0);
 }
 
 fn bloom_at(pixel: vec2i) -> vec3f {
@@ -165,16 +166,42 @@ fn bloom_at(pixel: vec2i) -> vec3f {
 @fragment
 fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, bloom_at(pixel)));
+    return output_color(composite(pixel, bloom_at(pixel), 1.0));
 }
 
 @fragment
 fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
-    return composite(pixel, bloom_at(pixel));
+    return composite(pixel, bloom_at(pixel), 1.0);
 }
 
 @fragment
 fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return output_color(textureLoad(source, world_pixel(position.xy), 0));
+}
+
+fn exposure_multiplier() -> f32 {
+    return textureLoad(exposure, vec2i(0), 0).r;
+}
+
+@fragment
+fn fs_exposure(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return output_color(composite(world_pixel(position.xy), vec3f(0.0), exposure_multiplier()));
+}
+
+@fragment
+fn fs_exposure_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return composite(vec2i(position.xy), vec3f(0.0), exposure_multiplier());
+}
+
+@fragment
+fn fs_exposure_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = world_pixel(position.xy);
+    return output_color(composite(pixel, bloom_at(pixel), exposure_multiplier()));
+}
+
+@fragment
+fn fs_exposure_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy);
+    return composite(pixel, bloom_at(pixel), exposure_multiplier());
 }

@@ -238,6 +238,8 @@ pub struct ViewMapping3d {
     clip_to_world: Mat4,
     world_to_view_normal: Option<Mat3>,
     camera_world_position: Option<Vec3>,
+    relative_world_to_clip: Option<Mat4>,
+    view_to_clip: Option<Mat4>,
 }
 
 impl ViewMapping3d {
@@ -253,19 +255,35 @@ impl ViewMapping3d {
             clip_to_world,
             world_to_view_normal: None,
             camera_world_position: None,
+            relative_world_to_clip: None,
+            view_to_clip: None,
         })
     }
 
-    /// Combines the camera's world transform and projection, retaining its normal transform.
+    /// Combines the camera's world transform and projection, retaining its normal transform,
+    /// pure projection, and origin-free camera-relative clip matrix.
     #[must_use]
     pub fn from_camera(world_from_camera: Mat4, projection: Mat4) -> Option<Self> {
-        let determinant = world_from_camera.determinant();
-        if !world_from_camera.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+        let linear = Mat3::from_mat4(world_from_camera);
+        let determinant = linear.determinant();
+        if !world_from_camera.is_finite()
+            || !projection.is_finite()
+            || !determinant.is_finite()
+            || determinant == 0.0
+        {
             return None;
         }
+        let linear_inv = Mat4::from_mat3(linear.inverse());
+        let relative_world_to_clip = projection * linear_inv;
+        if !relative_world_to_clip.is_finite() {
+            return None;
+        }
+        let origin = world_from_camera.w_axis.truncate();
         let mut mapping = Self::new(projection * world_from_camera.inverse())?;
-        mapping.world_to_view_normal = Some(Mat3::from_mat4(world_from_camera).transpose());
-        mapping.camera_world_position = Some(world_from_camera.w_axis.truncate());
+        mapping.world_to_view_normal = Some(linear.transpose());
+        mapping.camera_world_position = Some(origin);
+        mapping.relative_world_to_clip = Some(relative_world_to_clip);
+        mapping.view_to_clip = Some(projection);
         Some(mapping)
     }
 
@@ -273,6 +291,19 @@ impl ViewMapping3d {
     #[must_use]
     pub const fn camera_world_position(self) -> Option<Vec3> {
         self.camera_world_position
+    }
+
+    /// Camera-relative `world_to_clip` built directly from `projection * linear_inv` without
+    /// introducing large-coordinate translation cancellation, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn relative_world_to_clip_matrix(self) -> Option<Mat4> {
+        self.relative_world_to_clip
+    }
+
+    /// Pure view-to-clip projection matrix, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn view_to_clip_matrix(self) -> Option<Mat4> {
+        self.view_to_clip
     }
 
     /// The inverse transpose of the world-to-view linear transform, when the mapping
@@ -332,6 +363,7 @@ impl ViewMapping3d {
 
 /// A view's spatial mapping, independent of its destination and pass order.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(clippy::large_enum_variant)] // ViewMapping is Copy; boxing ViewMapping3d would break Copy.
 pub enum ViewMapping {
     TwoD(ViewMapping2d),
     ThreeD(ViewMapping3d),

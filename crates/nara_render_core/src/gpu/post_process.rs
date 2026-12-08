@@ -318,46 +318,8 @@ fn record_composite(
             "missing post-process target settings",
         ))?;
     let device = context.device;
+    let scene_extent = scene.extent;
     let scene = native.bindings.texture(device, scene.view);
-    let composite = native
-        .composites
-        .entry((target.format, kind))
-        .or_insert_with(|| {
-            let entry_point = match kind {
-                CompositeKind::Scene {
-                    bloom: false,
-                    destination: CompositeDestination::Output,
-                } => "fs_composite",
-                CompositeKind::Scene {
-                    bloom: true,
-                    destination: CompositeDestination::Output,
-                } => "fs_composite_bloom",
-                CompositeKind::Scene {
-                    bloom: false,
-                    destination: CompositeDestination::Raster,
-                } => "fs_composite_world",
-                CompositeKind::Scene {
-                    bloom: true,
-                    destination: CompositeDestination::Raster,
-                } => "fs_composite_bloom_world",
-                CompositeKind::Output => "fs_output",
-            };
-            let layout = match kind {
-                CompositeKind::Scene { bloom: true, .. } => {
-                    &native.bindings.layouts.composite_bloom
-                }
-                _ => &native.bindings.layouts.with_settings,
-            };
-            FullscreenPipeline::new(
-                device,
-                &native.shader,
-                layout,
-                target.format,
-                "nara_post_composite",
-                ["vs_main", entry_point],
-                None,
-            )
-        });
     let (viewport, clear) = if matches!(
         kind,
         CompositeKind::Scene {
@@ -369,17 +331,151 @@ fn record_composite(
     } else {
         (settings.viewport, settings.clear)
     };
+    let rect = viewport.map_or(
+        [
+            0.0,
+            0.0,
+            target.extent.width as f32,
+            target.extent.height as f32,
+        ],
+        CanvasViewport::edges,
+    );
+    let mut regions = Vec::new();
+    if matches!(kind, CompositeKind::Scene { .. })
+        && context
+            .frame
+            .views()
+            .iter()
+            .any(|view| context.view_exposure(view.id).is_some())
+    {
+        for view in context.frame.views() {
+            if matches!(view.load, crate::ViewLoadOp::Clear(_)) {
+                // A full-target clear replaces all prior views' pixels on the shared HDR target.
+                regions.clear();
+            }
+            let viewport = view.viewport;
+            let [left, top, right, bottom] = rect;
+            let x = |pixel| left + (right - left) * (pixel as f32 / scene_extent.width as f32);
+            let y = |pixel| top + (bottom - top) * (pixel as f32 / scene_extent.height as f32);
+            let edges = [
+                x(viewport.physical_x),
+                y(viewport.physical_y),
+                x(viewport.physical_x + viewport.physical_width),
+                y(viewport.physical_y + viewport.physical_height),
+            ];
+            let [x0, y0, x1, y1] = edges.map(|edge| (edge - 0.5).ceil().max(0.0) as u32);
+            let x1 = x1.min(target.extent.width);
+            let y1 = y1.min(target.extent.height);
+            if x0 < x1 && y0 < y1 {
+                let exposure = context
+                    .view_exposure(view.id)
+                    .map(|texture| native.bindings.unfiltered_texture(device, texture));
+                // A `Load` view without its own exposure (e.g. transparent 2D HUD overlay)
+                // preserves the underlying auto-exposed 3D viewport instead of resetting it to 1.0.
+                if exposure.is_some() || !matches!(view.load, crate::ViewLoadOp::Load) {
+                    regions.push(([x0, y0, x1 - x0, y1 - y0], exposure));
+                }
+            }
+        }
+    }
+    let key = (target.format, kind, false);
+    if !native.composites.contains_key(&key) {
+        let pipeline = composite_pipeline(native, target.format, kind, false);
+        native.composites.insert(key, pipeline);
+    }
+    let exposed_key = (target.format, kind, true);
+    if regions.iter().any(|(_, texture)| texture.is_some())
+        && !native.composites.contains_key(&exposed_key)
+    {
+        let pipeline = composite_pipeline(native, target.format, kind, true);
+        native.composites.insert(exposed_key, pipeline);
+    }
+    let composite = &native.composites[&key];
     let mut pass = composite.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
     if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
-        if let Some(bloom) = bloom {
-            composite.draw(&mut pass, &[&scene, &settings.uniform, bloom]);
-        } else {
-            composite.draw(&mut pass, &[&scene, &settings.uniform]);
+        let groups = [&scene, &settings.uniform, bloom.unwrap_or(&scene)];
+        let base = &groups[..2 + usize::from(bloom.is_some())];
+        composite.draw(&mut pass, base);
+        for ([x, y, width, height], exposure) in &regions {
+            pass.set_scissor_rect(*x, *y, *width, *height);
+            if let Some(exposure) = exposure {
+                native.composites[&exposed_key]
+                    .draw(&mut pass, &[groups[0], groups[1], groups[2], exposure]);
+            } else {
+                composite.draw(&mut pass, base);
+            }
         }
         drop(pass);
-        context.record_draw_calls(1);
+        context.record_draw_calls(1 + regions.len());
     }
     Ok(())
+}
+
+fn composite_pipeline(
+    native: &NativePostProcess,
+    format: wgpu::TextureFormat,
+    kind: CompositeKind,
+    exposure: bool,
+) -> FullscreenPipeline {
+    let device = &native.device;
+    let entry_point = match kind {
+        CompositeKind::Scene {
+            bloom: false,
+            destination: CompositeDestination::Output,
+        } => "fs_composite",
+        CompositeKind::Scene {
+            bloom: true,
+            destination: CompositeDestination::Output,
+        } => "fs_composite_bloom",
+        CompositeKind::Scene {
+            bloom: false,
+            destination: CompositeDestination::Raster,
+        } => "fs_composite_world",
+        CompositeKind::Scene {
+            bloom: true,
+            destination: CompositeDestination::Raster,
+        } => "fs_composite_bloom_world",
+        CompositeKind::Output => "fs_output",
+    };
+    let exposed_entry = match kind {
+        CompositeKind::Scene {
+            bloom: false,
+            destination: CompositeDestination::Output,
+        } => "fs_exposure",
+        CompositeKind::Scene {
+            bloom: true,
+            destination: CompositeDestination::Output,
+        } => "fs_exposure_bloom",
+        CompositeKind::Scene {
+            bloom: false,
+            destination: CompositeDestination::Raster,
+        } => "fs_exposure_world",
+        CompositeKind::Scene {
+            bloom: true,
+            destination: CompositeDestination::Raster,
+        } => "fs_exposure_bloom_world",
+        CompositeKind::Output => "fs_output",
+    };
+    let layout = match kind {
+        CompositeKind::Scene { bloom: true, .. } => &native.bindings.layouts.composite_bloom,
+        _ => &native.bindings.layouts.with_settings,
+    };
+    FullscreenPipeline::new(
+        device,
+        &native.shader,
+        if exposure {
+            &native.bindings.layouts.composite_exposure
+        } else {
+            layout
+        },
+        format,
+        "nara_post_composite",
+        [
+            "vs_main",
+            if exposure { exposed_entry } else { entry_point },
+        ],
+        None,
+    )
 }
 
 fn clamped_bloom_radius(scene: Extent2d, radius: f32) -> f32 {
@@ -504,7 +600,7 @@ struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
-    composites: HashMap<(wgpu::TextureFormat, CompositeKind), FullscreenPipeline>,
+    composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
     target: Option<TargetSettings>,
 }

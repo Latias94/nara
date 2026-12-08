@@ -40,6 +40,12 @@ use super::{
 
 pub(super) type Matrix = [[f32; 4]; 4];
 
+/// Expresses an absolute projection in coordinates measured from `origin`.
+pub(super) fn rebase_projection(clip: Mat4, origin: Vec3) -> Mat4 {
+    let translation = clip.as_dmat4() * origin.as_dvec3().extend(1.0);
+    Mat4::from_cols(clip.x_axis, clip.y_axis, clip.z_axis, translation.as_vec4())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct ViewData {
@@ -64,9 +70,17 @@ pub(super) struct ViewData {
     environment: [f32; 4],
     scene_color_bounds: [f32; 4],
     attachment_inverse_size: [f32; 4],
+    // --- Wave 10B-1: Temporal & Camera-Relative ---
+    pub(super) prev_world_to_clip: Matrix,
+    pub(super) temporal: [f32; 4],
+    pub(super) camera_world_origin: [f32; 4],
 }
 
 impl ViewData {
+    pub(super) fn set_relative_fog(&mut self, origin: Vec3) {
+        self.fog = self.fog.relative_to(origin);
+    }
+
     pub(super) fn set_scene_color_viewport(&mut self, viewport: ViewportRect, extent: Extent2d) {
         let inverse = Vec2::new(extent.width as f32, extent.height as f32).recip();
         let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
@@ -130,6 +144,8 @@ pub(super) struct ViewSettings {
     pub(super) camera_position: Option<Vec3>,
     pub(super) gtao: Option<GtaoSettings>,
     pub(super) layers: RenderLayers,
+    pub(super) cut: Option<u64>,
+    pub(super) auto_exposure: Option<crate::AutoExposure3d>,
     fog: Option<Fog3d>,
     exposure: f32,
     environment: EnvironmentSettings3d,
@@ -248,6 +264,27 @@ impl Scene {
                         .get::<RenderLayers>(view.camera_entity)
                         .copied()
                         .unwrap_or_default(),
+                    cut: camera
+                        .and_then(|camera| camera.history_cut)
+                        .into_iter()
+                        .chain(world.get::<crate::CameraCut3d>(view.camera_entity).copied())
+                        .map(crate::CameraCut3d::revision)
+                        .max(),
+                    auto_exposure: world
+                        .get::<crate::AutoExposure3d>(view.camera_entity)
+                        .copied()
+                        .map(|mut exposure| {
+                            let compensation = camera.map_or(0.0, |camera| camera.exposure);
+                            if compensation.is_finite() {
+                                exposure.exposure_compensation_ev += compensation;
+                            }
+                            exposure
+                        })
+                        .filter(|settings| {
+                            settings.enabled
+                                && frame.post_process_mode()
+                                    == nara_render_core::PostProcessMode::Inherit
+                        }),
                     exposure: camera.map_or(0.0, |camera| camera.exposure),
                     environment: world
                         .get::<EnvironmentSettings3d>(view.camera_entity)
@@ -357,7 +394,11 @@ impl Scene {
             let toward_sun = self.lighting(settings.layers).sun_direction();
             fog = ViewFog::new(source, camera.near_center, toward_sun);
         }
-        fog.with_exposure(settings.exposure)
+        fog.with_exposure(if settings.auto_exposure.is_some() {
+            0.0
+        } else {
+            settings.exposure
+        })
     }
 
     pub(super) fn feature_lighting(&self, id: RenderViewId) -> crate::RenderFeature3dLighting {
@@ -615,13 +656,65 @@ impl Camera {
         })
     }
 
+    pub(super) fn relative_clip(self, origin: Vec3) -> Mat4 {
+        if self.mapping.camera_world_position() == Some(origin)
+            && let Some(relative) = self.mapping.relative_world_to_clip_matrix()
+        {
+            return relative;
+        }
+        let mut clip = rebase_projection(self.mapping.world_to_clip_matrix(), origin);
+        if self.eye.w != 0.0 {
+            // The eye of a perspective camera is at homogeneous clip (0, 0, z, 0).
+            // Recover that relationship after cancellation in the extracted f32 matrix.
+            clip.w_axis = Vec4::new(0.0, 0.0, clip.w_axis.z, 0.0);
+        }
+        clip
+    }
+
+    pub(super) fn prepare_temporal(
+        self,
+        context: &mut nara_render_core::gpu::RenderPassContext<'_>,
+        view: &ExtractedView,
+        extent: Extent2d,
+        settings: Option<&ViewSettings>,
+    ) -> nara_render_core::gpu::ViewTemporalContext {
+        let world_to_clip = self.mapping.world_to_clip_matrix();
+        let origin = self.relative_origin(settings);
+        let relative_world_to_clip = self.relative_clip(origin);
+        context.prepare_view_temporal(
+            view.id,
+            nara_render_core::gpu::ViewTemporalCamera {
+                world_to_clip,
+                relative_world_to_clip,
+                projection: self.mapping.view_to_clip_matrix(),
+                position: origin,
+                forward: self.forward,
+                right: relative_world_to_clip.row(0).truncate().normalize_or_zero(),
+                extent,
+                viewport: view.viewport,
+            },
+            settings.and_then(|settings| settings.cut),
+        )
+    }
+
     pub(super) fn distance(self, world: Vec3) -> f32 {
         (world - self.near_center).dot(self.depth_axis)
     }
 
+    /// World-space origin used as the camera-relative coordinate basis for this view.
+    /// Always prefers the exact captured `ViewMapping3d::camera_world_position` (including shot
+    /// overrides and local offsets) so `relative_clip` matches the origin-free projection.
+    pub(super) fn relative_origin(self, settings: Option<&ViewSettings>) -> Vec3 {
+        self.mapping
+            .camera_world_position()
+            .unwrap_or_else(|| self.position(settings))
+    }
+
     pub(super) fn position(self, settings: Option<&ViewSettings>) -> Vec3 {
         if self.eye.w != 0.0 {
-            self.eye.truncate()
+            self.mapping
+                .camera_world_position()
+                .unwrap_or_else(|| self.eye.truncate())
         } else {
             settings
                 .and_then(|settings| settings.camera_position)

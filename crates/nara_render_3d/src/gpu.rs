@@ -28,6 +28,7 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::GlobalTransform3d;
 
+mod auto_exposure;
 mod batch;
 mod clusters;
 mod custom_bindings;
@@ -713,15 +714,26 @@ impl RenderViewPass for Gpu3dPass {
     fn requires_linear_scene(&self) -> bool {
         self.active_features_for_target
             || self.draws.uses_scene_color()
-            || self
-                .scene
-                .views
-                .values()
-                .any(|view| matches!(view.background, Some(Background::Atmosphere(_))))
+            || self.scene.views.values().any(|view| {
+                view.auto_exposure.is_some()
+                    || matches!(view.background, Some(Background::Atmosphere(_)))
+            })
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
-        schedule::plan(self, graph, view)
+        schedule::plan(self, graph, view)?;
+        if self
+            .scene
+            .views
+            .get(&view.id)
+            .is_some_and(|settings| settings.auto_exposure.is_some())
+        {
+            graph.read_final_color(
+                nara_render_core::graph::PassId("nara.3d.auto_exposure"),
+                auto_exposure::STEP,
+            );
+        }
+        Ok(())
     }
 
     fn record(
@@ -731,19 +743,48 @@ impl RenderViewPass for Gpu3dPass {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        if step == auto_exposure::STEP {
+            let batches = self.draws.view(view.id)?;
+            let settings = self.scene.views.get(&view.id);
+            let color = pass.read(0)?.target;
+            let temporal = batches
+                .camera
+                .prepare_temporal(context, view, color.extent, settings);
+            if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
+                self.device_data(context.gpu_context())
+                    .auto_exposure
+                    .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
+                    .record(context, view, color.view, temporal, exposure)?;
+            }
+            return Ok(());
+        }
         if step == schedule::FEATURE_SCRATCH {
             return Ok(());
         }
         if step == schedule::CLEAR {
+            let target = pass.write(0)?.target;
+            if let Ok(batches) = self.draws.view(view.id) {
+                let settings = self.scene.views.get(&view.id);
+                let _ = batches
+                    .camera
+                    .prepare_temporal(context, view, target.extent, settings);
+            }
             begin_color_pass(
                 context.encoder,
-                pass.write(0)?.target.view,
+                target.view,
                 "nara_3d_clear",
                 color_load(view.load),
             );
             return Ok(());
         }
         if step == schedule::CLEAR_VIEWPORT {
+            let target = pass.write(0)?.target;
+            if let Ok(batches) = self.draws.view(view.id) {
+                let settings = self.scene.views.get(&view.id);
+                let _ = batches
+                    .camera
+                    .prepare_temporal(context, view, target.extent, settings);
+            }
             let Some(color) = view.load.clear_color() else {
                 return Ok(());
             };
@@ -755,7 +796,7 @@ impl RenderViewPass for Gpu3dPass {
                 .get_or_insert_with(|| MsaaPipelines::new(context.device))
                 .clear_viewport_color(
                     context,
-                    pass.write(0)?.target,
+                    target,
                     view.viewport,
                     color,
                     preserve_outside,
@@ -870,6 +911,9 @@ impl RenderViewPass for Gpu3dPass {
         let scene_color_bounds =
             nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
         let feature_lighting = self.scene.feature_lighting(view.id);
+        let temporal = batches
+            .camera
+            .prepare_temporal(context, view, attachment_extent, settings);
         if context.view_3d_metadata(view.id).is_none() {
             let view_fog = self.scene.view_fog(view.id, batches.camera);
             let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
@@ -890,6 +934,7 @@ impl RenderViewPass for Gpu3dPass {
                     fog_color,
                     fog_params,
                     fog_mode,
+                    temporal,
                 },
             );
         }
@@ -900,6 +945,7 @@ impl RenderViewPass for Gpu3dPass {
             inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
             camera_position: batches.camera.position(settings),
             camera: batches.camera,
+            temporal,
             attachment_extent,
             scene_color_bounds,
             samples,
@@ -1290,6 +1336,7 @@ fn validate_viewport(viewport: ViewportRect, extent: Extent2d) -> Result<(), Wgp
 }
 
 struct DeviceData {
+    auto_exposure: Option<auto_exposure::Exposure>,
     epoch: GpuEpoch,
     device: wgpu::Device,
     context_waker: Option<Waker>,
@@ -1320,6 +1367,7 @@ impl DeviceData {
             device: device.clone(),
             context_waker: context.callbacks().redraw_waker(),
             pipelines: Pipelines::new(device, pipeline_cache),
+            auto_exposure: None,
             meshes: GpuMeshCache::new(device, 1024),
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),
@@ -1476,6 +1524,7 @@ pub(super) struct FeatureViewBase<'a> {
     lighting: crate::RenderFeature3dLighting,
     fog_uniform: [[f32; 4]; 5],
     active_cascades: Option<&'a shadows::Cascades>,
+    temporal: nara_render_core::gpu::ViewTemporalContext,
 }
 
 impl<'a> FeatureViewBase<'a> {
@@ -1513,6 +1562,7 @@ impl<'a> FeatureViewBase<'a> {
             fog_uniform: self.fog_uniform,
             eye: self.camera.eye,
             forward: self.camera.forward,
+            temporal: self.temporal,
         }
     }
 }

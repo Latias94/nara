@@ -8,11 +8,13 @@ const SETTINGS_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<
 
 pub(super) struct Layouts {
     textures: wgpu::BindGroupLayout,
+    unfiltered_textures: wgpu::BindGroupLayout,
     uniforms: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
     pub(super) sample: wgpu::PipelineLayout,
     pub(super) with_settings: wgpu::PipelineLayout,
     pub(super) composite_bloom: wgpu::PipelineLayout,
+    pub(super) composite_exposure: wgpu::PipelineLayout,
 }
 
 impl Layouts {
@@ -21,6 +23,20 @@ impl Layouts {
             label: Some("nara_post_texture_layout"),
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
+        let unfiltered_textures =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nara_post_unfiltered_texture_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
         let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_post_settings_layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -50,6 +66,15 @@ impl Layouts {
             "nara_post_with_bloom",
             &[Some(&textures), Some(&uniforms), Some(&textures)],
         );
+        let composite_exposure = pipeline_layout(
+            "nara_post_with_exposure",
+            &[
+                Some(&textures),
+                Some(&uniforms),
+                Some(&textures),
+                Some(&unfiltered_textures),
+            ],
+        );
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_bloom_linear_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -58,12 +83,29 @@ impl Layouts {
         });
         Self {
             textures,
+            unfiltered_textures,
             uniforms,
             linear_sampler,
             sample,
             with_settings,
             composite_bloom,
+            composite_exposure,
         }
+    }
+
+    fn bind_unfiltered_texture(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_post_unfiltered_texture"),
+            layout: &self.unfiltered_textures,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
     }
 
     fn bind_texture(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -103,6 +145,7 @@ impl Layouts {
 pub(super) struct PostProcessBindings {
     pub(super) layouts: Layouts,
     textures: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    unfiltered_textures: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
     uniforms: BindingCache<wgpu::Buffer, wgpu::BindGroup>,
     mips: BindingCache<wgpu::Texture, Vec<BoundMip>>,
     frame: u64,
@@ -113,6 +156,7 @@ impl PostProcessBindings {
         Self {
             layouts: Layouts::new(device),
             textures: BindingCache(HashMap::new()),
+            unfiltered_textures: BindingCache(HashMap::new()),
             uniforms: BindingCache(HashMap::new()),
             mips: BindingCache(HashMap::new()),
             frame: 0,
@@ -122,6 +166,7 @@ impl PostProcessBindings {
     pub(super) fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.textures.prune(self.frame);
+        self.unfiltered_textures.prune(self.frame);
         self.uniforms.prune(self.frame);
         self.mips.prune(self.frame);
     }
@@ -133,6 +178,18 @@ impl PostProcessBindings {
     ) -> wgpu::BindGroup {
         self.textures
             .get_or_create(view, self.frame, || self.layouts.bind_texture(device, view))
+            .clone()
+    }
+
+    pub(super) fn unfiltered_texture(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        self.unfiltered_textures
+            .get_or_create(view, self.frame, || {
+                self.layouts.bind_unfiltered_texture(device, view)
+            })
             .clone()
     }
 

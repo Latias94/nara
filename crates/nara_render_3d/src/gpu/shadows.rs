@@ -10,7 +10,7 @@ use super::{
     instances::Draw,
     material::Alpha,
     pipeline::DEPTH_FORMAT,
-    scene::{Camera, Scene, ViewData},
+    scene::{Camera, Scene, ViewData, rebase_projection},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -150,14 +150,17 @@ impl Cascades {
     }
 
     pub(super) fn write_view(&self, data: &mut ViewData, camera: Camera) {
-        data.shadow_matrices = self.matrices.map(|matrix| matrix.to_cols_array_2d());
+        let origin = Vec4::from_array(data.camera_world_origin).truncate();
+        data.shadow_matrices = self
+            .matrices
+            .map(|matrix| rebase_projection(matrix, origin).to_cols_array_2d());
         data.shadow_splits[..CASCADE_COUNT].copy_from_slice(&self.splits);
         data.shadow_splits[3] = self.overlap;
         data.shadow_texel_sizes[..CASCADE_COUNT].copy_from_slice(&self.texel_sizes);
         data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
         data.shadow_depth_axis = camera
             .depth_axis
-            .extend(-camera.near_center.dot(camera.depth_axis))
+            .extend((origin - camera.near_center).dot(camera.depth_axis))
             .to_array();
         data.counts[2] = self.light as u32 + 1;
     }
