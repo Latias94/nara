@@ -7,8 +7,8 @@ use nara_ecs::{
     bevy_ecs::error::BevyError,
 };
 use nara_render_core::{
-    ExtractedView, RenderImageTargets, RenderTarget, ViewDimension, ViewMapping3d, ViewportRect,
-    WorldCanvas,
+    ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension, ViewLoadOp,
+    ViewMapping3d, ViewportRect, WorldCanvas,
     runtime_integration::RenderExtractSet,
     view::{AdditionalViews, CameraViewIdentity, orthographic_half_extents, resolve_viewport},
     viewport_physical_to_clip,
@@ -197,11 +197,15 @@ pub struct Camera3d {
     /// Disabled cameras remain queryable and do not submit views.
     pub enabled: bool,
     pub target: RenderTarget,
-    /// `None` fills the target raster. Explicit rectangles are clipped to its known extent.
-    /// For windows with a fixed [`WorldCanvas`], the rectangle uses canvas pixels.
+    /// Explicit rectangles are clipped to the target raster or fixed [`WorldCanvas`].
     pub viewport: Option<ViewportRect>,
+    /// Resolves against the current raster when `viewport` is `None`.
+    /// With neither viewport set, the camera fills the available raster.
+    pub normalized_viewport: Option<NormalizedViewport>,
     /// Explicit target clear. `None` defers to the shared view ordering and default clear color.
     pub clear_color: Option<Color>,
+    /// Restricts the explicit `clear_color` to the camera's viewport.
+    pub viewport_clear: bool,
     pub projection: Projection3d,
     /// Fixed projection aspect ratio, when authored independently of the destination.
     pub aspect_ratio: Option<f32>,
@@ -218,7 +222,9 @@ impl Default for Camera3d {
             enabled: true,
             target: RenderTarget::default(),
             viewport: None,
+            normalized_viewport: None,
             clear_color: None,
+            viewport_clear: false,
             projection: Projection3d::default(),
             aspect_ratio: None,
             msaa: MsaaSamples::default(),
@@ -230,6 +236,18 @@ impl Default for Camera3d {
 }
 
 impl Camera3d {
+    #[must_use]
+    pub const fn with_normalized_viewport(mut self, viewport: NormalizedViewport) -> Self {
+        self.normalized_viewport = Some(viewport);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_viewport_clear(mut self, enabled: bool) -> Self {
+        self.viewport_clear = enabled;
+        self
+    }
+
     #[must_use]
     pub const fn with_projection(mut self, projection: Projection3d) -> Self {
         self.projection = projection;
@@ -309,6 +327,19 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
+#[cfg(feature = "interaction")]
+pub(crate) fn install_brains(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        CoreStage::Extract,
+        crate::camera_rig::advance_brains
+            .after(propagate_spatial_3d)
+            .before(extract_views)
+            .in_set(RenderExtractSet::AdditionalViews)
+            .in_set(RenderExtractSet::Camera3d),
+    )?;
+    Ok(())
+}
+
 #[derive(SystemParam)]
 struct CameraExtraction<'w, 's> {
     views: ResMut<'w, AdditionalViews>,
@@ -316,6 +347,8 @@ struct CameraExtraction<'w, 's> {
     canvas: Option<Res<'w, WorldCanvas>>,
     windows: Query<'w, 's, &'static Window>,
     image_targets: Option<Res<'w, RenderImageTargets>>,
+    #[cfg(feature = "interaction")]
+    effects: crate::camera_rig::CameraEffects3d<'w, 's>,
     cameras: Query<
         'w,
         's,
@@ -342,6 +375,8 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     let canvas = scene.canvas.as_deref().copied();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
         for (entity, camera, global, visibility, identity) in &mut scene.cameras {
+            #[cfg(feature = "interaction")]
+            let shot = scene.effects.sample(entity, camera, global);
             if !camera.enabled || !visibility.get() {
                 continue;
             }
@@ -352,23 +387,33 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
                 scene.windows.iter(),
                 canvas,
                 scene.image_targets.as_deref(),
-            ) else {
+            )
+            .and_then(|rect| match (camera.viewport, camera.normalized_viewport) {
+                (None, Some(normalized)) => normalized.resolve(rect.extent()),
+                _ => Some(rect),
+            }) else {
                 continue;
             };
-            let mapping = camera
-                .view_mapping(global.matrix(), viewport)
-                .ok_or(CameraExtractionError::InvalidMapping { entity })?;
+            #[cfg(feature = "interaction")]
+            let mapping = shot.mapping(camera, viewport);
+            #[cfg(not(feature = "interaction"))]
+            let mapping = camera.view_mapping(global.matrix(), viewport);
+            let mapping = mapping.ok_or(CameraExtractionError::InvalidMapping { entity })?;
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
-            views.push(ExtractedView::from_camera(
+            views.push(ExtractedView {
                 id,
-                entity,
-                camera.target,
+                camera_entity: entity,
+                target: camera.target,
                 viewport,
-                mapping,
-                camera.order,
-                camera.clear_color,
-            ));
+                mapping: mapping.into(),
+                order: camera.order,
+                load: match camera.clear_color {
+                    Some(color) if camera.viewport_clear => ViewLoadOp::ClearViewport(color),
+                    Some(color) => ViewLoadOp::Clear(color),
+                    None => ViewLoadOp::Load,
+                },
+            });
         }
         Ok::<_, CameraExtractionError>(())
     });

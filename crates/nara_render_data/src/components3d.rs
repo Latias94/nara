@@ -358,6 +358,43 @@ pub struct SpringArm3d {
     pub collision: Option<SpringArmSweep3d>,
 }
 
+/// Authored settings for a seeded camera-local presentation offset.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.CameraShake3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+pub struct CameraShake3d {
+    #[schema(range = 0.0..=1.0)]
+    pub initial_trauma: f32,
+    /// Trauma removed per virtual second.
+    #[schema(range(min_inclusive = 0.0))]
+    pub decay: f32,
+    pub max_translation: Vec3,
+    /// Maximum pitch, yaw, and roll in radians.
+    pub max_rotation: Vec3,
+    /// Noise rate in lattice cells per virtual second.
+    #[schema(range(min_inclusive = 0.0))]
+    pub frequency: f32,
+    pub seed: u32,
+}
+
+impl Default for CameraShake3d {
+    fn default() -> Self {
+        Self {
+            initial_trauma: 0.0,
+            decay: 1.5,
+            max_translation: Vec3::splat(0.1),
+            max_rotation: Vec3::splat(0.03),
+            frequency: 10.0,
+            seed: 0,
+        }
+    }
+}
+
 /// Durable sphere-sweep settings. Gameplay can supply a live exclusion and query filter.
 #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
 pub struct SpringArmSweep3d {
