@@ -413,4 +413,5 @@ fn triangles(mesh: &MeshAsset) -> impl Iterator<Item = [Vec3; 3]> + '_ {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/picking/mesh/tests.rs"]
 mod tests;

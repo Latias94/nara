@@ -1,0 +1,146 @@
+use std::mem::offset_of;
+
+use nara_core::{Color, Mat4};
+use nara_ecs::Entity;
+use nara_render_core::{
+    RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    shader::builtin::{PBR_VFX, PBR_VFX_MSAA},
+};
+
+use crate::{
+    Projection3d,
+    vfx::{FULL_UV_RECT, VfxBlendMode, VfxStyle},
+};
+
+use super::*;
+
+#[test]
+fn rolled_camera_keeps_screen_axes_and_world_up_for_cylindrical_quads() {
+    let rotation = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let view = view(rotation);
+    let mapping = view.mapping_3d().unwrap();
+    let to_world = mapping.clip_to_world_matrix();
+    let facing = Facing {
+        camera: Camera::new(mapping).unwrap(),
+        right: to_world.x_axis.truncate().normalize(),
+        up: to_world.y_axis.truncate().normalize(),
+    };
+    let center = Vec3::new(1.0, 0.0, -3.0);
+    let axes = facing.quad_axes(center, Vec2::splat(2.0), &QuadFacing::Screen);
+    assert!(axes.0.abs_diff_eq(Vec3::Y, 1e-6));
+    assert!(axes.1.abs_diff_eq(Vec3::NEG_X, 1e-6));
+
+    let axes = facing.quad_axes(center, Vec2::splat(2.0), &QuadFacing::YAxis);
+    assert_eq!(axes.1, Vec3::Y);
+    assert!(axes.0.dot(center).abs() < 1e-6);
+    let axes = facing.quad_axes(
+        center,
+        Vec2::splat(2.0),
+        &QuadFacing::Velocity {
+            velocity: Vec3::new(2.0, 0.0, 80.0),
+            stretch_seconds: 1.0,
+        },
+    );
+    assert!(axes.1.abs_diff_eq(Vec3::X * 2.0, 1e-6));
+}
+
+#[test]
+fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
+    let quad = |z, style| VfxItem {
+        geometry: VfxGeometry::Quad {
+            center: Vec3::new(0.0, 0.0, z),
+            size: Vec2::ONE,
+            color: [1.0; 4],
+            facing: QuadFacing::Screen,
+        },
+        soft_depth: 0.0,
+        style,
+        uv_rect: FULL_UV_RECT,
+    };
+    let scene = VfxScene {
+        items: vec![
+            quad(-2.0, 0),
+            quad(1.0, 0),
+            quad(-5.0, 0),
+            quad(-2.0, 0),
+            quad(-4.0, 1),
+        ],
+        styles: [RenderLayers::DEFAULT, RenderLayers::layer(1)]
+            .into_iter()
+            .map(|layers| VfxStyle {
+                mesh: None,
+                image: None,
+                layers,
+                blend: VfxBlendMode::Alpha,
+            })
+            .collect(),
+    };
+    let mut prepared = ViewInstances::default();
+    let view = view(Mat4::IDENTITY);
+    prepared
+        .prepare(&scene, (&view, RenderLayers::DEFAULT), ViewFog::default())
+        .unwrap();
+    let ordered = prepared
+        .items
+        .iter()
+        .map(|item| item.original_index)
+        .collect::<Vec<_>>();
+    assert_eq!(ordered, [2, 0, 3]);
+    prepared
+        .prepare(&scene, (&view, RenderLayers::layer(1)), ViewFog::default())
+        .unwrap();
+    assert_eq!(prepared.items.len(), 1);
+    assert_eq!(prepared.items[0].original_index, 4);
+}
+
+#[test]
+fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
+    let offsets = [
+        offset_of!(ViewUniform, world_to_clip),
+        offset_of!(ViewUniform, clip_to_world),
+        offset_of!(ViewUniform, viewport),
+        offset_of!(ViewUniform, depth_axis),
+        offset_of!(ViewUniform, fog_camera),
+    ];
+    for shader in [PBR_VFX, PBR_VFX_MSAA] {
+        let module = naga::front::wgsl::parse_str(shader).unwrap();
+        assert_eq!(module.global_variables.len(), 4);
+        let (_, uniform) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| {
+                var.binding
+                    == Some(naga::ResourceBinding {
+                        group: 0,
+                        binding: 0,
+                    })
+            })
+            .unwrap();
+        let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
+            panic!("VFX view binding must be a struct");
+        };
+        assert_eq!(*span as usize, size_of::<ViewUniform>());
+        assert!(
+            members
+                .iter()
+                .map(|member| member.offset as usize)
+                .eq(offsets)
+        );
+    }
+}
+
+fn view(matrix: Mat4) -> ExtractedView {
+    let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+    ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::PrimaryWindow,
+        viewport,
+        mapping: Projection3d::default()
+            .view_mapping(matrix, viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    }
+}

@@ -4,10 +4,14 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Color, Mat3, Mat4};
+use nara_core::{Aabb3d, Color, Mat3, Mat4, Vec3};
 use nara_ecs::{Component, World};
-use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{RenderFramePacket, gpu::WgpuRenderError, shader::builtin::TERRAIN_3D};
+use nara_render_3d::{
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
+};
+use nara_render_core::{
+    ExtractedView, RenderFramePacket, gpu::WgpuRenderError, shader::builtin::TERRAIN_3D,
+};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Transform3d;
 
@@ -15,8 +19,8 @@ use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
-        SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, buffer_layout, finite,
-        immutable_buffer, padded_mat3, rgb, uniform_entry,
+        PipelineKey, SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, WorldLighting,
+        buffer_layout, finite, immutable_buffer, padded_mat3, rgb, shadow_view, uniform_entry,
     },
 };
 
@@ -126,6 +130,7 @@ struct Samples<T> {
 
 struct TerrainGpu {
     pipeline: SurfacePipeline,
+    lighting: WorldLighting,
     grids: HashMap<u32, Grid>,
     heights: HashMap<SampleKey, Samples<f32>>,
     splats: HashMap<SampleKey, Samples<[u8; 4]>>,
@@ -135,6 +140,7 @@ struct TerrainGpu {
 impl TerrainGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Result<Self, WgpuRenderError> {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
+        let lighting = WorldLighting::new(gpu.device());
         let pipeline = SurfacePipeline::new(
             gpu.device(),
             "nara_terrain3d",
@@ -144,6 +150,7 @@ impl TerrainGpu {
                 buffer_layout(1, storage),
                 buffer_layout(2, storage),
             ],
+            &lighting.layout,
         );
         let default_splat = immutable_buffer(
             gpu,
@@ -153,6 +160,7 @@ impl TerrainGpu {
         )?;
         Ok(Self {
             pipeline,
+            lighting,
             grids: HashMap::new(),
             heights: HashMap::new(),
             splats: HashMap::new(),
@@ -243,6 +251,7 @@ pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d>,
     gpu: Option<TerrainGpu>,
     pipeline: Option<wgpu::RenderPipeline>,
+    lighting: Option<wgpu::BindGroup>,
     bytes: UniformBytes,
     pending: Vec<(usize, u64, u32)>,
     draws: Vec<TerrainDraw>,
@@ -259,12 +268,138 @@ impl RenderFeature3d for TerrainFeature3d {
         }
     }
 
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.extraction
+            .view_layers
+            .get(&view.id)
+            .is_some_and(|mask| {
+                self.extraction
+                    .surfaces
+                    .iter()
+                    .any(|surface| mask.intersects(surface.component.render_layers))
+            })
+    }
+
+    fn participates_in_depth_prepass(&self) -> bool {
+        true
+    }
+    fn casts_shadows(&self) -> bool {
+        true
+    }
+    fn needs_shadow_cascades(&self) -> bool {
+        true
+    }
+
+    fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
+        let Some(mask) = self.extraction.view_layers.get(&view.id) else {
+            return;
+        };
+        for surface in self
+            .extraction
+            .surfaces
+            .iter()
+            .filter(|surface| mask.intersects(surface.component.render_layers))
+        {
+            let terrain = &surface.component;
+            let field = &terrain.heightfield;
+            let half = field.size() * 0.5;
+            let (low, high) = field.height_range();
+            if let Some(bounds) = Aabb3d::new(
+                Vec3::new(
+                    -half.x,
+                    low - finite(terrain.skirt_depth, 1.0).max(0.0),
+                    -half.y,
+                ),
+                Vec3::new(half.x, high, half.y),
+            )
+            .and_then(|bounds| bounds.transformed(surface.world_from_local))
+            {
+                visit(bounds);
+            }
+        }
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.prepare_surface(view, gpu, PipelineKey::depth(view, false), false)
+    }
+
+    fn record_depth_prepass(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.record(view, pass)
+    }
+
+    fn prepare_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        let view = shadow_view(cascade);
+        self.prepare_surface(&view, gpu, PipelineKey::depth(&view, true), false)
+    }
+
+    fn record_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.record(&cascade.camera, pass)
+    }
+
     fn prepare(
         &mut self,
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        self.prepare_surface(view, gpu, view.into(), true)
+    }
+
+    fn record(
+        &mut self,
+        _: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some(pipeline) = &self.pipeline {
+            pass.set_pipeline(pipeline);
+            if let Some(lighting) = &self.lighting {
+                pass.set_bind_group(1, lighting, &[]);
+            }
+            for draw in &self.draws {
+                pass.set_bind_group(0, &draw.bindings, &[]);
+                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.total_indices, 0, 0..1);
+                if draw.rings > 1 {
+                    pass.draw_indexed(draw.center_indices..draw.total_indices, 0, 1..draw.rings);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_caches(&mut self) {
         self.draws.clear();
+        self.pipeline = None;
+        self.gpu = None;
+        self.lighting = None;
+    }
+}
+
+impl TerrainFeature3d {
+    fn prepare_surface(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        key: PipelineKey,
+        shade: bool,
+    ) -> Result<(), WgpuRenderError> {
+        self.draws.clear();
+        self.lighting = None;
         self.pipeline = None;
         self.bytes.clear();
         self.pending.clear();
@@ -333,11 +468,10 @@ impl RenderFeature3d for TerrainFeature3d {
             return Ok(());
         };
         let uniforms = self.bytes.upload(gpu, "nara_terrain3d_uniforms")?;
-        self.pipeline = Some(
-            state
-                .pipeline
-                .pipeline(gpu.device(), "nara_terrain3d", view.into()),
-        );
+        if shade {
+            self.lighting = Some(state.lighting.prepare(gpu, view)?);
+        }
+        self.pipeline = Some(state.pipeline.pipeline(gpu.device(), "nara_terrain3d", key));
         for &(index, offset, rings) in &self.pending {
             let terrain = &self.extraction.surfaces[index].component;
             let (grid, heights, splats) = state.buffers(
@@ -377,31 +511,12 @@ impl RenderFeature3d for TerrainFeature3d {
                 rings,
             });
         }
+        gpu.record_draw_calls(
+            self.draws
+                .iter()
+                .map(|draw| 1 + usize::from(draw.rings > 1))
+                .sum(),
+        );
         Ok(())
-    }
-
-    fn record(
-        &mut self,
-        _: &RenderFeature3dView<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        if let Some(pipeline) = &self.pipeline {
-            pass.set_pipeline(pipeline);
-            for draw in &self.draws {
-                pass.set_bind_group(0, &draw.bindings, &[]);
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.total_indices, 0, 0..1);
-                if draw.rings > 1 {
-                    pass.draw_indexed(draw.center_indices..draw.total_indices, 0, 1..draw.rings);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn clear_caches(&mut self) {
-        self.draws.clear();
-        self.pipeline = None;
-        self.gpu = None;
     }
 }

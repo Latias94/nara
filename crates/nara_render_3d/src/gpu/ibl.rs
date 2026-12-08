@@ -894,5 +894,5 @@ fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<
 }
 
 #[cfg(test)]
-#[path = "ibl_tests.rs"]
+#[path = "../../tests/unit/gpu/ibl_tests.rs"]
 mod tests;

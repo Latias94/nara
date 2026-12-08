@@ -125,4 +125,5 @@ fn visible_color(color: Color) -> [f32; 4] {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/vfx/tests.rs"]
 mod tests;

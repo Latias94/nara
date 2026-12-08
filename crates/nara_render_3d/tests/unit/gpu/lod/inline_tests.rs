@@ -1,0 +1,317 @@
+use nara_asset::{allocate_anonymous_handle, model::MeshAttributes};
+use nara_core::{Color, Mat4};
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, ViewMapping3d, ViewportRect,
+};
+use nara_scene::spatial::Transform3d;
+use nara_window::{Window, WindowResolution};
+
+use crate::{LodLevel3dHandles, Projection3d};
+
+use super::*;
+
+const VIEWPORT: ViewportRect = match ViewportRect::new(0, 0, 8, 8) {
+    Some(viewport) => viewport,
+    None => panic!("invalid test viewport"),
+};
+const PROJECTION: Projection3d = Projection3d::Orthographic {
+    viewport_height: 4.0,
+    near: 2.0,
+    far: 40.0,
+};
+
+fn mesh(world: &mut World) -> Handle<MeshAsset> {
+    let handle = allocate_anonymous_handle().unwrap();
+    install_mesh(world, handle);
+    handle
+}
+
+fn install_mesh(world: &mut World, handle: Handle<MeshAsset>) {
+    world.get_resource_or_init::<Assets<MeshAsset>>().insert(
+        handle,
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    );
+}
+
+fn group(world: &mut World, meshes: [Handle<MeshAsset>; 2]) -> Entity {
+    world
+        .spawn((
+            LodGroup3d {
+                hysteresis: 1.0,
+                ..Default::default()
+            },
+            LodSettings3d {
+                shadow_lod: ShadowLodPolicy::PrimaryView,
+                ..Default::default()
+            },
+            LodGroup3dHandles(
+                [5.0, f32::INFINITY]
+                    .into_iter()
+                    .zip(meshes)
+                    .map(|(max_distance, mesh)| LodLevel3dHandles {
+                        mesh,
+                        max_distance,
+                        material: None,
+                    })
+                    .collect(),
+            ),
+        ))
+        .id()
+}
+
+fn window(id: WindowId) -> Window {
+    Window {
+        id,
+        resolution: WindowResolution::new(8, 8),
+        ..Default::default()
+    }
+}
+
+fn view(id: RenderViewId, camera: Entity, window: WindowId, distance: f32) -> ExtractedView {
+    ExtractedView::from_camera(
+        id,
+        camera,
+        RenderTarget::Window(window),
+        VIEWPORT,
+        PROJECTION
+            .view_mapping(Mat4::from_translation(Vec3::Z * distance), VIEWPORT)
+            .unwrap(),
+        0,
+        Some(Color::BLACK),
+    )
+}
+
+fn packet(window: &Window, views: impl IntoIterator<Item = ExtractedView>) -> RenderFramePacket {
+    let mut extracted = ExtractedViews::default();
+    for view in views {
+        extracted.push(view);
+    }
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &extracted,
+    );
+    builder.primary_window(Some(WindowId::PRIMARY));
+    builder.add_window(window, true);
+    builder.build().unwrap().packets()[0].clone()
+}
+
+fn prepare(frame: &mut LodFrame, world: &World, group: Entity, views: &LodViews) {
+    frame.prune(world, views);
+    frame.begin();
+    let entity = world.entity(group);
+    frame.prepare_group(
+        world,
+        views,
+        entity,
+        entity.get_ref().unwrap(),
+        &GlobalTransform3d::IDENTITY,
+        RenderLayers::DEFAULT,
+    );
+}
+
+#[test]
+fn single_target_submissions_preserve_other_windows_and_retire_absent_views() {
+    let mut world = World::new();
+    let mesh = mesh(&mut world);
+    let entity = group(&mut world, [mesh; 2]);
+    let cameras = [world.spawn_empty().id(), world.spawn_empty().id()];
+    let [first, second] = std::array::from_fn(|_| RenderViewId::try_acquire().unwrap());
+    let left = window(WindowId::PRIMARY);
+    let right = window(WindowId::new(2));
+    let mut views = LodViews::default();
+    let mut lods = LodFrame::default();
+    for (window, id, camera, eye, level) in [
+        (&left, first, cameras[0], 4.0, 0),
+        (&right, second, cameras[1], 7.0, 1),
+        (&left, first, cameras[0], 5.5, 0),
+    ] {
+        let packet = packet(window, [view(id, camera, window.id, eye)]);
+        views.capture(&world, &[&packet], false);
+        prepare(&mut lods, &world, entity, &views);
+        lods.finish(&views);
+        assert!(lods.shows(
+            packet.target().logical_id(),
+            id,
+            entity,
+            Variant::Level(level)
+        ));
+    }
+    let left_target = RenderTarget::Window(left.id);
+    let right_target = RenderTarget::Window(right.id);
+    assert!(lods.shows(right_target, second, entity, Variant::Level(1)));
+    let removed = packet(&right, []);
+    views.capture(&world, &[&removed], false);
+    lods.prune(&world, &views);
+    assert!(
+        !lods
+            .selections
+            .contains_key(&(right_target, second, entity))
+    );
+    assert!(lods.selections.contains_key(&(left_target, first, entity)));
+    world.despawn(entity);
+    lods.prune(&world, &views);
+    lods.begin();
+    lods.finish(&views);
+    assert!(lods.selections.is_empty());
+    assert!(lods.mesh_snapshots.is_empty());
+}
+
+#[test]
+fn lod_hysteresis_follows_the_physical_destination_of_a_reused_view() {
+    let mut world = World::new();
+    let mesh = mesh(&mut world);
+    let entity = group(&mut world, [mesh; 2]);
+    let camera = world.spawn_empty().id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let window = window(WindowId::PRIMARY);
+    let image =
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), VIEWPORT.extent())
+            .unwrap();
+    let first = packet(&window, [view(id, camera, window.id, 4.0)]);
+    let later = packet(&window, [view(id, camera, window.id, 5.5)]);
+    let offscreen = later.with_image_target(image).unwrap();
+    let mut views = LodViews::default();
+    let mut lods = LodFrame::default();
+    for (packet, level) in [(&first, 0), (&offscreen, 1), (&later, 0)] {
+        views.capture(&world, &[packet], false);
+        prepare(&mut lods, &world, entity, &views);
+        lods.finish(&views);
+        assert!(lods.shows(
+            packet.target().logical_id(),
+            id,
+            entity,
+            Variant::Level(level)
+        ));
+    }
+}
+
+#[test]
+fn instance_history_keeps_lod_selection_without_retaining_mesh_assets() {
+    let mut world = World::new();
+    let handle = mesh(&mut world);
+    let entity = group(&mut world, [handle; 2]);
+    let camera = world.spawn_empty().id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let window = window(WindowId::PRIMARY);
+    let packet = packet(&window, [view(id, camera, window.id, 4.0)]);
+    let mut views = LodViews::default();
+    views.capture(&world, &[&packet], false);
+    let mut instances = crate::gpu::instances::InstanceTable::default();
+    prepare(&mut instances.lods, &world, entity, &views);
+    instances.lods.finish(&views);
+    let mesh = Arc::downgrade(&instances.lods.mesh_snapshots[&handle].mesh);
+    world.resource_mut::<Assets<MeshAsset>>().remove(handle);
+
+    let history = instances.take_history();
+    drop(instances);
+    assert!(mesh.upgrade().is_none());
+    assert!(
+        history
+            .lods
+            .shows(packet.target().logical_id(), id, entity, Variant::Level(0))
+    );
+}
+
+#[test]
+fn primary_shadow_policy_preserves_the_packet_order_of_tied_cameras() {
+    let mut world = World::new();
+    let mesh = mesh(&mut world);
+    let entity = group(&mut world, [mesh; 2]);
+    let mut cameras = [world.spawn_empty().id(), world.spawn_empty().id()];
+    cameras.sort_by_key(|entity| entity.to_bits());
+    let mut ids = std::array::from_fn::<_, 2, _>(|_| RenderViewId::try_acquire().unwrap());
+    ids.sort();
+    let primary = window(WindowId::PRIMARY);
+    let packet = packet(
+        &primary,
+        [
+            view(ids[1], cameras[0], primary.id, 4.0),
+            view(ids[0], cameras[1], primary.id, 8.0),
+        ],
+    );
+    assert_eq!(packet.views()[0].id, ids[1]);
+    let mut views = LodViews::default();
+    views.capture(&world, &[&packet], true);
+    let mut lods = LodFrame::default();
+    prepare(&mut lods, &world, entity, &views);
+    let casters: Vec<_> = lods
+        .requests()
+        .iter()
+        .filter(|request| request.shadow)
+        .map(|request| request.variant)
+        .collect();
+    assert_eq!(casters, [Variant::Level(0)]);
+}
+
+#[test]
+fn combined_orthographic_matrix_uses_the_camera_pose_not_the_near_plane() {
+    let mut world = World::new();
+    let mesh = mesh(&mut world);
+    let entity = group(&mut world, [mesh; 2]);
+    let eye = Vec3::Z * 6.0;
+    let camera = world
+        .spawn(GlobalTransform3d::from_transform(
+            Transform3d::from_translation(eye),
+        ))
+        .id();
+    let primary = window(WindowId::PRIMARY);
+    let mut view = view(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        primary.id,
+        6.0,
+    );
+    view.mapping = ViewMapping3d::new(view.mapping_3d().unwrap().world_to_clip_matrix())
+        .unwrap()
+        .into();
+    let packet = packet(&primary, [view]);
+    let mut views = LodViews::default();
+    views.capture(&world, &[&packet], true);
+    assert_eq!(views.active[0].eye, eye);
+    let mut lods = LodFrame::default();
+    prepare(&mut lods, &world, entity, &views);
+    assert!(lods.shows(
+        packet.target().logical_id(),
+        view.id,
+        entity,
+        Variant::Level(1)
+    ));
+}
+
+#[test]
+fn hysteresis_follows_the_resident_level_during_an_unready_transition() {
+    let mut world = World::new();
+    let near = mesh(&mut world);
+    let far = allocate_anonymous_handle().unwrap();
+    let entity = group(&mut world, [near, far]);
+    let camera = world.spawn_empty().id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let primary = window(WindowId::PRIMARY);
+    let mut views = LodViews::default();
+    let mut lods = LodFrame::default();
+    for (distance, expected) in [(4.0, 0), (7.0, 0), (5.5, 0), (7.0, 1)] {
+        if distance == 5.5 {
+            install_mesh(&mut world, far);
+        }
+        let packet = packet(&primary, [view(id, camera, primary.id, distance)]);
+        views.capture(&world, &[&packet], false);
+        prepare(&mut lods, &world, entity, &views);
+        lods.finish(&views);
+        assert!(
+            lods.shows(
+                packet.target().logical_id(),
+                id,
+                entity,
+                Variant::Level(expected)
+            ),
+            "distance {distance}"
+        );
+    }
+}

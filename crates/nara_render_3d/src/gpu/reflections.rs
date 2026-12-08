@@ -298,6 +298,7 @@ pub(super) struct Probe {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/reflections/tests.rs"]
 mod tests;
 
 enum ProbeImage {

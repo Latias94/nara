@@ -39,6 +39,7 @@ use super::{
 };
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/instances/tests.rs"]
 mod tests;
 
 const REFLECTED_TRANSFORM: u32 = 1 << 1;

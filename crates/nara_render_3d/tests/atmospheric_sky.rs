@@ -985,6 +985,152 @@ mod gpu_tests {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn discarded_scalar_atlas_is_repacked_for_a_sibling_with_exact_repeated_texels() {
+        use nara_asset::{
+            AssetProductRef, AssetServer, Assets,
+            image::{
+                AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat,
+                SamplerDescriptor,
+            },
+            model::MaterialTexture,
+        };
+        use nara_render_3d::Material3d;
+        use nara_scene::spatial::GlobalTransform3d;
+
+        let (pass, probe) = record_sky();
+        let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
+        render.image = render
+            .image
+            .with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
+        let mut world = World::new();
+        let mut texture = |key: u8, extent: ImageExtent, mips, channel, values: &[u8]| {
+            let image = AssetProductRef::from_bytes([key; 32]).unwrap();
+            let handle = world
+                .get_resource_or_init::<AssetServer>()
+                .reserve_product::<ImageAsset>(image)
+                .unwrap();
+            let bytes = values
+                .iter()
+                .flat_map(|&value| {
+                    let mut texel = [0, 0, 0, 255];
+                    texel[channel] = value;
+                    texel
+                })
+                .collect();
+            let asset = ImageAsset::with_mips(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                mips,
+                bytes,
+            )
+            .unwrap();
+            world
+                .get_resource_or_init::<Assets<ImageAsset>>()
+                .insert(handle, asset);
+            MaterialTexture {
+                image,
+                sampler: SamplerDescriptor {
+                    address_mode_u: AddressMode::Repeat,
+                    address_mode_v: AddressMode::Repeat,
+                    ..SamplerDescriptor::NEAREST_CLAMP
+                },
+                uv_set: nara_asset::model::TextureUvSet::Uv0,
+                uv_transform: nara_asset::model::UvTransform2d::IDENTITY,
+            }
+        };
+        let amount = texture(
+            1,
+            ImageExtent::new(3, 2),
+            2,
+            0,
+            &[20, 80, 140, 50, 110, 170, 61],
+        );
+        let roughness = texture(
+            2,
+            ImageExtent::new(1, 5),
+            3,
+            1,
+            &[10, 30, 90, 150, 210, 31, 130, 72],
+        );
+        let sheen = texture(3, ImageExtent::new(2, 1), 2, 3, &[45, 190, 83]);
+        let material = Material3dAsset::new(Material3dDescriptor {
+            clearcoat_texture: Some(amount),
+            clearcoat_roughness_texture: Some(roughness),
+            sheen_roughness_texture: Some(sheen),
+            ..Default::default()
+        })
+        .unwrap();
+        let shader = Material3d::from_wgsl(
+            r"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    let sources = surfaces[draws[0].surface_index].layer_sources;
+    let coat = sources[0];
+    let rough = sources[1];
+    let sheen = sources[2];
+    if input.screen_uv.x < 0.5 {
+        return vec3f(scalar_lod(coat, vec2f(1.51, -0.20), 0.0),
+            scalar_lod(rough, vec2f(-1.1, 2.49), 0.0),
+            scalar_lod(sheen, vec2f(2.76, 0.1), 0.0));
+    }
+    return vec3f(scalar_lod(coat, vec2f(1.51, -0.20), 1.0),
+        scalar_lod(rough, vec2f(-1.1, 2.76), 1.0),
+        scalar_lod(sheen, vec2f(2.76, 0.1), 1.0));
+}",
+        )
+        .unwrap();
+        let pose = Transform3d {
+            rotation: nara_core::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            ..Transform3d::from_translation(Vec3::NEG_Z * 3.0)
+        };
+        world.spawn((
+            Mesh3d(geometry::plane(nara_core::Vec2::splat(3.0)).unwrap()),
+            GlobalTransform3d::from_transform(pose),
+            StandardMaterial(Arc::new(material)),
+            shader,
+        ));
+        let first_camera = world.spawn(Camera3d::default()).id();
+        let sibling_camera = world.spawn(Camera3d::default()).id();
+        let sibling = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            render.image.extent(),
+        )
+        .unwrap()
+        .with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
+        let mut views = ExtractedViews::default();
+        views.push(render.camera(first_camera, 0, Vec3::NEG_Z, Vec3::ZERO, 0.85));
+        views.push(ExtractedView {
+            target: RenderTarget::Image(sibling.image()),
+            ..render.camera(sibling_camera, 0, Vec3::NEG_Z, Vec3::ZERO, 0.85)
+        });
+        let mut frame = RenderFrameBuilder::new(render.generation, 1, &views);
+        frame.add_image(render.image);
+        frame.add_image(sibling);
+        probe.lock().unwrap().busy_camera = Some(first_camera);
+        let output = render
+            .renderer
+            .render_frame(&world, &frame.build().unwrap(), &[])
+            .unwrap();
+        render.wait(output.report.submission.clone());
+        render.renderer.check_errors().unwrap();
+        assert!(probe.lock().unwrap().busy_camera.is_none());
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].0, sibling);
+        let pixels = render.pixels(&output.images[0].1);
+        for (x, expected) in [(SIDE / 4, [110u8, 90, 190]), (3 * SIDE / 4, [61, 130, 83])] {
+            let pixel = pixels[((SIDE / 2) * SIDE + x) as usize];
+            for (actual, linear) in pixel.into_iter().zip(expected) {
+                let srgb = (1.055 * (f32::from(linear) / 255.0).powf(1.0 / 2.4) - 0.055) * 255.0;
+                assert!(
+                    (f32::from(actual) - srgb).abs() <= 1.0,
+                    "x={x}: {pixel:?}, expected linear {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn discarded_target_retries_its_atmospheric_bake_after_a_sibling_submits() {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);

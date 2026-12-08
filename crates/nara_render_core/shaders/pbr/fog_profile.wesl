@@ -39,10 +39,10 @@ fn mean_height_density(start: f32, end: f32, base: f32, falloff: f32) -> f32 {
 }
 
 // eye.w is nonzero for a perspective view. Orthographic rays start on the near plane.
-fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec3f {
+fn fog_path(world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec4f {
     let mode = fog.color_mode.w;
     if mode == 0.0 {
-        return shaded * fog.near_center.w;
+        return vec4f(forward, 1.0);
     }
 
     var direction = forward;
@@ -67,9 +67,14 @@ fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward
         }
         amount = 1.0 - exp(-optical_depth);
     }
-    let toward_sun = clamp(dot(direction, fog.sun_direction.xyz), 0.0, 1.0);
+    return vec4f(direction, 1.0 - amount);
+}
+
+fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec3f {
+    let path = fog_path(world, fog, eye, forward);
+    let toward_sun = clamp(dot(path.xyz, fog.sun_direction.xyz), 0.0, 1.0);
     let aligned = toward_sun * toward_sun;
     let lobe = aligned * aligned;
     let in_scattering = fog.sun_color.rgb * (lobe * lobe);
-    return mix(shaded, fog.color_mode.rgb + in_scattering, amount) * fog.near_center.w;
+    return mix(shaded, fog.color_mode.rgb + in_scattering, 1.0 - path.w) * fog.near_center.w;
 }

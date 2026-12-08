@@ -299,4 +299,5 @@ fn validate_joint_matrices(matrices: &[Mat4]) -> Result<(), SkinnedMeshError> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/components/tests.rs"]
 mod tests;

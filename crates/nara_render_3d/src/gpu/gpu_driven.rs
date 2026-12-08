@@ -20,8 +20,10 @@ use super::{
 mod cull;
 mod hiz;
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/gpu_driven/render_tests.rs"]
 mod render_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/gpu_driven/tests.rs"]
 mod tests;
 
 use cull::{ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, Params};

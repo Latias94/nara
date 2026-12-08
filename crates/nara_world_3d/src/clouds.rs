@@ -3,7 +3,7 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Component, World};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
-    RenderFramePacket,
+    ExtractedView, RenderFramePacket,
     gpu::WgpuRenderError,
     shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D},
 };
@@ -11,7 +11,7 @@ use nara_render_core::{
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeInputs, VolumePass, VolumeView, compute_pipeline,
     finite, rgb, sampler_layout, sanitized_tint, shader_module, texture_entry, texture_layout,
-    virtual_elapsed, volume_extent,
+    virtual_elapsed, volume_extent, volume_texture,
 };
 
 /// A world-wide cloud layer. The renderer uses the first enabled layer in ECS query order.
@@ -198,8 +198,20 @@ pub struct VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
-    fn needs_opaque_depth(&self) -> bool {
+    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.config.is_some()
+    }
+
+    fn scratch_texture(
+        &self,
+        view: &ExtractedView,
+    ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
+        self.config
+            .map(|config| volume_texture(view, config.resolution_scale))
+    }
+
+    fn needs_opaque_depth(&self) -> bool {
+        true
     }
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
@@ -210,6 +222,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frame);
+        }
+        if let Some(state) = &mut self.gpu {
+            state.pass.prune_bindings(self.config.is_some());
         }
     }
 
@@ -224,7 +239,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let (Some(clouds), Some(depth)) = (self.config, view.opaque_depth) else {
             return Ok(());
         };
-        let extent = volume_extent(view, clouds.resolution_scale);
+        let extent = volume_extent(view.view, clouds.resolution_scale);
         let lighting = view.lighting;
         let ambient = rgb(clouds.ambient_tint)
             * (Vec3::splat(0.15) + lighting.ambient_color * 0.45 + lighting.sky_zenith * 0.20);

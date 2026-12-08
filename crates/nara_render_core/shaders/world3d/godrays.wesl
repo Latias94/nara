@@ -1,15 +1,13 @@
+import package::pbr::view_lighting::{DirectionalCascades, directional_visibility};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::clouds::{
     VolumeView, volume_texel, volume_ray, volume_end, interleaved_gradient_noise,
-    henyey_greenstein, upsample_volume,
+    henyey_greenstein, upsample_volume, volume_fog_transmission,
 };
 
 struct GodrayUniform {
     view: VolumeView,
-    matrices: array<mat4x4f, 3>,
-    splits: vec4f,
-    depth_axis: vec4f,
-    shadow_bias: vec4f,
+    csm: DirectionalCascades,
     sun_direction: vec4f,
     radiance: vec4f,
     scattering: vec4f, // Density, anisotropy, distance cap.
@@ -23,36 +21,9 @@ struct GodrayUniform {
 @group(0) @binding(4) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(5) var shadow_sampler: sampler_comparison;
 
-fn cascade_visibility(point: vec4f, cascade: u32) -> f32 {
-    let clip = rays.matrices[cascade] * point;
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-    let depth = min(ndc.z + rays.shadow_bias[cascade], 1.0);
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(cascade), depth);
-}
-
 fn sun_visibility(world: vec3f) -> f32 {
-    let point = vec4f(world, 1.0);
-    let depth = dot(point, rays.depth_axis);
-    if depth >= rays.splits.z {
-        return 1.0;
-    }
-    let cascade = u32(depth > rays.splits.x) + u32(depth > rays.splits.y);
-    let previous = select(0.0, rays.splits[max(cascade, 1u) - 1u], cascade > 0u);
-    let end = rays.splits[cascade];
-    let start = mix(end, previous, rays.splits.w);
-    let visibility = cascade_visibility(point, cascade);
-    if depth <= start {
-        return visibility;
-    }
-    var next = 1.0;
-    if cascade < 2u {
-        next = cascade_visibility(point, cascade + 1u);
-    }
-    return mix(visibility, next, smoothstep(start, end, depth));
+    return directional_visibility(shadow_map, shadow_sampler, rays.csm, world, vec3f(0.0),
+        rays.sun_direction.xyz, 0.0, vec3f(0.0), vec3f(0.0), 1u);
 }
 
 @compute @workgroup_size(8, 8)
@@ -72,7 +43,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     var scattering = 0.0;
     for (var i = 0u; i < rays.steps.x; i += 1u) {
         let point = ray.origin + ray.direction * ((f32(i) + jitter) * step_length);
-        scattering += sun_visibility(point) * transmittance * (1.0 - step_transmittance);
+        scattering += sun_visibility(point) * volume_fog_transmission(rays.view, point) * transmittance * (1.0 - step_transmittance);
         transmittance *= step_transmittance;
         if transmittance < 0.005 {
             break;

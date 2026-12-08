@@ -1,0 +1,519 @@
+#![cfg(not(target_family = "wasm"))]
+
+mod common;
+
+use std::{f32::consts::FRAC_PI_2, sync::Arc};
+
+use nara_asset::{
+    Assets, allocate_anonymous_handle,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+        ShadingModel3d,
+    },
+};
+use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_at_mat4};
+use nara_ecs::{Entity, Schedule, World};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{
+        GpuContext, RenderInput, RenderReport, Renderer, WgpuImageOutput, post_process::HdrSettings,
+    },
+};
+use nara_render_data::RenderLayers;
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+
+use nara_render_3d::{
+    Camera3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
+    Projection3d, StandardMaterial,
+    vfx::{Billboard3d, Decal3d, DecalCoverage3d, DecalMaterial3d, NotDecalReceiver},
+};
+
+use common::{capture_pixels, read_image, wait_for_submission};
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn decals_project_onto_visible_opaque_depth_before_translucency() {
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    let color = |rgb: &str| {
+        Material3d::from_wgsl(&format!(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({rgb}); }}"
+        ))
+        .unwrap()
+    };
+    world.spawn((rect(Vec2::splat(-0.9), Vec2::splat(0.9), 0.0), color("0.2")));
+    world.spawn((
+        rect(Vec2::new(-0.55, -0.16), Vec2::new(-0.25, 0.16), 0.30),
+        color("0.0, 0.25, 0.30"),
+    ));
+    let glass = world
+        .spawn((
+            rect(Vec2::new(0.25, -0.16), Vec2::new(0.55, 0.16), 0.25),
+            color("0.0, 0.0, 1.0"),
+            StandardMaterial(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    base_color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+                    alpha_mode: MaterialAlphaMode::Blend,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ))
+        .id();
+    let camera = world.spawn(Camera3d::default()).id();
+    let decal = world
+        .spawn(Decal3d {
+            half_extents: Vec3::new(0.68, 0.35, 0.04),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            coverage: DecalCoverage3d::Box { feather: 0.0 },
+            order: 0,
+        })
+        .id();
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+    let mut probe = Probe::new(
+        camera,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    for (frame, msaa) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = msaa;
+        let (output, _) = probe.render(&world, frame);
+        let pixels = read_image(&probe.gpu, &output);
+        let at = |x, y| probe.pixel(&pixels, Vec3::new(x, y, 0.0));
+        let hit = at(0.0, 0.0);
+        let hidden = at(-0.4, 0.0);
+        let glass = at(0.4, 0.0);
+        let outside = at(0.0, 0.65);
+        assert_eq!(hit, [255, 0, 0, 255]);
+        assert!(
+            hidden[0] == 0 && hidden[1] > 100 && hidden[2] > hidden[1],
+            "{msaa:?}: {hidden:?}"
+        );
+        assert!(
+            glass[0].abs_diff(188) <= 2 && glass[1] == 0 && glass[2].abs_diff(188) <= 2,
+            "{msaa:?}: {glass:?}"
+        );
+        assert!(
+            outside[0] > 100 && outside[0] == outside[1] && outside[1] == outside[2],
+            "{msaa:?}: {outside:?}"
+        );
+        if msaa == MsaaSamples::X4 {
+            let edge = at(-0.55, 0.0);
+            assert!(edge[0] > 100 && edge[0] < 245 && edge[2] > 60, "{edge:?}");
+        }
+    }
+    for frame in 3..=10 {
+        let (output, report) = probe.render(&world, frame);
+        drop(output);
+        wait_for_submission(&probe.gpu, report.submission);
+        assert_eq!(report.work.created_buffer_calls, 0);
+        assert_eq!(report.work.created_texture_calls, 0);
+    }
+    // With no transparent pass and all decals culled in capture, opaque rendering resolves
+    // directly into the destination.
+    world.despawn(glass);
+    world.get_mut::<Transform3d>(decal).unwrap().translation.x = 40.0;
+    spatial.run(&mut world);
+    let (output, _) = probe.render(&world, 11);
+    let pixels = read_image(&probe.gpu, &output);
+    let receiver = probe.pixel(&pixels, Vec3::ZERO);
+    assert_eq!(receiver, probe.pixel(&pixels, Vec3::Y * 0.65));
+    assert!(receiver[0] > 100);
+
+    // Cluster row 4 starts at 4 * 64 / 9, inside pixel row 28. The projector covers
+    // the standard 4x sample at (0.375, 0.125) in row 3. The pixel center is in row 4.
+    let units_per_pixel = 2.0 / 64.0;
+    let sample_point = Vec3::new(32.375 - 32.0, 32.0 - 28.125, 0.0) * units_per_pixel;
+    world.get_mut::<Decal3d>(decal).unwrap().half_extents =
+        Vec3::new(0.25, 0.10, 0.05) * units_per_pixel;
+    world.get_mut::<Transform3d>(decal).unwrap().translation = sample_point;
+    spatial.run(&mut world);
+    let (output, _) = probe.render(&world, 12);
+    let pixels = read_image(&probe.gpu, &output);
+    let hit = probe.pixel(&pixels, sample_point);
+    assert!(
+        hit[0] > receiver[0] + 10 && hit[1] < receiver[1] && hit[1] == hit[2],
+        "decal at a cluster boundary: {receiver:?} -> {hit:?}"
+    );
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers() {
+    let mut world = World::new();
+    let layer = RenderLayers::layer(5);
+    let camera = world
+        .spawn((Camera3d::default(), RenderLayers::DEFAULT.union(layer)))
+        .id();
+    let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
+    world.spawn((rect(Vec2::splat(-0.9), Vec2::splat(0.9), 0.0), gray.clone()));
+    // The left edge crosses the center of a raster pixel with two samples on each side.
+    let edge_x = -0.484375;
+    world.spawn((
+        rect(Vec2::new(edge_x, 0.40), Vec2::new(-0.26, 0.83), 0.12),
+        gray.clone(),
+        NotDecalReceiver,
+    ));
+    world.spawn((
+        rect(Vec2::splat(-0.72), Vec2::splat(-0.40), -0.12),
+        gray,
+        NotDecalReceiver,
+    ));
+
+    let texture = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        texture,
+        ImageAsset::new(
+            ImageExtent::new(2, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 255, 0],
+            ]
+            .concat(),
+        )
+        .unwrap(),
+    );
+    let material = DecalMaterial3d {
+        texture: Some(texture),
+    };
+    let decal = Decal3d {
+        half_extents: Vec3::new(0.8, 0.8, 0.35),
+        color: Color::rgb(1.0, 0.5, 1.0),
+        coverage: DecalCoverage3d::Box { feather: 0.0 },
+        order: 0,
+    };
+    world.spawn((decal, material, layer));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(0.07, 0.07, 0.35),
+            color: Color::rgba(0.0, 1.0, 0.0, 0.5),
+            order: 1,
+            ..decal
+        },
+        Transform3d::from_translation(Vec3::new(-0.61, 0.61, 0.0)),
+        layer,
+    ));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(0.11, 0.11, 0.35),
+            color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+            order: 2,
+            ..decal
+        },
+        Transform3d::from_translation(Vec3::new(-0.53, 0.53, 0.0)),
+        material,
+        layer,
+    ));
+
+    prepare_world(&mut world);
+    let mut probe = Probe::new(
+        camera,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    let bare = [124, 124, 124, 255];
+    for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (output, _) = probe.render(&world, frame);
+        let pixels = read_image(&probe.gpu, &output);
+        let at = |x, y| probe.pixel(&pixels, Vec3::new(x, y, 0.0));
+        assert_pixel_near(at(-0.70, 0.48), [255, 0, 0, 255], samples);
+        assert_pixel_near(at(0.55, 0.55), [0, 188, 0, 255], samples);
+        assert_pixel_near(at(-0.55, -0.55), [0, 0, 255, 255], samples);
+        assert_pixel_near(at(0.55, -0.55), bare, samples);
+        assert_pixel_near(at(-0.40, 0.55), bare, samples);
+        assert_pixel_near(at(-0.609375, 0.609375), [225, 137, 0, 255], samples);
+        if samples == MsaaSamples::X4 {
+            assert_pixel_near(at(edge_x, 0.72), [203, 89, 89, 255], samples);
+        }
+        capture_pixels("textured-decals", samples, probe.image.extent(), &pixels);
+    }
+
+    *world.get_mut::<RenderLayers>(camera).unwrap() = RenderLayers::DEFAULT;
+    let (output, _) = probe.render(&world, 3);
+    let pixels = read_image(&probe.gpu, &output);
+    assert_pixel_near(
+        probe.pixel(&pixels, Vec3::new(-0.70, 0.48, 0.0)),
+        bare,
+        MsaaSamples::X4,
+    );
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
+    let floor_rotation = Quat::from_rotation_x(-FRAC_PI_2);
+    world.spawn((
+        rect(Vec2::new(-1.8, -1.5), Vec2::new(1.8, 0.85), 0.0),
+        gray.clone(),
+        Transform3d {
+            rotation: floor_rotation,
+            ..Transform3d::IDENTITY
+        },
+    ));
+    world.spawn((rect(Vec2::new(-1.8, 0.0), Vec2::new(1.8, 1.5), -0.85), gray));
+    for (center, half_extents) in [
+        (Vec3::new(-0.75, 0.0, 0.1), Vec3::new(0.55, 1.15, 1.0)),
+        (Vec3::new(0.75, 0.9, 0.1), Vec3::new(0.45, 0.55, 1.0)),
+    ] {
+        world.spawn((
+            Decal3d {
+                half_extents,
+                color: Color::rgb(1.0, 0.0, 0.0),
+                coverage: DecalCoverage3d::Box { feather: 0.0 },
+                ..Default::default()
+            },
+            Transform3d {
+                translation: center,
+                rotation: floor_rotation,
+                ..Transform3d::IDENTITY
+            },
+        ));
+    }
+    prepare_world(&mut world);
+    let camera_pose =
+        look_at_mat4(Vec3::new(0.0, 2.7, 4.0), Vec3::new(0.0, 0.5, 0.15), Vec3::Y).inverse();
+    let mut probe = Probe::new(camera, camera_pose, TEST_PROJECTION);
+    for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (output, _) = probe.render(&world, frame);
+        let pixels = read_image(&probe.gpu, &output);
+        let at = |point| probe.pixel(&pixels, point);
+        let bare = at(Vec3::new(1.35, 0.0, 0.1));
+        assert!(bare[0].abs_diff(124) <= 1, "{samples:?}: {bare:?}");
+        assert_eq!(
+            at(Vec3::new(-0.75, 0.0, 0.1)),
+            [255, 0, 0, 255],
+            "{samples:?} floor"
+        );
+        assert_eq!(at(Vec3::new(-0.75, 0.35, -0.85)), bare, "{samples:?} wall");
+        assert_pixel_near(at(Vec3::new(0.75, 0.0, 0.1)), [203, 89, 89, 255], samples);
+    }
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            Fog3d {
+                mode: FogMode3d::Linear {
+                    start: 1.0,
+                    end: 9.0,
+                },
+                color: Color::rgb(0.0, 1.0, 0.0),
+                sun_scattering: Color::rgb(0.0, 0.0, 0.5),
+                ..Default::default()
+            },
+        ))
+        .id();
+    world.spawn((
+        DirectionalLight::default(),
+        Transform3d {
+            rotation: Quat::from_rotation_y(std::f32::consts::PI),
+            ..Transform3d::IDENTITY
+        },
+    ));
+    let reference = unlit(Color::rgb(0.5, 0.0, 0.0));
+    let backing = unlit(Color::BLACK);
+    let tint = Color::rgba(1.0, 0.0, 0.0, 0.5);
+    let rows = [(0.65, -0.75), (-0.65, -7.0)];
+    for (y, z) in rows {
+        for (x, material) in [(-1.0, &reference), (0.0, &backing), (1.0, &backing)] {
+            let center = Vec2::new(x, y);
+            let half_size = Vec2::splat(0.33);
+            world.spawn((
+                rect(center - half_size, center + half_size, z),
+                material.clone(),
+            ));
+        }
+        world.spawn((
+            Decal3d {
+                half_extents: Vec3::new(0.25, 0.25, 0.08),
+                color: tint,
+                coverage: DecalCoverage3d::Box { feather: 0.0 },
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::new(0.0, y, z)),
+        ));
+        world.spawn((
+            Billboard3d {
+                size: Vec2::splat(0.5),
+                color: tint,
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::new(1.0, y, z + 0.01)),
+        ));
+    }
+    prepare_world(&mut world);
+    let mut probe = Probe::new(camera, Mat4::IDENTITY, TEST_PROJECTION);
+    for (frame, samples) in [(1, MsaaSamples::Off), (2, MsaaSamples::X4)] {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let (output, report) = probe.render(&world, frame);
+        assert_eq!(
+            report.world_instances(RenderFrameTarget::Image(probe.image)),
+            10
+        );
+        let pixels = read_image(&probe.gpu, &output);
+        for ((y, z), expected) in rows
+            .into_iter()
+            .zip([[188, 0, 0, 255], [99, 225, 165, 255]])
+        {
+            let at = |x| probe.pixel(&pixels, Vec3::new(x, y, z));
+            let opaque = at(-1.0);
+            assert_pixel_near(opaque, expected, samples);
+            assert_pixel_near(at(0.0), opaque, samples);
+            assert_pixel_near(at(1.0), opaque, samples);
+        }
+    }
+    for frame in 3..=10 {
+        let (output, report) = probe.render(&world, frame);
+        drop(output);
+        wait_for_submission(&probe.gpu, report.submission);
+        assert_eq!(report.work.created_buffer_calls, 0, "frame {frame}");
+        assert_eq!(report.work.created_texture_calls, 0, "frame {frame}");
+    }
+    probe.renderer.check_errors().unwrap();
+}
+
+fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], samples: MsaaSamples) {
+    assert!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(a, b)| a.abs_diff(b) <= 2),
+        "{samples:?}: {actual:?} != {expected:?}"
+    );
+}
+
+fn prepare_world(world: &mut World) {
+    world.insert_resource(HdrSettings::default());
+    register_spatial_3d(world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(world);
+}
+
+fn unlit(base_color: Color) -> StandardMaterial {
+    StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        })
+        .unwrap(),
+    ))
+}
+
+const TEST_PROJECTION: Projection3d = Projection3d::Orthographic {
+    viewport_height: 3.0,
+    near: 0.0,
+    far: 20.0,
+};
+
+struct Probe {
+    gpu: GpuContext,
+    renderer: Renderer,
+    view: ExtractedView,
+    views: ExtractedViews,
+    image: RenderImagePacket,
+    generation: RenderFrameSourceGeneration,
+}
+
+impl Probe {
+    fn new(camera_entity: Entity, camera_pose: Mat4, projection: Projection3d) -> Self {
+        let extent = Extent2d::new(88, 80).unwrap();
+        let viewport = ViewportRect::new(7, 9, 64, 64).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            target: RenderTarget::Image(image.image()),
+            viewport,
+            mapping: projection
+                .view_mapping(camera_pose, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let mut renderer = Renderer::new(gpu.clone());
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .unwrap();
+        Self {
+            gpu,
+            renderer,
+            view,
+            views,
+            image,
+            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        }
+    }
+
+    fn render(&mut self, world: &World, frame: u64) -> (WgpuImageOutput, RenderReport) {
+        let packet =
+            build_image_render_frame_packet(self.generation, frame, &self.views, self.image)
+                .unwrap()
+                .unwrap();
+        self.renderer
+            .render_to_image(world, &RenderInput::capture(world, packet))
+            .unwrap()
+    }
+
+    fn pixel(&self, pixels: &[[u8; 4]], point: Vec3) -> [u8; 4] {
+        let raster = self.view.world_to_viewport_3d(point).unwrap();
+        pixels[(raster.y as u32 * self.image.extent().width + raster.x as u32) as usize]
+    }
+}
+
+fn rect(min: Vec2, max: Vec2, z: f32) -> Mesh3d {
+    Mesh3d(Arc::new(
+        MeshAsset::new(
+            [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
+                .map(|point| point.extend(z))
+                .to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 4]),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    ))
+}

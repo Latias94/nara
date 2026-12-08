@@ -2,20 +2,26 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
-use nara_core::{Affine3A, Color, Mat3, Vec2, Vec3};
+use nara_core::{Affine3A, Color, Mat3, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
-use nara_render_3d::{FogMode3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{Extent2d, RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
+use nara_render_3d::{
+    RenderFeature3dCascades, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dView,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
+    gpu::{PooledTextureDescriptor, WgpuRenderError},
+};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
@@ -141,91 +147,190 @@ pub(crate) struct ViewUniform {
     ambient: [f32; 4],
     sky_horizon: [f32; 4],
     sky_zenith: [f32; 4],
-    fog: FogUniform,
+    fog: [[f32; 4]; 5],
+    csm: CascadeUniform,
+    caster_direction: [f32; 4],
+    caster_radiance: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct FogUniform {
-    color_mode: [f32; 4],
-    profile: [f32; 4],
-    sun_color: [f32; 4],
-    sun_direction: [f32; 4],
-    near_center: [f32; 4],
+pub(crate) struct CascadeUniform {
+    matrices: [[[f32; 4]; 4]; 3],
+    splits: [f32; 4],
+    texel_sizes: [f32; 4],
+    inverse_depth_spans: [f32; 4],
+    depth_axis: [f32; 4],
+    filter: [f32; 4],
+}
+
+impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
+    fn from(csm: RenderFeature3dCascades<'_>) -> Self {
+        Self {
+            matrices: csm.matrices.map(|matrix| matrix.to_cols_array_2d()),
+            splits: csm.splits.to_array(),
+            texel_sizes: Vec3::from_array(csm.texel_sizes).extend(0.0).to_array(),
+            inverse_depth_spans: Vec3::from_array(csm.inverse_depth_spans)
+                .extend(0.0)
+                .to_array(),
+            depth_axis: csm.depth_axis.to_array(),
+            filter: csm.filter.extend(0.0).to_array(),
+        }
+    }
 }
 
 impl ViewUniform {
     pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
         let lighting = view.lighting;
-        let perspective = [
-            view.view_proj.x_axis.w,
-            view.view_proj.y_axis.w,
-            view.view_proj.z_axis.w,
-        ]
-        .into_iter()
-        .any(|entry| entry != 0.0);
-        let forward = view
-            .view
-            .mapping_3d()
-            .and_then(|mapping| mapping.ray(Vec2::ZERO))
-            .map_or(-Vec3::Z, |ray| ray.direction());
-        let near_center = view.inv_view_proj.project_point3(Vec3::Z);
-        let eye = if perspective {
-            view.camera_position
-        } else {
-            near_center
-        };
-        let sun_direction = -lighting.sun_direction;
-        let mut fog = FogUniform {
-            near_center: near_center.extend(1.0).to_array(),
-            ..FogUniform::zeroed()
-        };
-        if let Some(source) = lighting.fog {
-            let (mode, start_or_density, end) = match source.mode {
-                FogMode3d::Linear { start, end }
-                    if start.is_finite()
-                        && start >= 0.0
-                        && end.is_finite()
-                        && end - start >= f32::MIN_POSITIVE =>
-                {
-                    (1.0, start, end)
-                }
-                FogMode3d::Exponential { density } if density.is_finite() && density > 0.0 => {
-                    (2.0, density, 0.0)
-                }
-                FogMode3d::ExponentialSquared { density }
-                    if density.is_finite() && density > 0.0 =>
-                {
-                    (3.0, density, 0.0)
-                }
-                _ => (0.0, 0.0, 0.0),
-            };
-            if source.base_height.is_finite()
-                && source.height_falloff.is_finite()
-                && source.height_falloff >= 0.0
-            {
-                fog.color_mode = rgb(source.color).extend(mode).to_array();
-                fog.profile = [
-                    source.base_height,
-                    source.height_falloff,
-                    start_or_density,
-                    end,
-                ];
-                fog.sun_color = rgb(source.sun_scattering).extend(0.0).to_array();
-                fog.sun_direction = sun_direction.extend(0.0).to_array();
-            }
-        }
+        let (csm, caster_direction, caster_radiance) = view.shadow_cascades.map_or(
+            (
+                CascadeUniform::zeroed(),
+                (-lighting.sun_direction).extend(0.0).to_array(),
+                [0.0; 4],
+            ),
+            |csm| {
+                (
+                    csm.into(),
+                    (-csm.light_direction)
+                        .extend(if csm.is_dominant { 2.0 } else { 1.0 })
+                        .to_array(),
+                    csm.light_radiance.extend(0.0).to_array(),
+                )
+            },
+        );
         Self {
             view_proj: view.view_proj.to_cols_array_2d(),
-            eye: eye.extend(f32::from(perspective)).to_array(),
-            forward: forward.extend(0.0).to_array(),
-            sun_direction: sun_direction.extend(0.0).to_array(),
+            eye: view.eye.to_array(),
+            forward: view.forward.extend(0.0).to_array(),
+            sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
             sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
             ambient: lighting.ambient_color.extend(0.0).to_array(),
             sky_horizon: lighting.sky_horizon.extend(0.0).to_array(),
             sky_zenith: lighting.sky_zenith.extend(0.0).to_array(),
-            fog,
+            fog: view.fog_uniform,
+            csm,
+            caster_direction,
+            caster_radiance,
         }
+    }
+}
+
+pub(crate) fn shadow_view<'a>(
+    cascade: &RenderFeature3dShadowCasterView<'a>,
+) -> RenderFeature3dView<'a> {
+    let mut view = cascade.camera.clone();
+    view.view_proj = cascade.world_to_clip;
+    view.viewport.physical_width = cascade.resolution;
+    view.viewport.physical_height = cascade.resolution;
+    view
+}
+
+pub(crate) struct WorldLighting {
+    pub(crate) layout: wgpu::BindGroupLayout,
+    comparison: wgpu::Sampler,
+    fallback: wgpu::TextureView,
+    bindings: VecDeque<(
+        wgpu::TextureView,
+        wgpu::TextureView,
+        Option<Weak<()>>,
+        wgpu::BindGroup,
+    )>,
+}
+
+impl WorldLighting {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_world_lighting"),
+            entries: &[
+                texture_layout(
+                    0,
+                    fragment,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2Array,
+                ),
+                sampler_layout(1, fragment, wgpu::SamplerBindingType::Comparison),
+                texture_layout(
+                    2,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                    wgpu::TextureViewDimension::D2,
+                ),
+            ],
+        });
+        let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::GreaterEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let fallback = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_world_empty_cascades"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 3,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Self {
+            layout,
+            comparison,
+            fallback,
+            bindings: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        self.bindings.retain(|(_, _, token, _)| {
+            token.as_ref().is_none_or(|token| token.strong_count() != 0)
+        });
+        let shadow = view
+            .shadow_cascades
+            .map_or(&self.fallback, |csm| csm.shadow_map);
+        let ao = match view.ambient_visibility {
+            Some(ao) => ao.clone(),
+            None => gpu.white_image()?,
+        };
+        let entry = self
+            .bindings
+            .iter()
+            .position(|(map, visibility, _, _)| map == shadow && *visibility == ao)
+            .and_then(|index| self.bindings.remove(index))
+            .unwrap_or_else(|| {
+                let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nara_world_lighting"),
+                    layout: &self.layout,
+                    entries: &[
+                        texture_entry(0, shadow),
+                        sampler_entry(1, &self.comparison),
+                        texture_entry(2, &ao),
+                    ],
+                });
+                (
+                    shadow.clone(),
+                    ao,
+                    view.shadow_cascades_residency.clone(),
+                    group,
+                )
+            });
+        let group = entry.3.clone();
+        if self.bindings.len() == 16 {
+            self.bindings.pop_front();
+        }
+        self.bindings.push_back(entry);
+        Ok(group)
     }
 }
 
@@ -334,7 +439,8 @@ pub(crate) fn buffer_layout(
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
-    color: wgpu::TextureFormat,
+    color: Option<wgpu::TextureFormat>,
+    shadow: bool,
     depth: wgpu::TextureFormat,
     samples: u32,
 }
@@ -342,7 +448,8 @@ pub(crate) struct PipelineKey {
 impl From<&RenderFeature3dView<'_>> for PipelineKey {
     fn from(view: &RenderFeature3dView<'_>) -> Self {
         Self {
-            color: view.color_format,
+            color: Some(view.color_format),
+            shadow: false,
             depth: view.depth_format,
             samples: view.sample_count,
         }
@@ -350,6 +457,14 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
 }
 
 impl PipelineKey {
+    pub(crate) fn depth(view: &RenderFeature3dView<'_>, shadow: bool) -> Self {
+        Self {
+            color: None,
+            shadow,
+            ..view.into()
+        }
+    }
+
     fn create(
         self,
         device: &wgpu::Device,
@@ -358,6 +473,11 @@ impl PipelineKey {
         bindings: &wgpu::PipelineLayout,
         blend: Option<wgpu::BlendState>,
     ) -> wgpu::RenderPipeline {
+        let targets = self.color.map(|format| wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(bindings),
@@ -377,21 +497,25 @@ impl PipelineKey {
                     wgpu::CompareFunction::GreaterEqual
                 }),
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: if self.shadow {
+                    wgpu::DepthBiasState {
+                        constant: -2,
+                        slope_scale: -1.5,
+                        clamp: 0.0,
+                    }
+                } else {
+                    Default::default()
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: self.samples,
                 ..Default::default()
             },
-            fragment: Some(wgpu::FragmentState {
+            fragment: self.color.map(|_| wgpu::FragmentState {
                 module: shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.color,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: std::slice::from_ref(&targets),
             }),
             multiview_mask: None,
             cache: None,
@@ -402,6 +526,7 @@ impl PipelineKey {
 pub(crate) struct SurfacePipeline {
     pub(crate) bindings: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
+    depth_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     blend: Option<wgpu::BlendState>,
@@ -413,6 +538,7 @@ impl SurfacePipeline {
         label: &str,
         shader: &'static str,
         entries: &[wgpu::BindGroupLayoutEntry],
+        lighting: &wgpu::BindGroupLayout,
     ) -> Self {
         Self::with_blend(
             device,
@@ -420,6 +546,7 @@ impl SurfacePipeline {
             shader_module(device, label, shader),
             entries,
             None,
+            Some(lighting),
         )
     }
 
@@ -429,6 +556,7 @@ impl SurfacePipeline {
         shader: wgpu::ShaderModule,
         entries: &[wgpu::BindGroupLayoutEntry],
         blend: Option<wgpu::BlendState>,
+        lighting: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
@@ -436,12 +564,18 @@ impl SurfacePipeline {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
+            bind_group_layouts: &[Some(&bindings), lighting][..1 + usize::from(lighting.is_some())],
+            immediate_size: 0,
+        });
+        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
             bind_group_layouts: &[Some(&bindings)],
             immediate_size: 0,
         });
         Self {
             bindings,
             layout,
+            depth_layout,
             shader,
             pipelines: HashMap::new(),
             blend,
@@ -456,7 +590,19 @@ impl SurfacePipeline {
     ) -> wgpu::RenderPipeline {
         self.pipelines
             .entry(key)
-            .or_insert_with(|| key.create(device, label, &self.shader, &self.layout, self.blend))
+            .or_insert_with(|| {
+                key.create(
+                    device,
+                    label,
+                    &self.shader,
+                    if key.color.is_some() {
+                        &self.layout
+                    } else {
+                        &self.depth_layout
+                    },
+                    self.blend,
+                )
+            })
             .clone()
     }
 }
@@ -627,6 +773,9 @@ pub(crate) struct VolumeView {
     viewport: [f32; 4],
     scene_bounds: [f32; 4],
     image_size: [u32; 4],
+    eye: [f32; 4],
+    forward: [f32; 4],
+    fog: [[f32; 4]; 5],
 }
 
 impl VolumeView {
@@ -642,11 +791,14 @@ impl VolumeView {
             ],
             scene_bounds: view.scene_color_bounds.to_array(),
             image_size: [extent.width, extent.height, 0, 0],
+            eye: view.eye.to_array(),
+            forward: view.forward.extend(0.0).to_array(),
+            fog: view.fog_uniform,
         }
     }
 }
 
-pub(crate) fn volume_extent(view: &RenderFeature3dView<'_>, scale: f32) -> Extent2d {
+pub(crate) fn volume_extent(view: &ExtractedView, scale: f32) -> Extent2d {
     Extent2d {
         width: (view.viewport.physical_width as f32 * scale)
             .ceil()
@@ -654,6 +806,16 @@ pub(crate) fn volume_extent(view: &RenderFeature3dView<'_>, scale: f32) -> Exten
         height: (view.viewport.physical_height as f32 * scale)
             .ceil()
             .max(1.0) as u32,
+    }
+}
+
+pub(crate) fn volume_texture(view: &ExtractedView, scale: f32) -> PooledTextureDescriptor {
+    PooledTextureDescriptor {
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        ..PooledTextureDescriptor::target(
+            volume_extent(view, scale),
+            wgpu::TextureFormat::Rgba16Float,
+        )
     }
 }
 
@@ -667,6 +829,8 @@ pub(crate) struct VolumeInputs<'a> {
 struct VolumeBindings {
     depth: wgpu::TextureView,
     source: wgpu::TextureView,
+    image: wgpu::TextureView,
+    residency: [Option<Weak<()>>; 3],
     compute: wgpu::BindGroup,
     composite: wgpu::BindGroup,
 }
@@ -677,7 +841,6 @@ pub(crate) struct VolumePass {
     compute: wgpu::ComputePipeline,
     composite: SurfacePipeline,
     uniform: wgpu::Buffer,
-    image: Option<(Extent2d, wgpu::TextureView)>,
     bindings: VecDeque<VolumeBindings>,
     draw: Option<wgpu::RenderPipeline>,
 }
@@ -740,9 +903,9 @@ impl VolumePass {
                     ),
                 ],
                 Some(blend),
+                None,
             ),
             uniform: uniform_buffer::<T>(gpu, label),
-            image: None,
             bindings: VecDeque::new(),
             draw: None,
         }
@@ -750,6 +913,18 @@ impl VolumePass {
 
     pub(crate) fn clear_draw(&mut self) {
         self.draw = None;
+    }
+
+    pub(crate) fn prune_bindings(&mut self, enabled: bool) {
+        self.clear_draw();
+        self.bindings.retain(|entry| {
+            enabled
+                && entry
+                    .residency
+                    .iter()
+                    .flatten()
+                    .all(|token| token.strong_count() != 0)
+        });
     }
 
     pub(crate) fn prepare<T: Pod>(
@@ -760,29 +935,34 @@ impl VolumePass {
         uniform: &T,
     ) -> Result<(), WgpuRenderError> {
         let device = gpu.device();
-        let (capacity, image) = self.image.get_or_insert_with(|| {
-            (
-                input.extent,
-                hdr_storage_image(gpu, self.label, input.extent, wgpu::TextureUsages::empty()),
-            )
+        let image = gpu.scratch_texture().ok_or(WgpuRenderError::InvalidTarget(
+            "volume requires graph scratch",
+        ))?;
+        self.bindings.retain(|entry| {
+            entry
+                .residency
+                .iter()
+                .flatten()
+                .all(|token| token.strong_count() != 0)
         });
-        // A single image serves all views. A smaller viewport only touches its active rectangle.
-        if input.extent.width > capacity.width || input.extent.height > capacity.height {
-            *capacity = Extent2d {
-                width: capacity.width.max(input.extent.width),
-                height: capacity.height.max(input.extent.height),
-            };
-            *image = hdr_storage_image(gpu, self.label, *capacity, wgpu::TextureUsages::empty());
-            self.bindings.clear();
-        }
         let bindings = self
             .bindings
             .iter()
-            .position(|entry| &entry.depth == input.depth && &entry.source == input.source)
+            .position(|entry| {
+                &entry.depth == input.depth
+                    && &entry.source == input.source
+                    && &entry.image == image
+            })
             .and_then(|index| self.bindings.remove(index))
             .unwrap_or_else(|| VolumeBindings {
                 depth: input.depth.clone(),
                 source: input.source.clone(),
+                image: image.clone(),
+                residency: [
+                    view.opaque_depth_residency.clone(),
+                    view.shadow_cascades_residency.clone(),
+                    gpu.scratch_residency(),
+                ],
                 compute: device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(self.label),
                     layout: &self.compute_layout,

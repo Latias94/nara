@@ -134,6 +134,7 @@ mod native {
         extent: Extent2d,
         rgba: Vec<[u8; 4]>,
         work: WgpuNativeWorkStats,
+        passes: Vec<nara_render_core::graph::PassId>,
     }
 
     impl Frame {
@@ -302,6 +303,9 @@ mod native {
                 extent,
                 rgba,
                 work: report.work,
+                passes: report
+                    .pass_ids(nara_render_core::RenderFrameTarget::Image(self.image))
+                    .to_vec(),
             }
         }
     }
@@ -572,6 +576,54 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn disabled_volumes_skip_color_stage_and_snapshots() {
+        let mut test = RenderTest::new(64, 64);
+        let mut world = World::new();
+        world.spawn(VolumetricClouds3d {
+            enabled: false,
+            ..Default::default()
+        });
+        let godrays = world
+            .spawn(VolumetricGodrays3d {
+                enabled: false,
+                ..Default::default()
+            })
+            .id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let extent = test.image.extent();
+        let view = test.view(
+            camera,
+            ViewportRect::from_extent(extent).unwrap(),
+            Mat4::IDENTITY,
+            Projection3d::default(),
+            ViewLoadOp::Clear(twilight()),
+        );
+        for enabled in [false, true] {
+            // Even enabled godrays require a camera with directional cascades.
+            world
+                .get_mut::<VolumetricGodrays3d>(godrays)
+                .unwrap()
+                .enabled = enabled;
+            let frame = test.draw(&world, &[view]);
+            assert!(
+                !frame.passes.iter().any(|pass| matches!(
+                    pass.0,
+                    "3d.after_transparent"
+                        | "3d.feature_depth_copy"
+                        | "3d.feature_depth_resolve"
+                        | "3d.scene_color_copy"
+                        | "3d.feature_scratch"
+                        | "nara.scene_output"
+                        | "nara.post.output"
+                )),
+                "enabled={enabled}: {:?}",
+                frame.passes
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn godrays_resolve_the_pillar_shadow_in_off_and_x4_split_views() {
         let mut test = RenderTest::new(193, 97);
         let mut world = World::new();
@@ -647,7 +699,30 @@ mod native {
                 .get_mut::<DirectionalLight>(sunlight)
                 .unwrap()
                 .shadows_enabled = true;
+            for frame in [&no_cascades, &disabled] {
+                assert!(!frame.passes.iter().any(|pass| matches!(
+                    pass.0,
+                    "3d.after_transparent"
+                        | "3d.feature_depth_copy"
+                        | "3d.feature_depth_resolve"
+                        | "3d.scene_color_copy"
+                )));
+            }
             let shadowed = test.draw(&world, &views);
+            assert!(
+                shadowed
+                    .passes
+                    .iter()
+                    .any(|pass| pass.0 == "3d.after_transparent")
+            );
+            let brighter = sun(&mut world, Vec3::new(30.0, 5.0, 9.0), 20.0, false);
+            world.get_mut::<DirectionalLight>(brighter).unwrap().color = Color::rgb(0.1, 0.3, 1.0);
+            let with_brighter_light = test.draw(&world, &views);
+            assert_eq!(
+                with_brighter_light.rgba, shadowed.rgba,
+                "a different, brighter light changed the shafts"
+            );
+            assert!(world.despawn(brighter));
             shadowed.capture(capture);
             world.entity_mut(pillar).insert(NotShadowCaster);
             let unshadowed = test.draw(&world, &views);

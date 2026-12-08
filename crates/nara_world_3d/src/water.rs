@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
@@ -6,7 +6,7 @@ use nara_core::{Color, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderImage2d, RenderTarget,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
     gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
     shader::builtin::{FFT_OCEAN_3D, WATER_3D},
 };
@@ -14,7 +14,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::Transform3d;
 
 use crate::gpu::{
-    GpuInitialization, SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform,
+    GpuInitialization, SurfaceExtraction, SurfacePipeline, ViewUniform, WorldLighting,
     buffer_layout, compute_pipeline, copy_uniform, finite, grid_cell, hdr_storage_image,
     immutable_buffer, padded_mat3, rgb, sampler_entry, sampler_layout, shader_module,
     storage_image_layout, texture_entry, texture_layout, uniform_buffer, uniform_entry,
@@ -230,6 +230,9 @@ struct WaterGrid {
 
 struct WaterGpu {
     pipeline: SurfacePipeline,
+    lighting: WorldLighting,
+    uniform: Option<wgpu::Buffer>,
+    bindings: VecDeque<WaterBindings>,
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
     grids: HashMap<u32, WaterGrid>,
@@ -244,12 +247,20 @@ impl WaterGpu {
         let texture =
             |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
         let filtered = wgpu::TextureSampleType::Float { filterable: true };
+        let lighting = WorldLighting::new(device);
         let pipeline = SurfacePipeline::new(
             device,
             "nara_water3d",
             WATER_3D,
             &[
-                buffer_layout(0, wgpu::BufferBindingType::Uniform),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<WaterUniform>() as u64),
+                    },
+                    ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+                },
                 texture(
                     1,
                     fragment,
@@ -262,6 +273,7 @@ impl WaterGpu {
                 texture(6, fragment, filtered),
                 sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
             ],
+            &lighting.layout,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_water3d_reflection"),
@@ -279,6 +291,9 @@ impl WaterGpu {
         });
         Self {
             pipeline,
+            lighting,
+            uniform: None,
+            bindings: VecDeque::new(),
             sampler,
             ocean_sampler,
             grids: HashMap::new(),
@@ -523,16 +538,23 @@ impl OceanMaps {
     }
 }
 
+struct WaterBindings {
+    textures: [wgpu::TextureView; 5],
+    residency: [Option<std::sync::Weak<()>>; 2],
+    group: wgpu::BindGroup,
+}
+
 struct WaterDraw {
     bindings: wgpu::BindGroup,
     index: wgpu::Buffer,
     count: u32,
+    uniform_offset: u32,
 }
 
 struct PendingWater {
     entity: Entity,
     resolution: u32,
-    offset: u64,
+    uniform: WaterUniform,
     reflection: Option<wgpu::TextureView>,
     spectrum: Option<OceanSpectrumConfig>,
     time: f32,
@@ -547,12 +569,30 @@ pub struct WaterFeature3d {
     gpu: Option<WaterGpu>,
     world_id: Option<WorldId>,
     pipeline: Option<wgpu::RenderPipeline>,
-    bytes: UniformBytes,
+    lighting: Option<wgpu::BindGroup>,
     pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
 }
 
 impl RenderFeature3d for WaterFeature3d {
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.extraction
+            .view_layers
+            .get(&view.id)
+            .is_some_and(|mask| {
+                self.extraction.surfaces.iter().any(|surface| {
+                    let water = surface.component;
+                    mask.intersects(water.render_layers)
+                        && water.size.is_finite()
+                        && water.size.min_element() > 0.0
+                })
+            })
+    }
+
+    fn needs_shadow_cascades(&self) -> bool {
+        true
+    }
+
     fn needs_scene_color(&self) -> bool {
         true
     }
@@ -598,12 +638,11 @@ impl RenderFeature3d for WaterFeature3d {
     ) -> Result<(), WgpuRenderError> {
         self.pipeline = None;
         self.draws.clear();
-        self.bytes.clear();
+        self.lighting = None;
         self.pending.clear();
         let Some(&mask) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
-        let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         let view_uniform = ViewUniform::new(view);
         let world_normal_to_view = padded_mat3(view_normal_matrix(view));
         let vp = view.viewport;
@@ -698,7 +737,7 @@ impl RenderFeature3d for WaterFeature3d {
             self.pending.push(PendingWater {
                 entity: surface.entity,
                 resolution,
-                offset: self.bytes.push(&uniform, alignment),
+                uniform,
                 reflection,
                 spectrum,
                 time,
@@ -713,13 +752,52 @@ impl RenderFeature3d for WaterFeature3d {
             ));
         };
         let state = self.gpu.get_or_insert_with(|| WaterGpu::new(gpu.device()));
-        let uniforms = self.bytes.upload(gpu, "nara_water3d_uniforms")?;
+        let stride = size_of::<WaterUniform>()
+            .next_multiple_of(gpu.device().limits().min_uniform_buffer_offset_alignment as usize);
+        let size = stride
+            .checked_mul(self.pending.len())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(WgpuRenderError::Capacity("water uniforms"))?;
+        if u64::from(size) > gpu.device().limits().max_buffer_size {
+            return Err(WgpuRenderError::Capacity("water uniforms"));
+        }
+        if state
+            .uniform
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < u64::from(size))
+        {
+            state.uniform = Some(gpu.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_water3d_uniforms"),
+                size: u64::from(size),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            state.bindings.clear();
+        }
+        let uniforms = state.uniform.as_ref().unwrap().clone();
+        let mut upload = vec![0; size as usize];
+        for (index, draw) in self.pending.iter().enumerate() {
+            upload[index * stride..index * stride + size_of::<WaterUniform>()]
+                .copy_from_slice(bytemuck::bytes_of(&draw.uniform));
+        }
+        let source =
+            gpu.upload_buffer("nara_water3d_upload", wgpu::BufferUsages::COPY_SRC, &upload)?;
+        gpu.encoder()
+            .copy_buffer_to_buffer(&source, 0, &uniforms, 0, u64::from(size));
+        self.lighting = Some(state.lighting.prepare(gpu, view)?);
+        state.bindings.retain(|entry| {
+            entry
+                .residency
+                .iter()
+                .flatten()
+                .all(|token| token.strong_count() != 0)
+        });
         self.pipeline = Some(
             state
                 .pipeline
                 .pipeline(gpu.device(), "nara_water3d", view.into()),
         );
-        for draw in self.pending.drain(..) {
+        for (ordinal, draw) in self.pending.drain(..).enumerate() {
             let grid = state.grid(gpu, draw.resolution)?;
             let index = grid.indices.clone();
             let count = grid.count;
@@ -729,25 +807,53 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 (color.clone(), color.clone())
             };
-            let entries = [
-                uniform_entry::<WaterUniform>(&uniforms, draw.offset),
-                texture_entry(1, color),
-                texture_entry(2, depth),
-                texture_entry(3, draw.reflection.as_ref().unwrap_or(color)),
-                sampler_entry(4, &state.sampler),
-                texture_entry(5, &displacement),
-                texture_entry(6, &normal),
-                sampler_entry(7, &state.ocean_sampler),
+            let textures = [
+                color.clone(),
+                depth.clone(),
+                draw.reflection.unwrap_or_else(|| color.clone()),
+                displacement,
+                normal,
             ];
-            let bindings = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_water3d"),
-                layout: &state.pipeline.bindings,
-                entries: &entries,
-            });
+            let binding = state
+                .bindings
+                .iter()
+                .position(|entry| entry.textures == textures)
+                .and_then(|index| state.bindings.remove(index))
+                .unwrap_or_else(|| {
+                    let entries = [
+                        uniform_entry::<WaterUniform>(&uniforms, 0),
+                        texture_entry(1, &textures[0]),
+                        texture_entry(2, &textures[1]),
+                        texture_entry(3, &textures[2]),
+                        sampler_entry(4, &state.sampler),
+                        texture_entry(5, &textures[3]),
+                        texture_entry(6, &textures[4]),
+                        sampler_entry(7, &state.ocean_sampler),
+                    ];
+                    let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nara_water3d"),
+                        layout: &state.pipeline.bindings,
+                        entries: &entries,
+                    });
+                    WaterBindings {
+                        textures,
+                        residency: [
+                            view.opaque_scene_color_residency.clone(),
+                            view.opaque_depth_residency.clone(),
+                        ],
+                        group,
+                    }
+                });
+            let bindings = binding.group.clone();
+            if state.bindings.len() == 64 {
+                state.bindings.pop_front();
+            }
+            state.bindings.push_back(binding);
             self.draws.push(WaterDraw {
                 bindings,
                 index,
                 count,
+                uniform_offset: (ordinal * stride) as u32,
             });
         }
         Ok(())
@@ -760,8 +866,11 @@ impl RenderFeature3d for WaterFeature3d {
     ) -> Result<(), WgpuRenderError> {
         if let Some(pipeline) = &self.pipeline {
             pass.set_pipeline(pipeline);
+            if let Some(lighting) = &self.lighting {
+                pass.set_bind_group(1, lighting, &[]);
+            }
             for draw in &self.draws {
-                pass.set_bind_group(0, &draw.bindings, &[]);
+                pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
                 pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..draw.count, 0, 0..1);
             }
@@ -775,6 +884,7 @@ impl RenderFeature3d for WaterFeature3d {
         self.pending.clear();
         self.reflections.clear();
         self.gpu = None;
+        self.lighting = None;
     }
 }
 

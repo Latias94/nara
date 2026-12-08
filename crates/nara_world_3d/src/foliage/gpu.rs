@@ -128,7 +128,7 @@ impl FoliageUniform {
             .map(|row| row.truncate().extend(row.as_dvec4().dot(eye) as f32));
         let relative_view = RenderFeature3dView {
             view_proj: Mat4::from_cols(row_x, row_y, row_z, row_w).transpose(),
-            ..*view
+            ..view.clone()
         };
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
         let pixel_y = 2.0 / view.viewport.physical_height as f32;
@@ -388,7 +388,9 @@ pub(super) struct FoliageGpu {
     render_shader: wgpu::ShaderModule,
     render_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    pipelines: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
+    depth_layout: wgpu::PipelineLayout,
+    pub(super) lighting: crate::gpu::WorldLighting,
+    pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool), wgpu::RenderPipeline>,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
     slots: Vec<Slot>,
     submission: u64,
@@ -443,13 +445,21 @@ impl FoliageGpu {
                 },
             ],
         });
+        let lighting = crate::gpu::WorldLighting::new(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_foliage3d_draw"),
+            bind_group_layouts: &[Some(&render_layout), Some(&lighting.layout)],
+            immediate_size: 0,
+        });
         Self {
             compute,
             compute_layout,
             scratch_layout,
             scratch: None,
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D),
-            pipeline_layout: pipeline_layout(device, &render_layout, "nara_foliage3d_draw"),
+            pipeline_layout,
+            depth_layout: pipeline_layout_one(device, &render_layout, "nara_foliage3d_depth"),
+            lighting,
             render_layout,
             pipelines: HashMap::new(),
             fields: HashMap::new(),
@@ -635,13 +645,25 @@ impl FoliageGpu {
         &mut self,
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
+        color: bool,
+        shadow: bool,
     ) -> wgpu::RenderPipeline {
+        let format = color.then_some(view.color_format);
         self.pipelines
-            .entry((view.color_format, view.sample_count))
+            .entry((format, view.sample_count, shadow))
             .or_insert_with(|| {
+                let targets = format.map(|format| wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                });
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("nara_foliage3d"),
-                    layout: Some(&self.pipeline_layout),
+                    layout: Some(if color {
+                        &self.pipeline_layout
+                    } else {
+                        &self.depth_layout
+                    }),
                     vertex: wgpu::VertexState {
                         module: &self.render_shader,
                         entry_point: Some("vs_main"),
@@ -656,22 +678,26 @@ impl FoliageGpu {
                         format: view.depth_format,
                         depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         depth_write_enabled: Some(true),
-                        bias: Default::default(),
+                        bias: if shadow {
+                            wgpu::DepthBiasState {
+                                constant: -2,
+                                slope_scale: -1.5,
+                                clamp: 0.0,
+                            }
+                        } else {
+                            Default::default()
+                        },
                         stencil: Default::default(),
                     }),
                     multisample: wgpu::MultisampleState {
                         count: view.sample_count,
                         ..Default::default()
                     },
-                    fragment: Some(wgpu::FragmentState {
+                    fragment: format.map(|_| wgpu::FragmentState {
                         module: &self.render_shader,
                         entry_point: Some("fs_main"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: view.color_format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
+                        targets: std::slice::from_ref(&targets),
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -695,7 +721,7 @@ fn shader(device: &wgpu::Device, label: &str, source: &'static str) -> wgpu::Sha
     })
 }
 
-fn pipeline_layout(
+fn pipeline_layout_one(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     label: &str,

@@ -278,4 +278,5 @@ impl MeshBuilder {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/geometry/tests.rs"]
 mod tests;

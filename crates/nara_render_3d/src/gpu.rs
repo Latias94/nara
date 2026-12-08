@@ -31,18 +31,15 @@ use nara_scene::spatial::GlobalTransform3d;
 mod batch;
 mod clusters;
 mod custom_bindings;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod decal_render_tests;
 mod decals;
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/extension_render_tests.rs"]
 mod extension_render_tests;
 mod fog;
 mod frame;
 mod frame_images;
 mod gpu_driven;
 mod gtao;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod gtao_render_tests;
 mod ibl;
 mod instances;
 mod lighting;
@@ -54,20 +51,17 @@ mod mesh;
 mod mesh_pool;
 mod morph;
 mod msaa;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod outline_render_tests;
 mod pipeline;
 #[cfg(feature = "interaction")]
 pub(crate) mod presentation;
 mod pso_delivery;
 mod raster;
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/common/mod.rs"]
 mod readback;
 mod reflections;
 mod scene;
 mod schedule;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod shading_render_tests;
 mod shadow_pass;
 mod shadows;
 mod vfx;
@@ -185,6 +179,8 @@ pub struct Gpu3dPass {
     material_requests: RefCell<MaterialRequests>,
     selected_for_target: bool,
     publish_csm: bool,
+    shadow_texture_limit: Option<u32>,
+    active_features_for_target: bool,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
@@ -382,6 +378,7 @@ impl Gpu3dPass {
     fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.submitted(frame);
+            gpu.images.finish_target(frame, true);
         }
         let pool = self.driven.pool.stats();
         self.driven.publish(frame, pool);
@@ -422,6 +419,18 @@ impl Gpu3dPass {
             RenderFeature3dStage::AfterTransparent => &mut self.after_transparent,
         }
         .push(Box::new(feature));
+    }
+
+    fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 3] {
+        [
+            &self.after_opaque,
+            &self.before_transparent,
+            &self.after_transparent,
+        ]
+    }
+
+    fn feature_csm_requested(&self, view: &ExtractedView) -> bool {
+        feature_csm_requested(self.feature_stages(), view)
     }
 
     fn clear_feature_caches(&mut self) {
@@ -484,14 +493,6 @@ impl Gpu3dPass {
             .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
         self.vfx_scene
             .capture_with_queries(world, layers, &mut self.vfx_queries);
-        let decal_frusta = self.scene.view_order.iter().filter_map(|&id| {
-            let batches = self.draws.view(id).ok()?;
-            if !batches.has_decal_receivers(!self.after_opaque.is_empty()) {
-                return None;
-            }
-            Some((batches.layers, batches.frustum))
-        });
-        self.decal_scene.capture(world, decal_frusta);
         for feature in self
             .after_opaque
             .iter_mut()
@@ -500,11 +501,52 @@ impl Gpu3dPass {
         {
             feature.extract(world, frame);
         }
+        self.draws.capture_feature_casters(
+            frame.views(),
+            self.after_opaque
+                .iter()
+                .chain(&self.before_transparent)
+                .chain(&self.after_transparent),
+        );
+        let resolution = self
+            .scene
+            .shadow_config
+            .cascade_resolution
+            .min(self.shadow_texture_limit.unwrap_or(u32::MAX));
+        self.active_features_for_target = frame.views().iter().any(|view| {
+            let Ok(batches) = self.draws.view(view.id) else {
+                return false;
+            };
+            let has_csm = batches
+                .cascades_for(
+                    &self.scene,
+                    resolution,
+                    self.publish_csm || self.feature_csm_requested(view),
+                )
+                .is_some();
+            self.feature_stages()
+                .into_iter()
+                .flatten()
+                .any(|feature| schedule::feature_active(feature.as_ref(), view, has_csm))
+        });
+        let decal_frusta = frame.views().iter().filter_map(|view| {
+            let batches = self.draws.view(view.id).ok()?;
+            let after_opaque = self
+                .after_opaque
+                .iter()
+                .any(|feature| feature.is_active_for_view(view));
+            if !batches.has_decal_receivers(after_opaque) {
+                return None;
+            }
+            Some((batches.layers, batches.frustum))
+        });
+        self.decal_scene.capture(world, decal_frusta);
     }
 }
 
 impl RenderViewPass for Gpu3dPass {
     fn prepare_device(&mut self, gpu: &GpuContext) {
+        self.shadow_texture_limit = Some(gpu.device().limits().max_texture_dimension_2d);
         self.driven.prepare_device(gpu);
     }
 
@@ -602,6 +644,7 @@ impl RenderViewPass for Gpu3dPass {
         self.driven.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.abort_frame();
+            gpu.images.abort_frame();
             gpu.probe_buffer.clear_target();
             if let Some(gtao) = &mut gpu.gtao {
                 gtao.clear_pending();
@@ -614,6 +657,7 @@ impl RenderViewPass for Gpu3dPass {
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         if let Some(gpu) = &mut self.gpu {
+            gpu.images.finish_target(frame, submitted);
             if submitted {
                 gpu.ibl.submitted(frame);
             } else {
@@ -669,9 +713,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn requires_linear_scene(&self) -> bool {
-        !self.after_opaque.is_empty()
-            || !self.before_transparent.is_empty()
-            || !self.after_transparent.is_empty()
+        self.active_features_for_target
             || self.draws.uses_scene_color()
             || self
                 .scene
@@ -691,6 +733,9 @@ impl RenderViewPass for Gpu3dPass {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        if step == schedule::FEATURE_SCRATCH {
+            return Ok(());
+        }
         if step == schedule::CLEAR {
             begin_color_pass(
                 context.encoder,
@@ -754,40 +799,19 @@ impl RenderViewPass for Gpu3dPass {
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
-        let before_transparent = !self.before_transparent.is_empty();
-        let after_transparent = !self.after_transparent.is_empty();
-        let before_needs_scene_color = self
-            .before_transparent
-            .iter()
-            .any(|feature| feature.needs_scene_color());
-        let before_needs_opaque_depth = self
-            .before_transparent
-            .iter()
-            .any(|feature| feature.needs_opaque_depth());
-        let after_needs_scene_color = self
-            .after_transparent
-            .iter()
-            .any(|feature| feature.needs_scene_color());
-        let after_needs_opaque_depth = self
-            .after_transparent
-            .iter()
-            .any(|feature| feature.needs_opaque_depth());
-        let after_opaque_needs_cascades = self
-            .after_opaque
-            .iter()
-            .any(|feature| feature.needs_shadow_cascades());
-        let before_needs_cascades = self
-            .before_transparent
-            .iter()
-            .any(|feature| feature.needs_shadow_cascades());
-        let after_needs_cascades = self
-            .after_transparent
-            .iter()
-            .any(|feature| feature.needs_shadow_cascades());
-        let feature_needs_cascades =
-            after_opaque_needs_cascades || before_needs_cascades || after_needs_cascades;
-        let csm_consumer = feature_needs_cascades || self.publish_csm;
-        let feature_needs_scene_color = before_needs_scene_color || after_needs_scene_color;
+        let csm_consumer = self.publish_csm || self.feature_csm_requested(view);
+        let active_cascades = batches.cascades_for(
+            &self.scene,
+            shadows::resolution(self.scene.shadow_config, context.device),
+            csm_consumer,
+        );
+        let [opaque, before, after] = self
+            .feature_stages()
+            .map(|features| schedule::StageNeeds::new(features, view, active_cascades.is_some()));
+        let before_transparent = before.active;
+        let after_transparent = after.active;
+        let feature_depth = opaque.depth_prepass || before.depth_prepass || after.depth_prepass;
+        let feature_needs_scene_color = before.scene_color || after.scene_color;
         let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
         let continues_color = !batches.scene_color_opaque().is_empty()
             || before_transparent
@@ -817,7 +841,7 @@ impl RenderViewPass for Gpu3dPass {
                 self.frame,
             );
         }
-        if step == schedule::DEPTH && batches.opaque().is_empty() {
+        if step == schedule::DEPTH && batches.opaque().is_empty() && !feature_depth {
             begin_depth_pass(
                 context.encoder,
                 "nara_3d_depth_prepass",
@@ -848,11 +872,6 @@ impl RenderViewPass for Gpu3dPass {
         let scene_color_bounds =
             nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
         let feature_lighting = self.scene.feature_lighting(view.id);
-        let active_cascades = batches.cascades_for(
-            &self.scene,
-            shadows::resolution(self.scene.shadow_config, context.device),
-            csm_consumer,
-        );
         let background = settings.and_then(|view| view.background.as_ref());
         let feature_base = FeatureViewBase {
             view,
@@ -864,6 +883,7 @@ impl RenderViewPass for Gpu3dPass {
             scene_color_bounds,
             samples,
             lighting: feature_lighting,
+            fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
             active_cascades,
         };
         if step == schedule::BEFORE_TRANSPARENT {
@@ -873,9 +893,9 @@ impl RenderViewPass for Gpu3dPass {
                 raster::FeatureStageRecord {
                     label: "nara_3d_before_transparent",
                     resolves: samples == MsaaSamples::X4 && !transparent && !after_transparent,
-                    needs_scene_color: before_needs_scene_color,
-                    needs_opaque_depth: before_needs_opaque_depth,
-                    needs_shadow_cascades: before_needs_cascades && active_cascades.is_some(),
+                    needs_scene_color: before.scene_color,
+                    needs_opaque_depth: before.opaque_depth,
+                    needs_shadow_cascades: before.cascades,
                 },
                 feature_base,
                 &mut self.before_transparent,
@@ -888,15 +908,15 @@ impl RenderViewPass for Gpu3dPass {
                 raster::FeatureStageRecord {
                     label: "nara_3d_after_transparent",
                     resolves: samples == MsaaSamples::X4,
-                    needs_scene_color: after_needs_scene_color,
-                    needs_opaque_depth: after_needs_opaque_depth,
-                    needs_shadow_cascades: after_needs_cascades && active_cascades.is_some(),
+                    needs_scene_color: after.scene_color,
+                    needs_opaque_depth: after.opaque_depth,
+                    needs_shadow_cascades: after.cascades,
                 },
                 feature_base,
                 &mut self.after_transparent,
             );
         }
-        let decals = schedule::has_decals(self, batches);
+        let decals = schedule::has_decals(self, batches, opaque.active);
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
 
         match step {
@@ -1009,7 +1029,8 @@ impl RenderViewPass for Gpu3dPass {
                 .depth_clear(context.device)
                 .clone()
         });
-        if batches.opaque().is_empty()
+        if !feature_depth
+            && batches.opaque().is_empty()
             && let Some(clear) = &depth_clear
         {
             let mut raster = begin_depth_pass_with_load(
@@ -1037,7 +1058,17 @@ impl RenderViewPass for Gpu3dPass {
                 &self.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
-                (instances, &mut gpu.geometry, csm_consumer),
+                (instances, &mut gpu.geometry, |view: &ExtractedView| {
+                    self.publish_csm
+                        || feature_csm_requested(
+                            [
+                                &self.after_opaque,
+                                &self.before_transparent,
+                                &self.after_transparent,
+                            ],
+                            view,
+                        )
+                }),
             )?);
         }
         let data = self
@@ -1076,24 +1107,32 @@ impl RenderViewPass for Gpu3dPass {
             transparent,
             after_transparent,
             feature_needs_scene_color,
-            after_opaque_needs_cascades: after_opaque_needs_cascades && active_cascades.is_some(),
+            after_opaque_needs_cascades: opaque.cascades,
+            after_opaque: opaque.active,
+            gtao: schedule::needs_gtao(batches, settings, feature_depth),
             seed_prior,
             frame: self.frame,
         };
+        let mut phases = [
+            &mut self.after_opaque[..],
+            &mut self.before_transparent[..],
+            &mut self.after_transparent[..],
+        ];
         match step {
-            schedule::CSM => gpu.record_cascades(context, record, pass),
+            schedule::CSM => gpu.record_cascades(context, record, pass, feature_base, &mut phases),
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
                 context,
                 record,
                 pass,
                 DepthPhase::Main(depth_clear.as_ref()),
+                feature_depth.then_some((feature_base, &mut phases[..])),
             ),
             schedule::DEPTH_RECOVER => {
-                gpu.record_depth(context, record, pass, DepthPhase::Recovery)
+                gpu.record_depth(context, record, pass, DepthPhase::Recovery, None)
             }
             schedule::DECAL_EXCLUSIONS => {
-                gpu.record_depth(context, record, pass, DepthPhase::DecalExclusions)
+                gpu.record_depth(context, record, pass, DepthPhase::DecalExclusions, None)
             }
             schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
@@ -1416,6 +1455,7 @@ pub(super) struct FeatureViewBase<'a> {
     scene_color_bounds: nara_core::Vec4,
     samples: MsaaSamples,
     lighting: crate::RenderFeature3dLighting,
+    fog_uniform: [[f32; 4]; 5],
     active_cascades: Option<&'a shadows::Cascades>,
 }
 
@@ -1447,6 +1487,13 @@ impl<'a> FeatureViewBase<'a> {
                 .zip(self.active_cascades)
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
             lighting: self.lighting,
+            opaque_scene_color_residency: None,
+            opaque_depth_residency: None,
+            shadow_cascades_residency: None,
+            ambient_visibility: None,
+            fog_uniform: self.fog_uniform,
+            eye: self.camera.eye,
+            forward: self.camera.forward,
         }
     }
 }
@@ -1468,8 +1515,19 @@ struct ViewRecord<'a> {
     after_transparent: bool,
     feature_needs_scene_color: bool,
     after_opaque_needs_cascades: bool,
+    after_opaque: bool,
+    gtao: bool,
     seed_prior: bool,
     frame: u64,
+}
+
+type FeatureSlice<'a> = &'a mut [Box<dyn RenderFeature3d>];
+
+fn feature_csm_requested(stages: [&[Box<dyn RenderFeature3d>]; 3], view: &ExtractedView) -> bool {
+    stages.into_iter().flatten().any(|feature| {
+        feature.is_active_for_view(view)
+            && (feature.needs_shadow_cascades() || feature.requires_shadow_cascades())
+    })
 }
 
 fn color_load(load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
@@ -1637,218 +1695,5 @@ impl DrawCommand {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_query_matches_new_archetypes_and_switches_worlds() {
-        #[derive(nara_ecs::Component)]
-        struct Value(u32);
-        #[derive(nara_ecs::Component)]
-        struct Marker;
-
-        let mut query = CachedQuery::<&Value>::default();
-        let mut first = World::new();
-        assert!(query.iter(&first).next().is_none());
-        first.spawn(Value(3));
-        assert_eq!(
-            query.iter(&first).map(|value| value.0).collect::<Vec<_>>(),
-            [3]
-        );
-        first.spawn((Value(5), Marker));
-        let mut values: Vec<_> = query.iter(&first).map(|value| value.0).collect();
-        values.sort_unstable();
-        assert_eq!(values, [3, 5]);
-
-        let mut second = World::new();
-        second.spawn(Marker);
-        assert!(query.iter(&second).next().is_none());
-        second.spawn(Value(8));
-        assert_eq!(
-            query.iter(&second).map(|value| value.0).collect::<Vec<_>>(),
-            [8]
-        );
-        assert_eq!(query.iter(&first).count(), 2);
-    }
-
-    #[test]
-    fn image_capture_cache_restores_targets_in_dependency_order() {
-        use nara_core::{Color, Mat4};
-        use nara_ecs::Entity;
-        use nara_render_core::{
-            ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, RenderTarget,
-            RenderViewId, build_image_render_frame_packet,
-        };
-
-        let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-        let extent = Extent2d::new(64, 64).unwrap();
-        let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
-        let frame = || {
-            let image =
-                RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-            let id = RenderViewId::try_acquire().unwrap();
-            let mut views = ExtractedViews::default();
-            views.push(ExtractedView::from_camera(
-                id,
-                Entity::PLACEHOLDER,
-                RenderTarget::Image(image.image()),
-                viewport,
-                crate::Projection3d::default()
-                    .view_mapping(Mat4::IDENTITY, viewport)
-                    .unwrap(),
-                0,
-                Some(Color::BLACK),
-            ));
-            let frame = build_image_render_frame_packet(generation, 1, &views, image)
-                .unwrap()
-                .unwrap();
-            (frame, id)
-        };
-
-        let (consumer, consumer_id) = frame();
-        let (producer, producer_id) = frame();
-        let mut cache = TargetCaptures::default();
-        let mut scene = Scene::default();
-        let mut draws = ViewDraws::default();
-        let world = World::new();
-        for frame in [&consumer, &producer] {
-            assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
-            scene.capture(&world, frame, false, &LodViews::default());
-            draws.prepare(&scene, frame, None);
-        }
-        for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
-            assert!(cache.select(&frame, false, &mut scene.target, &mut draws));
-            assert_eq!(scene.view_order, [id]);
-            assert!(draws.view(id).is_ok());
-        }
-        assert!(!cache.select(&consumer, true, &mut scene.target, &mut draws));
-        cache.clear();
-        assert!(!cache.select(&consumer, false, &mut scene.target, &mut draws));
-    }
-
-    #[test]
-    fn viewport_must_be_nonempty_and_fit_its_attachment() {
-        let extent = Extent2d {
-            width: 128,
-            height: 64,
-        };
-        assert!(validate_viewport(ViewportRect::new(32, 16, 96, 48).unwrap(), extent).is_ok());
-
-        for (x, y, width, height) in [
-            (0, 0, 0, 1),
-            (0, 0, 1, 0),
-            (32, 16, 97, 48),
-            (32, 16, 96, 49),
-            (u32::MAX, 0, 2, 1),
-            (0, u32::MAX, 1, 2),
-        ] {
-            let viewport = ViewportRect {
-                physical_x: x,
-                physical_y: y,
-                physical_width: width,
-                physical_height: height,
-            };
-            assert!(matches!(
-                validate_viewport(viewport, extent),
-                Err(WgpuRenderError::InvalidTarget(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn prepare_extracts_ecs_state_for_both_feature_stages() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicU32, Ordering},
-        };
-
-        use nara_core::{Color, Mat4};
-        use nara_ecs::Resource;
-        use nara_render_core::{
-            ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-            RenderImagePacket, RenderTarget, RenderViewId, build_image_render_frame_packet,
-        };
-
-        use crate::{Camera3d, Projection3d};
-
-        #[derive(Resource)]
-        struct CounterResource(u32);
-
-        struct ExtractingFeature {
-            observed: Arc<AtomicU32>,
-            multiplier: u32,
-        }
-
-        impl RenderFeature3d for ExtractingFeature {
-            fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
-                if let Some(counter) = world.get_resource::<CounterResource>() {
-                    self.observed
-                        .store(counter.0 * self.multiplier, Ordering::SeqCst);
-                }
-            }
-
-            fn record(
-                &mut self,
-                _view: &RenderFeature3dView<'_>,
-                _pass: &mut wgpu::RenderPass<'_>,
-            ) -> Result<(), WgpuRenderError> {
-                Ok(())
-            }
-        }
-
-        let after_opaque = Arc::new(AtomicU32::new(0));
-        let after_transparent = Arc::new(AtomicU32::new(0));
-
-        let mut pass = Gpu3dPass::default();
-        pass.register_feature(
-            RenderFeature3dStage::AfterOpaque,
-            ExtractingFeature {
-                observed: Arc::clone(&after_opaque),
-                multiplier: 3,
-            },
-        );
-        pass.register_feature(
-            RenderFeature3dStage::AfterTransparent,
-            ExtractingFeature {
-                observed: Arc::clone(&after_transparent),
-                multiplier: 7,
-            },
-        );
-
-        let mut world = World::new();
-        world.insert_resource(CounterResource(6));
-        let camera = world.spawn(Camera3d::default()).id();
-        let extent = Extent2d::new(64, 64).unwrap();
-        let image =
-            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-        let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
-        let mut extracted = ExtractedViews::default();
-        extracted.push(ExtractedView::from_camera(
-            RenderViewId::try_acquire().unwrap(),
-            camera,
-            RenderTarget::Image(image.image()),
-            viewport,
-            Projection3d::Perspective {
-                fov_y: 1.0,
-                near: 0.1,
-                far: None,
-            }
-            .view_mapping(Mat4::IDENTITY, viewport)
-            .unwrap(),
-            0,
-            Some(Color::BLACK),
-        ));
-        let frame = build_image_render_frame_packet(
-            RenderFrameSourceGeneration::try_acquire().unwrap(),
-            1,
-            &extracted,
-            image,
-        )
-        .unwrap()
-        .unwrap();
-
-        pass.prepare(&world, &frame);
-        assert_eq!(after_opaque.load(Ordering::SeqCst), 18);
-        assert_eq!(after_transparent.load(Ordering::SeqCst), 42);
-    }
-}
+#[path = "../tests/unit/gpu/inline_tests.rs"]
+mod tests;

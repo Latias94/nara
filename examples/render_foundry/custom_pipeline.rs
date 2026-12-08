@@ -14,9 +14,24 @@ use nara::{
         GraphPass, PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph,
         WgpuRenderError, premultiplied_clear_color, wgpu,
     },
-    render3d::Render3dShared,
+    render3d::{Gpu3dPass, Render3dShared, RenderFeature3dStage},
     scene::spatial::{GlobalTransform3d, InheritedVisibility},
 };
+
+/// Installs the Foundry overlays into their stock 3D stages. Each feature supplies its
+/// own per-view activation when the stock renderer plans those stages.
+pub(crate) fn install_stock_features(pass: &mut Gpu3dPass) {
+    use crate::extensions::{ForcefieldRingFeature, ScannerBeamFeature};
+
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        ForcefieldRingFeature::default(),
+    );
+    pass.register_feature(
+        RenderFeature3dStage::AfterTransparent,
+        ScannerBeamFeature::default(),
+    );
+}
 
 const STEP_TOON_PASS: u8 = 0;
 const MAX_LOCAL_LIGHTS: usize = 16;

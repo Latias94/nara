@@ -8,13 +8,13 @@ use crate::{
 };
 
 use super::{
-    DeviceData, DrawPass, FeatureViewBase, ViewRecord, begin_depth_pass_with_load, color_load,
-    ibl::IblBindings, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background, schedule,
-    set_viewport, vfx::VfxDraws,
+    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass_with_load,
+    color_load, ibl::IblBindings, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background,
+    schedule, set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
-#[path = "raster_tests.rs"]
+#[path = "../../tests/unit/gpu/raster_tests.rs"]
 mod tests;
 
 pub(super) enum DepthPhase<'a> {
@@ -30,6 +30,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
         phase: DepthPhase<'_>,
+        features: Option<(FeatureViewBase<'_>, &mut [FeatureSlice<'_>])>,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.opaque();
         let recovery = matches!(phase, DepthPhase::Recovery);
@@ -55,6 +56,26 @@ impl DeviceData {
             None,
             recovery,
         )?;
+        let mut features = features.map(|(base, features)| {
+            let view = base.build(context.target.format, None, None, None);
+            (base.active_cascades.is_some(), view, features)
+        });
+        if let Some((has_csm, view, features)) = &mut features {
+            let mut gpu = RenderFeature3dPrepare {
+                context,
+                scratch: None,
+            };
+            for feature in features
+                .iter_mut()
+                .flat_map(|stage| stage.iter_mut())
+                .filter(|f| {
+                    f.participates_in_depth_prepass()
+                        && schedule::feature_active(f.as_ref(), view.view, *has_csm)
+                })
+            {
+                feature.prepare_depth_prepass(view, &mut gpu)?;
+            }
+        }
         let load = if clear.is_some() || recovery {
             wgpu::LoadOp::Load
         } else {
@@ -94,6 +115,19 @@ impl DeviceData {
                 }
             } else {
                 draws += command.draw_batch(&mut pass, record, batch, recovery);
+            }
+        }
+        if let Some((has_csm, view, features)) = features {
+            for feature in features
+                .iter_mut()
+                .flat_map(|stage| stage.iter_mut())
+                .filter(|f| {
+                    f.participates_in_depth_prepass()
+                        && schedule::feature_active(f.as_ref(), view.view, has_csm)
+                })
+            {
+                set_viewport(&mut pass, view.viewport);
+                feature.record_depth_prepass(&view, &mut pass)?;
             }
         }
         drop(pass);
@@ -178,7 +212,7 @@ impl DeviceData {
                 && (!later_color || wants_scene_color)
                 && !record.decals,
             load,
-            !features.is_empty(),
+            record.after_opaque,
         )?;
         attachments.preserve_color = later_color;
         let viewport_clear = match record.view.load {
@@ -260,8 +294,27 @@ impl DeviceData {
             .after_opaque_needs_cascades
             .then(|| graph.read(1).map(|read| read.target.view))
             .transpose()?;
-        let feature_view = (!features.is_empty())
-            .then(|| feature_base.build(attachments.color.format, None, None, feature_shadow_map));
+        let feature_view = if record.after_opaque {
+            let mut view =
+                feature_base.build(attachments.color.format, None, None, feature_shadow_map);
+            if feature_shadow_map.is_some() {
+                view.shadow_cascades_residency = graph.read_residency(1);
+            }
+            if record.gtao {
+                let has_csm = feature_base.active_cascades.is_some();
+                let has_atlas = record.batches.needs_lighting()
+                    && record.data.local_atlas(record.view.id).is_some();
+                view.ambient_visibility = Some(
+                    graph
+                        .read(1 + usize::from(has_csm) + usize::from(has_atlas))?
+                        .target
+                        .view,
+                );
+            }
+            Some(view)
+        } else {
+            None
+        };
         self.record_color(
             context,
             record,
@@ -275,7 +328,7 @@ impl DeviceData {
                     .as_ref()
                     .map(|(pipeline, bindings)| (pipeline, bindings)),
             },
-            feature_view.map(|view| (features, view)),
+            feature_view.map(|view| (features, view, graph)),
         )?;
         self.color_bindings = (post_snapshot || record.transparent).then_some(bindings);
         Ok(())
@@ -292,8 +345,7 @@ impl DeviceData {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
-        let has_gtao =
-            schedule::needs_gtao(record.batches, record.scene.views.get(&record.view.id));
+        let has_gtao = record.gtao;
         let csm = has_csm.then(|| graph.read(1)).transpose()?;
         let atlas = has_atlas
             .then(|| graph.read(1 + usize::from(has_csm)))
@@ -401,7 +453,7 @@ impl DeviceData {
         attachments: ColorAttachments<'_>,
         bindings: &ColorBindings,
         mut layer: ColorLayer<'_>,
-        mut features: Option<(&mut [Box<dyn RenderFeature3d>], RenderFeature3dView<'_>)>,
+        mut features: Option<(FeatureSlice<'_>, RenderFeature3dView<'_>, GraphPass<'_>)>,
     ) -> Result<(), WgpuRenderError> {
         let (batches, label, scene_color) = match &layer {
             ColorLayer::Opaque { .. } => (record.batches.opaque(), "nara_3d_opaque_sky", None),
@@ -423,8 +475,8 @@ impl DeviceData {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
         self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
-        if let Some((features, view)) = &mut features {
-            prepare_features(context, view, features)?;
+        if let Some((features, view, graph)) = &mut features {
+            prepare_features(context, view, features, *graph)?;
         }
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
@@ -480,7 +532,7 @@ impl DeviceData {
         } else {
             0
         };
-        if let Some((features, view)) = features {
+        if let Some((features, view, _)) = features {
             record_features(&mut pass, &view, features)?;
         }
         drop(pass);
@@ -513,36 +565,29 @@ pub(super) fn record_feature_stage(
     features: &mut [Box<dyn RenderFeature3d>],
 ) -> Result<(), WgpuRenderError> {
     let attachments = ColorAttachments::new(graph, stage.resolves, wgpu::LoadOp::Load, true)?;
-    let opaque_scene_color = stage
-        .needs_scene_color
-        .then(|| graph.read(2).map(|read| read.target.view))
-        .transpose()?;
-    let opaque_depth = stage
-        .needs_opaque_depth
-        .then(|| {
-            graph
-                .read(2 + usize::from(stage.needs_scene_color))
-                .map(|read| read.target.view)
-        })
-        .transpose()?;
-    let shadow_map = stage
-        .needs_shadow_cascades
-        .then(|| {
-            graph
-                .read(
-                    2 + usize::from(stage.needs_scene_color)
-                        + usize::from(stage.needs_opaque_depth),
-                )
-                .map(|read| read.target.view)
-        })
-        .transpose()?;
-    let view = feature_base.build(
+    let mut index = 2;
+    let mut read = |needed: bool| -> Result<_, WgpuRenderError> {
+        if !needed {
+            return Ok((None, None));
+        }
+        let view = graph.read(index)?.target.view;
+        let residency = graph.read_residency(index);
+        index += 1;
+        Ok((Some(view), residency))
+    };
+    let (opaque_scene_color, color_residency) = read(stage.needs_scene_color)?;
+    let (opaque_depth, depth_residency) = read(stage.needs_opaque_depth)?;
+    let (shadow_map, shadow_residency) = read(stage.needs_shadow_cascades)?;
+    let mut view = feature_base.build(
         attachments.color.format,
         opaque_scene_color,
         opaque_depth,
         shadow_map,
     );
-    prepare_features(context, &view, features)?;
+    view.opaque_scene_color_residency = color_residency;
+    view.opaque_depth_residency = depth_residency;
+    view.shadow_cascades_residency = shadow_residency;
+    prepare_features(context, &view, features, graph)?;
     let mut pass = attachments.begin(context.encoder, stage.label);
     record_features(&mut pass, &view, features)
 }
@@ -551,10 +596,38 @@ fn prepare_features(
     context: &mut RenderPassContext<'_>,
     view: &RenderFeature3dView<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
+    graph: GraphPass<'_>,
 ) -> Result<(), WgpuRenderError> {
-    let mut gpu = RenderFeature3dPrepare { context };
-    for feature in features {
-        feature.prepare(view, &mut gpu)?;
+    let scratch_count = features
+        .iter()
+        .filter(|f| schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some()))
+        .filter(|f| f.scratch_texture(view.view).is_some())
+        .count();
+    let reads = (0..).take_while(|&index| graph.read(index).is_ok()).count();
+    let mut scratch_index =
+        reads
+            .checked_sub(scratch_count)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing 3D feature scratch attachments",
+            ))?;
+    for feature in features
+        .iter_mut()
+        .filter(|f| schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some()))
+    {
+        let scratch = if feature.scratch_texture(view.view).is_some() {
+            let scratch = graph.read(scratch_index)?.target.view;
+            let residency =
+                graph
+                    .read_residency(scratch_index)
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D feature scratch must be pooled",
+                    ))?;
+            scratch_index += 1;
+            Some((scratch, residency))
+        } else {
+            None
+        };
+        feature.prepare(view, &mut RenderFeature3dPrepare { context, scratch })?;
     }
     Ok(())
 }
@@ -564,7 +637,10 @@ fn record_features(
     view: &RenderFeature3dView<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
 ) -> Result<(), WgpuRenderError> {
-    for feature in features {
+    for feature in features
+        .iter_mut()
+        .filter(|f| schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some()))
+    {
         set_viewport(pass, view.viewport);
         feature.record(view, pass)?;
     }

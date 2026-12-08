@@ -22,6 +22,7 @@ mod assets;
 mod prepare;
 mod source;
 #[cfg(test)]
+#[path = "../tests/unit/model_scene/tests.rs"]
 mod tests;
 
 pub(crate) use assets::share;

@@ -1,3 +1,4 @@
+@if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
 import package::core::math::unit;
 import package::pbr::bindings::{
     SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, USES_SCENE_COLOR, Vertex,
@@ -22,7 +23,7 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 @if(!CUSTOM_MATERIAL) import package::pbr::ibl::environment;
 @if(PBR_FULL) import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
-@if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow, shadow_rotation};
+@if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::vertex::{Varyings, mesh_varyings};
 
 @vertex

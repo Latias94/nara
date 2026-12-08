@@ -1,12 +1,15 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::Weak,
+    sync::{Arc, Weak},
 };
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     Handle,
-    image::{ImageAsset, ImageContentHash, ImageFormat, SamplerDescriptor},
+    image::{
+        AddressMode, FilterMode, ImageAsset, ImageContentHash, ImageFormat, MipmapFilterMode,
+        SamplerDescriptor,
+    },
     model::{
         Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d, TextureUvSet,
         UvTransform2d,
@@ -14,13 +17,87 @@ use nara_asset::{
 };
 use nara_ecs::World;
 use nara_render_core::{
-    RenderImage2d,
+    RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
     gpu::{RenderPassContext, WgpuRenderError},
 };
 
 use crate::{MaterialLayoutTier, resolve_image_product};
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
+const LAYER_SCALAR_SLOTS: [usize; 3] = [5, 6, 9];
+const SCALAR_ATLAS_BINDING: u32 = 10;
+
+pub(super) fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
+    binding < 2 * tier.material_texture_slots() as u32
+        && (tier != MaterialLayoutTier::FullPbr || !matches!(binding, 11 | 12 | 13 | 18 | 19))
+}
+
+type ScalarImages = [Option<ImageContentHash>; 3];
+type TargetEncoder = (RenderTarget, RenderPresentationStamp);
+
+fn target_encoder(frame: &RenderFramePacket) -> TargetEncoder {
+    (frame.target().logical_id(), frame.presentation_stamp())
+}
+
+fn mip_extent([width, height]: [u32; 2], level: u32) -> [u32; 2] {
+    [(width >> level).max(1), (height >> level).max(1)]
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ScalarSource {
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    first_texel: u32,
+    address_u: u32,
+    address_v: u32,
+    filters: u32,
+    anisotropy: u32,
+}
+
+impl ScalarSource {
+    fn sources(slots: &[SampledSlot; TEXTURE_SLOTS]) -> [Self; 3] {
+        let mut first_texel = 0;
+        LAYER_SCALAR_SLOTS.map(|index| {
+            let slot = &slots[index];
+            let (width, height, mip_count) = slot.image.as_ref().map_or((1, 1, 1), |image| {
+                let extent = image.extent();
+                (extent.width, extent.height, image.mip_level_count())
+            });
+            let sampler = slot.sampler;
+            let address = |mode| match mode {
+                AddressMode::ClampToEdge => 0,
+                AddressMode::Repeat => 1,
+                AddressMode::MirrorRepeat => 2,
+            };
+            let source = Self {
+                width,
+                height,
+                mip_count,
+                first_texel,
+                address_u: address(sampler.address_mode_u),
+                address_v: address(sampler.address_mode_v),
+                filters: u32::from(sampler.mag_filter == FilterMode::Linear)
+                    | (u32::from(sampler.min_filter == FilterMode::Linear) << 1)
+                    | (match sampler.mipmap_filter {
+                        MipmapFilterMode::Nearest => 0,
+                        MipmapFilterMode::Linear => 1,
+                        MipmapFilterMode::BaseOnly => 2,
+                    } << 2),
+                anisotropy: u32::from(sampler.effective_anisotropy_clamp().get()),
+            };
+            first_texel = source.mips().fold(first_texel, |total, [w, h]| {
+                total.saturating_add(w.saturating_mul(h))
+            });
+            source
+        })
+    }
+
+    fn mips(self) -> impl Iterator<Item = [u32; 2]> {
+        (0..self.mip_count).map(move |level| mip_extent([self.width, self.height], level))
+    }
+}
 const MATERIAL_UNLIT: u32 = 1 << 0;
 const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
@@ -36,6 +113,7 @@ pub(super) struct SurfaceData {
     sheen: [f32; 4],
     flags: [u32; 4],
     uv_transform: [[[f32; 4]; 2]; TEXTURE_SLOTS],
+    layer_sources: [ScalarSource; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +242,7 @@ impl MaterialImages {
                 .extend(material.sheen_roughness)
                 .to_array(),
             flags,
+            layer_sources: ScalarSource::sources(&self.slots),
             uv_transform: std::array::from_fn(|index| {
                 let transform = self.slots[index].transform;
                 let (sin, cos) = transform.rotation.sin_cos();
@@ -190,6 +269,9 @@ pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
+    packer: Option<ScalarPacker>,
+    packed: HashMap<ScalarImages, PackedScalars>,
+    pending: HashMap<(ScalarImages, TargetEncoder), PackedScalars>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -197,12 +279,14 @@ struct MaterialKey {
     tier: MaterialLayoutTier,
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
     frame_view: Option<wgpu::TextureView>,
+    packed_view: Option<wgpu::TextureView>,
 }
 
 struct MaterialBinding {
     group: wgpu::BindGroup,
     used: u64,
     residency: Option<Weak<()>>,
+    packed: Option<Weak<()>>,
 }
 
 impl ImageBindings {
@@ -211,19 +295,57 @@ impl ImageBindings {
             views: HashMap::new(),
             materials: HashMap::new(),
             storage: HashMap::new(),
+            packer: None,
+            packed: HashMap::new(),
+            pending: HashMap::new(),
         }
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.views.clear();
+        self.pending.clear();
+        self.packed
+            .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
         self.storage
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
         self.materials.retain(|_, binding| {
             frame.saturating_sub(binding.used) <= 3
                 && binding
+                    .packed
+                    .as_ref()
+                    .is_none_or(|packed| packed.strong_count() != 0)
+                && binding
                     .residency
                     .as_ref()
                     .is_none_or(|residency| residency.strong_count() != 0)
+        });
+    }
+
+    pub(super) fn abort_frame(&mut self) {
+        self.pending.clear();
+        self.prune_packed_groups();
+    }
+
+    pub(super) fn finish_target(&mut self, packet: &RenderFramePacket, submitted: bool) {
+        let owner = target_encoder(packet);
+        self.pending.retain(|&(images, target), entry| {
+            if target != owner {
+                return true;
+            }
+            if submitted {
+                self.packed.entry(images).or_insert_with(|| entry.clone());
+            }
+            false
+        });
+        self.prune_packed_groups();
+    }
+
+    fn prune_packed_groups(&mut self) {
+        self.materials.retain(|_, material| {
+            material
+                .packed
+                .as_ref()
+                .is_none_or(|entry| entry.strong_count() > 0)
         });
     }
 
@@ -277,19 +399,52 @@ impl ImageBindings {
             (None, None)
         };
         let slot_count = tier.material_texture_slots();
+        let slots = std::array::from_fn(|index| {
+            if index >= slot_count {
+                return (None, SamplerDescriptor::default());
+            }
+            let slot = &images.slots[index];
+            (
+                slot.image.as_ref().map(ImageAsset::content_hash),
+                slot.sampler,
+            )
+        });
+        let packed = if tier == MaterialLayoutTier::FullPbr {
+            let hashes = LAYER_SCALAR_SLOTS.map(|slot| slots[slot].0);
+            let owner = target_encoder(context.frame);
+            let entry = if let Some(entry) = self.packed.get_mut(&hashes) {
+                entry
+            } else {
+                match self.pending.entry((hashes, owner)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        for slot in LAYER_SCALAR_SLOTS {
+                            Self::cache_view(
+                                &mut self.views,
+                                context,
+                                slots[slot].0,
+                                images.slots[slot].image.as_ref(),
+                            )?;
+                        }
+                        let source_views = hashes.map(|hash| &self.views[&hash]);
+                        let atlas = self
+                            .packer
+                            .get_or_insert_with(|| ScalarPacker::new(context.device))
+                            .pack(context, source_views, ScalarSource::sources(&images.slots))?;
+                        entry.insert(atlas)
+                    }
+                }
+            };
+            entry.used = frame;
+            Some(entry)
+        } else {
+            None
+        };
         let key = MaterialKey {
             tier,
-            slots: std::array::from_fn(|index| {
-                if index >= slot_count {
-                    return (None, SamplerDescriptor::default());
-                }
-                let slot = &images.slots[index];
-                (
-                    slot.image.as_ref().map(ImageAsset::content_hash),
-                    slot.sampler,
-                )
-            }),
+            slots,
             frame_view: frame_view.cloned(),
+            packed_view: packed.as_ref().map(|entry| entry.view.clone()),
         };
         let cached = self.materials.get_mut(&key);
         if let Some(binding) = &cached
@@ -297,9 +452,11 @@ impl ImageBindings {
         {
             return Ok(binding.group.clone());
         }
-        // Touch each shared image's residency once per frame, including on a bind group hit.
+        // Touch the shared images used directly by the draw, including on a bind group hit.
         for (index, slot) in images.slots[..slot_count].iter().enumerate() {
-            if index != 0 || frame_view.is_none() {
+            if (index != 0 || frame_view.is_none())
+                && (tier != MaterialLayoutTier::FullPbr || !LAYER_SCALAR_SLOTS.contains(&index))
+            {
                 Self::cache_view(
                     &mut self.views,
                     context,
@@ -313,35 +470,39 @@ impl ImageBindings {
             return Ok(binding.group.clone());
         }
         let samplers: [Option<wgpu::Sampler>; TEXTURE_SLOTS] = std::array::from_fn(|index| {
-            (index < slot_count).then(|| context.image_sampler(key.slots[index].1))
+            stock_texture_binding(tier, index as u32 * 2 + 1)
+                .then(|| context.image_sampler(key.slots[index].1))
         });
-        let entries: [wgpu::BindGroupEntry<'_>; TEXTURE_SLOTS * 2] = std::array::from_fn(|index| {
-            let slot = (index / 2).min(slot_count - 1);
-            let resource = if index.is_multiple_of(2) {
-                let view = if slot == 0
-                    && let Some(view) = frame_view
-                {
-                    view
+        let entries: Vec<_> = (0..slot_count * 2)
+            .filter(|&index| stock_texture_binding(tier, index as u32))
+            .map(|index| {
+                let slot = index / 2;
+                let resource = if index.is_multiple_of(2) {
+                    let view = match (slot, frame_view, &packed) {
+                        (0, Some(view), _) => view,
+                        (slot, _, Some(packed)) if slot as u32 * 2 == SCALAR_ATLAS_BINDING => {
+                            &packed.view
+                        }
+                        _ => &self.views[&key.slots[slot].0],
+                    };
+                    wgpu::BindingResource::TextureView(view)
                 } else {
-                    &self.views[&key.slots[slot].0]
+                    wgpu::BindingResource::Sampler(
+                        samplers[slot].as_ref().expect("active slot sampler"),
+                    )
                 };
-                wgpu::BindingResource::TextureView(view)
-            } else {
-                wgpu::BindingResource::Sampler(
-                    samplers[slot].as_ref().expect("active slot sampler"),
-                )
-            };
-            wgpu::BindGroupEntry {
-                binding: index as u32,
-                resource,
-            }
-        });
+                wgpu::BindGroupEntry {
+                    binding: index as u32,
+                    resource,
+                }
+            })
+            .collect();
         let group = context
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_3d_material_textures"),
                 layout,
-                entries: &entries[..slot_count * 2],
+                entries: &entries,
             });
         // A pathological stream of different materials cannot grow device residency indefinitely.
         if self.materials.len() < MAX_MATERIAL_BINDINGS {
@@ -351,6 +512,7 @@ impl ImageBindings {
                     group: group.clone(),
                     used: frame,
                     residency: frame_output.map(|output| output.weak_residency()),
+                    packed: packed.map(|packed| Arc::downgrade(&packed.residency)),
                 },
             );
         }
@@ -391,5 +553,170 @@ impl ImageBindings {
             self.storage.insert(digest, (buffer.clone(), frame));
         }
         Ok(buffer)
+    }
+}
+
+#[derive(Clone)]
+struct PackedScalars {
+    view: wgpu::TextureView,
+    residency: Arc<()>,
+    used: u64,
+}
+
+struct ScalarPacker {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl ScalarPacker {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara_pbr_pack_layer"),
+            source: wgpu::ShaderSource::Wgsl(
+                nara_render_core::shader::builtin::PBR_PACK_LAYER.into(),
+            ),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_pbr_pack_layer"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: Self::FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_pbr_pack_layer"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nara_pbr_pack_layer"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("pack"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, layout }
+    }
+
+    fn pack(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        views: [&wgpu::TextureView; 3],
+        sources: [ScalarSource; 3],
+    ) -> Result<PackedScalars, WgpuRenderError> {
+        // Linear texel ranges share pages, even when their sources have opposite aspect ratios.
+        let count: u64 = sources
+            .iter()
+            .flat_map(|source| source.mips())
+            .map(|[w, h]| u64::from(w) * u64::from(h))
+            .sum();
+        let limit = u64::from(context.device.limits().max_texture_dimension_2d);
+        if count > u64::from(u32::MAX)
+            || count.div_ceil(limit * limit)
+                > u64::from(context.device.limits().max_texture_array_layers)
+        {
+            return Err(WgpuRenderError::Capacity("3D packed scalar textures"));
+        }
+        // Two pages also keep the view an array on OpenGL. Padding is under one row per page.
+        let pages = count.div_ceil(limit * limit).max(2);
+        let page_texels = count.div_ceil(pages);
+        let width = page_texels.isqrt().max(1);
+        let height = page_texels.div_ceil(width);
+        let (width, height) = if height > limit {
+            (limit, page_texels.div_ceil(limit))
+        } else {
+            (width, height)
+        };
+        let texture = context.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nara_pbr_scalar_layers"),
+            size: wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: pages as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        for ((source, image), channel) in sources.into_iter().zip(views).zip([0u32, 1, 3]) {
+            let mut offset = source.first_texel;
+            for (mip, [width, height]) in source.mips().enumerate() {
+                let parameters = context.upload_buffer(
+                    "nara_pbr_pack_layer",
+                    wgpu::BufferUsages::UNIFORM,
+                    bytemuck::cast_slice(&[offset, mip as u32, channel, width, height, 0, 0, 0]),
+                )?;
+                offset += width * height;
+                let bindings = context
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nara_pbr_pack_layer"),
+                        layout: &self.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(image),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: parameters.as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut pass = context
+                    .encoder
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("nara_pbr_pack_layer"),
+                        timestamp_writes: None,
+                    });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bindings, &[]);
+                pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+        }
+        Ok(PackedScalars {
+            view,
+            used: 0,
+            residency: Arc::new(()),
+        })
     }
 }
