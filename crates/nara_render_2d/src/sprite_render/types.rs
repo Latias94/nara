@@ -49,6 +49,7 @@ pub struct ExtractedSprite {
     pub source_order: u64,
     pub kind: ExtractedSpriteKind,
     pub material: SpriteMaterial,
+    pub normal_map: Option<Handle<ImageAsset>>,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     pub texture_region: TextureUvRect,
     pub world_center: Vec2,
@@ -66,6 +67,7 @@ pub struct ExtractedSprite {
     pub(crate) sort_y_from_entity: Option<f32>,
     pub(crate) pickable: bool,
     pub(crate) trail: Option<[TrailVertex; 2]>,
+    pub(super) normal: [f32; 4],
     pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
@@ -227,11 +229,15 @@ pub struct SpriteInstance {
     pub y_axis: Vec2,
     pub color: Color,
     pub uv: TextureUvRect,
+    /// World-space unit tangent XY, bitangent handedness, and normal scale.
+    pub(crate) normal: [f32; 4],
     pub(crate) trail_end: Option<ProjectedTrailEnd>,
     pub(super) slice_uv: Option<super::extract::SliceUv>,
 }
 
 impl SpriteInstance {
+    pub(super) const DEFAULT_NORMAL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+
     #[cfg(feature = "wgpu")]
     pub(crate) fn retarget_slice_uv(&mut self, extent: nara_render_core::image::ImageExtent) {
         if let Some(slice) = self.slice_uv {
@@ -267,6 +273,7 @@ impl SpriteInstance {
             y_axis: Vec2::new(0.0, half_size.y),
             color,
             uv: TextureUvRect::FULL,
+            normal: Self::DEFAULT_NORMAL,
             trail_end: None,
             slice_uv: None,
         }
@@ -293,6 +300,7 @@ pub struct QueuedSpriteItem {
     pub world_sort_y: f32,
     pub material: SpriteMaterialKey,
     pub image: Option<PreparedImageSnapshot>,
+    pub normal_map: Option<PreparedImageSnapshot>,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     pub source_order: u64,
     pub instance: SpriteInstance,
@@ -397,6 +405,7 @@ pub struct SpriteBatch {
     pub sort_key: i32,
     pub material: SpriteMaterialKey,
     pub image: Option<PreparedImageSnapshot>,
+    pub normal_map: Option<PreparedImageSnapshot>,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     /// Visible clip-space quads. Resident tiles reference their world-space geometry separately.
     pub instances: Vec<SpriteInstance>,

@@ -17,6 +17,11 @@ use crate::{
     handoff::{AudioReceiver, AudioSender, handoff},
 };
 
+use super::{
+    SpatialSendLevels,
+    sends::{VoiceSendBus, VoiceSendControl, VoiceSendTap},
+};
+
 /// Selects the schedule and playback clock for an ECS clip player.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioClockMode {
@@ -100,6 +105,7 @@ pub(in crate::mixer) struct VoiceConfig {
     pub(in crate::mixer) priority: Option<u8>,
     pub(in crate::mixer) clock_mode: Option<AudioClockMode>,
     pub(in crate::mixer) occlusion: Option<f32>,
+    pub(in crate::mixer) spatial_sends: Option<SpatialSendLevels>,
 }
 
 const ACTIVE: u8 = 0;
@@ -137,6 +143,7 @@ pub(crate) struct RoutedVoice<H> {
     pause_gate: PauseGate,
     status: Arc<VoiceStatus>,
     filter: Option<FilterControl>,
+    send_control: Option<VoiceSendControl>,
 }
 
 impl<H> RoutedVoice<H> {
@@ -171,6 +178,12 @@ impl<H> RoutedVoice<H> {
             }
         }
     }
+
+    pub(crate) fn set_spatial_sends(&mut self, levels: SpatialSendLevels) {
+        if let Some(control) = &mut self.send_control {
+            control.write(levels);
+        }
+    }
 }
 
 struct FilterControl {
@@ -189,6 +202,7 @@ pub(super) struct VoiceSlots {
     pub(super) audible: Arc<AtomicBool>,
     slots: Vec<VoiceSlot>,
     sequence: u64,
+    send_bus: Option<VoiceSendBus>,
 }
 
 struct VoiceSlot {
@@ -198,12 +212,17 @@ struct VoiceSlot {
 }
 
 impl VoiceSlots {
-    pub(super) fn new(pause_gate: PauseGate, audible: bool) -> Self {
+    pub(super) fn new(
+        pause_gate: PauseGate,
+        audible: bool,
+        send_bus: Option<VoiceSendBus>,
+    ) -> Self {
         Self {
             pause_gate,
             audible: Arc::new(AtomicBool::new(audible)),
             slots: Vec::new(),
             sequence: 0,
+            send_bus,
         }
     }
 
@@ -268,6 +287,11 @@ impl VoiceSlots {
         } else {
             (None, None)
         };
+        let (send_control, send_tap) = config
+            .spatial_sends
+            .zip(self.send_bus.as_ref())
+            .map(|(levels, bus)| bus.voice(levels))
+            .unzip();
         let sound = RoutedSound {
             sound,
             effect,
@@ -275,6 +299,7 @@ impl VoiceSlots {
             pause_gate: self.pause_gate.clone(),
             audible: self.audible.clone(),
             paused: false,
+            send_tap,
         };
         let sound = Box::new(sound);
         let started = self.sequence;
@@ -307,6 +332,7 @@ impl VoiceSlots {
             pause_gate: self.pause_gate.clone(),
             status,
             filter,
+            send_control,
         })
     }
 }
@@ -354,6 +380,7 @@ struct RoutedSound {
     pause_gate: PauseGate,
     audible: Arc<AtomicBool>,
     paused: bool,
+    send_tap: Option<Box<VoiceSendTap>>,
 }
 
 impl RoutedSound {
@@ -368,6 +395,9 @@ impl RoutedSound {
             && engaged.load(Ordering::Acquire)
         {
             effect.on_start_processing();
+        }
+        if let Some(tap) = &mut self.send_tap {
+            tap.read_commands();
         }
     }
 
@@ -387,7 +417,11 @@ impl RoutedSound {
             {
                 effect.process(out, dt, info);
             }
-            if !self.audible.load(Ordering::Relaxed) {
+            if self.audible.load(Ordering::Relaxed) {
+                if let Some(tap) = &mut self.send_tap {
+                    tap.process(out, dt, info);
+                }
+            } else {
                 out.fill(Frame::ZERO);
             }
         }

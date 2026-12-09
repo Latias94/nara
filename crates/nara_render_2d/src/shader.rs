@@ -26,10 +26,20 @@ mod tests {
         let sprite_material = format!(
             "{SPRITE_QUAD_MATERIAL}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}"
         );
+        let normal_material = format!(
+            "{SPRITE_QUAD_NORMAL_MATERIAL}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}"
+        );
         let sprite_entries = &[
             (Vertex, "vs_main"),
             (Fragment, "fs_opaque"),
             (Fragment, "fs_main"),
+        ];
+        let normal_entries = &[
+            (Vertex, "vs_main"),
+            (Fragment, "fs_opaque"),
+            (Fragment, "fs_main"),
+            (Fragment, "fs_coverage_opaque"),
+            (Fragment, "fs_coverage_main"),
         ];
         let cases: &[(&str, &str, Capabilities, &[_])] = &[
             (
@@ -72,6 +82,18 @@ mod tests {
                 &sprite_material,
                 Capabilities::empty(),
                 sprite_entries,
+            ),
+            (
+                "SPRITE_QUAD_NORMAL",
+                SPRITE_QUAD_NORMAL,
+                Capabilities::empty(),
+                normal_entries,
+            ),
+            (
+                "SPRITE_QUAD_NORMAL_MATERIAL",
+                &normal_material,
+                Capabilities::empty(),
+                normal_entries,
             ),
             (
                 "TILE_VERTEX_UNIFORM",

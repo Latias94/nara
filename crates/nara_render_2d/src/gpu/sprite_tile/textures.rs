@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 use crate::material::SamplerDescriptor;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
-use nara_render_core::image::{ImageContentHash, PreparedImageSnapshot};
+use nara_render_core::image::{
+    ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat, PreparedImageSnapshot,
+};
 
 const MAX_CACHED_IMAGES: usize = 1024;
 const RETAIN_BINDING_FRAMES: u64 = 3;
@@ -47,6 +49,47 @@ impl SpriteTextureCache {
         snapshot: &PreparedImageSnapshot,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         ctx.sampled_prepared_image(snapshot.resource())
+    }
+
+    /// Missing or pending normal images use the same device image cache as resident images.
+    pub(super) fn flat_normal(
+        ctx: &mut RenderPassContext<'_>,
+        color_space: ImageColorSpace,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        static LINEAR: OnceLock<ImageAsset> = OnceLock::new();
+        static SRGB: OnceLock<ImageAsset> = OnceLock::new();
+        let asset = match color_space {
+            ImageColorSpace::Linear => &LINEAR,
+            ImageColorSpace::Srgb => &SRGB,
+        }
+        .get_or_init(|| {
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                color_space,
+                vec![128, 128, 255, 255],
+            )
+            .expect("a one-pixel flat normal has a valid image extent and payload")
+        });
+        ctx.sampled_image(asset)
+    }
+
+    pub(super) fn normal_view(
+        ctx: &mut RenderPassContext<'_>,
+        snapshot: Option<&PreparedImageSnapshot>,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        let Some(snapshot) = snapshot else {
+            return Self::flat_normal(ctx, ImageColorSpace::Linear);
+        };
+        match Self::view(ctx, snapshot) {
+            Err(WgpuRenderError::TargetsBusy) => {
+                if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
+                    waker.wake_by_ref();
+                }
+                Self::flat_normal(ctx, snapshot.resource().color_space())
+            }
+            result => result,
+        }
     }
 
     pub(super) fn bind(

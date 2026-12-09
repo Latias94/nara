@@ -1,6 +1,7 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{Asset, AssetError, AssetLoadSet, AssetServer, AssetStates, Assets, Handle};
-use nara_core::AssetId;
+use nara_asset::{
+    Asset, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets, Handle,
+};
 use nara_ecs::{
     Commands, Component, DetectChangesMut, Entity, EntityCommands, EntityWorldMut, Mut, Or, Query,
     Res, ResMut, With, World,
@@ -64,12 +65,13 @@ struct HydratedSprite {
     applied: Sprite,
     created_sprite: bool,
     image_request: Option<AssetRequest<ImageAsset>>,
+    normal_map_request: Option<AssetRequest<ImageAsset>>,
     material_request: Option<AssetRequest<SpriteMaterialBindingAsset>>,
     binding: Option<(Handle<SpriteMaterialBindingAsset>, Material2dBinding)>,
 }
 
 struct AssetRequest<T> {
-    id: AssetId,
+    reference: AssetProductRef,
     handle: Option<Handle<T>>,
     source_generation: u64,
 }
@@ -80,6 +82,7 @@ impl HydratedSprite {
             applied: authored_sprite(source),
             created_sprite: false,
             image_request: None,
+            normal_map_request: None,
             material_request: None,
             binding: None,
         }
@@ -90,6 +93,7 @@ impl HydratedSprite {
         mut sprite: Mut<'_, Sprite>,
         source: &SpriteSource,
         image: Option<Handle<ImageAsset>>,
+        normal_map: Option<Handle<ImageAsset>>,
     ) {
         let authored = authored_sprite(source);
         merge_source_field(
@@ -118,6 +122,20 @@ impl HydratedSprite {
                 .map_unchanged(|sprite| &mut sprite.scale_mode),
             &mut self.applied.scale_mode,
             authored.scale_mode,
+        );
+        merge_source_field(
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.normal_map),
+            &mut self.applied.normal_map,
+            normal_map,
+        );
+        merge_source_field(
+            sprite
+                .reborrow()
+                .map_unchanged(|sprite| &mut sprite.normal_scale),
+            &mut self.applied.normal_scale,
+            authored.normal_scale,
         );
         let mut material = sprite.map_unchanged(|sprite| &mut sprite.material);
         merge_source_field(
@@ -194,6 +212,7 @@ fn authored_sprite(source: &SpriteSource) -> Sprite {
         .with_flip(source.flip_x, source.flip_y)
         .with_scale_mode(scale_mode)
         .with_alpha_mode(alpha_mode)
+        .with_normal_scale(source.normal_scale)
 }
 
 type SourceSprites<'w, 's> = Query<
@@ -227,10 +246,17 @@ fn hydrate_sprite_sources(
                 if let Some(mut sprite) = sprite {
                     if tracked.created_sprite && !overridden_binding && *sprite == tracked.applied {
                         remove_if_unchanged(&mut commands, tracked.applied.clone());
-                    } else if sprite.material.image.is_some()
-                        && sprite.material.image == tracked.applied.material.image
-                    {
-                        sprite.material.image = None;
+                    } else {
+                        if sprite.material.image.is_some()
+                            && sprite.material.image == tracked.applied.material.image
+                        {
+                            sprite.material.image = None;
+                        }
+                        if sprite.normal_map.is_some()
+                            && sprite.normal_map == tracked.applied.normal_map
+                        {
+                            sprite.normal_map = None;
+                        }
                     }
                 }
                 commands.try_remove::<HydratedSprite>();
@@ -245,8 +271,18 @@ fn hydrate_sprite_sources(
         };
         let image = ready_asset(
             &mut hydrated.image_request,
-            source.image,
+            source.image.map(AssetProductRef::primary),
             hydrated.applied.material.image,
+            &mut server,
+            &states,
+            &images,
+            &mut commands,
+        )
+        .map(|(handle, _)| handle);
+        let normal_map = ready_asset(
+            &mut hydrated.normal_map_request,
+            source.normal_map,
+            hydrated.applied.normal_map,
             &mut server,
             &states,
             &images,
@@ -255,7 +291,7 @@ fn hydrate_sprite_sources(
         .map(|(handle, _)| handle);
         let material = ready_asset(
             &mut hydrated.material_request,
-            source.material,
+            source.material.map(AssetProductRef::primary),
             hydrated.binding.as_ref().map(|(handle, _)| *handle),
             &mut server,
             &states,
@@ -264,11 +300,12 @@ fn hydrate_sprite_sources(
         );
 
         if let Some(sprite) = sprite {
-            hydrated.apply_sprite(sprite, source, image);
+            hydrated.apply_sprite(sprite, source, image, normal_map);
         } else {
             hydrated.created_sprite = true;
             hydrated.applied = authored_sprite(source);
             hydrated.applied.material.image = image;
+            hydrated.applied.normal_map = normal_map;
             commands.try_insert_if_new((hydrated.applied.clone(), Transform2d::default()));
         }
         hydrated.apply_binding(binding, material, &mut commands);
@@ -280,19 +317,21 @@ fn hydrate_sprite_sources(
 
 fn ready_asset<'a, T: Asset>(
     request: &mut Option<AssetRequest<T>>,
-    id: Option<AssetId>,
+    reference: Option<AssetProductRef>,
     previous: Option<Handle<T>>,
     server: &mut AssetServer,
     states: &AssetStates,
     assets: &'a Assets<T>,
     commands: &mut EntityCommands<'_>,
 ) -> Option<(Handle<T>, &'a T)> {
-    let Some(id) = id else {
+    let Some(reference) = reference else {
         *request = None;
         return None;
     };
     let source_generation = server.runtime_source_generation();
-    let mut cached = request.as_mut().filter(|request| request.id == id);
+    let mut cached = request
+        .as_mut()
+        .filter(|request| request.reference == reference);
     if let Some(cached) = &mut cached
         && let Some(handle) = cached.handle
         && let Some(asset) = assets.get(handle)
@@ -307,7 +346,7 @@ fn ready_asset<'a, T: Asset>(
                 .is_some_and(|handle| states.missing_asset_load_version(handle.id()).is_some())
     }) {
         // A published value may have been removed directly from the typed store.
-        let handle = match server.load_id(id) {
+        let handle = match server.load_product(reference) {
             Ok(handle) => Some(handle),
             Err(AssetError::MissingRuntimeSource) => None,
             Err(error) => {
@@ -315,7 +354,7 @@ fn ready_asset<'a, T: Asset>(
                 commands.commands().queue_handled(
                     move |_: &mut World| -> Result<(), BevyError> {
                         Err(BevyError::warning(format!(
-                            "sprite source on {entity} could not request asset '{id}': {error}"
+                            "sprite source on {entity} could not request asset '{reference}': {error}"
                         )))
                     },
                     warn,
@@ -324,7 +363,7 @@ fn ready_asset<'a, T: Asset>(
             }
         };
         *request = Some(AssetRequest {
-            id,
+            reference,
             handle,
             source_generation,
         });
@@ -358,11 +397,11 @@ mod tests {
     };
 
     use nara_asset::{
-        AssetAppExt, AssetEvents, AssetLoadError, AssetPlugin, AssetProductRef, ImportedProductId,
-        NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
+        AssetAppExt, AssetEvents, AssetLoadError, AssetPlugin, ImportedProductId, NpakEntryKind,
+        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
         source::{MemoryAssetSource, asset_id_path},
     };
-    use nara_core::Vec4;
+    use nara_core::{AssetId, Vec4};
     use nara_ecs::bevy_ecs::entity_disabling::Disabled;
 
     use super::*;

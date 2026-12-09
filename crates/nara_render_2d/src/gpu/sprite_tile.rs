@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-use super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid, ShadowViews};
+use super::lighting::{LightingLayers, PreparedLighting, SOURCE_FORMAT, ShadowGrid, ShadowViews};
 use geometry::{BatchGeometry, FrameGeometry, TileBuffers};
 use meshes::{Indices, MeshBuffers2d, MeshQueue, QueuedMesh};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
@@ -95,6 +95,7 @@ impl SpriteTilePass {
             view.draws.clear();
             view.view_binding = None;
             view.immediates = None;
+            view.lighting = None;
         }
     }
 
@@ -117,7 +118,7 @@ impl SpriteTilePass {
         for &index in candidates {
             let batch = &self.sprites.as_slice()[index];
             if let Some(material) = &batch.material_extension {
-                let draw = native.pipeline_key(batch, target);
+                let draw = native.pipeline_key(batch, target, lighting.normal_mapped(batch));
                 native.pipelines.stage_custom(
                     device,
                     &native.textures.layout,
@@ -161,7 +162,7 @@ impl SpriteTilePass {
                             batch,
                         ))
                     });
-            FrameGeometry::collect(views, batches)?
+            FrameGeometry::collect(views, batches, &self.view_lighting)?
         } else {
             selected = native.select_batches(
                 ctx,
@@ -176,7 +177,7 @@ impl SpriteTilePass {
                 }
                 (selected.view_index, selected.position, batch)
             });
-            FrameGeometry::collect(views, batches)?
+            FrameGeometry::collect(views, batches, &self.view_lighting)?
         };
 
         let uniform_bytes = pack_uniforms(
@@ -201,6 +202,15 @@ impl SpriteTilePass {
                     "nara_sprite_instances",
                     wgpu::BufferUsages::VERTEX,
                     bytemuck::cast_slice(&geometry.dynamic),
+                )
+            })
+            .transpose()?;
+        let normals = (!geometry.normals.is_empty())
+            .then(|| {
+                ctx.upload_buffer(
+                    "nara_normal_sprite_instances",
+                    wgpu::BufferUsages::VERTEX,
+                    bytemuck::cast_slice(&geometry.normals),
                 )
             })
             .transpose()?;
@@ -232,6 +242,7 @@ impl SpriteTilePass {
             // Write directly into the retained draw vector. A sprite-only view has no
             // intermediate draw or merge allocation, even in a frame with meshes elsewhere.
             for draw in geometry.batches {
+                let normal_mapped = lighting.normal_mapped(draw.batch);
                 let buffer: &wgpu::Buffer = if let Some(chunk) = &draw.batch.tile_chunk {
                     let key = (chunk.entity, chunk.change.coord, chunk.geometry.as_ptr());
                     match chunks.entry(key) {
@@ -248,6 +259,8 @@ impl SpriteTilePass {
                 } else {
                     let buffer = if draw.batch.kind == SpriteBatchKind::Trail {
                         &trails
+                    } else if normal_mapped {
+                        &normals
                     } else {
                         &dynamic
                     };
@@ -255,7 +268,7 @@ impl SpriteTilePass {
                         "scene instance buffer is missing",
                     ))?
                 };
-                let key = native.pipeline_key(draw.batch, target);
+                let key = native.pipeline_key(draw.batch, target, normal_mapped);
                 let mut sprite = native.prepare_draw(
                     ctx,
                     &draw,
@@ -399,6 +412,7 @@ impl RenderViewPass for SpriteTilePass {
                     let lighting = &mut self.view_lighting[view];
                     lighting.has_lit |= !batch.unlit;
                     lighting.has_unlit |= batch.unlit;
+                    lighting.has_normal_maps |= batch.normal_candidate();
                     lighting.has_additive |= batch.material.alpha_mode == AlphaMode2d::Additive;
                 }
                 if batch.material_extension.is_some() {
@@ -485,30 +499,42 @@ impl RenderViewPass for SpriteTilePass {
                 ..PooledTextureDescriptor::target(graph.extent(), SOURCE_FORMAT)
             };
             let layer = graph.transient("2d.light_layer", descriptor);
-            graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &[layer]);
-            let mut reads = vec![layer];
-            if lighting.is_mixed() {
-                let unlit = graph.transient("2d.unlit_layer", descriptor);
-                graph.add_pass(PassId("nara.2d.unlit"), UNLIT_LAYER, &[], &[unlit]);
-                reads.push(unlit);
-            }
-            if load {
-                reads.push(base_color);
-            }
-            let mut writes = vec![color];
+            let mut shadows = Vec::new();
             if lighting.shadow_grid(view).is_some()
                 && let Some(extent) = self.shadow_extent
             {
                 let names = ["2d.shadow_distance", "2d.shadow_seed_a", "2d.shadow_seed_b"];
                 for (name, descriptor) in names.into_iter().zip(ShadowGrid::descriptors(extent)) {
                     let (resource, first) = graph.shared_transient(name, descriptor)?;
-                    writes.push(if first {
+                    shadows.push(if first {
                         resource
                     } else {
                         graph.next_version(resource)
                     });
                 }
             }
+            let mut sprite_writes = vec![layer];
+            let mut writes = vec![color];
+            // With normal maps the first sprite step builds the lighting field, and the
+            // pre-lit color replay and final composite both consume the same distance texture.
+            let shadow_read = if lighting.has_normal_maps {
+                sprite_writes.extend_from_slice(&shadows);
+                &shadows[..shadows.len().min(1)]
+            } else {
+                writes.extend_from_slice(&shadows);
+                &[]
+            };
+            graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &sprite_writes);
+            let mut reads = vec![layer];
+            if lighting.is_mixed() {
+                let unlit = graph.transient("2d.unlit_layer", descriptor);
+                graph.add_pass(PassId("nara.2d.unlit"), UNLIT_LAYER, shadow_read, &[unlit]);
+                reads.push(unlit);
+            }
+            if load {
+                reads.push(base_color);
+            }
+            reads.extend_from_slice(shadow_read);
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
         } else {
             let prior = load.then_some(base_color);
@@ -584,28 +610,22 @@ impl RenderViewPass for SpriteTilePass {
                 .is_mixed()
                 .then(|| pass.read(1).map(|read| read.target))
                 .transpose()?;
-            let shadow = if lighting.shadow_grid(view).is_some() {
-                Some(ShadowViews {
-                    distance: pass.write(1)?.target.view.clone(),
-                    seeds: [
-                        pass.write(2)?.target.view.clone(),
-                        pass.write(3)?.target.view.clone(),
-                    ],
-                })
-            } else {
-                None
+            let mut layers = LightingLayers {
+                lit: pass.read(0)?.target,
+                unlit,
+                separate_alpha: lighting.has_additive,
+                shadow: None,
             };
-            return self.lighting.execute_layers(
-                ctx,
-                view,
-                LightingLayers {
-                    lit: pass.read(0)?.target,
-                    unlit,
-                    separate_alpha: lighting.has_additive,
-                    shadow,
-                },
-                snapshot,
-            );
+            if lighting.has_normal_maps {
+                let prepared = self.prepared[index].lighting.as_ref().ok_or(
+                    WgpuRenderError::InvalidTarget("2D normal lighting was not prepared"),
+                )?;
+                return self
+                    .lighting
+                    .composite_prepared(ctx, view, &layers, prepared);
+            }
+            layers.shadow = shadow_views(lighting, view, pass)?;
+            return self.lighting.execute_layers(ctx, view, layers, snapshot);
         }
         let unlit_layer = match step {
             SPRITES => None,
@@ -633,6 +653,42 @@ impl RenderViewPass for SpriteTilePass {
             // and assemble each draw's bindings before opening the first sprite render pass.
             self.prepare_draws(ctx)?;
             self.prepared_ready = true;
+        }
+        if step == SPRITE_LAYER && self.view_lighting[index].has_normal_maps {
+            let lighting = &self.view_lighting[index];
+            let snapshot = lighting
+                .snapshot
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "2D normal lighting was not captured",
+                ))?;
+            let prepared = self.lighting.prepare_view(
+                ctx,
+                view,
+                snapshot,
+                shadow_views(lighting, view, pass)?,
+            )?;
+            let view_draws = &mut self.prepared[index];
+            if let Some(layout) = self
+                .native
+                .get_mut()
+                .as_ref()
+                .and_then(|native| native.pipelines.normal_layout.as_ref())
+            {
+                let flat = SpriteTextureCache::flat_normal(
+                    ctx,
+                    nara_render_core::image::ImageColorSpace::Linear,
+                )?;
+                for draw in &mut view_draws.draws {
+                    if let Some(map) = &draw.normal_map {
+                        draw.normal_binding = Some(
+                            self.lighting
+                                .bind_normal(ctx, &prepared, layout, map, &flat)?,
+                        );
+                    }
+                }
+            }
+            view_draws.lighting = Some(prepared);
         }
         let view_draws = self
             .prepared
@@ -776,12 +832,17 @@ struct ViewLighting {
     has_lit: bool,
     has_unlit: bool,
     has_additive: bool,
+    has_normal_maps: bool,
     snapshot: Option<LightingSnapshot2d>,
 }
 
 impl ViewLighting {
     fn is_mixed(&self) -> bool {
-        self.snapshot.is_some() && (self.has_unlit || self.has_additive)
+        self.snapshot.is_some() && (self.has_unlit || self.has_additive || self.has_normal_maps)
+    }
+
+    fn normal_mapped(&self, batch: &SpriteBatch) -> bool {
+        self.snapshot.is_some() && batch.normal_candidate()
     }
 
     fn shadow_grid(&self, view: &ExtractedView) -> Option<ShadowGrid> {
@@ -798,6 +859,32 @@ impl ViewLighting {
             self.is_mixed(),
             self.snapshot.is_some() && self.has_additive,
         )
+    }
+}
+
+fn shadow_views(
+    lighting: &ViewLighting,
+    view: &ExtractedView,
+    pass: GraphPass<'_>,
+) -> Result<Option<ShadowViews>, WgpuRenderError> {
+    if lighting.shadow_grid(view).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ShadowViews {
+        distance: pass.write(1)?.target.view.clone(),
+        seeds: [
+            pass.write(2)?.target.view.clone(),
+            pass.write(3)?.target.view.clone(),
+        ],
+    }))
+}
+
+impl SpriteBatch {
+    fn normal_candidate(&self) -> bool {
+        !self.unlit
+            && self.kind == SpriteBatchKind::Sprite
+            && self.tile_chunk.is_none()
+            && self.normal_map.is_some()
     }
 }
 
@@ -843,6 +930,7 @@ struct PreparedView {
     draws: Vec<Draw>,
     view_binding: Option<wgpu::BindGroup>,
     immediates: Option<WgpuTileView>,
+    lighting: Option<PreparedLighting>,
 }
 
 struct NativeScene {
@@ -1013,13 +1101,16 @@ impl NativeScene {
         &self,
         batch: &SpriteBatch,
         target: (wgpu::TextureFormat, bool, bool),
+        normal_mapped: bool,
     ) -> DrawPipelineKey {
-        DrawPipelineKey::new(
+        let mut key = DrawPipelineKey::new(
             target,
             batch.material.alpha_mode,
             self.tile_projection.for_batch(batch),
-            batch.unlit,
-        )
+            batch.unlit || normal_mapped,
+        );
+        key.normal_mapped = normal_mapped;
+        key
     }
 
     fn prepare_draw(
@@ -1067,17 +1158,25 @@ impl NativeScene {
             (pipelines, texture, None)
         };
         let DrawPipelines { color, coverage } = pipelines;
+        let normal_map = key
+            .normal_mapped
+            .then(|| SpriteTextureCache::normal_view(ctx, batch.normal_map.as_ref()))
+            .transpose()?;
         Ok(Draw {
             source: DrawSource::Sprite(geometry.position),
             pipeline: color,
             coverage_pipeline: coverage,
-            unlit: batch.unlit,
+            // Normal-mapped color is already lit. Replay its coverage in the ordinary lit
+            // layer, just like unlit color, to preserve order under alpha and additive blends.
+            unlit: batch.unlit || key.normal_mapped,
             projection: key.projection,
             buffer: buffer.clone(),
             instances: geometry.instances.clone(),
             indexed: None,
             texture,
             material,
+            normal_map,
+            normal_binding: None,
             view_binding: None,
             immediates: None,
         })
@@ -1197,6 +1296,8 @@ struct Draw {
     indexed: Option<Indices>,
     texture: wgpu::BindGroup,
     material: Option<wgpu::BindGroup>,
+    normal_map: Option<wgpu::TextureView>,
+    normal_binding: Option<wgpu::BindGroup>,
     view_binding: Option<wgpu::BindGroup>,
     immediates: Option<WgpuTileView>,
 }
@@ -1285,6 +1386,11 @@ fn draw_run(
             .unwrap_or(&draw.pipeline);
         if pipeline != Some(selected) {
             pass.set_pipeline(selected);
+            // A change in lower slots can invalidate Vulkan's higher descriptor sets even
+            // when the next draw uses the same normal group. Force WGPU to bind it again.
+            if draw.normal_binding.is_some() {
+                pass.set_bind_group(3, None, &[]);
+            }
             pipeline = Some(selected);
             immediates = None;
         }
@@ -1308,6 +1414,9 @@ fn draw_run(
                 .or(prepared.view_binding.as_ref())
         {
             pass.set_bind_group(2, view, &[]);
+        }
+        if let Some(normal) = &draw.normal_binding {
+            pass.set_bind_group(3, normal, &[]);
         }
         pass.set_vertex_buffer(0, draw.buffer.slice(..));
         if let Some(indexed) = &draw.indexed {

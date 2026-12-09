@@ -31,6 +31,8 @@ const DECLARATION: PluginDeclaration =
 /// `AssetPlugin` first to load these assets synchronously during app setup.
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
+/// `Spatial3dPlugin` propagates poses for 3D audio. Reverb zones use named sends configured on
+/// the mixer, and [`crate::AudioDopplerSettings`] controls Doppler for opted-in emitters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioPlugin {
     device: bool,

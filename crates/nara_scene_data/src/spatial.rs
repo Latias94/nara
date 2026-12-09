@@ -7,7 +7,9 @@ mod plugin;
 mod propagation;
 mod transform3d;
 
-pub use audio3d::{AudioListener3d, SpatialAudio3d};
+pub use audio3d::{
+    AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
+};
 pub use bevy_ecs::hierarchy::{ChildOf, Children};
 pub use frustum::{Frustum, ViewVisibility};
 pub use morph_weights3d::MorphWeights3d;

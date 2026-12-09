@@ -811,6 +811,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
             SpatialAudio3d {
                 min_distance: 1.0,
                 max_distance: 10.0,
+                ..SpatialAudio3d::default()
             },
             Transform3d::from_translation(Vec3::new(2.0, 0.0, 20.0)),
         ))
@@ -944,8 +945,8 @@ fn emitter_cone_uses_propagated_forward_and_smoothly_transitions_to_outer_gain()
         Transform3d::default(),
         ChildOf(parent),
         SpatialAudio3d {
-            min_distance: 1.0,
             max_distance: 20.0,
+            ..SpatialAudio3d::default()
         },
         AudioCone3d {
             inner_angle: FRAC_PI_3,

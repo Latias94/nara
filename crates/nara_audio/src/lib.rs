@@ -48,7 +48,9 @@ pub use mixer::{
     AudioOutput, AudioSendId, BusDucking, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, ReverbSendConfig,
     SendPoolConfig,
 };
-pub use nara_scene::spatial::{AudioListener3d, SpatialAudio3d};
+pub use nara_scene::spatial::{
+    AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
+};
 pub use one_shot::{AudioClipBank, OneShot, OneShotOptions};
 pub use player::{
     AudioFinished, AudioPlayback, AudioPlayer, PlaybackState, setup_audio, update_audio_players,

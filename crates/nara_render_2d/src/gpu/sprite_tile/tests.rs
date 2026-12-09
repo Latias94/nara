@@ -52,6 +52,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
             .iter()
             .enumerate()
             .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
+        &[],
     )
     .unwrap();
     let first = &geometry.views[0].batches;
@@ -75,14 +76,19 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     assert!(matches!(
         FrameGeometry::collect(
             &views,
-            [(foreign_chunk.view_index, DrawPosition(0, 0), &foreign_chunk)]
+            [(foreign_chunk.view_index, DrawPosition(0, 0), &foreign_chunk)],
+            &[],
         ),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
     let mut overrun = batches[3].clone();
     overrun.instances.push(world_quads[0]);
     assert!(matches!(
-        FrameGeometry::collect(&views, [(overrun.view_index, DrawPosition(0, 0), &overrun)]),
+        FrameGeometry::collect(
+            &views,
+            [(overrun.view_index, DrawPosition(0, 0), &overrun)],
+            &[]
+        ),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
 }
@@ -193,6 +199,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
             .iter()
             .enumerate()
             .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
+        &[],
     )
     .unwrap();
     let bytes = pack_uniforms(&mut geometry, &views, None, Projection::TileImmediate, 256).unwrap();
@@ -281,6 +288,7 @@ fn batch(
             alpha_mode: AlphaMode2d::Blend,
         },
         image: None,
+        normal_map: None,
         material_extension: None,
         instances: vec![SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, color)],
         tile_chunk,

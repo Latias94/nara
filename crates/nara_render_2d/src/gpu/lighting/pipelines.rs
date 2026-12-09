@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use crate::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D};
-use nara_render_core::{ViewportRect, gpu::RenderPipelineCache};
+use nara_render_core::{
+    ViewportRect,
+    gpu::{RenderPipelineCache, texture_layout_entry},
+};
 
 use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, tile_grid};
 use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, WgpuRenderError};
@@ -11,6 +14,7 @@ pub(super) struct Pipelines {
     binning: Option<ComputeKernel>,
     shadows: Option<ShadowKernels>,
     composite: CompositePipelines,
+    normal_groups: BindGroups,
 }
 
 impl Pipelines {
@@ -20,6 +24,7 @@ impl Pipelines {
             binning: None,
             shadows: None,
             composite: CompositePipelines::new(device),
+            normal_groups: BindGroups::default(),
         }
     }
 
@@ -34,6 +39,7 @@ impl Pipelines {
         }
         self.composite.rgb_groups.prune(frame);
         self.composite.alpha_groups.prune(frame);
+        self.normal_groups.prune(frame);
     }
 
     pub(super) fn bin(
@@ -174,6 +180,42 @@ impl Pipelines {
         }
         Ok(())
     }
+
+    pub(super) fn bind_normal(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        view: &GpuView,
+        distance: &wgpu::TextureView,
+        normal_map: &wgpu::TextureView,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        Ok(self.normal_groups.get(
+            device,
+            layout,
+            view.last_used,
+            &[
+                view.uniform.binding(1)?,
+                view.lights.binding(3)?,
+                view.tiles.binding(4)?,
+                texture(5, distance),
+                texture(6, normal_map),
+            ],
+        ))
+    }
+}
+
+pub(in crate::gpu) fn normal_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let stage = wgpu::ShaderStages::FRAGMENT;
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nara_2d_normal_lighting"),
+        entries: &[
+            buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+            storage_layout(3, stage, true),
+            storage_layout(4, stage, true),
+            texture_layout(5, stage),
+            texture_layout_entry(6),
+        ],
+    })
 }
 
 struct ShadowKernels {

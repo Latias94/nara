@@ -5,9 +5,10 @@ use crate::{
     material::AlphaMode2d,
     sprite::{PainterOrder, SpriteMaterial},
 };
+use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
-use nara_render_core::image::PreparedImageSnapshot;
+use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
 use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
 
@@ -121,6 +122,7 @@ fn queue_for_views(
         let Some(material) = resolve_sprite_material(
             extracted,
             sprite.material,
+            sprite.normal_map,
             sprite.material_extension.as_ref(),
             1,
             stats,
@@ -150,6 +152,7 @@ fn queue_for_views(
         let Some(material) = resolve_sprite_material(
             extracted,
             map.material,
+            None,
             map.material_extension.as_ref(),
             valid,
             stats,
@@ -239,6 +242,7 @@ fn queue_item(
         },
         material: material.key,
         image: material.image.cloned(),
+        normal_map: material.normal_map.cloned(),
         material_extension: material.extension.cloned(),
         source_order: sprite.source_order,
         instance,
@@ -395,6 +399,7 @@ pub(super) fn project_sprite(
         sprite.color,
         sprite.texture_region,
     );
+    instance.normal = sprite.normal;
     instance.slice_uv = sprite.slice_uv;
     instance
 }
@@ -432,6 +437,7 @@ fn world_to_clip_instance_with_uv(
         y_axis: mapping.world_vector_to_clip(world_y_axis),
         color,
         uv,
+        normal: SpriteInstance::DEFAULT_NORMAL,
         trail_end: None,
         slice_uv: None,
     }
@@ -509,6 +515,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
             && batch.sort_key == item.sort_key
             && batch.material == item.material
             && batch.image == item.image
+            && batch.normal_map == item.normal_map
             && batch.material_extension == item.material_extension
             && match (&batch.tile_chunk, &item.tile_chunk) {
                 (None, None) => true,
@@ -530,6 +537,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
             sort_key: item.sort_key,
             material: item.material,
             image: item.image.clone(),
+            normal_map: item.normal_map.clone(),
             material_extension: item.material_extension.clone(),
             instances: vec![item.instance],
             tile_chunk: item.tile_chunk.clone(),
@@ -559,12 +567,14 @@ fn saturating_u32(value: usize) -> u32 {
 struct ResolvedMaterial<'a> {
     key: SpriteMaterialKey,
     image: Option<&'a PreparedImageSnapshot>,
+    normal_map: Option<&'a PreparedImageSnapshot>,
     extension: Option<&'a Arc<PreparedMaterial2d>>,
 }
 
 fn resolve_sprite_material<'a>(
     extracted: &'a ExtractedSprites,
     value: SpriteMaterial,
+    normal_map: Option<Handle<ImageAsset>>,
     extension: Option<&'a Arc<PreparedMaterial2d>>,
     draws: usize,
     stats: &mut SpriteRenderStats,
@@ -591,6 +601,7 @@ fn resolve_sprite_material<'a>(
     Some(ResolvedMaterial {
         key,
         image,
+        normal_map: normal_map.and_then(|handle| extracted.image(handle)),
         extension,
     })
 }

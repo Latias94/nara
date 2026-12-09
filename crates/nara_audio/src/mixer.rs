@@ -424,6 +424,7 @@ impl AudioMixer {
         let index = self.buses.len();
         let parent_index = self.buses.get(parent).map(|bus| bus.index);
         let (send_tap, send_routes) = self.sends.bus_routes(index, parent_index).unzip();
+        let voice_sends = send_tap.as_ref().map(SendTap::voice_bus);
         let mut builder = TrackBuilder::new();
         let mut mix = BusMix::new(
             |effect| builder.add_built_effect(effect),
@@ -446,7 +447,7 @@ impl AudioMixer {
             self.clock.clone(),
             parent_gate.as_ref(),
         );
-        let voices = VoiceSlots::new(pause_gate, audible);
+        let voices = VoiceSlots::new(pause_gate, audible, voice_sends);
         self.buses.insert(
             id,
             AudioBus {
@@ -671,6 +672,7 @@ impl AudioMixer {
             priority: Some(settings.priority),
             clock_mode: settings.clock_mode,
             occlusion: settings.clock_mode.map(|_| settings.occlusion),
+            spatial_sends: settings.clock_mode.map(|_| settings.spatial_sends),
         };
         bus.voices
             .play(&mut bus.track, sound, config)
@@ -828,6 +830,7 @@ pub(super) struct VoiceSettings {
     pub(super) priority: u8,
     pub(super) clock_mode: Option<AudioClockMode>,
     pub(super) occlusion: f32,
+    pub(super) spatial_sends: SpatialSendLevels,
     pub(super) start: Duration,
     pub(super) fade_in: Duration,
 }
@@ -842,11 +845,20 @@ impl Default for VoiceSettings {
             priority: 0,
             clock_mode: None,
             occlusion: 0.0,
+            spatial_sends: SpatialSendLevels::default(),
             start: Duration::ZERO,
             fade_in: Duration::ZERO,
         }
     }
 }
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct SpatialSend {
+    pub(super) revision: u64,
+    pub(super) level: f32,
+}
+
+pub(super) type SpatialSendLevels = [SpatialSend; MAX_SEND_TRACKS];
 
 pub(super) fn validate_volume(volume: f32) -> Result<(), AudioError> {
     if (0.0..=2.0).contains(&volume) {
@@ -857,12 +869,15 @@ pub(super) fn validate_volume(volume: f32) -> Result<(), AudioError> {
 }
 
 pub(super) fn validate_pitch(pitch: f32) -> Result<(), AudioError> {
-    if (0.25..=4.0).contains(&pitch) {
+    if (MIN_PITCH..=MAX_PITCH).contains(&pitch) {
         Ok(())
     } else {
         Err(AudioError::InvalidPitch)
     }
 }
+
+pub(super) const MIN_PITCH: f32 = 0.25;
+pub(super) const MAX_PITCH: f32 = 4.0;
 
 pub(super) fn decibels(volume: f32) -> Decibels {
     if volume > 0.0 {

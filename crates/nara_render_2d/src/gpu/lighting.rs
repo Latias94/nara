@@ -11,6 +11,7 @@ use crate::lighting::{
 
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
 use pipelines::Pipelines;
+pub(super) use pipelines::normal_lighting_layout;
 use resources::{GpuView, ViewData};
 pub(super) use resources::{ShadowGrid, ShadowViews};
 
@@ -44,6 +45,12 @@ pub(super) struct LightingLayers<'a> {
     pub unlit: Option<RenderTargetView<'a>>,
     pub separate_alpha: bool,
     pub shadow: Option<ShadowViews>,
+}
+
+pub(super) struct PreparedLighting {
+    key: ViewKey,
+    slot: usize,
+    distance: Option<wgpu::TextureView>,
 }
 
 impl LightPass2d {
@@ -112,32 +119,20 @@ impl LightPass2d {
         mut layers: LightingLayers<'_>,
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
-        let target = context.target;
-        let mut textures = [Some(target.view.texture()), None];
-        for layer in [Some(layers.lit), layers.unlit].into_iter().flatten() {
-            if layer.format != SOURCE_FORMAT
-                || layer.extent != target.extent
-                || layer.view.texture().sample_count() != 1
-                || textures.contains(&Some(layer.view.texture()))
-            {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "2D lighting requires distinct single-sampled HDR layers at the scene extent",
-                ));
-            }
-            textures[1] = Some(layer.view.texture());
-        }
+        validate_layers(context.target, view, &layers)?;
+        let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
+        self.composite_prepared(context, view, &layers, &prepared)
+    }
+
+    /// Bins lights and builds the JFA field once, before a view's normal-mapped draws.
+    pub(super) fn prepare_view(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+        shadow_views: Option<ShadowViews>,
+    ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
-        if target.view.texture().sample_count() != 1
-            || rect.extent().is_empty()
-            || u64::from(rect.physical_x) + u64::from(rect.physical_width)
-                > u64::from(target.extent.width)
-            || u64::from(rect.physical_y) + u64::from(rect.physical_height)
-                > u64::from(target.extent.height)
-        {
-            return Err(WgpuRenderError::InvalidTarget(
-                "invalid 2D lighting attachment or viewport",
-            ));
-        }
         let grid = ShadowGrid::for_view(view, lighting);
         let data = ViewData::capture(view, lighting, grid)?;
         if self
@@ -148,7 +143,8 @@ impl LightPass2d {
             self.clear_caches();
         }
         let target_id = context.frame.target().logical_id();
-        let captures = self.views.entry((target_id, view.id)).or_default();
+        let key = (target_id, view.id);
+        let captures = self.views.entry(key).or_default();
         // Queue writes precede every command in the submission. A repeated capture of the
         // same view can reuse a slot with identical data, or a slot from an earlier submission.
         let slot = captures
@@ -159,20 +155,16 @@ impl LightPass2d {
                     .iter()
                     .position(|entry| entry.last_used != self.frame)
             });
-        let capture = if let Some(slot) = slot {
-            &mut captures[slot]
-        } else {
+        let slot = slot.unwrap_or_else(|| {
             captures.push(GpuView::default());
-            captures.last_mut().expect("new lighting slot")
-        };
+            captures.len() - 1
+        });
+        let capture = &mut captures[slot];
         capture.update(context, self.frame, data)?;
         let shadow = grid.map(|grid| {
             (
                 grid,
-                layers
-                    .shadow
-                    .take()
-                    .unwrap_or_else(|| capture.standalone_shadow(context, grid)),
+                shadow_views.unwrap_or_else(|| capture.standalone_shadow(context, grid)),
             )
         });
         let pipelines = self
@@ -182,6 +174,51 @@ impl LightPass2d {
         if let Some((grid, shadow)) = &shadow {
             pipelines.shadow(context, capture, *grid, shadow)?;
         }
+        self.record_budget(view.id, target_id, lighting);
+        Ok(PreparedLighting {
+            key,
+            slot,
+            distance: shadow.map(|(_, shadow)| shadow.distance),
+        })
+    }
+
+    pub(super) fn bind_normal(
+        &mut self,
+        context: &RenderPassContext<'_>,
+        prepared: &PreparedLighting,
+        layout: &wgpu::BindGroupLayout,
+        normal_map: &wgpu::TextureView,
+        flat_normal: &wgpu::TextureView,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let capture = &self.views[&prepared.key][prepared.slot];
+        self.pipelines
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "2D lighting was not prepared",
+            ))?
+            .bind_normal(
+                context.device,
+                layout,
+                capture,
+                prepared.distance.as_ref().unwrap_or(flat_normal),
+                normal_map,
+            )
+    }
+
+    pub(super) fn composite_prepared(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        layers: &LightingLayers<'_>,
+        prepared: &PreparedLighting,
+    ) -> Result<(), WgpuRenderError> {
+        let capture = &self.views[&prepared.key][prepared.slot];
+        let pipelines = self
+            .pipelines
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "2D lighting was not prepared",
+            ))?;
         let load = match view.load {
             ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ViewLoadOp::Load | ViewLoadOp::ClearViewport(_) => wgpu::LoadOp::Load,
@@ -189,13 +226,11 @@ impl LightPass2d {
         pipelines.composite(
             context,
             capture,
-            rect,
+            view.viewport,
             load,
-            &layers,
-            shadow.as_ref().map(|(_, shadow)| &shadow.distance),
-        )?;
-        self.record_budget(view.id, target_id, lighting);
-        Ok(())
+            layers,
+            prepared.distance.as_ref(),
+        )
     }
 
     fn record_budget(
@@ -271,6 +306,39 @@ impl LightPass2d {
                 (lights && !previous.lights) || (occluders && !previous.occluders)
             })
     }
+}
+
+fn validate_layers(
+    target: RenderTargetView<'_>,
+    view: &ExtractedView,
+    layers: &LightingLayers<'_>,
+) -> Result<(), WgpuRenderError> {
+    let mut textures = [Some(target.view.texture()), None];
+    for layer in [Some(layers.lit), layers.unlit].into_iter().flatten() {
+        if layer.format != SOURCE_FORMAT
+            || layer.extent != target.extent
+            || layer.view.texture().sample_count() != 1
+            || textures.contains(&Some(layer.view.texture()))
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "2D lighting requires distinct single-sampled HDR layers at the scene extent",
+            ));
+        }
+        textures[1] = Some(layer.view.texture());
+    }
+    let rect = view.viewport;
+    if target.view.texture().sample_count() != 1
+        || rect.extent().is_empty()
+        || u64::from(rect.physical_x) + u64::from(rect.physical_width)
+            > u64::from(target.extent.width)
+        || u64::from(rect.physical_y) + u64::from(rect.physical_height)
+            > u64::from(target.extent.height)
+    {
+        return Err(WgpuRenderError::InvalidTarget(
+            "invalid 2D lighting attachment or viewport",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

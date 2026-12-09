@@ -20,6 +20,9 @@ symphonia = { version = "0.6", default-features = false, features = ["ogg", "pcm
 symphonia-metadata = { version = "0.6", default-features = false, features = ["flac"] }
 thiserror.workspace = true
 
+[dev-dependencies]
+nara_scene = { workspace = true, features = ["cook"] }
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Extend the common Kira dependency only for native device builds.
 kira = { version = "0.12.6", default-features = false, features = ["cpal"], optional = true }

@@ -29,7 +29,9 @@ use super::{AudioBusId, decibels, tween};
 mod routing;
 
 use routing::{SendInput, SendRouting};
-pub(super) use routing::{SendRouteControls, SendTap};
+pub(super) use routing::{
+    SendRouteControls, SendTap, VoiceSendBus, VoiceSendControl, VoiceSendTap,
+};
 
 /// Hard limit on named reverb sends per mixer.
 pub const MAX_SEND_TRACKS: usize = 8;
@@ -185,7 +187,11 @@ impl SendPool {
                 revision,
             });
         }
-        let routing = (config.capacity != 0).then(|| Arc::new(SendRouting::new()));
+        let routing = (config.capacity != 0).then(|| {
+            Arc::new(SendRouting::new(
+                slots.iter().map(|slot| slot.revision.clone()).collect(),
+            ))
+        });
         Ok(Self {
             slots,
             names: BTreeMap::new(),
@@ -285,11 +291,13 @@ impl SendPool {
     }
 
     pub(super) fn route(&self, id: &AudioSendId) -> Result<(usize, u64), AudioError> {
-        let &index = self
-            .names
-            .get(id)
-            .ok_or_else(|| AudioError::UnknownSend(id.clone()))?;
-        Ok((index, self.slots[index].revision.load(Ordering::Relaxed)))
+        self.route_named(id.as_str())
+            .ok_or_else(|| AudioError::UnknownSend(id.clone()))
+    }
+
+    fn route_named(&self, name: &str) -> Option<(usize, u64)> {
+        let &index = self.names.get(name)?;
+        Some((index, self.slots[index].revision.load(Ordering::Relaxed)))
     }
 
     pub(super) fn reap(&self) {
@@ -332,6 +340,14 @@ fn send_input(routing: &Arc<SendRouting>, slot: usize, revision: u64) -> Option<
 }
 
 impl AudioMixer {
+    pub(crate) fn has_reverb_sends(&self) -> bool {
+        !self.sends.names.is_empty()
+    }
+
+    pub(crate) fn spatial_send_route(&self, name: &str) -> Option<(usize, u64)> {
+        self.sends.route_named(name)
+    }
+
     /// Assigns a reserved send slot to a named wet reverb return. Existing buses can use it
     /// immediately with [`Self::set_bus_send_level`].
     pub fn add_reverb_send(

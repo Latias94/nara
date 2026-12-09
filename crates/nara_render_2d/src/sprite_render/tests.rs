@@ -130,6 +130,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             source_order: 99,
             kind: ExtractedSpriteKind::Sprite,
             material: SpriteMaterial::from_color(Color::WHITE),
+            normal_map: None,
             material_extension: None,
             texture_region: TextureUvRect::FULL,
             world_center: Vec2::new(9.0, 9.0),
@@ -146,6 +147,7 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
             sort_y_from_entity: None,
             pickable: false,
             trail: None,
+            normal: SpriteInstance::DEFAULT_NORMAL,
             slice_uv: None,
         });
     app.world_mut()
@@ -365,6 +367,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             source_order: 0,
             instance: instance(),
             image: None,
+            normal_map: None,
             material_extension: None,
             tile_chunk: None,
             pickable: false,
@@ -384,6 +387,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             source_order: 1,
             instance: instance(),
             image: None,
+            normal_map: None,
             material_extension: None,
             tile_chunk: None,
             pickable: false,
@@ -403,6 +407,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             source_order: 2,
             instance: instance(),
             image: None,
+            normal_map: None,
             material_extension: None,
             tile_chunk: None,
             pickable: false,
@@ -422,6 +427,7 @@ fn sorting_preserves_source_order_for_equal_keys_and_batches_adjacent_items() {
             source_order: 3,
             instance: instance(),
             image: None,
+            normal_map: None,
             material_extension: None,
             tile_chunk: None,
             pickable: false,
@@ -812,6 +818,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                         tile: TileIndex::new(tile),
                     },
                     material,
+                    normal_map: None,
                     material_extension: None,
                     texture_region,
                     world_center: affine.transform_point2(center),
@@ -830,6 +837,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                     ),
                     pickable: false,
                     trail: None,
+                    normal: SpriteInstance::DEFAULT_NORMAL,
                     slice_uv: None,
                 });
             }
@@ -850,6 +858,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         source_order: 99,
         kind: ExtractedSpriteKind::Sprite,
         material: SpriteMaterial::from_color(Color::WHITE),
+        normal_map: None,
         material_extension: None,
         texture_region: TextureUvRect::FULL,
         world_center: Vec2::new(9.0, 9.0),
@@ -866,6 +875,7 @@ fn placeholder_extracted_sprite() -> ExtractedSprite {
         sort_y_from_entity: None,
         pickable: false,
         trail: None,
+        normal: SpriteInstance::DEFAULT_NORMAL,
         slice_uv: None,
     }
 }
@@ -886,6 +896,7 @@ fn queued_item(entity_index: u32) -> QueuedSpriteItem {
         source_order: entity_index as u64,
         instance: instance(),
         image: None,
+        normal_map: None,
         material_extension: None,
         tile_chunk: None,
         pickable: false,
