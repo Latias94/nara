@@ -1,25 +1,51 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use nara_asset::image::{
-    ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat, ImageMip,
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat,
+    ImageMip,
 };
+use nara_core::Color;
 use nara_ecs::World;
 use nara_render_3d::RenderFeature3dPrepare;
+use nara_render_core::gpu::WgpuRenderError;
 use nara_render_data::resolve_image_product;
 
 use super::{TerrainLayer3d, layer_texture_refs};
 use crate::gpu::{sampler_layout, texture_layout};
 
 const MAX_LAYER_EDGE: u32 = 1024;
-const FORMATS: [wgpu::TextureFormat; 3] = [
-    wgpu::TextureFormat::Rgba8UnormSrgb,
-    wgpu::TextureFormat::Rgba8Unorm,
-    wgpu::TextureFormat::Rgba8Unorm,
-];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TextureSlot {
+    Albedo,
+    Normal,
+    RoughnessAo,
+}
+
+impl TextureSlot {
+    const ALL: [Self; 3] = [Self::Albedo, Self::Normal, Self::RoughnessAo];
+
+    fn color_space(self) -> ImageColorSpace {
+        match self {
+            Self::Albedo => ImageColorSpace::Srgb,
+            Self::Normal | Self::RoughnessAo => ImageColorSpace::Linear,
+        }
+    }
+
+    fn neutral_texel(self) -> [u8; 4] {
+        match self {
+            Self::Normal => [128, 128, 255, 255],
+            Self::Albedo | Self::RoughnessAo => [255; 4],
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ArrayKey {
-    format: wgpu::TextureFormat,
+    slot: TextureSlot,
     layers: [Option<ImageContentHash>; 4],
 }
 
@@ -33,23 +59,19 @@ pub(super) struct TerrainTextures([TextureArray; 3]);
 impl TerrainTextures {
     pub(super) fn capture(world: &World, layers: &[TerrainLayer3d; 4]) -> Self {
         let references = layers.each_ref().map(layer_texture_refs);
-        Self(std::array::from_fn(|slot| {
-            let format = FORMATS[slot];
-            let color_space = if format.is_srgb() {
-                ImageColorSpace::Srgb
-            } else {
-                ImageColorSpace::Linear
-            };
+        Self(std::array::from_fn(|index| {
+            let slot = TextureSlot::ALL[index];
             let layers = references.map(|layer| {
-                resolve_image_product(world, layer[slot]?)
+                resolve_image_product(world, layer[index]?)
                     .filter(|image| {
-                        image.format() == ImageFormat::Rgba8 && image.color_space() == color_space
+                        image.format() == ImageFormat::Rgba8
+                            && image.color_space() == slot.color_space()
                     })
                     .cloned()
             });
             TextureArray {
                 key: ArrayKey {
-                    format,
+                    slot,
                     layers: layers
                         .each_ref()
                         .map(|image| image.as_ref().map(ImageAsset::content_hash)),
@@ -58,19 +80,42 @@ impl TerrainTextures {
             }
         }))
     }
-
-    pub(super) fn mask(&self, layer: usize) -> u32 {
-        self.0.iter().enumerate().fold(0, |mask, (slot, array)| {
-            mask | (u32::from(array.key.layers[layer].is_some()) << slot)
-        })
-    }
 }
 
 pub(super) struct TerrainTextureCache {
     pub(super) sampler: wgpu::Sampler,
     fallback: wgpu::TextureView,
-    arrays: HashMap<ArrayKey, wgpu::TextureView>,
+    arrays: HashMap<ArrayKey, CachedArray>,
     active: HashSet<ArrayKey>,
+}
+
+enum CachedArray {
+    Pending(Arc<[ImageAsset]>),
+    Resident(wgpu::TextureView),
+}
+
+impl CachedArray {
+    fn view(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<Option<wgpu::TextureView>, WgpuRenderError> {
+        match self {
+            Self::Resident(view) => Ok(Some(view.clone())),
+            Self::Pending(layers) => match gpu.sampled_image_array(layers) {
+                Ok(view) => {
+                    *self = Self::Resident(view.clone());
+                    Ok(Some(view))
+                }
+                Err(WgpuRenderError::TargetsBusy) => {
+                    if let Some(waker) = gpu.gpu_context().callbacks().redraw_waker() {
+                        waker.wake();
+                    }
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            },
+        }
+    }
 }
 
 impl TerrainTextureCache {
@@ -105,12 +150,25 @@ impl TerrainTextureCache {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let fallback = array_view(&create_array(
-            gpu,
-            ImageExtent::new(1, 1),
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-        ));
+        let fallback = gpu
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_terrain3d_neutral_array"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 4,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
         Self {
             sampler,
             fallback,
@@ -134,141 +192,265 @@ impl TerrainTextureCache {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         textures: Option<&TerrainTextures>,
-    ) -> [wgpu::TextureView; 3] {
+    ) -> Result<([wgpu::TextureView; 3], [u32; 4]), WgpuRenderError> {
+        let mut views = std::array::from_fn(|_| self.fallback.clone());
+        let mut masks = [0; 4];
         let Some(textures) = textures else {
-            return std::array::from_fn(|_| self.fallback.clone());
+            return Ok((views, masks));
         };
-        textures.0.each_ref().map(|array| {
+        let edge_limit = MAX_LAYER_EDGE.min(gpu.device().limits().max_texture_dimension_2d);
+        for (slot, array) in textures.0.iter().enumerate() {
             if array.key.layers.iter().all(Option::is_none) {
-                self.fallback.clone()
-            } else {
-                self.arrays
-                    .entry(array.key)
-                    .or_insert_with(|| array.upload(gpu))
-                    .clone()
+                continue;
             }
-        })
+            let cached = match self.arrays.entry(array.key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let layers = array
+                        .build_layers(edge_limit)
+                        .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+                    entry.insert(CachedArray::Pending(layers))
+                }
+            };
+            // Pending arrays keep their sampling bits clear so the shader uses neutral values.
+            if let Some(view) = cached.view(gpu)? {
+                views[slot] = view;
+                for (mask, layer) in masks.iter_mut().zip(array.key.layers) {
+                    *mask |= u32::from(layer.is_some()) << slot;
+                }
+            }
+        }
+        Ok((views, masks))
     }
 }
 
 impl TextureArray {
-    fn upload(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) -> wgpu::TextureView {
-        let edge_limit = MAX_LAYER_EDGE.min(gpu.device().limits().max_texture_dimension_2d);
+    fn build_layers(&self, edge_limit: u32) -> Result<Arc<[ImageAsset]>, ImageAssetCreateError> {
         let mut extent = ImageExtent::new(1, 1);
-        let mut mips = 1;
         for image in self.layers.iter().flatten() {
             extent.width = extent.width.max(image.extent().width).min(edge_limit);
             extent.height = extent.height.max(image.extent().height).min(edge_limit);
-            mips = mips.max(image.mip_level_count());
         }
-        let texture = create_array(
-            gpu,
-            extent,
-            self.key.format,
-            mips.min(extent.mip_level_count()),
-        );
-        let mut scratch = Vec::new();
-        for (layer, image) in self.layers.iter().enumerate() {
-            // A 2D array has one extent for all slices. The shader supplies constant
-            // neutral values for missing slices without sampling or uploading their texels.
-            if let Some(image) = image {
-                upload_layer(gpu.queue(), &texture, layer as u32, image, &mut scratch);
-            }
+        let mut layers: Vec<ImageAsset> = Vec::with_capacity(self.layers.len());
+        for (index, source) in self.layers.iter().enumerate() {
+            let duplicate = self.key.layers[..index]
+                .iter()
+                .position(|hash| *hash == self.key.layers[index]);
+            let layer = match duplicate {
+                Some(index) => layers[index].clone(),
+                None => build_layer(source.as_ref(), extent, self.key.slot)?,
+            };
+            layers.push(layer);
         }
-        array_view(&texture)
+        Ok(layers.into())
     }
 }
 
-fn create_array(
-    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+fn build_layer(
+    source: Option<&ImageAsset>,
     extent: ImageExtent,
-    format: wgpu::TextureFormat,
-    mip_level_count: u32,
-) -> wgpu::Texture {
-    gpu.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nara_terrain3d_layer_array"),
-        size: wgpu::Extent3d {
-            width: extent.width,
-            height: extent.height,
-            depth_or_array_layers: 4,
-        },
-        mip_level_count,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
+    slot: TextureSlot,
+) -> Result<ImageAsset, ImageAssetCreateError> {
+    let levels = extent.mip_level_count();
+    if let Some(image) = source
+        && image.extent() == extent
+        && image.mip_level_count() == levels
+    {
+        return Ok(image.clone());
+    }
 
-fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
-    texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
-    })
-}
-
-fn upload_layer(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    layer: u32,
-    image: &ImageAsset,
-    scratch: &mut Vec<u8>,
-) {
-    let extent = ImageExtent::new(texture.width(), texture.height());
-    for level in 0..texture.mip_level_count() {
-        let target = ImageExtent::new(
-            (extent.width >> level).max(1),
-            (extent.height >> level).max(1),
-        );
-        let source_extent = image.extent();
-        let ratio = (source_extent.width / target.width).max(source_extent.height / target.height);
-        let source_level = ratio.max(1).ilog2().min(image.mip_level_count() - 1);
-        if let Some(mip) = image.mips().nth(source_level as usize) {
-            let bytes = if mip.extent == target {
-                mip.bytes
+    let mut bytes = Vec::new();
+    let mut previous: Option<(ImageExtent, usize)> = None;
+    for level in 0..levels {
+        let target = extent.mip_extent(level).expect("valid terrain mip level");
+        let offset = bytes.len();
+        bytes.resize(offset + (target.pixel_count() * 4) as usize, 0);
+        let (prior_bytes, output) = bytes.split_at_mut(offset);
+        if let Some(image) = source {
+            // Keep authored mips when their dimensions fit. Avoid discarding detail along a
+            // short axis when another axis needs to shrink.
+            let width = target.width.min(image.extent().width);
+            let height = target.height.min(image.extent().height);
+            let authored = image
+                .mips()
+                .take_while(|mip| mip.extent.width >= width && mip.extent.height >= height)
+                .last()
+                .expect("the base mip meets the minimum extent");
+            if authored.extent == target {
+                output.copy_from_slice(authored.bytes);
             } else {
-                resample_mip(mip, target, scratch);
-                scratch.as_slice()
+                let mip = previous
+                    .filter(|(extent, _)| {
+                        extent.width <= authored.extent.width
+                            && extent.height <= authored.extent.height
+                    })
+                    .map_or(authored, |(extent, start)| ImageMip {
+                        extent,
+                        bytes: &prior_bytes[start..],
+                    });
+                resample_mip(mip, target, slot, output);
+            }
+        } else {
+            for pixel in output.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&slot.neutral_texel());
+            }
+        }
+        previous = Some((target, offset));
+    }
+    ImageAsset::with_mips(
+        extent,
+        ImageFormat::Rgba8,
+        slot.color_space(),
+        levels,
+        bytes,
+    )
+}
+
+// In scaled coordinates, a destination texel spans `source` units and a source texel
+// spans `target` units. This includes fractional edge texels in odd-sized footprints.
+fn box_taps(index: u32, source: u32, target: u32) -> impl Iterator<Item = (u64, u64)> {
+    let (source, target) = (u64::from(source), u64::from(target));
+    let start = u64::from(index) * source;
+    let end = start + source;
+    (start / target..end.div_ceil(target)).map(move |sample| {
+        let sample_start = sample * target;
+        (
+            sample,
+            end.min(sample_start + target) - start.max(sample_start),
+        )
+    })
+}
+
+fn resample_mip(mip: ImageMip<'_>, target: ImageExtent, slot: TextureSlot, bytes: &mut [u8]) {
+    let [width, height] = [mip.extent.width, mip.extent.height];
+    let area = mip.extent.pixel_count() as f64;
+    let decode: [f64; 256] = std::array::from_fn(|code| match slot {
+        TextureSlot::Albedo => f64::from(Color::from_srgb_u8(code as u8, 0, 0, 255).r),
+        TextureSlot::Normal | TextureSlot::RoughnessAo => code as f64 / 255.0,
+    });
+    let (texels, _) = mip.bytes.as_chunks::<4>();
+    for (y, row) in (0..target.height).zip(bytes.chunks_exact_mut(target.width as usize * 4)) {
+        for (x, pixel) in (0..target.width).zip(row.chunks_exact_mut(4)) {
+            let mut sum = [0.0; 4];
+            for (src_y, weight_y) in box_taps(y, height, target.height) {
+                for (src_x, weight_x) in box_taps(x, width, target.width) {
+                    // The validated RGBA8 source proves that every texel index fits usize.
+                    let [r, g, b, a] = texels[(src_y * u64::from(width) + src_x) as usize];
+                    let weight = (weight_x * weight_y) as f64;
+                    sum[0] += decode[usize::from(r)] * weight;
+                    sum[1] += decode[usize::from(g)] * weight;
+                    sum[2] += decode[usize::from(b)] * weight;
+                    sum[3] += f64::from(a) * weight;
+                }
+            }
+            let [r, g, b, a] = sum.map(|channel| channel / area);
+            let rgb = match slot {
+                TextureSlot::Albedo => [r, g, b].map(linear_to_srgb),
+                TextureSlot::Normal => normalize_normal([r, g, b]),
+                TextureSlot::RoughnessAo => [r, g, b],
             };
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(target.width * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: target.width,
-                    height: target.height,
-                    depth_or_array_layers: 1,
-                },
+            let [r, g, b] = rgb.map(|value| (value * 255.0).round() as u8);
+            pixel.copy_from_slice(&[r, g, b, a.round() as u8]);
+        }
+    }
+}
+
+fn linear_to_srgb(value: f64) -> f64 {
+    if value <= 0.0031308 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn normalize_normal(rgb: [f64; 3]) -> [f64; 3] {
+    let normal = rgb.map(|value| value * 2.0 - 1.0);
+    let length = normal.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if length < 2.0 / 255.0 {
+        return [0.5, 0.5, 1.0];
+    }
+    normal.map(|value| value / length * 0.5 + 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkerboard_mips_average_in_linear_light() {
+        const EDGE: usize = 2048;
+        let mut checkerboard = vec![255; EDGE * EDGE * 4];
+        for (index, pixel) in checkerboard.chunks_exact_mut(4).enumerate() {
+            if (index + index / EDGE).is_multiple_of(2) {
+                pixel[..3].fill(0);
+            }
+        }
+        let image = ImageAsset::new(
+            ImageExtent::new(EDGE as u32, EDGE as u32),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            checkerboard,
+        )
+        .unwrap();
+        let extent = ImageExtent::new(MAX_LAYER_EDGE, MAX_LAYER_EDGE);
+        let layer = build_layer(Some(&image), extent, TextureSlot::Albedo).unwrap();
+        assert_eq!(layer.extent(), extent);
+        assert_eq!(layer.mip_level_count(), extent.mip_level_count());
+        for mip in layer.mips() {
+            assert!(
+                mip.bytes
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [188, 188, 188, 255])
             );
         }
     }
-}
 
-fn resample_mip(mip: ImageMip<'_>, target: ImageExtent, bytes: &mut Vec<u8>) {
-    let stride = target.width as usize * 4;
-    bytes.resize(stride * target.height as usize, 0);
-    let source_width = mip.extent.width as usize;
-    let source_x = |x| (2 * x + 1) * source_width / (2 * target.width as usize);
-    for (y, row) in bytes.chunks_exact_mut(stride).enumerate() {
-        let source_y = (2 * y + 1) * mip.extent.height as usize / (2 * target.height as usize);
-        let source_row = source_y * source_width;
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let offset = (source_row + source_x(x)) * 4;
-            pixel.copy_from_slice(&mip.bytes[offset..offset + 4]);
+    #[test]
+    fn box_filter_weights_include_fractional_edges_and_support_wide_coordinates() {
+        let mut pixels = [0; 8];
+        resample_mip(
+            ImageMip {
+                extent: ImageExtent::new(3, 1),
+                bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255],
+            },
+            ImageExtent::new(2, 1),
+            TextureSlot::RoughnessAo,
+            &mut pixels,
+        );
+        assert_eq!(pixels, [0, 0, 0, 0, 170, 170, 170, 170]);
+
+        let source = u32::MAX;
+        let target = source - 1;
+        assert_eq!(
+            box_taps(target - 1, source, target).collect::<Vec<_>>(),
+            [
+                (u64::from(source - 2), 1),
+                (u64::from(source - 1), u64::from(target))
+            ],
+        );
+    }
+
+    #[test]
+    fn normal_mips_renormalize_the_average_and_handle_opposing_texels() {
+        let extent = ImageExtent::new(1, 1);
+        for (source, expected) in [
+            (
+                [255, 128, 128, 255, 128, 128, 255, 255],
+                [218, 128, 218, 255],
+            ),
+            ([255, 128, 128, 255, 0, 127, 127, 255], [128, 128, 255, 255]),
+        ] {
+            let mut pixel = [0; 4];
+            resample_mip(
+                ImageMip {
+                    extent: ImageExtent::new(2, 1),
+                    bytes: &source,
+                },
+                extent,
+                TextureSlot::Normal,
+                &mut pixel,
+            );
+            assert_eq!(pixel, expected);
         }
     }
 }

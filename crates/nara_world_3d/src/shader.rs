@@ -89,7 +89,12 @@ mod tests {
             ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
+            let capabilities = if name == "WATER_3D" {
+                Capabilities::CUBE_ARRAY_TEXTURES
+            } else {
+                Capabilities::empty()
+            };
+            Validator::new(ValidationFlags::all(), capabilities)
                 .validate(&module)
                 .unwrap();
             let actual: HashSet<_> = module

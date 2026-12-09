@@ -202,6 +202,14 @@ mod native {
             true
         }
 
+        fn needs_scene_lighting(&self) -> bool {
+            self.water.needs_scene_lighting()
+        }
+
+        fn needs_shadow_cascades(&self) -> bool {
+            self.water.needs_shadow_cascades()
+        }
+
         fn prepare(
             &mut self,
             view: &RenderFeature3dView<'_>,

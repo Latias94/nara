@@ -5,7 +5,7 @@ use std::{
 
 use bytemuck::Pod;
 use nara_render_3d::RenderFeature3dPrepare;
-use nara_render_core::gpu::WgpuRenderError;
+use nara_render_core::gpu::{GpuEpoch, WgpuRenderError};
 
 use crate::gpu::immutable_buffer;
 
@@ -17,6 +17,7 @@ pub(crate) struct SharedHeightfieldBuffers(Arc<Mutex<HeightfieldBuffers>>);
 
 #[derive(Default)]
 struct HeightfieldBuffers {
+    epoch: Option<GpuEpoch>,
     heights: SampleBuffers<f32>,
     splats: SampleBuffers<[u8; 4]>,
     default_splat: Option<wgpu::Buffer>,
@@ -31,6 +32,13 @@ impl SharedHeightfieldBuffers {
         asset: &Heightfield3dAsset,
     ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
         let mut buffers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = Some(gpu.gpu_context().epoch());
+        if buffers.epoch != epoch {
+            *buffers = HeightfieldBuffers {
+                epoch,
+                ..HeightfieldBuffers::default()
+            };
+        }
         let heights = resident_samples(
             &mut buffers.heights,
             asset.heights(),

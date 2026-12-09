@@ -1,24 +1,25 @@
-use std::sync::Weak;
+use std::{collections::HashMap, sync::Weak};
 
 use crate::shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
-use nara_ecs::World;
+use nara_ecs::{EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dView, WorldWind3dView,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, RenderFeature3d,
+    RenderFeature3dPrepare, RenderFeature3dView, WorldWind3dView,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, ViewMapping,
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewMapping,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
-use nara_render_data::DayNightSample;
+use nara_render_data::{DayNightSample, RenderLayers};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
-    VolumeWind, compute_pipeline, copy_uniform, repeat_linear_sampler, rgb, sampler_entry,
-    sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry, virtual_elapsed,
-    volume_extent, volume_texture,
+    VolumeWind, bounded_celestial_radiance, compute_pipeline, copy_uniform, repeat_linear_sampler,
+    rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
+    uniform_entry, virtual_elapsed, volume_extent, volume_texture,
 };
 
 /// A world-wide cloud layer. The renderer uses the first enabled layer in ECS query order.
@@ -72,9 +73,9 @@ impl CloudUniform {
                 if lighting.sun_radiance.max_element() > 0.0 {
                     // Respect the active light's radiance up to the sky's local illumination.
                     if direction.dot(sky.sun_direction) >= direction.dot(sky.moon_direction) {
-                        sun = sun.min(lighting.sun_radiance);
+                        sun = bounded_celestial_radiance(sun, lighting.sun_radiance);
                     } else {
-                        moon = moon.min(lighting.sun_radiance);
+                        moon = bounded_celestial_radiance(moon, lighting.sun_radiance);
                     }
                 }
                 (sky.sun_direction, sun, sky.moon_direction, moon)
@@ -313,12 +314,82 @@ impl CloudGpu {
     }
 }
 
+type DirectionalQuery = (
+    EntityRef<'static>,
+    &'static DirectionalLight,
+    &'static GlobalTransform3d,
+);
+
+/// Captures the cloud shadow producer before the graph plans its shared texture receivers.
+#[derive(Default)]
+struct CloudShadowLights {
+    query: Option<(WorldId, QueryState<DirectionalQuery>)>,
+    directions: HashMap<RenderViewId, Vec3>,
+}
+
+impl CloudShadowLights {
+    fn capture(&mut self, world: &World, frame: &RenderFramePacket, enabled: bool) {
+        self.directions.clear();
+        if !enabled {
+            return;
+        }
+        match &mut self.query {
+            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
+        }
+        let Some((_, query)) = &self.query else {
+            return;
+        };
+        for view in frame
+            .views()
+            .iter()
+            .filter(|view| view.mapping_3d().is_some())
+        {
+            let mask = world
+                .get::<RenderLayers>(view.camera_entity)
+                .copied()
+                .unwrap_or_default();
+            let direction = query
+                .iter_manual(world)
+                .filter_map(|(entity, light, transform)| {
+                    if entity
+                        .get::<InheritedVisibility>()
+                        .is_some_and(|visibility| !visibility.get())
+                        || !mask
+                            .intersects(entity.get::<RenderLayers>().copied().unwrap_or_default())
+                        || !light.intensity.is_finite()
+                        || light.intensity <= 0.0
+                    {
+                        return None;
+                    }
+                    let radiance = Vec3::new(light.color.r, light.color.g, light.color.b)
+                        .max(Vec3::ZERO)
+                        * light.intensity;
+                    if !radiance.is_finite() || radiance.max_element() <= 0.0 {
+                        return None;
+                    }
+                    let direction = transform
+                        .affine()
+                        .transform_vector3(Vec3::NEG_Z)
+                        .try_normalize()?;
+                    // Match CSM selection. If no light requests CSM, project the dominant light.
+                    Some(((!light.shadows_enabled, entity.id().to_bits()), direction))
+                })
+                .min_by_key(|(key, _)| *key);
+            if let Some((_, direction)) = direction {
+                self.directions.insert(view.id, direction);
+            }
+        }
+    }
+}
+
 /// Raymarches and composites [`VolumetricClouds3d`] after transparent draws.
 #[derive(Default)]
 pub struct VolumetricCloudsFeature3d {
     query: ComponentQuery<VolumetricClouds3d>,
     config: Option<VolumetricClouds3d>,
     atmospheres: VolumeAtmospheres,
+    shadow_lights: CloudShadowLights,
     elapsed: f64,
     gpu: Option<CloudGpu>,
 }
@@ -381,6 +452,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             origin_xz,
             inv_extent: clouds.shadow_extent.recip(),
             strength: clouds.shadow_strength,
+            // CloudShadowProjection and stock PBR lights both encode direction of travel.
+            light_direction: self
+                .shadow_lights
+                .directions
+                .get(&view.id)
+                .copied()
+                .unwrap_or(Vec3::ZERO),
         })
     }
 
@@ -392,8 +470,11 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         if let (Some(clouds), Some((image, residency))) =
             (self.config, gpu.shared_texture(CLOUD_SHADOW_LABEL))
         {
-            // Receivers apply this projection to the view's dominant directional light.
-            let uniform = CloudUniform::new(clouds, self.elapsed, view, None);
+            let mut uniform = CloudUniform::new(clouds, self.elapsed, view, None);
+            if let Some(projection) = view.cloud_shadow {
+                // The raymarch travels from the receiver toward the selected emitter.
+                uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
+            }
             let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
             state.project_shadow(gpu, image, residency, &view.wind, &uniform)?;
         }
@@ -412,6 +493,12 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
         self.atmospheres
             .capture(world, frame, self.config.is_some());
+        self.shadow_lights.capture(
+            world,
+            frame,
+            self.config
+                .is_some_and(|clouds| clouds.shadow_strength > 0.0),
+        );
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frame);
         }

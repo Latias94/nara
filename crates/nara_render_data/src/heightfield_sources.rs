@@ -19,7 +19,7 @@ pub struct TerrainLayer3d {
     pub roughness: f32,
     pub metallic: f32,
     /// Texture or procedural detail repeats per terrain-local unit.
-    #[schema(default = 0.25)]
+    #[schema(default = 1.0)]
     pub uv_scale: f32,
     /// Optional sRGB RGBA8 image. Its RGB multiplies `base_color`.
     #[schema(default)]
@@ -44,7 +44,7 @@ impl Default for TerrainLayer3d {
             base_color: Color::rgb(0.21, 0.33, 0.13),
             roughness: 0.85,
             metallic: 0.0,
-            uv_scale: 0.25,
+            uv_scale: 1.0,
             base_color_texture: None,
             normal_texture: None,
             roughness_ao_texture: None,

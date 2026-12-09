@@ -509,6 +509,8 @@ mod gpu {
         World3dPlugin, WorldInteractor3d, WorldInteractorState3d, install_world_3d_features,
     };
 
+    const SUN_POSITION: Vec3 = Vec3::new(3.0, 9.0, 5.0);
+
     struct Capture {
         gpu: GpuContext,
         renderer: Renderer,
@@ -680,7 +682,7 @@ mod gpu {
                 shadows_enabled: false,
             },
             GlobalTransform3d::from_transform(
-                Transform3d::looking_at(Vec3::new(3.0, 9.0, 5.0), Vec3::ZERO, Vec3::Y).unwrap(),
+                Transform3d::looking_at(SUN_POSITION, Vec3::ZERO, Vec3::Y).unwrap(),
             ),
             RenderLayers::ALL,
         ));
@@ -1193,6 +1195,65 @@ mod gpu {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn viewless_submissions_age_grass_motion_and_slots_once_per_batch() {
+        let mut capture = Capture::new(96, 64);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::splat(8.0), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(field);
+        grass.max_blades = 1024;
+        world.spawn(grass);
+        let camera = world.spawn(Camera3d::default()).id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(0.0, 5.0, 8.0),
+            Vec3::ZERO,
+            orthographic(8.0),
+        );
+        let (initial, _) = capture.draw(&world, &[image], &[view]);
+        assert!(initial[0].iter().copied().any(green));
+        assert_no_gpu_allocations(&capture.draw(&world, &[image], &[view]).1);
+
+        let menu_image = capture.image();
+        let draw_menu = |capture: &mut Capture, submissions| {
+            let views = ExtractedViews::default();
+            let mut builder =
+                RenderFrameBuilder::new(capture.generation, capture.next_frame, &views);
+            capture.next_frame += 1;
+            builder.add_image(image);
+            builder.add_image(menu_image);
+            let menu = builder.build().unwrap();
+            for _ in 0..submissions {
+                let output = capture.renderer.render_frame(&world, &menu, &[]).unwrap();
+                assert_eq!(output.images.len(), 2);
+                drop(capture.read_pixels(&output.images[0].1));
+            }
+        };
+
+        // Resuming 3D can recreate the renderer's instance buffer even with resident foliage.
+        draw_menu(&mut capture, 1);
+        let (_, resumed) = capture.draw(&world, &[image], &[view]);
+        let resume_buffers = resumed.work.created_buffer_calls;
+
+        draw_menu(&mut capture, 59);
+        let (_, retained) = capture.draw(&world, &[image], &[view]);
+        assert_eq!(retained.work.created_buffer_calls, resume_buffers);
+
+        draw_menu(&mut capture, 61);
+        let (restored, recreated) = capture.draw(&world, &[image], &[view]);
+        assert_eq!(restored, initial);
+        assert!(
+            recreated.work.created_buffer_calls >= resume_buffers + 5,
+            "expected to rebuild the interactor buffer, scan scratch, and three slot buffers: {:?}",
+            recreated.work
+        );
+        assert_no_gpu_allocations(&capture.draw(&world, &[image], &[view]).1);
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn procedural_oak_renders_distinct_bark_and_canopy() {
         let tree =
             ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Oak, 42)).unwrap();
@@ -1628,6 +1689,7 @@ mod gpu {
                 origin_xz: Vec2::new(-5.0, -2.5),
                 inv_extent: 0.2,
                 strength: 1.0,
+                light_direction: -SUN_POSITION.normalize(),
             })
         }
 

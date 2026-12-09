@@ -185,6 +185,7 @@ pub(crate) struct ViewUniform {
     caster_direction: [f32; 4],
     caster_radiance: [f32; 4],
     cloud_shadow_bounds: [f32; 4],
+    cloud_shadow_direction: [f32; 4],
 }
 
 #[repr(C)]
@@ -248,6 +249,10 @@ impl ViewUniform {
             cloud_shadow_bounds: view
                 .cloud_shadow
                 .map_or([0.0; 4], CloudShadowProjection::uniform),
+            // PBR light data stores light travel, while WorldView stores directions toward lights.
+            cloud_shadow_direction: view.cloud_shadow.map_or([0.0; 4], |projection| {
+                (-projection.light_direction).extend(0.0).to_array()
+            }),
         }
     }
 }
@@ -424,6 +429,16 @@ impl WorldLighting {
 
 pub(crate) fn rgb(color: Color) -> Vec3 {
     Vec3::new(color.r, color.g, color.b).map(|value| finite(value, 0.0).clamp(0.0, 65_504.0))
+}
+
+/// Bound celestial radiance by the peak of the scene light while preserving its chromaticity.
+pub(crate) fn bounded_celestial_radiance(celestial: Vec3, direct: Vec3) -> Vec3 {
+    let peak = celestial.max_element();
+    if peak > 0.0 {
+        celestial * (direct.max_element().clamp(0.0, peak) / peak)
+    } else {
+        Vec3::ZERO
+    }
 }
 
 pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
@@ -1395,5 +1410,27 @@ impl VolumePass {
             pass.set_bind_group(0, &bindings.composite, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod celestial_radiance_tests {
+    use super::*;
+
+    #[test]
+    fn sunset_hue_survives_a_weaker_white_directional_light() {
+        let sunset = Vec3::new(8.0, 3.0, 1.0);
+        let bounded = bounded_celestial_radiance(sunset, Vec3::splat(2.0));
+        assert_eq!(bounded, Vec3::new(2.0, 0.75, 0.25));
+        assert_eq!(bounded / bounded.x, sunset / sunset.x);
+        assert_eq!(
+            bounded_celestial_radiance(sunset, Vec3::splat(10.0)),
+            sunset
+        );
+        assert_eq!(bounded_celestial_radiance(sunset, Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(
+            bounded_celestial_radiance(Vec3::ZERO, Vec3::ONE),
+            Vec3::ZERO
+        );
     }
 }

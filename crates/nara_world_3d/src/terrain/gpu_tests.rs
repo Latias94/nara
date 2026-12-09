@@ -1,0 +1,203 @@
+use std::{
+    any::Any,
+    sync::{Arc, Mutex},
+};
+
+use nara_asset::model::MeshTopology;
+use nara_core::{Color, Vec2, Vec3};
+use nara_ecs::World;
+use nara_render_3d::{
+    AmbientLight, Camera3d, Gpu3dPass, MaterialLayoutTier, MsaaSamples, Projection3d,
+    PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
+    RenderFeature3dView,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, readback_rgba8},
+    material::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask},
+};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+
+use super::{Heightfield3dAsset, Terrain3d, TerrainFeature3d};
+
+#[derive(Default)]
+struct ObservedTerrain {
+    terrain: TerrainFeature3d,
+    cache_cleared_after_extract: bool,
+}
+
+struct TerrainProbe(Arc<Mutex<ObservedTerrain>>);
+
+impl RenderFeature3d for TerrainProbe {
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.0.lock().unwrap().terrain.is_active_for_view(view)
+    }
+
+    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.0.lock().unwrap().terrain.extract(world, frame);
+    }
+
+    fn prepare(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.lock().unwrap().terrain.prepare(view, gpu)
+    }
+
+    fn record(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.lock().unwrap().terrain.record(view, pass)
+    }
+
+    fn clear_caches(&mut self) {
+        let mut observed = self.0.lock().unwrap();
+        observed.cache_cleared_after_extract = !observed.terrain.textures.is_empty();
+        observed.terrain.clear_caches();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let old_gpu = GpuContext::request(instance.clone(), None).unwrap();
+    let gpu = GpuContext::request(instance, None).unwrap();
+    assert_ne!(old_gpu.epoch(), gpu.epoch());
+
+    let observed = Arc::new(Mutex::new(ObservedTerrain::default()));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        TerrainProbe(Arc::clone(&observed)),
+    );
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH,
+    }])
+    .unwrap();
+    let prewarm = pass
+        .prewarm_pso_manifest(
+            &old_gpu,
+            &manifest,
+            &PsoPrewarmTarget {
+                color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+                sample_counts: vec![MsaaSamples::Off],
+            },
+            |_| None,
+        )
+        .unwrap();
+    assert!(prewarm.compiled > 0);
+    assert_eq!(prewarm.failed, 0);
+    let mut world = World::new();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 4.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let pose = Transform3d::looking_at(Vec3::Y * 10.0, Vec3::ZERO, Vec3::NEG_Z).unwrap();
+    let camera_entity = world
+        .spawn(Camera3d::default().with_projection(projection))
+        .id();
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+    let field = Heightfield3dAsset::flat(17, 17, Vec2::splat(8.0), 0.0).unwrap();
+    let entity = world
+        .spawn((
+            Terrain3d::new(field),
+            Transform3d::IDENTITY,
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: projection
+            .view_mapping(pose.affine().into(), viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let input = RenderInput::capture(&world, frame);
+    let render = |renderer: &mut Renderer, world: &World| {
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
+        renderer.check_errors().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        <[u8; 4]>::try_from(&pixels[center..center + 4]).unwrap()
+    };
+
+    let mut old_renderer = Renderer::new(old_gpu);
+    old_renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, pass)
+        .unwrap();
+    let old_pixel = render(&mut old_renderer, &world);
+    let pass = old_renderer
+        .passes_mut()
+        .remove_view_pass(ViewDimension::ThreeD)
+        .unwrap();
+    let pass = (pass as Box<dyn Any>)
+        .downcast::<Gpu3dPass>()
+        .expect("the registered 3D pass");
+    let mut renderer = Renderer::new(gpu);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, *pass)
+        .unwrap();
+
+    let first_pixel = render(&mut renderer, &world);
+    assert!(first_pixel[1] > 50, "first terrain frame: {first_pixel:?}");
+    assert_eq!(first_pixel, old_pixel);
+    let binding = {
+        let observed = observed.lock().unwrap();
+        assert!(observed.cache_cleared_after_extract);
+        assert_eq!(observed.terrain.draws.len(), 1);
+        assert!(observed.terrain.pipeline.is_some());
+        assert!(observed.terrain.lighting.is_some());
+        observed.terrain.draws[0].bindings.clone()
+    };
+    for _ in 0..2 {
+        assert_eq!(render(&mut renderer, &world), first_pixel);
+        let observed = observed.lock().unwrap();
+        assert!(observed.terrain.draws[0].bindings == binding);
+    }
+
+    world.despawn(entity);
+    assert_eq!(render(&mut renderer, &world), [0, 0, 0, 255]);
+    let terrain = &observed.lock().unwrap().terrain;
+    assert!(terrain.draws.is_empty());
+    assert!(terrain.pending.is_empty());
+    assert!(terrain.pipeline.is_none());
+    assert!(terrain.lighting.is_none());
+    assert!(terrain.gpu.as_ref().unwrap().bindings.is_empty());
+}

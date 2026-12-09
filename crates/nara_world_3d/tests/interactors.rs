@@ -129,10 +129,19 @@ mod native {
     #[test]
     #[ignore = "requires a native WGPU adapter"]
     fn split_views_preserve_active_trampling_and_recovering_footprints_over_the_row_budget() {
+        split_view_trampling(42.0, false);
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn overlapping_split_views_isolate_layered_trampling_under_budget_pressure() {
+        split_view_trampling(0.0, true);
+    }
+
+    fn split_view_trampling(right_x: f32, layered_contacts: bool) {
         const PANEL_WIDTH: u32 = 280;
         const WIDTH: u32 = 2 * PANEL_WIDTH;
         const HEIGHT: u32 = 288;
-        const RIGHT: f32 = 42.0;
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -182,7 +191,7 @@ mod native {
         )
         .unwrap();
         let mut views = ExtractedViews::default();
-        for (panel, x) in [0.0, RIGHT].into_iter().enumerate() {
+        for (panel, x) in [0.0, right_x].into_iter().enumerate() {
             let layers = RenderLayers::layer(panel as u8);
             world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0), layers));
             let pose =
@@ -250,26 +259,45 @@ mod native {
         check_allocations(work);
         let baseline = canopy(&still);
 
-        let world = app.world_mut().unwrap();
         let contact = WorldInteractor3d {
             shape: nara_world_3d::InteractorShape3d::Sphere { radius: 0.6 },
             radius_falloff: 0.6,
             ..Default::default()
         };
-        let right_foot = world
-            .spawn((contact, Transform3d::from_xyz(RIGHT, 1.38, 0.0)))
-            .id();
+        let spawn_contact = |world: &mut World, x, z, layer| {
+            let mut entity = world.spawn((contact, Transform3d::from_xyz(x, 1.38, z)));
+            if layered_contacts {
+                entity.insert(RenderLayers::layer(layer));
+            }
+            entity.id()
+        };
+        let world = app.world_mut().unwrap();
         for i in 0..MAX_WORLD_INTERACTORS {
             let x = (i % 8) as f32 * 0.16 - 0.56;
             let z = (i / 8) as f32 * 0.05 + 0.38;
-            world.spawn((contact, Transform3d::from_xyz(x, 1.38, z)));
+            spawn_contact(world, x, z, 0);
         }
+        step(&mut app, 1);
+        let (left_only, work) = draw(app.world());
+        check_allocations(work);
+        let panels_match = |a: &[u8], b: &[u8], panel: usize| {
+            let start = panel * PANEL_WIDTH as usize * 4;
+            let end = start + PANEL_WIDTH as usize * 4;
+            a.chunks_exact(WIDTH as usize * 4)
+                .zip(b.chunks_exact(WIDTH as usize * 4))
+                .all(|(a, b)| a[start..end] == b[start..end])
+        };
+        assert!(panels_match(&still, &left_only, 1));
+
+        // The left contacts are nearer than this contact even in the overlapping-world case.
+        let right_foot = spawn_contact(app.world_mut().unwrap(), right_x, 0.0, 1);
         step(&mut app, 1);
         let state = app.world().resource::<WorldInteractorState3d>();
         assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS + 1);
         assert!(state.samples().any(|(entity, _)| entity == right_foot));
         let (active, work) = draw(app.world());
         check_allocations(work);
+        assert!(panels_match(&left_only, &active, 0));
         let pressed = canopy(&active);
         for panel in 0..2 {
             assert!(

@@ -1,8 +1,16 @@
 import package::core::math::{PI, unit};
+import package::pbr::bindings::{Light, LocalShadowTile, SPOT, ViewData};
 import package::pbr::brdf::{direct_brdf, fresnel};
+import package::pbr::cluster_grid::cluster_cell;
+import package::pbr::fragment::toward_light_relative;
+import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
+import package::pbr::reflections::{ProbeData, ReflectionProbeData, box_project};
+import package::pbr::shadows::point_shadow_face;
+import package::pbr::view_lighting::{
+    comparison_footprint_bias, receiver_plane_slope, shadow_rotation, shadow_sample_offset,
+};
 import package::world3d::lighting::{
-    WorldView, sky_radiance, to_eye, unshadowed_sun, world_cloud_visibility, world_fog,
-    world_visibility,
+    WorldView, sky_radiance, to_eye, world_cloud_visibility, world_fog, world_visibility,
 };
 
 struct Water {
@@ -27,7 +35,7 @@ struct Water {
     clipmap: vec4f, // Local camera XZ, smallest grid step and outer radius.
     foam_region: vec4f,
     control: vec4u, // FFT mode, foam layer, interactor count and clipmap ring count.
-    ssr_strength: vec4f,
+    reflection: vec4f, // SSR strength and producer linear exposure.
 }
 
 @group(0) @binding(0) var<uniform> surface: Water;
@@ -40,57 +48,134 @@ struct Water {
 @group(0) @binding(7) var ocean_sampler: sampler;
 @group(0) @binding(8) var foam_history: texture_2d_array<f32>;
 @group(0) @binding(9) var<storage, read> interactors: array<WakeInteractor>;
-@group(0) @binding(10) var<uniform> local_lights: LocalLights;
 
-struct LocalLight {
-    position_range: vec4f,
-    direction_outer: vec4f, // Negative outer cosine marks a point light.
-    radiance_inner: vec4f,
-}
-
-struct LocalLights {
-    count: vec4u,
-    lights: array<LocalLight, 64>,
-}
-
-struct LocalWaterLighting {
-    specular: vec3f,
-    diffuse: vec3f,
-}
-
-fn local_water_lighting(world: vec3f, n: vec3f, v: vec3f, f0: vec3f) -> LocalWaterLighting {
-    var specular = vec3f(0.0);
-    var diffuse = vec3f(0.0);
-    for (var i = 0u; i < local_lights.count.x; i += 1u) {
-        let light = local_lights.lights[i];
-        let delta = light.position_range.xyz - world;
-        let distance = length(delta);
-        if distance <= 0.0001 || distance >= light.position_range.w || dot(n, delta) <= 0.0 {
-            continue;
-        }
-        let l = delta / distance;
-        // Use the same smooth range window and spotlight cone as the opaque PBR pass.
-        let q = distance / light.position_range.w;
-        let window = 1.0 - q * q * q * q;
-        var attenuation = window * window / max(distance * distance, 0.01);
-        let outer = light.direction_outer.w;
-        if outer >= 0.0 {
-            let cone = clamp((dot(-l, light.direction_outer.xyz) - outer) /
-                max(light.radiance_inner.w - outer, 0.00001), 0.0, 1.0);
-            attenuation *= cone * cone;
-        }
-        let incoming = light.radiance_inner.rgb * attenuation;
-        specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incoming;
-        diffuse += incoming * (max(dot(n, l), 0.0) / PI);
-    }
-    return LocalWaterLighting(specular, diffuse);
-}
+// The stock lean PBR view layout is bound at group 2 for water.
+@group(2) @binding(0) var<uniform> pbr_view: ViewData;
+@group(2) @binding(1) var<storage, read> lights: array<Light>;
+@group(2) @binding(5) var shadow_sampler: sampler_comparison;
+@group(2) @binding(7) var local_atlas: texture_depth_2d;
+@group(2) @binding(8) var<storage, read> tiles: array<LocalShadowTile>;
+@group(2) @binding(9) var<uniform> irradiance: array<vec4f, IRRADIANCE_TERMS>;
+@group(2) @binding(10) var specular_cube: texture_cube_array<f32>;
+@group(2) @binding(12) var ibl_sampler: sampler;
+@group(2) @binding(13) var<storage, read> cluster_words: array<u32>;
+@group(2) @binding(16) var<storage, read> probes: ProbeData;
 
 struct WaterVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) xz: vec2f,
     @location(2) crest_height: f32,
+}
+
+fn water_local_visibility(light: Light, relative: vec3f, geometric: vec3f, toward_light: vec3f,
+        rotation: f32, dx: vec3f, dy: vec3f) -> f32 {
+    var index = light.shadow_base - 1u;
+    if light.kind != SPOT {
+        index += point_shadow_face(relative - light.position_range.xyz);
+    }
+    if index >= arrayLength(&tiles) {
+        return 1.0;
+    }
+    let tile = tiles[index];
+    if tile.atlas_rect.z == 0u {
+        return 1.0;
+    }
+    let matrix = tile.world_to_clip;
+    let receiver = matrix * vec4f(relative, 1.0);
+    if receiver.w <= 0.0 {
+        return 1.0;
+    }
+    let clip_x = vec3f(matrix[0].x, matrix[1].x, matrix[2].x);
+    let size = vec2f(tile.atlas_rect.zw);
+    let world_texel = (receiver.w / size.x) * (2.0 / length(clip_x));
+    let no_l = clamp(dot(geometric, toward_light), -1.0, 1.0);
+    let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
+    var offset_normal = geometric;
+    if light.kind == SPOT {
+        let axis = light.direction_outer.xyz;
+        offset_normal -= axis * dot(offset_normal, axis);
+    }
+    let settings = light.shadow_filter.xyz;
+    let clip = receiver + matrix * vec4f(offset_normal * (0.3 * settings.y * world_texel * grazing), 0.0);
+    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2f(clip.w)) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let sample_center = (ndc.xy * vec2f(0.5, -0.5) + 0.5) * size;
+    let clip_z = vec3f(matrix[0].z, matrix[1].z, matrix[2].z);
+    let depth_per_texel = (ndc.z + length(clip_z)) * (world_texel / clip.w);
+    let slope = receiver_plane_slope(matrix, clip.w, ndc, size, dx, dy, min(4.0 * depth_per_texel, 0.25));
+    let bias = settings.x * (ndc.z * 0.0001 + 0.0000001) + comparison_footprint_bias(slope);
+    let origin = vec2f(tile.atlas_rect.xy);
+    let atlas_size = vec2f(textureDimensions(local_atlas));
+    var visibility = 0.0;
+    for (var tap = 0u; tap < 9u; tap += 1u) {
+        let offset = shadow_sample_offset(tap, 9u, rotation, settings.z);
+        let texel = clamp(sample_center + offset, vec2f(0.55), size - 0.55);
+        let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
+        visibility += textureSampleCompareLevel(local_atlas, shadow_sampler, (origin + texel) / atlas_size, depth);
+    }
+    return visibility / 9.0;
+}
+
+struct WaterLighting {
+    specular: vec3f,
+    diffuse: vec3f,
+    subsurface: vec3f,
+}
+
+fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, facing: f32, f0: vec3f) -> WaterLighting {
+    let pixel = input.position.xy;
+    let relative = input.world - pbr_view.camera_world_origin.xyz;
+    let dx = dpdx(relative);
+    let dy = dpdy(relative);
+    let rotation = shadow_rotation(pixel);
+    let caster = world_visibility(surface.view, input.world, up * facing, pixel);
+    let directional_count = pbr_view.counts.w;
+    var range = vec2u(0u);
+    if pbr_view.counts.x > directional_count {
+        let cell = cluster_cell(pixel, input.world, pbr_view.cluster);
+        range = vec2u(cluster_words[cell], cluster_words[cell + 1u]);
+    }
+
+    let crest = smoothstep(0.02, 0.48, input.crest_height) * max(facing, 0.0);
+    var result = WaterLighting(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    let visits = directional_count + (range.y - range.x);
+    for (var visit = 0u; visit < visits; visit += 1u) {
+        let directional = visit < directional_count;
+        var index = visit;
+        if !directional {
+            index = cluster_words[range.x + visit - directional_count];
+        }
+        let light = lights[index];
+        let incident = toward_light_relative(light, relative);
+        let l = incident.xyz;
+        var visibility = incident.w;
+        if directional {
+            if pbr_view.counts.z == index + 1u {
+                visibility = caster;
+            } else {
+                visibility = world_cloud_visibility(surface.view, input.world, l);
+            }
+        } else {
+            if incident.w <= 0.0 || dot(n, l) <= 0.0 {
+                continue;
+            }
+            if light.shadow_base != 0u {
+                visibility *= water_local_visibility(light, relative, up * facing, l, rotation, dx, dy);
+            }
+        }
+        let incoming = light.radiance * visibility;
+        result.specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incoming;
+        result.diffuse += incoming * (max(dot(n, l), 0.0) / PI);
+        if directional {
+            let forward = pow(clamp(dot(v, -l + n * 0.45), 0.0, 1.0), 4.0);
+            result.subsurface += incoming * (forward * smoothstep(0.0, 0.26, dot(l, up)));
+        }
+    }
+    result.subsurface *= surface.subsurface.rgb * (crest / PI);
+    return result;
 }
 
 struct Wave {
@@ -334,7 +419,7 @@ fn ssr_probe(clip: vec4f) -> SsrProbe {
 fn screen_reflection(world: vec3f, ray: vec3f, up: vec3f, n: vec3f) -> vec4f {
     let grazing = smoothstep(0.025, 0.22, dot(ray, up));
     let smoothness = 1.0 - smoothstep(0.18, 0.58, surface.optical.z);
-    let confidence = surface.ssr_strength.x * grazing * smoothness;
+    let confidence = surface.reflection.x * grazing * smoothness;
     if confidence <= 0.0 {
         return vec4f(0.0);
     }
@@ -393,13 +478,85 @@ fn screen_reflection(world: vec3f, ray: vec3f, up: vec3f, n: vec3f) -> vec4f {
     return vec4f(0.0);
 }
 
-fn water_diffuse(n: vec3f, sun: vec3f, caster: vec3f) -> vec3f {
-    // Match terrain indirect sky scaling so shallow water and foam stay physically
-    // consistent with adjacent beaches under sky-dominated dusk and night lighting.
-    let sky = sky_radiance(surface.view, n) * 0.35;
-    let direct = sun * max(dot(n, surface.view.sun_direction.xyz), 0.0)
-        + caster * max(dot(n, surface.view.caster_direction.xyz), 0.0);
-    return surface.view.ambient.rgb + sky + direct / PI;
+fn has_baked_environment() -> bool {
+    // Equirectangular images, HDR maps, and the atmospheric sky all use the baked cube.
+    return pbr_view.counts.y == 1u || pbr_view.counts.y == 3u;
+}
+
+fn environment_direction(direction: vec3f) -> vec3f {
+    let s = pbr_view.environment.y;
+    let c = pbr_view.environment.z;
+    return vec3f(c * direction.x - s * direction.z, direction.y, s * direction.x + c * direction.z);
+}
+
+fn water_diffuse(n: vec3f) -> vec3f {
+    // Baked irradiance is already cosine-convolved and divided by PI.
+    if has_baked_environment() {
+        let basis = irradiance_basis(environment_direction(n));
+        var diffuse = vec3f(0.0);
+        for (var i = 0u; i < IRRADIANCE_TERMS; i += 1u) {
+            diffuse += irradiance[i].rgb * basis[i];
+        }
+        return pbr_view.ambient.rgb + max(diffuse, vec3f(0.0)) * pbr_view.environment.x;
+    }
+    // The procedural sky has no baked cube. Convolve its sky and ground hemispheres
+    // analytically and use the same sky contribution as terrain.
+    var sky = sky_radiance(surface.view, n);
+    if pbr_view.counts.y == 2u {
+        let odd = (pbr_view.sky_zenith.rgb - pbr_view.sky_ground.rgb) * 0.5;
+        let even = (pbr_view.sky_zenith.rgb + pbr_view.sky_ground.rgb) * 0.5 - pbr_view.sky_color.rgb;
+        let p2 = 0.5 * (3.0 * n.y * n.y - 1.0);
+        sky = max(pbr_view.sky_color.rgb + odd * ((2.0 / 3.0) * n.y) + even * (0.5 + 0.15625 * p2),
+            vec3f(0.0)) * pbr_view.environment.x;
+    }
+    return pbr_view.ambient.rgb + sky * 0.35;
+}
+
+fn sample_environment(direction: vec3f, roughness: f32, layer: u32) -> vec3f {
+    let mip = roughness * f32(textureNumLevels(specular_cube) - 1u);
+    return textureSampleLevel(specular_cube, ibl_sampler, direction, i32(layer), mip).rgb;
+}
+
+fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, world: vec3f) -> vec3f {
+    var fallback = sky_radiance(surface.view, ray);
+    if has_baked_environment() {
+        let layer = probes.header.camera_slots[pbr_view.reflection_view.x];
+        fallback = sample_environment(environment_direction(ray), roughness, layer) * pbr_view.environment.x;
+    } else if pbr_view.counts.y == 2u {
+        fallback *= pbr_view.environment.x;
+    }
+    if probes.header.reflection_count == 0u {
+        return fallback;
+    }
+    let start = pbr_view.reflection_view.y;
+    let cell = start + cluster_cell(pixel, world, pbr_view.cluster);
+    let first = start + cluster_words[cell];
+    let end = start + cluster_words[cell + 1u];
+    var remaining = 1.0;
+    var radiance = vec3f(0.0);
+    for (var i = first; i < end && remaining > 0.0; i += 1u) {
+        let base = cluster_words[i] * 5u;
+        let probe = ReflectionProbeData(
+            mat3x3f(bitcast<vec3f>(probes.words[base].xyz),
+                bitcast<vec3f>(probes.words[base + 1u].xyz), bitcast<vec3f>(probes.words[base + 2u].xyz)),
+            bitcast<vec4f>(probes.words[base + 3u]), probes.words[base + 4u],
+        );
+        let origin_offset = world - probe.center_blend.xyz;
+        let local = probe.world_to_box * origin_offset;
+        let edge = 1.0 - max(abs(local.x), max(abs(local.y), abs(local.z)));
+        if edge <= 0.0 {
+            continue;
+        }
+        var weight = 1.0;
+        if probe.center_blend.w > 0.0 {
+            weight = smoothstep(0.0, probe.center_blend.w, edge);
+        }
+        let projected = box_project(probe, local, origin_offset, ray);
+        let contribution = min(weight, remaining);
+        radiance += contribution * sample_environment(projected, roughness, probe.array_layer.x);
+        remaining -= contribution;
+    }
+    return radiance + remaining * fallback;
 }
 
 // Use the same bounded texels for color interpolation and foreground depth tests. Even
@@ -432,11 +589,16 @@ fn scene_sample(uv: vec2f, world: vec3f, n: vec3f) -> vec4f {
     return vec4f(rgb, 1.0);
 }
 
-fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec3f {
+fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel: vec2f) -> vec3f {
     let sun = surface.view.sun_direction.xyz;
     let elevation = max(dot(up, sun), 0.0);
     let light_ray = refract(-sun, up, 0.75);
     let surface_point = bottom - light_ray * (column / max(-dot(light_ray, up), 0.25));
+    var visibility = world_cloud_visibility(surface.view, surface_point, sun);
+    // The dominant sun is the first directional light. CSM uses a one-based caster index.
+    if pbr_view.counts.z == 1u {
+        visibility = world_visibility(surface.view, surface_point, up, pixel);
+    }
     let local = transpose(surface.normal_from_local) * (surface_point - surface.world_from_local[3].xyz);
     let p = local.xz * 4.0 + normal.xz * (1.5 + column);
     let t = surface.phase.x;
@@ -448,7 +610,7 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32) -> vec
     let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
     let focus = ridge * ridge * (0.6 + 0.4 * clamp(normal.w, 0.0, 1.0));
     return surface.view.sun_radiance.rgb * vec3f(0.56, 0.95, 0.87) *
-        (surface.wave.z * elevation * shallows * focus);
+        (surface.wave.z * elevation * shallows * focus * visibility);
 }
 
 fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f {
@@ -513,27 +675,26 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let base = (surface.world_from_local * vec4f(input.xz.x, 0.0, input.xz.y, 1.0)).xyz;
     let wake = water_wake(base, up);
     n = unit(mix(n - wake.gradient, up, horizon), up) * facing;
-    let sun = surface.view.sun_direction.xyz;
-    let cloud = world_cloud_visibility(surface.view, input.world);
-    let sunlight = unshadowed_sun(surface.view) * cloud;
-    let caster_light = surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, n, pixel);
-    let irradiance = water_diffuse(n, sunlight, caster_light);
     let f0 = vec3f(surface.optical.y);
-    let local = local_water_lighting(input.world, n, v, f0);
-    let shallow_radiance = surface.shallow.rgb * irradiance;
-    let deep_radiance = surface.deep.rgb * irradiance;
-    let foam_radiance = surface.foam.rgb * (irradiance + local.diffuse);
+    let direct = water_direct_lighting(input, n, v, up, facing, f0);
+    let diffuse = water_diffuse(n) + direct.diffuse;
+    let shallow_radiance = surface.shallow.rgb * diffuse;
+    let deep_radiance = surface.deep.rgb * diffuse;
+    let foam_radiance = surface.foam.rgb * diffuse;
     var column = 1000.0;
     var path = 1000.0;
+    var bottom = input.world;
     var caustics = vec3f(0.0);
     if behind_water {
-        let behind = unproject(vec2f(texel) + 0.5, depth);
-        let water_to_bottom = behind - input.world;
+        bottom = unproject(vec2f(texel) + 0.5, depth);
+        let water_to_bottom = bottom - input.world;
         column = max(dot(water_to_bottom, -up * facing), 0.0);
         path = max(dot(water_to_bottom, -v), 0.0);
-        if surface.control.x != 0u && facing > 0.0 && surface.wave.z > 0.0 {
-            caustics = shallow_caustics(behind, up, ocean_surface, column);
-        }
+    }
+    // Evaluate shadow receiver derivatives before masking by the fragment's depth or facing.
+    if surface.control.x != 0u && surface.wave.z > 0.0 && pbr_view.counts.w != 0u {
+        let caustic_column = select(0.0, column, behind_water && facing > 0.0);
+        caustics = shallow_caustics(bottom, up, ocean_surface, caustic_column, pixel);
     }
 
     let nv = unit(surface.world_normal_to_view * n, vec3f(0.0, 1.0, 0.0));
@@ -555,7 +716,7 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let depth_tint = mix(shallow_radiance, deep_radiance, 1.0 - exp(-column));
     let transmitted = refracted * extinction + depth_tint * (vec3f(1.0) - extinction);
     let reflected_ray = reflect(-v, n);
-    var reflection = sky_radiance(surface.view, reflected_ray);
+    var reflection = water_reflection(reflected_ray, surface.optical.z, pixel, input.world);
     if surface.optical.w != 0.0 {
         var base_uv = view_uv(pixel);
         if surface.optical.w < 0.0 {
@@ -563,33 +724,20 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         }
         let reflection_uv = clamp(base_uv + offset * 0.25, vec2f(0.0), vec2f(1.0));
         let planar = textureSampleLevel(planar_reflection, reflection_sampler, reflection_uv, 0.0);
-        reflection = planar.rgb + reflection * (1.0 - planar.a);
+        reflection = planar.rgb / surface.reflection.y + reflection * (1.0 - planar.a);
     }
     let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
-    if facing > 0.0 && surface.ssr_strength.x > 0.0 {
+    if facing > 0.0 && surface.reflection.x > 0.0 {
         let ssr = screen_reflection(input.world, reflected_ray, up, n);
         reflection = mix(reflection, ssr.rgb, ssr.a);
     }
-    let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, sun)
-        * sunlight
-        + direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.caster_direction.xyz) * caster_light;
-    let crest = smoothstep(0.02, 0.48, input.crest_height);
-    let sun_subsurface = pow(clamp(dot(v, -sun + n * 0.45), 0.0, 1.0), 4.0)
-        * smoothstep(0.0, 0.26, dot(sun, up))
-        * sunlight;
-    let caster_dir = surface.view.caster_direction.xyz;
-    let caster_subsurface = pow(clamp(dot(v, -caster_dir + n * 0.45), 0.0, 1.0), 4.0)
-        * smoothstep(0.0, 0.26, dot(caster_dir, up))
-        * caster_light;
-    let subsurface = surface.subsurface.rgb * ((sun_subsurface + caster_subsurface) / PI)
-        * (crest * max(facing, 0.0));
-    var color = mix(transmitted, reflection, reflectance) + highlight + local.specular + subsurface;
+    var color = mix(transmitted, reflection, reflectance) + direct.specular + direct.subsurface;
     let column_width = fwidth(column);
     if surface.foam.w > 0.0 && behind_water && facing > 0.0 {
         let shore = shoreline(input.xz, column, footprint, column_width);
         color = mix(color + shallow_radiance * (0.13 * shore.y), foam_radiance, shore.x);
     }
-    color += caustics * extinction * (vec3f(1.0) - reflectance) * cloud;
+    color += caustics * extinction * (vec3f(1.0) - reflectance);
     if facing > 0.0 {
         let history_uv = (input.xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
