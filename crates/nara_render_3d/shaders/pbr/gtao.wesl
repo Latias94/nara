@@ -1,5 +1,6 @@
 import package::core::math::{PI, unit};
 import package::post::fullscreen::fullscreen_position;
+import package::post::normal_msaa::closest_reflectance;
 
 const SLICE_COUNT: u32 = 4u;
 const STEP_COUNT: u32 = 6u;
@@ -95,12 +96,10 @@ fn view_direction(center: vec3f) -> vec3f {
     return orthographic;
 }
 
-@fragment
-fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(fragment.xy);
+fn reconstruct_normal(pixel: vec2i) -> vec3f {
     let depth = depth_at(pixel);
     if depth == 0.0 {
-        return vec4f(0.0);
+        return vec3f(0.0);
     }
     let homogeneous = homogeneous_position(pixel, depth);
     let center = homogeneous.xyz / homogeneous.w;
@@ -111,8 +110,20 @@ fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
         normal = -normal;
     }
 
-    let view_normal = unit(gtao_view.world_to_view_normal * normal, vec3f(0.0));
-    return vec4f(view_normal, select(1.0, 0.0, all(view_normal == vec3f(0.0))));
+    return unit(gtao_view.world_to_view_normal * normal, vec3f(0.0));
+}
+
+@fragment
+fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
+    let normal = reconstruct_normal(vec2i(fragment.xy));
+    return vec4f(normal, select(1.0, 0.0, all(normal == vec3f(0.0))));
+}
+
+@fragment
+fn fs_view_normal_msaa(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(fragment.xy);
+    let normal = reconstruct_normal(pixel);
+    return vec4f(normal, select(closest_reflectance(pixel), 0.0, all(normal == vec3f(0.0))));
 }
 
 fn horizon_sample(

@@ -1,4 +1,4 @@
-use nara_core::{Mat4, Vec3, Vec4};
+use nara_core::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::{Extent2d, ViewportRect};
 
@@ -8,6 +8,11 @@ pub struct View3dMetadata {
     /// World-to-clip projection in WGPU's reverse-Z convention.
     pub view_proj: Mat4,
     pub inv_view_proj: Mat4,
+    /// Jittered view-space projection. Its Z rows encode the near and far planes,
+    /// including orthographic and infinite-far perspective projections.
+    pub projection: Mat4,
+    /// Current raster jitter from the unjittered projection, in physical pixels (+Y down).
+    pub jitter_pixels: Vec2,
     /// World-space camera origin, or the near-plane center when the camera origin is unavailable.
     pub camera_position: Vec3,
     /// Physical viewport within the scene attachments.

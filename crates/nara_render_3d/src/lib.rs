@@ -15,6 +15,7 @@ mod lod;
 pub mod material;
 mod model_scene;
 mod motion;
+mod post_process;
 mod reflection_probe;
 mod render_feature;
 mod shadow;
@@ -59,6 +60,10 @@ pub use nara_render_data::{
     SpringArmSweep3d,
 };
 pub use nara_scene::components::MeshColliderMode;
+pub use post_process::{
+    DepthOfFieldPass, DepthOfFieldSettings, MotionBlurPass, MotionBlurSettings, SsrPass,
+    SsrSettings, TaaPass, TaaSettings, register_camera_post_process,
+};
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     CLOUD_SHADOW_LABEL, CloudShadowProjection, Render3dShared, RenderFeature3d,
@@ -127,13 +132,17 @@ impl Plugin for Render3dPlugin {
         let world = app.world_mut()?;
         let jitters = world.resource::<ViewJitters3d>().clone();
         world.init_non_send::<RenderPassRegistry>();
-        world
-            .non_send_mut::<RenderPassRegistry>()
+        let mut registry = world.non_send_mut::<RenderPassRegistry>();
+        registry
             .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::with_view_jitters(jitters))
             .map_err(|error| PluginError::SetupFailed {
                 plugin: RENDER_3D_PLUGIN_ID,
                 message: error.to_string(),
             })?;
+        register_camera_post_process(&mut registry).map_err(|error| PluginError::SetupFailed {
+            plugin: RENDER_3D_PLUGIN_ID,
+            message: error.to_string(),
+        })?;
         Ok(())
     }
 

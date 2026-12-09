@@ -396,12 +396,12 @@ struct CachedGroup {
 }
 
 #[derive(Default)]
-struct MotionBindings {
+pub(super) struct MotionBindings {
     entries: HashMap<GroupKey, CachedGroup>,
 }
 
 impl MotionBindings {
-    fn group(
+    pub(super) fn group(
         &mut self,
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
@@ -446,8 +446,10 @@ impl MotionBindings {
                 layout,
                 entries,
             });
-        if entries.len() == 4 {
+        if label == "nara_3d_motion_geometry" {
             context.record_geometry_bind_group_creation();
+        } else {
+            context.record_post_process_bind_group_creation();
         }
         if residency
             .iter()
@@ -465,11 +467,8 @@ impl MotionBindings {
         }
         group
     }
-}
-
-impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.groups.entries.retain(|_, cached| {
+        self.entries.retain(|_, cached| {
             frame.saturating_sub(cached.used) <= 3
                 && cached
                     .residency
@@ -477,6 +476,12 @@ impl MotionPipelines {
                     .flatten()
                     .all(|token| token.strong_count() != 0)
         });
+    }
+}
+
+impl MotionPipelines {
+    pub(super) fn prune(&mut self, frame: u64) {
+        self.groups.prune(frame);
     }
 
     fn fullscreen(

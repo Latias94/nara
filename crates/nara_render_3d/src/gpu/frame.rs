@@ -113,6 +113,7 @@ impl InstanceBuffer {
 pub(super) struct GeometryBindings {
     draws: Option<wgpu::Buffer>,
     entries: Vec<GeometryBinding>,
+    frame: u64,
 }
 
 struct GeometryBinding {
@@ -121,12 +122,20 @@ struct GeometryBinding {
     wind_residency: Weak<()>,
     ranges: [Binding; 4],
     group: wgpu::BindGroup,
+    used: u64,
 }
 
 impl GeometryBindings {
-    pub(super) fn prune(&mut self) {
+    pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.frame = frame;
+        self.prune();
+    }
+
+    fn prune(&mut self) {
         self.entries.retain(|entry| {
-            entry.residency.strong_count() != 0 && entry.wind_residency.strong_count() != 0
+            self.frame.saturating_sub(entry.used) <= 3
+                && entry.residency.strong_count() != 0
+                && entry.wind_residency.strong_count() != 0
         });
     }
 
@@ -145,16 +154,14 @@ impl GeometryBindings {
         } else {
             self.prune();
         }
-        let slot = self
-            .entries
-            .iter()
-            .position(|entry| entry.buffer == *buffer);
-        if let Some(slot) = slot {
-            let entry = &self.entries[slot];
-            if entry.ranges == ranges && entry.wind_residency.ptr_eq(&wind.noise_residency) {
-                return entry.group.clone();
-            }
-            self.entries.swap_remove(slot);
+        // A pooled buffer can alternate between render targets with different layouts.
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.buffer == *buffer
+                && entry.ranges == ranges
+                && entry.wind_residency.ptr_eq(&wind.noise_residency)
+        }) {
+            entry.used = self.frame;
+            return entry.group.clone();
         }
         let [joints, instances, surfaces, morph] = ranges;
         let wind_sampler = context.image_sampler(SamplerDescriptor {
@@ -194,6 +201,7 @@ impl GeometryBindings {
                 wind_residency: wind.noise_residency.clone(),
                 ranges,
                 group: group.clone(),
+                used: self.frame,
             });
         }
         group
@@ -202,6 +210,7 @@ impl GeometryBindings {
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
+    pub(super) residency: Weak<()>,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) geometry: wgpu::BindGroup,
@@ -487,7 +496,7 @@ impl FrameData {
             context,
             &pipelines.geometry_layout,
             draws,
-            (&buffer, residency),
+            (&buffer, residency.clone()),
             [joints, instances, surfaces, morph],
             &wind,
         );
@@ -515,6 +524,7 @@ impl FrameData {
         }
         Ok(Self {
             buffer,
+            residency,
             views,
             shadow_views,
             geometry,

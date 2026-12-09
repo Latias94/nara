@@ -1,6 +1,8 @@
 //! Post-processing, HDR compositing, and stock effects.
 
 mod bloom;
+#[cfg(feature = "scene-3d")]
+mod camera;
 mod custom;
 mod effects;
 mod effects_2d;
@@ -23,6 +25,11 @@ use bloom::BloomPipelines;
 use effects_2d::{nonnegative, unit};
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 
+#[cfg(feature = "scene-3d")]
+pub use camera::{
+    DepthOfFieldPass, DepthOfFieldSettings, MotionBlurPass, MotionBlurSettings, SsrPass,
+    SsrSettings, TaaPass, TaaSettings,
+};
 pub use custom::CustomPostProcess;
 pub use effects::{ColorGrading, Fxaa, LutDomain, SelectionOutline, Vignette};
 pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
