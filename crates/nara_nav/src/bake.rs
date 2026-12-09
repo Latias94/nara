@@ -14,10 +14,16 @@ pub use two_d::{
 };
 
 use glam::Vec3A;
-use nara_asset::model::{MeshAsset, MeshTopology};
+use nara_asset::{
+    Heightfield3dAsset,
+    model::{MeshAsset, MeshTopology},
+};
 use nara_core::{Affine3A, EntityUuid, UVec3, Vec3};
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d, RigidBody3d};
-use nara_scene::authoring::{SceneComponentError, SceneDocumentError};
+use nara_scene::{
+    authoring::{SceneComponentError, SceneDocumentError},
+    spatial::Transform3d,
+};
 use rerecast::{
     Aabb3d, AreaType, Config, ConfigBuilder, ConvexVolume, HeightfieldBuilder, PolygonNavmesh,
     TriMesh,
@@ -144,6 +150,37 @@ pub enum NavBakeError {
 }
 
 impl NavBakeGeometry {
+    /// Appends a centered terrain grid through its world transform, using the same cell
+    /// diagonal as heightfield sampling and physics. Reflected transforms preserve winding.
+    pub fn extend_heightfield(
+        &mut self,
+        field: &Heightfield3dAsset,
+        transform: Transform3d,
+    ) -> Result<(), NavBakeError> {
+        if !transform.rotation.is_finite() {
+            return Err(NavBakeError::InvalidGeometry);
+        }
+        let rows = field.rows();
+        let columns = field.columns();
+        let triangles = 2 * (rows - 1) * (columns - 1);
+        if self.vertices.len().saturating_add(field.heights().len()) > MAX_SOURCE_ROWS
+            || self.indices.len().saturating_add(triangles) > MAX_SOURCE_ROWS
+        {
+            return Err(NavBakeError::TooLarge);
+        }
+        let vertices: Vec<_> = field.vertices().collect();
+        let columns = columns as u32;
+        let triangles = (0..rows as u32 - 1).flat_map(|row| {
+            (0..columns - 1).flat_map(move |column| {
+                let a = row * columns + column;
+                let b = a + 1;
+                let c = a + columns;
+                [[a, c, b], [b, c, c + 1]]
+            })
+        });
+        self.append(&vertices, triangles, transform.affine())
+    }
+
     /// Appends the vertices and triangle list of a static render mesh, applying its world affine.
     pub fn extend_mesh(
         &mut self,
@@ -334,6 +371,17 @@ impl NavBakeGeometry {
             .into_polygon_mesh(config.max_vertices_per_polygon)
             .map_err(recast("polygons"))
     }
+}
+
+/// Bakes a standalone heightfield into an NNAV-ready walkable surface.
+pub fn bake_nav_mesh_from_heightfield(
+    field: &Heightfield3dAsset,
+    transform: Transform3d,
+    settings: NavBakeSettings,
+) -> Result<NavMeshAsset, NavBakeError> {
+    let mut geometry = NavBakeGeometry::default();
+    geometry.extend_heightfield(field, transform)?;
+    geometry.bake(settings)
 }
 
 fn bake_faces(

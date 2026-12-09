@@ -53,6 +53,8 @@ pub enum NpakEntryKind {
     Mesh2d,
     /// A cooked NAMX audio mix graph and its snapshots.
     AudioMix,
+    /// A cooked NTER terrain heightfield.
+    Heightfield,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -119,6 +121,7 @@ impl NpakEntryKind {
             Self::Timeline => 25,
             Self::Mesh2d => 26,
             Self::AudioMix => 27,
+            Self::Heightfield => 28,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -163,6 +166,7 @@ impl NpakEntryKind {
             25 => Some(Self::Timeline),
             26 => Some(Self::Mesh2d),
             27 => Some(Self::AudioMix),
+            28 => Some(Self::Heightfield),
             _ => Self::custom_raw(tag),
         }
     }
@@ -196,6 +200,7 @@ impl NpakEntryKind {
             Self::Timeline => "timeline",
             Self::Mesh2d => "mesh2d",
             Self::AudioMix => "audio_mix",
+            Self::Heightfield => "heightfield",
             Self::Custom(_) => return None,
         })
     }
@@ -269,14 +274,15 @@ mod tests {
             Timeline,
             Mesh2d,
             AudioMix,
+            Heightfield,
         ];
-        for (tag, kind) in (1..=27).zip(builtin) {
+        for (tag, kind) in (1..=28).zip(builtin) {
             assert_eq!(kind.to_wire(), tag);
             assert_eq!(kind.checked_to_wire(), Some(tag));
             assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
         }
-        for tag in [0, 28, 100, CUSTOM_TAG_BIT - 1] {
+        for tag in [0, 29, 100, CUSTOM_TAG_BIT - 1] {
             assert_eq!(NpakEntryKind::from_wire(tag), None);
             assert_eq!(NpakEntryKind::custom_raw(tag), None);
         }
@@ -286,6 +292,7 @@ mod tests {
             (Timeline, "timeline"),
             (Mesh2d, "mesh2d"),
             (AudioMix, "audio_mix"),
+            (Heightfield, "heightfield"),
         ] {
             assert_eq!(kind.builtin_name(), Some(name));
         }

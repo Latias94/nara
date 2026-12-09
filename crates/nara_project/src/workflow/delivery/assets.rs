@@ -560,6 +560,10 @@ impl Cooker {
             NpakEntryKind::NavMesh => {
                 nara_nav::validate_cooked_nav_mesh(&bytes).map_err(|error| asset.error(error))?;
             }
+            NpakEntryKind::Heightfield => {
+                nara_asset::Heightfield3dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
             NpakEntryKind::Mesh => {
                 let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 links.pso.meshes.insert(reference, mesh.topology());

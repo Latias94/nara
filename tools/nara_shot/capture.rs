@@ -68,6 +68,7 @@ use nara::{
         switch_scene_asset_sync_with_options,
     },
     ui::UiPlugin,
+    world3d::World3dPlugin,
 };
 
 const MAX_SCENE_PARTICLES: u64 = 250_000;
@@ -554,6 +555,7 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
             ImagePreparePlugin,
             SpriteRenderPlugin,
             Render3dPlugin,
+            World3dPlugin,
             UiPlugin,
         ))?;
     app.insert_resource(FixedTime::new(fixed_dt)?)?
@@ -614,6 +616,19 @@ fn select_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_app_installs_world_3d_without_plugin_conflicts() {
+        let mut app = preview_app(&[], Duration::from_millis(16)).unwrap();
+        assert!(app.has_plugin(nara::world3d::WORLD_3D_PLUGIN_ID));
+        assert!(
+            app.world()
+                .resource::<nara::asset::AssetServer>()
+                .loader_registry()
+                .contains::<nara::asset::Heightfield3dAsset>()
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
 
     #[test]
     fn scene_budget_counts_all_emitters_and_trails_before_hydration() {

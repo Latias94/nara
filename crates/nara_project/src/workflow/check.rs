@@ -111,6 +111,11 @@ pub fn check_project_with_options(
         &root,
         &database,
     )?);
+    diagnostics.extend(super::inspect::heightfield::check_sources(
+        project_dir,
+        &root,
+        &database,
+    )?);
     Ok(diagnostics)
 }
 

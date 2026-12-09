@@ -21,6 +21,7 @@ use super::*;
 pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
+    nara_asset::heightfield::register_heightfield_importer(&mut importers)?;
     register(
         &mut importers,
         MATERIAL_IMPORTER,
