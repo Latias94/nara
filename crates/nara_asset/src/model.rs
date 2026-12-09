@@ -27,8 +27,8 @@ pub use cooked::CookedModelAssetError;
 #[cfg(not(target_family = "wasm"))]
 pub use glb_export::write_glb_file;
 pub use glb_export::{
-    GlbExportError, GlbExportMaterial, GlbExportMesh, GlbExportTexture, export_mesh_to_glb,
-    export_scene_to_glb,
+    GlbExportError, GlbExportMaterial, GlbExportMesh, GlbExportSampler, GlbExportTexture,
+    export_mesh_to_glb, export_scene_to_glb,
 };
 pub use material::{
     Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,

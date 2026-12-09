@@ -96,10 +96,17 @@ impl Clone for TemporalSample {
 }
 impl Copy for TemporalSample {}
 
-fn projection_changed(prev: Option<Mat4>, current: Option<Mat4>) -> bool {
-    match (prev, current) {
+fn projection_changed(prev: &ViewTemporalCamera, current: &ViewTemporalCamera) -> bool {
+    match (prev.projection, current.projection) {
         (Some(a), Some(b)) => !a.abs_diff_eq(b, 1e-5),
-        (None, None) => false,
+        (None, None) => {
+            // For manual ViewMapping3d::new callers without an explicit projection matrix,
+            // a changed clip matrix at an unchanged camera pose proves a projection jump (e.g. FOV).
+            let same_pose = prev.position.abs_diff_eq(current.position, 1e-5)
+                && prev.forward.abs_diff_eq(current.forward, 1e-5)
+                && prev.right.abs_diff_eq(current.right, 1e-5);
+            same_pose && !prev.world_to_clip.abs_diff_eq(current.world_to_clip, 1e-4)
+        }
         _ => true,
     }
 }
@@ -109,7 +116,7 @@ impl TemporalSample {
         let history_reset = previous.is_none_or(|prev| {
             prev.camera.extent != self.camera.extent
                 || prev.camera.viewport != self.camera.viewport
-                || projection_changed(prev.camera.projection, self.camera.projection)
+                || projection_changed(&prev.camera, &self.camera)
                 || (self.cut.is_some() && prev.cut != self.cut)
                 || prev.camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
                 || prev.camera.forward.dot(self.camera.forward) < 0.5
@@ -143,8 +150,11 @@ impl TemporalSample {
 
 struct InFlightHistory {
     submission: GpuSubmission,
-    persistent: HashMap<PersistentTextureKey, PersistentTextures>,
-    temporal: HashMap<RenderViewId, TemporalState>,
+    persistent_keys: Vec<PersistentTextureKey>,
+    temporal_views: Vec<RenderViewId>,
+    // Keep texture leases alive until the GPU submission finishes so pool eviction cannot
+    // reclaim textures still referenced by in-flight queue commands.
+    _retained: Vec<Arc<TextureLease>>,
 }
 
 /// GPU resources reused by all passes on a renderer.
@@ -263,20 +273,33 @@ impl GpuFrameResources {
     }
 
     fn settle_in_flight_history(&mut self) {
+        let mut invalidated_persistent = Vec::new();
+        let mut invalidated_temporal = Vec::new();
         while let Some(front) = self.in_flight_history.front() {
             match front.submission.status() {
                 GpuWorkStatus::Pending => break,
                 GpuWorkStatus::Complete => {
-                    let entry = self
+                    let _ = self.in_flight_history.pop_front();
+                }
+                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
+                    let failed = self
                         .in_flight_history
                         .pop_front()
                         .expect("front entry exists");
-                    self.commit_history_maps(entry.persistent, entry.temporal);
-                }
-                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
-                    let _ = self.in_flight_history.pop_front();
+                    invalidated_persistent.extend(failed.persistent_keys);
+                    invalidated_temporal.extend(failed.temporal_views);
                 }
             }
+        }
+        for key in invalidated_persistent {
+            if let Some(entry) = self.persistent.remove(&key) {
+                for lease in entry.textures {
+                    lease.discard();
+                }
+            }
+        }
+        for view in invalidated_temporal {
+            self.temporal.remove(&view);
         }
     }
 
@@ -311,21 +334,29 @@ impl GpuFrameResources {
         };
         let persistent = std::mem::take(&mut self.pending_persistent);
         let temporal = std::mem::take(&mut self.pending_temporal);
-        #[cfg(target_arch = "wasm32")]
-        let defer_until_verified = submission.status() == GpuWorkStatus::Pending;
-        #[cfg(not(target_arch = "wasm32"))]
-        let defer_until_verified = false;
-        if defer_until_verified {
-            self.in_flight_history.push_back(InFlightHistory {
-                submission: submission.clone(),
-                persistent,
-                temporal,
-            });
-            return;
-        }
         match submission.status() {
             GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {}
             GpuWorkStatus::Pending | GpuWorkStatus::Complete => {
+                // Queue submissions execute in strict FIFO order on both native and WebGPU, so
+                // advancing history immediately lets overlapping async frames read the prior
+                // submission's written ping-pong texture and temporal state while tracking
+                // in-flight leases and rolling back if the submission later fails or cancels.
+                if submission.status() == GpuWorkStatus::Pending
+                    && (!persistent.is_empty() || !temporal.is_empty())
+                {
+                    let persistent_keys = persistent.keys().copied().collect();
+                    let temporal_views = temporal.keys().copied().collect();
+                    let retained = persistent
+                        .values()
+                        .flat_map(|entry| entry.textures.iter().cloned())
+                        .collect();
+                    self.in_flight_history.push_back(InFlightHistory {
+                        submission: submission.clone(),
+                        persistent_keys,
+                        temporal_views,
+                        _retained: retained,
+                    });
+                }
                 self.commit_history_maps(persistent, temporal);
             }
         }
@@ -341,7 +372,7 @@ impl GpuFrameResources {
                     && !self
                         .in_flight_history
                         .iter()
-                        .any(|pending| pending.persistent.contains_key(&key))
+                        .any(|pending| pending.persistent_keys.contains(&key))
             })
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(&key, _)| key);
@@ -406,10 +437,6 @@ impl GpuFrameResources {
             .get(&key.view)
             .or_else(|| self.temporal.get(&key.view))
             .map_or(0, |state| state.reset_generation);
-        let has_in_flight = self
-            .in_flight_history
-            .iter()
-            .any(|pending| pending.persistent.contains_key(&key));
         if self.pending_persistent.contains_key(&key) {
             let slot = self
                 .pending_persistent
@@ -425,7 +452,6 @@ impl GpuFrameResources {
         } else {
             let committed = self.persistent.get(&key).filter(|slot| {
                 !reset_history
-                    && !has_in_flight
                     && slot.textures[0].descriptor() == descriptor
                     && slot.temporal_generation == current_temporal_gen
             });
@@ -631,6 +657,26 @@ mod tests {
         current.camera.position = Vec3::X;
         current.camera.right = Vec3::NEG_X;
         assert!(current.context(Some(&previous), 1).history_reset);
+
+        // Manual ViewMapping3d::new (projection = None) must reset history if the clip matrix
+        // changes while the camera pose stays fixed (e.g., an FOV jump).
+        let manual_prev = TemporalSample {
+            camera: ViewTemporalCamera {
+                projection: None,
+                ..previous.camera
+            },
+            ..previous
+        };
+        let manual_fov_jump = TemporalSample {
+            time_seconds: 2.0,
+            camera: ViewTemporalCamera {
+                projection: None,
+                world_to_clip: proj_b,
+                ..previous.camera
+            },
+            ..previous
+        };
+        assert!(manual_fov_jump.context(Some(&manual_prev), 1).history_reset);
     }
 
     #[test]
@@ -767,5 +813,85 @@ mod tests {
         finish(&mut resources, true);
         resources.discard_caches();
         assert!(resources.persistent.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_temporal_state() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let mut resources = GpuFrameResources::new(&gpu);
+        let view = RenderViewId::try_acquire().unwrap();
+        let key = PersistentTextureKey {
+            view,
+            slot: "test.overlapping",
+        };
+        let extent = Extent2d::new(8, 8).unwrap();
+        let descriptor = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let camera = ViewTemporalCamera {
+            world_to_clip: Mat4::IDENTITY,
+            relative_world_to_clip: Mat4::IDENTITY,
+            projection: Some(Mat4::IDENTITY),
+            position: Vec3::ZERO,
+            forward: Vec3::NEG_Z,
+            right: Vec3::X,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+            extent,
+        };
+        let owner = gpu.owner().unwrap();
+        let mut work = WgpuNativeWorkStats::default();
+        let mut written_views = Vec::new();
+        let mut initial_allocs = 0;
+
+        // Submit three consecutive frames WITHOUT polling/waiting on the GPU between frames
+        // (matching browser WebGPU overlapping async submissions).
+        for step in 0..3u32 {
+            resources.begin_frame(gpu.epoch());
+            let temporal = resources.prepare_temporal(
+                view,
+                TemporalSample {
+                    source,
+                    camera,
+                    cut: None,
+                    time_seconds: step as f32 * 0.016,
+                    delta_seconds: 0.016,
+                    has_clock: true,
+                },
+            );
+            assert_eq!(temporal.frame_index, step);
+            assert_eq!(temporal.history_reset, step == 0);
+            let pair = resources
+                .acquire_persistent_texture(&gpu, &mut work, key, descriptor, false)
+                .unwrap();
+            if step == 0 {
+                assert!(!pair.history_valid);
+                assert!(pair.prev.is_none());
+                initial_allocs = work.created_texture_calls;
+            } else {
+                assert!(pair.history_valid, "step {step} lost overlapping history");
+                assert_eq!(pair.prev, Some(&written_views[(step - 1) as usize]));
+                assert_eq!(
+                    work.created_texture_calls, initial_allocs,
+                    "overlapping submission at step {step} allocated extra persistent textures"
+                );
+            }
+            written_views.push(pair.current.clone());
+            let mut retained = Vec::new();
+            resources.retain_transients(&mut retained);
+            let (ticket, _) = gpu.submit_owned(&owner, [], retained).unwrap();
+            resources.end_frame(&gpu, &owner, Some(&ticket), None);
+        }
+        assert_eq!(written_views[0], written_views[2]);
+        assert_ne!(written_views[0], written_views[1]);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.collect(&owner).unwrap();
+        resources.begin_frame(gpu.epoch());
+        assert!(resources.in_flight_history.is_empty());
     }
 }

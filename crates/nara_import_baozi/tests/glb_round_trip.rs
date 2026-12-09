@@ -36,6 +36,7 @@ fn glb_round_trip_preserves_geometry_material_and_embedded_pixels() {
             height: 1,
             pixels: &[32, 96, 172, 220],
         }),
+        ..Default::default()
     };
     let bytes = export_mesh_to_glb(&mesh, &material).unwrap();
     assert_eq!(&bytes[..8], b"glTF\x02\0\0\0");

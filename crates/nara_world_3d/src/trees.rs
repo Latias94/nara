@@ -8,16 +8,15 @@ use nara_asset::{
     AssetError, AssetProductRef, AssetServer, Assets,
     image::{AddressMode, ImageAsset, ImageAssetCreateError, ImageFormat, SamplerDescriptor},
     model::{
-        GlbExportError, GlbExportMaterial, GlbExportMesh, GlbExportTexture, Material3dAsset,
-        Material3dAssetError, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        MeshAssetError, TextureUvSet, export_scene_to_glb,
+        GlbExportError, GlbExportMaterial, GlbExportMesh, GlbExportSampler, GlbExportTexture,
+        Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
+        MaterialTexture, MeshAsset, MeshAssetError, TextureUvSet, export_scene_to_glb,
     },
 };
 use nara_core::{AssetId, Color, Vec4};
 use nara_render_3d::{LodGroup3d, LodLevel3d, Material3d, Material3dOptions, StandardMaterial};
-use nara_render_core::{
-    gpu::encode_rgba8_png,
-    material::{Material3dShaderAsset, Material3dShaderError, compile_material_3d},
+use nara_render_core::material::{
+    Material3dShaderAsset, Material3dShaderError, compile_material_3d,
 };
 use nara_render_data::MaterialInstanceData3d;
 
@@ -266,28 +265,24 @@ pub struct GeneratedTreeLods {
 impl GeneratedTreeLods {
     /// Exports the highest-detail meshes and their PBR materials with embedded PNGs.
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
-        let glb = export_scene_to_glb(&[
+        export_scene_to_glb(&[
             tree_glb_mesh(
                 "Bark",
                 &self.bark[0],
                 &self.bark_material,
                 &self.bark_albedo,
+                GlbExportSampler::REPEAT_TRILINEAR,
+                Some((&self.bark_normal, GlbExportSampler::REPEAT_TRILINEAR)),
             )?,
             tree_glb_mesh(
                 "Canopy",
                 &self.canopy[0],
                 &self.canopy_material,
                 &self.canopy_albedo,
+                GlbExportSampler::CLAMP_TRILINEAR,
+                None,
             )?,
-        ])?;
-        let normal = &self.bark_normal;
-        let extent = normal.extent();
-        if normal.format() != ImageFormat::Rgba8 {
-            return Err(GlbExportError::InvalidImage);
-        }
-        let png = encode_rgba8_png(extent.width, extent.height, normal.pixels())
-            .map_err(|_| GlbExportError::InvalidImage)?;
-        embed_bark_normal(glb, &png, self.bark_material.0.descriptor().normal_scale)
+        ])
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -538,12 +533,31 @@ fn tree_glb_mesh<'a>(
     mesh: &'a MeshAsset,
     material: &StandardMaterial,
     albedo: &'a ImageAsset,
+    albedo_sampler: GlbExportSampler,
+    normal: Option<(&'a ImageAsset, GlbExportSampler)>,
 ) -> Result<GlbExportMesh<'a>, GlbExportError> {
     let descriptor = material.0.descriptor();
     if albedo.format() != ImageFormat::Rgba8 {
         return Err(GlbExportError::InvalidImage);
     }
     let extent = albedo.extent();
+    let (normal_texture, normal_sampler) = match normal {
+        Some((image, sampler)) => {
+            if image.format() != ImageFormat::Rgba8 {
+                return Err(GlbExportError::InvalidImage);
+            }
+            let normal_extent = image.extent();
+            (
+                Some(GlbExportTexture::Rgba8 {
+                    width: normal_extent.width,
+                    height: normal_extent.height,
+                    pixels: image.pixels(),
+                }),
+                Some(sampler),
+            )
+        }
+        None => (None, None),
+    };
     Ok(GlbExportMesh {
         name,
         mesh,
@@ -559,95 +573,12 @@ fn tree_glb_mesh<'a>(
                 height: extent.height,
                 pixels: albedo.pixels(),
             }),
+            base_color_sampler: Some(albedo_sampler),
+            normal_texture,
+            normal_scale: descriptor.normal_scale,
+            normal_sampler,
         },
     })
-}
-
-/// Adds a normal map to the two-mesh document produced by the base-color exporter.
-fn embed_bark_normal(mut glb: Vec<u8>, png: &[u8], scale: f32) -> Result<Vec<u8>, GlbExportError> {
-    let json_len = u32::from_le_bytes(glb[12..16].try_into().expect("GLB JSON length")) as usize;
-    let (json_chunk, bin_chunk) = glb[20..].split_at(json_len);
-    let bin_offset = 28 + json_len;
-    let old_bin_len = bin_chunk.len() - 8;
-    let mut json = std::str::from_utf8(json_chunk)
-        .map_err(|_| GlbExportError::InvalidImage)?
-        .trim_end()
-        .to_owned();
-    let bin_len = old_bin_len as u64 + png.len() as u64;
-    let view = append_glb_object(
-        &mut json,
-        "bufferViews",
-        &format!(
-            r#"{{"buffer":0,"byteOffset":{old_bin_len},"byteLength":{}}}"#,
-            png.len(),
-        ),
-    )?;
-    let image = append_glb_object(
-        &mut json,
-        "images",
-        &format!(r#"{{"bufferView":{view},"mimeType":"image/png"}}"#,),
-    )?;
-    let texture = append_glb_object(
-        &mut json,
-        "textures",
-        &format!(r#"{{"source":{image},"sampler":0}}"#),
-    )?;
-    // glTF uses repeat addressing by default. Use explicit samplers so both tree
-    // materials keep their runtime wrap and trilinear filtering on import.
-    json.pop();
-    json.push_str(r#", "samplers":[{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497},{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}]}"#);
-    let textures = r#""textures":[{"source":0},{"source":1},"#;
-    let start = json.find(textures).ok_or(GlbExportError::InvalidImage)?;
-    json.replace_range(
-        start..start + textures.len(),
-        r#""textures":[{"source":0,"sampler":0},{"source":1,"sampler":1},"#,
-    );
-    let material = r#""materials":[{"name":"Bark","#;
-    let start = json.find(material).ok_or(GlbExportError::InvalidImage)? + material.len();
-    json.insert_str(
-        start,
-        &format!(r#""normalTexture":{{"index":{texture},"scale":{scale}}},"#),
-    );
-    let buffer = r#""buffers":[{"byteLength":"#;
-    let start = json.find(buffer).ok_or(GlbExportError::InvalidImage)? + buffer.len();
-    let end = start
-        + json[start..]
-            .find('}')
-            .ok_or(GlbExportError::InvalidImage)?;
-    json.replace_range(start..end, &bin_len.to_string());
-
-    let json_padded = (json.len() as u64).next_multiple_of(4);
-    let bin_padded = bin_len.next_multiple_of(4);
-    let len = u32::try_from(28 + json_padded + bin_padded).map_err(|_| GlbExportError::TooLarge)?;
-    let new_bin = 28 + json_padded as usize;
-    glb.resize(len as usize, 0);
-    glb.copy_within(bin_offset..bin_offset + old_bin_len, new_bin);
-    glb[8..12].copy_from_slice(&len.to_le_bytes());
-    glb[12..16].copy_from_slice(&(json_padded as u32).to_le_bytes());
-    glb[20..20 + json.len()].copy_from_slice(json.as_bytes());
-    glb[20 + json.len()..new_bin - 8].fill(b' ');
-    glb[new_bin - 8..new_bin - 4].copy_from_slice(&(bin_padded as u32).to_le_bytes());
-    glb[new_bin - 4..new_bin].copy_from_slice(b"BIN\0");
-    let end = new_bin + bin_len as usize;
-    glb[end - png.len()..end].copy_from_slice(png);
-    Ok(glb)
-}
-
-/// Appends to a nonempty array of flat objects written by the asset exporter.
-fn append_glb_object(
-    json: &mut String,
-    array: &str,
-    object: &str,
-) -> Result<usize, GlbExportError> {
-    let key = format!(r#""{array}":["#);
-    let start = json.find(&key).ok_or(GlbExportError::InvalidImage)? + key.len();
-    let end = start
-        + json[start..]
-            .find(']')
-            .ok_or(GlbExportError::InvalidImage)?;
-    let index = json[start..end].matches("},{").count() + 1;
-    json.insert_str(end, &format!(",{object}"));
-    Ok(index)
 }
 
 const TREE_SWAY_WGSL: &str = r"

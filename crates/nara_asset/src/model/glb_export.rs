@@ -18,6 +18,33 @@ pub enum GlbExportTexture<'a> {
     },
 }
 
+/// glTF 2.0 texture sampler configuration (WebGL/glTF filter and wrap constants).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlbExportSampler {
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+
+impl GlbExportSampler {
+    /// Linear magnification, trilinear mipmap minification, repeat UV wrap.
+    pub const REPEAT_TRILINEAR: Self = Self {
+        mag_filter: 9729,
+        min_filter: 9987,
+        wrap_s: 10497,
+        wrap_t: 10497,
+    };
+
+    /// Linear magnification, trilinear mipmap minification, clamp-to-edge UV wrap.
+    pub const CLAMP_TRILINEAR: Self = Self {
+        mag_filter: 9729,
+        min_filter: 9987,
+        wrap_s: 33071,
+        wrap_t: 33071,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GlbExportMaterial<'a> {
     pub name: &'a str,
@@ -27,6 +54,10 @@ pub struct GlbExportMaterial<'a> {
     pub double_sided: bool,
     pub alpha_mode: MaterialAlphaMode,
     pub base_color_texture: Option<GlbExportTexture<'a>>,
+    pub base_color_sampler: Option<GlbExportSampler>,
+    pub normal_texture: Option<GlbExportTexture<'a>>,
+    pub normal_scale: f32,
+    pub normal_sampler: Option<GlbExportSampler>,
 }
 
 impl Default for GlbExportMaterial<'_> {
@@ -39,6 +70,10 @@ impl Default for GlbExportMaterial<'_> {
             double_sided: false,
             alpha_mode: MaterialAlphaMode::Opaque,
             base_color_texture: None,
+            base_color_sampler: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            normal_sampler: None,
         }
     }
 }
@@ -94,6 +129,52 @@ pub fn export_scene_to_glb(meshes: &[GlbExportMesh<'_>]) -> Result<Vec<u8>, GlbE
     let mut nodes = Vec::with_capacity(meshes.len());
     let mut materials = Vec::with_capacity(meshes.len());
     let mut images = Vec::new();
+    let mut textures = Vec::new();
+    let mut samplers: Vec<GlbExportSampler> = Vec::new();
+    let mut push_texture = |bin: &mut Binary,
+                            name: &str,
+                            has_uv0: bool,
+                            image: Option<GlbExportTexture<'_>>,
+                            sampler: Option<GlbExportSampler>|
+     -> Result<Option<usize>, GlbExportError> {
+        let Some(image) = image else {
+            return Ok(None);
+        };
+        if !has_uv0 {
+            return Err(GlbExportError::MissingTextureCoordinates(name.into()));
+        }
+        let view = match image {
+            GlbExportTexture::Png(bytes) => {
+                validate_png(bytes)?;
+                bin.view(bytes, None)?
+            }
+            GlbExportTexture::Rgba8 {
+                width,
+                height,
+                pixels,
+            } => bin.view(&encode_png(width, height, pixels)?, None)?,
+        };
+        let source = images.len();
+        images.push(object([
+            ("bufferView", view.to_string()),
+            ("mimeType", string("image/png")),
+        ]));
+        let mut entry = vec![("source", source.to_string())];
+        if let Some(sampler) = sampler {
+            let sampler_index = samplers
+                .iter()
+                .position(|existing| *existing == sampler)
+                .unwrap_or_else(|| {
+                    let index = samplers.len();
+                    samplers.push(sampler);
+                    index
+                });
+            entry.push(("sampler", sampler_index.to_string()));
+        }
+        let index = textures.len();
+        textures.push(object(entry));
+        Ok(Some(index))
+    };
     for entry in meshes {
         let mesh = entry.mesh;
         let attrs = mesh.attributes();
@@ -105,32 +186,27 @@ pub fn export_scene_to_glb(meshes: &[GlbExportMesh<'_>]) -> Result<Vec<u8>, GlbE
                 entry.name.into(),
             ));
         }
-        let texture = if let Some(image) = entry.material.base_color_texture {
-            if attrs.tex_coords_0.is_none() {
-                return Err(GlbExportError::MissingTextureCoordinates(entry.name.into()));
-            }
-            let view = match image {
-                GlbExportTexture::Png(bytes) => {
-                    validate_png(bytes)?;
-                    bin.view(bytes, None)?
-                }
-                GlbExportTexture::Rgba8 {
-                    width,
-                    height,
-                    pixels,
-                } => bin.view(&encode_png(width, height, pixels)?, None)?,
-            };
-            let index = images.len();
-            images.push(object([
-                ("bufferView", view.to_string()),
-                ("mimeType", string("image/png")),
-            ]));
-            Some(index)
-        } else {
-            None
-        };
+        let has_uv0 = attrs.tex_coords_0.is_some();
+        let base_color_texture = push_texture(
+            &mut bin,
+            entry.name,
+            has_uv0,
+            entry.material.base_color_texture,
+            entry.material.base_color_sampler,
+        )?;
+        let normal_texture = push_texture(
+            &mut bin,
+            entry.name,
+            has_uv0,
+            entry.material.normal_texture,
+            entry.material.normal_sampler,
+        )?;
         let material = materials.len();
-        materials.push(material_json(&entry.material, texture)?);
+        materials.push(material_json(
+            &entry.material,
+            base_color_texture,
+            normal_texture,
+        )?);
         let attributes = bin.attributes(mesh)?;
         let mode = match mesh.topology() {
             MeshTopology::PointList => 0,
@@ -182,11 +258,21 @@ pub fn export_scene_to_glb(meshes: &[GlbExportMesh<'_>]) -> Result<Vec<u8>, GlbE
         ("bufferViews", array(bin.views)),
         ("accessors", array(bin.accessors.into_iter().map(object))),
     ];
-    if !images.is_empty() {
+    if !samplers.is_empty() {
         root.push((
-            "textures",
-            array((0..images.len()).map(|index| object([("source", index.to_string())]))),
+            "samplers",
+            array(samplers.into_iter().map(|sampler| {
+                object([
+                    ("magFilter", sampler.mag_filter.to_string()),
+                    ("minFilter", sampler.min_filter.to_string()),
+                    ("wrapS", sampler.wrap_s.to_string()),
+                    ("wrapT", sampler.wrap_t.to_string()),
+                ])
+            })),
         ));
+    }
+    if !images.is_empty() {
+        root.push(("textures", array(textures)));
         root.push(("images", array(images)));
     }
     let mut json = object(root).into_bytes();
@@ -216,12 +302,15 @@ pub fn write_glb_file(
 
 fn material_json(
     material: &GlbExportMaterial<'_>,
-    texture: Option<usize>,
+    base_color_texture: Option<usize>,
+    normal_texture: Option<usize>,
 ) -> Result<String, GlbExportError> {
     let Color { r, g, b, a } = material.base_color;
     if ![r, g, b, a, material.metallic, material.roughness]
         .into_iter()
         .all(in_unit_interval)
+        || !material.normal_scale.is_finite()
+        || material.normal_scale < 0.0
     {
         return Err(GlbExportError::InvalidMaterial(material.name.into()));
     }
@@ -230,7 +319,7 @@ fn material_json(
         ("metallicFactor", material.metallic.to_string()),
         ("roughnessFactor", material.roughness.to_string()),
     ];
-    if let Some(index) = texture {
+    if let Some(index) = base_color_texture {
         pbr.push(("baseColorTexture", object([("index", index.to_string())])));
     }
     let mode = match material.alpha_mode {
@@ -244,6 +333,15 @@ fn material_json(
         ("doubleSided", material.double_sided.to_string()),
         ("alphaMode", string(mode)),
     ];
+    if let Some(index) = normal_texture {
+        value.push((
+            "normalTexture",
+            object([
+                ("index", index.to_string()),
+                ("scale", material.normal_scale.to_string()),
+            ]),
+        ));
+    }
     if let MaterialAlphaMode::Mask { cutoff } = material.alpha_mode {
         if !in_unit_interval(cutoff) {
             return Err(GlbExportError::InvalidMaterial(material.name.into()));

@@ -239,10 +239,16 @@ pub struct ViewMapping3d {
     world_to_view_normal: Option<Mat3>,
     camera_world_position: Option<Vec3>,
     relative_world_to_clip: Option<Mat4>,
+    relative_clip_to_world: Option<Mat4>,
     view_to_clip: Option<Mat4>,
 }
 
 impl ViewMapping3d {
+    /// Constructs a 3D mapping from a combined `world_to_clip` matrix.
+    ///
+    /// Callers changing projection parameters while moving the camera should prefer
+    /// [`Self::from_camera`] or attach the projection matrix via [`Self::with_projection`]
+    /// (or bump `CameraCut3d`) so temporal effects reset history cleanly.
     #[must_use]
     pub fn new(world_to_clip: Mat4) -> Option<Self> {
         let determinant = world_to_clip.determinant();
@@ -256,8 +262,20 @@ impl ViewMapping3d {
             world_to_view_normal: None,
             camera_world_position: None,
             relative_world_to_clip: None,
+            relative_clip_to_world: None,
             view_to_clip: None,
         })
+    }
+
+    /// Attaches the explicit pure view-to-clip projection matrix to a manually constructed
+    /// mapping so temporal reprojection detects FOV/projection changes across moving frames.
+    #[must_use]
+    pub fn with_projection(mut self, projection: Mat4) -> Option<Self> {
+        if !projection.is_finite() {
+            return None;
+        }
+        self.view_to_clip = Some(projection);
+        Some(self)
     }
 
     /// Combines the camera's world transform and projection, retaining its normal transform,
@@ -275,7 +293,12 @@ impl ViewMapping3d {
         }
         let linear_inv = Mat4::from_mat3(linear.inverse());
         let relative_world_to_clip = projection * linear_inv;
-        if !relative_world_to_clip.is_finite() {
+        let rel_det = relative_world_to_clip.determinant();
+        if !relative_world_to_clip.is_finite() || !rel_det.is_finite() || rel_det == 0.0 {
+            return None;
+        }
+        let relative_clip_to_world = relative_world_to_clip.inverse();
+        if !relative_clip_to_world.is_finite() {
             return None;
         }
         let origin = world_from_camera.w_axis.truncate();
@@ -283,6 +306,7 @@ impl ViewMapping3d {
         mapping.world_to_view_normal = Some(linear.transpose());
         mapping.camera_world_position = Some(origin);
         mapping.relative_world_to_clip = Some(relative_world_to_clip);
+        mapping.relative_clip_to_world = Some(relative_clip_to_world);
         mapping.view_to_clip = Some(projection);
         Some(mapping)
     }
@@ -341,12 +365,20 @@ impl ViewMapping3d {
     }
 
     pub(crate) fn ray_range(self, clip: Vec2) -> Option<(Ray3d, Option<f32>)> {
-        let near = self.clip_to_world * clip.extend(1.0).extend(1.0);
-        let far = self.clip_to_world * clip.extend(0.0).extend(1.0);
-        let origin = near.truncate() / near.w;
+        // When built via `from_camera`, unproject in camera-relative space before adding the
+        // world-space camera origin so large coordinates (e.g. Z = 2^26 orthographic near/far)
+        // never suffer f32 endpoint cancellation.
+        let (clip_to_space, origin_offset) =
+            match (self.relative_clip_to_world, self.camera_world_position) {
+                (Some(rel_c2w), Some(cam_origin)) => (rel_c2w, cam_origin),
+                _ => (self.clip_to_world, Vec3::ZERO),
+            };
+        let near = clip_to_space * clip.extend(1.0).extend(1.0);
+        let far = clip_to_space * clip.extend(0.0).extend(1.0);
+        let local_origin = near.truncate() / near.w;
         // The far plane can be at infinity, in which case far.w is zero.
-        let direction = far.truncate() - origin * far.w;
-        let ray = Ray3d::new(origin, direction)?;
+        let direction = far.truncate() - local_origin * far.w;
+        let ray = Ray3d::new(local_origin + origin_offset, direction)?;
         let distance = if far.w == 0.0 {
             None
         } else {
@@ -768,6 +800,32 @@ mod tests {
         assert!(view.world_to_viewport(Vec2::ZERO).is_none());
         assert!(view.world_to_viewport_3d(Vec3::Z).is_none());
         assert!(ViewMapping3d::new(Mat4::ZERO).is_none());
+    }
+
+    #[test]
+    fn orthographic_ray_at_2_pow_26_preserves_direction_and_distance() {
+        let origin = Vec3::new(0.0, 0.0, 67_108_864.0);
+        let world_from_camera = Mat4::from_translation(origin);
+        // Reverse-Z orthographic projection with near = 0.0 and far = 1.0 (ULP at 2^26 is 4.0).
+        // Maps camera-space z = 0 -> clip.z = 1.0 (near) and z = -1.0 -> clip.z = 0.0 (far).
+        let projection = Mat4::from_cols(
+            nara_core::Vec4::new(0.1, 0.0, 0.0, 0.0),
+            nara_core::Vec4::new(0.0, 0.1, 0.0, 0.0),
+            nara_core::Vec4::new(0.0, 0.0, 1.0, 0.0),
+            nara_core::Vec4::new(0.0, 0.0, 1.0, 1.0),
+        );
+        let mapping = ViewMapping3d::from_camera(world_from_camera, projection).unwrap();
+        let (ray, distance) = mapping.ray_range(Vec2::ZERO).unwrap();
+        assert_eq!(ray.origin(), origin);
+        assert!(
+            ray.direction().abs_diff_eq(Vec3::NEG_Z, 1e-6),
+            "expected -Z ray direction at Z=2^26, got {:?}",
+            ray.direction()
+        );
+        assert!(
+            (distance.unwrap() - 1.0).abs() < 1e-5,
+            "expected distance 1.0, got {distance:?}"
+        );
     }
 
     #[test]
