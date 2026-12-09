@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, fmt};
 use nara_asset::{AssetProductRef, ImportContext, ImportError, import_settings_serde as serde};
 use serde::{Deserialize, Deserializer, de};
 
+use crate::optimize::{AutoLodSpec, VhacdSettings};
+
 pub(super) const MASK_IMAGE_PROFILE_PREFIX: &str = "srgb-mask-";
 
 /// Non-destructive model remaps stored in the `settings` field of a `.meta` sidecar.
@@ -13,7 +15,7 @@ pub(super) const MASK_IMAGE_PROFILE_PREFIX: &str = "srgb-mask-";
 /// Use `(source: "<uuid>", product: (kind: "primary"))` for a primary target, or
 /// `(source: "<uuid>", product: (kind: "subproduct", id: "<uuid>"))` for an auxiliary target.
 /// Targets belong to a different asset source.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(crate = "serde", default, deny_unknown_fields)]
 pub struct BaoziImportSettings {
     /// Material3d targets keyed by `material:name:<unique glTF name>`,
@@ -30,12 +32,64 @@ pub struct BaoziImportSettings {
     /// The imported sampler and UV options are preserved. Use a target with the slot's color space.
     #[serde(deserialize_with = "texture_overrides")]
     pub texture_overrides: BTreeMap<String, AssetProductRef>,
+    /// Deterministic, opt-in cook-time mesh processing.
+    pub geometry: GeometryOptimizationSettings,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(crate = "serde", default, deny_unknown_fields)]
+pub struct GeometryOptimizationSettings {
+    pub vertex_cache: bool,
+    pub auto_lod: Vec<AutoLodSpec>,
+    pub vhacd: Option<VhacdSettings>,
+}
+
+impl GeometryOptimizationSettings {
+    #[must_use]
+    pub fn settings_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let add = |hash: &mut u64, bytes: &[u8]| {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        add(&mut hash, &[u8::from(self.vertex_cache)]);
+        add(&mut hash, &(self.auto_lod.len() as u64).to_le_bytes());
+        for lod in &self.auto_lod {
+            add(
+                &mut hash,
+                &lod.target_triangle_ratio.to_bits().to_le_bytes(),
+            );
+            add(&mut hash, &lod.max_quadric_error.to_bits().to_le_bytes());
+        }
+        match self.vhacd {
+            Some(settings) => {
+                add(&mut hash, &[1]);
+                add(&mut hash, &settings.resolution.to_le_bytes());
+                add(&mut hash, &settings.concavity.to_bits().to_le_bytes());
+                add(&mut hash, &(settings.max_convex_hulls as u64).to_le_bytes());
+                add(
+                    &mut hash,
+                    &(settings.max_vertices_per_hull as u64).to_le_bytes(),
+                );
+            }
+            None => add(&mut hash, &[0]),
+        }
+        hash
+    }
 }
 
 impl BaoziImportSettings {
     /// Decodes and validates the sidecar settings without reading model data.
     pub fn read(ctx: &ImportContext<'_>) -> Result<Self, ImportError> {
         let settings: Self = ctx.settings()?;
+        for &lod in &settings.geometry.auto_lod {
+            lod.validate().map_err(ImportError::adapter)?;
+        }
+        if let Some(vhacd) = settings.geometry.vhacd {
+            vhacd.validate().map_err(ImportError::adapter)?;
+        }
         for (slot, target) in settings
             .material_overrides
             .iter()
@@ -48,6 +102,11 @@ impl BaoziImportSettings {
             }
         }
         Ok(settings)
+    }
+
+    #[must_use]
+    pub fn geometry_settings_hash(&self) -> u64 {
+        self.geometry.settings_hash()
     }
 }
 

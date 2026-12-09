@@ -1056,22 +1056,12 @@ fn record_component_links(
 }
 
 fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
-    let descriptor = material.descriptor();
     let mut sets = [false; 2];
-    for texture in [
-        descriptor.base_color_texture,
-        descriptor.metallic_roughness_texture,
-        descriptor.normal_texture,
-        descriptor.occlusion_texture,
-        descriptor.emissive_texture,
-        descriptor.clearcoat_texture,
-        descriptor.clearcoat_roughness_texture,
-        descriptor.clearcoat_normal_texture,
-        descriptor.sheen_color_texture,
-        descriptor.sheen_roughness_texture,
-    ]
-    .into_iter()
-    .flatten()
+    for texture in material
+        .descriptor()
+        .texture_slots()
+        .into_iter()
+        .filter_map(|(_, slot)| slot)
     {
         match texture.uv_set {
             TextureUvSet::Uv0 => sets[0] = true,

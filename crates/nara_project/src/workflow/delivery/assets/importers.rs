@@ -1,6 +1,9 @@
 use std::str;
 
-use nara_asset::{ANIMATION_GRAPH_EXTENSIONS, ANIMATION_GRAPH_IMPORTER};
+use nara_asset::{
+    ANIMATION_GRAPH_EXTENSIONS, ANIMATION_GRAPH_IMPORTER, BAKED_SCENE_EXTENSIONS,
+    BAKED_SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES,
+};
 use nara_asset::{
     AssetProductRef, FONT_EXTENSIONS, FONT_IMPORTER, ImportContext, ImportError, ImportedBundle,
     ImporterRegistry, MATERIAL_EXTENSIONS, MATERIAL_IMPORTER, PROPERTY_ANIMATION_EXTENSIONS,
@@ -21,6 +24,18 @@ use super::*;
 pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
+    register(
+        &mut importers,
+        BAKED_SCENE_IMPORTER,
+        BAKED_SCENE_EXTENSIONS,
+        "nara.baked-scene.nscn.v1",
+        MAX_NPAK_ENTRY_BYTES,
+        NpakEntryKind::Scene,
+        |bytes, _| {
+            CookedScene::parse(bytes).map_err(ImportError::adapter)?;
+            Ok((bytes.to_vec(), Vec::new()))
+        },
+    )?;
     nara_asset::heightfield::register_heightfield_importer(&mut importers)?;
     register(
         &mut importers,

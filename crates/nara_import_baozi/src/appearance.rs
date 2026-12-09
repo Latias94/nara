@@ -7,9 +7,10 @@ use baozi::{
     Scene,
     formats::gltf::material_source_index,
     scene::{
-        AlphaMode, AttributeDomain, BlendMode, ColorInterpretation, Material, MaterialId, MeshId,
-        MipmapFilter, Primitive, Sampler, ShadingModel, TexelFilter, TextureAddressMode,
-        TextureBinding, TextureBlendOp, TextureChannelSwizzle as Swizzle, TextureRole,
+        AlphaMode, AttributeDomain, BlendMode, ColorChannel, ColorInterpretation, Material,
+        MaterialId, MeshId, MipmapFilter, Primitive, Sampler, ShadingModel, TexelFilter,
+        TextureAddressMode, TextureBinding, TextureBlendOp, TextureChannelSwizzle as Swizzle,
+        TextureRole,
     },
 };
 use nara_asset::{
@@ -197,6 +198,13 @@ pub(super) fn encode(
                 }
                 SheenColor => &mut descriptor.sheen_color_texture,
                 SheenRoughness => &mut descriptor.sheen_roughness_texture,
+                Transmission => &mut descriptor.transmission_texture,
+                Thickness => &mut descriptor.thickness_texture,
+                Anisotropy => &mut descriptor.anisotropy_texture,
+                Height | Displacement => {
+                    descriptor.height_scale = binding.strength;
+                    &mut descriptor.height_texture
+                }
                 _ => return Err(texture_error("unsupported texture role")),
             };
             if slot.is_some() {
@@ -258,6 +266,20 @@ pub(super) fn encode(
         }
         descriptor.emissive = emissive(material, emission_strength)
             .map_err(|reason| material_error(material, index, reason))?;
+        let colored: Vec<_> = primitives
+            .iter()
+            .copied()
+            .filter(|&(mesh, primitive)| {
+                format == "gltf" && gltf_color(&scene[mesh].primitives[primitive]).is_some()
+            })
+            .collect();
+        let mut color_usage: HashMap<_, [usize; 2]> = HashMap::new();
+        for primitive in primitives {
+            color_usage.entry(materials[primitive]).or_default()[0] += 1;
+        }
+        for primitive in &colored {
+            color_usage.entry(materials[primitive]).or_default()[1] += 1;
+        }
         let encode_product = |reference, descriptor| {
             let asset = Material3dAsset::new(descriptor)
                 .map_err(|error| material_error(material, index, error))?;
@@ -274,14 +296,37 @@ pub(super) fn encode(
                 dependencies,
             ))
         };
-        for (reference, image) in variants {
+        let mut color_variants = HashMap::new();
+        for (reference, image) in std::iter::once((reference, None)).chain(
+            variants
+                .into_iter()
+                .map(|(reference, image)| (reference, Some(image))),
+        ) {
             let mut variant = descriptor.clone();
-            if let Some(texture) = &mut variant.base_color_texture {
+            if let (Some(texture), Some(image)) = (&mut variant.base_color_texture, image) {
                 texture.image = image;
+            }
+            let [total, with_color] = color_usage.get(&reference).copied().unwrap_or_default();
+            variant.use_vertex_colors = with_color != 0 && with_color == total;
+            if with_color != 0 && with_color < total {
+                let colored_ref =
+                    ctx.named_subproduct(&format!("material:vertex-colors:{reference}"))?;
+                color_variants.insert(reference, colored_ref);
+                staged.push(encode_product(
+                    colored_ref,
+                    Material3dDescriptor {
+                        use_vertex_colors: true,
+                        ..variant.clone()
+                    },
+                )?);
             }
             staged.push(encode_product(reference, variant)?);
         }
-        staged.push(encode_product(reference, descriptor)?);
+        for primitive in colored {
+            if let Some(&variant) = color_variants.get(&materials[&primitive]) {
+                materials.insert(primitive, variant);
+            }
+        }
     }
     validate_uv_sets(scene, &replaced)?;
     warnings.extend(
@@ -307,8 +352,15 @@ pub(super) fn encode(
     })
 }
 
+pub(super) fn gltf_color(primitive: &Primitive) -> Option<&ColorChannel> {
+    primitive
+        .colors
+        .iter()
+        .find(|color| color.name.as_deref() == Some("COLOR_0"))
+}
+
 fn constant_vertex_alpha(primitive: &Primitive) -> Option<f32> {
-    let color = primitive.primary_color()?;
+    let color = gltf_color(primitive)?;
     // Indexed primitives can share one accessor while drawing different subsets of vertices.
     let corners = 0..primitive.corner_count();
     let mut alphas = corners.map(|corner| {
@@ -332,22 +384,12 @@ fn material_descriptor(
             material.pbr_specular_glossiness.is_some(),
             "KHR_materials_pbrSpecularGlossiness",
         ),
-        (
-            material.transmission.is_some(),
-            "KHR_materials_transmission",
-        ),
         (material.dispersion.is_some(), "KHR_materials_dispersion"),
         (
             material.diffuse_transmission.is_some(),
             "KHR_materials_diffuse_transmission",
         ),
-        (material.volume.is_some(), "KHR_materials_volume"),
         (material.specular.is_some(), "KHR_materials_specular"),
-        (
-            material.ior.is_some() && format == "gltf",
-            "KHR_materials_ior",
-        ),
-        (material.anisotropy.is_some(), "KHR_materials_anisotropy"),
         (material.iridescence.is_some(), "KHR_materials_iridescence"),
         (material.toon.is_some(), "VRMC_materials_mtoon"),
     ] {
@@ -399,6 +441,21 @@ fn material_descriptor(
         descriptor.sheen_color = Vec3::from_array(sheen.color);
         descriptor.sheen_roughness = sheen.roughness;
     }
+    if let Some(transmission) = material.transmission {
+        descriptor.transmission_factor = transmission.factor;
+    }
+    if format == "gltf" {
+        descriptor.ior = material.ior.unwrap_or(1.5);
+    }
+    if let Some(volume) = material.volume {
+        descriptor.thickness_factor = volume.thickness;
+        descriptor.attenuation_distance = volume.attenuation_distance.unwrap_or(f32::INFINITY);
+        descriptor.attenuation_color = Vec3::from_array(volume.attenuation_color);
+    }
+    if let Some(anisotropy) = material.anisotropy {
+        descriptor.anisotropy_strength = anisotropy.strength;
+        descriptor.anisotropy_rotation = anisotropy.rotation;
+    }
     Ok(descriptor)
 }
 
@@ -420,9 +477,9 @@ fn texture_options(
     let swizzle = match binding.role {
         BaseColor | Diffuse => Swizzle::RGBA,
         MetallicRoughness => Swizzle::BLUE_GREEN,
-        Normal | Emissive | ClearcoatNormal | SheenColor => Swizzle::RGB,
-        Occlusion | Clearcoat => Swizzle::RED,
-        ClearcoatRoughness => Swizzle::GREEN,
+        Normal | Emissive | ClearcoatNormal | SheenColor | Anisotropy => Swizzle::RGB,
+        Occlusion | Clearcoat | Transmission | Height | Displacement => Swizzle::RED,
+        ClearcoatRoughness | Thickness => Swizzle::GREEN,
         SheenRoughness => Swizzle::ALPHA,
         _ => return Err("unsupported role"),
     };
@@ -434,7 +491,7 @@ fn texture_options(
     }
     if !matches!(
         binding.role,
-        Normal | Occlusion | Emissive | ClearcoatNormal
+        Normal | Occlusion | Emissive | ClearcoatNormal | Height | Displacement
     ) && binding.strength != 1.0
     {
         return Err("texture strength must be one for this role");

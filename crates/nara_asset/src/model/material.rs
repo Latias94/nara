@@ -105,6 +105,21 @@ pub struct Material3dDescriptor {
     /// Linear RGB color of the sheen layer.
     pub sheen_color: Vec3,
     pub sheen_roughness: f32,
+    pub transmission_factor: f32,
+    pub ior: f32,
+    /// Thickness of the transmitting medium in local mesh units.
+    pub thickness_factor: f32,
+    /// Distance in world units for light to reach `attenuation_color`. Infinity disables absorption.
+    pub attenuation_distance: f32,
+    pub attenuation_color: Vec3,
+    pub subsurface_factor: f32,
+    pub subsurface_color: Vec3,
+    pub subsurface_radius: f32,
+    pub anisotropy_strength: f32,
+    /// Rotation in radians around the surface normal.
+    pub anisotropy_rotation: f32,
+    pub height_scale: f32,
+    pub use_vertex_colors: bool,
     pub base_color_texture: Option<MaterialTexture>,
     /// Roughness uses the green channel and metallic uses the blue channel.
     pub metallic_roughness_texture: Option<MaterialTexture>,
@@ -121,6 +136,15 @@ pub struct Material3dDescriptor {
     pub sheen_color_texture: Option<MaterialTexture>,
     /// Sheen roughness uses the alpha channel.
     pub sheen_roughness_texture: Option<MaterialTexture>,
+    /// Transmission uses the red channel.
+    pub transmission_texture: Option<MaterialTexture>,
+    /// Thickness uses the green channel.
+    pub thickness_texture: Option<MaterialTexture>,
+    pub subsurface_texture: Option<MaterialTexture>,
+    /// Anisotropy uses red and green for direction and blue for strength.
+    pub anisotropy_texture: Option<MaterialTexture>,
+    /// Height uses the red channel.
+    pub height_texture: Option<MaterialTexture>,
 }
 
 impl Default for Material3dDescriptor {
@@ -140,6 +164,18 @@ impl Default for Material3dDescriptor {
             clearcoat_normal_scale: 1.0,
             sheen_color: Vec3::ZERO,
             sheen_roughness: 0.0,
+            transmission_factor: 0.0,
+            ior: 1.5,
+            thickness_factor: 0.0,
+            attenuation_distance: f32::INFINITY,
+            attenuation_color: Vec3::ONE,
+            subsurface_factor: 0.0,
+            subsurface_color: Vec3::ONE,
+            subsurface_radius: 0.0,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+            height_scale: 0.0,
+            use_vertex_colors: false,
             base_color_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,
@@ -150,12 +186,19 @@ impl Default for Material3dDescriptor {
             clearcoat_normal_texture: None,
             sheen_color_texture: None,
             sheen_roughness_texture: None,
+            transmission_texture: None,
+            thickness_texture: None,
+            subsurface_texture: None,
+            anisotropy_texture: None,
+            height_texture: None,
         }
     }
 }
 
 impl Material3dDescriptor {
-    pub(super) fn texture_slots(&self) -> [(&'static str, Option<&MaterialTexture>); 10] {
+    /// The named texture slots in NMAT order, including absent bindings.
+    #[must_use]
+    pub fn texture_slots(&self) -> [(&'static str, Option<&MaterialTexture>); 15] {
         [
             ("base color", self.base_color_texture.as_ref()),
             (
@@ -173,6 +216,11 @@ impl Material3dDescriptor {
             ("clearcoat normal", self.clearcoat_normal_texture.as_ref()),
             ("sheen color", self.sheen_color_texture.as_ref()),
             ("sheen roughness", self.sheen_roughness_texture.as_ref()),
+            ("transmission", self.transmission_texture.as_ref()),
+            ("thickness", self.thickness_texture.as_ref()),
+            ("subsurface", self.subsurface_texture.as_ref()),
+            ("anisotropy", self.anisotropy_texture.as_ref()),
+            ("height", self.height_texture.as_ref()),
         ]
     }
 }
@@ -222,6 +270,55 @@ impl Material3dAsset {
             (
                 "sheen roughness",
                 in_unit_interval(descriptor.sheen_roughness),
+            ),
+            (
+                "transmission factor",
+                in_unit_interval(descriptor.transmission_factor),
+            ),
+            ("index of refraction", (1.0..=3.0).contains(&descriptor.ior)),
+            (
+                "thickness factor",
+                descriptor.thickness_factor.is_finite() && descriptor.thickness_factor >= 0.0,
+            ),
+            (
+                "attenuation distance",
+                !descriptor.attenuation_distance.is_nan() && descriptor.attenuation_distance > 0.0,
+            ),
+            (
+                "attenuation color",
+                descriptor
+                    .attenuation_color
+                    .to_array()
+                    .into_iter()
+                    .all(in_unit_interval),
+            ),
+            (
+                "subsurface factor",
+                in_unit_interval(descriptor.subsurface_factor),
+            ),
+            (
+                "subsurface color",
+                descriptor
+                    .subsurface_color
+                    .to_array()
+                    .into_iter()
+                    .all(in_unit_interval),
+            ),
+            (
+                "subsurface radius",
+                descriptor.subsurface_radius.is_finite() && descriptor.subsurface_radius >= 0.0,
+            ),
+            (
+                "anisotropy strength",
+                in_unit_interval(descriptor.anisotropy_strength),
+            ),
+            (
+                "anisotropy rotation",
+                descriptor.anisotropy_rotation.is_finite(),
+            ),
+            (
+                "height scale",
+                descriptor.height_scale.is_finite() && descriptor.height_scale >= 0.0,
             ),
         ] {
             if !valid {

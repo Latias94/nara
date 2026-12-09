@@ -18,6 +18,7 @@ use serde::Serialize;
 
 #[cfg(feature = "delivery")]
 use nara_project::workflow::{
+    bake_lighting::bake_project_lighting,
     delivery::{DeliveryError, DeliveryReport, cook_project, export_project_for_target},
     diagnostics::collect_build_diagnostics,
     shot::capture_project,
@@ -82,6 +83,9 @@ declared required features. Trusted commands can execute project code.
 const DELIVERY_HELP: &str = "
 Delivery:
   nara cook <project> [--trusted] [--json]
+  nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
+    [--atlas-size <u32>] [--output-dir <dir>] [--dry-run] [--json]
+    Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
   nara shot <project> --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),
@@ -283,6 +287,32 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             return Ok(ExitCode::from(report.exit_code()));
         }
         Command::Mcp { project, options } => mcp::serve(&project, &options)?,
+        #[cfg(feature = "delivery")]
+        Command::BakeLighting {
+            project,
+            options,
+            json,
+        } => {
+            let interrupted = watch_interrupt()?;
+            let report =
+                bake_project_lighting(&project, &options, || interrupted.load(Ordering::Relaxed));
+            if json {
+                write_json(&report)?;
+            } else {
+                print_diagnostics(&report.diagnostics)?;
+                if report.ok {
+                    writeln!(
+                        io::stdout().lock(),
+                        "{} {} probes and {} covered atlas texels across {} scenes.",
+                        if report.dry_run { "Found" } else { "Baked" },
+                        report.probe_count,
+                        report.atlas_texel_coverage,
+                        report.scenes.len()
+                    )?;
+                }
+            }
+            return Ok(operation_exit(report.ok, report.interrupted));
+        }
         #[cfg(feature = "delivery")]
         Command::Shot {
             project,

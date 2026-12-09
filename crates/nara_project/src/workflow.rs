@@ -5,6 +5,8 @@ mod check;
 pub mod delivery;
 pub mod diagnostics;
 pub mod inspect;
+#[cfg(feature = "delivery")]
+pub use inspect::bake_lighting;
 #[cfg(feature = "replay")]
 pub mod mcp;
 #[cfg(feature = "replay")]
