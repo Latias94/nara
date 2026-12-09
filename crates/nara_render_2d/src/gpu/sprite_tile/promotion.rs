@@ -301,6 +301,7 @@ impl NativeScene {
         sprites: &'a SpriteBatches,
         lighting: &[ViewLighting],
         owners: &DrawOwners,
+        canvas: &super::CanvasViews,
     ) -> Result<Vec<SelectedBatch<'a>>, WgpuRenderError> {
         let packet = ctx.frame;
         let mut selected = Vec::new();
@@ -309,7 +310,16 @@ impl NativeScene {
             let Some(view_index) = packet.local_view_index(batch.view_index) else {
                 continue;
             };
-            if batch.instances.is_empty() {
+            if canvas
+                .sprite_runs(
+                    view_index,
+                    sprites,
+                    DrawPosition(index, 0),
+                    batch.instances.len(),
+                )
+                .next()
+                .is_none()
+            {
                 continue;
             }
             let Some(capture) = &batch.material_extension else {

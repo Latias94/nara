@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, ViewLoadOp, ViewMapping2d, ViewportRect,
+    ExtractedView, RenderFramePacket, ViewLoadOp, ViewMapping2d,
     gpu::{
         GraphPass, RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError,
         begin_color_pass, premultiplied_clear_color,
@@ -16,107 +16,23 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, InheritedVisibility};
 use crate::{
     camera::{CameraLayers2d, parallax::ParallaxScratch},
     shader::builtin::{CANVAS_COMPOSITE_2D, CLIP_MASK_2D},
-    sprite_render::{SpriteBatches, subtrees::ExtractedSubtrees},
+    sprite::PainterOrder,
+    sprite_render::{
+        SpriteBatches,
+        clip::{ClipEntry, Mask, ViewClip},
+        subtrees::ExtractedSubtrees,
+    },
 };
 
 use super::{
-    Draw, DrawSource, MeshQueue, PreparedView, RasterClip, append_uniform, draw_list,
-    meshes::QueuedGeometry, pipeline::UniformBindings,
+    Draw, DrawPosition, DrawSource, PreparedView, RasterClip, append_uniform, draw_list,
+    meshes::{HierarchyOrders, QueuedGeometry},
+    pipeline::UniformBindings,
 };
 
 /// Maximum number of nested canvas groups in a single view.
 pub const MAX_CANVAS_GROUP_DEPTH: usize = 4;
 pub(super) const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Scissor {
-    x: u32,
-    y: u32,
-    right: u32,
-    bottom: u32,
-}
-
-impl From<ViewportRect> for Scissor {
-    fn from(viewport: ViewportRect) -> Self {
-        Self {
-            x: viewport.physical_x,
-            y: viewport.physical_y,
-            right: viewport.physical_x.saturating_add(viewport.physical_width),
-            bottom: viewport.physical_y.saturating_add(viewport.physical_height),
-        }
-    }
-}
-
-impl Scissor {
-    fn intersect(self, other: Self) -> Option<Self> {
-        let result = Self {
-            x: self.x.max(other.x),
-            y: self.y.max(other.y),
-            right: self.right.min(other.right),
-            bottom: self.bottom.min(other.bottom),
-        };
-        (result.x < result.right && result.y < result.bottom).then_some(result)
-    }
-
-    pub(super) fn apply(self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_scissor_rect(self.x, self.y, self.right - self.x, self.bottom - self.y);
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Mask {
-    x_axis: [f32; 2],
-    y_axis: [f32; 2],
-    translation: [f32; 2],
-    half_size: [f32; 2],
-    radius: f32,
-    mode: u32,
-    padding: [u32; 2],
-}
-
-impl Mask {
-    fn clip(pixel_from_local: Affine2, clip: ClipMask2d, scissor: &mut Scissor) -> Option<Self> {
-        let half = clip.size * 0.5;
-        let determinant = pixel_from_local.matrix2.determinant();
-        if !half.is_finite()
-            || half.min_element() <= 0.0
-            || !determinant.is_finite()
-            || determinant == 0.0
-        {
-            return clip.inverted.then(Self::zeroed);
-        }
-        let radius = clip.corner_radius.max(0.0).min(half.min_element());
-        let x = pixel_from_local.matrix2.x_axis * half.x;
-        let y = pixel_from_local.matrix2.y_axis * half.y;
-        const PIXEL_EPSILON: f32 = 0.0001;
-        let aligned = (x.y.abs() <= PIXEL_EPSILON && y.x.abs() <= PIXEL_EPSILON)
-            || (x.x.abs() <= PIXEL_EPSILON && y.y.abs() <= PIXEL_EPSILON);
-        if aligned && radius == 0.0 && !clip.inverted {
-            let center = pixel_from_local.translation;
-            let half = x.abs() + y.abs();
-            let minimum = (center - half - Vec2::splat(0.5)).ceil();
-            let maximum = (center + half - Vec2::splat(0.5)).floor() + Vec2::ONE;
-            *scissor = scissor.intersect(Scissor {
-                x: minimum.x as u32,
-                y: minimum.y as u32,
-                right: maximum.x as u32,
-                bottom: maximum.y as u32,
-            })?;
-            return Some(Self::zeroed());
-        }
-        let local_from_pixel = pixel_from_local.inverse();
-        local_from_pixel.is_finite().then(|| Self {
-            x_axis: local_from_pixel.matrix2.x_axis.to_array(),
-            y_axis: local_from_pixel.matrix2.y_axis.to_array(),
-            translation: local_from_pixel.translation.to_array(),
-            half_size: half.to_array(),
-            radius,
-            mode: if clip.inverted { 2 } else { 1 },
-            padding: [0; 2],
-        })
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -127,20 +43,44 @@ struct CompositeUniform {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Placement {
     scope: usize,
-    scissor: Scissor,
-    mask: Option<usize>,
+    clip: ViewClip,
 }
 
-struct ClipEntry {
-    mask: Mask,
-    parent: Option<usize>,
-    offset: u64,
+impl Placement {
+    fn root(view: &ExtractedView) -> Self {
+        Self {
+            scope: 0,
+            clip: ViewClip {
+                scissor: view.viewport.into(),
+                mask: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DrawOrder {
+    painter: PainterOrder,
+    entity: Option<Entity>,
+}
+
+impl DrawOrder {
+    fn cmp(self, other: Self, hierarchy: &HierarchyOrders) -> std::cmp::Ordering {
+        self.painter.cmp(&other.painter).then_with(|| {
+            self.entity
+                .map(|entity| hierarchy.order(entity))
+                .cmp(&other.entity.map(|entity| hierarchy.order(entity)))
+        })
+    }
 }
 
 struct Scope {
     parent: Placement,
     blend: CanvasBlendMode2d,
     composite: CompositeUniform,
+    effective_opacity: f32,
+    order: Option<DrawOrder>,
+    visible: bool,
     depth: usize,
     offset: u64,
 }
@@ -149,12 +89,21 @@ struct Scope {
 pub(super) struct CanvasViews {
     views: Vec<CanvasView>,
     owners: Vec<Range<usize>>,
+    active: bool,
+    group_ordering: bool,
+    ancestry: Vec<Entity>,
+    parallax: ParallaxScratch,
+    hierarchy: HierarchyOrders,
 }
 
 impl CanvasViews {
     pub(super) fn clear(&mut self) {
-        self.views.clear();
+        self.active = false;
         self.owners.clear();
+        self.hierarchy.clear();
+        for view in &mut self.views {
+            view.clear();
+        }
     }
 
     pub(super) fn capture(
@@ -162,52 +111,80 @@ impl CanvasViews {
         world: &World,
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
-        meshes: &MeshQueue,
     ) {
         self.clear();
-        if !world
+        let Some(effects) = world
             .get_resource::<ExtractedSubtrees>()
-            .is_some_and(|extracted| extracted.has_effects)
-        {
+            .filter(|effects| effects.has_effects)
+        else {
             return;
+        };
+        self.active = true;
+        self.group_ordering = effects.has_groups;
+        if self.views.len() < frame.views().len() {
+            self.views
+                .resize_with(frame.views().len(), CanvasView::default);
         }
-        self.views
-            .resize_with(frame.views().len(), CanvasView::default);
+        // Each entity contributes its first painter key before viewport culling. This
+        // includes an offscreen child that still anchors a visible group's composite.
+        for &(view, entity, order) in sprites.canvas_orders.iter() {
+            let Some(index) = frame.local_view_index(view) else {
+                continue;
+            };
+            if let Some(mut capture) = self.view_capture(world, index, &frame.views()[index]) {
+                capture.candidate(entity, order);
+            }
+        }
         let mut end = 0;
-        let mut ancestry = Vec::new();
-        let mut parallax = ParallaxScratch::default();
         for batch in sprites.as_slice() {
             let range = end..end + batch.instances.len();
             end = range.end;
             self.owners.push(range.clone());
-            let Some(view_index) = frame.local_view_index(batch.view_index) else {
+            let Some(index) = frame.local_view_index(batch.view_index) else {
                 continue;
             };
             let Some(owners) = sprites
                 .owners
                 .as_deref()
-                .and_then(|owners| owners.get(range))
+                .and_then(|owners| owners.get(range.clone()))
             else {
                 continue;
             };
-            let view = &frame.views()[view_index];
-            let Some(capture) = ViewCapture::new(world, view, &mut ancestry, &mut parallax) else {
+            let orders = sprites.painter_orders.get(range);
+            let Some(mut capture) = self.view_capture(world, index, &frame.views()[index]) else {
                 continue;
             };
-            let mut capture = capture;
-            for &entity in owners {
-                capture.capture(&mut self.views[view_index], entity);
+            for (instance, &entity) in owners.iter().enumerate() {
+                if let Some(orders) = orders {
+                    capture.candidate(entity, orders[instance]);
+                }
+                capture.draw(entity);
             }
         }
-        for (index, view) in frame.views().iter().enumerate() {
-            let Some(mut capture) = ViewCapture::new(world, view, &mut ancestry, &mut parallax)
-            else {
-                continue;
-            };
-            for mesh in meshes.for_view(index) {
-                capture.capture(&mut self.views[index], mesh.entity);
-            }
+    }
+
+    pub(super) fn view_capture<'a>(
+        &'a mut self,
+        world: &'a World,
+        index: usize,
+        view: &'a ExtractedView,
+    ) -> Option<ViewCapture<'a>> {
+        if !self.active {
+            return None;
         }
+        Some(ViewCapture {
+            world,
+            view,
+            mapping: view.mapping_2d()?,
+            layers: CameraLayers2d::for_view(world.get_resource(), view, |entity| {
+                world.get(entity).copied()
+            }),
+            canvas: &mut self.views[index],
+            ancestry: &mut self.ancestry,
+            parallax: &mut self.parallax,
+            hierarchy: &mut self.hierarchy,
+            group_ordering: self.group_ordering,
+        })
     }
 
     pub(super) fn get(&self, index: usize) -> Option<&CanvasView> {
@@ -218,15 +195,51 @@ impl CanvasViews {
         self.views.iter().any(|view| view.depth != 0)
     }
 
-    pub(super) fn sprite_owners<'a>(
+    pub(super) fn sprite_runs<'a>(
+        &'a self,
+        view: usize,
+        sprites: &'a SpriteBatches,
+        start: DrawPosition,
+        count: usize,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
+        let captured = self
+            .get(view)
+            .zip(self.sprite_owners(sprites, start, count));
+        let mut cursor = 0;
+        std::iter::from_fn(move || {
+            if let Some((canvas, owners)) = captured {
+                while cursor < count && !canvas.visible(owners[cursor]) {
+                    cursor += 1;
+                }
+                let start = cursor;
+                while cursor < count && canvas.visible(owners[cursor]) {
+                    cursor += 1;
+                }
+                (start < cursor).then_some(start..cursor)
+            } else if cursor < count {
+                cursor = count;
+                Some(0..count)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn sprite_range(&self, start: DrawPosition, count: usize) -> Option<Range<usize>> {
+        let offset = self.owners.get(start.0)?.start + start.1;
+        Some(offset..offset + count)
+    }
+
+    fn sprite_owners<'a>(
         &self,
         sprites: &'a SpriteBatches,
-        batch: usize,
+        start: DrawPosition,
+        count: usize,
     ) -> Option<&'a [Entity]> {
         sprites
             .owners
             .as_deref()?
-            .get(self.owners.get(batch)?.clone())
+            .get(self.sprite_range(start, count)?)
     }
 
     pub(super) fn pack_uniforms(
@@ -235,12 +248,15 @@ impl CanvasViews {
         alignment: usize,
     ) -> Result<(), WgpuRenderError> {
         for canvas in &mut self.views {
-            for scope in &mut canvas.scopes {
+            for scope in canvas.scopes.iter_mut().filter(|scope| scope.visible) {
                 scope.offset =
                     append_uniform(bytes, alignment, bytemuck::bytes_of(&scope.composite))?;
             }
-            for entry in &mut canvas.masks {
-                entry.offset = append_uniform(bytes, alignment, bytemuck::bytes_of(&entry.mask))?;
+            if canvas.stencil {
+                for entry in &mut canvas.masks {
+                    entry.offset =
+                        append_uniform(bytes, alignment, bytemuck::bytes_of(&entry.mask))?;
+                }
             }
         }
         Ok(())
@@ -252,53 +268,97 @@ pub(super) struct CanvasView {
     active: bool,
     placements: HashMap<Entity, Option<Placement>>,
     scopes: Vec<Scope>,
-    masks: Vec<ClipEntry>,
+    pub(super) masks: Vec<ClipEntry>,
     pub depth: usize,
     pub stencil: bool,
 }
 
-struct ViewCapture<'a> {
-    world: &'a World,
-    mapping: ViewMapping2d,
-    viewport: ViewportRect,
-    layers: RenderLayers,
-    ancestry: &'a mut Vec<Entity>,
-    parallax: &'a mut ParallaxScratch,
-}
-
-impl<'a> ViewCapture<'a> {
-    fn new(
-        world: &'a World,
-        view: &ExtractedView,
-        ancestry: &'a mut Vec<Entity>,
-        parallax: &'a mut ParallaxScratch,
-    ) -> Option<Self> {
-        Some(Self {
-            world,
-            mapping: view.mapping_2d()?,
-            viewport: view.viewport,
-            layers: CameraLayers2d::for_view(world.get_resource(), view, |entity| {
-                world.get(entity).copied()
-            }),
-            ancestry,
-            parallax,
-        })
+impl CanvasView {
+    fn clear(&mut self) {
+        self.active = false;
+        self.placements.clear();
+        self.scopes.clear();
+        self.masks.clear();
+        self.depth = 0;
+        self.stencil = false;
     }
 
-    fn capture(&mut self, canvas: &mut CanvasView, entity: Entity) {
-        if let Some(placement) = self.placement(canvas, entity) {
-            canvas.stencil |= placement.mask.is_some();
-            if placement.scope != 0 {
-                canvas.depth = canvas.depth.max(canvas.scopes[placement.scope - 1].depth);
+    fn visible(&self, entity: Entity) -> bool {
+        self.placements.get(&entity).is_none_or(|placement| {
+            placement.is_some_and(|placement| !placement.clip.scissor.is_empty())
+        })
+    }
+}
+
+pub(super) struct ViewCapture<'a> {
+    world: &'a World,
+    view: &'a ExtractedView,
+    mapping: ViewMapping2d,
+    layers: RenderLayers,
+    canvas: &'a mut CanvasView,
+    ancestry: &'a mut Vec<Entity>,
+    parallax: &'a mut ParallaxScratch,
+    hierarchy: &'a mut HierarchyOrders,
+    group_ordering: bool,
+}
+
+impl ViewCapture<'_> {
+    pub(super) fn candidate(&mut self, entity: Entity, painter: PainterOrder) -> bool {
+        let Some(placement) = self.placement(entity) else {
+            return false;
+        };
+        let key = DrawOrder {
+            painter,
+            entity: Some(entity),
+        };
+        let mut scope = placement.scope;
+        if self.group_ordering {
+            self.hierarchy.capture(self.world, entity);
+        }
+        while scope != 0 {
+            let group = &mut self.canvas.scopes[scope - 1];
+            if group
+                .order
+                .is_some_and(|previous| !key.cmp(previous, self.hierarchy).is_lt())
+            {
+                break;
             }
+            group.order = Some(key);
+            scope = group.parent.scope;
+        }
+        !placement.clip.scissor.is_empty()
+    }
+
+    pub(super) fn draw(&mut self, entity: Entity) {
+        let Some(placement) = self
+            .placement(entity)
+            .filter(|placement| !placement.clip.scissor.is_empty())
+        else {
+            return;
+        };
+        self.canvas.stencil |= placement.clip.mask.is_some();
+        if placement.scope != 0 {
+            self.canvas.depth = self
+                .canvas
+                .depth
+                .max(self.canvas.scopes[placement.scope - 1].depth);
+        }
+        let mut scope = placement.scope;
+        while scope != 0 {
+            let group = &mut self.canvas.scopes[scope - 1];
+            if group.visible {
+                break;
+            }
+            group.visible = true;
+            scope = group.parent.scope;
         }
     }
 
-    fn placement(&mut self, canvas: &mut CanvasView, entity: Entity) -> Option<Placement> {
+    fn placement(&mut self, entity: Entity) -> Option<Placement> {
         self.ancestry.clear();
         let mut current = entity;
         let mut placement = loop {
-            if let Some(captured) = canvas.placements.get(&current) {
+            if let Some(captured) = self.canvas.placements.get(&current) {
                 break *captured;
             }
             self.ancestry.push(current);
@@ -306,34 +366,25 @@ impl<'a> ViewCapture<'a> {
                 break None;
             }
             let Some(parent) = self.world.get::<ChildOf>(current) else {
-                break Some(Placement {
-                    scope: 0,
-                    scissor: self.viewport.into(),
-                    mask: None,
-                });
+                break Some(Placement::root(self.view));
             };
             current = parent.parent();
         };
         while let Some(entity) = self.ancestry.pop() {
-            placement = placement.and_then(|parent| self.node(canvas, entity, parent));
-            canvas.placements.insert(entity, placement);
+            placement = placement.and_then(|parent| self.node(entity, parent));
+            self.canvas.placements.insert(entity, placement);
         }
         placement
     }
 
-    fn node(
-        &mut self,
-        canvas: &mut CanvasView,
-        entity: Entity,
-        mut placement: Placement,
-    ) -> Option<Placement> {
+    fn node(&mut self, entity: Entity, mut placement: Placement) -> Option<Placement> {
         let node = self.world.get_entity(entity).ok()?;
         let group = node.get::<CanvasGroup2d>();
         let mask = node.get::<ClipMask2d>();
         if group.is_none() && mask.is_none() {
             return Some(placement);
         }
-        canvas.active = true;
+        self.canvas.active = true;
         if node.contains::<Disabled>()
             || node
                 .get::<InheritedVisibility>()
@@ -346,7 +397,12 @@ impl<'a> ViewCapture<'a> {
         }
         let effect = group.copied().unwrap_or_default();
         let opacity = saturate_opacity(effect.opacity) * saturate_opacity(effect.tint.a);
-        if opacity == 0.0 {
+        let effective_opacity = opacity
+            * placement
+                .scope
+                .checked_sub(1)
+                .map_or(1.0, |parent| self.canvas.scopes[parent].effective_opacity);
+        if effective_opacity == 0.0 {
             return None;
         }
         if effect.clip_rect.is_some() || mask.is_some() {
@@ -357,15 +413,15 @@ impl<'a> ViewCapture<'a> {
                 ..Default::default()
             });
             for clip in group_clip.into_iter().chain(mask.copied()) {
-                let mask = Mask::clip(pixel_from_local, clip, &mut placement.scissor)?;
-                if mask.mode != 0 {
-                    let index = canvas.masks.len();
-                    canvas.masks.push(ClipEntry {
+                let mask = Mask::clip(pixel_from_local, clip, &mut placement.clip.scissor)?;
+                if mask.uses_stencil() {
+                    let index = self.canvas.masks.len();
+                    self.canvas.masks.push(ClipEntry {
                         mask,
-                        parent: placement.mask,
+                        parent: placement.clip.mask,
                         offset: 0,
                     });
-                    placement.mask = Some(index);
+                    placement.clip.mask = Some(index);
                 }
             }
         }
@@ -373,18 +429,21 @@ impl<'a> ViewCapture<'a> {
             let depth = if placement.scope == 0 {
                 1
             } else {
-                canvas.scopes[placement.scope - 1].depth + 1
+                self.canvas.scopes[placement.scope - 1].depth + 1
             };
-            canvas.scopes.push(Scope {
+            self.canvas.scopes.push(Scope {
                 parent: placement,
                 blend: effect.blend_mode,
                 composite: CompositeUniform {
                     tint: [effect.tint.r, effect.tint.g, effect.tint.b, opacity],
                 },
+                effective_opacity,
+                order: None,
+                visible: false,
                 depth,
                 offset: 0,
             });
-            placement.scope = canvas.scopes.len();
+            placement.scope = self.canvas.scopes.len();
         }
         Some(placement)
     }
@@ -398,12 +457,12 @@ impl<'a> ViewCapture<'a> {
             affine.translation = pose.presented;
         }
         let scale = Vec2::new(
-            self.viewport.physical_width as f32,
-            -(self.viewport.physical_height as f32),
+            self.view.viewport.physical_width as f32,
+            -(self.view.viewport.physical_height as f32),
         ) * 0.5;
         let origin = Vec2::new(
-            self.viewport.physical_x as f32,
-            self.viewport.physical_y as f32,
+            self.view.viewport.physical_x as f32,
+            self.view.viewport.physical_y as f32,
         ) + scale.abs();
         let pixel_from_local = Affine2::from_cols(
             self.mapping.world_vector_to_clip(affine.matrix2.x_axis) * scale,
@@ -423,97 +482,210 @@ fn saturate_opacity(opacity: f32) -> f32 {
 }
 
 enum Command {
-    Draws(Placement, Vec<Draw>),
+    Draws(ViewClip, Range<usize>),
     Composite(usize),
 }
 
-pub(super) struct CanvasCommands(Vec<Vec<Command>>);
+#[derive(Default)]
+struct ScopeCommands {
+    commands: Vec<Command>,
+    draws: Vec<Draw>,
+    children: Vec<usize>,
+    next_child: usize,
+    used: bool,
+}
 
-impl CanvasView {
-    pub(super) fn commands<'a>(
+impl ScopeCommands {
+    fn clear(&mut self) {
+        self.commands.clear();
+        self.draws.clear();
+        self.children.clear();
+        self.next_child = 0;
+        self.used = false;
+    }
+
+    fn push(&mut self, clip: ViewClip, draw: Draw) {
+        let index = self.draws.len();
+        self.draws.push(draw);
+        if let Some(Command::Draws(previous, range)) = self.commands.last_mut()
+            && *previous == clip
+        {
+            range.end += 1;
+        } else {
+            self.commands.push(Command::Draws(clip, index..index + 1));
+        }
+        self.used = true;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CanvasCommands(Vec<ScopeCommands>);
+
+impl CanvasCommands {
+    pub(super) fn clear(&mut self) {
+        for scope in &mut self.0 {
+            scope.clear();
+        }
+    }
+
+    pub(super) fn visit_draws(&self, scope: usize, visit: &mut impl FnMut(ViewClip, &[Draw])) {
+        let scope = &self.0[scope];
+        for command in &scope.commands {
+            match command {
+                Command::Draws(clip, range) => visit(*clip, &scope.draws[range.clone()]),
+                Command::Composite(child) if self.0[*child].used => self.visit_draws(*child, visit),
+                Command::Composite(_) => {}
+            }
+        }
+    }
+}
+
+impl CanvasViews {
+    pub(super) fn build_commands(
         &self,
+        index: usize,
         view: &ExtractedView,
-        draws: &[Draw],
-        owners: impl Fn(usize) -> Option<&'a [Entity]>,
+        sprites: &SpriteBatches,
         auxiliary: &[QueuedGeometry],
-    ) -> CanvasCommands {
-        let mut commands = CanvasCommands((0..=self.scopes.len()).map(|_| Vec::new()).collect());
-        let mut used = vec![false; self.scopes.len() + 1];
-        let root = Placement {
-            scope: 0,
-            scissor: view.viewport.into(),
-            mask: None,
+        prepared: &mut PreparedView,
+    ) {
+        let canvas = &self.views[index];
+        let commands = &mut prepared.canvas_commands;
+        commands.clear();
+        let count = canvas.scopes.len() + 1;
+        if commands.0.len() < count {
+            commands.0.resize_with(count, ScopeCommands::default);
+        }
+        let scopes = &mut commands.0[..count];
+        let group_order = |group: usize| canvas.scopes[group - 1].order;
+        let compare = |left: DrawOrder, right: DrawOrder| left.cmp(right, &self.hierarchy);
+        for (index, group) in canvas.scopes.iter().enumerate() {
+            if group.visible {
+                scopes[group.parent.scope].children.push(index + 1);
+            }
+        }
+        for scope in scopes.iter_mut() {
+            scope.children.sort_unstable_by(|&left, &right| {
+                match (group_order(left), group_order(right)) {
+                    (Some(left), Some(right)) => compare(left, right),
+                    (left, right) => left.is_some().cmp(&right.is_some()),
+                }
+                .then_with(|| left.cmp(&right))
+            });
+        }
+        let root = Placement::root(view);
+        let placement = |entity| {
+            canvas
+                .placements
+                .get(&entity)
+                .copied()
+                .unwrap_or(Some(root))
         };
-        let placement =
-            |entity: Entity| self.placements.get(&entity).copied().unwrap_or(Some(root));
-        for draw in draws {
+        for draw in &prepared.draws {
             match draw.source {
                 DrawSource::Sprite(start) => {
-                    if let Some(items) = owners(start.0)
-                        .and_then(|owners| owners.get(start.1..start.1 + draw.instances.len()))
-                    {
-                        let mut cursor = draw.instances.start;
-                        // Preserve batching when adjacent instances use the same subtree and scissor.
+                    let batch = &sprites.as_slice()[start.0];
+                    let fallback = PainterOrder {
+                        layer: batch.layer,
+                        z: 0.0,
+                        sort_key: batch.sort_key,
+                        sort_y: 0.0,
+                    };
+                    let range = self.sprite_range(start, draw.instances.len());
+                    let orders = range.and_then(|range| sprites.painter_orders.get(range));
+                    let owners = self.sprite_owners(sprites, start, draw.instances.len());
+                    let order = |index| DrawOrder {
+                        painter: orders.map_or(fallback, |orders| orders[index]),
+                        entity: owners.map(|owners| owners[index]),
+                    };
+                    if let Some(owners) = owners {
+                        let mut offset = 0;
                         for run in
-                            items.chunk_by(|left, right| placement(*left) == placement(*right))
+                            owners.chunk_by(|&left, &right| placement(left) == placement(right))
                         {
-                            let end = cursor + run.len() as u32;
+                            let end = offset + run.len();
                             if let Some(placement) = placement(run[0]) {
-                                self.push(
-                                    &mut commands,
-                                    &mut used,
-                                    placement,
-                                    Draw {
-                                        instances: cursor..end,
-                                        source: DrawSource::Sprite(super::DrawPosition(
-                                            start.0,
-                                            start.1 + (cursor - draw.instances.start) as usize,
-                                        )),
-                                        ..draw.clone()
-                                    },
-                                );
+                                let mut cursor = offset;
+                                let scope = &mut scopes[placement.scope];
+                                while cursor < end {
+                                    let next =
+                                        scope.merge_children(order(cursor), group_order, compare);
+                                    let stop = next.map_or(end, |next| {
+                                        (cursor + 1..end)
+                                            .find(|&index| compare(next, order(index)).is_lt())
+                                            .unwrap_or(end)
+                                    });
+                                    scope.push(
+                                        placement.clip,
+                                        Draw {
+                                            instances: draw.instances.start + cursor as u32
+                                                ..draw.instances.start + stop as u32,
+                                            source: DrawSource::Sprite(DrawPosition(
+                                                start.0,
+                                                start.1 + cursor,
+                                            )),
+                                            ..draw.clone()
+                                        },
+                                    );
+                                    cursor = stop;
+                                }
                             }
-                            cursor = end;
+                            offset = end;
                         }
                     } else {
-                        self.push(&mut commands, &mut used, root, draw.clone());
+                        scopes[0].merge_children(order(0), group_order, compare);
+                        scopes[0].push(root.clip, draw.clone());
                     }
                 }
                 DrawSource::Aux(index) => {
-                    if let Some(placement) =
-                        auxiliary.get(index).and_then(|aux| placement(aux.entity))
-                    {
-                        self.push(&mut commands, &mut used, placement, draw.clone());
+                    let aux = &auxiliary[index];
+                    if let Some(placement) = placement(aux.entity) {
+                        let scope = &mut scopes[placement.scope];
+                        scope.merge_children(
+                            DrawOrder {
+                                painter: aux.order,
+                                entity: Some(aux.entity),
+                            },
+                            group_order,
+                            compare,
+                        );
+                        scope.push(placement.clip, draw.clone());
                     }
                 }
             }
         }
-        commands
+        for index in (0..scopes.len()).rev() {
+            let scope = &mut scopes[index];
+            scope.commands.extend(
+                scope.children[scope.next_child..]
+                    .iter()
+                    .copied()
+                    .map(Command::Composite),
+            );
+            if index != 0 && scope.used {
+                scopes[canvas.scopes[index - 1].parent.scope].used = true;
+            }
+        }
     }
+}
 
-    fn push(
-        &self,
-        commands: &mut CanvasCommands,
-        used: &mut [bool],
-        placement: Placement,
-        draw: Draw,
-    ) {
-        let mut scope = placement.scope;
-        while scope != 0 && !used[scope] {
-            used[scope] = true;
-            let parent = self.scopes[scope - 1].parent.scope;
-            // A flattened group occupies the painter position of its first visible draw.
-            commands.0[parent].push(Command::Composite(scope));
-            scope = parent;
+impl ScopeCommands {
+    fn merge_children(
+        &mut self,
+        current: DrawOrder,
+        group_order: impl Fn(usize) -> Option<DrawOrder>,
+        compare: impl Fn(DrawOrder, DrawOrder) -> std::cmp::Ordering,
+    ) -> Option<DrawOrder> {
+        while let Some(&child) = self.children.get(self.next_child) {
+            if let Some(next) = group_order(child)
+                && !compare(next, current).is_lt()
+            {
+                return Some(next);
+            }
+            self.commands.push(Command::Composite(child));
+            self.next_child += 1;
         }
-        let commands = &mut commands.0[placement.scope];
-        if let Some(Command::Draws(previous, items)) = commands.last_mut()
-            && *previous == placement
-        {
-            items.push(draw);
-        } else {
-            commands.push(Command::Draws(placement, vec![draw]));
-        }
+        None
     }
 }
 
@@ -588,12 +760,17 @@ impl CanvasComposite {
         pass: GraphPass<'_>,
         view: &ExtractedView,
         canvas: &CanvasView,
-        commands: &CanvasCommands,
         prepared: &PreparedView,
     ) -> Result<(), WgpuRenderError> {
-        let targets = (0..=canvas.depth)
-            .map(|index| pass.write(index).map(|bound| bound.target))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut targets = [pass.write(0)?.target; MAX_CANVAS_GROUP_DEPTH + 1];
+        for (index, target) in targets
+            .iter_mut()
+            .enumerate()
+            .take(canvas.depth + 1)
+            .skip(1)
+        {
+            *target = pass.write(index)?.target;
+        }
         let stencil = canvas
             .stencil
             .then(|| pass.write(canvas.depth + 1).map(|bound| bound.target.view))
@@ -605,7 +782,7 @@ impl CanvasComposite {
             stencil,
             mask: None,
             canvas,
-            commands,
+            commands: &prepared.canvas_commands,
             prepared,
         };
         self.scope(&mut recorder, 0, 0, view.load)
@@ -631,11 +808,13 @@ impl CanvasComposite {
             load: ViewLoadOp::Load,
             ..recorder.view
         };
-        for command in &recorder.commands.0[scope] {
+        let commands = &recorder.commands.0[scope];
+        for command in &commands.commands {
             match command {
-                Command::Draws(placement, draws) => {
+                Command::Draws(clip, range) => {
+                    let draws = &commands.draws[range.clone()];
                     if let Some(stencil) = recorder.stencil
-                        && recorder.mask != Some(placement.mask)
+                        && recorder.mask != Some(clip.mask)
                     {
                         let writer = self
                             .stencil
@@ -643,13 +822,13 @@ impl CanvasComposite {
                         writer.write(
                             recorder,
                             stencil,
-                            placement.mask,
+                            clip.mask,
                             (&mut self.bindings, self.frame),
                         )?;
-                        recorder.mask = Some(placement.mask);
+                        recorder.mask = Some(clip.mask);
                     }
                     let clip = RasterClip {
-                        scissor: placement.scissor,
+                        scissor: clip.scissor,
                         stencil: recorder.stencil,
                     };
                     draw_list(
@@ -666,7 +845,7 @@ impl CanvasComposite {
                         draws.iter().map(|draw| draw.instances.len()).sum(),
                     );
                 }
-                Command::Composite(child) => {
+                Command::Composite(child) if recorder.commands.0[*child].used => {
                     self.scope(
                         recorder,
                         *child,
@@ -680,6 +859,7 @@ impl CanvasComposite {
                         &recorder.canvas.scopes[*child - 1],
                     )?;
                 }
+                Command::Composite(_) => {}
             }
         }
         Ok(())
@@ -724,7 +904,7 @@ impl CanvasComposite {
             0.0,
             1.0,
         );
-        scope.parent.scissor.apply(&mut pass);
+        scope.parent.clip.scissor.apply(&mut pass);
         pass.set_bind_group(0, &binding, &[]);
         for &mode in modes {
             let (pipeline, ()) =
@@ -779,6 +959,7 @@ impl<'a> CanvasRecorder<'a, '_> {
 struct StencilWriter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    groups: Vec<wgpu::BindGroup>,
 }
 
 impl StencilWriter {
@@ -809,21 +990,25 @@ impl StencilWriter {
             cache: None,
         });
         let layout = pipeline.get_bind_group_layout(0);
-        Self { pipeline, layout }
+        Self {
+            pipeline,
+            layout,
+            groups: Vec::new(),
+        }
     }
 
     fn write(
-        &self,
+        &mut self,
         recorder: &mut CanvasRecorder<'_, '_>,
         stencil: &wgpu::TextureView,
         mut mask: Option<usize>,
         (bindings, frame): (&mut UniformBindings, u64),
     ) -> Result<(), WgpuRenderError> {
-        let mut groups = Vec::new();
+        self.groups.clear();
         while let Some(index) = mask {
             let entry = &recorder.canvas.masks[index];
             let uniform = recorder.uniform::<Mask>(entry.offset)?;
-            groups.push(bindings.bind(
+            self.groups.push(bindings.bind(
                 recorder.ctx.device,
                 &self.layout,
                 uniform,
@@ -857,12 +1042,13 @@ impl StencilWriter {
             1.0,
         );
         pass.set_pipeline(&self.pipeline);
-        for group in &groups {
+        for group in &self.groups {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
-        ctx.record_draw_calls(groups.len());
+        ctx.record_draw_calls(self.groups.len());
+        self.groups.clear();
         Ok(())
     }
 }

@@ -46,6 +46,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         batch(&views[0], 0, Color::BLACK, Some(second_run)),
         batch(&views[1], 1, Color::WHITE, Some(other_view)),
     ];
+    let (canvas, sprites) = (CanvasViews::default(), SpriteBatches::default());
     let geometry = FrameGeometry::collect(
         &views,
         batches
@@ -53,6 +54,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
             .enumerate()
             .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
         &[],
+        (&canvas, &sprites),
     )
     .unwrap();
     let first = &geometry.views[0].batches;
@@ -78,6 +80,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
             &views,
             [(foreign_chunk.view_index, DrawPosition(0, 0), &foreign_chunk)],
             &[],
+            (&canvas, &sprites),
         ),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
@@ -87,7 +90,8 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         FrameGeometry::collect(
             &views,
             [(overrun.view_index, DrawPosition(0, 0), &overrun)],
-            &[]
+            &[],
+            (&canvas, &sprites),
         ),
         Err(WgpuRenderError::InvalidTarget(_))
     ));
@@ -193,6 +197,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     for batch in &mut batches {
         batch.material_extension = Some(Arc::clone(&material));
     }
+    let (canvas, sprites) = (CanvasViews::default(), SpriteBatches::default());
     let mut geometry = FrameGeometry::collect(
         &views,
         batches
@@ -200,9 +205,19 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
             .enumerate()
             .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
         &[],
+        (&canvas, &sprites),
     )
     .unwrap();
-    let bytes = pack_uniforms(&mut geometry, &views, None, Projection::TileImmediate, 256).unwrap();
+    let mut bytes = Vec::new();
+    pack_uniforms(
+        &mut bytes,
+        &mut geometry,
+        &views,
+        None,
+        Projection::TileImmediate,
+        256,
+    )
+    .unwrap();
     let [first, second] = &geometry.views[..] else {
         panic!("two test views")
     };

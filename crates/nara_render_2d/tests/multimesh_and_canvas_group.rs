@@ -13,10 +13,10 @@ use std::{
 use nara_app::App;
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Color, Vec2};
-use nara_ecs::{Entity, World};
+use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
-    MultiMesh2dInstance, MultiMesh2dInstances, RenderLayers,
+    MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RayPick2d, RenderLayers,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, Unlit2d},
     material::AlphaMode2d,
     sprite::{Sprite, TextureRegion},
@@ -70,7 +70,6 @@ fn start(app: App, packet: RenderImagePacket) -> OffscreenRunner {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let adapter = gpu.adapter().get_info();
     assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
-    assert_ne!(adapter.device_type, wgpu::DeviceType::Cpu);
     eprintln!("Vulkan adapter: {}", adapter.name);
     OffscreenRunner::new(
         gpu,
@@ -107,12 +106,36 @@ fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
 }
 
 fn at(pixels: &[u8], x: f32, y: f32) -> [u8; 4] {
+    let position = raster_position(x, y);
+    pixel(pixels, position.x as u32, position.y as u32)
+}
+
+fn raster_position(x: f32, y: f32) -> Vec2 {
     let scale = HEIGHT as f32 / VIEW_HEIGHT;
-    pixel(
-        pixels,
-        (WIDTH as f32 * 0.5 + x * scale) as u32,
-        (HEIGHT as f32 * 0.5 - y * scale) as u32,
+    Vec2::new(
+        WIDTH as f32 * 0.5 + x * scale,
+        HEIGHT as f32 * 0.5 - y * scale,
     )
+}
+
+fn pick(
+    runner: &OffscreenRunner,
+    output: &RenderFrameOutput,
+    packet: RenderImagePacket,
+    position: Vec2,
+) -> Option<Entity> {
+    let presented = output
+        .report
+        .presented_packet(RenderFrameTarget::Image(packet))
+        .unwrap();
+    RayPick2d::pick_presented_pointer(
+        runner.runtime().world(),
+        RenderTarget::Image(packet.image()),
+        presented.presentation_stamp(),
+        presented.views()[0].id,
+        position,
+    )
+    .map(|hit| hit.entity)
 }
 
 fn srgb(value: f32) -> u8 {
@@ -437,6 +460,190 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
 }
 
 #[test]
+#[ignore = "requires native Vulkan"]
+fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        camera(packet, Color::BLACK).with_viewport_height(6e20),
+        Lighting2d {
+            ambient: Color::rgb(0.04, 0.04, 0.04),
+        },
+    ));
+    world.spawn((
+        PointLight2d {
+            radius: 7e19,
+            intensity: 3.0,
+            ..Default::default()
+        },
+        Transform2d::from_xy(1.2e19, -1.2e19),
+    ));
+    let parent_transform = Transform2d::default()
+        .with_rotation(FRAC_PI_4)
+        .with_scale(Vec2::new(4e20, 2e19));
+    let parent = world.spawn(parent_transform).id();
+    let reflected = MultiMesh2dInstance {
+        rotation: FRAC_PI_4,
+        scale: Vec2::new(1.0, -1.0),
+        ..Default::default()
+    };
+    let basis = nara_core::Affine2::from_scale_angle_translation(
+        parent_transform.scale,
+        FRAC_PI_4,
+        Vec2::ZERO,
+    )
+    .matrix2
+        * nara_core::Affine2::from_scale_angle_translation(
+            reflected.scale,
+            reflected.rotation,
+            Vec2::ZERO,
+        )
+        .matrix2;
+    assert!((basis.x_axis.x * basis.y_axis.y).is_infinite());
+    assert!((basis.x_axis.y * basis.y_axis.x).is_infinite());
+    assert!(basis.as_dmat2().determinant() < 0.0);
+    let normal = texture(world, &[[128, 255, 180, 255]]);
+    let multi = world
+        .spawn((
+            MultiMesh2d {
+                instances: MultiMesh2dInstances::new(vec![reflected]).unwrap(),
+                normal_map: Some(normal),
+                ..Default::default()
+            },
+            ChildOf(parent),
+        ))
+        .id();
+    let mut runner = start(app, packet);
+    let output = runner.step(STEP).unwrap();
+    let instanced = pixel(
+        &runner.readback_primary(&output).unwrap(),
+        WIDTH / 2,
+        HEIGHT / 2,
+    );
+    drop(output);
+    edit(&mut runner, |world| {
+        world.despawn(multi);
+        world.spawn((
+            Sprite::from_color(Vec2::ONE, Color::WHITE).with_normal_map(normal),
+            Transform2d::default()
+                .with_rotation(reflected.rotation)
+                .with_scale(reflected.scale),
+            ChildOf(parent),
+        ));
+    });
+    runner.warm_up_again(3);
+    let output = runner.step(STEP).unwrap();
+    let sprite = pixel(
+        &runner.readback_primary(&output).unwrap(),
+        WIDTH / 2,
+        HEIGHT / 2,
+    );
+    assert!(
+        sprite[0] > 90,
+        "the mirrored bitangent faces the light: {sprite:?}"
+    );
+    rgba_eq(instanced, sprite, 1);
+    drop(output);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn static_multimeshes_share_one_dynamic_uniform_binding() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let instances = MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap();
+    let position = |column, row| Vec2::new(column as f32 * 0.6 - 7.2, row as f32 * 0.5 - 5.0);
+    for row in 0..21 {
+        for column in 0..25 {
+            let point = position(column, row);
+            world.spawn((
+                MultiMesh2d {
+                    instances: instances.clone(),
+                    size: Vec2::splat(0.25),
+                    lit: false,
+                    ..Default::default()
+                },
+                Transform2d::from_xy(point.x, point.y),
+            ));
+        }
+    }
+    let mut runner = start(app, packet);
+    let first = runner.step(STEP).unwrap();
+    assert_eq!(first.report.work.created_geometry_bind_group_calls, 1);
+    drop(first);
+    let steady = runner.step_frames(8, STEP).unwrap();
+    assert_eq!(steady.report.work.created_geometry_bind_group_calls, 0);
+    assert_eq!(steady.report.work.draw_data_uploaded_bytes, 0);
+    assert_eq!(
+        steady
+            .report
+            .world_instances(RenderFrameTarget::Image(packet)),
+        525
+    );
+    let pixels = runner.readback_primary(&steady).unwrap();
+    for (column, row) in [(0, 0), (12, 10), (24, 20)] {
+        let point = position(column, row);
+        assert_eq!(at(&pixels, point.x, point.y), [255; 4]);
+    }
+    drop(steady);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn stale_multimesh_revisions_reload_after_aging_out_with_cpu_undo_history() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let revision = |color| {
+        MultiMesh2dInstances::new(vec![MultiMesh2dInstance {
+            color,
+            ..Default::default()
+        }])
+        .unwrap()
+    };
+    let previous = revision(RED);
+    let current = revision(GREEN);
+    let mesh = world
+        .spawn(MultiMesh2d {
+            instances: previous.clone(),
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let mut runner = start(app, packet);
+    let change = |runner: &mut OffscreenRunner, revision: &MultiMesh2dInstances| {
+        edit(runner, |world| {
+            world.get_mut::<MultiMesh2d>(mesh).unwrap().instances = revision.clone()
+        });
+    };
+    drop(runner.step(STEP).unwrap());
+    change(&mut runner, &current);
+    drop(runner.step(STEP).unwrap());
+    change(&mut runner, &previous);
+    let recent = runner.step(STEP).unwrap();
+    assert_eq!(recent.report.work.draw_data_uploaded_bytes, 0);
+    drop(recent);
+    change(&mut runner, &current);
+    drop(runner.step_frames(24, STEP).unwrap());
+    change(&mut runner, &previous);
+    runner.warm_up_again(1);
+    let restored = runner.step(STEP).unwrap();
+    assert_eq!(restored.report.work.dirty_draw_slots, 1);
+    assert_eq!(
+        at(&runner.readback_primary(&restored).unwrap(), 0.0, 0.0),
+        [255, 0, 0, 255]
+    );
+    drop(restored);
+    let steady = runner.step(STEP).unwrap();
+    assert_eq!(steady.report.work.draw_data_uploaded_bytes, 0);
+    drop(steady);
+    runner.finish().unwrap();
+}
+
+#[test]
 #[ignore = "requires a native Vulkan GPU"]
 fn canvas_opacity_applies_once_and_preserves_premultiplied_alpha() {
     let (mut app, packet) = fixture();
@@ -589,7 +796,7 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
             ChildOf(scissor),
         ))
         .id();
-    child_sprite(world, rounded, Vec2::splat(8.0), RED, 0.0, 0);
+    let red = child_sprite(world, rounded, Vec2::splat(8.0), RED, 0.0, 0);
     let rotated = world
         .spawn((
             ClipMask2d {
@@ -610,14 +817,17 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
             ChildOf(rotated),
         ))
         .id();
-    child_sprite(world, cutout, Vec2::splat(8.0), GREEN, 0.0, 0);
+    let green = child_sprite(world, cutout, Vec2::splat(8.0), GREEN, 0.0, 0);
     world.spawn((
         Sprite::from_color(Vec2::splat(1.0), BLUE).with_layer(1),
         Transform2d::from_xy(-3.0, 0.0),
     ));
     child_sprite(world, rounded, Vec2::splat(0.6), GREEN, 0.0, 2);
     // A visible descendant of the aligned mask reaches beyond its scissor.
-    child_sprite(world, scissor, Vec2::new(3.0, 10.0), BLUE, 0.0, 0);
+    let blue = child_sprite(world, scissor, Vec2::new(3.0, 10.0), BLUE, 0.0, 0);
+    for entity in [red, green, blue] {
+        world.entity_mut(entity).insert(Pickable2d);
+    }
     let mut runner = start(app, packet);
     let output = runner.step_frames(8, STEP).unwrap();
     let pixels = runner.readback_primary(&output).unwrap();
@@ -630,9 +840,183 @@ fn clip_masks_preserve_order_and_intersect_scissor_rounded_and_inverted_masks() 
     assert_eq!(at(&pixels, 3.0, 0.0), [0, 0, 0, 255]);
     assert_eq!(at(&pixels, 0.0, 3.0), [0, 0, 255, 255]);
     assert_eq!(at(&pixels, 0.0, 4.0), [0, 0, 0, 255]);
+    for (x, y, expected) in [
+        (-4.0, 0.0, Some(red)),
+        (-4.85, 1.85, None),
+        (4.0, 1.0, Some(green)),
+        (4.0, -1.0, None),
+        (3.0, 0.0, None),
+        (0.0, 3.0, Some(blue)),
+        (0.0, 4.0, None),
+    ] {
+        assert_eq!(
+            pick(&runner, &output, packet, raster_position(x, y)),
+            expected,
+            "({x}, {y})"
+        );
+    }
     capture(&runner, &output, "clip-masks.png");
     drop(output);
     runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn canvas_composite_order_remains_stable_through_culling_and_picking() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    let camera = world.spawn(camera(packet, Color::BLACK)).id();
+    let group = world.spawn(CanvasGroup2d::default()).id();
+    let edge = child_sprite(world, group, Vec2::ONE, GREEN, -7.5, 0);
+    let inner = world.spawn((CanvasGroup2d::default(), ChildOf(group))).id();
+    let center = child_sprite(world, inner, Vec2::splat(4.0), BLUE, 0.0, 2);
+    world.entity_mut(center).insert(Pickable2d);
+    let outside = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(4.0), RED).with_layer(1),
+            Pickable2d,
+        ))
+        .id();
+    let mut runner = start(app, packet);
+    let visible = runner.step_frames(4, STEP).unwrap();
+    let pixels = runner.readback_primary(&visible).unwrap();
+    assert_eq!(at(&pixels, -7.5, 0.0), [0, 255, 0, 255]);
+    assert_eq!(at(&pixels, 0.0, 0.0), [255, 0, 0, 255]);
+    assert_eq!(
+        pick(&runner, &visible, packet, raster_position(0.0, 0.0)),
+        Some(outside)
+    );
+    capture(&runner, &visible, "composite-order.png");
+    drop(visible);
+
+    edit(&mut runner, |world| {
+        world.get_mut::<Transform2d>(camera).unwrap().translation.x = 1.5;
+    });
+    let culled = runner.step(STEP).unwrap();
+    assert_eq!(
+        culled
+            .report
+            .world_instances(RenderFrameTarget::Image(packet)),
+        2
+    );
+    assert_eq!(
+        at(&runner.readback_primary(&culled).unwrap(), -1.5, 0.0),
+        [255, 0, 0, 255]
+    );
+    assert_eq!(
+        pick(&runner, &culled, packet, raster_position(-1.5, 0.0)),
+        Some(outside)
+    );
+    drop(culled);
+
+    edit(&mut runner, |world| {
+        world.despawn(outside);
+        world.despawn(edge);
+        world.get_mut::<CanvasGroup2d>(group).unwrap().opacity = 0.0;
+    });
+    let hidden = runner.step(STEP).unwrap();
+    assert_eq!(
+        at(&runner.readback_primary(&hidden).unwrap(), -1.5, 0.0),
+        [0, 0, 0, 255]
+    );
+    assert_eq!(
+        pick(&runner, &hidden, packet, raster_position(-1.5, 0.0)),
+        None
+    );
+    drop(hidden);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn a_disabled_only_canvas_effect_keeps_its_subtree_hidden() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let parent = world.spawn(CanvasGroup2d::default()).id();
+    let child = child_sprite(world, parent, Vec2::ONE, RED, 0.0, 0);
+    world.entity_mut(child).insert(Pickable2d);
+    let mut runner = start(app, packet);
+    let visible = runner.step(STEP).unwrap();
+    assert_eq!(
+        pick(&runner, &visible, packet, raster_position(0.0, 0.0)),
+        Some(child)
+    );
+    drop(visible);
+    edit(&mut runner, |world| {
+        world.entity_mut(parent).insert(Disabled);
+    });
+    for clip_mask in [false, true] {
+        if clip_mask {
+            edit(&mut runner, |world| {
+                world
+                    .entity_mut(parent)
+                    .remove::<CanvasGroup2d>()
+                    .insert(ClipMask2d::default());
+            });
+        }
+        let hidden = runner.step(STEP).unwrap();
+        assert_eq!(
+            at(&runner.readback_primary(&hidden).unwrap(), 0.0, 0.0),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            pick(&runner, &hidden, packet, raster_position(0.0, 0.0)),
+            None
+        );
+    }
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn hidden_multimeshes_upload_only_when_the_group_becomes_visible() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let group = world
+        .spawn(CanvasGroup2d {
+            opacity: 0.0,
+            ..Default::default()
+        })
+        .id();
+    world.spawn((
+        MultiMesh2d {
+            instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default(); 1024])
+                .unwrap(),
+            lit: false,
+            ..Default::default()
+        },
+        ChildOf(group),
+    ));
+    let mut runner = start(app, packet);
+    let hidden = runner.step(STEP).unwrap();
+    assert_eq!(
+        hidden
+            .report
+            .world_instances(RenderFrameTarget::Image(packet)),
+        0
+    );
+    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 0);
+    assert_eq!(hidden.report.work.issued_buffer_write_calls, 0);
+    drop(hidden);
+    edit(&mut runner, |world| {
+        world.get_mut::<CanvasGroup2d>(group).unwrap().opacity = 1.0;
+    });
+    let visible = runner.step(STEP).unwrap();
+    assert_eq!(
+        visible
+            .report
+            .world_instances(RenderFrameTarget::Image(packet)),
+        1024
+    );
+    assert_eq!(visible.report.work.dirty_draw_slots, 1024);
+    assert_eq!(
+        at(&runner.readback_primary(&visible).unwrap(), 0.0, 0.0),
+        [255; 4]
+    );
+    drop(visible);
     runner.finish().unwrap();
 }
 

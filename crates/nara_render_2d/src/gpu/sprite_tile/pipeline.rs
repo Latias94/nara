@@ -406,6 +406,7 @@ impl Pipelines {
                     entries: &[uniform_layout_entry(
                         MULTI_MESH_UNIFORM_BYTES,
                         wgpu::ShaderStages::VERTEX,
+                        true,
                     )],
                 })
             }))
@@ -417,6 +418,7 @@ impl Pipelines {
                         entries: &[uniform_layout_entry(
                             VIEW_UNIFORM_BYTES,
                             wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            false,
                         )],
                     })
                 })
@@ -592,6 +594,7 @@ fn material_layout(
     let mut entries = vec![uniform_layout_entry(
         u64::from(declaration.parameters().byte_size()),
         wgpu::ShaderStages::FRAGMENT,
+        false,
     )];
     entries.extend(
         declaration
@@ -605,13 +608,17 @@ fn material_layout(
     })
 }
 
-fn uniform_layout_entry(size: u64, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+fn uniform_layout_entry(
+    size: u64,
+    visibility: wgpu::ShaderStages,
+    has_dynamic_offset: bool,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
+            has_dynamic_offset,
             min_binding_size: wgpu::BufferSize::new(size),
         },
         count: None,
@@ -651,6 +658,18 @@ impl UniformBindings {
         textures: Vec<(u32, wgpu::TextureView)>,
         frame: u64,
     ) -> wgpu::BindGroup {
+        self.bind_counted(device, layout, uniform, textures, frame)
+            .0
+    }
+
+    pub(super) fn bind_counted(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform: wgpu::BufferBinding<'_>,
+        textures: Vec<(u32, wgpu::TextureView)>,
+        frame: u64,
+    ) -> (wgpu::BindGroup, bool) {
         let key = UniformKey {
             layout: layout.clone(),
             buffer: uniform.buffer.clone(),
@@ -660,7 +679,7 @@ impl UniformBindings {
         };
         if let Some((group, used_at)) = self.entries.get_mut(&key) {
             *used_at = frame;
-            return group.clone();
+            return (group.clone(), false);
         }
         let mut entries = Vec::with_capacity(1 + key.textures.len());
         entries.push(wgpu::BindGroupEntry {
@@ -683,7 +702,7 @@ impl UniformBindings {
         if self.entries.len() < MAX_CACHED_UNIFORM_BINDINGS {
             self.entries.insert(key, (group.clone(), frame));
         }
-        group
+        (group, true)
     }
 }
 

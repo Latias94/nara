@@ -21,6 +21,7 @@ use crate::{
     lighting::{LightingSnapshot2d, LightingSources},
     material::AlphaMode2d,
     sprite_render::batching::{NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches},
+    sprite_render::clip::Scissor,
     sprite_render::presentation::{
         DrawPosition, PickLiveness, PresentedPick2d, PresentedSpritePicks2d, PresentedTarget2d,
     },
@@ -29,7 +30,7 @@ use crate::{
 
 use super::lighting::{LightingLayers, PreparedLighting, SOURCE_FORMAT, ShadowGrid, ShadowViews};
 pub use canvas::MAX_CANVAS_GROUP_DEPTH;
-use canvas::{CanvasComposite, CanvasViews, STENCIL_FORMAT, Scissor};
+use canvas::{CanvasCommands, CanvasComposite, CanvasViews, STENCIL_FORMAT};
 use geometry::{BatchGeometry, FrameGeometry, TileBuffers};
 use meshes::{Indices, MeshBuffers2d, MeshQueue};
 use multi_mesh::MultiMeshBuffers;
@@ -66,6 +67,7 @@ pub struct SpriteTilePass {
     sprites: SpriteBatches,
     meshes: MeshQueue,
     canvas: CanvasViews,
+    uniform_bytes: Vec<u8>,
     custom_batches: Vec<Vec<usize>>,
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,
@@ -102,6 +104,7 @@ impl SpriteTilePass {
         self.prepared_ready = false;
         for view in &mut self.prepared {
             view.draws.clear();
+            view.canvas_commands.clear();
             view.view_binding = None;
             view.canvas_uniforms = None;
             view.immediates = None;
@@ -162,9 +165,26 @@ impl SpriteTilePass {
                 .resize_with(views.len(), PreparedView::default);
         }
         if self.meshes.is_empty()
-            && self.sprites.as_slice().iter().all(|batch| {
-                batch.instances.is_empty() || packet.local_view_index(batch.view_index).is_none()
-            })
+            && self
+                .sprites
+                .as_slice()
+                .iter()
+                .enumerate()
+                .all(|(index, batch)| {
+                    packet
+                        .local_view_index(batch.view_index)
+                        .is_none_or(|view| {
+                            self.canvas
+                                .sprite_runs(
+                                    view,
+                                    &self.sprites,
+                                    DrawPosition(index, 0),
+                                    batch.instances.len(),
+                                )
+                                .next()
+                                .is_none()
+                        })
+                })
         {
             return Ok(());
         }
@@ -186,13 +206,19 @@ impl SpriteTilePass {
                             batch,
                         ))
                     });
-            FrameGeometry::collect(views, batches, &self.view_lighting)?
+            FrameGeometry::collect(
+                views,
+                batches,
+                &self.view_lighting,
+                (&self.canvas, &self.sprites),
+            )?
         } else {
             selected = native.select_batches(
                 ctx,
                 &self.sprites,
                 &self.view_lighting,
                 &self.draw_owners,
+                &self.canvas,
             )?;
             let batches = selected.iter().map(|selected| {
                 let batch = selected.batch.as_ref();
@@ -201,7 +227,12 @@ impl SpriteTilePass {
                 }
                 (selected.view_index, selected.position, batch)
             });
-            FrameGeometry::collect(views, batches, &self.view_lighting)?
+            FrameGeometry::collect(
+                views,
+                batches,
+                &self.view_lighting,
+                (&self.canvas, &self.sprites),
+            )?
         };
 
         let alignment = ctx
@@ -209,7 +240,9 @@ impl SpriteTilePass {
             .limits()
             .min_uniform_buffer_offset_alignment
             .max(4);
-        let mut uniform_bytes = pack_uniforms(
+        let uniform_bytes = &mut self.uniform_bytes;
+        pack_uniforms(
+            uniform_bytes,
             &mut geometry,
             views,
             packet.captured_time(),
@@ -217,15 +250,15 @@ impl SpriteTilePass {
             alignment,
         )?;
         self.meshes
-            .pack_uniforms(&mut uniform_bytes, alignment as usize)?;
+            .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.canvas
-            .pack_uniforms(&mut uniform_bytes, alignment as usize)?;
+            .pack_uniforms(uniform_bytes, alignment as usize)?;
         let uniforms = (!uniform_bytes.is_empty())
             .then(|| {
                 ctx.upload_buffer(
                     "nara_scene_uniforms",
                     wgpu::BufferUsages::UNIFORM,
-                    &uniform_bytes,
+                    uniform_bytes,
                 )
             })
             .transpose()?;
@@ -404,6 +437,7 @@ impl RenderViewPass for SpriteTilePass {
             native.tiles.prune(self.frame);
             native.meshes.prune(self.frame);
             native.multi_meshes.prune(self.frame);
+            native.multi_mesh_uniforms.prune(self.frame);
             native.textures.prune(self.frame);
             native.uniforms.prune(self.frame);
             if let Some(canvas) = &mut native.canvas {
@@ -428,9 +462,9 @@ impl RenderViewPass for SpriteTilePass {
         self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
             batches.for_packet(world, frame)
         });
-        self.meshes.capture(world, frame, &self.sprites);
-        self.canvas
-            .capture(world, frame, &self.sprites, &self.meshes);
+        self.canvas.capture(world, frame, &self.sprites);
+        self.meshes
+            .capture(world, frame, &self.sprites, &mut self.canvas);
         self.custom_batches.clear();
         self.custom_batches
             .resize_with(frame.views().len(), Vec::new);
@@ -448,8 +482,17 @@ impl RenderViewPass for SpriteTilePass {
             lighting.stencil = canvas.is_some_and(|canvas| canvas.stencil);
         }
         for (index, batch) in self.sprites.as_slice().iter().enumerate() {
-            if !batch.instances.is_empty()
-                && let Some(view) = frame.local_view_index(batch.view_index)
+            if let Some(view) = frame.local_view_index(batch.view_index)
+                && self
+                    .canvas
+                    .sprite_runs(
+                        view,
+                        &self.sprites,
+                        DrawPosition(index, 0),
+                        batch.instances.len(),
+                    )
+                    .next()
+                    .is_some()
             {
                 if capture_lighting {
                     let lighting = &mut self.view_lighting[view];
@@ -763,7 +806,7 @@ impl RenderViewPass for SpriteTilePass {
         }
         let view_draws = self
             .prepared
-            .get(index)
+            .get_mut(index)
             .ok_or(WgpuRenderError::InvalidTarget("2D view was not prepared"))?;
         let view = if unlit_layer.is_some() {
             ExtractedView {
@@ -774,17 +817,18 @@ impl RenderViewPass for SpriteTilePass {
             *view
         };
         if let Some(canvas) = canvas {
-            let commands = canvas.commands(
+            self.canvas.build_commands(
+                index,
                 &view,
-                &view_draws.draws,
-                |batch| self.canvas.sprite_owners(&self.sprites, batch),
+                &self.sprites,
                 self.meshes.for_view(index),
+                view_draws,
             );
             let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), self.frame);
             native
                 .canvas
                 .get_or_insert_with(|| CanvasComposite::new(ctx.device, self.frame))
-                .record(ctx, pass, &view, canvas, &commands, view_draws)?;
+                .record(ctx, pass, &view, canvas, view_draws)?;
         } else {
             let clip = RasterClip {
                 scissor: view.viewport.into(),
@@ -808,7 +852,7 @@ impl RenderViewPass for SpriteTilePass {
                     .sum(),
             );
         }
-        if self.capture_picks {
+        if self.capture_picks && step != UNLIT_LAYER {
             if self
                 .pick_epoch
                 .as_ref()
@@ -821,18 +865,39 @@ impl RenderViewPass for SpriteTilePass {
                 .pick_epoch
                 .as_ref()
                 .expect("recording has a pick epoch");
-            self.recorded_picks
+            let target = self
+                .recorded_picks
                 .entry(pick_key(ctx.frame))
                 .or_insert_with(|| {
-                    let mut target = capture_presented_picks(
-                        ctx.frame,
-                        &self.sprites,
-                        &self.meshes,
-                        &self.prepared,
-                    );
+                    let mut target = PresentedTarget2d::capture(ctx.frame);
                     target.set_producer_live(Arc::downgrade(live));
                     target
                 });
+            if let Some(picks) = target.pick_list(view.id, self.meshes.layers(index)) {
+                let append = |draws: &[Draw], picks: &mut Vec<PresentedPick2d>| {
+                    capture_draw_picks(draws, &self.sprites, &self.meshes, index, picks);
+                };
+                if let Some(canvas) = canvas {
+                    view_draws
+                        .canvas_commands
+                        .visit_draws(0, &mut |clip, draws| {
+                            let start = picks.geometry.len();
+                            append(draws, &mut picks.geometry);
+                            if start != picks.geometry.len() {
+                                picks.clipped_runs.push((start..picks.geometry.len(), clip));
+                            }
+                        });
+                    if picks
+                        .clipped_runs
+                        .iter()
+                        .any(|(_, clip)| clip.mask.is_some())
+                    {
+                        picks.masks.extend_from_slice(&canvas.masks);
+                    }
+                } else {
+                    append(&view_draws.draws, &mut picks.geometry);
+                }
+            }
         }
         Ok(())
     }
@@ -993,42 +1058,37 @@ impl SpriteBatch {
     }
 }
 
-fn capture_presented_picks(
-    frame: &RenderFramePacket,
+fn capture_draw_picks(
+    draws: &[Draw],
     sprites: &SpriteBatches,
     meshes: &MeshQueue,
-    prepared: &[PreparedView],
-) -> PresentedTarget2d {
-    let mut target = PresentedTarget2d::capture(frame);
-    for (index, (view, prepared)) in frame.views().iter().zip(prepared).enumerate() {
-        let Some(picks) = target.pick_list(view.id, meshes.layers(index)) else {
-            continue;
-        };
-        let mut quads = sprites.picks.as_ref();
-        for draw in &prepared.draws {
-            match draw.source {
-                DrawSource::Sprite(start) => {
-                    let end = DrawPosition(start.0, start.1 + draw.instances.len());
-                    quads = &quads[quads.partition_point(|quad| quad.position < start)..];
-                    let (visible, rest) =
-                        quads.split_at(quads.partition_point(|quad| quad.position < end));
-                    picks.extend(visible.iter().cloned().map(PresentedPick2d::Quad));
-                    quads = rest;
-                }
-                DrawSource::Aux(mesh_index) => {
-                    if let Some(mesh) = meshes.pick(index, mesh_index) {
-                        picks.push(PresentedPick2d::Mesh(mesh));
-                    }
+    view: usize,
+    picks: &mut Vec<PresentedPick2d>,
+) {
+    let mut quads = sprites.picks.as_ref();
+    for draw in draws {
+        match draw.source {
+            DrawSource::Sprite(start) => {
+                let end = DrawPosition(start.0, start.1 + draw.instances.len());
+                quads = &quads[quads.partition_point(|quad| quad.position < start)..];
+                let (visible, rest) =
+                    quads.split_at(quads.partition_point(|quad| quad.position < end));
+                picks.extend(visible.iter().cloned().map(PresentedPick2d::Quad));
+                quads = rest;
+            }
+            DrawSource::Aux(index) => {
+                if let Some(mesh) = meshes.pick(view, index) {
+                    picks.push(PresentedPick2d::Mesh(mesh));
                 }
             }
         }
     }
-    target
 }
 
 #[derive(Default)]
 struct PreparedView {
     draws: Vec<Draw>,
+    canvas_commands: CanvasCommands,
     view_binding: Option<wgpu::BindGroup>,
     canvas_uniforms: Option<wgpu::Buffer>,
     immediates: Option<WgpuTileView>,
@@ -1045,6 +1105,7 @@ struct NativeScene {
     tiles: TileBuffers,
     meshes: MeshBuffers2d,
     multi_meshes: MultiMeshBuffers,
+    multi_mesh_uniforms: UniformBindings,
     tile_projection: Projection,
     uniforms: UniformBindings,
     canvas: Option<CanvasComposite>,
@@ -1071,6 +1132,7 @@ impl NativeScene {
             tiles: TileBuffers::default(),
             meshes: MeshBuffers2d::default(),
             multi_meshes: MultiMeshBuffers::default(),
+            multi_mesh_uniforms: UniformBindings::default(),
             tile_projection: Projection::for_tiles(device),
             uniforms: UniformBindings::default(),
             canvas: None,
@@ -1281,20 +1343,22 @@ impl NativeScene {
             normal_map,
             normal_binding: None,
             view_binding: None,
+            view_uniform_offset: None,
             immediates: None,
         })
     }
 }
 
 fn pack_uniforms(
+    bytes: &mut Vec<u8>,
     geometry: &mut FrameGeometry<'_>,
     views: &[ExtractedView],
     time: Option<CapturedRenderTime>,
     tile_projection: Projection,
     alignment: u32,
-) -> Result<Vec<u8>, WgpuRenderError> {
+) -> Result<(), WgpuRenderError> {
     let alignment = alignment.max(4) as usize;
-    let mut bytes = Vec::new();
+    bytes.clear();
     let mut material_offsets = HashMap::new();
     for (geometry, view) in geometry.views.iter_mut().zip(views) {
         let mut shifted_views = HashMap::new();
@@ -1312,13 +1376,13 @@ fn pack_uniforms(
                     let offset = match shifted_views.entry(key) {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                            append_view_uniform(&mut bytes, alignment, view, time, translation)?,
+                            append_view_uniform(bytes, alignment, view, time, translation)?,
                         ),
                     };
                     draw.shifted_view_offset = Some(offset);
                 } else if geometry.uniform_offset.is_none() {
                     geometry.uniform_offset = Some(append_view_uniform(
-                        &mut bytes,
+                        bytes,
                         alignment,
                         view,
                         time,
@@ -1333,13 +1397,13 @@ fn pack_uniforms(
                 match material_offsets.entry(std::sync::Arc::as_ptr(material)) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                        append_uniform(&mut bytes, alignment, material.binding.uniform_bytes())?,
+                        append_uniform(bytes, alignment, material.binding.uniform_bytes())?,
                     ),
                 };
             draw.uniform_offset = Some(offset);
         }
     }
-    Ok(bytes)
+    Ok(())
 }
 
 fn append_view_uniform(
@@ -1402,6 +1466,7 @@ struct Draw {
     normal_map: Option<wgpu::TextureView>,
     normal_binding: Option<wgpu::BindGroup>,
     view_binding: Option<wgpu::BindGroup>,
+    view_uniform_offset: Option<u32>,
     immediates: Option<WgpuTileView>,
 }
 
@@ -1543,7 +1608,7 @@ fn draw_run(
                 .as_ref()
                 .or(prepared.view_binding.as_ref())
         {
-            pass.set_bind_group(2, view, &[]);
+            pass.set_bind_group(2, view, draw.view_uniform_offset.as_slice());
         }
         if let Some(normal) = &draw.normal_binding {
             pass.set_bind_group(3, normal, &[]);

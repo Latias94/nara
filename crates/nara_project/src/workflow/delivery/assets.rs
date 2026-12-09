@@ -31,8 +31,8 @@ use nara_render_core::{
     shader::validate_post_process_wgsl,
 };
 use nara_render_data::{
-    FoliageField3dSource, LodGroup3d, Mesh2dSource, ParticleEmitter2d, SpriteMaterialData,
-    Terrain3dSource, WorldUi3d, WorldUiSource,
+    FoliageField3dSource, LodGroup3d, Mesh2dSource, MultiMesh2d, ParticleEmitter2d,
+    SpriteMaterialData, Terrain3dSource, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -883,6 +883,7 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
         .and_then(|registry| registry.register::<AudioStreamPlayer>())
         .and_then(|registry| registry.register::<LodGroup3d>())
         .and_then(|registry| registry.register::<Mesh2dSource>())
+        .and_then(|registry| registry.register::<MultiMesh2d>())
         .and_then(|registry| registry.register::<WorldUi3d>())
         .and_then(|registry| registry.register::<ParticleEmitter2d>())
         .and_then(|registry| registry.register::<Terrain3dSource>())
@@ -1008,6 +1009,16 @@ fn record_component_links(
                 links
                     .product_kinds
                     .push((owner, texture, NpakEntryKind::Image, true));
+            }
+        }
+        if let Some(mesh) = row.get::<MultiMesh2d>() {
+            for image in [mesh.texture_source, mesh.normal_map_source]
+                .into_iter()
+                .flatten()
+            {
+                links
+                    .product_kinds
+                    .push((owner, image, NpakEntryKind::Image, true));
             }
         }
         if let Some(map) = row.get::<TilemapSource>() {

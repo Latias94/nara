@@ -375,6 +375,15 @@ pub struct QueuedSpriteItems {
     items: Vec<QueuedSpriteItem>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
+    #[cfg(feature = "wgpu")]
+    pub(super) canvas_order: CanvasQueueOrder,
+}
+
+#[cfg(feature = "wgpu")]
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(super) struct CanvasQueueOrder {
+    pub(super) enabled: bool,
+    pub(super) first: std::collections::HashMap<(usize, Entity), crate::sprite::PainterOrder>,
 }
 
 impl QueuedSpriteItems {
@@ -434,6 +443,10 @@ pub struct SpriteBatches {
     pub(crate) picks: Arc<[crate::sprite_render::presentation::PickQuad2d]>,
     #[cfg(feature = "wgpu")]
     pub(crate) owners: Option<Arc<[Entity]>>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) painter_orders: Arc<[crate::sprite::PainterOrder]>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) canvas_orders: Arc<[(usize, Entity, crate::sprite::PainterOrder)]>,
 }
 
 impl SpriteBatches {
@@ -448,6 +461,8 @@ impl SpriteBatches {
             self.views = None;
             self.picks = Arc::default();
             self.owners = None;
+            self.painter_orders = Arc::default();
+            self.canvas_orders = Arc::default();
         }
     }
 

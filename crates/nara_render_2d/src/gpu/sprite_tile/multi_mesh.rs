@@ -114,6 +114,10 @@ pub(super) const MULTI_MESH_VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'st
         ],
     })];
 
+// Retain a briefly offscreen revision, but charge idle revisions against the GPU cache budget.
+const UNUSED_REVISION_FRAMES: u64 = 16;
+const INSTANCE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 struct ResidentInstances {
     buffer: wgpu::Buffer,
     revision: Weak<u64>,
@@ -125,14 +129,46 @@ pub(super) struct MultiMeshBuffers {
     revisions: HashMap<u64, ResidentInstances>,
     owners: HashMap<(RenderFrameSourceGeneration, Entity), (u64, u64)>,
     staging: Vec<Instance>,
+    eviction_order: Vec<(u64, u64)>,
 }
 
 impl MultiMeshBuffers {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.owners
-            .retain(|_, (_, used_at)| frame.saturating_sub(*used_at) <= 3);
+        self.prune_to_budget(frame, INSTANCE_CACHE_BYTES);
+    }
+
+    fn prune_to_budget(&mut self, frame: u64, budget: u64) {
+        let mut bytes = 0;
         self.revisions.retain(|_, resident| {
-            frame.saturating_sub(resident.last_used) <= 3 || resident.revision.strong_count() > 0
+            if frame.saturating_sub(resident.last_used) > UNUSED_REVISION_FRAMES {
+                return false;
+            }
+            bytes += resident.buffer.size();
+            true
+        });
+        if bytes > budget {
+            let last_rendered_frame = frame.saturating_sub(1);
+            self.eviction_order.clear();
+            // Keep the last frame's working set even when it exceeds the cache budget.
+            // WGPU retains buffers referenced by encoders and submissions after eviction.
+            self.eviction_order.extend(self.revisions.iter().filter_map(
+                |(&revision, resident)| {
+                    (resident.last_used < last_rendered_frame)
+                        .then_some((resident.last_used, revision))
+                },
+            ));
+            self.eviction_order.sort_unstable();
+            for &(_, revision) in &self.eviction_order {
+                if let Some(resident) = self.revisions.remove(&revision) {
+                    bytes -= resident.buffer.size();
+                }
+                if bytes <= budget {
+                    break;
+                }
+            }
+        }
+        self.owners.retain(|_, (revision, used_at)| {
+            frame.saturating_sub(*used_at) <= 3 && self.revisions.contains_key(revision)
         });
     }
 
@@ -211,7 +247,7 @@ impl NativeScene {
         ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMultiMesh2d,
         lighting: &ViewLighting,
-        uniform: (&wgpu::Buffer, u64),
+        uniform: (&wgpu::Buffer, u32),
         index: usize,
     ) -> Result<Draw, WgpuRenderError> {
         let buffer =
@@ -241,17 +277,20 @@ impl NativeScene {
         let layout = self.pipelines.multi_mesh_layout.as_ref().ok_or_else(|| {
             WgpuRenderError::Validation("the MultiMesh2d view layout is missing".into())
         })?;
-        let binding = self.uniforms.bind(
+        let (binding, created) = self.multi_mesh_uniforms.bind_counted(
             ctx.device,
             layout,
             wgpu::BufferBinding {
                 buffer: uniform.0,
-                offset: uniform.1,
+                offset: 0,
                 size: wgpu::BufferSize::new(MULTI_MESH_UNIFORM_BYTES),
             },
             Vec::new(),
             self.frame,
         );
+        if created {
+            ctx.record_geometry_bind_group_creation();
+        }
         Ok(Draw {
             source: DrawSource::Aux(index),
             pipeline: color,
@@ -266,7 +305,12 @@ impl NativeScene {
             normal_map,
             normal_binding: None,
             view_binding: Some(binding),
+            view_uniform_offset: Some(uniform.1),
             immediates: None,
         })
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/sprite_tile/multi_mesh/tests.rs"]
+mod tests;

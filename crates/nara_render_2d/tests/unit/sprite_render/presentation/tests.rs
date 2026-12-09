@@ -39,6 +39,7 @@ fn registered_image_picks_are_revoked_with_their_producer_epoch() {
         capture
             .pick_list(view.id, RenderLayers::default())
             .unwrap()
+            .geometry
             .push(PresentedPick2d::Quad(PickQuad2d {
                 position: DrawPosition(0, 0),
                 entity,

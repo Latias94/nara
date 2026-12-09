@@ -259,6 +259,8 @@ pub(super) struct TileChunkGeometry {
     relative_bounds: ChunkBounds,
     invalid_tile_regions: usize,
     invalid_texture_regions: usize,
+    #[cfg(feature = "wgpu")]
+    first_sort_y: Option<(f32, Option<f32>)>,
 }
 
 impl TileChunkGeometry {
@@ -350,6 +352,15 @@ impl TileChunkGeometry {
             compare_world_sort_y(a.world_sort_y, b.world_sort_y).then_with(|| a.coord.cmp(&b.coord))
         });
         let (cells, instances): (Vec<_>, Vec<_>) = tiles.into_iter().unzip();
+        #[cfg(feature = "wgpu")]
+        let first_sort_y = cells.iter().find(|cell| cell.valid_uv).map(|first| {
+            let relative = cells
+                .iter()
+                .filter(|cell| cell.valid_uv)
+                .filter_map(|cell| cell.sort_y_from_entity)
+                .max_by(f32::total_cmp);
+            (first.world_sort_y, relative)
+        });
         // A change in metadata can leave vertex bytes identical. Keep their GPU identity.
         let geometry = match old_geometry.filter(|old| {
             old.len() == instances.len()
@@ -371,7 +382,18 @@ impl TileChunkGeometry {
             relative_bounds,
             invalid_tile_regions,
             invalid_texture_regions,
+            #[cfg(feature = "wgpu")]
+            first_sort_y,
         }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(super) fn first_sort_y(&self, placement: Option<ParallaxPlacement>) -> Option<f32> {
+        let (world, relative) = self.first_sort_y?;
+        Some(match (placement, relative) {
+            (Some(pose), Some(offset)) => pose.presented.y + offset,
+            _ => world,
+        })
     }
 
     pub(super) fn drawable_indices(&self) -> impl Iterator<Item = usize> + '_ {

@@ -30,6 +30,8 @@ pub(super) struct SpriteViews<'w, 's> {
     visible: Local<'s, Vec<SpriteView>>,
     parallax: ParallaxScene<'w, 's>,
     placements: Local<'s, HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>>,
+    #[cfg(feature = "wgpu")]
+    subtrees: Option<Res<'w, super::subtrees::ExtractedSubtrees>>,
 }
 
 struct SpriteView {
@@ -67,6 +69,8 @@ pub(super) fn queue_sprites(
         visible,
         parallax,
         placements,
+        #[cfg(feature = "wgpu")]
+        subtrees,
     } = &mut cameras;
     visible.clear();
     placements.clear();
@@ -84,6 +88,12 @@ pub(super) fn queue_sprites(
             }),
     );
     let has_parallax = !parallax.is_empty();
+    #[cfg(feature = "wgpu")]
+    {
+        queued.canvas_order.enabled = subtrees
+            .as_ref()
+            .is_some_and(|subtrees| subtrees.has_groups);
+    }
     queue_for_views(
         &mut queued,
         &mut stats,
@@ -113,6 +123,8 @@ fn queue_for_views(
     mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
     queued.clear();
+    #[cfg(feature = "wgpu")]
+    queued.canvas_order.first.clear();
     stats.invalid_texture_regions = 0;
     for sprite in extracted.sprites() {
         if !sprite.texture_region.is_valid() {
@@ -134,6 +146,17 @@ fn queue_for_views(
             .filter(|view| view.layers.intersects(sprite.layers))
         {
             let pose = placement(view.view.id, sprite.entity, view.mapping);
+            #[cfg(feature = "wgpu")]
+            queued.canvas_order.record(
+                view.index,
+                sprite.entity,
+                PainterOrder {
+                    layer: sprite.layer,
+                    z: sprite.world_z,
+                    sort_key: sprite.sort_key,
+                    sort_y: sprite_sort_y(sprite, pose),
+                },
+            );
             if let Some(item) = queue_item(view, sprite, &material, pose, None) {
                 queued.push(item);
             }
@@ -165,6 +188,21 @@ fn queue_for_views(
         {
             let pose = placement(view.view.id, map.entity, view.mapping);
             for chunk in map.chunks.entries.values() {
+                #[cfg(feature = "wgpu")]
+                if queued.canvas_order.enabled
+                    && let Some(sort_y) = chunk.data.first_sort_y(pose)
+                {
+                    queued.canvas_order.record(
+                        view.index,
+                        map.entity,
+                        PainterOrder {
+                            layer: map.layer,
+                            z: map.world_z,
+                            sort_key: map.sort_key,
+                            sort_y,
+                        },
+                    );
+                }
                 if !chunk
                     .data
                     .may_intersect(view.mapping, pose, material.extension.is_none())
@@ -227,19 +265,7 @@ fn queue_item(
         layer: sprite.layer,
         world_z: sprite.world_z,
         sort_key: sprite.sort_key,
-        world_sort_y: if sprite.tracks_world_sort_y
-            && let Some(pose) = placement
-        {
-            sprite.sort_y_from_entity.map_or_else(
-                || {
-                    pose.place(Vec2::new(pose.authored.x, sprite.world_sort_y))
-                        .y
-                },
-                |offset| pose.presented.y + offset,
-            )
-        } else {
-            sprite.world_sort_y
-        },
+        world_sort_y: sprite_sort_y(sprite, placement),
         material: material.key,
         image: material.image.cloned(),
         normal_map: material.normal_map.clone(),
@@ -260,6 +286,38 @@ fn queue_item(
     })
 }
 
+fn sprite_sort_y(sprite: &ExtractedSprite, placement: Option<ParallaxPlacement>) -> f32 {
+    if sprite.tracks_world_sort_y
+        && let Some(pose) = placement
+    {
+        sprite.sort_y_from_entity.map_or_else(
+            || {
+                pose.place(Vec2::new(pose.authored.x, sprite.world_sort_y))
+                    .y
+            },
+            |offset| pose.presented.y + offset,
+        )
+    } else {
+        sprite.world_sort_y
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl super::types::CanvasQueueOrder {
+    fn record(&mut self, view: usize, entity: Entity, order: PainterOrder) {
+        if self.enabled {
+            self.first
+                .entry((view, entity))
+                .and_modify(|first| {
+                    if order.cmp(first).is_lt() {
+                        *first = order;
+                    }
+                })
+                .or_insert(order);
+        }
+    }
+}
+
 pub fn sort_and_batch_sprites(
     mut queued: ResMut<QueuedSpriteItems>,
     mut batches: ResMut<SpriteBatches>,
@@ -276,6 +334,15 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     {
         batches.views = queued.views.clone();
         batches.owners = Some(queued.as_slice().iter().map(|item| item.entity).collect());
+        if queued.canvas_order.enabled {
+            batches.painter_orders = queued.as_slice().iter().map(painter_order).collect();
+            batches.canvas_orders = queued
+                .canvas_order
+                .first
+                .iter()
+                .map(|(&(view, entity), &order)| (view, entity, order))
+                .collect();
+        }
         use crate::sprite_render::presentation::{DrawPosition, PickQuad2d};
         let mut items = queued.as_slice();
         batches.picks = batches
@@ -339,6 +406,9 @@ impl SpriteBatches {
             })
             .collect();
         let mut queued = QueuedSpriteItems::default();
+        queued.canvas_order.enabled = world
+            .get_resource::<super::subtrees::ExtractedSubtrees>()
+            .is_some_and(|subtrees| subtrees.has_groups);
         let mut placements = HashMap::new();
         queue_for_views(
             &mut queued,
@@ -548,16 +618,19 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
 }
 
 pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {
-    let order = |item: &QueuedSpriteItem| PainterOrder {
+    (left.view_order, left.view_index)
+        .cmp(&(right.view_order, right.view_index))
+        .then_with(|| painter_order(left).cmp(&painter_order(right)))
+        .then_with(|| left.source_order.cmp(&right.source_order))
+}
+
+pub(crate) fn painter_order(item: &QueuedSpriteItem) -> PainterOrder {
+    PainterOrder {
         layer: item.layer,
         z: item.world_z,
         sort_key: item.sort_key,
         sort_y: item.world_sort_y,
-    };
-    (left.view_order, left.view_index)
-        .cmp(&(right.view_order, right.view_index))
-        .then_with(|| order(left).cmp(&order(right)))
-        .then_with(|| left.source_order.cmp(&right.source_order))
+    }
 }
 
 fn saturating_u32(value: usize) -> u32 {

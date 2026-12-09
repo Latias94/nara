@@ -1,11 +1,79 @@
-use nara_asset::{AssetServer, AssetStates, Assets};
-use nara_ecs::{Entity, Has, Or, Query, Res, ResMut, Resource, SystemParam, With};
+use std::collections::HashMap;
+
+use nara_asset::{AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets};
+use nara_ecs::{
+    Commands, Entity, Has, IntoScheduleConfigs, Local, Or, Query, Res, ResMut, Resource,
+    SystemParam, With,
+    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+};
 use nara_render_data::{CanvasGroup2d, ClipMask2d, MultiMesh2d, RenderLayers, Unlit2d};
-use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+use nara_scene::{
+    SceneUpdateSet,
+    spatial::{GlobalTransform2d, InheritedVisibility},
+};
 
 use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
 
+use crate::mesh2d::hydration::{AssetRequest, ready_product};
+
 use super::NormalMapState;
+
+pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+    app.init_resource::<ExtractedSubtrees>()?.add_systems(
+        nara_app::CoreStage::TaskUpdate,
+        request_multi_mesh_images
+            .after(AssetLoadSet::Publish)
+            .after(SceneUpdateSet),
+    )?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ImageRequest {
+    asset: Option<AssetRequest<ImageAsset>>,
+    seen: bool,
+}
+
+fn request_multi_mesh_images(
+    mut commands: Commands,
+    meshes: Query<(Entity, &MultiMesh2d)>,
+    server: Option<ResMut<AssetServer>>,
+    images: Option<Res<Assets<ImageAsset>>>,
+    states: Option<Res<AssetStates>>,
+    mut requests: Local<HashMap<AssetProductRef, ImageRequest>>,
+) {
+    let (Some(mut server), Some(images), Some(states)) = (server, images, states) else {
+        return;
+    };
+    for (entity, mesh) in &meshes {
+        for reference in [
+            mesh.texture
+                .is_none()
+                .then_some(mesh.texture_source)
+                .flatten(),
+            mesh.normal_map
+                .is_none()
+                .then_some(mesh.normal_map_source)
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let request = requests.entry(reference).or_default();
+            if !std::mem::replace(&mut request.seen, true) {
+                ready_product(
+                    reference,
+                    &mut request.asset,
+                    &mut server,
+                    &states,
+                    &images,
+                    &mut commands.entity(entity),
+                );
+            }
+        }
+    }
+    requests.retain(|_, request| std::mem::take(&mut request.seen));
+}
 
 #[derive(Clone)]
 pub(crate) struct ExtractedMultiMesh2d {
@@ -22,6 +90,7 @@ pub(crate) struct ExtractedMultiMesh2d {
 pub(crate) struct ExtractedSubtrees {
     pub multi_meshes: Vec<ExtractedMultiMesh2d>,
     pub has_effects: bool,
+    pub has_groups: bool,
 }
 
 type MultiMeshes<'w, 's> = Query<
@@ -36,7 +105,12 @@ type MultiMeshes<'w, 's> = Query<
         Has<Unlit2d>,
     ),
 >;
-type SubtreeEffects<'w, 's> = Query<'w, 's, (), Or<(With<CanvasGroup2d>, With<ClipMask2d>)>>;
+type SubtreeEffects<'w, 's> = Query<
+    'w,
+    's,
+    Has<CanvasGroup2d>,
+    (Allow<Disabled>, Or<(With<CanvasGroup2d>, With<ClipMask2d>)>),
+>;
 
 #[derive(SystemParam)]
 pub(super) struct SubtreeAssets<'w> {
@@ -52,6 +126,7 @@ pub(super) fn extract_subtrees(
     assets: SubtreeAssets,
 ) {
     extracted.has_effects = !effects.is_empty();
+    extracted.has_groups = effects.iter().any(|group| group);
     extracted.multi_meshes.clear();
     let capture = |handle| {
         PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)

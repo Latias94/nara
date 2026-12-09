@@ -8,10 +8,10 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
-use super::{DrawPosition, ViewLighting};
+use super::{DrawPosition, ViewLighting, canvas::CanvasViews};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
-    NormalMapState, SpriteBatch, SpriteBatchKind, SpriteInstance,
+    NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
 };
 use crate::tilemap::TileChunkCoord;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
@@ -171,6 +171,7 @@ impl<'a> FrameGeometry<'a> {
         views: &[ExtractedView],
         batches: impl IntoIterator<Item = (usize, DrawPosition, &'a SpriteBatch)>,
         lighting: &[ViewLighting],
+        (canvas, sprites): (&CanvasViews, &SpriteBatches),
     ) -> Result<Self, WgpuRenderError> {
         let mut frame = Self {
             views: (0..views.len()).map(|_| ViewGeometry::default()).collect(),
@@ -200,57 +201,59 @@ impl<'a> FrameGeometry<'a> {
             let normal_mapped = lighting
                 .get(view_index)
                 .is_some_and(|view| view.normal_mapped(batch));
-            let capacity = || WgpuRenderError::Capacity("scene instances are too large");
-            let start = u32::try_from(match &batch.tile_chunk {
-                Some(chunk) => chunk.first_instance,
-                None if trail => frame.trails.len(),
-                None if normal_mapped => frame.normals.len(),
-                None => frame.dynamic.len(),
-            })
-            .map_err(|_| capacity())?;
-            let count = u32::try_from(batch.instances.len()).map_err(|_| capacity())?;
-            let end = start.checked_add(count).ok_or_else(capacity)?;
-            if let Some(chunk) = &batch.tile_chunk {
-                if end as usize > chunk.geometry.len() {
-                    return Err(WgpuRenderError::InvalidTarget(
-                        "a tile batch exceeds its captured chunk",
-                    ));
+            for range in canvas.sprite_runs(view_index, sprites, position, batch.instances.len()) {
+                let instances = &batch.instances[range.clone()];
+                let capacity = || WgpuRenderError::Capacity("scene instances are too large");
+                let start = u32::try_from(match &batch.tile_chunk {
+                    Some(chunk) => chunk.first_instance + range.start,
+                    None if trail => frame.trails.len(),
+                    None if normal_mapped => frame.normals.len(),
+                    None => frame.dynamic.len(),
+                })
+                .map_err(|_| capacity())?;
+                let count = u32::try_from(instances.len()).map_err(|_| capacity())?;
+                let end = start.checked_add(count).ok_or_else(capacity)?;
+                if let Some(chunk) = &batch.tile_chunk {
+                    if end as usize > chunk.geometry.len() {
+                        return Err(WgpuRenderError::InvalidTarget(
+                            "a tile batch exceeds its captured chunk",
+                        ));
+                    }
+                } else if trail {
+                    frame
+                        .trails
+                        .try_reserve(instances.len())
+                        .map_err(|_| capacity())?;
+                    for instance in instances {
+                        frame.trails.push(TrailInstance::capture(instance)?);
+                    }
+                } else if normal_mapped {
+                    frame
+                        .normals
+                        .try_reserve(instances.len())
+                        .map_err(|_| capacity())?;
+                    frame.normals.extend(
+                        instances.iter().map(|instance| {
+                            NormalQuadInstance::capture(instance, &batch.normal_map)
+                        }),
+                    );
+                } else {
+                    frame
+                        .dynamic
+                        .try_reserve(instances.len())
+                        .map_err(|_| capacity())?;
+                    frame
+                        .dynamic
+                        .extend(instances.iter().map(QuadInstance::from));
                 }
-            } else if trail {
-                frame
-                    .trails
-                    .try_reserve(batch.instances.len())
-                    .map_err(|_| capacity())?;
-                for instance in &batch.instances {
-                    frame.trails.push(TrailInstance::capture(instance)?);
-                }
-            } else if normal_mapped {
-                frame
-                    .normals
-                    .try_reserve(batch.instances.len())
-                    .map_err(|_| capacity())?;
-                frame.normals.extend(
-                    batch
-                        .instances
-                        .iter()
-                        .map(|instance| NormalQuadInstance::capture(instance, &batch.normal_map)),
-                );
-            } else {
-                frame
-                    .dynamic
-                    .try_reserve(batch.instances.len())
-                    .map_err(|_| capacity())?;
-                frame
-                    .dynamic
-                    .extend(batch.instances.iter().map(QuadInstance::from));
+                frame.views[view_index].batches.push(BatchGeometry {
+                    batch,
+                    position: DrawPosition(position.0, position.1 + range.start),
+                    instances: start..end,
+                    uniform_offset: None,
+                    shifted_view_offset: None,
+                });
             }
-            frame.views[view_index].batches.push(BatchGeometry {
-                batch,
-                position,
-                instances: start..end,
-                uniform_offset: None,
-                shifted_view_offset: None,
-            });
         }
         Ok(frame)
     }
