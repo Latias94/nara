@@ -1,0 +1,249 @@
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use bevy_platform::time::Instant;
+
+use super::GpuTraceSpan;
+
+#[cfg(feature = "profiling")]
+mod subscriber;
+
+/// An argument in a span or a sample in a counter event.
+#[derive(Debug, Clone, Copy)]
+pub enum TraceValue<'a> {
+    Text(&'a str),
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Number(f64),
+}
+
+/// Thread-safe recorder with one shared clock and a ring of recent trace events.
+/// CPU events use stable per-thread track IDs and GPU events use the reserved track zero.
+#[derive(Clone)]
+pub struct ChromeTraceRecorder(Arc<Recorder>);
+
+struct Recorder {
+    origin: Instant,
+    max_events: usize,
+    events: Mutex<EventRing>,
+    #[cfg(feature = "profiling")]
+    spans: Mutex<subscriber::SpanState>,
+}
+
+#[derive(Default)]
+struct EventRing {
+    events: VecDeque<String>,
+    dropped: u64,
+}
+
+impl Default for ChromeTraceRecorder {
+    fn default() -> Self {
+        Self::new(100_000)
+    }
+}
+
+impl ChromeTraceRecorder {
+    /// Keeps the latest `max_events` completed records. A capacity of zero discards every record.
+    pub fn new(max_events: usize) -> Self {
+        Self(Arc::new(Recorder {
+            origin: Instant::now(),
+            max_events,
+            events: Mutex::default(),
+            #[cfg(feature = "profiling")]
+            spans: Mutex::default(),
+        }))
+    }
+
+    /// Current timestamp on this recorder's CPU timeline.
+    pub fn now_us(&self) -> u64 {
+        self.timestamp_us(Instant::now())
+    }
+
+    /// Projects a monotonic CPU instant to this recorder's timeline. Earlier instants clamp to zero.
+    pub fn timestamp_us(&self, instant: Instant) -> u64 {
+        instant
+            .saturating_duration_since(self.0.origin)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn record_cpu_span(
+        &self,
+        name: &str,
+        category: &str,
+        start_us: u64,
+        duration_us: u64,
+        args: &[(&str, TraceValue<'_>)],
+    ) {
+        self.record(TraceEvent {
+            name,
+            category,
+            start_us,
+            duration_us: Some(duration_us),
+            gpu: false,
+            args,
+        });
+    }
+
+    pub fn record_gpu_span(&self, span: GpuTraceSpan) {
+        self.record(TraceEvent {
+            name: &span.label,
+            category: "gpu",
+            start_us: span.start_us,
+            duration_us: Some(span.duration_us),
+            gpu: true,
+            args: &[
+                ("target", TraceValue::Text(&span.target)),
+                ("frame_index", TraceValue::Unsigned(span.frame_index)),
+            ],
+        });
+    }
+
+    /// Records numeric series for `name`. Use a distinct argument name for each series.
+    pub fn record_counter(
+        &self,
+        name: &str,
+        category: &str,
+        timestamp_us: u64,
+        values: &[(&str, TraceValue<'_>)],
+    ) {
+        self.record(TraceEvent {
+            name,
+            category,
+            start_us: timestamp_us,
+            duration_us: None,
+            gpu: false,
+            args: values,
+        });
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        lock(&self.0.events).dropped
+    }
+
+    pub fn to_chrome_trace_json(&self) -> String {
+        let ring = lock(&self.0.events);
+        let mut output = String::from(r#"{"traceEvents":["#);
+        for (index, event) in ring.events.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            output.push_str(event);
+        }
+        output.push_str(r#"],"displayTimeUnit":"ms"}"#);
+        output
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn write_chrome_trace_json(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
+        std::fs::write(path, self.to_chrome_trace_json())
+    }
+
+    fn record(&self, event: TraceEvent<'_>) {
+        let mut ring = lock(&self.0.events);
+        let cap = self.0.max_events;
+        if ring.events.len() == cap {
+            ring.events.pop_front();
+            ring.dropped = ring.dropped.saturating_add(1);
+        }
+        if cap > 0 {
+            let tid = if event.gpu { 0 } else { cpu_tid() };
+            ring.events.push_back(event.to_json(tid));
+        }
+    }
+}
+
+struct TraceEvent<'a> {
+    name: &'a str,
+    category: &'a str,
+    start_us: u64,
+    duration_us: Option<u64>,
+    gpu: bool,
+    args: &'a [(&'a str, TraceValue<'a>)],
+}
+
+impl TraceEvent<'_> {
+    fn to_json(&self, tid: u32) -> String {
+        let mut output = String::from(r#"{"name":"#);
+        write_string(&mut output, self.name);
+        output.push_str(r#","cat":"#);
+        write_string(&mut output, self.category);
+        let phase = if self.duration_us.is_some() { 'X' } else { 'C' };
+        let _ = write!(
+            output,
+            ",\"ph\":\"{phase}\",\"pid\":1,\"tid\":{tid},\"ts\":{}",
+            self.start_us
+        );
+        if let Some(duration) = self.duration_us {
+            let _ = write!(output, ",\"dur\":{duration}");
+        }
+        output.push_str(r#","args":{"#);
+        for (index, &(key, value)) in self.args.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            write_string(&mut output, key);
+            output.push(':');
+            match value {
+                TraceValue::Text(value) => write_string(&mut output, value),
+                TraceValue::Bool(value) => {
+                    let _ = write!(output, "{value}");
+                }
+                TraceValue::Signed(value) => {
+                    let _ = write!(output, "{value}");
+                }
+                TraceValue::Unsigned(value) => {
+                    let _ = write!(output, "{value}");
+                }
+                TraceValue::Number(value) if value.is_finite() => {
+                    let _ = write!(output, "{value}");
+                }
+                TraceValue::Number(_) => output.push_str("null"),
+            }
+        }
+        output.push_str("}}");
+        output
+    }
+}
+
+fn write_string(output: &mut String, value: &str) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{8}' => output.push_str("\\b"),
+            '\u{c}' => output.push_str("\\f"),
+            '\0'..='\u{1f}' => {
+                let _ = write!(output, "\\u{:04x}", u32::from(character));
+            }
+            _ => output.push(character),
+        }
+    }
+    output.push('"');
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cpu_tid() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static TID: u32 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|&tid| tid)
+}

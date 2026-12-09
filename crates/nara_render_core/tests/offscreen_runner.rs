@@ -2,8 +2,11 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+#[cfg(feature = "render-diagnostics")]
+use nara_app::profiling::ChromeTraceRecorder;
 use nara_app::{
     App, AppExit, AppExitRequests, FixedTime, RuntimeControl, RuntimeControlRequestResult,
+    profiling::RuntimeBudgetSnapshot,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
@@ -132,7 +135,13 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     runner.step_frames(2, step).unwrap();
     assert!(runner.timing_summary().cpu.is_none());
     let tick = runner.runtime().world().resource::<FixedTime>().tick();
+    #[cfg(feature = "render-diagnostics")]
+    let trace = ChromeTraceRecorder::default();
+    #[cfg(feature = "render-diagnostics")]
+    let cpu_start_us = trace.now_us();
     let mut output = runner.render_current().unwrap();
+    #[cfg(feature = "render-diagnostics")]
+    let cpu_finish_us = trace.now_us();
     assert_eq!(
         runner.runtime().world().resource::<FixedTime>().tick(),
         tick
@@ -170,6 +179,21 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     );
     let summary = runner.timing_summary();
     assert_eq!(summary.cpu.unwrap().samples, 1);
+    let mut budget = RuntimeBudgetSnapshot::from_world(
+        runner.runtime().world(),
+        runner.frame_index(),
+        summary.cpu.unwrap().median.as_secs_f64() * 1_000.0,
+    );
+    runner
+        .renderer()
+        .populate_gpu_budget(&mut budget, &output.report);
+    assert_eq!(budget.gpu_created_buffers, 0);
+    assert_eq!(budget.gpu_created_textures, 0);
+    assert_eq!(
+        budget.gpu_idle_texture_bytes,
+        runner.renderer().estimated_idle_texture_bytes()
+    );
+    assert!(budget.gpu_active_textures >= 2);
     #[cfg(feature = "render-diagnostics")]
     {
         use nara_render_core::gpu::RenderDiagnostics;
@@ -199,6 +223,53 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
             );
             let timings = diagnostics.latest_pass_timings().unwrap();
             assert_eq!(timings.frame.frame_index, 3);
+            assert_eq!(
+                budget.gpu_frame_ms,
+                Some(timings.frame.duration.as_secs_f64() * 1_000.0)
+            );
+            let mut other_frame = RuntimeBudgetSnapshot {
+                frame_index: 2,
+                ..budget
+            };
+            runner
+                .renderer()
+                .populate_gpu_budget(&mut other_frame, &output.report);
+            assert_eq!(other_frame.gpu_frame_ms, None);
+            trace.record_cpu_span(
+                "offscreen CPU",
+                "cpu",
+                cpu_start_us,
+                cpu_finish_us - cpu_start_us,
+                &[],
+            );
+            let spans = runner.renderer().latest_gpu_trace_spans(&trace);
+            assert_eq!(spans.len(), expected.len());
+            let anchor_us = trace.timestamp_us(timings.submitted_at);
+            assert!((cpu_start_us..=cpu_finish_us).contains(&anchor_us));
+            assert!(
+                timings
+                    .passes
+                    .iter()
+                    .any(|pass| pass.start_offset.is_some_and(|offset| !offset.is_zero()))
+            );
+            for (span, pass) in spans.into_iter().zip(timings.passes.iter()) {
+                assert_eq!(span.label, pass.id.0);
+                assert_eq!(span.target, format!("{:?}", pass.target));
+                assert_eq!(span.frame_index, 3);
+                assert_eq!(
+                    span.start_us,
+                    anchor_us + pass.start_offset.unwrap().as_micros() as u64
+                );
+                trace.record_gpu_span(span);
+            }
+            let json = trace.to_chrome_trace_json();
+            assert!(json.contains(r#""name":"offscreen CPU","cat":"cpu","ph":"X""#));
+            assert!(
+                json.contains(
+                    r#""name":"test.offscreen_probe","cat":"gpu","ph":"X","pid":1,"tid":0"#
+                )
+            );
+            assert_eq!(json.matches(r#""frame_index":3"#).count(), expected.len());
             let recorded: Vec<_> = timings
                 .passes
                 .iter()
@@ -211,6 +282,8 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
                 .map(|pass| (pass.target, pass.id))
                 .collect();
             assert_eq!(recorded, expected);
+        } else {
+            assert!(budget.gpu_frame_ms.is_none());
         }
     }
     let synthetic_cache = TextureCache::default();

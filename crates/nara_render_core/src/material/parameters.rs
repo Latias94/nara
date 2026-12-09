@@ -489,4 +489,5 @@ fn encode_field<T: MaterialParameterField>(value: &T) -> Result<Vec<u8>, Materia
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/material/parameters.rs"]
 mod tests;

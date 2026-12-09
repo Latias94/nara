@@ -23,21 +23,8 @@ use super::{
 const UNIFORMITY_RULES_VERSION: u32 = 1;
 
 #[cfg(all(test, feature = "material-3d"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn material_3d_import_version_includes_the_uniformity_rules() {
-        let pre_uniformity = format!(
-            "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.{}.{}",
-            wesl_library_fingerprint(),
-            material_3d_bases_fingerprint(),
-        );
-        let version = Material3dShaderImporter.version();
-        assert_ne!(version, pre_uniformity);
-        assert!(version.contains(&format!(".uniformity{UNIFORMITY_RULES_VERSION}.")));
-    }
-}
+#[path = "../../tests/unit/shader/import.rs"]
+mod tests;
 
 /// Registers the `.post.wesl` and `.post.wgsl` importer for Cook and development project mounts.
 /// The product contains a complete WGSL post-process module with a validated binding layout.

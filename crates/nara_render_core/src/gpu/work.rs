@@ -828,4 +828,5 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/work.rs"]
 mod tests;
