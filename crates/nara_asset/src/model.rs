@@ -16,8 +16,6 @@ mod mesh;
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 mod runtime_loader;
 mod skeleton;
-#[cfg(test)]
-mod tests;
 
 pub use attachments::{
     ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,

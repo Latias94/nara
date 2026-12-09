@@ -11,7 +11,7 @@
 mod pass;
 #[cfg(feature = "wgpu")]
 mod projection;
-#[cfg(all(test, feature = "wgpu"))]
+#[cfg(test)]
 mod tests;
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -32,14 +32,14 @@ pub struct DebugDrawLayers {
     pub shadow_frustums: bool,
 }
 
-/// Engine-generated geometry rebuilt each frame, independently of application-owned queues.
+/// Engine-generated geometry rebuilt on every extract, independently of application-owned queues.
 #[derive(Default, Resource)]
 pub struct DeveloperDebugGeometry {
     pub two_d: DebugDraw2d,
     pub three_d: DebugDraw3d,
 }
 
-/// Ordered developer-overlay systems in [`CoreStage::PostUpdate`].
+/// Ordered developer-overlay systems in [`CoreStage::Extract`], including paused frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum DebugDrawDeveloperSet {
     /// Clears both developer queues before any layer contributes geometry.
@@ -68,7 +68,7 @@ impl Plugin for DebugDrawPlugin {
             .init_resource::<DebugDrawLayers>()?
             .init_resource::<DeveloperDebugGeometry>()?
             .configure_sets(
-                CoreStage::PostUpdate,
+                CoreStage::Extract,
                 (
                     DebugDrawDeveloperSet::Clear,
                     DebugDrawDeveloperSet::Populate,
@@ -76,7 +76,7 @@ impl Plugin for DebugDrawPlugin {
                     .chain(),
             )?
             .add_systems(
-                CoreStage::PostUpdate,
+                CoreStage::Extract,
                 clear_developer_debug_geometry.in_set(DebugDrawDeveloperSet::Clear),
             )?;
         #[cfg(feature = "wgpu")]
@@ -408,6 +408,7 @@ fn append_lines<Point: Copy + PartialEq>(
 #[cfg(test)]
 mod developer_tests {
     use super::*;
+    use nara_app::RuntimeTimeSettings;
     use nara_ecs::Res;
     use std::time::Duration;
 
@@ -428,7 +429,7 @@ mod developer_tests {
         let mut app = App::new();
         app.add_plugin(DebugDrawPlugin).unwrap();
         app.add_systems(
-            CoreStage::PostUpdate,
+            CoreStage::Extract,
             (populate_2d, populate_3d).in_set(DebugDrawDeveloperSet::Populate),
         )
         .unwrap();
@@ -444,6 +445,7 @@ mod developer_tests {
         generated.three_d.set_max_lines(3);
         generated.two_d.line(Vec2::ZERO, Vec2::X, Color::BLACK);
         generated.three_d.line(Vec3::ZERO, Vec3::X, Color::BLACK);
+        world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
 
         for (colliders, navigation) in [
             (false, false),
@@ -455,7 +457,8 @@ mod developer_tests {
             let mut layers = app.world_mut().unwrap().resource_mut::<DebugDrawLayers>();
             layers.colliders = colliders;
             layers.navigation = navigation;
-            app.update_with_delta(Duration::ZERO).unwrap();
+            let frame = app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(frame.status.simulation_paused);
             let generated = app.world().resource::<DeveloperDebugGeometry>();
             assert_eq!(generated.two_d.lines().len(), usize::from(colliders));
             assert_eq!(generated.three_d.lines().len(), usize::from(navigation));

@@ -2,7 +2,7 @@
 
 mod assets;
 mod classification;
-#[cfg(feature = "cook")]
+#[cfg(any(feature = "cook", feature = "heightfield-import"))]
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;

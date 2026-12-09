@@ -1,6 +1,6 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_ecs::{IntoScheduleConfigs, World};
-use nara_render_core::gpu::DeveloperDebugGeometry;
+use nara_render_core::{DebugDrawDeveloperSet, DeveloperDebugGeometry};
 
 use super::DebugDrawLayers;
 
@@ -30,7 +30,10 @@ impl Plugin for DeveloperGeometryPlugin {
         let extract = extract_geometry.after(nara_scene::spatial::propagate_spatial);
         #[cfg(feature = "scene-3d")]
         let extract = extract.after(nara_scene::spatial::propagate_spatial_3d);
-        app.add_systems(CoreStage::Extract, extract)?;
+        app.add_systems(
+            CoreStage::Extract,
+            extract.in_set(DebugDrawDeveloperSet::Populate),
+        )?;
         Ok(())
     }
 }
@@ -132,6 +135,75 @@ fn navigation_lines_show_cylinder_height_and_link_anchors() {
     assert_eq!(lines[0], (Vec3::ZERO, Vec3::Y));
     assert_eq!((lines[1].0 + lines[1].1) * 0.5, Vec3::ZERO);
     assert_eq!((lines[2].0 + lines[2].1) * 0.5, Vec3::Y);
+}
+
+#[cfg(all(test, feature = "nav-3d"))]
+#[test]
+fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
+    use nara_app::RuntimeTimeSettings;
+    use nara_scene::spatial::Transform3d;
+    use std::time::Duration;
+
+    let mut app = App::new();
+    app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
+    #[cfg(not(feature = "render-3d"))]
+    app.add_systems(
+        CoreStage::Extract,
+        nara_scene::spatial::propagate_spatial_3d,
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn((Transform3d::IDENTITY, NavObstacle3d::default()))
+        .id();
+    #[cfg(feature = "render-3d")]
+    {
+        use nara_asset::model::{SkeletonAsset, SkeletonJoint};
+        use nara_core::Affine3A;
+        use nara_render_3d::MeshSkin3d;
+        use nara_scene::spatial::ChildOf;
+        use std::sync::Arc;
+
+        let child = world
+            .spawn((Transform3d::from_translation(Vec3::Y), ChildOf(parent)))
+            .id();
+        let joint = |name: &str, parent| SkeletonJoint {
+            name: name.into(),
+            parent,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        };
+        let skeleton =
+            Arc::new(SkeletonAsset::new(vec![joint("root", None), joint("tip", Some(0))]).unwrap());
+        world.spawn(MeshSkin3d::new(skeleton, vec![parent, child]).unwrap());
+    }
+    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
+    let frame = app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(frame.status.simulation_paused);
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform3d>(parent).unwrap().translation = Vec3::X * 10.0;
+    for (skeletons, navigation) in [(true, true), (false, true), (true, false), (false, false)] {
+        *app.world_mut().unwrap().resource_mut::<DebugDrawLayers>() = DebugDrawLayers {
+            skeletons,
+            navigation,
+            ..Default::default()
+        };
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let geometry = app.world().resource::<DeveloperDebugGeometry>();
+        let lines = geometry.three_d.lines().to_vec();
+        let expected =
+            52 * usize::from(navigation) + usize::from(skeletons && cfg!(feature = "render-3d"));
+        assert_eq!(lines.len(), expected);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| line.points)
+                .all(|point| (point.x - 10.0).abs() < 1.0)
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let rebuilt = app.world().resource::<DeveloperDebugGeometry>();
+        assert_eq!(rebuilt.three_d.lines(), lines);
+    }
 }
 
 #[cfg(feature = "render-3d")]

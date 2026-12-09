@@ -739,8 +739,9 @@ mod tests {
         ));
     }
 
+    #[cfg(any(feature = "image-import", feature = "cook"))]
     #[test]
-    fn multi_block_deflate_png_boundaries_and_u16_max_index_promotion() {
+    fn multi_block_deflate_png_boundaries() {
         use crate::image::{ImageAsset, ImageColorSpace};
 
         // 16383*4 + 1 = 65533, and 128*(128*4+1) = 65664 (crosses 65535 stored DEFLATE block boundary).
@@ -764,7 +765,10 @@ mod tests {
             decoded.mips().next().unwrap().bytes,
             exact_pixels.as_slice()
         );
+    }
 
+    #[test]
+    fn u16_max_index_promotes_and_glb_chunks_stay_padded() {
         // u16::MAX (65535) index must promote to UNSIGNED_INT (5125) and GLB chunks stay 4-byte padded.
         let mut positions = vec![Vec3::ZERO; 65_536];
         positions[65_535] = Vec3::new(1.0, 2.0, 3.0);

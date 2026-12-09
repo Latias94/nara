@@ -1,21 +1,23 @@
 //! CPU import and local cooked artifact caching for authoring tools.
 
-#[cfg(any(unix, windows))]
+#[cfg(all(feature = "cook", any(unix, windows)))]
 mod cache;
 
+#[cfg(feature = "cook")]
 pub use crate::image::{
     ImageContainerCompression, ImageImportCompression, ImageImportError, ImageImportFilter,
     ImageImportSettings,
 };
-#[cfg(any(unix, windows))]
+#[cfg(all(feature = "cook", any(unix, windows)))]
 pub use crate::importer::project_dependencies::{
     ContentFingerprint, DependencyFingerprint, DependencyManifest,
 };
-#[cfg(any(unix, windows))]
+#[cfg(all(feature = "cook", any(unix, windows)))]
 pub use cache::{
     ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheGcReport, ImportCacheKey,
 };
 
+#[cfg(feature = "cook")]
 use crate::{
     AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
     ImporterRegistry, NpakEntryKind,
@@ -23,9 +25,12 @@ use crate::{
 };
 
 /// Version of the PNG-to-NIMG importer, for cache keys.
+#[cfg(feature = "cook")]
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1";
 
+#[cfg(feature = "cook")]
 const PNG_EXTENSIONS: &[&str] = &["png"];
+#[cfg(feature = "cook")]
 const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
 /// Returns the native import target shared by host Cook and development mounts.
@@ -49,6 +54,7 @@ pub fn host_import_target() -> String {
 
 /// Registers the built-in PNG image importer. Leaves `.ktx2` unregistered so projects can install
 /// a dedicated KTX2 decoder until native KTX2 transcoding lands.
+#[cfg(feature = "cook")]
 pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
         IMAGE_IMPORTER,
@@ -78,6 +84,7 @@ pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), Imp
 }
 
 /// Decodes source PNG bytes and encodes base pixels and any generated mips as NIMG.
+#[cfg(feature = "cook")]
 pub fn cook_png(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {
     let settings = ImageImportSettings::from_meta(meta)?;
     let image = decode_png_with_settings(source, settings)?;

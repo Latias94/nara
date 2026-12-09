@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nara_app::App;
 
-use crate::{
+use nara_asset::{
     AssetAppExt, AssetError, AssetLoadError, AssetPlugin, AssetServer, AssetStates, Assets,
     RuntimeAssetMode, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
@@ -149,7 +149,7 @@ fn model_loader_checks_the_linked_clip_kind_and_product_payload_mode() {
 fn development_model_loader_checks_an_imported_link_kind() {
     use std::fs;
 
-    use crate::{ImportedBundle, ImportedProduct, ImporterRegistry};
+    use nara_asset::{ImportedBundle, ImportedProduct, ImporterRegistry};
 
     let reference = product(10, 0);
     let clip = product(10, 5);
@@ -211,7 +211,7 @@ fn watched_image_companion_only_advances_its_own_product_revision() {
 
     use nara_ecs::World;
 
-    use crate::{
+    use nara_asset::{
         Asset, AssetEvent, AssetEventKind, AssetEvents, AssetSlotRevision, AssetVersion, Handle,
         ImportError, ImportedBundle, ImportedProduct, ImporterRegistry,
         image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},

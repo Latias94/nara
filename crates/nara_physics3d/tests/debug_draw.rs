@@ -3,12 +3,12 @@
 use std::{f32::consts::FRAC_PI_2, num::NonZeroU32, time::Duration};
 
 use bevy_ecs::prelude::{Bundle, IntoScheduleConfigs, Res, ResMut};
-use nara_app::{App, CoreStage};
+use nara_app::{App, CoreStage, PluginGroupBuilder, RuntimeTimeSettings};
 use nara_core::{Color, Quat, Vec3};
 use nara_physics3d::{
-    Collider3d, ColliderOffset3d, CompoundCollider3d, Joint3d, JointKind3d, Physics3dPlugin,
-    PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, PhysicsPose3d, PhysicsWorld3d, RigidBody3d,
-    Sensor3d, Sleeping3d, draw_physics_world_3d,
+    Collider3d, ColliderOffset3d, CompoundCollider3d, Joint3d, JointKind3d, PHYSICS_3D_PLUGIN_ID,
+    Physics3dPlugin, PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, PhysicsPose3d,
+    PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d, Sleeping3d, draw_physics_world_3d,
 };
 use nara_render_core::{
     DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
@@ -90,7 +90,7 @@ fn draw_collider(collider: impl Bundle) -> DebugDraw3d {
 }
 
 #[test]
-fn collider_layer_rebuilds_each_frame_and_preserves_other_layers() {
+fn collider_layer_rebuilds_while_paused_and_preserves_other_layers() {
     fn skeleton(layers: Res<DebugDrawLayers>, mut geometry: ResMut<DeveloperDebugGeometry>) {
         if layers.skeletons {
             geometry.three_d.line(Vec3::ZERO, Vec3::Y, Color::BLACK);
@@ -101,7 +101,7 @@ fn collider_layer_rebuilds_each_frame_and_preserves_other_layers() {
     app.add_plugins((PhysicsDebugDraw3dPlugin, DebugDrawPlugin))
         .unwrap();
     app.add_systems(
-        CoreStage::PostUpdate,
+        CoreStage::Extract,
         skeleton.in_set(DebugDrawDeveloperSet::Populate),
     )
     .unwrap();
@@ -119,13 +119,18 @@ fn collider_layer_rebuilds_each_frame_and_preserves_other_layers() {
         ))
         .id();
     app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
 
     for (enabled, expected) in [(false, 1), (true, 13), (true, 13), (false, 1), (true, 13)] {
         app.world_mut()
             .unwrap()
             .resource_mut::<DebugDrawLayers>()
             .colliders = enabled;
-        app.update_with_delta(Duration::ZERO).unwrap();
+        let frame = app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(frame.status.simulation_paused);
         let geometry = app.world().resource::<DeveloperDebugGeometry>();
         assert_eq!(geometry.three_d.lines().len(), expected);
         assert!(has_line(
@@ -159,6 +164,35 @@ fn collider_layer_rebuilds_each_frame_and_preserves_other_layers() {
             .lines()
             .is_empty()
     );
+}
+
+#[test]
+fn disabling_physics_keeps_the_debug_draw_plugin_usable() {
+    let mut app = App::new();
+    app.add_plugins(
+        PluginGroupBuilder::new()
+            .add_default::<Physics3dPlugin>()
+            .add_default::<PhysicsDebugDraw3dPlugin>()
+            .add_default::<DebugDrawPlugin>()
+            .disable_id(PHYSICS_3D_PLUGIN_ID),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(!world.contains_resource::<PhysicsWorld3d>());
+    assert!(world.contains_resource::<PhysicsDebugDraw3dConfig>());
+    world.resource_mut::<DebugDrawLayers>().colliders = true;
+    world
+        .resource_mut::<DebugDraw3d>()
+        .line(Vec3::ZERO, Vec3::X, Color::WHITE);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<DeveloperDebugGeometry>()
+            .three_d
+            .lines()
+            .is_empty()
+    );
+    assert_eq!(app.world().resource::<DebugDraw3d>().lines().len(), 1);
 }
 
 #[test]
@@ -288,6 +322,56 @@ fn hull_and_trimesh_draw_actual_edges_including_triangle_diagonals() {
 }
 
 #[test]
+fn cuboid_convex_hull_draws_only_its_twelve_perimeter_edges() {
+    let vertices: Vec<_> = [-1.0, 1.0]
+        .into_iter()
+        .flat_map(|x| {
+            [-1.0, 1.0]
+                .into_iter()
+                .flat_map(move |y| [-1.0, 1.0].map(|z| Vec3::new(x, y, z)))
+        })
+        .collect();
+    let draw = draw_collider(Collider3d::ConvexHull {
+        points: vertices.clone().into(),
+    });
+    let color = PhysicsDebugDraw3dConfig::default().static_color;
+    assert_eq!(draw.lines().len(), 12);
+    for (i, &a) in vertices.iter().enumerate() {
+        for &b in &vertices[i + 1..] {
+            if a.distance_squared(b) == 4.0 {
+                assert!(has_line(&draw, world_point(a), world_point(b), color));
+            }
+        }
+    }
+}
+
+#[test]
+fn tetrahedron_trimesh_draws_all_six_edges_with_six_remaining_lines() {
+    let vertices = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    let mut app = physics_app();
+    app.world_mut().unwrap().spawn((
+        Transform3d::IDENTITY,
+        Collider3d::TriMesh {
+            vertices: vertices.into(),
+            indices: [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]].into(),
+        },
+    ));
+    app.step_fixed(STEP).unwrap();
+    let mut draw = DebugDraw3d::with_max_lines(7);
+    draw.line(Vec3::ZERO, Vec3::NEG_X, Color::WHITE);
+    let config = PhysicsDebugDraw3dConfig::default();
+    draw_physics_world_3d(app.world().resource::<PhysicsWorld3d>(), &config, &mut draw);
+    assert_valid(&draw);
+    assert_eq!(draw.lines().len(), 7);
+    assert_eq!(draw.lines()[0].points, [Vec3::ZERO, Vec3::NEG_X]);
+    for (i, &a) in vertices.iter().enumerate() {
+        for &b in &vertices[i + 1..] {
+            assert!(has_line(&draw, a, b, config.static_color));
+        }
+    }
+}
+
+#[test]
 fn large_trimesh_samples_across_the_mesh_with_a_small_line_limit() {
     let mut app = physics_app();
     let triangles = 1_000;
@@ -396,6 +480,54 @@ fn heightfield_grid_uses_row_major_heights_and_world_space() {
                 assert!(has_line(&draw, point(row, col), point(row + 1, col), color));
             }
         }
+    }
+}
+
+#[test]
+fn downsampled_heightfield_edges_stay_on_alternating_ridges_and_valleys() {
+    let mut app = physics_app();
+    let (rows, columns) = (65, 65);
+    let heights: Vec<_> = (0..rows * columns)
+        .map(|i| ((i % columns) % 2) as f32 * 8.0)
+        .collect();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            Collider3d::Heightfield {
+                rows,
+                columns,
+                heights: heights.into(),
+                scale: Vec3::new(64.0, 1.0, 64.0),
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let config = PhysicsDebugDraw3dConfig {
+        heightfield_max_lines: 127,
+        ..Default::default()
+    };
+    let mut draw = DebugDraw3d::default();
+    draw_physics_world_3d(physics, &config, &mut draw);
+    assert_valid(&draw);
+    assert_eq!(draw.lines().len(), config.heightfield_max_lines);
+    for line in draw.lines() {
+        let [a, b] = line.points;
+        let delta = (b - a).abs();
+        assert!((delta.x + delta.z - 1.0).abs() < 1e-5);
+        assert!(delta.x == 0.0 || delta.z == 0.0);
+        let midpoint = (a + b) * 0.5;
+        let surface = physics
+            .project_point(midpoint, false, PhysicsQueryFilter3d::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(surface.entity, entity);
+        assert!(
+            surface.distance < 1e-4,
+            "{midpoint:?} is away from {surface:?}"
+        );
     }
 }
 

@@ -1,16 +1,17 @@
-use nara_core::{Affine3A, AssetId, Color, Mat3, Vec2, Vec3, Vec4};
+use nara_core::{Affine3A, AssetId, Color, EntityUuid, Mat3, Vec2, Vec3, Vec4};
 use uuid::Uuid;
 
-use crate::{
-    ImportedProductId,
+use nara_asset::{
+    AssetProductRef, ImportedProductId, NpakEntryKind,
     image::{AddressMode, FilterMode, SamplerDescriptor},
+    model::*,
 };
 
-use super::*;
-
 #[cfg(feature = "cooked")]
+#[path = "support/model_assets/cooked.rs"]
 mod cooked;
 #[cfg(all(feature = "runtime", feature = "cooked"))]
+#[path = "support/model_assets/runtime.rs"]
 mod runtime;
 
 #[test]
