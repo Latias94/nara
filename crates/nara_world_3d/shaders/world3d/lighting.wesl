@@ -19,6 +19,7 @@ struct WorldView {
     caster_direction: vec4f,
     caster_radiance: vec4f,
     cloud_shadow_bounds: vec4f,
+    cloud_shadow_direction: vec4f,
 }
 
 fn to_eye(view: WorldView, world: vec3f) -> vec3f {
@@ -42,7 +43,10 @@ fn world_fog(view: WorldView, shaded: vec3f, world: vec3f) -> vec3f {
 @group(1) @binding(3) var world_cloud_shadow: texture_2d<f32>;
 @group(1) @binding(4) var world_cloud_shadow_sampler: sampler;
 
-fn world_cloud_visibility(view: WorldView, world: vec3f) -> f32 {
+fn world_cloud_visibility(view: WorldView, world: vec3f, toward_light: vec3f) -> f32 {
+    if any(abs(toward_light - view.cloud_shadow_direction.xyz) > vec3f(1e-5)) {
+        return 1.0;
+    }
     return cloud_shadow_visibility(
         world_cloud_shadow,
         world_cloud_shadow_sampler,
@@ -54,7 +58,7 @@ fn world_cloud_visibility(view: WorldView, world: vec3f) -> f32 {
 fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
     let dx = dpdx(world);
     let dy = dpdy(world);
-    let cloud = world_cloud_visibility(view, world);
+    let cloud = world_cloud_visibility(view, world, view.caster_direction.xyz);
     if view.caster_direction.w == 0.0 {
         return cloud;
     }

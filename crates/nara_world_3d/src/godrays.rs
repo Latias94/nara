@@ -7,8 +7,8 @@ use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 
 use crate::gpu::{
     CascadeUniform, ComponentQuery, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
-    VolumeWind, repeat_linear_sampler, rgb, sampler_layout, shader_module, texture_layout,
-    volume_extent, volume_texture,
+    VolumeWind, bounded_celestial_radiance, repeat_linear_sampler, rgb, sampler_layout,
+    shader_module, texture_layout, volume_extent, volume_texture,
 };
 
 /// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
@@ -153,7 +153,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 } else {
                     rgb(sky.moon_color) * sky.moon_intensity
                 };
-            direct.min(celestial)
+            bounded_celestial_radiance(celestial, direct)
         });
         let radiance = rgb(rays.tint) * incident * rays.intensity;
         if radiance.max_element() <= 0.0 {

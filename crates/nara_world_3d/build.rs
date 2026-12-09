@@ -18,7 +18,11 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("TERRAIN_3D", "world3d::terrain")
     },
     BuiltinShader {
-        capabilities: BuiltinCapabilities::Empty,
+        features: &[
+            ("PBR_LIT", true),
+            ("PBR_FULL", false),
+            ("CUSTOM_MATERIAL", false),
+        ],
         ..BuiltinShader::stock("WATER_3D", "world3d::water")
     },
     BuiltinShader {

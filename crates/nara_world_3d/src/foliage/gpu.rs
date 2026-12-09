@@ -445,7 +445,9 @@ pub(super) struct FoliageGpu {
     render_layout: wgpu::BindGroupLayout,
     motion_layout: wgpu::BindGroupLayout,
     wind_sampler: wgpu::Sampler,
-    motion: HashMap<RenderViewId, ViewMotion>,
+    // Shadow cascades share a buffer through ordered encoder copies. The camera retains its
+    // rows separately because color reuses the depth prepass's blade data.
+    motion: HashMap<(RenderViewId, bool), ViewMotion>,
     pipeline_layout: wgpu::PipelineLayout,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
@@ -571,11 +573,12 @@ impl FoliageGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
+        shadow: bool,
         upload: Option<(&wgpu::Buffer, Range<u64>)>,
     ) {
         let motion = self
             .motion
-            .entry(view.view.id)
+            .entry((view.view.id, shadow))
             .or_insert_with(|| ViewMotion {
                 interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
                 bindings: None,
@@ -854,9 +857,10 @@ impl FoliageGpu {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         view: RenderViewId,
+        shadow: bool,
         draws: Range<usize>,
     ) {
-        let motion = self.motion[&view]
+        let motion = self.motion[&(view, shadow)]
             .bindings
             .as_ref()
             .expect("prepared foliage has motion bindings");

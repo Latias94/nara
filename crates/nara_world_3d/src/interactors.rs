@@ -1,11 +1,15 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use bytemuck::Zeroable;
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
-use nara_core::{Vec2, Vec3};
-use nara_ecs::{Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, SystemSet};
+use nara_core::{Mat4, Vec2, Vec3};
+use nara_ecs::{
+    DetectChanges, Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, Resource,
+    SystemSet, World, bevy_ecs::change_detection::Tick,
+};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::ExtractedView;
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, SpatialSet};
 
 pub use nara_render_data::world3d::{
@@ -16,6 +20,47 @@ pub use nara_render_data::world3d::{
 /// World3d's authoritative interactor sampling and velocity reset consumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct WorldInteractorExtractSet;
+
+/// One CPU sample with its captured render-layer membership.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldInteractorSample {
+    pub entity: Entity,
+    pub row: GpuWorldInteractor3d,
+    /// Untagged interactors affect every view.
+    pub render_layers: Option<RenderLayers>,
+}
+
+/// Render-layer sidecar for the authoritative [`WorldInteractorState3d`] snapshot.
+#[derive(Default, Resource)]
+pub struct WorldInteractorLayerSnapshot {
+    tagged: HashMap<Entity, RenderLayers>,
+    state_tick: Option<Tick>,
+}
+
+pub(crate) fn world_interactor_samples(
+    world: &World,
+) -> impl Iterator<Item = WorldInteractorSample> + '_ {
+    let state = world.get_resource_ref::<WorldInteractorState3d>();
+    let layers = world
+        .get_resource::<WorldInteractorLayerSnapshot>()
+        .filter(|snapshot| {
+            state
+                .as_ref()
+                .is_some_and(|state| snapshot.state_tick == Some(state.last_changed()))
+        });
+    state
+        .into_iter()
+        .flat_map(|state| state.into_inner().samples())
+        .map(move |(entity, row)| WorldInteractorSample {
+            entity,
+            row,
+            // A directly extracted state has no companion snapshot. Use the entity's layers.
+            render_layers: layers.map_or_else(
+                || world.get::<RenderLayers>(entity).copied(),
+                |snapshot| snapshot.tagged.get(&entity).copied(),
+            ),
+        })
+}
 
 /// Rows prepared for one view and consumer, in shader iteration order.
 pub struct WorldInteractorSelection {
@@ -57,12 +102,43 @@ pub fn select_view_interactors(
     influence_margin: f32,
     eligible: impl FnMut(&GpuWorldInteractor3d) -> bool,
 ) -> WorldInteractorSelection {
-    InteractorView::new(view, focus).map_or_else(WorldInteractorSelection::default, |view| {
-        view.select(samples, influence_margin, eligible)
-    })
+    let mut selection = WorldInteractorSelection::default();
+    if let Some(view) = InteractorView::new(view, focus) {
+        view.select(
+            &mut selection,
+            samples.iter().map(|(entity, row)| (*entity, row)),
+            influence_margin,
+            eligible,
+        );
+    }
+    selection
 }
 
-struct InteractorView {
+/// Ranks eligible samples that match the view's layers and overlap its frustum.
+/// Untagged samples match every view. Ranking otherwise follows [`select_view_interactors`].
+#[must_use]
+pub fn select_layered_interactors(
+    view: &ExtractedView,
+    view_mask: RenderLayers,
+    samples: &[WorldInteractorSample],
+    focus: Option<Vec3>,
+    influence_margin: f32,
+    eligible: impl FnMut(&GpuWorldInteractor3d) -> bool,
+) -> WorldInteractorSelection {
+    let mut selection = WorldInteractorSelection::default();
+    if let Some(view) = InteractorView::new(view, focus) {
+        view.select_layered(
+            &mut selection,
+            view_mask,
+            samples,
+            influence_margin,
+            eligible,
+        );
+    }
+    selection
+}
+
+pub(crate) struct InteractorView {
     planes: [[f64; 4]; 6],
     frustum_origin: Vec3,
     eye: Vec3,
@@ -70,7 +146,7 @@ struct InteractorView {
 }
 
 impl InteractorView {
-    fn new(view: &ExtractedView, focus: Option<Vec3>) -> Option<Self> {
+    pub(crate) fn new(view: &ExtractedView, focus: Option<Vec3>) -> Option<Self> {
         let mapping = view.mapping_3d()?;
         let (clip, frustum_origin) = mapping
             .relative_world_to_clip_matrix()
@@ -84,6 +160,18 @@ impl InteractorView {
                 mapping.ray(Vec2::ZERO).map(|ray| ray.origin())
             }
         })?;
+        Self::from_clip(clip, frustum_origin, eye, focus)
+    }
+
+    /// Culls with the shadow projection and ranks by distance to the view's eye.
+    pub(crate) fn for_shadow(clip: Mat4, eye: Vec3) -> Option<Self> {
+        Self::from_clip(clip, Vec3::ZERO, eye, None)
+    }
+
+    fn from_clip(clip: Mat4, frustum_origin: Vec3, eye: Vec3, focus: Option<Vec3>) -> Option<Self> {
+        if !clip.is_finite() || !eye.is_finite() {
+            return None;
+        }
         // Normalize after widening so highly scaled or distant projections keep their planes.
         // An infinite far plane has zero normal and imposes no distance constraint.
         let [x, y, z, w] = [0, 1, 2, 3].map(|index| clip.row(index).as_dvec4());
@@ -96,7 +184,7 @@ impl InteractorView {
             }
         });
         let focus = focus.filter(|point| point.is_finite()).unwrap_or(eye);
-        eye.is_finite().then_some(Self {
+        Some(Self {
             planes,
             frustum_origin,
             eye,
@@ -130,23 +218,46 @@ impl InteractorView {
         Some(overlap)
     }
 
-    fn select(
+    pub(crate) fn select_layered(
         &self,
-        samples: &[(Entity, GpuWorldInteractor3d)],
+        selection: &mut WorldInteractorSelection,
+        view_mask: RenderLayers,
+        samples: &[WorldInteractorSample],
+        influence_margin: f32,
+        eligible: impl FnMut(&GpuWorldInteractor3d) -> bool,
+    ) {
+        let samples = samples.iter().filter_map(|sample| {
+            sample
+                .render_layers
+                .is_none_or(|layers| view_mask.intersects(layers))
+                .then_some((sample.entity, &sample.row))
+        });
+        self.select(selection, samples, influence_margin, eligible);
+    }
+
+    fn select<'a>(
+        &self,
+        selection: &mut WorldInteractorSelection,
+        samples: impl Iterator<Item = (Entity, &'a GpuWorldInteractor3d)>,
         influence_margin: f32,
         mut eligible: impl FnMut(&GpuWorldInteractor3d) -> bool,
-    ) -> WorldInteractorSelection {
+    ) {
+        let capacity = MAX_WORLD_INTERACTORS - selection.len;
+        if capacity == 0 {
+            return;
+        }
+        let empty = GpuWorldInteractor3d::zeroed();
         let mut ranked = [RankedSample {
             overlap: Overlap::Base,
             focus_distance: 0.0,
             eye_distance: 0.0,
             entity: Entity::PLACEHOLDER,
-            index: 0,
+            row: &empty,
         }; MAX_WORLD_INTERACTORS];
         let mut len = 0;
         let focus = self.focus.as_dvec3();
         let eye = self.eye.as_dvec3();
-        for (index, (entity, row)) in samples.iter().enumerate() {
+        for (entity, row) in samples {
             if !eligible(row) {
                 continue;
             }
@@ -158,19 +269,17 @@ impl InteractorView {
                 overlap,
                 focus_distance: center.distance_squared(focus),
                 eye_distance: center.distance_squared(eye),
-                entity: *entity,
-                index,
+                entity,
+                row,
             };
             let slot = ranked[..len].partition_point(|other| other.cmp(&entry).is_le());
-            if slot < MAX_WORLD_INTERACTORS {
-                len = (len + 1).min(MAX_WORLD_INTERACTORS);
+            if slot < capacity {
+                len = (len + 1).min(capacity);
                 ranked.copy_within(slot..len - 1, slot + 1);
                 ranked[slot] = entry;
             }
         }
-        let mut selected = WorldInteractorSelection::default();
-        selected.extend(ranked[..len].iter().map(|rank| samples[rank.index].1));
-        selected
+        selection.extend(ranked[..len].iter().map(|rank| *rank.row));
     }
 }
 
@@ -181,15 +290,15 @@ enum Overlap {
 }
 
 #[derive(Clone, Copy)]
-struct RankedSample {
+struct RankedSample<'a> {
     overlap: Overlap,
     focus_distance: f64,
     eye_distance: f64,
     entity: Entity,
-    index: usize,
+    row: &'a GpuWorldInteractor3d,
 }
 
-impl RankedSample {
+impl RankedSample<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.overlap
             .cmp(&other.overlap)
@@ -212,14 +321,16 @@ pub(crate) fn interactor_buffer(
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.init_resource::<WorldInteractorState3d>()?.add_systems(
-        CoreStage::PostUpdate,
-        // Keep sampling and reset consumption in one scheduled system.
-        extract_world_interactors
-            .pipe(clear_velocity_resets)
-            .in_set(WorldInteractorExtractSet)
-            .after(SpatialSet::PostUpdate),
-    )?;
+    app.init_resource::<WorldInteractorState3d>()?
+        .init_resource::<WorldInteractorLayerSnapshot>()?
+        .add_systems(
+            CoreStage::PostUpdate,
+            // Keep sampling and reset consumption in one scheduled system.
+            extract_world_interactors
+                .pipe(clear_velocity_resets)
+                .in_set(WorldInteractorExtractSet)
+                .after(SpatialSet::PostUpdate),
+        )?;
     Ok(())
 }
 
@@ -227,10 +338,33 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 /// [`WorldInteractorExtractSet`].
 pub fn extract_world_interactors(
     time: Res<VirtualTime>,
-    interactors: Query<(Entity, &WorldInteractor3d, &GlobalTransform3d)>,
+    interactors: Query<(
+        Entity,
+        &WorldInteractor3d,
+        &GlobalTransform3d,
+        Option<&RenderLayers>,
+    )>,
     mut state: ResMut<WorldInteractorState3d>,
+    mut layers: Option<ResMut<WorldInteractorLayerSnapshot>>,
 ) {
-    state.extract(time.delta_seconds(), interactors.iter());
+    let mut tagged = layers.as_deref_mut().map(|layers| {
+        layers.tagged.clear();
+        &mut layers.tagged
+    });
+    state.extract(
+        time.delta_seconds(),
+        interactors
+            .iter()
+            .map(|(entity, interactor, transform, mask)| {
+                if let Some((&mask, tagged)) = mask.zip(tagged.as_deref_mut()) {
+                    tagged.insert(entity, mask);
+                }
+                (entity, interactor, transform)
+            }),
+    );
+    if let Some(mut layers) = layers {
+        layers.state_tick = Some(state.last_changed());
+    }
 }
 
 fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &GlobalTransform3d)>) {
@@ -239,5 +373,55 @@ fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &Global
         if interactor.reset_velocity && interactor.enabled && transform.affine().is_finite() {
             interactor.reset_velocity = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_ecs::{Mut, Schedule};
+
+    use super::*;
+
+    #[test]
+    fn authoritative_layer_snapshot_follows_the_sampled_state() {
+        let mut world = World::new();
+        world.init_resource::<VirtualTime>();
+        world.init_resource::<WorldInteractorState3d>();
+        world.init_resource::<WorldInteractorLayerSnapshot>();
+        let original_layers = RenderLayers::layer(2);
+        let entity = world
+            .spawn((
+                WorldInteractor3d::default(),
+                GlobalTransform3d::default(),
+                original_layers,
+            ))
+            .id();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(extract_world_interactors.pipe(clear_velocity_resets));
+        schedule.run(&mut world);
+
+        world.entity_mut(entity).remove::<RenderLayers>();
+        let original = world_interactor_samples(&world).next().unwrap();
+        assert_eq!(original.entity, entity);
+        assert_eq!(original.render_layers, Some(original_layers));
+
+        let new_layers = RenderLayers::layer(3);
+        world.entity_mut(entity).insert(new_layers);
+        world.resource_scope(|world, mut state: Mut<WorldInteractorState3d>| {
+            let mut query = world.query::<(Entity, &WorldInteractor3d, &GlobalTransform3d)>();
+            state.extract(0.0, query.iter(world));
+        });
+        let manual = world_interactor_samples(&world).next().unwrap();
+        assert_eq!(manual.render_layers, Some(new_layers));
+
+        world.entity_mut(entity).remove::<RenderLayers>();
+        schedule.run(&mut world);
+        world.entity_mut(entity).insert(new_layers);
+        let untagged = world_interactor_samples(&world).next().unwrap();
+        assert_eq!(untagged.render_layers, None);
+
+        assert!(world.despawn(entity));
+        schedule.run(&mut world);
+        assert!(world_interactor_samples(&world).next().is_none());
     }
 }

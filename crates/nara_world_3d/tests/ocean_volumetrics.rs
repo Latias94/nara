@@ -838,6 +838,100 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn cloud_projection_shadows_its_directional_caster_on_mesh_and_terrain() {
+        use nara_render_core::PostProcessMode;
+        use nara_world_3d::{Heightfield3dAsset, Terrain3d};
+
+        let mut test = RenderTest::new(129, 97);
+        test.image = test.image.with_post_process_mode(PostProcessMode::Disabled);
+        let mut world = World::new();
+        // The red light is dominant by entity order, but only the blue light projects shadows.
+        let mut lights = [world.spawn_empty().id(), world.spawn_empty().id()];
+        lights.sort_unstable_by_key(|light| light.to_bits());
+        for (entity, color, shadows, position) in [
+            (
+                lights[0],
+                Color::rgb(1.0, 0.0, 0.0),
+                false,
+                Vec3::new(3.0, 12.0, 0.0),
+            ),
+            (
+                lights[1],
+                Color::rgb(0.0, 0.0, 1.0),
+                true,
+                Vec3::new(-3.0, 12.0, 0.0),
+            ),
+        ] {
+            let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Z).unwrap();
+            world.entity_mut(entity).insert((
+                DirectionalLight {
+                    color,
+                    intensity: 1.8,
+                    shadows_enabled: shadows,
+                },
+                transform,
+                GlobalTransform3d::from_transform(transform),
+            ));
+        }
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 256,
+            ..Default::default()
+        });
+        let mesh_pose = Transform3d::from_xyz(-3.0, -0.5, 0.0);
+        world.spawn((
+            Mesh3d(geometry::cuboid(Vec3::new(5.6, 1.0, 8.0)).unwrap()),
+            StandardMaterial::default(),
+            mesh_pose,
+            GlobalTransform3d::from_transform(mesh_pose),
+        ));
+        let mut terrain =
+            Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::new(5.6, 8.0), 1.0).unwrap());
+        terrain.layers[0].base_color = Color::WHITE;
+        terrain.layers[0].uv_scale = 0.0;
+        let terrain_pose = Transform3d::from_xyz(3.0, 0.0, 0.0);
+        world.spawn((
+            terrain,
+            terrain_pose,
+            GlobalTransform3d::from_transform(terrain_pose),
+        ));
+        let camera = world.spawn(Camera3d::default()).id();
+        let view = test.view(
+            camera,
+            ViewportRect::from_extent(test.image.extent()).unwrap(),
+            camera_pose(Vec3::new(0.0, 12.0, 0.5), Vec3::ZERO),
+            Projection3d::Orthographic {
+                viewport_height: 8.0,
+                near: 0.1,
+                far: 50.0,
+            },
+            ViewLoadOp::Clear(Color::BLACK),
+        );
+        let clear = test.draw(&world, &[view]);
+        world.spawn(VolumetricClouds3d {
+            coverage: 1.0,
+            density: 0.12,
+            temporal_blend: 0.0,
+            ..Default::default()
+        });
+        let shadow = test.draw(&world, &[view]);
+        clear.capture("cloud-shadow-two-directionals-clear");
+        shadow.capture("cloud-shadow-two-directionals");
+        for x in [28, 100] {
+            let before = clear.pixel(x, 48);
+            let after = shadow.pixel(x, 48);
+            assert!(
+                before[0] > 80 && before[2] > 80,
+                "unlit receiver at {x}: {before:?}"
+            );
+            assert!(
+                after[0].abs_diff(before[0]) <= 3 && after[2].saturating_add(50) < before[2],
+                "cloud shadow at {x}: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn cloud_history_smooths_jitter_and_camera_cuts_discard_it() {
         let mut test = RenderTest::new(258, 81);
         let mut world = World::new();

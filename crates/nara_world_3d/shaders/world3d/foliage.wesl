@@ -194,7 +194,7 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
     let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
     let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
     let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
-        * (unshadowed_sun(grass.view) * world_cloud_visibility(grass.view, input.world))
+        * (unshadowed_sun(grass.view) * world_cloud_visibility(grass.view, input.world, grass.view.sun_direction.xyz))
         + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * grass.view.caster_radiance.rgb * visibility;
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let indirect = base * (grass.view.ambient.rgb + hemisphere) * ambient_occlusion;

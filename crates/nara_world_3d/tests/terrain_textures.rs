@@ -1,8 +1,14 @@
 #![cfg(not(target_family = "wasm"))]
 
+use std::{path::Path, sync::Arc};
+
 use nara_asset::{
-    AssetProductRef, AssetServer, Assets, Handle,
+    AssetProductRef, AssetServer, Assets, Handle, RuntimeAssetSource, SegmentBudgetConfig,
+    SegmentError, SegmentGet, SegmentMemory, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+    cooked::{AssetBuildManifest, AssetSegmentDescriptor, encode_npak},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    set_runtime_asset_source,
+    source::content_digest,
 };
 use nara_core::{Color, Vec2, Vec3, ViewMapping3d};
 use nara_ecs::{Entity, World};
@@ -11,13 +17,20 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
+    gpu::{
+        GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
+    },
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainLayer3d, install_world_3d_features};
 
 const SIZE: usize = 96;
 const SAMPLES: usize = 33;
+const PROJECTION: Projection3d = Projection3d::Orthographic {
+    viewport_height: 7.0,
+    near: 0.1,
+    far: 40.0,
+};
 
 struct Probe {
     gpu: GpuContext,
@@ -31,7 +44,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(camera: Entity, projection: Projection3d) -> Self {
+    fn new(camera: Entity, pose: Transform3d) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -47,8 +60,7 @@ impl Probe {
             .register_view_pass(ViewDimension::ThreeD, pass)
             .unwrap();
         let extent = Extent2d::new(SIZE as u32, SIZE as u32).unwrap();
-        let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
-        let mapping = projection
+        let mapping = PROJECTION
             .view_mapping(
                 pose.affine().into(),
                 ViewportRect::from_extent(extent).unwrap(),
@@ -99,6 +111,14 @@ impl Probe {
         let y = ((0.5 - ndc.y * 0.5) * SIZE as f32) as usize;
         let i = (y * SIZE + x) * 4;
         pixels[i..i + 4].try_into().unwrap()
+    }
+
+    fn capture(&self, name: &str, pixels: &[u8]) {
+        if let Some(directory) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
+            let path = Path::new(&directory).join(format!("{name}.png"));
+            let extent = self.image.extent();
+            write_rgba8_png(path, extent.width, extent.height, pixels).unwrap();
+        }
     }
 }
 
@@ -152,6 +172,7 @@ fn cliff() -> Terrain3d {
         ..Default::default()
     };
     terrain.layers[3].base_color = Color::WHITE;
+    terrain.layers[3].uv_scale = 0.25;
     terrain
 }
 
@@ -161,13 +182,8 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     let mut world = World::new();
     world.init_resource::<AssetServer>();
     world.init_resource::<Assets<ImageAsset>>();
-    let projection = Projection3d::Orthographic {
-        viewport_height: 7.0,
-        near: 0.1,
-        far: 40.0,
-    };
     let camera = world
-        .spawn(Camera3d::default().with_projection(projection))
+        .spawn(Camera3d::default().with_projection(PROJECTION))
         .id();
     let ambient = world
         .spawn(AmbientLight {
@@ -185,7 +201,8 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     let terrain = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
         .id();
-    let mut probe = Probe::new(camera, projection);
+    let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
+    let mut probe = Probe::new(camera, pose);
     let (fallback, _) = probe.render(&world);
     let fallback_pixel = probe.pixel(&fallback, 1.0, 1.0);
     assert!(
@@ -334,4 +351,173 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     eprintln!(
         "Terrain triplanar above/below {upper:?}/{lower:?}, XZ {top_upper:?}/{top_lower:?}, AO {ao:?}, normal {geometric:?} => {tilted:?}, roughness {rough:?} => {smooth_pixel:?}. One revised texture and three allocation-free frames."
     );
+}
+
+struct NoSegmentTransfers;
+
+impl SegmentTransport for NoSegmentTransfers {
+    fn get(&self, _: SegmentGet, _: SegmentSink) -> Result<Box<dyn Send + Sync>, SegmentError> {
+        panic!("terrain staging must not start segment transfers");
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_array_retries_under_the_segmented_staging_budget() {
+    const BUDGET: usize = 128 * 1024;
+    const EDGE: u32 = 512;
+    let boot = encode_npak(&[]).unwrap();
+    let manifest = AssetBuildManifest::new(
+        AssetSegmentDescriptor {
+            byte_len: boot.len() as u64,
+            digest: content_digest(&boot).into(),
+            product_count: 0,
+            dependencies: Vec::new(),
+        },
+        Vec::new(),
+        Default::default(),
+    )
+    .unwrap();
+    let backend = SegmentedAssetBackend::new(
+        manifest,
+        NoSegmentTransfers,
+        SegmentBudgetConfig {
+            gpu_staging_bytes: BUDGET,
+            ..Default::default()
+        },
+    );
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    set_runtime_asset_source(&mut world, RuntimeAssetSource::new(backend.clone())).unwrap();
+    let camera = world
+        .spawn(Camera3d::default().with_projection(PROJECTION))
+        .id();
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.6,
+    });
+    let (albedo, handle) = install_image(&mut world, 4);
+    let mut terrain = cliff();
+    terrain.layers[3].base_color_texture = Some(albedo);
+    world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
+    let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
+    let mut probe = Probe::new(camera, pose);
+    probe.gpu.callbacks().set_wake_hook(Some(Arc::new(|| {})));
+    let (untextured, _) = probe.render(&world);
+    let neutral = probe.pixel(&untextured, 1.0, 1.0);
+    assert!(
+        neutral[0] > 100,
+        "neutral terrain should be visible: {neutral:?}"
+    );
+    probe.gpu.callbacks().take_redraw_request();
+
+    let occupied = backend.reserve_gpu_staging(BUDGET).unwrap();
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(EDGE, EDGE),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            [225, 35, 22, 255].repeat((EDGE * EDGE) as usize),
+        )
+        .unwrap(),
+    );
+    for _ in 0..2 {
+        let (pending, work) = probe.render(&world);
+        assert_eq!(probe.pixel(&pending, 1.0, 1.0), neutral);
+        assert_eq!(work.issued_texture_write_calls, 0, "{work:?}");
+        assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), BUDGET);
+        assert!(probe.gpu.callbacks().take_redraw_request());
+    }
+    drop(occupied);
+
+    let (resident, work) = probe.render(&world);
+    probe.capture("terrain-budget-array", &resident);
+    let red = probe.pixel(&resident, 1.0, 1.0);
+    assert!(
+        red[0] > red[2].saturating_add(70),
+        "stitched terrain array: {red:?}"
+    );
+    // Per layer, the 512² and 256² levels use eight and two writes. The other eight
+    // levels fit in a single write each. The backend enforces the limit on each lease.
+    assert_eq!(work.issued_texture_write_calls, 4 * (8 + 2 + 8), "{work:?}");
+    assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), 0);
+    let (steady, work) = probe.render(&world);
+    assert_eq!(probe.pixel(&steady, 1.0, 1.0), red);
+    assert_eq!(work.issued_texture_write_calls, 0, "{work:?}");
+    assert_eq!(work.created_texture_calls, 0, "{work:?}");
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() {
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    let camera = world
+        .spawn(Camera3d::default().with_projection(PROJECTION))
+        .id();
+    world.spawn(AmbientLight {
+        color: Color::BLACK,
+        intensity: 0.0,
+    });
+    let sun_pose = |sign| {
+        let toward_sun = Vec3::new(0.9 * sign, 0.25, -0.45);
+        Transform3d::looking_at(toward_sun, Vec3::ZERO, Vec3::Y).unwrap()
+    };
+    let light = world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 1.7,
+                shadows_enabled: false,
+            },
+            GlobalTransform3d::from_transform(sun_pose(1.0)),
+        ))
+        .id();
+    let (normal, handle) = install_image(&mut world, 5);
+    let mut terrain =
+        Terrain3d::new(Heightfield3dAsset::flat(SAMPLES, SAMPLES, Vec2::splat(8.0), 0.0).unwrap());
+    terrain.layers[0] = TerrainLayer3d {
+        base_color: Color::rgb(0.55, 0.55, 0.55),
+        normal_texture: Some(normal),
+        uv_scale: 0.0,
+        ..Default::default()
+    };
+    let entity = world
+        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .id();
+    let pose = Transform3d::looking_at(Vec3::new(0.0, 8.0, 12.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let mut probe = Probe::new(camera, pose);
+    let (flat, _) = probe.render(&world);
+    let geometric = probe.pixel(&flat, 0.0, 0.0);
+
+    // Tilt about 45 degrees from +Y, toward both U and V of the ground projection.
+    set_texel(&mut world, handle, [208, 170, 218, 255]);
+    let (unscaled, _) = probe.render(&world);
+    probe.capture("terrain-normal-unscaled", &unscaled);
+    let reference = probe.pixel(&unscaled, 0.0, 0.0);
+    assert!(
+        reference[0] > geometric[0].saturating_add(25),
+        "{geometric:?} to {reference:?}"
+    );
+
+    for scale in [4.0_f32, -4.0] {
+        let pose = Transform3d::from_scale(Vec3::new(scale, 1.0, 1.0));
+        *world.get_mut::<GlobalTransform3d>(entity).unwrap() =
+            GlobalTransform3d::from_transform(pose);
+        *world.get_mut::<GlobalTransform3d>(light).unwrap() =
+            GlobalTransform3d::from_transform(sun_pose(scale.signum()));
+        let (scaled, _) = probe.render(&world);
+        probe.capture(&format!("terrain-normal-scale-{scale}"), &scaled);
+        let pixel = probe.pixel(&scaled, 0.0, 0.0);
+        assert!(
+            pixel
+                .iter()
+                .zip(reference)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "X scale {scale} changed the normal detail lighting: {reference:?} to {pixel:?}"
+        );
+    }
 }

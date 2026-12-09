@@ -187,6 +187,7 @@ pub struct Gpu3dPass {
     publish_csm: bool,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
+    features_extracted_for_submission: bool,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     after_opaque: Vec<Box<dyn RenderFeature3d>>,
@@ -381,7 +382,14 @@ impl Gpu3dPass {
         self.driven.test_buffers(target, view)
     }
 
-    fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
+    fn publish_submitted_target(&mut self, world: &World, frame: &RenderFramePacket) {
+        // A 2D-only submission skips view preparation. Let features see an actual submitted
+        // packet once so idle resources can age even when the same packet is submitted again.
+        if !self.features_extracted_for_submission
+            && frame.presentation_stamp().submission_id.is_some()
+        {
+            self.extract_features(world, frame);
+        }
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.submitted(frame);
             gpu.images.finish_target(frame, true);
@@ -530,12 +538,9 @@ impl Gpu3dPass {
         self.decal_scene.capture(world, decal_frusta);
     }
 
-    fn capture_features(
-        &mut self,
-        world: &World,
-        frame: &RenderFramePacket,
-        publish_csm: bool,
-    ) -> bool {
+    fn extract_features(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.features_extracted_for_submission |=
+            frame.presentation_stamp().submission_id.is_some();
         for feature in self
             .after_opaque
             .iter_mut()
@@ -544,6 +549,15 @@ impl Gpu3dPass {
         {
             feature.extract(world, frame);
         }
+    }
+
+    fn capture_features(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        publish_csm: bool,
+    ) -> bool {
+        self.extract_features(world, frame);
         let resolution = self
             .scene
             .shadow_config
@@ -634,6 +648,7 @@ impl RenderViewPass for Gpu3dPass {
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
+        self.features_extracted_for_submission = false;
 
         self.mesh_presentation.abort_recording();
         self.uploaded = None;
@@ -1378,8 +1393,8 @@ impl RenderViewPass for Gpu3dPass {
 }
 
 impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
-    fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.publish_submitted_target(frame);
+    fn on_window_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.publish_submitted_target(world, frame);
 
         self.mesh_presentation.window_submitted(frame);
     }
@@ -1406,10 +1421,10 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         Ok(())
     }
 
-    fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
-        self.publish_submitted_target(frame);
+    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.publish_submitted_target(world, frame);
 
-        self.mesh_presentation.submit_image(_world, frame);
+        self.mesh_presentation.submit_image(world, frame);
     }
 
     fn on_image_invalidated(

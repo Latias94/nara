@@ -151,8 +151,19 @@ struct LayerSample {
     roughness_ao: vec2f,
 }
 
+fn world_projection_basis(local: mat3x3f) -> mat3x3f {
+    let normal = normalize(surface.normal_from_local * local[2]);
+    let u = (surface.world_from_local * vec4f(local[0], 0.0)).xyz;
+    let v = (surface.world_from_local * vec4f(local[1], 0.0)).xyz;
+    let tangent = normalize(u - normal * dot(u, normal));
+    let bitangent = cross(normal, tangent);
+    // Keep the bitangent aligned with increasing V under mirrored transforms.
+    let handedness = select(-1.0, 1.0, dot(bitangent, v) >= 0.0);
+    return mat3x3f(tangent, bitangent * handedness, normal);
+}
+
 fn sample_layer(
-    layer: i32, flags: u32, normal: vec3f, axes: array<mat3x3f, 3>, weights: vec3f,
+    layer: i32, flags: u32, geometric_normal: vec3f, axes: array<mat3x3f, 3>, weights: vec3f,
     position: vec3f, dx: vec3f, dy: vec3f,
 ) -> LayerSample {
     var sampled = LayerSample(vec3f(0.0), vec3f(0.0), vec2f(0.0));
@@ -175,8 +186,9 @@ fn sample_layer(
             let detail_z = max(encoded.b * 2.0 - 1.0, 0.0);
             // Whiteout adds the tangential detail and multiplies the axis component.
             // Accumulate its offset so a neutral texel preserves the heightfield normal.
-            let axial = dot(normal, basis[2]);
-            sampled.normal_offset += weight * (basis * vec3f(detail, axial * (detail_z - 1.0)));
+            let world_basis = world_projection_basis(basis);
+            let axial = dot(geometric_normal, world_basis[2]);
+            sampled.normal_offset += weight * (world_basis * vec3f(detail, axial * (detail_z - 1.0)));
         }
         if (flags & 4u) != 0u {
             sampled.roughness_ao += weight * textureSampleGrad(layer_roughness_ao, layer_sampler, uv, layer, du, dv).rg;
@@ -231,7 +243,7 @@ fn sample_layer(
         var roughness_ao = vec2f(1.0);
         if flags != 0u {
             let triplanar = projection_weights(local_normal, material.params.z, material.params.w);
-            let sample = sample_layer(i32(layer), flags, local_normal, axes, triplanar,
+            let sample = sample_layer(i32(layer), flags, geometric_normal, axes, triplanar,
                 position * scale, dx * scale, dy * scale);
             albedo = select(albedo, sample.albedo, (flags & 1u) != 0u);
             roughness_ao = select(roughness_ao, sample.roughness_ao, (flags & 4u) != 0u);
@@ -248,10 +260,10 @@ fn sample_layer(
         occlusion += weight * roughness_ao.g;
         metal += weight * material.params.x;
     }
-    let n = unit(surface.normal_from_local * (local_normal + normal_offset), geometric_normal);
+    let n = unit(geometric_normal + normal_offset, geometric_normal);
     let f0 = mix(vec3f(0.04), base, metal);
     let direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
-        * (unshadowed_sun(surface.view) * world_cloud_visibility(surface.view, input.world))
+        * (unshadowed_sun(surface.view) * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
         + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);
     let indirect = base * (1.0 - metal) * (surface.view.ambient.rgb + sky_radiance(surface.view, n) * 0.35);
     return vec4f(world_fog(surface.view, direct + indirect * occlusion * world_ao(input.position.xy), input.world), 1.0);
