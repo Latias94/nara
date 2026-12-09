@@ -4,6 +4,8 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec3, Vec4};
 use nara_render_core::{ViewportRect, gpu::WgpuRenderError};
 
+use crate::ViewJitter3d;
+
 use super::scene::Camera;
 
 // Match the fragment lookup in pbr/clusters.wesl.
@@ -31,8 +33,8 @@ pub(super) struct ClusterGrid {
 }
 
 impl ClusterGrid {
-    pub(super) fn new(camera: Camera, viewport: ViewportRect) -> Self {
-        let clip = camera.mapping.world_to_clip_matrix();
+    pub(super) fn new(camera: Camera, viewport: ViewportRect, jitter: ViewJitter3d) -> Self {
+        let clip = jitter.raster_clip(camera.mapping.world_to_clip_matrix());
         let axis = camera.depth_axis.as_dvec3();
         // Reverse-Z reaches its far plane at clip.z = 0. For an infinite projection,
         // that row has no spatial normal.

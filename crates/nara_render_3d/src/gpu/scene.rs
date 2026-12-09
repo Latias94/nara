@@ -151,6 +151,8 @@ pub(super) struct ViewSettings {
     pub(super) gtao: Option<GtaoSettings>,
     pub(super) layers: RenderLayers,
     pub(super) cut: Option<u64>,
+    pub(super) jitter: Option<crate::TemporalJitter3d>,
+    pub(super) motion_vectors: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
     fog: Option<Fog3d>,
     exposure: f32,
@@ -276,6 +278,13 @@ impl Scene {
                         .chain(world.get::<crate::CameraCut3d>(view.camera_entity).copied())
                         .map(crate::CameraCut3d::revision)
                         .max(),
+                    jitter: camera
+                        .and(world.get::<crate::TemporalJitter3d>(view.camera_entity))
+                        .copied()
+                        .filter(|jitter| jitter.enabled),
+                    motion_vectors: camera
+                        .and(world.get::<crate::MotionVectors3d>(view.camera_entity))
+                        .is_some_and(|motion| motion.enabled),
                     auto_exposure: world
                         .get::<crate::AutoExposure3d>(view.camera_entity)
                         .copied()
@@ -681,6 +690,7 @@ impl Camera {
         extent: Extent2d,
         settings: Option<&ViewSettings>,
     ) -> nara_render_core::gpu::ViewTemporalContext {
+        // The temporal discontinuity check needs the stable camera projection.
         let world_to_clip = self.mapping.world_to_clip_matrix();
         let origin = self.relative_origin(settings);
         let relative_world_to_clip = self.relative_clip(origin);

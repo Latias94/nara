@@ -7,7 +7,7 @@ use nara_render_core::{
 use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d};
 
 use super::{
-    Gpu3dPass, gtao, ibl, local_shadows, msaa,
+    Gpu3dPass, gtao, ibl, local_shadows, motion, msaa,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
     scene::ViewSettings,
     shadows, validate_viewport,
@@ -47,6 +47,11 @@ pub(super) const BEFORE_TRANSPARENT: u8 = 30;
 pub(super) const FEATURE_SCRATCH: u8 = 31;
 pub(super) const SHARED_RESERVE: u8 = 32;
 pub(super) const SHARED_PREPARE: u8 = 33;
+pub(super) const AUTO_EXPOSURE: u8 = 34;
+pub(super) const MOTION_BACKGROUND: u8 = 35;
+pub(super) const MOTION: u8 = 36;
+pub(super) const MOTION_LOAD: u8 = 37;
+pub(super) const MOTION_RESOLVE: u8 = 38;
 
 #[derive(Clone, Default)]
 pub(super) struct SharedPlan {
@@ -215,6 +220,7 @@ pub(super) fn plan(
     validate_viewport(view.viewport, extent)?;
     let batches = renderer.draws.view(view.id)?;
     let settings = renderer.scene.views.get(&view.id);
+    let motion = settings.is_some_and(|settings| settings.motion_vectors);
     let background = settings.and_then(|settings| settings.background.as_ref());
     let preserves_outside = view.load.preserves_outside();
     let seed_prior = matches!(view.load, ViewLoadOp::Load)
@@ -311,6 +317,9 @@ pub(super) fn plan(
                 graph.set_view_depth(depth);
             }
         }
+        if motion {
+            plan_motion(graph, None, None, preserves_outside)?;
+        }
         return Ok(());
     }
 
@@ -371,7 +380,8 @@ pub(super) fn plan(
             || needs_vfx
             || feature_needs_opaque_depth
             || publish_depth
-            || publish_normal,
+            || publish_normal
+            || motion && multisampled,
         !multisampled && publish_depth,
         preserves_outside,
     )?;
@@ -774,7 +784,17 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
-    renderer.material_requests.borrow_mut().capture(
+    let mut materials = renderer.material_requests.borrow_mut();
+    if motion {
+        plan_motion(
+            graph,
+            Some((raster_depth, samples)),
+            scene_color_copy.filter(|_| scene_color_opaque),
+            preserves_outside,
+        )?;
+        materials.capture_motion(&renderer.scene, batches, samples, &renderer.draws.instances);
+    }
+    materials.capture(
         &renderer.scene,
         batches,
         (graph.format(), samples),
@@ -784,6 +804,66 @@ pub(super) fn plan(
         ),
         &renderer.draws.instances,
     );
+    Ok(())
+}
+
+fn plan_motion(
+    graph: &mut ViewGraph<'_>,
+    depth: Option<(ResourceId, MsaaSamples)>,
+    scene_color: Option<ResourceId>,
+    preserves_outside: bool,
+) -> Result<(), WgpuRenderError> {
+    let descriptor = PooledTextureDescriptor::target(graph.extent(), motion::FORMAT);
+    let (velocity, prior) = plan_attachment(
+        graph,
+        Render3dShared::VELOCITY_LABEL,
+        descriptor,
+        true,
+        preserves_outside,
+    )?;
+    let Some((depth, samples)) = depth else {
+        graph.add_pass(
+            PassId(Render3dShared::VELOCITY_LABEL),
+            MOTION_BACKGROUND,
+            prior.as_slice(),
+            &[velocity],
+        );
+        return Ok(());
+    };
+    let mut reads = vec![depth];
+    reads.extend(scene_color);
+    if samples == MsaaSamples::X4 {
+        let multisampled = graph.transient(
+            "3d.velocity_samples",
+            PooledTextureDescriptor {
+                sample_count: samples.count(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..descriptor
+            },
+        );
+        graph.add_pass(
+            PassId("3d.velocity_samples"),
+            MOTION,
+            &reads,
+            &[multisampled],
+        );
+        let reads = [multisampled, depth, prior.unwrap_or(depth)];
+        graph.add_pass(
+            PassId(Render3dShared::VELOCITY_LABEL),
+            MOTION_RESOLVE,
+            &reads[..2 + usize::from(prior.is_some())],
+            &[velocity],
+        );
+    } else {
+        reads.extend(prior);
+        graph.add_pass(
+            PassId(Render3dShared::VELOCITY_LABEL),
+            if prior.is_some() { MOTION_LOAD } else { MOTION },
+            &reads,
+            &[velocity],
+        );
+    }
     Ok(())
 }
 

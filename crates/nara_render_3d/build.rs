@@ -1,4 +1,4 @@
-use std::{env, error::Error, path::PathBuf};
+use std::{env, error::Error, fs, path::PathBuf};
 
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
@@ -42,6 +42,15 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
+    BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
+    BuiltinShader {
+        features: &[
+            ("PBR_FULL", true),
+            ("PBR_LIT", true),
+            ("CUSTOM_MATERIAL", false),
+        ],
+        ..BuiltinShader::stock("MOTION_MESH", "pbr::motion_mesh")
+    },
     BuiltinShader::stock("GPU_PARTICLES", "pbr::gpu_particles"),
     BuiltinShader {
         name: "PBR_VFX",
@@ -84,6 +93,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:shaders_dir={}", shaders.display());
     let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders, core_shaders]);
-    write_builtins(&resolver, SHADERS)?;
+    let out = write_builtins(&resolver, SHADERS)?;
+    // Material bases already contain the imported PBR declarations and their authored hooks.
+    // Reuse only the motion declarations from the validated, lowered module. The shader
+    // builder emits individual global declarations separated by a blank line.
+    let motion = fs::read_to_string(out.join("MOTION_MESH.wgsl"))?;
+    let extension = motion
+        .split("\n\n")
+        .filter(|declaration| {
+            declaration.split('{').next().is_some_and(|head| {
+                head.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|word| word.starts_with("nara_motion_"))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    fs::write(out.join("motion_material.txt"), extension)?;
     Ok(())
 }

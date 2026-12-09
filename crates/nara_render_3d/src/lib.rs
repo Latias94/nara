@@ -14,6 +14,7 @@ mod lightmap;
 mod lod;
 pub mod material;
 mod model_scene;
+mod motion;
 mod reflection_probe;
 mod render_feature;
 mod shadow;
@@ -34,7 +35,7 @@ pub use fog::{Fog3d, FogMode3d};
 pub use gpu::presentation::{PresentedMeshDraw, PresentedMeshes3d};
 pub use gpu::{
     Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
-    Render3dShared, configure_pso_prewarm,
+    configure_pso_prewarm,
 };
 #[cfg(any(unix, windows))]
 pub use gpu::{open_archive_with_pso, read_pso_manifest};
@@ -51,6 +52,7 @@ pub use model_scene::{
     ModelAnimations, ModelInstance3d, ModelNode3d, ModelScene3d, ModelSceneError,
     ModelSceneFailure, ModelSceneOverrides,
 };
+pub use motion::{MotionVectors3d, TemporalJitter3d, ViewJitter3d, ViewJitters3d, halton_2_3};
 pub use nara_render_core::gpu::ViewTemporalContext;
 pub use nara_render_data::{
     CameraShake3d, GtaoSettings, MaterialInstanceData3d, OrbitCamera3d, RenderLayers, SpringArm3d,
@@ -59,9 +61,9 @@ pub use nara_render_data::{
 pub use nara_scene::components::MeshColliderMode;
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3d, RenderFeature3dCascades,
-    RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    RenderFeature3dStage, RenderFeature3dView,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, Render3dShared, RenderFeature3d,
+    RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView,
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};
@@ -121,11 +123,13 @@ impl Plugin for Render3dPlugin {
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<WorldWindState3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
+        app.init_resource::<ViewJitters3d>()?;
         let world = app.world_mut()?;
+        let jitters = world.resource::<ViewJitters3d>().clone();
         world.init_non_send::<RenderPassRegistry>();
         world
             .non_send_mut::<RenderPassRegistry>()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::with_view_jitters(jitters))
             .map_err(|error| PluginError::SetupFailed {
                 plugin: RENDER_3D_PLUGIN_ID,
                 message: error.to_string(),

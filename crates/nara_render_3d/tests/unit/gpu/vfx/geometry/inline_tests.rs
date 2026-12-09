@@ -76,7 +76,11 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
     let mut prepared = ViewInstances::default();
     let view = view(Mat4::IDENTITY);
     prepared
-        .prepare(&scene, (&view, RenderLayers::DEFAULT), ViewFog::default())
+        .prepare(
+            &scene,
+            (&view, RenderLayers::DEFAULT, crate::ViewJitter3d::default()),
+            ViewFog::default(),
+        )
         .unwrap();
     let ordered = prepared
         .items
@@ -85,7 +89,15 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
         .collect::<Vec<_>>();
     assert_eq!(ordered, [2, 0, 3]);
     prepared
-        .prepare(&scene, (&view, RenderLayers::layer(1)), ViewFog::default())
+        .prepare(
+            &scene,
+            (
+                &view,
+                RenderLayers::layer(1),
+                crate::ViewJitter3d::default(),
+            ),
+            ViewFog::default(),
+        )
         .unwrap();
     assert_eq!(prepared.items.len(), 1);
     assert_eq!(prepared.items[0].original_index, 4);

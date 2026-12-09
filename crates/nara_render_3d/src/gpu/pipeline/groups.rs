@@ -19,8 +19,8 @@ use crate::{CameraShading3d, Material3d};
 use super::create_custom_layout;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, DrawLayer, DrawPass, MaterialLayoutTier,
-    MaterialPipelineKey, MeshPipeline, PassPipeline, PipelineKey, Pipelines, PreparedPipeline,
-    WgpuRenderError,
+    MaterialPipelineKey, MeshPipeline, MotionShader, PassPipeline, PipelineKey, Pipelines,
+    PreparedPipeline, WgpuRenderError,
     promotion::{Promotion, ValidationState, resource_readiness},
 };
 use crate::gpu::{
@@ -45,6 +45,26 @@ struct MaterialRequest {
 }
 
 impl MaterialRequests {
+    pub(in crate::gpu) fn capture_motion(
+        &mut self,
+        scene: &Scene,
+        view: &ViewBatches,
+        samples: crate::MsaaSamples,
+        instances: &[u32],
+    ) {
+        let wireframe = view.shading == CameraShading3d::Wireframe;
+        for batch in view.all_opaque() {
+            for &index in &instances[batch.instances.start as usize..batch.instances.end as usize] {
+                self.add(
+                    scene,
+                    index as usize,
+                    DrawPass::Motion(samples, wireframe),
+                    wireframe,
+                );
+            }
+        }
+    }
+
     pub(in crate::gpu) fn capture(
         &mut self,
         scene: &Scene,
@@ -701,6 +721,10 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        let motion = missing
+            .iter()
+            .any(|pass| matches!(pass, PassPipeline::Motion(..)))
+            .then(|| MotionShader::new(&self.device, shader.map(CompiledMaterial3d::source)));
         let (shader, layout) = if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
             (create_shader(&self.device, shader), layout)
@@ -711,8 +735,11 @@ impl Pipelines {
             )
         };
         for pass in missing {
+            let motion = motion
+                .as_ref()
+                .filter(|_| matches!(pass, PassPipeline::Motion(..)));
             let pipeline =
-                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref());
+                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), motion);
             group.passes.insert(pass, (pipeline, layout.clone()));
         }
         Ok(())
@@ -726,7 +753,10 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<NativePipelineJob<Arc<PipelineGroup>>, WgpuRenderError> {
-        let compiler = self.pipeline_compiler(group.material.tier);
+        let needs_motion = missing
+            .iter()
+            .any(|pass| matches!(pass, PassPipeline::Motion(..)));
+        let compiler = self.pipeline_compiler(group.material.tier, needs_motion);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         let job = NativePipelineJob::start(move || {
             validate_custom_pipeline(&compiler.device, || {
@@ -734,9 +764,14 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
+                let motion = needs_motion
+                    .then(|| MotionShader::new(&compiler.device, Some(shader.source())));
                 let shader = create_shader(&compiler.device, &shader);
                 for pass in missing {
-                    let pipeline = compiler.create(pass, &shader, layout.as_ref());
+                    let motion = motion
+                        .as_ref()
+                        .filter(|_| matches!(pass, PassPipeline::Motion(..)));
+                    let pipeline = compiler.create(pass, &shader, layout.as_ref(), motion);
                     group.passes.insert(pass, (pipeline, layout.clone()));
                 }
                 Ok(Arc::new(group))

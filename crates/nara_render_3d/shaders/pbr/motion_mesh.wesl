@@ -1,0 +1,125 @@
+import package::core::math::unit;
+import package::pbr::bindings::{DrawData, REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, instance_draws, view};
+import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
+import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
+import package::pbr::morph::morph_vertex;
+import package::pbr::motion_view::{nara_motion_delta, nara_motion_view};
+import package::pbr::vertex::{Varyings, mesh_varyings};
+
+@group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
+@group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
+
+struct nara_motion_varyings {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) tangent: vec4f,
+    @location(3) uv: vec4f,
+    @location(4) color: vec4f,
+    @location(5) @interpolate(flat) draw_index: u32,
+    @location(6) relative: vec3f,
+    @location(7) current_clip: vec4f,
+    @location(8) previous_clip: vec4f,
+};
+
+fn nara_motion_skin(vertex: Vertex, draw: DrawData) -> mat4x4f {
+    // Match pbr::skin's normalized weights and single-pose reflection encoding.
+    if (draw.flags & REFLECTED_SKIN) != 0u {
+        return nara_motion_joints[draw.skin_offset];
+    }
+    var blend = mat4x4f();
+    var weight_sum = 0.0;
+    for (var index = 0u; index < 4u; index += 1u) {
+        let joint = vertex.joint_indices[index];
+        let weight = vertex.weights[index];
+        if weight > 0.0 && joint < draw.skin_count {
+            blend += nara_motion_joints[draw.skin_offset + joint] * weight;
+            weight_sum += weight;
+        }
+    }
+    if weight_sum > 0.0 {
+        return blend * (1.0 / weight_sum);
+    }
+    return mat4x4f(
+        vec4f(1.0, 0.0, 0.0, 0.0), vec4f(0.0, 1.0, 0.0, 0.0),
+        vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.0, 1.0),
+    );
+}
+
+fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw: DrawData) -> vec4f {
+    if draw.skin_offset == 0xffffffffu {
+        // Newly visible meshes use their current deformed pose with the previous camera.
+        return view.prev_world_to_clip * vec4f(current.relative, 1.0);
+    }
+    let vertex = morph_vertex(base, vertex_index, draw.morph);
+    let pose = nara_motion_skin(vertex, draw);
+    let local = pose * vec4f(vertex.position, 1.0);
+    let rows = draw.world_from_local_rows;
+    let model = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
+    let relative = (model * vec4f(local.xyz, 0.0)).xyz + model[3].xyz;
+    let a = cross(pose[1].xyz, pose[2].xyz);
+    let b = cross(pose[2].xyz, pose[0].xyz);
+    let c = cross(pose[0].xyz, pose[1].xyz);
+    let skin_sign = select(1.0, -1.0, (draw.flags & REFLECTED_SKIN) != 0u);
+    let model_sign = select(1.0, -1.0, (draw.flags & REFLECTED_TRANSFORM) != 0u);
+    let normal = (mat3x3f(a, b, c) * vertex.normal) * skin_sign;
+    let tangent = (model * pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
+    let local_tangent = (pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
+    let wind_motion = nara_motion_view.previous_wind_motion;
+    let displaced = vertex_displace(VertexDisplaceInput(
+        local.xyz, unit(normal, vec3f(0.0)), vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
+        relative + nara_motion_view.previous_origin.xyz,
+        unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
+        vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
+        vertex.uv0, vertex.uv1, vertex.color, vertex_index, current.draw_index,
+        draw.custom, wind_motion.z, nara_motion_view.previous_wind, wind_motion,
+        nara_motion_view.previous_wind_uv.xy + relative.xz / max(wind_motion.y, 0.001),
+    ));
+    return nara_motion_view.previous_clip * vec4f(relative + displaced.world_offset, 1.0);
+}
+
+@vertex
+fn nara_motion_vs(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
+    let current = mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz);
+    let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
+    return nara_motion_varyings(
+        current.position, current.world, current.normal, current.tangent, current.uv,
+        current.color, current.draw_index, current.relative,
+        nara_motion_view.current_clip * vec4f(current.relative, 1.0),
+        nara_motion_previous(base, vertex_index, current, previous),
+    );
+}
+
+fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
+    return Varyings(input.position, input.world, input.normal, input.tangent, input.uv,
+        input.color, input.draw_index, input.relative);
+}
+
+fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {
+    return nara_motion_delta(input.current_clip.xy / input.current_clip.w, input.previous_clip);
+}
+
+@fragment
+fn nara_motion_fs_opaque(input: nara_motion_varyings) -> @location(0) vec2f {
+    return nara_motion_velocity(input);
+}
+
+@fragment
+fn nara_motion_fs_mask(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+    clip_alpha(coverage_surface(nara_motion_coverage(input), front));
+    return nara_motion_velocity(input);
+}
+
+@fragment
+fn nara_motion_fs_opaque_lod(input: nara_motion_varyings) -> @location(0) vec2f {
+    clip_lod(nara_motion_coverage(input));
+    return nara_motion_velocity(input);
+}
+
+@fragment
+fn nara_motion_fs_mask_lod(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+    let coverage = nara_motion_coverage(input);
+    clip_alpha(coverage_surface(coverage, front));
+    clip_lod(coverage);
+    return nara_motion_velocity(input);
+}

@@ -49,18 +49,7 @@ impl MorphFrame {
             .entry(mesh.clone())
             .or_insert_with(|| MorphMesh::pack(mesh_asset));
         let Some((draw, bounds)) = packed.as_mut().and_then(|packed| {
-            let mesh_offset = match packed.frame_offset {
-                Some(offset) => offset,
-                None => {
-                    let offset = append_words(
-                        &mut self.words,
-                        packed.words.iter().copied(),
-                        packed.words.len(),
-                    )?;
-                    packed.frame_offset = Some(offset);
-                    offset
-                }
-            };
+            let mesh_offset = packed.frame_offset(&mut self.words)?;
             let count = packed.displacement.len();
             let weight_offset =
                 append_words(&mut self.words, weights.clone().map(f32::to_bits), count)?;
@@ -74,6 +63,23 @@ impl MorphFrame {
             return ([0; 4], None);
         };
         (draw, bounds)
+    }
+
+    /// Shares the mesh's delta streams with the current pose, even if its weights are now zero.
+    pub(super) fn append_previous(&mut self, mesh: &MeshKey, weights: &[u32]) -> Option<[u32; 4]> {
+        let mesh = self
+            .meshes
+            .entry(mesh.clone())
+            .or_insert_with(|| MorphMesh::pack(&mesh.0))
+            .as_mut()?;
+        let mesh_offset = mesh.frame_offset(&mut self.words)?;
+        let weight_offset = append_words(&mut self.words, weights.iter().copied(), weights.len())?;
+        Some([
+            mesh_offset,
+            weight_offset,
+            u32::try_from(weights.len()).ok()?,
+            0,
+        ])
     }
 }
 
@@ -89,6 +95,15 @@ const WORDS_PER_TARGET: usize = 6;
 const SPARSE: u32 = 1 << 31;
 
 impl MorphMesh {
+    fn frame_offset(&mut self, words: &mut Vec<u32>) -> Option<u32> {
+        if let Some(offset) = self.frame_offset {
+            return Some(offset);
+        }
+        let offset = append_words(words, self.words.iter().copied(), self.words.len())?;
+        self.frame_offset = Some(offset);
+        Some(offset)
+    }
+
     fn pack(mesh: &MeshAsset) -> Option<Self> {
         let targets = mesh.morph_targets();
         let mut words = vec![0; targets.len().checked_mul(WORDS_PER_TARGET)?];

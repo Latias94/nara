@@ -342,12 +342,19 @@ impl FrameData {
             let mut data = scene.view_data(view, camera);
             data.set_scene_color_viewport(view.viewport, extent);
             let clip = camera.relative_clip(origin);
-            data.world_to_clip = clip.to_cols_array_2d();
-            data.clip_to_world = clip.inverse().to_cols_array_2d();
+            let temporal = camera.prepare_temporal(context, view, extent, settings);
+            let jitter = crate::ViewJitter3d::sample(
+                settings.and_then(|settings| settings.jitter),
+                temporal.frame_index,
+                view.viewport,
+            );
+            data.world_to_clip = jitter.raster_clip(clip).to_cols_array_2d();
+            data.clip_to_world = jitter
+                .raster_clip_inverse(clip.inverse())
+                .to_cols_array_2d();
             // Preserve true world-space `data.eye` for custom materials reading `view.eye.xyz`;
             // stock PBR computes view vector directly from `-input.relative` in camera-relative space.
             data.set_relative_fog(origin);
-            let temporal = camera.prepare_temporal(context, view, extent, settings);
             data.prev_world_to_clip = if temporal.history_reset {
                 clip
             } else {
@@ -369,7 +376,7 @@ impl FrameData {
             let has_lights = !local_lights.is_empty();
             let has_probes = probes.len() != 0;
             let cluster_words = if batches.needs_lighting() && (has_lights || has_probes) {
-                let grid = ClusterGrid::new(camera, view.viewport);
+                let grid = ClusterGrid::new(camera, view.viewport, jitter);
                 data.cluster = grid.view;
                 let (words, probe_offset) = cluster_lists.pack_view(
                     has_lights.then(|| {
@@ -667,6 +674,13 @@ impl FrameData {
         }))
     }
 
+    pub(super) fn view_uniform_entry(
+        &self,
+        id: RenderViewId,
+    ) -> Result<wgpu::BindGroupEntry<'_>, WgpuRenderError> {
+        Ok(self.view_bindings(id)?.main.entry(0, &self.buffer))
+    }
+
     fn view_bindings(&self, id: RenderViewId) -> Result<&ViewBindings, WgpuRenderError> {
         self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
             "3D view is missing from the frame packet",
@@ -737,7 +751,7 @@ fn append_lighting(
     })
 }
 
-fn append_storage(
+pub(super) fn append_storage(
     bytes: &mut Vec<u8>,
     data: &[u8],
     limits: &wgpu::Limits,
@@ -753,13 +767,13 @@ fn append_storage(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding {
+pub(super) struct Binding {
     offset: u64,
     size: NonZeroU64,
 }
 
 impl Binding {
-    fn entry<'a>(self, binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
+    pub(super) fn entry(self, binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -771,7 +785,7 @@ impl Binding {
     }
 }
 
-fn nonempty<'a, T: Pod>(values: &'a [T], fallback: &'a T) -> &'a [u8] {
+pub(super) fn nonempty<'a, T: Pod>(values: &'a [T], fallback: &'a T) -> &'a [u8] {
     if values.is_empty() {
         bytemuck::bytes_of(fallback)
     } else {
@@ -779,7 +793,11 @@ fn nonempty<'a, T: Pod>(values: &'a [T], fallback: &'a T) -> &'a [u8] {
     }
 }
 
-fn append(bytes: &mut Vec<u8>, data: &[u8], alignment: usize) -> Result<Binding, WgpuRenderError> {
+pub(super) fn append(
+    bytes: &mut Vec<u8>,
+    data: &[u8],
+    alignment: usize,
+) -> Result<Binding, WgpuRenderError> {
     const LABEL: &str = "3D frame upload";
     let offset = bytes
         .len()

@@ -214,7 +214,7 @@ impl GpuDecals {
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: &DecalScene,
-        (view, layers): (&ExtractedView, RenderLayers),
+        (view, layers, jitter): (&ExtractedView, RenderLayers, crate::ViewJitter3d),
         fog: ViewFog,
         targets: DecalTargets<'_>,
         frame: u64,
@@ -229,7 +229,7 @@ impl GpuDecals {
         } = targets;
         let layout = self.prepare(
             scene,
-            (view, layers),
+            (view, layers, jitter),
             fog,
             excluded.is_some(),
             &context.device.limits(),
@@ -307,7 +307,7 @@ impl GpuDecals {
     fn prepare(
         &mut self,
         scene: &DecalScene,
-        (view, layers): (&ExtractedView, RenderLayers),
+        (view, layers, jitter): (&ExtractedView, RenderLayers, crate::ViewJitter3d),
         fog: ViewFog,
         has_excluded_depth: bool,
         limits: &wgpu::Limits,
@@ -325,10 +325,12 @@ impl GpuDecals {
                     "3D decals require a valid 3D camera",
                 ))?;
         let viewport = view.viewport;
-        let frustum = Frustum::from_clip_matrix(camera.mapping.world_to_clip_matrix()).ok_or(
-            WgpuRenderError::InvalidTarget("3D decals require a valid frustum"),
-        )?;
-        let grid = ClusterGrid::new(camera, viewport);
+        let frustum =
+            Frustum::from_clip_matrix(jitter.raster_clip(camera.mapping.world_to_clip_matrix()))
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "3D decals require a valid frustum",
+                ))?;
+        let grid = ClusterGrid::new(camera, viewport, jitter);
         // Capture sorts by blend order and entity. Each view spends its budget only on
         // projectors that overlap its layers and frustum and can be assigned to its grid.
         let mut visible = scene
@@ -346,8 +348,9 @@ impl GpuDecals {
             return Ok(None);
         }
         let fog_camera = FogCamera::new(camera, fog);
-        let clip_to_relative =
-            Mat4::from_translation(-fog_camera.origin()) * camera.mapping.clip_to_world_matrix();
+        let clip_to_relative = jitter.raster_clip_inverse(
+            Mat4::from_translation(-fog_camera.origin()) * camera.mapping.clip_to_world_matrix(),
+        );
         let uniform = DecalView {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
             viewport: [

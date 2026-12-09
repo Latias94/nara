@@ -12,6 +12,40 @@ use crate::{Fog3d, WorldWind3dView};
 
 pub const CLOUD_SHADOW_LABEL: &str = "world3d.cloud_shadow";
 
+/// Screen-aligned 3D attachments for `PostProcessPass::required_view_transients`.
+///
+/// Texels use physical scene raster coordinates. On a target with several 3D views,
+/// each producer replaces the data inside its viewport. A producer that clears color also
+/// clears data outside its viewport.
+pub struct Render3dShared;
+
+impl Render3dShared {
+    /// 1× `Depth32Float`, readable as `texture_depth_2d`. Reverse-Z maps near to one
+    /// and far/background to zero. A 4× view resolves to its closest covered sample.
+    /// Includes opaque and alpha-masked coverage and depth written by stage hooks.
+    pub const DEPTH_LABEL: &str = "3d.depth";
+
+    /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
+    /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
+    /// Alpha is one for a reconstructed surface and zero for background (RGBA all zero).
+    /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
+    pub const NORMAL_LABEL: &str = "3d.normal";
+
+    /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
+    /// Produced when a shadow-casting directional light and shadow casters are active.
+    pub const CSM_LABEL: &str = "3d.cascades";
+
+    /// 1× `Rg16Float` at the same raster extent as [`Self::DEPTH_LABEL`].
+    /// XY stores `curr_uv - prev_uv` from **unjittered** clip positions. Viewport-local UV
+    /// is `ndc * vec2(0.5, -0.5) + 0.5`, so reproject with `prev_uv = curr_uv - velocity`.
+    /// For jittered raster UVs, also add `(previous_pixels - current_pixels) / viewport_size`
+    /// using [`crate::ViewJitters3d::get`]. Background texels use camera rotation. Coordinates
+    /// behind the previous camera and all texels on a history reset have zero velocity.
+    /// A 4× view takes velocity from the closest depth sample. Scope consumers to the
+    /// cameras with enabled [`crate::MotionVectors3d`].
+    pub const VELOCITY_LABEL: &str = "3d.velocity";
+}
+
 /// Square world-XZ projection of a red-channel sunlight transmittance texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloudShadowProjection {

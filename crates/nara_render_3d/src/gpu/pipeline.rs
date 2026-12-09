@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::cell::Cell;
-use std::{borrow::Cow, collections::HashMap, mem::size_of, task::Waker};
+use std::{borrow::Cow, cell::OnceCell, collections::HashMap, mem::size_of, task::Waker};
 
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_asset::model::MeshTopology;
@@ -26,6 +26,7 @@ use super::{
     local_shadows::TileData,
     material::{Alpha, SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
     mesh::Vertex,
+    motion::{self, MotionUniform},
     reflections::ProbeBufferLayout,
     scene::ViewData,
 };
@@ -101,6 +102,7 @@ pub(super) enum PassPipeline {
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Sky(wgpu::TextureFormat, MsaaSamples, bool),
     Depth(MeshPipeline, MsaaSamples, bool),
+    Motion(MeshPipeline, MsaaSamples, bool),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
@@ -125,6 +127,7 @@ impl PassPipeline {
                 samples,
             ),
             DrawPass::Depth(samples, biased) => Self::Depth(key, samples, biased),
+            DrawPass::Motion(samples, biased) => Self::Motion(key, samples, biased),
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
             DrawPass::Shadow => Self::Shadow(MeshPipeline {
                 dithered: false,
@@ -139,7 +142,9 @@ impl PassPipeline {
             || hooks.vertex_displace
             || hooks.surface_override
                 && match self {
-                    Self::Depth(key, ..) | Self::Shadow(key) => key.alpha == Alpha::Mask,
+                    Self::Depth(key, ..) | Self::Motion(key, ..) | Self::Shadow(key) => {
+                        key.alpha == Alpha::Mask
+                    }
                     Self::Outline(key, ..) => key.alpha != Alpha::Opaque,
                     _ => false,
                 }
@@ -169,6 +174,7 @@ pub(super) struct Pipelines {
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
     pub(super) depth_view_layout: wgpu::BindGroupLayout,
+    motion_view_layout: OnceCell<wgpu::BindGroupLayout>,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     material_full_layout: wgpu::BindGroupLayout,
     material_lean_layout: wgpu::BindGroupLayout,
@@ -340,6 +346,7 @@ impl Pipelines {
             sky_view_layout,
             atmospheric_sky_layout,
             depth_view_layout,
+            motion_view_layout: OnceCell::new(),
             geometry_layout,
             material_full_layout,
             material_lean_layout,
@@ -419,7 +426,7 @@ impl Pipelines {
     }
 
     fn cache(&mut self, kind: PassPipeline) -> &mut PipelineCache {
-        if matches!(kind, PassPipeline::Depth(..)) {
+        if matches!(kind, PassPipeline::Depth(..) | PassPipeline::Motion(..)) {
             &mut self.depth_entries
         } else {
             &mut self.entries
@@ -444,7 +451,15 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let shader = if matches!(kind, PassPipeline::Sky(_, _, true)) {
+        let motion = matches!(kind, PassPipeline::Motion(..)).then(|| {
+            MotionShader::new(
+                &self.device,
+                (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier)),
+            )
+        });
+        let shader = if let Some(motion) = &motion {
+            motion.module.clone()
+        } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
             self.atmospheric_shader
                 .get_or_insert_with(|| {
                     self.device
@@ -457,7 +472,7 @@ impl Pipelines {
         } else {
             self.stock_shader(tier, fallback)
         };
-        let pipeline = self.create_pipeline(kind, tier, &shader, None);
+        let pipeline = self.create_pipeline(kind, tier, &shader, None, motion.as_ref());
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
     }
@@ -481,13 +496,41 @@ impl Pipelines {
         tier: MaterialLayoutTier,
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
+        motion: Option<&MotionShader>,
     ) -> wgpu::RenderPipeline {
         #[cfg(test)]
         self.creations.set(self.creations.get() + 1);
-        self.pipeline_compiler(tier).create(kind, shader, group)
+        self.pipeline_compiler(tier, motion.is_some())
+            .create(kind, shader, group, motion)
     }
 
-    fn pipeline_compiler(&self, tier: MaterialLayoutTier) -> PipelineCompiler {
+    pub(super) fn motion_view_layout(&self) -> &wgpu::BindGroupLayout {
+        self.motion_view_layout.get_or_init(|| {
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("nara_3d_motion_view"),
+                    entries: &[
+                        buffer_entry::<ViewData>(
+                            0,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            wgpu::BufferBindingType::Uniform,
+                        ),
+                        buffer_entry::<MotionUniform>(
+                            motion::VIEW_BINDING,
+                            wgpu::ShaderStages::VERTEX,
+                            wgpu::BufferBindingType::Uniform,
+                        ),
+                        storage_entry::<DrawData>(motion::POSE_BINDING, wgpu::ShaderStages::VERTEX),
+                        storage_entry::<[[f32; 4]; 4]>(
+                            motion::JOINT_BINDING,
+                            wgpu::ShaderStages::VERTEX,
+                        ),
+                    ],
+                })
+        })
+    }
+
+    fn pipeline_compiler(&self, tier: MaterialLayoutTier, motion: bool) -> PipelineCompiler {
         let view = match tier {
             MaterialLayoutTier::UnlitCustom => &self.unlit_view_layout,
             MaterialLayoutTier::LeanPbr => &self.view_layout,
@@ -499,6 +542,7 @@ impl Pipelines {
             view: view.clone(),
             material: self.material_layout(tier).clone(),
             depth: self.depth_view_layout.clone(),
+            motion: motion.then(|| self.motion_view_layout().clone()),
             geometry: self.geometry_layout.clone(),
             shadow: self.shadow_camera_layout.clone(),
             sky: self.sky_view_layout.clone(),
@@ -513,6 +557,7 @@ struct PipelineCompiler {
     view: wgpu::BindGroupLayout,
     material: wgpu::BindGroupLayout,
     depth: wgpu::BindGroupLayout,
+    motion: Option<wgpu::BindGroupLayout>,
     geometry: wgpu::BindGroupLayout,
     shadow: wgpu::BindGroupLayout,
     sky: wgpu::BindGroupLayout,
@@ -525,6 +570,7 @@ impl PipelineCompiler {
         kind: PassPipeline,
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
+        motion: Option<&MotionShader>,
     ) -> wgpu::RenderPipeline {
         let device = &self.device;
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
@@ -593,6 +639,21 @@ impl PipelineCompiler {
                 wgpu::CompareFunction::GreaterEqual,
                 None,
             ),
+            PassPipeline::Motion(key, _, _) => (
+                self.motion.as_ref().expect("motion view layout"),
+                key.alpha == Alpha::Mask,
+                "vs",
+                Some(match (key.alpha == Alpha::Mask, key.dithered) {
+                    (false, false) => "fs_opaque",
+                    (true, false) => "fs_mask",
+                    (false, true) => "fs_opaque_lod",
+                    (true, true) => "fs_mask_lod",
+                }),
+                key.primitive(),
+                false,
+                wgpu::CompareFunction::Equal,
+                Some(color_target(motion::FORMAT, false)),
+            ),
             PassPipeline::Outline(key, _, occluded) => (
                 &self.depth,
                 key.alpha != Alpha::Opaque,
@@ -638,6 +699,16 @@ impl PipelineCompiler {
         };
         let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..) if key.indirect);
         let vertex = if indirect { "vs_mesh_indirect" } else { vertex };
+        let motion_entries = motion.map(|shader| {
+            (
+                format!("{}{}", shader.prefix, vertex),
+                fragment.map(|entry| format!("{}{}", shader.prefix, entry)),
+            )
+        });
+        let (shader, vertex, fragment) = motion_entries.as_ref().zip(motion).map_or(
+            (shader, vertex, fragment),
+            |((vertex, fragment), motion)| (&motion.module, vertex.as_str(), fragment.as_deref()),
+        );
         let mesh_buffers = [
             Some(Vertex::LAYOUT),
             Some(wgpu::VertexBufferLayout {
@@ -655,6 +726,7 @@ impl PipelineCompiler {
             | PassPipeline::Wireframe(_, _, samples)
             | PassPipeline::Sky(_, samples, _)
             | PassPipeline::Depth(_, samples, _)
+            | PassPipeline::Motion(_, samples, _)
             | PassPipeline::Outline(_, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
@@ -707,7 +779,7 @@ impl PipelineCompiler {
                     // Push wireframe prepass triangles slightly away in reverse-Z so
                     // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
                     // WebGPU forbids non-zero depth bias on non-triangle topologies.
-                    PassPipeline::Depth(key, _, true)
+                    PassPipeline::Depth(key, _, true) | PassPipeline::Motion(key, _, true)
                         if key.topology == wgpu::PrimitiveTopology::TriangleList =>
                     {
                         wgpu::DepthBiasState {
@@ -732,6 +804,36 @@ impl PipelineCompiler {
             multiview_mask: None,
             cache: self.pipeline_cache.as_ref(),
         })
+    }
+}
+
+struct MotionShader {
+    module: wgpu::ShaderModule,
+    prefix: String,
+}
+
+impl MotionShader {
+    fn new(device: &wgpu::Device, material: Option<&str>) -> Self {
+        const PREFIX: &str = "nara_motion_";
+        const EXTENSION: &str = include_str!(concat!(env!("OUT_DIR"), "/motion_material.txt"));
+        let mut prefix = PREFIX.to_owned();
+        let source = if let Some(material) = material {
+            // Authored materials may define their own helpers with this prefix.
+            while material.contains(&prefix) {
+                prefix.push('_');
+            }
+            Cow::Owned(format!(
+                "{material}\n\n{}",
+                EXTENSION.replace(PREFIX, &prefix)
+            ))
+        } else {
+            Cow::Borrowed(crate::shader::builtin::MOTION_MESH)
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara_3d_motion_mesh"),
+            source: wgpu::ShaderSource::Wgsl(source),
+        });
+        Self { module, prefix }
     }
 }
 

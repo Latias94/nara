@@ -6,7 +6,6 @@ use nara_render_core::{
 
 use crate::AutoExposure3d;
 
-pub(super) const STEP: u8 = 34;
 const WORKGROUP: u32 = 8;
 const BIN_COUNT: u64 = 64;
 
