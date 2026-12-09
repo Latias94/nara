@@ -20,13 +20,16 @@ use nara_ecs::{
 };
 use nara_render_core::{RenderImage2d, RenderViewId};
 use nara_render_data::{MaterialInstanceData3d, RenderLayers};
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d};
+use nara_scene::{
+    LiveEntityAddress, SceneManager, SceneMember,
+    spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
+};
 
 use crate::{
-    BaseColorRenderImage, Lightmap3d, LodGroup3d, Material3d, Material3dOptions,
-    MaterialLayoutTier, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster,
-    NotShadowReceiver, SkinnedMesh, StandardMaterial, model_scene::ModelMorphWeights,
-    vfx::NotDecalReceiver,
+    BaseColorRenderImage, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect,
+    LightmapUvSet, LodGroup3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
+    MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster, NotShadowReceiver, SkinnedMesh,
+    StandardMaterial, model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
 };
 
 use super::{
@@ -125,7 +128,7 @@ pub(super) struct Draw {
     pub(super) no_shadow_caster: bool,
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
-    pub(super) lightmap: Option<Lightmap3d>,
+    pub(super) lightmap: Option<DrawLightmap>,
     uncertain_winding: bool,
 }
 
@@ -362,12 +365,10 @@ impl InstanceTable {
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(material.shader, self.last_good.get(&entity.id()).copied());
-        let lightmap = if route.pbr && world.component_id::<Lightmap3d>().is_some() {
-            draw_lightmap(world, entity)
-                .filter(|map| {
-                    map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
-                })
-                .cloned()
+        let lightmap = if route.pbr && has_lightmaps(world) {
+            draw_lightmap(world, entity).filter(|map| {
+                map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
+            })
         } else {
             None
         };
@@ -623,8 +624,22 @@ impl InstanceTable {
     }
 }
 
-fn draw_lightmap<'a>(world: &'a World, entity: EntityRef<'a>) -> Option<&'a Lightmap3d> {
-    if let Some(lightmap) = entity.get::<Lightmap3d>() {
+pub(super) struct DrawLightmap {
+    pub(super) atlas: LightmapAtlas3d,
+    pub(super) layer: u32,
+    pub(super) uv_rect: LightmapUvRect,
+    pub(super) uv_set: LightmapUvSet,
+    pub(super) intensity: f32,
+    pub(super) replaces_diffuse_ibl: bool,
+}
+
+pub(super) fn has_lightmaps(world: &World) -> bool {
+    world.component_id::<Lightmap3d>().is_some()
+        || world.component_id::<Lightmap3dSource>().is_some()
+}
+
+fn draw_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
+    if let Some(lightmap) = bound_lightmap(world, entity) {
         return Some(lightmap);
     }
     let mut parent = entity.get::<ChildOf>();
@@ -632,13 +647,42 @@ fn draw_lightmap<'a>(world: &'a World, entity: EntityRef<'a>) -> Option<&'a Ligh
         let ancestor = parent?.parent();
         let ancestor = world.get_entity(ancestor).ok()?;
         if (ancestor.contains::<ModelNode3d>() || ancestor.contains::<ModelScene3d>())
-            && let Some(lightmap) = ancestor.get::<Lightmap3d>()
+            && let Some(lightmap) = bound_lightmap(world, ancestor)
         {
             return Some(lightmap);
         }
         parent = ancestor.get::<ChildOf>();
     }
     None
+}
+
+fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
+    if let Some(map) = entity.get::<Lightmap3d>() {
+        return Some(DrawLightmap {
+            atlas: map.atlas.as_ref().clone(),
+            layer: map.layer,
+            uv_rect: map.uv_rect,
+            uv_set: map.uv_set,
+            intensity: map.intensity,
+            replaces_diffuse_ibl: map.replaces_diffuse_ibl,
+        });
+    }
+    let map = entity.get::<Lightmap3dSource>()?;
+    let address = LiveEntityAddress {
+        instance: entity.get::<SceneMember>()?.0,
+        entity: map.atlas?,
+    };
+    let atlas = world
+        .get_resource::<SceneManager>()?
+        .resolve_live_entity(world, address)?;
+    Some(DrawLightmap {
+        atlas: world.get::<LightmapAtlas3d>(atlas)?.clone(),
+        layer: map.layer,
+        uv_rect: map.uv_rect,
+        uv_set: map.uv_set,
+        intensity: map.intensity,
+        replaces_diffuse_ibl: map.replaces_diffuse_ibl,
+    })
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

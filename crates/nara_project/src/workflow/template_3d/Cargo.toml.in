@@ -29,6 +29,9 @@ desktop = [
 [dependencies]
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
 
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+tempfile = "3.27"
+
 [[bin]]
 name = {game_binary}
 path = "src/main.rs"

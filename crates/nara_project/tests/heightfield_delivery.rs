@@ -7,14 +7,16 @@ use std::{fs, path::Path};
 
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetPlugin, AssetScanMode, AssetSourcePath, Assets, Heightfield3dAsset,
-    Heightfield3dLoader, ImportedBundle, NpakEntryKind, ProjectAssetDatabase, RuntimeAssetSource,
-    cooked::NpakArchive, load_asset_sync,
+    AssetAppExt, AssetPlugin, AssetProductRef, AssetScanMode, AssetSourcePath, Assets,
+    Heightfield3dAsset, Heightfield3dLoader, IMAGE_IMPORTER, ImportedBundle, NpakEntryKind,
+    ProjectAssetDatabase, RuntimeAssetSource, cooked::NpakArchive, load_asset_sync,
 };
 use nara_core::{AssetId, Vec2};
 use nara_project::workflow::{
     ProjectTrust, check_project,
-    delivery::{DeliveryReport, cook_project, cook_project_with_importers, default_importers},
+    delivery::{
+        DeliveryError, DeliveryReport, cook_project, cook_project_with_importers, default_importers,
+    },
     inspect::inspect_asset,
 };
 
@@ -184,6 +186,63 @@ fn delivery_rejects_invalid_nter_from_a_registered_importer() {
         error.to_string().contains("unsupported NTER version 2"),
         "{error}"
     );
+}
+
+#[test]
+fn scene_and_prefab_heightfield_links_reject_images() {
+    const DOCUMENT: &str = "0193f990-1111-7000-8000-000000000001";
+    const ENTITY: &str = "0193f990-1111-7000-8000-000000000002";
+    const IMAGE: &str = "0193f990-1111-7000-8000-000000000003";
+    for (kind, role, setting) in [("Scene", "scene", "scenes"), ("Prefab", "prefab", "assets")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let heightfield = project(root, INLINE);
+        fs::write(root.join("nara.toml"), format!("[project]\nname = 'Terrain fixture'\nversion = '0.1.0'\n[delivery]\n{setting} = ['{DOCUMENT}']\n")).unwrap();
+        let assets = root.join("assets");
+        fs::write(
+            assets.join("image.png"),
+            include_bytes!("fixtures/baozi_extended/pixel.png"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("image.png.meta"),
+            format!(r#"AssetMeta(id: "{IMAGE}", importer: "{IMAGE_IMPORTER}", settings: ())"#),
+        )
+        .unwrap();
+        let path = assets.join(format!("world.{role}.ron"));
+        fs::write(
+            path.with_extension("ron.meta"),
+            format!(r#"AssetMeta(id: "{DOCUMENT}", importer: "nara.{role}", settings: ())"#),
+        )
+        .unwrap();
+        for source in ["nara.Terrain3dSource", "nara.FoliageField3dSource"] {
+            let document = format!(
+                r#"{kind}(version: 1, id: "{DOCUMENT}", entities: [(
+                id: "{ENTITY}", name: "World", components: {{"{source}": (heightfield: "{IMAGE}")}},
+            )])"#
+            );
+            fs::write(&path, &document).unwrap();
+            let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    DeliveryError::WrongProductKind { owner, reference, expected: NpakEntryKind::Heightfield, actual: NpakEntryKind::Image }
+                        if owner == AssetProductRef::primary(DOCUMENT.parse().unwrap())
+                            && reference == AssetProductRef::primary(IMAGE.parse().unwrap())
+                ),
+                "{kind} {source}: {error}"
+            );
+
+            fs::write(&path, document.replace(IMAGE, &heightfield.to_string())).unwrap();
+            let result = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+            let archive = NpakArchive::open(&result.archive).unwrap();
+            assert!(
+                archive
+                    .read_kind(heightfield, NpakEntryKind::Heightfield)
+                    .is_ok()
+            );
+        }
+    }
 }
 
 #[test]

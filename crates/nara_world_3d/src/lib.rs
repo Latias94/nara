@@ -80,13 +80,14 @@ impl Plugin for World3dPlugin {
 
 /// Registers the world features once on a stock pass, including for offscreen renderers.
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
+    let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
     pass.register_feature(
         RenderFeature3dStage::AfterOpaque,
-        TerrainFeature3d::default(),
+        TerrainFeature3d::with_heightfield_buffers(heightfield_buffers.clone()),
     );
     pass.register_feature(
         RenderFeature3dStage::AfterOpaque,
-        FoliageFeature3d::default(),
+        FoliageFeature3d::with_heightfield_buffers(heightfield_buffers),
     );
     pass.register_feature(
         RenderFeature3dStage::BeforeTransparent,

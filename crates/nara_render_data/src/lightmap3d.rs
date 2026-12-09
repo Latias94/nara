@@ -1,9 +1,11 @@
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{
-    ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, PackedF32,
-    PackedU16, Schema, SchemaValue,
+    ComponentCapability, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
+    ComponentFieldSchema, ComponentSchema, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
+    ComponentValueRef, ComponentValueShape, PackedF32, PackedU16, Schema, SchemaValue,
+    validate_component_value,
 };
 use nara_scene::spatial::Transform3d;
 use std::sync::{
@@ -16,20 +18,10 @@ const MAX_HALF: f32 = 65_504.0;
 
 /// Immutable baked diffuse irradiance pages. Clones share pixels and the GPU cache identity.
 /// RGB stores linear irradiance divided by PI. Pages contain row-major linear RGBA16F texels.
-#[derive(Clone, Component, Schema)]
-#[schema(
-    id = "nara.LightmapAtlas3d",
-    version = 1,
-    group = "Lighting",
-    default,
-    authoring_initial
-)]
+#[derive(Clone, Component)]
 pub struct LightmapAtlas3d {
-    data: AtlasData,
+    data: Arc<AtlasPixels>,
 }
-
-#[derive(Clone)]
-struct AtlasData(Arc<AtlasPixels>);
 
 #[derive(SchemaValue)]
 struct AtlasPixels {
@@ -40,61 +32,60 @@ struct AtlasPixels {
     generation: u64,
 }
 
-impl AtlasData {
-    fn new(mut pixels: AtlasPixels) -> Result<Self, LightmapAtlasError> {
-        static GENERATION: AtomicU64 = AtomicU64::new(0);
-        validate_layer_count(pixels.pages.len())?;
-        let extent = ImageExtent::new(pixels.width, pixels.height);
-        let expected = extent
-            .pixel_count()
-            .checked_mul(4)
-            .and_then(|count| usize::try_from(count).ok())
-            .filter(|&count| count != 0)
-            .ok_or(LightmapAtlasError::InvalidExtent(extent))?;
-        for (layer, page) in pixels.pages.iter().enumerate() {
-            if page.0.len() != expected {
-                return Err(LightmapAtlasError::TexelCount {
-                    layer,
-                    expected: expected / 4,
-                    actual: page.0.len() / 4,
-                });
-            }
-            if let Some(index) = page.0.iter().position(|&channel| channel > 0x7bff) {
-                return Err(LightmapAtlasError::InvalidHdrTexel {
-                    layer,
-                    texel: index / 4,
-                });
-            }
-        }
-        pixels.generation = GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| LightmapAtlasError::GenerationExhausted)?
-            + 1;
-        Ok(Self(Arc::new(pixels)))
-    }
-}
+impl Schema for LightmapAtlas3d {
+    const COMPONENT_ID: &'static str = "nara.LightmapAtlas3d";
 
-impl SchemaValue for AtlasData {
-    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
-        AtlasPixels::value_shape()
+    fn type_schema() -> Result<ComponentSchema, ComponentCodecError> {
+        let neutral = Self::default().data.encode()?;
+        Ok(ComponentSchema::new(
+            ComponentTypeId::new(Self::COMPONENT_ID),
+            "LightmapAtlas3d",
+            ComponentSchemaVersion::ONE,
+        )
+        .with_group("Lighting")
+        .with_postcard_codec()
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("data"),
+            "data",
+            ComponentFieldPath::from_fields(["data"]),
+            AtlasPixels::value_shape()?,
+        )
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_default_value(neutral.clone())])
+        .with_authoring_initial_value(ComponentValue::map([("data", neutral)]))
+        .with_value_validator(|_, value| Self::validate_value(value)))
     }
-    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
-        self.0.encode()
-    }
-    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
-        Self::new(AtlasPixels::decode(value, field)?)
-            .map_err(|error| ComponentCodecError::Message(error.to_string()))
-    }
-}
-nara_reflect::__schema_postcard_methods! {
-    impl nara_reflect::PostcardField for AtlasData {
-        fn write<S: nara_reflect::__macro_support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<S::Ok, S::Error> {
-            nara_reflect::PostcardField::write(self.0.as_ref(), serializer, depth, budget)
+
+    fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError> {
+        validate_component_value(&Self::type_schema()?, value)?;
+        match value.get("data") {
+            Some(data) => {
+                Self::from_validated(AtlasPixels::decode(data, "data")?).map_err(atlas_codec_error)
+            }
+            None => Ok(Self::default()),
         }
-        fn read<'de, D: nara_reflect::__macro_support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<Self, D::Error> {
-            Self::new(<AtlasPixels as nara_reflect::PostcardField>::read(deserializer, depth, budget)?).map_err(nara_reflect::__macro_support::postcard_serde::de::Error::custom)
+    }
+
+    fn encode_component(&self) -> Result<ComponentValue, ComponentCodecError> {
+        Ok(ComponentValue::map([("data", self.data.encode()?)]))
+    }
+
+    nara_reflect::__schema_postcard_methods! {
+        fn encode_postcard(&self) -> Result<Vec<u8>, ComponentCodecError> {
+            let mut bytes = Vec::new();
+            nara_reflect::__macro_support::write_postcard_field(&mut bytes, self.data.as_ref(), "data")?;
+            Ok(bytes)
+        }
+
+        fn decode_postcard(mut bytes: &[u8]) -> Result<Self, ComponentCodecError> {
+            let pixels = nara_reflect::__macro_support::read_postcard_field(&mut bytes, "data")?;
+            nara_reflect::__macro_support::finish_postcard(bytes)?;
+            Self::from_pixels(pixels).map_err(atlas_codec_error)
+        }
+
+        fn visit_postcard_references(&self, _: &mut dyn FnMut(nara_reflect::PostcardReference)) -> Result<(), ComponentCodecError> {
+            Ok(())
         }
     }
 }
@@ -103,17 +94,62 @@ impl Default for LightmapAtlas3d {
     fn default() -> Self {
         // The reserved generation zero is shared by every default neutral page.
         Self {
-            data: AtlasData(Arc::new(AtlasPixels {
+            data: Arc::new(AtlasPixels {
                 width: 1,
                 height: 1,
                 pages: vec![PackedU16(vec![0x3c00; 4])],
                 generation: 0,
-            })),
+            }),
         }
     }
 }
 
 impl LightmapAtlas3d {
+    fn validate_value(value: ComponentValueRef<'_>) -> Result<(), ComponentCodecError> {
+        let Some(data) = value.get("data") else {
+            return Ok(());
+        };
+        let width = u32::decode(data.field("width")?, "data.width")?;
+        let height = u32::decode(data.field("height")?, "data.height")?;
+        let pages = data.field("pages")?.as_list().ok_or_else(|| {
+            ComponentCodecError::invalid_field("data.pages", "a list of RGBA16F pages")
+        })?;
+        validate_layer_count(pages.len()).map_err(atlas_codec_error)?;
+        let expected = channel_count(ImageExtent::new(width, height)).map_err(atlas_codec_error)?;
+        for (layer, page) in pages.iter().enumerate() {
+            let ComponentValue::PackedU16(channels) = page.as_value() else {
+                return Err(ComponentCodecError::invalid_field(
+                    format!("data.pages[{layer}]"),
+                    "packed RGBA16F channels",
+                ));
+            };
+            validate_page(layer, channels, expected).map_err(atlas_codec_error)?;
+        }
+        Ok(())
+    }
+
+    fn from_pixels(pixels: AtlasPixels) -> Result<Self, LightmapAtlasError> {
+        validate_layer_count(pixels.pages.len())?;
+        let expected = channel_count(ImageExtent::new(pixels.width, pixels.height))?;
+        for (layer, page) in pixels.pages.iter().enumerate() {
+            validate_page(layer, &page.0, expected)?;
+        }
+        Self::from_validated(pixels)
+    }
+
+    fn from_validated(mut pixels: AtlasPixels) -> Result<Self, LightmapAtlasError> {
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        pixels.generation = GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| LightmapAtlasError::GenerationExhausted)?
+            + 1;
+        Ok(Self {
+            data: Arc::new(pixels),
+        })
+    }
+
     /// Creates an atlas from 1 to 256 uncompressed RGBA8 images of identical extent.
     /// Pages can mix linear and sRGB encodings. RGB is decoded to linear before filtering.
     pub fn from_images(images: impl Into<Arc<[ImageAsset]>>) -> Result<Self, LightmapAtlasError> {
@@ -193,29 +229,28 @@ impl LightmapAtlas3d {
     }
 
     fn new(extent: ImageExtent, pages: Vec<PackedU16>) -> Result<Self, LightmapAtlasError> {
-        AtlasData::new(AtlasPixels {
+        Self::from_pixels(AtlasPixels {
             width: extent.width,
             height: extent.height,
             pages,
             generation: 0,
         })
-        .map(|data| Self { data })
     }
     #[must_use]
     pub fn extent(&self) -> ImageExtent {
-        ImageExtent::new(self.data.0.width, self.data.0.height)
+        ImageExtent::new(self.data.width, self.data.height)
     }
     #[must_use]
     pub fn layer_count(&self) -> u32 {
-        self.data.0.pages.len() as u32
+        self.data.pages.len() as u32
     }
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.data.0.generation
+        self.data.generation
     }
     /// Returns the already packed, linear RGBA16F texels in one atlas page.
     pub fn half_pixels(&self, layer: u32) -> &[[u16; 4]] {
-        self.data.0.pages[layer as usize].0.as_chunks::<4>().0
+        self.data.pages[layer as usize].0.as_chunks::<4>().0
     }
 }
 impl std::fmt::Debug for LightmapAtlas3d {
@@ -251,10 +286,58 @@ pub enum LightmapAtlasError {
         expected: usize,
         actual: usize,
     },
+    #[error("lightmap layer {layer} has {actual} packed channels, expected {expected}")]
+    ChannelCount {
+        layer: usize,
+        expected: usize,
+        actual: usize,
+    },
     #[error("lightmap texel {texel} on layer {layer} must have finite channels in 0..=65504")]
     InvalidHdrTexel { layer: usize, texel: usize },
     #[error("lightmap atlas generations exhausted")]
     GenerationExhausted,
+}
+
+fn atlas_codec_error(error: LightmapAtlasError) -> ComponentCodecError {
+    let field = match error {
+        LightmapAtlasError::InvalidExtent(extent) if extent.width == 0 => "data.width".into(),
+        LightmapAtlasError::InvalidExtent(extent) if extent.height == 0 => "data.height".into(),
+        LightmapAtlasError::LayerCount(_) => "data.pages".into(),
+        LightmapAtlasError::ChannelCount { layer, .. }
+        | LightmapAtlasError::InvalidHdrTexel { layer, .. } => format!("data.pages[{layer}]"),
+        _ => "data".into(),
+    };
+    ComponentCodecError::invalid_field(field, error.to_string())
+}
+
+fn channel_count(extent: ImageExtent) -> Result<usize, LightmapAtlasError> {
+    extent
+        .pixel_count()
+        .checked_mul(4)
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|&count| count != 0)
+        .ok_or(LightmapAtlasError::InvalidExtent(extent))
+}
+
+fn validate_page(
+    layer: usize,
+    channels: &[u16],
+    expected: usize,
+) -> Result<(), LightmapAtlasError> {
+    if channels.len() != expected {
+        return Err(LightmapAtlasError::ChannelCount {
+            layer,
+            expected,
+            actual: channels.len(),
+        });
+    }
+    if let Some(index) = channels.iter().position(|&channel| channel > 0x7bff) {
+        return Err(LightmapAtlasError::InvalidHdrTexel {
+            layer,
+            texel: index / 4,
+        });
+    }
+    Ok(())
 }
 
 fn validate_layer_count(layers: usize) -> Result<(), LightmapAtlasError> {
@@ -287,7 +370,7 @@ fn positive_half(value: f32) -> u16 {
 }
 
 /// A chart rectangle in normalized page coordinates, with a top-left origin.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct LightmapUvRect {
     pub offset: Vec2,
     pub scale: Vec2,
@@ -323,10 +406,12 @@ impl Default for LightmapUvRect {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum LightmapUvSet {
+    #[schema(discriminant = 0)]
     Uv0,
     #[default]
+    #[schema(discriminant = 1)]
     Uv1,
 }
 
@@ -356,6 +441,51 @@ impl Lightmap3d {
             intensity: 1.0,
             replaces_diffuse_ibl: true,
         }
+    }
+}
+
+/// Binds a mesh or model ancestor to a baked atlas in the same scene instance.
+#[derive(Clone, Copy, Debug, Component, Schema)]
+#[schema(id = "nara.Lightmap3dSource", version = 1, group = "Lighting", default, authoring_initial, validate = Self::validate_schema)]
+pub struct Lightmap3dSource {
+    /// Entity carrying `LightmapAtlas3d`. An unbound source contributes no baked light.
+    pub atlas: Option<EntityUuid>,
+    /// Page index, clamped to the atlas's last page at render time.
+    pub layer: u32,
+    pub uv_rect: LightmapUvRect,
+    pub uv_set: LightmapUvSet,
+    pub intensity: f32,
+    pub replaces_diffuse_ibl: bool,
+}
+
+impl Default for Lightmap3dSource {
+    fn default() -> Self {
+        Self {
+            atlas: None,
+            layer: 0,
+            uv_rect: LightmapUvRect::FULL,
+            uv_set: LightmapUvSet::default(),
+            intensity: 1.0,
+            replaces_diffuse_ibl: true,
+        }
+    }
+}
+
+impl Lightmap3dSource {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if !self.uv_rect.is_valid() {
+            return Err(ComponentCodecError::invalid_field(
+                "uv_rect",
+                "a positive rectangle within the unit UV square",
+            ));
+        }
+        if !self.intensity.is_finite() || self.intensity < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "intensity",
+                "a finite nonnegative multiplier",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -486,7 +616,8 @@ fn irradiance_basis(d: Vec3) -> [f32; 9] {
     version = 1,
     group = "Lighting",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 #[require(Transform3d)]
 pub struct IrradianceProbe3d {
@@ -503,6 +634,22 @@ pub struct IrradianceProbe3d {
 }
 
 impl IrradianceProbe3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        if self
+            .sh
+            .coefficients
+            .as_flattened()
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "sh",
+                "27 finite RGB coefficients",
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn new(half_extents: Vec3, sh: IrradianceSh3d) -> Self {
         Self {

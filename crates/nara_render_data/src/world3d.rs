@@ -278,8 +278,8 @@ pub struct WorldInteractor3d {
     pub wake_strength: f32,
     /// Explicit world-space velocity, in units per virtual second.
     pub velocity_override: Option<Vec3>,
-    /// Set to `true` on the frame an interactor teleports so finite-difference velocity is reset
-    /// to zero instead of producing a teleport spike. Automatically cleared after extraction.
+    /// Set on teleport to zero finite-difference velocity. World3d clears this after sampling
+    /// an enabled interactor with a finite global transform.
     pub reset_velocity: bool,
     pub enabled: bool,
 }
@@ -325,11 +325,12 @@ impl WorldInteractorState3d {
 }
 
 impl WorldInteractorState3d {
+    /// Samples shared interactor data into this state's own velocity history and GPU rows.
     pub fn extract<'a>(
         &mut self,
         origins: &[Vec3],
         dt: f32,
-        interactors: impl Iterator<Item = (Entity, &'a mut WorldInteractor3d, &'a GlobalTransform3d)>,
+        interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform3d)>,
     ) {
         self.generation = self.generation.wrapping_add(1);
         self.candidates.clear();
@@ -338,10 +339,9 @@ impl WorldInteractorState3d {
             if !interactor.enabled || !transform.affine().is_finite() {
                 continue;
             }
-            let reset = std::mem::take(&mut interactor.reset_velocity);
             let previous = self.previous.insert(entity, (position, self.generation));
             let velocity = interactor.velocity_override.unwrap_or_else(|| {
-                if reset {
+                if interactor.reset_velocity {
                     Vec3::ZERO
                 } else {
                     previous
@@ -1107,7 +1107,7 @@ mod tests {
         state.extract(
             &[Vec3::ZERO],
             1.0,
-            [(entity, &mut interactor, &GlobalTransform3d::IDENTITY)].into_iter(),
+            [(entity, &interactor, &GlobalTransform3d::IDENTITY)].into_iter(),
         );
         assert_eq!(state.rows()[0].axis_half_height, [0., 1., 0., 0.]);
         interactor.shape = InteractorShape3d::Capsule {
@@ -1123,27 +1123,26 @@ mod tests {
         state.extract(
             &[Vec3::ZERO],
             0.5,
-            [(entity, &mut interactor, &transform)].into_iter(),
+            [(entity, &interactor, &transform)].into_iter(),
         );
         let row = state.rows()[0];
         assert_eq!(row.position_radius, [1., 0., 0., 1.]);
         assert_eq!(row.axis_half_height, [1., 0., 0., 4.]);
         assert_eq!(row.velocity_strength, [2., 0., 0., 1.]);
-        // Teleport with reset_velocity suppresses velocity spike and clears the flag.
         let teleported = GlobalTransform3d::from_transform(Transform3d::from_xyz(100.0, 0.0, 0.0));
         interactor.reset_velocity = true;
         state.extract(
             &[Vec3::ZERO],
             0.5,
-            [(entity, &mut interactor, &teleported)].into_iter(),
+            [(entity, &interactor, &teleported)].into_iter(),
         );
         assert_eq!(state.rows()[0].velocity_strength, [0., 0., 0., 1.]);
-        assert!(!interactor.reset_velocity);
+        assert!(interactor.reset_velocity);
         interactor.velocity_override = Some(Vec3::Y);
         state.extract(
             &[Vec3::ZERO],
             0.5,
-            [(entity, &mut interactor, &transform)].into_iter(),
+            [(entity, &interactor, &transform)].into_iter(),
         );
         assert_eq!(state.rows()[0].velocity_strength, [0., 1., 0., 1.]);
     }
@@ -1152,7 +1151,7 @@ mod tests {
     fn bounds_rows_and_prioritizes_the_nearest() {
         let mut state = WorldInteractorState3d::default();
         let mut world = nara_ecs::World::new();
-        let mut samples: Vec<_> = (0..100)
+        let samples: Vec<_> = (0..100)
             .map(|index| {
                 (
                     world.spawn_empty().id(),
@@ -1165,8 +1164,8 @@ mod tests {
             &[Vec3::X * 99.0],
             1.0,
             samples
-                .iter_mut()
-                .map(|(entity, interactor, transform)| (*entity, interactor, &*transform)),
+                .iter()
+                .map(|(entity, interactor, transform)| (*entity, interactor, transform)),
         );
         assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS);
         assert_eq!(state.rows()[0].position_radius[0], 99.0);
@@ -1176,8 +1175,8 @@ mod tests {
             &[Vec3::ZERO, Vec3::X * 99.0],
             1.0,
             samples
-                .iter_mut()
-                .map(|(entity, interactor, transform)| (*entity, interactor, &*transform)),
+                .iter()
+                .map(|(entity, interactor, transform)| (*entity, interactor, transform)),
         );
         assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS);
         let mut first_two = [

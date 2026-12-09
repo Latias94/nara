@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use nara_core::EntityUuid;
 use nara_ecs::{Component, Entity};
 
-/// The live instances of the authored nodes, in source order.
+/// Query table of the live instances of authored nodes, in source order.
+/// The publisher owns the hierarchy and its animation binding lifetimes.
 #[derive(Debug, Component)]
 pub struct ModelInstance3d {
     roots: Vec<Entity>,
@@ -14,7 +15,7 @@ pub struct ModelInstance3d {
 }
 
 impl ModelInstance3d {
-    /// Builds the live instance table from the published model hierarchy.
+    /// Builds a query table for an existing model hierarchy.
     pub fn new(
         roots: Vec<Entity>,
         nodes: Vec<Entity>,

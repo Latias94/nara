@@ -197,6 +197,13 @@ struct Attempt {
     failed: bool,
 }
 
+/// Hierarchy ownership recorded when the renderer publishes an instance.
+#[derive(Component)]
+struct OwnedModelHierarchy {
+    roots: Vec<Entity>,
+    owns_root_animation_binding: bool,
+}
+
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     PropertyAnimationLoader::register(app)?;
     app.add_systems(
@@ -215,7 +222,7 @@ fn refresh(world: &mut World) {
             Or<(
                 With<Attempt>,
                 With<ModelSceneFailure>,
-                With<ModelInstance3d>,
+                With<OwnedModelHierarchy>,
             )>,
             Without<ModelScene3d>,
             Without<RejectedModelSource>,
@@ -278,22 +285,27 @@ fn refresh(world: &mut World) {
 fn publish(world: &mut World, root: Entity, model: PreparedModel, attempt: Attempt) {
     retire(world, root);
     let (instance, animations) = model.spawn(world, root);
+    let animation_root = instance.animation_root();
+    let ownership = OwnedModelHierarchy {
+        roots: instance.roots().to_vec(),
+        owns_root_animation_binding: animation_root == root,
+    };
     let binding = AnimationTargetEntities::new(instance.bindings().clone());
-    world.entity_mut(instance.animation_root()).insert(binding);
+    world.entity_mut(animation_root).insert(binding);
     world
         .entity_mut(root)
-        .insert((instance, animations, attempt))
+        .insert((instance, animations, ownership, attempt))
         .remove::<ModelSceneFailure>();
 }
 
 fn retire(world: &mut World, root: Entity) {
     let mut entity = world.entity_mut(root);
-    if let Some(instance) = entity.take::<ModelInstance3d>() {
-        entity.remove::<ModelAnimations>();
-        if instance.animation_root() == root {
+    if let Some(ownership) = entity.take::<OwnedModelHierarchy>() {
+        entity.remove::<(ModelInstance3d, ModelAnimations)>();
+        if ownership.owns_root_animation_binding {
             entity.remove::<AnimationTargetEntities>();
         }
-        for &child in instance.roots() {
+        for child in ownership.roots {
             world.despawn(child);
         }
     }

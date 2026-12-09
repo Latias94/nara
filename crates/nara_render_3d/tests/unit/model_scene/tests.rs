@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     thread,
     time::{Duration, Instant},
 };
@@ -361,6 +362,142 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
             .all(|entity| world.get_entity(entity).is_err())
     );
     assert!(world.get_entity(external).is_ok());
+}
+
+#[test]
+fn externally_attached_model_table_preserves_self_and_foreign_entities() {
+    let mut world = World::new();
+    let root = world.spawn_empty().id();
+    let foreign = world.spawn_empty().id();
+    let id: EntityUuid = ROOT.parse().unwrap();
+    let bindings = BTreeMap::from([(id, foreign)]);
+    world.entity_mut(root).insert((
+        ModelInstance3d::new(
+            vec![foreign, root],
+            vec![foreign],
+            Vec::new(),
+            bindings.clone(),
+            root,
+        ),
+        AnimationTargetEntities::new(bindings),
+    ));
+
+    refresh(&mut world);
+
+    assert!(world.get_entity(root).is_ok());
+    assert!(world.get_entity(foreign).is_ok());
+    let instance = world.get::<ModelInstance3d>(root).unwrap();
+    assert_eq!(instance.roots(), [foreign, root]);
+    assert_eq!(instance.node(id), Some(foreign));
+    assert!(world.get::<AnimationTargetEntities>(root).is_some());
+}
+
+#[test]
+fn detaching_a_model_retires_its_hierarchy_even_without_the_query_table() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let root = world.spawn_empty().id();
+    let external = world.spawn(ChildOf(root)).id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+    let original: Vec<_> = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .skin_entities()
+        .collect();
+    assert!(world.get::<AnimationTargetEntities>(root).is_some());
+    assert!(world.get::<ModelAnimations>(root).is_some());
+    world
+        .entity_mut(root)
+        .remove::<(ModelInstance3d, ModelScene3d, Attempt)>();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert!(world.get_entity(root).is_ok());
+    assert!(world.get_entity(external).is_ok());
+    assert!(world.get::<AnimationTargetEntities>(root).is_none());
+    assert!(world.get::<ModelAnimations>(root).is_none());
+    assert!(
+        original
+            .iter()
+            .all(|&entity| world.get_entity(entity).is_err())
+    );
+}
+
+#[test]
+fn republishing_and_detaching_models_ignore_replaced_query_tables() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let root = world.spawn_empty().id();
+    let foreign = world.spawn_empty().id();
+    let id: EntityUuid = ROOT.parse().unwrap();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+    let original: Vec<_> = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .skin_entities()
+        .collect();
+    assert!(world.get::<AnimationTargetEntities>(root).is_some());
+    let bindings = BTreeMap::from([(id, foreign)]);
+    world.entity_mut(root).insert(ModelInstance3d::new(
+        vec![foreign],
+        vec![foreign],
+        Vec::new(),
+        bindings.clone(),
+        foreign,
+    ));
+
+    let mut request = ModelScene3d::new(model);
+    request.overrides.animation_root = Some(id);
+    request.instantiate(world, root).unwrap();
+
+    assert!(world.get_entity(foreign).is_ok());
+    assert!(
+        original
+            .iter()
+            .all(|&entity| world.get_entity(entity).is_err())
+    );
+    assert!(world.get::<AnimationTargetEntities>(root).is_none());
+    let instance = world.get::<ModelInstance3d>(root).unwrap();
+    let animation_root = instance.node(id).unwrap();
+    assert_eq!(instance.animation_root(), animation_root);
+    assert!(
+        world
+            .get::<AnimationTargetEntities>(animation_root)
+            .is_some()
+    );
+    let replacement: Vec<_> = instance.skin_entities().collect();
+    world
+        .entity_mut(root)
+        .insert((
+            ModelInstance3d::new(
+                vec![foreign],
+                vec![foreign],
+                Vec::new(),
+                bindings.clone(),
+                root,
+            ),
+            AnimationTargetEntities::new(bindings),
+        ))
+        .remove::<ModelScene3d>();
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    assert!(world.get_entity(root).is_ok());
+    assert!(world.get_entity(foreign).is_ok());
+    assert!(world.get::<ModelInstance3d>(root).is_none());
+    assert!(world.get::<ModelAnimations>(root).is_none());
+    assert!(world.get::<AnimationTargetEntities>(root).is_some());
+    assert!(
+        replacement
+            .iter()
+            .all(|&entity| world.get_entity(entity).is_err())
+    );
 }
 
 fn model_app(source: RuntimeAssetSource) -> App {
