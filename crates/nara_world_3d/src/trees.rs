@@ -479,12 +479,14 @@ impl ProceduralTree3d {
             canopy: [canopy0, canopy1, canopy2].map(Arc::new),
             bark_material: tree_material(Material3dDescriptor {
                 roughness: 0.93,
+                use_vertex_colors: true,
                 base_color_texture: Some(tree_texture(bark_color, AddressMode::Repeat)),
                 normal_texture: Some(tree_texture(normal, AddressMode::Repeat)),
                 ..Default::default()
             })?,
             canopy_material: tree_material(Material3dDescriptor {
                 roughness: 0.72,
+                use_vertex_colors: true,
                 alpha_mode: MaterialAlphaMode::Mask {
                     cutoff: CANOPY_ALPHA_CUTOFF,
                 },

@@ -2989,6 +2989,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_physics3d",
+ "nara_reflect",
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",

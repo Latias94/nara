@@ -1339,6 +1339,8 @@ impl ToonShrinePipeline {
         Ok(View3dMetadata {
             view_proj,
             inv_view_proj,
+            projection: view_proj * Mat4::from_translation(eye) * view_rot.transpose(),
+            jitter_pixels: Vec2::ZERO,
             camera_position: eye,
             viewport,
             attachment_extent,
