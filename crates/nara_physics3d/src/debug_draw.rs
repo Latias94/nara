@@ -1,7 +1,6 @@
 use std::{
     collections::HashSet,
     f32::consts::{PI, TAU},
-    iter,
 };
 
 use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut, Resource};
@@ -13,11 +12,11 @@ use nara_render_core::{
 };
 use rapier3d::{
     math::{Pose, Vector},
-    parry::shape::{HeightField, Shape, TriMesh, TypedShape},
+    parry::shape::{ConvexPolyhedron, HeightField, Shape, TriMesh, TypedShape},
     prelude::{Collider, RigidBody, RigidBodySet},
 };
 
-use crate::{PHYSICS_3D_PLUGIN_ID, PhysicsWorld3d, scene_vector};
+use crate::{PhysicsWorld3d, scene_vector};
 
 const RING_SEGMENTS: usize = 24;
 const CAP_SEGMENTS: usize = RING_SEGMENTS / 2;
@@ -213,18 +212,7 @@ impl ShapeLines<'_> {
                     self.line(base + side, tip);
                 }
             }
-            TypedShape::ConvexPolyhedron(shape) => {
-                let points = shape.points();
-                let edges = shape.edges();
-                let remaining = self.draw.remaining_lines();
-                if remaining != 0 {
-                    let stride = edges.len().div_ceil(remaining).max(1);
-                    for edge in edges.iter().step_by(stride) {
-                        let [a, b] = edge.vertices;
-                        self.line(points[a as usize], points[b as usize]);
-                    }
-                }
-            }
+            TypedShape::ConvexPolyhedron(shape) => self.convex_polyhedron(shape),
             TypedShape::TriMesh(shape) => self.trimesh(shape),
             TypedShape::HeightField(shape) => self.heightfield(shape, heightfield_remaining),
             TypedShape::Compound(shape) => {
@@ -244,15 +232,44 @@ impl ShapeLines<'_> {
         }
     }
 
-    fn trimesh(&mut self, shape: &TriMesh) {
-        let triangles = shape.indices();
-        let triangle_budget = self.draw.remaining_lines().div_ceil(3);
-        if triangle_budget == 0 {
+    fn convex_polyhedron(&mut self, shape: &ConvexPolyhedron) {
+        let budget = self.draw.remaining_lines();
+        if budget == 0 {
             return;
         }
-        let stride = triangles.len().div_ceil(triangle_budget).max(1);
+        let mut seen = HashSet::new();
+        // Parry retains triangulation diagonals in its edge table. The merged faces reference
+        // only the edges of their polygon perimeters.
+        let perimeter: Vec<_> = shape
+            .faces()
+            .iter()
+            .flat_map(|face| {
+                let first = face.first_vertex_or_edge as usize;
+                let end = first + face.num_vertices_or_edges as usize;
+                &shape.edges_adj_to_face()[first..end]
+            })
+            .copied()
+            .filter(|&edge| seen.insert(edge))
+            .collect();
+        for index in sampled_indices(perimeter.len(), budget) {
+            let [a, b] = shape.edges()[perimeter[index] as usize].vertices;
+            self.line(shape.points()[a as usize], shape.points()[b as usize]);
+        }
+    }
+
+    fn trimesh(&mut self, shape: &TriMesh) {
+        let triangles = shape.indices();
+        let initial_samples = self.draw.remaining_lines().div_ceil(3);
+        if initial_samples == 0 {
+            return;
+        }
+        let stride = triangles.len().div_ceil(initial_samples).max(1);
         let mut edges = HashSet::new();
-        for &[a, b, c] in triangles.iter().step_by(stride) {
+        // Spread the first pass across the mesh, then visit skipped triangles until the actual
+        // unique lines fill the queue. Shared edges do not consume additional line budget.
+        for &[a, b, c] in
+            (0..stride).flat_map(|offset| triangles.iter().skip(offset).step_by(stride))
+        {
             for (a, b) in [(a, b), (b, c), (c, a)] {
                 if self.draw.remaining_lines() == 0 {
                     return;
@@ -270,7 +287,14 @@ impl ShapeLines<'_> {
             return;
         }
         let (rows, columns) = (shape.nrows(), shape.ncols());
-        let stride = heightfield_stride(rows, columns, budget);
+        let horizontal_count = (rows + 1) * columns;
+        let vertical_count = (columns + 1) * rows;
+        let budget = budget.min(horizontal_count + vertical_count);
+        let horizontal_budget = budget
+            .div_ceil(2)
+            .min(horizontal_count)
+            .max(budget.saturating_sub(vertical_count));
+        let vertical_budget = budget - horizontal_budget;
         let point = |row, column| {
             Vector::new(
                 shape.x_at(column),
@@ -278,58 +302,36 @@ impl ShapeLines<'_> {
                 shape.z_at(row),
             )
         };
-        let horizontal = (0..rows)
-            .step_by(stride)
-            .chain(iter::once(rows))
-            .flat_map(|row| {
-                (0..columns).step_by(stride).map(move |column| {
-                    (
-                        point(row, column),
-                        point(row, column.saturating_add(stride).min(columns)),
-                    )
-                })
-            });
-        let vertical = (0..columns)
-            .step_by(stride)
-            .chain(iter::once(columns))
-            .flat_map(|column| {
-                (0..rows).step_by(stride).map(move |row| {
-                    (
-                        point(row, column),
-                        point(row.saturating_add(stride).min(rows), column),
-                    )
-                })
-            });
+        // Sample edge indices, keeping both endpoints in the same cell. Start the vertical
+        // traversal at the opposite column so the first and last samples cover all four corners.
+        let horizontal = sampled_indices(horizontal_count, horizontal_budget).map(|index| {
+            let row = index / columns;
+            let column = index % columns;
+            (point(row, column), point(row, column + 1))
+        });
+        let vertical = sampled_indices(vertical_count, vertical_budget).map(|index| {
+            let row = index % rows;
+            let column = columns - index / rows;
+            (point(row, column), point(row + 1, column))
+        });
         let before = self.draw.lines().len();
-        for (a, b) in horizontal.chain(vertical).take(budget) {
+        for (a, b) in horizontal.chain(vertical) {
             self.line(a, b);
         }
         *remaining -= self.draw.lines().len() - before;
     }
 }
 
-// Select the smallest stride whose grid fits the budget. Both outer boundaries are sampled,
-// including when a dimension is not divisible by the stride.
-fn heightfield_stride(rows: usize, columns: usize, budget: usize) -> usize {
-    let mut low = 1;
-    let mut high = rows.max(columns);
-    while low < high {
-        let stride = low + (high - low) / 2;
-        let (rows, columns) = (rows.div_ceil(stride), columns.div_ceil(stride));
-        let lines = rows
-            .saturating_mul(columns.saturating_add(1))
-            .saturating_add(columns.saturating_mul(rows.saturating_add(1)));
-        if lines <= budget.max(4) {
-            high = stride;
-        } else {
-            low = stride + 1;
-        }
-    }
-    low
+// Evenly samples at most `budget` indices, including both ends when there are at least two.
+fn sampled_indices(total: usize, budget: usize) -> impl Iterator<Item = usize> {
+    let count = total.min(budget);
+    let span = total.saturating_sub(1) as u128;
+    let intervals = count.saturating_sub(1).max(1) as u128;
+    (0..count).map(move |index| (index as u128 * span / intervals) as usize)
 }
 
-/// Populates the collider layer in [`DeveloperDebugGeometry`] after fixed-step simulation.
-/// Install alongside `Physics3dPlugin` and `DebugDrawPlugin`.
+/// Populates the collider layer in [`DeveloperDebugGeometry`] on every extract.
+/// Requires `DebugDrawPlugin`. Draws committed physics geometry when `Physics3dPlugin` is active.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsDebugDraw3dPlugin;
 
@@ -339,14 +341,14 @@ impl Plugin for PhysicsDebugDraw3dPlugin {
             PluginId::new("nara.physics3d.debug-draw"),
             PluginCategory::Render,
         )
-        .requires_plugins(&[PHYSICS_3D_PLUGIN_ID, DEBUG_DRAW_PLUGIN_ID]);
+        .requires_plugins(&[DEBUG_DRAW_PLUGIN_ID]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<PhysicsDebugDraw3dConfig>()?
             .add_systems(
-                CoreStage::PostUpdate,
+                CoreStage::Extract,
                 populate.in_set(DebugDrawDeveloperSet::Populate),
             )?;
         Ok(())
@@ -355,11 +357,13 @@ impl Plugin for PhysicsDebugDraw3dPlugin {
 
 fn populate(
     layers: Res<DebugDrawLayers>,
-    physics: Res<PhysicsWorld3d>,
+    physics: Option<Res<PhysicsWorld3d>>,
     config: Res<PhysicsDebugDraw3dConfig>,
     mut geometry: ResMut<DeveloperDebugGeometry>,
 ) {
-    if layers.colliders {
+    if layers.colliders
+        && let Some(physics) = physics
+    {
         draw_physics_world_3d(&physics, &config, &mut geometry.three_d);
     }
 }

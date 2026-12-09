@@ -2,7 +2,7 @@
 //!
 //! [`DebugDrawPlugin`] provides the drawing resources and is included by [`crate::DefaultPlugins`].
 //! The source helpers append lines. To refresh the overlay each frame, clear the resource and
-//! gather geometry after spatial propagation, for example in `RenderExtract`. An exclusive
+//! gather geometry after spatial propagation, for example in `CoreStage::Extract`. An exclusive
 //! system can use `World::resource_scope` to borrow a drawing resource alongside the world.
 //! Each helper requires its source feature, and merged tiles also require `scene-cooked`.
 

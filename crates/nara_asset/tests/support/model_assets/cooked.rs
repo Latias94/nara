@@ -1,7 +1,7 @@
 use super::*;
 
-use crate::image::AnisotropyClamp;
 use CookedModelAssetError::InvalidCooked;
+use nara_asset::image::AnisotropyClamp;
 
 fn check_envelope<T>(
     bytes: &[u8],

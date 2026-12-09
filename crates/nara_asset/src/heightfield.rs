@@ -466,7 +466,7 @@ fn world_to_local(affine: Affine3A, position: Vec3) -> Option<Vec3> {
     local.is_finite().then_some(local)
 }
 
-#[cfg(all(feature = "cook", any(unix, windows)))]
+#[cfg(all(feature = "heightfield-import", any(unix, windows)))]
 pub use authoring::register_heightfield_importer;
 #[cfg(feature = "authoring")]
 pub use authoring::{
@@ -535,16 +535,16 @@ mod authoring {
         InvalidImagePath,
         #[error("heightfield image range must be finite, ordered, and finite after scaling")]
         InvalidImageRange,
-        #[cfg(feature = "cook")]
+        #[cfg(feature = "heightfield-import")]
         #[error(
             "encoded heightmap PNG exceeds the {}-byte limit",
             crate::image::MAX_PNG_BYTES
         )]
         EncodedImageTooLarge,
-        #[cfg(feature = "cook")]
+        #[cfg(feature = "heightfield-import")]
         #[error("heightmap PNG must decode to Luma16, Luma8, or Rgba8")]
         UnsupportedImageFormat,
-        #[cfg(feature = "cook")]
+        #[cfg(feature = "heightfield-import")]
         #[error("heightmap PNG decoding failed: {0}")]
         ImageDecode(#[from] ::image::ImageError),
     }
@@ -599,7 +599,7 @@ mod authoring {
         }
 
         /// Cooks either an inline grid or a heightmap supplied by the caller's dependency reader.
-        #[cfg(feature = "cook")]
+        #[cfg(feature = "heightfield-import")]
         pub fn cook(
             self,
             read_heightmap: impl FnOnce(&str) -> Result<Vec<u8>, crate::ImportError>,
@@ -667,7 +667,7 @@ mod authoring {
         deserializer.deserialize_seq(Heights)
     }
 
-    #[cfg(feature = "cook")]
+    #[cfg(feature = "heightfield-import")]
     fn decode_png(
         bytes: &[u8],
         size: Vec2,
@@ -736,7 +736,7 @@ mod authoring {
         )?)
     }
 
-    #[cfg(all(feature = "cook", any(unix, windows)))]
+    #[cfg(all(feature = "heightfield-import", any(unix, windows)))]
     pub fn register_heightfield_importer(
         importers: &mut crate::ImporterRegistry,
     ) -> Result<(), crate::ImportError> {

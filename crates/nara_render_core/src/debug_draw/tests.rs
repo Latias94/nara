@@ -1,7 +1,12 @@
-use nara_core::{Affine2, Mat3, Mat4, Vec4, camera::rh::proj::directx};
+#[cfg(feature = "wgpu")]
+use nara_core::{Affine2, Mat3, Vec4};
+use nara_core::{Mat4, camera::rh::proj::directx};
+#[cfg(feature = "wgpu")]
 use nara_ecs::{Entity, World};
+#[cfg(feature = "wgpu")]
 use nara_window::WindowResolution;
 
+#[cfg(feature = "wgpu")]
 use crate::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping,
@@ -11,10 +16,11 @@ use crate::{
     viewport_clip_to_physical,
 };
 
+use super::*;
+#[cfg(feature = "wgpu")]
 use super::{
     pass::ViewDraw,
     projection::{OverlayViewport, clip_line},
-    *,
 };
 
 #[test]
@@ -128,6 +134,7 @@ fn frustum_uses_reverse_z_corners_and_bounds_infinite_rays() {
 }
 
 #[test]
+#[cfg(feature = "wgpu")]
 fn clipping_keeps_crossing_segments_and_rejects_disjoint_ones() {
     let clip = |x, y| Vec4::new(x, y, 0.0, 1.0);
     let across = [clip(-2.0, 0.25), clip(2.0, 0.25)];
@@ -147,6 +154,7 @@ fn clipping_keeps_crossing_segments_and_rejects_disjoint_ones() {
 }
 
 #[test]
+#[cfg(feature = "wgpu")]
 fn clipping_crosses_reverse_z_depth_planes_before_perspective_division() {
     let mut perspective =
         directx::perspective_infinite_reverse(std::f32::consts::FRAC_PI_2, 1.0, 1.0);
@@ -166,6 +174,7 @@ fn clipping_crosses_reverse_z_depth_planes_before_perspective_division() {
 }
 
 #[test]
+#[cfg(feature = "wgpu")]
 fn fractional_canvas_projects_and_clips_to_the_covered_pixel_centers() {
     let extent = Extent2d::new(57, 35).unwrap();
     let canvas = WorldCanvasFrame::new(
@@ -191,6 +200,7 @@ fn fractional_canvas_projects_and_clips_to_the_covered_pixel_centers() {
 }
 
 #[test]
+#[cfg(feature = "wgpu")]
 fn prepare_keeps_view_and_primitive_order_across_destinations() {
     let mut registry = RenderPassRegistry::default();
     DebugDrawPass::default().register(&mut registry).unwrap();
@@ -270,6 +280,7 @@ fn prepare_keeps_view_and_primitive_order_across_destinations() {
 }
 
 #[test]
+#[cfg(feature = "wgpu")]
 fn attached_lines_use_each_views_entity_transform() {
     let mut world = World::new();
     let entity = world.spawn_empty().id();
@@ -307,6 +318,7 @@ fn attached_lines_use_each_views_entity_transform() {
     assert!(pass.vertices.is_empty());
 }
 
+#[cfg(feature = "wgpu")]
 fn image_frame(
     views: impl IntoIterator<Item = (ViewportRect, ViewMapping, ViewLoadOp)>,
 ) -> RenderFramePacket {

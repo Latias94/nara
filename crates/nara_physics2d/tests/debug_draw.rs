@@ -3,12 +3,12 @@
 use std::{f32::consts::FRAC_PI_2, num::NonZeroU32, time::Duration};
 
 use bevy_ecs::prelude::{Bundle, IntoScheduleConfigs, Res, ResMut};
-use nara_app::{App, CoreStage};
+use nara_app::{App, CoreStage, PluginGroupBuilder, RuntimeTimeSettings};
 use nara_core::{Color, Vec2};
 use nara_physics2d::{
-    Collider2d, CompoundBox2d, CompoundCollider2d, Joint2d, JointKind2d, Physics2dPlugin,
-    PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, PhysicsPose2d, PhysicsWorld2d, RigidBody2d,
-    Sensor2d, Velocity2d, draw_physics_world_2d,
+    Collider2d, CompoundBox2d, CompoundCollider2d, Joint2d, JointKind2d, PHYSICS_2D_PLUGIN_ID,
+    Physics2dPlugin, PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, PhysicsPose2d,
+    PhysicsWorld2d, RigidBody2d, Sensor2d, Velocity2d, draw_physics_world_2d,
 };
 use nara_render_core::{
     DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
@@ -91,7 +91,7 @@ fn draw_collider(collider: impl Bundle) -> DebugDraw2d {
 }
 
 #[test]
-fn collider_layer_rebuilds_each_frame_and_clears_on_toggle() {
+fn collider_layer_rebuilds_while_paused_and_clears_on_toggle() {
     fn navigation(layers: Res<DebugDrawLayers>, mut geometry: ResMut<DeveloperDebugGeometry>) {
         if layers.navigation {
             geometry.two_d.line(Vec2::ZERO, Vec2::Y, Color::BLACK);
@@ -102,7 +102,7 @@ fn collider_layer_rebuilds_each_frame_and_clears_on_toggle() {
     app.add_plugins((PhysicsDebugDraw2dPlugin, DebugDrawPlugin))
         .unwrap();
     app.add_systems(
-        CoreStage::PostUpdate,
+        CoreStage::Extract,
         navigation.in_set(DebugDrawDeveloperSet::Populate),
     )
     .unwrap();
@@ -118,13 +118,18 @@ fn collider_layer_rebuilds_each_frame_and_clears_on_toggle() {
         },
     ));
     app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
 
     for (enabled, expected) in [(false, 1), (true, 5), (true, 5), (false, 1)] {
         app.world_mut()
             .unwrap()
             .resource_mut::<DebugDrawLayers>()
             .colliders = enabled;
-        app.update_with_delta(Duration::ZERO).unwrap();
+        let frame = app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(frame.status.simulation_paused);
         let geometry = app.world().resource::<DeveloperDebugGeometry>();
         assert_eq!(geometry.two_d.lines().len(), expected);
         assert!(has_line(&geometry.two_d, Vec2::ZERO, Vec2::Y, Color::BLACK));
@@ -142,6 +147,35 @@ fn collider_layer_rebuilds_each_frame_and_clears_on_toggle() {
             .lines()
             .is_empty()
     );
+}
+
+#[test]
+fn disabling_physics_keeps_the_debug_draw_plugin_usable() {
+    let mut app = App::new();
+    app.add_plugins(
+        PluginGroupBuilder::new()
+            .add_default::<Physics2dPlugin>()
+            .add_default::<PhysicsDebugDraw2dPlugin>()
+            .add_default::<DebugDrawPlugin>()
+            .disable_id(PHYSICS_2D_PLUGIN_ID),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(!world.contains_resource::<PhysicsWorld2d>());
+    assert!(world.contains_resource::<PhysicsDebugDraw2dConfig>());
+    world.resource_mut::<DebugDrawLayers>().colliders = true;
+    world
+        .resource_mut::<DebugDraw2d>()
+        .line(Vec2::ZERO, Vec2::X, Color::WHITE);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<DeveloperDebugGeometry>()
+            .two_d
+            .lines()
+            .is_empty()
+    );
+    assert_eq!(app.world().resource::<DebugDraw2d>().lines().len(), 1);
 }
 
 #[test]

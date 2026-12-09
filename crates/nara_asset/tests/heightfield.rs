@@ -147,7 +147,7 @@ mod source {
         }
     }
 
-    #[cfg(feature = "cook")]
+    #[cfg(feature = "heightfield-import")]
     mod cook {
         use std::io::Cursor;
 

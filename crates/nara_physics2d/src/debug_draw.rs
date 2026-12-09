@@ -13,7 +13,7 @@ use rapier2d::{
     prelude::{Collider, RigidBody, RigidBodySet},
 };
 
-use crate::{PHYSICS_2D_PLUGIN_ID, PhysicsWorld2d, scene_vector};
+use crate::{PhysicsWorld2d, scene_vector};
 
 /// Colors for the committed 2D physics geometry. Sensor colors take precedence over body colors.
 #[derive(Clone, Copy, Debug, Resource)]
@@ -191,8 +191,8 @@ fn outline(
     draw.line(previous, first, color);
 }
 
-/// Populates the collider layer in [`DeveloperDebugGeometry`] after fixed-step simulation.
-/// Install alongside `Physics2dPlugin` and `DebugDrawPlugin`.
+/// Populates the collider layer in [`DeveloperDebugGeometry`] on every extract.
+/// Requires `DebugDrawPlugin`. Draws committed physics geometry when `Physics2dPlugin` is active.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsDebugDraw2dPlugin;
 
@@ -202,14 +202,14 @@ impl Plugin for PhysicsDebugDraw2dPlugin {
             PluginId::new("nara.physics2d.debug-draw"),
             PluginCategory::Render,
         )
-        .requires_plugins(&[PHYSICS_2D_PLUGIN_ID, DEBUG_DRAW_PLUGIN_ID]);
+        .requires_plugins(&[DEBUG_DRAW_PLUGIN_ID]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<PhysicsDebugDraw2dConfig>()?
             .add_systems(
-                CoreStage::PostUpdate,
+                CoreStage::Extract,
                 populate.in_set(DebugDrawDeveloperSet::Populate),
             )?;
         Ok(())
@@ -218,11 +218,13 @@ impl Plugin for PhysicsDebugDraw2dPlugin {
 
 fn populate(
     layers: Res<DebugDrawLayers>,
-    physics: Res<PhysicsWorld2d>,
+    physics: Option<Res<PhysicsWorld2d>>,
     config: Res<PhysicsDebugDraw2dConfig>,
     mut geometry: ResMut<DeveloperDebugGeometry>,
 ) {
-    if layers.colliders {
+    if layers.colliders
+        && let Some(physics) = physics
+    {
         draw_physics_world_2d(&physics, &config, &mut geometry.two_d);
     }
 }
