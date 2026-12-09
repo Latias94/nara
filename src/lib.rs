@@ -347,7 +347,7 @@ pub mod prelude {
         RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
         Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, StandardMaterial, ViewTemporalContext,
-        WorldWind3d, WorldWind3dView,
+        WorldWind3d, WorldWind3dView, WorldWindState3d,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -452,11 +452,11 @@ pub mod prelude {
     };
     #[cfg(feature = "world-3d")]
     pub use nara_world_3d::{
-        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, InteractorShape3d,
-        OceanSpectrumConfig, ProceduralTree3d, Terrain3d, TerrainLayer3d, TreeGenerationError,
-        TreeParams, TreePreset, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
-        WaterPlanarReflections, WaterSurfaceSample, WaterWaveModel, World3dPlugin,
-        WorldInteractor3d,
+        FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
+        Heightfield3dLoader, InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, Terrain3d,
+        Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
+        VolumetricClouds3d, VolumetricGodrays3d, Water3d, WaterPlanarReflections,
+        WaterSurfaceSample, WaterWaveModel, World3dPlugin, WorldInteractor3d,
     };
     #[cfg(all(feature = "world-3d", feature = "physics-3d"))]
     pub use nara_world_3d::{TerrainCollider3d, WaterFloater3d};

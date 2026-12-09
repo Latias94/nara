@@ -3106,6 +3106,7 @@ dependencies = [
 name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nara_app",
  "nara_asset",
  "nara_core",

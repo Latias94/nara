@@ -19,6 +19,8 @@ mod prepare_tests;
 mod presentation;
 #[cfg(feature = "runtime")]
 mod runtime;
+#[cfg(feature = "scene-3d")]
+pub mod scene3d;
 pub mod shader;
 mod target;
 #[cfg(feature = "runtime")]

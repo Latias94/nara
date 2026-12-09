@@ -1,28 +1,6 @@
 use nara_asset::Handle;
+pub use nara_core::{Extent2d, ViewportRect};
 use nara_window::{PresentMode, WindowId, WindowResolution};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Extent2d {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Extent2d {
-    #[must_use]
-    pub const fn new(width: u32, height: u32) -> Option<Self> {
-        if width == 0 || height == 0 {
-            None
-        } else {
-            Some(Self { width, height })
-        }
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -62,54 +40,6 @@ impl RenderTarget {
             Self::PrimaryWindow => Some(primary_window_id.unwrap_or(WindowId::PRIMARY)),
             Self::Window(window_id) => Some(window_id),
             Self::Image(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ViewportRect {
-    pub physical_x: u32,
-    pub physical_y: u32,
-    pub physical_width: u32,
-    pub physical_height: u32,
-}
-
-impl ViewportRect {
-    #[must_use]
-    pub const fn new(
-        physical_x: u32,
-        physical_y: u32,
-        physical_width: u32,
-        physical_height: u32,
-    ) -> Option<Self> {
-        if physical_width == 0 || physical_height == 0 {
-            None
-        } else {
-            Some(Self {
-                physical_x,
-                physical_y,
-                physical_width,
-                physical_height,
-            })
-        }
-    }
-
-    #[must_use]
-    pub const fn from_extent(extent: Extent2d) -> Option<Self> {
-        Self::new(0, 0, extent.width, extent.height)
-    }
-
-    #[must_use]
-    pub const fn from_window_resolution(resolution: WindowResolution) -> Option<Self> {
-        Self::new(0, 0, resolution.physical_width, resolution.physical_height)
-    }
-
-    #[must_use]
-    pub const fn extent(&self) -> Extent2d {
-        Extent2d {
-            width: self.physical_width,
-            height: self.physical_height,
         }
     }
 }

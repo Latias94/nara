@@ -19,6 +19,8 @@ nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_material_derive = { workspace = true, optional = true }
+nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
+nara_scene = { workspace = true, optional = true, features = ["runtime"] }
 nara_window.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -63,3 +65,4 @@ gpu-timestamps = ["wgpu"]
 render-diagnostics = ["gpu-timestamps"]
 winit = ["wgpu", "nara_window/winit", "dep:bevy_platform", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 debug-draw = ["runtime"]
+scene-3d = ["runtime", "dep:nara_render_data", "dep:nara_scene"]

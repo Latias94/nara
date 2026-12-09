@@ -41,21 +41,6 @@ fn extract_geometry(world: &mut World) {
     };
     world.try_resource_scope(
         |_world, mut geometry: nara_ecs::Mut<DeveloperDebugGeometry>| {
-            geometry.two_d.clear();
-            geometry.three_d.clear();
-            #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-            if layers.colliders {
-                let color = nara_core::Color::rgb(0.24, 0.94, 0.54);
-                #[cfg(feature = "physics-2d")]
-                if let Some(physics) = _world.get_resource::<nara_physics2d::PhysicsWorld2d>() {
-                    super::colliders_2d(&mut geometry.two_d, physics, color);
-                }
-                #[cfg(feature = "physics-3d")]
-                if let Some(physics) = _world.get_resource::<nara_physics3d::PhysicsWorld3d>() {
-                    super::colliders_3d(&mut geometry.three_d, physics, color);
-                    super::joints_3d(&mut geometry.three_d, _world, color);
-                }
-            }
             #[cfg(feature = "render-3d")]
             if layers.skeletons {
                 skeletons(&mut geometry.three_d, _world);
@@ -64,7 +49,7 @@ fn extract_geometry(world: &mut World) {
             if layers.navigation {
                 navigation(&mut geometry.three_d, _world);
             }
-            let _ = layers;
+            let _ = (&mut geometry, layers);
         },
     );
 }

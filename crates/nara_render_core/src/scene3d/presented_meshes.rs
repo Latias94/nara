@@ -1,12 +1,14 @@
-use crate::RenderLayers;
-use nara_asset::model::{MaterialAlphaMode, MeshAsset};
-use nara_core::{Affine3A, Vec2};
-use nara_ecs::{Entity, Resource};
-use nara_render_core::{PresentedRay3d, RenderPresentationStamp, RenderTarget, RenderViewId};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
 };
+
+use nara_asset::model::{MaterialAlphaMode, MeshAsset};
+use nara_core::{Affine3A, Vec2};
+use nara_ecs::{Entity, Resource};
+use nara_render_data::RenderLayers;
+
+use crate::{PresentedRay3d, RenderPresentationStamp, RenderTarget, RenderViewId};
 
 /// Geometry and material state captured for one submitted view.
 pub struct PresentedMeshDraw {

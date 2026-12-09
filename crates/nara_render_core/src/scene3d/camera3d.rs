@@ -1,108 +1,24 @@
 use std::collections::HashMap;
-use std::f32::consts::PI;
 
 use nara_app::{App, CoreStage, PluginError};
-use nara_core::{Color, Mat4, Ray3d, Vec2, camera::rh::proj::directx};
+use nara_core::{Color, Mat4, Ray3d, Vec2, ViewMapping3d, ViewportRect};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
     bevy_ecs::error::BevyError,
 };
-use nara_render_core::{
-    ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension, ViewLoadOp,
-    ViewMapping3d, ViewportRect, WorldCanvas,
-    runtime_integration::RenderExtractSet,
-    view::{AdditionalViews, CameraViewIdentity, orthographic_half_extents, resolve_viewport},
-    viewport_physical_to_clip,
-};
+use nara_render_data::Projection3d;
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial, propagate_spatial_3d,
 };
 use nara_window::{PrimaryWindowId, Window};
 
-pub use crate::Projection3d;
-
-impl Projection3d {
-    /// Builds a reverse-Z projection for the viewport's aspect ratio.
-    /// Returns `None` for invalid parameters or an empty viewport.
-    #[must_use]
-    pub fn projection_matrix(self, viewport: ViewportRect) -> Option<Mat4> {
-        self.projection_matrix_for_aspect(viewport, None)
-    }
-
-    fn projection_matrix_for_aspect(
-        self,
-        viewport: ViewportRect,
-        fixed_aspect: Option<f32>,
-    ) -> Option<Mat4> {
-        if viewport.extent().is_empty() {
-            return None;
-        }
-        if fixed_aspect.is_some_and(|aspect| !aspect.is_finite() || aspect <= 0.0) {
-            return None;
-        }
-        let matrix = match self {
-            Self::Perspective { fov_y, near, far } => {
-                if !(0.0 < fov_y && fov_y < PI && near.is_finite() && near > 0.0) {
-                    return None;
-                }
-                let aspect = fixed_aspect
-                    .unwrap_or(viewport.physical_width as f32 / viewport.physical_height as f32);
-                let mut matrix = directx::perspective_infinite_reverse(fov_y, aspect, near);
-                if let Some(far) = far {
-                    if !far.is_finite() || far <= near {
-                        return None;
-                    }
-                    // A finite far plane changes only the depth coefficients.
-                    let scale = f64::from(near) / (f64::from(far) - f64::from(near));
-                    matrix.z_axis.z = scale as f32;
-                    matrix.w_axis.z = (f64::from(far) * scale) as f32;
-                }
-                matrix
-            }
-            Self::Orthographic {
-                viewport_height,
-                near,
-                far,
-            } => {
-                if !near.is_finite() || near < 0.0 || !far.is_finite() || far <= near {
-                    return None;
-                }
-                let mut half = orthographic_half_extents(viewport_height, viewport)?;
-                if let Some(aspect) = fixed_aspect {
-                    half.x = half.y * aspect;
-                    if half.x <= 0.0 || !half.x.is_finite() {
-                        return None;
-                    }
-                }
-                // Swapping the clip distances reverses the depth range.
-                directx::orthographic(-half.x, half.x, -half.y, half.y, far, near)
-            }
-        };
-        matrix.is_finite().then_some(matrix)
-    }
-
-    /// Combines the projection with the completed world transform of a camera.
-    #[must_use]
-    pub fn view_mapping(
-        self,
-        world_from_camera: Mat4,
-        viewport: ViewportRect,
-    ) -> Option<ViewMapping3d> {
-        self.view_mapping_for_aspect(world_from_camera, viewport, None)
-    }
-
-    fn view_mapping_for_aspect(
-        self,
-        world_from_camera: Mat4,
-        viewport: ViewportRect,
-        fixed_aspect: Option<f32>,
-    ) -> Option<ViewMapping3d> {
-        ViewMapping3d::from_camera(
-            world_from_camera,
-            self.projection_matrix_for_aspect(viewport, fixed_aspect)?,
-        )
-    }
-}
+use crate::{
+    ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension, ViewLoadOp,
+    WorldCanvas,
+    runtime_integration::RenderExtractSet,
+    view::{AdditionalViews, CameraViewIdentity, resolve_viewport},
+    viewport_physical_to_clip,
+};
 
 /// Multisample coverage for a 3D camera's color and depth attachments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

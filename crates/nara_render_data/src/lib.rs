@@ -1,15 +1,14 @@
-//! GPU-free rendering components, authoring schemas and shared CPU runtime data.
+//! Headless, GPU- and window-free rendering authoring components and schema registrars.
 //!
-//! Both GPU renderers and headless tooling share the component identities and codecs here.
-//! The runtime feature uses the logical render targets, view mappings and window state from
-//! `nara_render_core` and `nara_window` with their CPU runtime features. Authoring builds remain
-//! independent of those runtime crates.
+//! `nara_render_data` sits strictly above `nara_core`, `nara_ecs`, `nara_asset`, `nara_reflect`,
+//! and `nara_scene` (one-way `nara_render_data -> nara_scene`) and strictly free of `wgpu`,
+//! `winit`, `nara_window`, `nara_render_core`, and native audio/input device crates. Both GPU
+//! renderers and headless tooling (`nara_project`, `nara_editor_core`) share exact Rust component
+//! identities from this crate.
 
 pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
-#[cfg(feature = "runtime")]
-pub mod camera3d;
 mod camera_blend;
 mod components2d;
 mod components3d;
@@ -24,8 +23,6 @@ mod mesh3d;
 mod model_instance;
 mod particles;
 mod pose3d;
-#[cfg(feature = "runtime")]
-pub mod presented_meshes;
 mod projection3d;
 mod skin3d;
 mod sprite;
@@ -34,14 +31,9 @@ pub mod wind3d;
 pub mod world3d;
 mod world_ui;
 
-pub use atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
+pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNightSample};
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
-#[cfg(feature = "runtime")]
-pub use camera3d::{
-    Camera3d, Camera3dExtractSet, CameraCut3d, CameraShading3d, CameraShotOverride3d,
-    CameraShotOverrides3d, MsaaSamples,
-};
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
 pub use lightmap3d::{
@@ -49,19 +41,15 @@ pub use lightmap3d::{
     LightmapUvRect, LightmapUvSet,
 };
 #[cfg(feature = "runtime")]
-pub use mesh3d::{BaseColorRenderImage, resolve_image_product};
+pub use mesh3d::resolve_image_product;
 pub use mesh3d::{
     Mesh3d, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError, Skybox,
-    StandardMaterial, set_weight_by_name,
+    set_weight_by_name,
 };
 pub use model_instance::ModelInstance3d;
 pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
-#[cfg(feature = "runtime")]
-pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d};
 pub use projection3d::Projection3d;
 pub use skin3d::{MeshSkin3d, MeshSkinError};
-#[cfg(feature = "runtime")]
-pub const RENDER_3D_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.3d");
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
 pub struct VfxSimulationSet;
 

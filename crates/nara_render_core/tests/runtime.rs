@@ -128,7 +128,13 @@ fn mixed_views_are_sorted_and_each_physical_target_is_initialized() {
 fn packet_rejects_invalid_view_lists() {
     let runtime = RuntimeInstance::start(App::new()).unwrap();
     let window = Window::default();
-    let viewport = ViewportRect::from_window_resolution(window.resolution).unwrap();
+    let viewport = ViewportRect::new(
+        0,
+        0,
+        window.resolution.physical_width,
+        window.resolution.physical_height,
+    )
+    .unwrap();
     let first = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
         camera_entity: Entity::PLACEHOLDER,

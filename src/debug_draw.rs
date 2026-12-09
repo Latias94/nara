@@ -6,9 +6,17 @@
 //! system can use `World::resource_scope` to borrow a drawing resource alongside the world.
 //! Each helper requires its source feature, and merged tiles also require `scene-cooked`.
 
+#[cfg(feature = "physics-2d")]
+pub use nara_physics2d::{
+    PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, draw_physics_world_2d,
+};
+#[cfg(feature = "physics-3d")]
+pub use nara_physics3d::{
+    PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, draw_physics_world_3d,
+};
 pub use nara_render_core::{
-    DebugDraw2d, DebugDraw3d,
-    gpu::{DebugDrawLayers, DebugDrawPlugin},
+    DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers, DeveloperDebugGeometry,
+    gpu::DebugDrawPlugin,
 };
 
 #[cfg(feature = "debug-hud")]

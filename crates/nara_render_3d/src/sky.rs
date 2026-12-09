@@ -1,8 +1,11 @@
 use crate::{AmbientLight, Camera3d, DirectionalLight, EnvironmentSettings3d, Fog3d};
+use nara_app::VirtualTime;
 use nara_core::Vec3;
-use nara_ecs::{ChildOf, Component, DetectChangesMut, Entity, Has, Or, Query, With};
+use nara_ecs::{
+    ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, With,
+};
 pub(crate) use nara_render_data::atmosphere3d::{
-    AtmosphereParams, DEFAULT_IBL_SUN_ANGLE, advance_day_night, environment_intensity,
+    AtmosphereParams, DEFAULT_IBL_SUN_ANGLE, DayNightClock, environment_intensity,
     scale_atmosphere_radiance, unit,
 };
 pub use nara_render_data::atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
@@ -44,6 +47,20 @@ type CelestialLights<'w, 's> = Query<
     ),
     Or<(With<DayNightSunLight>, With<DayNightMoonLight>)>,
 >;
+
+pub(crate) fn advance_day_night(
+    time: Res<VirtualTime>,
+    mut clocks: Query<(&mut DayNightCycle3d, &mut DayNightClock), With<Camera3d>>,
+) {
+    for (mut cycle, mut clock) in &mut clocks {
+        let (next, published_hours) =
+            clock.step(&cycle, time.delta.as_secs_f64(), cycle.is_added());
+        clock.set_if_neq(next);
+        if cycle.time_of_day_hours != published_hours {
+            cycle.time_of_day_hours = published_hours;
+        }
+    }
+}
 
 pub(crate) fn update_day_night(
     mut cameras: CycleCamera,

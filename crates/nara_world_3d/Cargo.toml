@@ -13,7 +13,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics3d = { workspace = true, optional = true }
 nara_render_3d.workspace = true
-nara_render_core = { workspace = true, features = ["runtime", "wgpu"] }
+nara_render_core = { workspace = true, features = ["runtime", "scene-3d", "wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 thiserror.workspace = true

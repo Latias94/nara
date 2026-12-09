@@ -1,0 +1,244 @@
+use glam::{Mat3, Mat4, Vec2, Vec3};
+
+use crate::Ray3d;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Extent2d {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Extent2d {
+    #[must_use]
+    pub const fn new(width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            None
+        } else {
+            Some(Self { width, height })
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ViewportRect {
+    pub physical_x: u32,
+    pub physical_y: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+}
+
+impl ViewportRect {
+    #[must_use]
+    pub const fn new(
+        physical_x: u32,
+        physical_y: u32,
+        physical_width: u32,
+        physical_height: u32,
+    ) -> Option<Self> {
+        if physical_width == 0 || physical_height == 0 {
+            None
+        } else {
+            Some(Self {
+                physical_x,
+                physical_y,
+                physical_width,
+                physical_height,
+            })
+        }
+    }
+
+    #[must_use]
+    pub const fn from_extent(extent: Extent2d) -> Option<Self> {
+        Self::new(0, 0, extent.width, extent.height)
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> Extent2d {
+        Extent2d {
+            width: self.physical_width,
+            height: self.physical_height,
+        }
+    }
+}
+
+pub fn orthographic_half_extents(viewport_height: f32, viewport: ViewportRect) -> Option<Vec2> {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 || viewport.extent().is_empty() {
+        return None;
+    }
+    let half_height = f64::from(viewport_height) * 0.5;
+    let half_width =
+        half_height * f64::from(viewport.physical_width) / f64::from(viewport.physical_height);
+    let extents = Vec2::new(half_width as f32, half_height as f32);
+    (extents.is_finite() && extents.min_element() > 0.0).then_some(extents)
+}
+
+/// Invertible projective mapping using WGPU's reverse-Z depth range from one to zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewMapping3d {
+    world_to_clip: Mat4,
+    clip_to_world: Mat4,
+    world_to_view_normal: Option<Mat3>,
+    camera_world_position: Option<Vec3>,
+    relative_world_to_clip: Option<Mat4>,
+    relative_clip_to_world: Option<Mat4>,
+    view_to_clip: Option<Mat4>,
+}
+
+impl ViewMapping3d {
+    /// Constructs a 3D mapping from a combined `world_to_clip` matrix.
+    ///
+    /// Callers changing projection parameters while moving the camera should prefer
+    /// [`Self::from_camera`] or attach the projection matrix via [`Self::with_projection`]
+    /// (or bump `CameraCut3d`) so temporal effects reset history cleanly.
+    #[must_use]
+    pub fn new(world_to_clip: Mat4) -> Option<Self> {
+        let determinant = world_to_clip.determinant();
+        if !world_to_clip.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let clip_to_world = world_to_clip.inverse();
+        clip_to_world.is_finite().then_some(Self {
+            world_to_clip,
+            clip_to_world,
+            world_to_view_normal: None,
+            camera_world_position: None,
+            relative_world_to_clip: None,
+            relative_clip_to_world: None,
+            view_to_clip: None,
+        })
+    }
+
+    /// Attaches the explicit pure view-to-clip projection matrix to a manually constructed
+    /// mapping so temporal reprojection detects FOV/projection changes across moving frames.
+    #[must_use]
+    pub fn with_projection(mut self, projection: Mat4) -> Option<Self> {
+        if !projection.is_finite() {
+            return None;
+        }
+        self.view_to_clip = Some(projection);
+        Some(self)
+    }
+
+    /// Combines the camera's world transform and projection, retaining its normal transform,
+    /// pure projection, and origin-free camera-relative clip matrix.
+    #[must_use]
+    pub fn from_camera(world_from_camera: Mat4, projection: Mat4) -> Option<Self> {
+        let linear = Mat3::from_mat4(world_from_camera);
+        let determinant = linear.determinant();
+        if !world_from_camera.is_finite()
+            || !projection.is_finite()
+            || !determinant.is_finite()
+            || determinant == 0.0
+        {
+            return None;
+        }
+        let linear_inv = Mat4::from_mat3(linear.inverse());
+        let relative_world_to_clip = projection * linear_inv;
+        let rel_det = relative_world_to_clip.determinant();
+        if !relative_world_to_clip.is_finite() || !rel_det.is_finite() || rel_det == 0.0 {
+            return None;
+        }
+        let relative_clip_to_world = relative_world_to_clip.inverse();
+        if !relative_clip_to_world.is_finite() {
+            return None;
+        }
+        let origin = world_from_camera.w_axis.truncate();
+        let mut mapping = Self::new(projection * world_from_camera.inverse())?;
+        mapping.world_to_view_normal = Some(linear.transpose());
+        mapping.camera_world_position = Some(origin);
+        mapping.relative_world_to_clip = Some(relative_world_to_clip);
+        mapping.relative_clip_to_world = Some(relative_clip_to_world);
+        mapping.view_to_clip = Some(projection);
+        Some(mapping)
+    }
+
+    /// The world-space origin of the captured camera affine, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn camera_world_position(self) -> Option<Vec3> {
+        self.camera_world_position
+    }
+
+    /// Camera-relative `world_to_clip` built directly from `projection * linear_inv` without
+    /// introducing large-coordinate translation cancellation, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn relative_world_to_clip_matrix(self) -> Option<Mat4> {
+        self.relative_world_to_clip
+    }
+
+    /// Pure view-to-clip projection matrix, when supplied to `from_camera`.
+    #[must_use]
+    pub const fn view_to_clip_matrix(self) -> Option<Mat4> {
+        self.view_to_clip
+    }
+
+    /// The inverse transpose of the world-to-view linear transform, when the mapping
+    /// was built from its separate camera and projection matrices.
+    #[must_use]
+    pub const fn world_to_view_normal_matrix(self) -> Option<Mat3> {
+        self.world_to_view_normal
+    }
+
+    #[must_use]
+    pub const fn world_to_clip_matrix(self) -> Mat4 {
+        self.world_to_clip
+    }
+
+    #[must_use]
+    pub const fn clip_to_world_matrix(self) -> Mat4 {
+        self.clip_to_world
+    }
+
+    /// Returns normalized device coordinates for a point in front of the camera.
+    #[must_use]
+    pub fn project(self, point: Vec3) -> Option<Vec3> {
+        let clip = self.world_to_clip * point.extend(1.0);
+        if clip.w <= 0.0 || !clip.is_finite() {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        ndc.is_finite().then_some(ndc)
+    }
+
+    /// Starts on the near plane and supports both finite and infinite far planes.
+    #[must_use]
+    pub fn ray(self, clip: Vec2) -> Option<Ray3d> {
+        self.ray_range(clip).map(|(ray, _)| ray)
+    }
+
+    /// Unprojects a clip point into a world-space ray and optional finite far-plane distance.
+    #[must_use]
+    pub fn ray_range(self, clip: Vec2) -> Option<(Ray3d, Option<f32>)> {
+        // When built via `from_camera`, unproject in camera-relative space before adding the
+        // world-space camera origin so large coordinates (e.g. Z = 2^26 orthographic near/far)
+        // never suffer f32 endpoint cancellation.
+        let (clip_to_space, origin_offset) =
+            match (self.relative_clip_to_world, self.camera_world_position) {
+                (Some(rel_c2w), Some(cam_origin)) => (rel_c2w, cam_origin),
+                _ => (self.clip_to_world, Vec3::ZERO),
+            };
+        let near = clip_to_space * clip.extend(1.0).extend(1.0);
+        let far = clip_to_space * clip.extend(0.0).extend(1.0);
+        let local_origin = near.truncate() / near.w;
+        // The far plane can be at infinity, in which case far.w is zero.
+        let direction = far.truncate() - local_origin * far.w;
+        let ray = Ray3d::new(local_origin + origin_offset, direction)?;
+        let distance = if far.w == 0.0 {
+            None
+        } else {
+            let distance =
+                (direction.as_dvec3() / f64::from(far.w)).dot(ray.direction().as_dvec3());
+            if !distance.is_finite() || distance < 0.0 {
+                return None;
+            }
+            (distance <= f64::from(f32::MAX)).then_some(distance as f32)
+        };
+        Some((ray, distance))
+    }
+}

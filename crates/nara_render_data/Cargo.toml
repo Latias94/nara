@@ -13,9 +13,7 @@ nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect.workspace = true
-nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["schema"] }
-nara_window = { workspace = true, optional = true, features = ["runtime"] }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -25,7 +23,7 @@ uuid.workspace = true
 default = []
 authoring = ["dep:ron", "dep:serde", "nara_scene/authoring", "nara_asset/authoring"]
 cooked = ["nara_scene/cooked", "nara_reflect/postcard"]
-runtime = ["dep:nara_app", "dep:nara_window", "dep:nara_render_core", "nara_scene/runtime"]
+runtime = ["dep:nara_app", "nara_scene/runtime"]
 serde = [
     "dep:serde",
     "nara_core/serde",

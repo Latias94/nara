@@ -166,12 +166,12 @@ pub fn setup(
 ) -> DemoResult<SceneHandles> {
     let field = Arc::new(build_heightfield()?);
     app.insert_resource(Island(Arc::clone(&field)))?
-        .insert_resource(WorldWind3d {
+        .insert_resource(WorldWindState3d(WorldWind3d {
             direction: Vec2::new(0.84, 0.54).normalize(),
             speed: 11.0,
             gust_strength: 0.42,
             ..Default::default()
-        })?
+        }))?
         .insert_resource(ShadowConfig3d {
             shadow_distance: 210.0,
             cascade_resolution: 2048,
@@ -1537,7 +1537,7 @@ fn spawn_boat(world: &mut World, water: Water3d, route: Route) -> Entity {
         Route::Moored => ("Cove skiff", SKIFF_SCALE, 97.0),
     };
     let (mut position, velocity, heading) = route.target(0.0);
-    let world_wind = world.get_resource::<WorldWind3d>().copied();
+    let world_wind = WorldWind3d::from_world(world);
     let sample = water
         .sample_transformed_surface_with_wind(
             nara::core::Affine3A::IDENTITY,
@@ -1644,13 +1644,13 @@ fn follow_boats(
 }
 
 fn update_spray(
-    wind: Res<WorldWind3d>,
+    wind: Res<WorldWindState3d>,
     interactors: Res<WorldInteractorState3d>,
     ocean: Query<&Water3d>,
     mut spray: Query<(&GlobalTransform3d, &mut GpuParticleEmitter3d), nara::ecs::With<SprayAnchor>>,
 ) {
     if let (Ok(ocean), Ok((anchor, mut emitter))) = (ocean.single(), spray.single_mut()) {
-        ocean.sync_spray_emitter(anchor, &wind, &interactors, &mut emitter);
+        ocean.sync_spray_emitter(anchor, &wind.0, &interactors, &mut emitter);
         // Keep the stock wind and speed response, concentrating it in the stern wash.
         emitter.spawn_shape = GpuParticleSpawnShape3d::Box {
             half_extents: Vec3::new(0.70, 0.13, 1.05),
@@ -1824,11 +1824,11 @@ fn spawn_sails(
 
 fn billow_sails(
     time: Res<VirtualTime>,
-    wind: Res<WorldWind3d>,
+    wind: Res<WorldWindState3d>,
     mut rigs: Query<&mut Transform3d, nara::ecs::With<SailRig>>,
 ) {
     let seconds = time.elapsed_seconds() as f32;
-    let breeze = wind.sample_wind(Vec2::ZERO, seconds);
+    let breeze = wind.0.sample_wind(Vec2::ZERO, seconds);
     for mut pose in &mut rigs {
         pose.rotation = Quat::from_rotation_y(-0.15 + 0.11 * (seconds * 2.2).sin());
         pose.scale.x = 0.90 + 0.018 * breeze.length();

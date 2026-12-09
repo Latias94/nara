@@ -13,7 +13,8 @@ use nara_scene::spatial::{
 };
 
 use super::{MeshPicker, Pickable3d, RayPickHit3d};
-use nara_render_data::{Mesh3d, StandardMaterial};
+use nara_render_core::scene3d::StandardMaterial;
+use nara_render_data::Mesh3d;
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
     Mesh3d(Arc::new(

@@ -285,7 +285,7 @@ fn verify_floating(world: &World, scene: &SceneHandles, hull: Entity) -> DemoRes
         .get::<GlobalTransform3d>(scene.water)
         .ok_or("missing ocean pose")?;
     let time = world.resource::<FixedTime>().elapsed().as_secs_f64();
-    let wind = *world.resource::<WorldWind3d>();
+    let wind = WorldWind3d::from_world(world).ok_or("missing world wind")?;
     let (height_sum, samples) = floater
         .sample_points
         .iter()

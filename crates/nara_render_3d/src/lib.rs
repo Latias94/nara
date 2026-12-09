@@ -83,7 +83,7 @@ use nara_scene::spatial::propagate_spatial_3d;
 #[derive(Debug, Default)]
 pub struct Render3dPlugin;
 
-pub use nara_render_data::RENDER_3D_PLUGIN_ID;
+pub use nara_render_core::scene3d::RENDER_3D_PLUGIN_ID;
 
 impl Plugin for Render3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
@@ -106,7 +106,7 @@ impl Plugin for Render3dPlugin {
         })?;
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
-        nara_render_data::camera3d::install_camera3d_extraction(app)?;
+        nara_render_core::scene3d::install_camera3d_extraction(app)?;
         lod::install(app)?;
         vfx::install(app)?;
         app.add_systems(CoreStage::Update, sky::advance_day_night)?;

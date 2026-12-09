@@ -3,17 +3,7 @@ use nara_core::Affine3A;
 use nara_ecs::{Component, Entity};
 use nara_reflect::Schema;
 use nara_scene::{Easing, spatial::Transform3d};
-#[cfg(feature = "runtime")]
-use {
-    crate::{Camera3d, camera_effects::CameraCutReader},
-    nara_app::VirtualTime,
-    nara_ecs::{Query, Res},
-    nara_render_core::ViewportRect,
-    nara_scene::{
-        Name, SceneMember,
-        spatial::{GlobalTransform3d, InheritedVisibility},
-    },
-};
+
 /// A shot described by its world transform and an optional projection override.
 #[derive(Debug, Clone, Copy, Component, Schema)]
 #[schema(
@@ -57,7 +47,6 @@ impl Default for VirtualCamera3d {
     default,
     authoring_initial
 )]
-#[cfg_attr(feature = "runtime", require(Camera3d))]
 pub struct CameraBrain3d {
     pub channel: u32,
     pub default_blend_duration: f32,
@@ -110,128 +99,8 @@ impl CameraBrain3d {
         self.state.current()
     }
 
-    #[cfg(feature = "runtime")]
-    fn advance(&mut self, shots: &VirtualCameras3d<'_, '_>, fallback: CameraShot3d, delta: f64) {
-        let channel = self.channel;
-        let live_shot = self.state.timeline_shot(|entity| {
-            let item = shots.get(entity).ok()?;
-            eligible(item, channel).then_some(item)
-        });
-        let (chosen, cut) = live_shot.map_or_else(
-            || {
-                (
-                    shots
-                        .iter()
-                        .filter(|&item| eligible(item, channel))
-                        .min_by_key(priority),
-                    None,
-                )
-            },
-            |(shot, seconds)| (Some(shot), seconds),
-        );
-        let (entity, shot) = chosen.map_or((None, fallback), |(entity, settings, global, ..)| {
-            let unit_viewport = ViewportRect {
-                physical_x: 0,
-                physical_y: 0,
-                physical_width: 1,
-                physical_height: 1,
-            };
-            let projection = settings
-                .projection
-                .filter(|projection| {
-                    projection
-                        .view_mapping(global.matrix(), unit_viewport)
-                        .is_some()
-                })
-                .unwrap_or(fallback.projection);
-            (Some(entity), CameraShot3d::new(global.affine(), projection))
-        });
-        let (duration, easing) = chosen
-            .map(|(_, settings, ..)| settings)
-            .filter(|settings| settings.blend_duration.is_finite() && settings.blend_duration > 0.0)
-            .map_or(
-                (self.default_blend_duration, self.default_blend_easing),
-                |settings| (settings.blend_duration, settings.blend_easing),
-            );
-        let retargeted = self.state.retarget(
-            entity,
-            fallback,
-            cut.unwrap_or(duration),
-            easing,
-            cut.is_some(),
-        );
-        self.state.advance(
-            if retargeted { 0.0 } else { delta },
-            shot,
-            CameraShot3d::mix,
-        );
-    }
-}
-
-#[cfg(feature = "runtime")]
-type Candidate<'a> = (
-    Entity,
-    &'a VirtualCamera3d,
-    &'a GlobalTransform3d,
-    &'a InheritedVisibility,
-    Option<&'a Name>,
-    Option<&'a SceneMember>,
-);
-#[cfg(feature = "runtime")]
-pub(crate) type VirtualCameras3d<'w, 's> = Query<'w, 's, Candidate<'static>>;
-
-#[cfg(feature = "runtime")]
-fn eligible((_, settings, global, visibility, ..): Candidate<'_>, channel: u32) -> bool {
-    if !(settings.enabled && settings.channel == channel && visibility.get()) {
-        return false;
-    }
-    let pose = global.affine();
-    let determinant = pose.matrix3.determinant();
-    pose.is_finite() && determinant.is_finite() && determinant != 0.0
-}
-
-#[cfg(feature = "runtime")]
-fn priority(&(entity, settings, ..): &Candidate<'_>) -> (std::cmp::Reverse<i32>, u64) {
-    (std::cmp::Reverse(settings.priority), entity.to_bits())
-}
-
-#[cfg(feature = "runtime")]
-type BrainCameras<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static Camera3d,
-        &'static GlobalTransform3d,
-        &'static InheritedVisibility,
-        &'static mut CameraBrain3d,
-    ),
->;
-
-#[cfg(feature = "runtime")]
-pub fn advance_brains(
-    mut brains: BrainCameras,
-    shots: VirtualCameras3d,
-    mut cuts: CameraCutReader,
-    time: Res<VirtualTime>,
-) {
-    cuts.for_each(|cut| {
-        for (_, _, _, mut brain) in &mut brains {
-            if let Some((entity, ..)) = shots
-                .iter()
-                .filter(|&item @ (entity, _, _, _, name, member)| {
-                    eligible(item, brain.channel) && cut.matches(entity, name, member)
-                })
-                .min_by_key(|(entity, ..)| entity.to_bits())
-            {
-                brain.state.queue_cut(entity, cut.duration());
-            }
-        }
-    });
-    for (camera, global, visibility, mut brain) in &mut brains {
-        if camera.enabled && visibility.get() {
-            let fallback = CameraShot3d::new(global.affine(), camera.projection);
-            brain.advance(&shots, fallback, time.delta.as_secs_f64());
-        }
+    pub fn blend_state_mut(&mut self) -> &mut CameraBlendState<CameraShot3d> {
+        &mut self.state
     }
 }
 
@@ -246,8 +115,7 @@ impl CameraShot3d {
         Self { pose, projection }
     }
 
-    #[cfg(feature = "runtime")]
-    fn mix(from: Self, to: Self, weight: f32) -> Self {
+    pub fn mix(from: Self, to: Self, weight: f32) -> Self {
         let pose = if weight == 1.0 {
             to.pose
         } else {
@@ -276,7 +144,6 @@ impl CameraShot3d {
     }
 }
 
-#[cfg(feature = "runtime")]
 fn blend_projection(from: Projection3d, to: Projection3d, weight: f32) -> Projection3d {
     use Projection3d::{Orthographic, Perspective};
 

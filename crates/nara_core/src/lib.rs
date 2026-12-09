@@ -15,6 +15,7 @@ pub mod source;
 pub mod spline;
 pub mod time;
 pub mod vfs;
+pub mod viewport;
 #[cfg(all(feature = "visual-verification", any(unix, windows)))]
 pub mod visual_verification;
 
@@ -29,6 +30,7 @@ pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use rng::DeterministicRng;
 pub use source::{SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};
+pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_extents};
 
 /// Linear-sRGB RGB channels with linear, unassociated alpha.
 ///

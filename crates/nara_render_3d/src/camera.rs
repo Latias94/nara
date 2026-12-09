@@ -1,6 +1,6 @@
 //! 3D camera and view extraction contracts.
 
-pub use nara_render_data::camera3d::{
+pub use nara_render_core::scene3d::{
     Camera3d, Camera3dExtractSet, CameraCut3d, CameraShading3d, CameraShotOverride3d,
     CameraShotOverrides3d, MsaaSamples, Projection3d,
 };

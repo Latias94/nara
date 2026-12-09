@@ -228,8 +228,12 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_gameplay_3d::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
+        #[cfg(all(feature = "debug-draw", feature = "physics-2d"))]
+        let plugins = plugins.add_default::<nara_physics2d::PhysicsDebugDraw2dPlugin>();
         #[cfg(feature = "physics-3d")]
         let plugins = plugins.add_default::<nara_physics3d::Physics3dPlugin>();
+        #[cfg(all(feature = "debug-draw", feature = "physics-3d"))]
+        let plugins = plugins.add_default::<nara_physics3d::PhysicsDebugDraw3dPlugin>();
         #[cfg(feature = "nav-2d")]
         let plugins = plugins.add_default::<nara_nav::Nav2dPlugin>();
         #[cfg(feature = "nav-3d")]

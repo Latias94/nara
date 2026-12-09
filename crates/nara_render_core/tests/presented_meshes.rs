@@ -1,4 +1,4 @@
-#![cfg(feature = "runtime")]
+#![cfg(feature = "scene-3d")]
 
 use std::{
     collections::HashMap,
@@ -13,8 +13,8 @@ use nara_ecs::Entity;
 use nara_render_core::{
     PresentedRay3d, RenderFrameSourceGeneration, RenderPresentationStamp, RenderTarget,
     RenderViewId,
+    scene3d::{PresentedMeshes3d, TargetMeshes},
 };
-use nara_render_data::{PresentedMeshes3d, presented_meshes::TargetMeshes};
 use nara_window::WindowId;
 
 #[test]

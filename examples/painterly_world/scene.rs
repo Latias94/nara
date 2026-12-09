@@ -102,12 +102,15 @@ pub fn setup_world(
     let world = app.world_mut()?;
     world.insert_resource(settings);
     world.insert_resource(preset);
-    world.insert_resource(WorldWind3d {
-        direction: Vec2::new(0.82, 0.57).normalize(),
-        speed: 6.5,
-        gust_strength: 0.35,
-        ..Default::default()
-    });
+    world.spawn((
+        Name::new("WorldWind"),
+        WorldWind3d {
+            direction: Vec2::new(0.82, 0.57).normalize(),
+            speed: 6.5,
+            gust_strength: 0.35,
+            ..Default::default()
+        },
+    ));
     world.insert_resource(ShadowConfig3d {
         cascade_resolution: 1536,
         shadow_distance: 123.0,

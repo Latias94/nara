@@ -10,7 +10,7 @@ nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
-nara_render_core = { workspace = true, features = ["runtime"] }
+nara_render_core = { workspace = true, features = ["scene-3d"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 nara_window = { workspace = true, features = ["runtime"] }

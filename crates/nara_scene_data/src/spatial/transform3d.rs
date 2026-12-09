@@ -384,3 +384,15 @@ impl Default for GlobalTransform3d {
         Self::IDENTITY
     }
 }
+
+impl From<GlobalTransform3d> for Affine3A {
+    fn from(transform: GlobalTransform3d) -> Self {
+        transform.0
+    }
+}
+
+impl From<&GlobalTransform3d> for Affine3A {
+    fn from(transform: &GlobalTransform3d) -> Self {
+        transform.0
+    }
+}

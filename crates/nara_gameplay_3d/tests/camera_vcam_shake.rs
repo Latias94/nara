@@ -10,10 +10,11 @@ use nara_gameplay_3d::camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
 use nara_input::InputPlugin;
+use nara_render_core::scene3d::Camera3d;
 use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };
-use nara_render_data::{Camera3d, Projection3d};
+use nara_render_data::Projection3d;
 use nara_scene::{
     Name,
     animation::{AnimationPlugin, Easing},

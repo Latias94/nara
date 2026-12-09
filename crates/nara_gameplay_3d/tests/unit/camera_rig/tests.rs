@@ -13,7 +13,7 @@ use nara_render_core::RenderTarget;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
-use nara_render_data::Camera3d;
+use nara_render_core::scene3d::Camera3d;
 
 use super::{
     CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d, SpringArm3d,

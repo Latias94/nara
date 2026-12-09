@@ -88,7 +88,7 @@ impl RayPickQuery3d<'_, '_> {
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
     ///
-    /// Submitted views require [`nara_render_data::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_core::scene3d::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]
@@ -115,7 +115,7 @@ impl RayPickQuery3d<'_, '_> {
         layers: Option<RenderLayers>,
         presented: Option<(
             PresentedRay3d,
-            Option<&[nara_render_data::PresentedMeshDraw]>,
+            Option<&[nara_render_core::scene3d::PresentedMeshDraw]>,
         )>,
     ) -> Option<RayPickHit3d> {
         if !options.max_distance.is_finite() || options.max_distance < 0.0 {
@@ -149,7 +149,7 @@ impl RayPickQuery3d<'_, '_> {
 
     /// Returns the nearest solid collider or opaque mesh that can obscure a depth-tested panel.
     ///
-    /// Submitted views require [`nara_render_data::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_core::scene3d::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]
@@ -297,7 +297,7 @@ impl Plugin for RayPick3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<nara_render_data::PresentedMeshes3d>()?
+        app.init_resource::<nara_render_core::scene3d::PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<StaleWindows>()?
             .init_resource::<PointerRoutes>()?

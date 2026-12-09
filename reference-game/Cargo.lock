@@ -2364,7 +2364,6 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_input",
- "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
@@ -2531,6 +2530,8 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_render_data",
+ "nara_scene",
  "nara_shader_build",
  "nara_window",
  "pollster",
@@ -2546,6 +2547,7 @@ dependencies = [
 name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nara_app",
  "nara_asset",
  "nara_core",

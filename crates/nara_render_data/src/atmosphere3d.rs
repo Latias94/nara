@@ -5,12 +5,6 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::Schema;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-#[cfg(feature = "runtime")]
-use {
-    crate::Camera3d,
-    nara_app::VirtualTime,
-    nara_ecs::{DetectChanges, DetectChangesMut, Query, Res, With},
-};
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
 const LUNAR_MONTH_DAYS: f32 = 29.53059;
@@ -19,7 +13,7 @@ const CIRRUS_TILE_METRES: f64 = 262_144.0;
 pub const DEFAULT_IBL_SUN_ANGLE: f32 = 0.025;
 pub const MAX_RADIANCE: f32 = 65_504.0;
 
-/// Scene-linear, sea-level atmosphere for the [`Camera3d`] on the same entity.
+/// Scene-linear, sea-level atmosphere for the camera on the same entity.
 /// The celestial directions are world-space vectors pointing toward each body.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
@@ -269,14 +263,12 @@ pub struct DayNightClock {
     published_hours: f32,
 }
 
-#[cfg(feature = "runtime")]
-pub fn advance_day_night(
-    time: Res<VirtualTime>,
-    mut clocks: Query<(&mut DayNightCycle3d, &mut DayNightClock), With<Camera3d>>,
-) {
-    for (mut cycle, mut clock) in &mut clocks {
-        let mut hours = if !cycle.is_added() && cycle.time_of_day_hours == clock.published_hours {
-            clock.hours
+impl DayNightClock {
+    /// Advances the high-precision internal clock and returns `(next_clock, published_hours)`.
+    #[must_use]
+    pub fn step(&self, cycle: &DayNightCycle3d, delta_seconds: f64, is_added: bool) -> (Self, f32) {
+        let mut hours = if !is_added && cycle.time_of_day_hours == self.published_hours {
+            self.hours
         } else {
             f64::from(finite(
                 cycle.time_of_day_hours,
@@ -284,17 +276,17 @@ pub fn advance_day_night(
             ))
         };
         if !cycle.paused && cycle.day_length_seconds.is_finite() && cycle.day_length_seconds > 0.0 {
-            hours += time.delta.as_secs_f64() * 24.0 / f64::from(cycle.day_length_seconds);
+            hours += delta_seconds * 24.0 / f64::from(cycle.day_length_seconds);
         }
         let hours = hours.rem_euclid(24.0);
         let published_hours = wrap_rounded(hours, 24.0);
-        clock.set_if_neq(DayNightClock {
-            hours,
+        (
+            Self {
+                hours,
+                published_hours,
+            },
             published_hours,
-        });
-        if cycle.time_of_day_hours != published_hours {
-            cycle.time_of_day_hours = published_hours;
-        }
+        )
     }
 }
 

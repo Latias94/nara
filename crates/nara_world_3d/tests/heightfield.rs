@@ -167,25 +167,25 @@ fn normalized_splats_and_world_queries_follow_the_centered_local_axes() {
     );
     let position = transform.transform_point(Vec3::new(-1.0, 4.0, -0.5));
     let expected = transform.transform_point(Vec3::new(-1.0, 1.5, -0.5));
-    let world = field.sample_surface_world(&transform, position).unwrap();
+    let world = field.sample_surface_world(transform, position).unwrap();
     assert!(world.abs_diff_eq(expected, 1e-5));
     assert_eq!(
-        field.sample_height_world(&transform, position),
+        field.sample_height_world(transform, position),
         Some(world.y)
     );
     let expected_normal = (rotation * (Vec3::new(-1.0, 1.0, -1.0) / scale)).normalize();
     assert!(
         field
-            .sample_normal_world(&transform, position)
+            .sample_normal_world(transform, position)
             .unwrap()
             .abs_diff_eq(expected_normal, 1e-6)
     );
     let center = transform.transform_point(Vec3::ZERO);
     assert_eq!(
-        field.sample_splat_world(&transform, center),
+        field.sample_splat_world(transform, center),
         [0.0, 0.5, 0.25, 0.25]
     );
     let singular =
         GlobalTransform3d::from_transform(Transform3d::from_scale(Vec3::new(0.0, 1.0, 1.0)));
-    assert_eq!(field.sample_height_world(&singular, position), None);
+    assert_eq!(field.sample_height_world(singular, position), None);
 }

@@ -276,7 +276,7 @@ fn fixture() -> App {
         },
     )
     .unwrap();
-    nara_render_data::camera3d::install_camera3d_extraction(&mut app).unwrap();
+    nara_render_core::scene3d::install_camera3d_extraction(&mut app).unwrap();
     app
 }
 
