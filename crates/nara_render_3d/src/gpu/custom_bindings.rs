@@ -42,6 +42,10 @@ pub(super) struct PreparedResources {
 }
 
 impl PreparedResources {
+    pub(super) fn key(&self) -> &Arc<PreparedResourceKey> {
+        &self.key
+    }
+
     pub(super) fn matches(&self, layout: &Material3dResourceLayout, material: &Material3d) -> bool {
         self.key.layout == *layout
             && self.key.uniform.as_ref() == material.uniform_data()

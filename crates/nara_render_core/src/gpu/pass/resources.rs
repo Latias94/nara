@@ -7,7 +7,7 @@ use nara_core::{Mat4, Vec3};
 
 use nara_asset::RuntimeAssetSource;
 
-use crate::{Extent2d, RenderFrameSourceGeneration, RenderViewId, ViewportRect};
+use crate::{Extent2d, RenderFrameSourceGeneration, RenderTarget, RenderViewId, ViewportRect};
 
 use crate::gpu::{
     FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuSubmission, GpuWorkStatus,
@@ -33,6 +33,7 @@ fn frame_texture_cache(backend: wgpu::Backend) -> TextureCache {
 pub struct PersistentTextureKey {
     pub view: RenderViewId,
     pub slot: &'static str,
+    pub target: RenderTarget,
 }
 
 /// The last submitted history and this frame's writable destination.
@@ -47,14 +48,16 @@ pub struct PersistentTexturePair<'a> {
 #[derive(Clone)]
 struct PersistentTextures {
     textures: [Arc<TextureLease>; 2],
-    previous: Option<usize>,
-    last_used: u64,
+    current: usize,
     temporal_generation: u64,
+    last_written: u64,
 }
 
 impl PersistentTextures {
-    fn current(&self) -> usize {
-        self.previous.map_or(0, |index| 1 - index)
+    fn discard(self) {
+        for lease in self.textures {
+            lease.discard();
+        }
     }
 }
 
@@ -64,10 +67,16 @@ pub struct ViewTemporalContext {
     pub prev_world_to_clip: Mat4,
     pub prev_relative_world_to_clip: Mat4,
     pub prev_origin: Vec3,
+    pub prev_forward: Vec3,
     pub time_seconds: f32,
     pub delta_seconds: f32,
+    /// Advances with consecutive view samples, including camera cuts.
     pub frame_index: u32,
     pub history_reset: bool,
+    /// Logical destination whose camera and texture history this view uses.
+    pub target: RenderTarget,
+    /// Renderer-local sequence that advances only when a submission commits.
+    pub submission_sequence: u64,
 }
 
 /// Current camera geometry used to detect discontinuities in accumulated history.
@@ -83,8 +92,11 @@ pub struct ViewTemporalCamera {
     pub viewport: ViewportRect,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct TemporalSample {
     pub(super) source: RenderFrameSourceGeneration,
+    pub(super) target: RenderTarget,
+    pub(super) submission_sequence: u64,
     pub(super) camera: ViewTemporalCamera,
     pub(super) cut: Option<u64>,
     pub(super) time_seconds: f32,
@@ -92,20 +104,11 @@ pub(super) struct TemporalSample {
     pub(super) has_clock: bool,
 }
 
-#[derive(Clone)]
 struct TemporalState {
     sample: TemporalSample,
     context: ViewTemporalContext,
-    last_used: u64,
     reset_generation: u64,
 }
-
-impl Clone for TemporalSample {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl Copy for TemporalSample {}
 
 fn projection_changed(prev: &ViewTemporalCamera, current: &ViewTemporalCamera) -> bool {
     match (prev.projection, current.projection) {
@@ -133,10 +136,8 @@ impl TemporalSample {
                 || prev.camera.forward.dot(self.camera.forward) < 0.5
                 || prev.camera.right.dot(self.camera.right) < 0.5
         });
-        let valid_prev = previous.filter(|_| !history_reset);
-        let time_seconds = previous.map_or(self.time_seconds, |prev| {
-            prev.time_seconds.max(self.time_seconds)
-        });
+        let previous_camera = &previous.filter(|_| !history_reset).unwrap_or(self).camera;
+        let time_seconds = self.time_seconds;
         let delta_seconds = match previous {
             Some(prev) if self.has_clock && prev.has_clock => {
                 (time_seconds - prev.time_seconds).max(0.0)
@@ -144,28 +145,18 @@ impl TemporalSample {
             _ => self.delta_seconds.max(0.0),
         };
         ViewTemporalContext {
-            prev_world_to_clip: valid_prev
-                .map_or(self.camera.world_to_clip, |prev| prev.camera.world_to_clip),
-            prev_relative_world_to_clip: valid_prev
-                .map_or(self.camera.relative_world_to_clip, |prev| {
-                    prev.camera.relative_world_to_clip
-                }),
-            prev_origin: valid_prev.map_or(self.camera.position, |prev| prev.camera.position),
+            prev_world_to_clip: previous_camera.world_to_clip,
+            prev_relative_world_to_clip: previous_camera.relative_world_to_clip,
+            prev_origin: previous_camera.position,
+            prev_forward: previous_camera.forward,
             time_seconds,
             delta_seconds,
             frame_index,
             history_reset,
+            target: self.target,
+            submission_sequence: self.submission_sequence,
         }
     }
-}
-
-struct InFlightHistory {
-    submission: GpuSubmission,
-    persistent_keys: Vec<PersistentTextureKey>,
-    temporal_views: Vec<RenderViewId>,
-    // Keep texture leases alive until the GPU submission finishes so pool eviction cannot
-    // reclaim textures still referenced by in-flight queue commands.
-    _retained: Vec<Arc<TextureLease>>,
 }
 
 /// GPU resources reused by all passes on a renderer.
@@ -183,7 +174,7 @@ pub struct GpuFrameResources {
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     temporal: HashMap<RenderViewId, TemporalState>,
     pending_temporal: HashMap<RenderViewId, TemporalState>,
-    in_flight_history: VecDeque<InFlightHistory>,
+    in_flight_history: VecDeque<(u64, GpuSubmission)>,
     pub(super) view_exposure: HashMap<RenderViewId, wgpu::TextureView>,
 }
 
@@ -220,6 +211,22 @@ impl GpuFrameResources {
         self.uploads.begin_frame(epoch);
     }
 
+    pub(super) fn next_submission_sequence(&self) -> u64 {
+        self.committed_frames.saturating_add(1)
+    }
+
+    pub(in crate::gpu) fn texture_residency(&self) -> (u64, usize) {
+        let (frame_idle, frame_active) = self.textures.residency();
+        let (history_idle, history_active) = self.persistent_textures.residency();
+        (frame_idle + history_idle, frame_active + history_active)
+    }
+
+    pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
+        self.persistent.retain(|key, _| !target(key.target));
+        self.temporal
+            .retain(|_, state| !target(state.sample.target));
+    }
+
     pub(in crate::gpu) fn set_asset_source(&mut self, source: Option<&RuntimeAssetSource>) {
         self.images.set_asset_source(source);
     }
@@ -241,19 +248,18 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn retain_transients(&self, retained: &mut Vec<Box<dyn Send + Sync>>) {
+        // A submitted ping-pong pair outlives any slot eviction until the GPU finishes.
         retained.extend(
             self.transients
                 .iter()
+                .chain(
+                    self.pending_persistent
+                        .values()
+                        .flat_map(|entry| &entry.textures),
+                )
                 .cloned()
                 .map(|lease| Box::new(lease) as Box<dyn Send + Sync>),
         );
-        retained.extend(self.pending_persistent.values().flat_map(|entry| {
-            entry
-                .textures
-                .iter()
-                .cloned()
-                .map(|lease| Box::new(lease) as Box<dyn Send + Sync>)
-        }));
     }
 
     pub(in crate::gpu) fn discard_view_history(&mut self, views: &[crate::ExtractedView]) {
@@ -284,117 +290,71 @@ impl GpuFrameResources {
     }
 
     fn settle_in_flight_history(&mut self) {
-        let mut invalidated_persistent = Vec::new();
-        let mut invalidated_temporal = Vec::new();
-        while let Some(front) = self.in_flight_history.front() {
-            match front.submission.status() {
-                GpuWorkStatus::Pending => break,
-                GpuWorkStatus::Complete => {
-                    let _ = self.in_flight_history.pop_front();
+        while let Some((_, ready)) = self
+            .in_flight_history
+            .pop_front_if(|(_, ticket)| ticket.status() != GpuWorkStatus::Pending)
+        {
+            if ready.status() != GpuWorkStatus::Complete {
+                // Later frames may already have sampled the failed submission's history.
+                for (_, entry) in self.persistent.drain() {
+                    entry.discard();
                 }
-                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
-                    let failed = self
-                        .in_flight_history
-                        .pop_front()
-                        .expect("front entry exists");
-                    invalidated_persistent.extend(failed.persistent_keys);
-                    invalidated_temporal.extend(failed.temporal_views);
-                }
+                self.temporal.clear();
+                self.pending_persistent.clear();
+                self.pending_temporal.clear();
             }
         }
-        for key in invalidated_persistent {
-            if let Some(entry) = self.persistent.remove(&key) {
-                for lease in entry.textures {
-                    lease.discard();
-                }
-            }
-        }
-        for view in invalidated_temporal {
-            self.temporal.remove(&view);
-        }
-    }
-
-    fn commit_history_maps(
-        &mut self,
-        persistent: HashMap<PersistentTextureKey, PersistentTextures>,
-        temporal: HashMap<RenderViewId, TemporalState>,
-    ) {
-        self.committed_frames = self.committed_frames.saturating_add(1);
-        let frame = self.committed_frames;
-        for (key, mut entry) in persistent {
-            entry.previous = Some(entry.current());
-            entry.last_used = frame;
-            self.persistent.insert(key, entry);
-        }
-        self.persistent
-            .retain(|_, entry| frame - entry.last_used <= HISTORY_IDLE_FRAMES);
-        for (view, mut entry) in temporal {
-            entry.last_used = frame;
-            self.temporal.insert(view, entry);
-        }
-        self.temporal
-            .retain(|_, entry| frame - entry.last_used <= HISTORY_IDLE_FRAMES);
     }
 
     fn finish_history(&mut self, submission: Option<&GpuSubmission>) {
         self.settle_in_flight_history();
-        let Some(submission) = submission else {
+        let Some(submission) = submission.filter(|submission| {
+            matches!(
+                submission.status(),
+                GpuWorkStatus::Pending | GpuWorkStatus::Complete
+            )
+        }) else {
             self.pending_persistent.clear();
             self.pending_temporal.clear();
             return;
         };
-        let persistent = std::mem::take(&mut self.pending_persistent);
-        let temporal = std::mem::take(&mut self.pending_temporal);
-        match submission.status() {
-            GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {}
-            GpuWorkStatus::Pending | GpuWorkStatus::Complete => {
-                // Queue submissions execute in strict FIFO order on both native and WebGPU, so
-                // advancing history immediately lets overlapping async frames read the prior
-                // submission's written ping-pong texture and temporal state while tracking
-                // in-flight leases and rolling back if the submission later fails or cancels.
-                if submission.status() == GpuWorkStatus::Pending
-                    && (!persistent.is_empty() || !temporal.is_empty())
-                {
-                    let persistent_keys = persistent.keys().copied().collect();
-                    let temporal_views = temporal.keys().copied().collect();
-                    let retained = persistent
-                        .values()
-                        .flat_map(|entry| entry.textures.iter().cloned())
-                        .collect();
-                    self.in_flight_history.push_back(InFlightHistory {
-                        submission: submission.clone(),
-                        persistent_keys,
-                        temporal_views,
-                        _retained: retained,
-                    });
-                }
-                self.commit_history_maps(persistent, temporal);
-            }
+        let sequence = self.next_submission_sequence();
+        // FIFO execution allows the next encoding to sample provisional history.
+        if submission.status() == GpuWorkStatus::Pending
+            && (!self.pending_persistent.is_empty() || !self.pending_temporal.is_empty())
+        {
+            self.in_flight_history
+                .push_back((sequence, submission.clone()));
         }
+        self.committed_frames = sequence;
+        for (key, mut entry) in self.pending_persistent.drain() {
+            entry.current = 1 - entry.current;
+            entry.last_written = sequence;
+            self.persistent.insert(key, entry);
+        }
+        self.temporal.extend(self.pending_temporal.drain());
+        self.persistent
+            .retain(|_, entry| sequence - entry.last_written <= HISTORY_IDLE_FRAMES);
+        self.temporal
+            .retain(|_, entry| sequence - entry.sample.submission_sequence <= HISTORY_IDLE_FRAMES);
     }
 
     fn reclaim_inactive_persistent(&mut self, keep_key: PersistentTextureKey) -> bool {
-        let candidate = self
+        let in_flight = self.in_flight_history.front();
+        let victim = self
             .persistent
             .iter()
-            .filter(|&(&key, _)| {
+            .filter(|&(&key, entry)| {
                 key != keep_key
                     && !self.pending_persistent.contains_key(&key)
-                    && !self
-                        .in_flight_history
-                        .iter()
-                        .any(|pending| pending.persistent_keys.contains(&key))
+                    && in_flight.is_none_or(|(sequence, _)| entry.last_written < *sequence)
             })
-            .min_by_key(|(_, entry)| entry.last_used)
+            .min_by_key(|(_, entry)| entry.last_written)
             .map(|(&key, _)| key);
-        let Some(victim) = candidate else {
+        let Some(entry) = victim.and_then(|key| self.persistent.remove(&key)) else {
             return false;
         };
-        if let Some(entry) = self.persistent.remove(&victim) {
-            for lease in entry.textures {
-                lease.discard();
-            }
-        }
+        entry.discard();
         true
     }
 
@@ -405,34 +365,28 @@ impl GpuFrameResources {
         descriptor: PooledTextureDescriptor,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<[Arc<TextureLease>; 2], WgpuRenderError> {
-        loop {
-            match self.persistent_textures.acquire(gpu, descriptor, work) {
-                Ok(first) => match self.persistent_textures.acquire(gpu, descriptor, work) {
-                    Ok(second) => return Ok([first, second]),
-                    Err(WgpuRenderError::TargetsBusy) => {
-                        first.discard();
-                        if !self.reclaim_inactive_persistent(key) {
-                            return Err(WgpuRenderError::TargetsBusy);
-                        }
-                    }
-                    Err(error) => {
-                        first.discard();
-                        return Err(error);
-                    }
-                },
-                Err(WgpuRenderError::TargetsBusy) => {
-                    if !self.reclaim_inactive_persistent(key) {
-                        return Err(WgpuRenderError::TargetsBusy);
-                    }
+        let acquire = |pool: &TextureCache, work: &mut WgpuNativeWorkStats| {
+            let first = pool.acquire(gpu, descriptor, work)?;
+            match pool.acquire(gpu, descriptor, work) {
+                Ok(second) => Ok([first, second]),
+                Err(error) => {
+                    first.discard();
+                    Err(error)
                 }
-                Err(error) => return Err(error),
+            }
+        };
+        loop {
+            match acquire(&self.persistent_textures, work) {
+                Err(WgpuRenderError::TargetsBusy) if self.reclaim_inactive_persistent(key) => {}
+                result => return result,
             }
         }
     }
 
     /// Acquires an exclusive writable history slot for the calling frame's encoder.
     /// Encode writes into `current` before submitting. Queue writes bypass frame rollback.
-    /// Multiple passes may reacquire the same slot with an identical descriptor.
+    /// Prepare the view's temporal camera first. Multiple passes may reacquire the same slot
+    /// with an identical descriptor.
     pub fn acquire_persistent_texture(
         &mut self,
         gpu: &GpuContext,
@@ -446,15 +400,13 @@ impl GpuFrameResources {
         let current_temporal_gen = self
             .pending_temporal
             .get(&key.view)
-            .or_else(|| self.temporal.get(&key.view))
+            .filter(|state| state.sample.target == key.target)
             .map_or(0, |state| state.reset_generation);
-        if self.pending_persistent.contains_key(&key) {
-            let slot = self
-                .pending_persistent
-                .get(&key)
-                .expect("pending slot exists");
+        let last_committed = self.committed_frames;
+        if let Some(slot) = self.pending_persistent.get(&key) {
             if slot.textures[0].descriptor() != descriptor
-                || (reset_history && slot.previous.is_some())
+                || slot.temporal_generation != current_temporal_gen
+                || (reset_history && slot.last_written != 0)
             {
                 return Err(WgpuRenderError::InvalidTarget(
                     "conflicting persistent texture requests in one frame",
@@ -472,9 +424,9 @@ impl GpuFrameResources {
                 let textures = self.acquire_persistent_pair(gpu, key, descriptor, work)?;
                 PersistentTextures {
                     textures,
-                    previous: None,
-                    last_used: 0,
+                    current: 0,
                     temporal_generation: current_temporal_gen,
+                    last_written: 0,
                 }
             };
             self.pending_persistent.insert(key, slot);
@@ -483,8 +435,9 @@ impl GpuFrameResources {
             .pending_persistent
             .get(&key)
             .expect("inserted pending slot exists");
-        let prev = entry.previous.map(|index| &entry.textures[index]);
-        let current = &entry.textures[entry.current()];
+        let prev = (entry.last_written != 0 && entry.last_written == last_committed)
+            .then(|| &entry.textures[1 - entry.current]);
+        let current = &entry.textures[entry.current];
         Ok(PersistentTexturePair {
             prev: prev.map(|lease| lease.target().view),
             current: current.target().view,
@@ -503,27 +456,32 @@ impl GpuFrameResources {
         self.pending_temporal
             .entry(view)
             .or_insert_with(|| {
-                let previous = self
-                    .temporal
-                    .get(&view)
-                    .filter(|state| state.sample.source == sample.source);
+                let previous = self.temporal.get(&view).filter(|state| {
+                    state.sample.source == sample.source && state.sample.target == sample.target
+                });
                 // A missing clock sample inherits the last committed time for manual render packets.
                 sample.time_seconds = sample
                     .time_seconds
                     .max(previous.map_or(0.0, |state| state.sample.time_seconds));
+                // Detect skipped slot writes before motion and persistent consumers record.
+                let valid = previous.filter(|state| {
+                    state.sample.submission_sequence == self.committed_frames
+                        && !self.persistent.iter().any(|(key, slot)| {
+                            key.view == view
+                                && key.target == sample.target
+                                && slot.temporal_generation == state.reset_generation
+                                && slot.last_written != self.committed_frames
+                        })
+                });
                 let frame_index =
-                    previous.map_or(0, |state| state.context.frame_index.saturating_add(1));
-                let context = sample.context(previous.map(|state| &state.sample), frame_index);
-                let prev_gen = previous.map_or(0, |state| state.reset_generation);
-                let reset_generation = if context.history_reset {
-                    prev_gen.saturating_add(1)
-                } else {
-                    prev_gen
-                };
+                    valid.map_or(0, |state| state.context.frame_index.saturating_add(1));
+                let context = sample.context(valid.map(|state| &state.sample), frame_index);
+                let reset_generation = valid
+                    .filter(|_| !context.history_reset)
+                    .map_or(sample.submission_sequence, |state| state.reset_generation);
                 TemporalState {
                     sample,
                     context,
-                    last_used: 0,
                     reset_generation,
                 }
             })

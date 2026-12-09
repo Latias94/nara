@@ -397,7 +397,8 @@ impl OffscreenRunner {
         if steady && self.config.collect_timings {
             self.samples.cpu.push(elapsed);
             #[cfg(feature = "gpu-timestamps")]
-            self.samples.record_gpu(&self.renderer, generation, index);
+            self.samples
+                .record_gpu(&self.renderer, output.report.ticket.ticket());
         }
         Ok(output)
     }
@@ -628,24 +629,12 @@ struct TimingSamples {
 
 impl TimingSamples {
     #[cfg(feature = "gpu-timestamps")]
-    fn record_gpu(
-        &mut self,
-        renderer: &Renderer,
-        generation: RenderFrameSourceGeneration,
-        frame_index: u64,
-    ) {
-        // Earlier samples may belong to failed, warmup, or unmeasured frames.
-        let Some(timing) = renderer
-            .latest_gpu_timing()
-            .filter(|sample| sample.source == generation && sample.frame_index == frame_index)
-        else {
+    fn record_gpu(&mut self, renderer: &Renderer, ticket: super::SubmissionTicket) {
+        let Some((timing, passes)) = renderer.gpu_timings_for_submission(ticket) else {
             return;
         };
         self.gpu.push(timing.duration);
-        if let Some(timings) = renderer
-            .latest_gpu_pass_timings()
-            .filter(|passes| passes.frame == timing)
-        {
+        if let Some(timings) = passes {
             for pass in timings.passes.iter() {
                 if let Some(duration) = pass.duration {
                     if let Some((_, _, samples)) = self

@@ -47,6 +47,25 @@ pub(super) struct CullAdmission<'a> {
     pub(super) frame: u64,
 }
 
+fn visibility_clip(
+    clip: nara_core::Mat4,
+    viewport: nara_render_core::ViewportRect,
+    jitter: Option<crate::TemporalJitter3d>,
+) -> nara_core::Mat4 {
+    let Some(jitter) = jitter.filter(|jitter| jitter.enabled) else {
+        return clip;
+    };
+    // Halton samples are within half a pixel before scaling. Include both signs on each axis
+    // so planning and capture are conservative before the submitted sample index is known.
+    let margin = jitter.finite_scale().abs();
+    let scale = |extent: u32| (1.0 + margin / extent as f32).recip();
+    nara_core::Mat4::from_scale(nara_core::Vec3::new(
+        scale(viewport.physical_width),
+        scale(viewport.physical_height),
+        1.0,
+    )) * clip
+}
+
 #[derive(Default)]
 pub(super) struct ViewDraws {
     views: HashMap<RenderViewId, usize>,
@@ -83,12 +102,16 @@ impl ViewDraws {
             let Some(camera) = view.mapping_3d().and_then(Camera::new) else {
                 continue;
             };
-            let Some(frustum) = Frustum::from_clip_matrix(camera.mapping.world_to_clip_matrix())
-            else {
+            let settings = scene.views.get(&view.id);
+            let jitter = settings.and_then(|view| view.jitter);
+            let Some(frustum) = Frustum::from_clip_matrix(visibility_clip(
+                camera.mapping.world_to_clip_matrix(),
+                view.viewport,
+                jitter,
+            )) else {
                 continue;
             };
             let slot = self.views.len();
-            let settings = scene.views.get(&view.id);
             let shading = settings.map_or(CameraShading3d::Lit, |view| view.shading);
             let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.layers);
             if self.batches.len() == slot {

@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc, task::Wake
 
 use crate::{
     BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, Render3dShared,
-    RenderFeature3d, RenderFeature3dStage, RenderFeature3dView, ViewJitter3d, ViewJitters3d,
+    RenderFeature3d, RenderFeature3dStage, RenderFeature3dView, ViewJitters3d,
     material::MATERIAL_BIND_GROUP,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
@@ -585,16 +585,16 @@ impl RenderViewPass for Gpu3dPass {
         self.mesh_presentation.set_enabled(world);
         self.view_jitters
             .lock()
-            .retain_views(world, frames, complete);
-        self.motion.history.retain_views(world, frames, complete);
+            .stage_retirements(world, frames, complete);
+        self.motion
+            .history
+            .stage_retirements(world, frames, complete);
         self.driven.requested = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
             .unwrap_or_default()
             .mode;
-        if complete {
-            self.driven.retain_views(frames);
-        }
+        self.driven.stage_retirements(frames, complete);
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
         self.lightmap_views.capture(world, frames);
@@ -613,7 +613,9 @@ impl RenderViewPass for Gpu3dPass {
             } else {
                 Default::default()
             };
-            self.driven.clear_views();
+            if self.scene.instances.world() != Some(world.id()) {
+                self.driven.clear_views();
+            }
             self.driven.pool = MeshPool::default();
             self.scene = Scene::default();
             self.scene.instances = instances;
@@ -656,12 +658,24 @@ impl RenderViewPass for Gpu3dPass {
             gpu.pipelines.begin_frame(self.frame);
             gpu.meshes.prune(self.frame, 3);
             gpu.geometry.prune();
+            gpu.motion.prune(self.frame);
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(self.frame);
             gpu.ibl.begin_frame();
             gpu.lightmaps.begin_frame();
             gpu.color_bindings = None;
         }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.view_jitters.lock().finish_retirements(submitted);
+        self.motion.history.finish_retirements(submitted);
+        self.driven.finish_retirements(submitted);
+    }
+
+    fn on_removed(&mut self) {
+        *self.view_jitters.lock() = Default::default();
+        self.motion.history = Default::default();
     }
 
     fn abort_frame(&mut self) {
@@ -941,11 +955,7 @@ impl RenderViewPass for Gpu3dPass {
         let temporal = batches
             .camera
             .prepare_temporal(context, view, attachment_extent, settings);
-        let jitter = ViewJitter3d::sample(
-            settings.and_then(|settings| settings.jitter),
-            temporal.frame_index,
-            view.viewport,
-        );
+        let jitter = self.view_jitters.get(view.id).unwrap_or_default();
         let mapping = batches.camera.mapping;
         let view_proj = jitter.raster_clip(mapping.world_to_clip_matrix());
         let inv_view_proj = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
@@ -982,11 +992,18 @@ impl RenderViewPass for Gpu3dPass {
                 (self.wind, self.wind_time),
             );
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            return gpu.record_motion_background(context, view, pass, inputs, &mut self.motion);
+            return gpu.record_motion_background(
+                context,
+                view,
+                pass,
+                inputs,
+                &mut self.motion,
+                self.frame,
+            );
         }
         if step == schedule::MOTION_RESOLVE {
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            return gpu.motion.resolve(context, view, pass);
+            return gpu.motion.resolve(context, view, pass, self.frame);
         }
         if step == schedule::DECALS {
             let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
@@ -1070,6 +1087,14 @@ impl RenderViewPass for Gpu3dPass {
             view_proj,
             inv_view_proj,
             camera_position: batches.camera.position(settings),
+            raster_relative_world_to_clip: jitter.raster_clip(
+                batches
+                    .camera
+                    .relative_clip(batches.camera.relative_origin(settings)),
+            ),
+            prev_raster_relative_world_to_clip: nara_core::Mat4::from_translation(
+                jitter.previous_ndc.extend(0.0),
+            ) * temporal.prev_relative_world_to_clip,
             camera: batches.camera,
             temporal,
             attachment_extent,
@@ -1515,6 +1540,8 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
+        self.view_jitters.lock().retire_windows();
+        self.motion.history.retire_windows();
         self.scene.instances.lods.clear_history();
 
         self.mesh_presentation.detach(_world);
@@ -1637,8 +1664,7 @@ impl DeviceData {
                 self.custom_bindings
                     .group(context.device, layout, resources, scene_color, frame)
             });
-        let textures = pass
-            .uses_surface(key.alpha)
+        let textures = (pass.uses_surface(key.alpha) && !matches!(pass, DrawPass::Motion(_, true)))
             .then(|| {
                 self.images.material(
                     context,
@@ -1648,7 +1674,7 @@ impl DeviceData {
                 )
             })
             .transpose()?;
-        let wireframe_edges = matches!(pass, DrawPass::Wireframe(..))
+        let wireframe_edges = matches!(pass, DrawPass::Wireframe(..) | DrawPass::Motion(_, true))
             && key.topology == wgpu::PrimitiveTopology::TriangleList;
         let pooled = if wireframe_edges {
             None
@@ -1722,6 +1748,8 @@ pub(super) struct FeatureViewBase<'a> {
     inv_view_proj: nara_core::Mat4,
     camera_position: nara_core::Vec3,
     camera: scene::Camera,
+    raster_relative_world_to_clip: nara_core::Mat4,
+    prev_raster_relative_world_to_clip: nara_core::Mat4,
     attachment_extent: Extent2d,
     scene_color_bounds: nara_core::Vec4,
     samples: MsaaSamples,
@@ -1746,6 +1774,8 @@ impl<'a> FeatureViewBase<'a> {
             view: self.view,
             view_proj: self.view_proj,
             inv_view_proj: self.inv_view_proj,
+            raster_relative_world_to_clip: self.raster_relative_world_to_clip,
+            prev_raster_relative_world_to_clip: self.prev_raster_relative_world_to_clip,
             camera_position: self.camera_position,
             viewport: self.view.viewport,
             attachment_extent: self.attachment_extent,

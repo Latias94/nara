@@ -9,7 +9,7 @@ use super::{
     GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope, RenderPassContext,
     SceneComposite, WgpuRenderError,
     effects_2d::unit,
-    pipeline::{BindingCache, FullscreenPipeline},
+    pipeline::{BindingCache, FullscreenPipeline, bind_group, binding, buffer_layout},
 };
 
 pub(super) type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
@@ -17,6 +17,39 @@ pub(super) type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
 pub(super) fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFramePacket) -> bool {
     filter.map_or_else(|| !frame.views().is_empty(), |filter| filter(frame))
 }
+
+macro_rules! target_filter_method {
+    () => {
+        /// Chooses destinations using their logical target and captured views.
+        /// By default the effect runs only on targets with world views.
+        #[must_use]
+        pub fn with_target_filter(
+            mut self,
+            filter: impl Fn(&$crate::RenderFramePacket) -> bool + 'static,
+        ) -> Self {
+            self.filter = Some(Box::new(filter));
+            self
+        }
+    };
+}
+
+macro_rules! view_scope_methods {
+    ($description:literal) => {
+        #[doc = $description]
+        #[must_use]
+        pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+            self.set_view_scope(scope);
+            self
+        }
+
+        /// Selects the target or viewports to process on subsequent frames.
+        pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+            self.scope = scope;
+        }
+    };
+}
+
+pub(super) use {target_filter_method, view_scope_methods};
 
 /// Fast approximate antialiasing over the destination's world raster.
 /// Place this after tone mapping for display-referred edge detection.
@@ -28,27 +61,9 @@ pub struct Fxaa {
 }
 
 impl Fxaa {
-    /// Chooses destinations using their logical target and captured views.
-    /// By default the effect runs only on targets with world views.
-    #[must_use]
-    pub fn with_target_filter(
-        mut self,
-        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
-    ) -> Self {
-        self.filter = Some(Box::new(filter));
-        self
-    }
+    target_filter_method!();
 
-    /// Restricts filtering to the pixels within each selected world viewport.
-    #[must_use]
-    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
-        self.set_view_scope(scope);
-        self
-    }
-
-    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
-        self.scope = scope;
-    }
+    view_scope_methods!("Restricts filtering to the pixels within each selected world viewport.");
 }
 
 impl PostProcessPass for Fxaa {
@@ -139,27 +154,9 @@ impl ColorGrading {
         self.domain = domain;
     }
 
-    /// Chooses destinations using their logical target and captured views.
-    /// By default the effect runs only on targets with world views.
-    #[must_use]
-    pub fn with_target_filter(
-        mut self,
-        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
-    ) -> Self {
-        self.filter = Some(Box::new(filter));
-        self
-    }
+    target_filter_method!();
 
-    /// Restricts the output to selected world viewports.
-    #[must_use]
-    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
-        self.set_view_scope(scope);
-        self
-    }
-
-    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
-        self.scope = scope;
-    }
+    view_scope_methods!("Restricts the output to selected world viewports.");
 
     /// Replaces the LUT, reusing its GPU texture whenever the cube size is unchanged.
     /// Returns an error for the same invalid dimensions as [`Self::new`].
@@ -331,27 +328,9 @@ impl Vignette {
         }
     }
 
-    /// Chooses destinations using their logical target and captured views.
-    /// By default the effect runs only on targets with world views.
-    #[must_use]
-    pub fn with_target_filter(
-        mut self,
-        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
-    ) -> Self {
-        self.filter = Some(Box::new(filter));
-        self
-    }
+    target_filter_method!();
 
-    /// Centers and fits the vignette within each selected world viewport.
-    #[must_use]
-    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
-        self.set_view_scope(scope);
-        self
-    }
-
-    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
-        self.scope = scope;
-    }
+    view_scope_methods!("Centers and fits the vignette within each selected world viewport.");
 
     /// Interpolates between a vignette fitted to the effect region and a circle in raster pixels.
     #[must_use]
@@ -476,16 +455,9 @@ impl SelectionOutline {
         self.color = [unit(color.r) * a, unit(color.g) * a, unit(color.b) * a, a];
     }
 
-    /// Restricts mask sampling and outline output to each selected world viewport.
-    #[must_use]
-    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
-        self.set_view_scope(scope);
-        self
-    }
-
-    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
-        self.scope = scope;
-    }
+    view_scope_methods!(
+        "Restricts mask sampling and outline output to each selected world viewport."
+    );
 }
 
 impl PostProcessPass for SelectionOutline {
@@ -813,50 +785,31 @@ impl EffectState {
             viewport_uniform: viewport_uniform.cloned(),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
-            let mut entries = Vec::with_capacity(5);
-            entries.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(source),
-            });
+            use wgpu::BindingResource::{Buffer, Sampler, TextureView};
+
+            let mut entries = Vec::with_capacity(6);
+            entries.push(binding(0, TextureView(source)));
             if let Some(sampler) = &native.sampler {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                });
+                entries.push(binding(1, Sampler(sampler)));
             }
             if let Some(uniform) = &native.uniform {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.buffer.as_entire_binding(),
-                });
+                entries.push(binding(2, uniform.buffer.as_entire_binding()));
             }
             if let Some((layout, texture)) = extra {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: layout.binding,
-                    resource: wgpu::BindingResource::TextureView(texture),
-                });
+                entries.push(binding(layout.binding, TextureView(texture)));
             }
             if let Some(viewports) = effect.viewports() {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &viewports.buffer,
-                        offset: 0,
-                        size: Some(viewports.size),
-                    }),
+                let resource = Buffer(wgpu::BufferBinding {
+                    buffer: &viewports.buffer,
+                    offset: 0,
+                    size: Some(viewports.size),
                 });
+                entries.push(binding(5, resource));
             }
             if let Some(viewport) = viewport_uniform {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: viewport.as_entire_binding(),
-                });
+                entries.push(binding(6, viewport.as_entire_binding()));
             }
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(effect.entry().0),
-                layout: &native.layout,
-                entries: &entries,
-            })
+            bind_group(device, effect.entry().0, &native.layout, &entries)
         });
         let mut pass = context.begin_color_pass(
             effect.entry().0,
@@ -927,42 +880,17 @@ impl EffectGpu {
                 ..Default::default()
             })
         });
+        use wgpu::BufferBindingType::{Storage, Uniform};
+        let size = wgpu::BufferSize::new(16);
         if effect.parameters().is_some() {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
-                },
-                count: None,
-            });
+            entries.push(buffer_layout(2, Uniform, size));
         }
         entries.extend(effect.extra().map(|(entry, _)| entry));
         if effect.viewports().is_some() {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
-                },
-                count: None,
-            });
+            entries.push(buffer_layout(5, Storage { read_only: true }, size));
         }
         if effect.uses_viewport() {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(16),
-                },
-                count: None,
-            });
+            entries.push(buffer_layout(6, Uniform, size));
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),

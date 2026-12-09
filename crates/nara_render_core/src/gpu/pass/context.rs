@@ -225,7 +225,11 @@ impl<'a> RenderPassContext<'a> {
         self.resources.acquire_persistent_texture(
             self.gpu,
             self.work,
-            PersistentTextureKey { view, slot },
+            PersistentTextureKey {
+                view,
+                slot,
+                target: self.frame.temporal_target(),
+            },
             descriptor,
             reset_history,
         )
@@ -244,6 +248,8 @@ impl<'a> RenderPassContext<'a> {
             view,
             TemporalSample {
                 source: self.frame.source_generation(),
+                target: self.frame.temporal_target(),
+                submission_sequence: self.resources.next_submission_sequence(),
                 camera,
                 cut,
                 time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),

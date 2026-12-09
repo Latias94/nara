@@ -15,6 +15,7 @@ pub mod image;
 pub mod material;
 mod prepare;
 #[cfg(test)]
+#[path = "../tests/unit/prepare.rs"]
 mod prepare_tests;
 mod presentation;
 #[cfg(feature = "runtime")]

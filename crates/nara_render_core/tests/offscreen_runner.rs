@@ -10,7 +10,7 @@ use nara_app::{
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
-    RenderPlugin, RenderTarget, RenderTargetDependency,
+    RenderPlugin, RenderTarget, RenderTargetDependency, RenderViewId,
     gpu::{
         GpuContext, GpuDeviceRequirements, GpuWorkStatus, OffscreenDurationSummary,
         OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor,
@@ -45,6 +45,61 @@ fn timing_summary_uses_median_and_nearest_rank() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_runner_orders_targets_and_checks_steady_frames() {
+    let gpu = vulkan_gpu();
+    #[cfg(feature = "gpu-timestamps")]
+    {
+        let timestamp_features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        assert_eq!(
+            gpu.device().features() & timestamp_features,
+            gpu.adapter().features() & timestamp_features
+        );
+    }
+    check_offscreen_runner(gpu);
+}
+
+#[cfg(feature = "render-diagnostics")]
+#[test]
+#[ignore = "requires a native Vulkan adapter with timestamp queries"]
+fn vulkan_runner_profiles_graph_nodes_with_pass_timestamp_writes() {
+    use std::sync::Arc;
+
+    use nara_render_core::gpu::GpuDeviceErrors;
+
+    struct DeviceErrors;
+
+    impl GpuDeviceErrors for DeviceErrors {
+        fn observe_error(&self, _: &mut u64) -> Option<String> {
+            None
+        }
+
+        fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let required_features = wgpu::Features::TIMESTAMP_QUERY;
+    if !adapter.features().contains(required_features) {
+        return;
+    }
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(device.features(), required_features);
+    check_offscreen_runner(GpuContext::from_shared(
+        instance,
+        adapter,
+        device,
+        queue,
+        Arc::new(DeviceErrors),
+    ));
+}
+
+fn check_offscreen_runner(gpu: GpuContext) {
     const PROBE: PassId = PassId("test.offscreen_probe");
     struct Paint {
         ready: Rc<Cell<bool>>,
@@ -75,10 +130,9 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
         }
     }
 
-    let gpu = vulkan_gpu();
     #[cfg(feature = "render-diagnostics")]
     let supports_timestamps = gpu
-        .adapter()
+        .device()
         .features()
         .contains(wgpu::Features::TIMESTAMP_QUERY);
     let mut app = App::new();
@@ -132,7 +186,7 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
         Err(OffscreenRunnerError::ZeroFrames)
     ));
     assert_eq!(runner.frame_index(), 0);
-    runner.step_frames(2, step).unwrap();
+    let warmup_report = runner.step_frames(2, step).unwrap().report;
     assert!(runner.timing_summary().cpu.is_none());
     let tick = runner.runtime().world().resource::<FixedTime>().tick();
     #[cfg(feature = "render-diagnostics")]
@@ -194,6 +248,17 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
         runner.renderer().estimated_idle_texture_bytes()
     );
     assert!(budget.gpu_active_textures >= 2);
+    let mut warmup_budget = RuntimeBudgetSnapshot {
+        frame_index: 2,
+        ..budget
+    };
+    runner
+        .renderer()
+        .populate_gpu_budget(&mut warmup_budget, &warmup_report);
+    assert_eq!(
+        warmup_budget.gpu_frame_ms.is_some(),
+        budget.gpu_frame_ms.is_some()
+    );
     #[cfg(feature = "render-diagnostics")]
     {
         use nara_render_core::gpu::RenderDiagnostics;
@@ -227,6 +292,19 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
                 budget.gpu_frame_ms,
                 Some(timings.frame.duration.as_secs_f64() * 1_000.0)
             );
+            let warmup_timings = runner
+                .renderer()
+                .gpu_timings_for_submission(warmup_report.ticket.ticket())
+                .and_then(|(_, passes)| passes)
+                .unwrap();
+            assert_eq!(warmup_timings.frame.frame_index, 2);
+            assert_eq!(
+                warmup_budget.gpu_frame_ms,
+                Some(warmup_timings.frame.duration.as_secs_f64() * 1_000.0)
+            );
+            let warmup_spans = warmup_timings.to_trace_spans(&trace);
+            assert_eq!(warmup_spans.len(), expected.len());
+            assert!(warmup_spans.iter().all(|span| span.frame_index == 2));
             let mut other_frame = RuntimeBudgetSnapshot {
                 frame_index: 2,
                 ..budget
@@ -341,6 +419,88 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
         matches!(runner.step(step), Err(OffscreenRunnerError::MissingImage(image)) if image == primary.image())
     );
     assert_eq!(runner.timing_summary().cpu.unwrap().samples, 1);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_budget_counts_active_and_idle_history_textures() {
+    const HISTORY: PassId = PassId("test.offscreen_history");
+    struct History {
+        view: RenderViewId,
+        descriptor: PooledTextureDescriptor,
+    }
+
+    impl RenderPass for History {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let history =
+                context.acquire_persistent_texture(self.view, HISTORY.0, self.descriptor, false)?;
+            let current = history.current.clone();
+            drop(begin_color_pass(
+                context.encoder,
+                &current,
+                HISTORY.0,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ));
+            Ok(())
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let mut runner = OffscreenRunner::builder(
+        vulkan_gpu(),
+        app,
+        Extent2d::new(8, 8).unwrap(),
+        OffscreenRunnerConfig::default(),
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+    let descriptor = PooledTextureDescriptor::target(
+        Extent2d::new(4, 4).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let pool_bytes = 2 * descriptor
+        .format
+        .theoretical_memory_footprint(descriptor.size);
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .register_overlay(
+            HISTORY,
+            History {
+                view: RenderViewId::try_acquire().unwrap(),
+                descriptor,
+            },
+        )
+        .unwrap();
+
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let output = runner.step_frames(2, step).unwrap();
+    let mut budget =
+        RuntimeBudgetSnapshot::from_world(runner.runtime().world(), runner.frame_index(), 0.0);
+    runner
+        .renderer()
+        .populate_gpu_budget(&mut budget, &output.report);
+    assert_eq!(budget.gpu_created_textures, 0);
+    assert_eq!(budget.gpu_active_textures, 3);
+    assert_eq!(budget.gpu_idle_texture_bytes, 0);
+    drop(output);
+
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .remove_overlay(HISTORY)
+        .unwrap();
+    let output = runner.step_frames(5, step).unwrap();
+    let mut budget =
+        RuntimeBudgetSnapshot::from_world(runner.runtime().world(), runner.frame_index(), 0.0);
+    runner
+        .renderer()
+        .populate_gpu_budget(&mut budget, &output.report);
+    assert_eq!(budget.gpu_active_textures, 1);
+    assert_eq!(budget.gpu_idle_texture_bytes, pool_bytes);
     runner.finish().unwrap();
 }
 

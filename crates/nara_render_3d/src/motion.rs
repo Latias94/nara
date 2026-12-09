@@ -37,6 +37,16 @@ impl Default for TemporalJitter3d {
     }
 }
 
+impl TemporalJitter3d {
+    pub(crate) fn finite_scale(self) -> f32 {
+        if self.scale.is_finite() {
+            self.scale
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Enables the per-object velocity attachment for a [`Camera3d`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
 pub struct MotionVectors3d {
@@ -83,11 +93,7 @@ impl ViewJitter3d {
             return Self::default();
         };
         let count = settings.sample_count.clamp(1, 16);
-        let scale = if settings.scale.is_finite() {
-            settings.scale
-        } else {
-            0.0
-        };
+        let scale = settings.finite_scale();
         let current_pixels = halton_2_3(frame_index, count) * scale;
         let current_ndc = current_pixels
             * Vec2::new(
@@ -124,7 +130,13 @@ impl ViewJitter3d {
 /// Between submissions, the lookup exposes the last submitted samples. A temporal reset reports
 /// the current sample as both current and previous.
 #[derive(Clone, Default, Resource)]
-pub struct ViewJitters3d(Arc<Mutex<ViewHistory<ViewJitter3d>>>);
+pub struct ViewJitters3d(Arc<Mutex<ViewHistory<JitterSample>>>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct JitterSample {
+    jitter: ViewJitter3d,
+    disabled: bool,
+}
 
 impl ViewJitters3d {
     /// Returns the sample for `view`, including the transition to zero when jitter is disabled.
@@ -134,11 +146,16 @@ impl ViewJitters3d {
         history
             .pending
             .get(&view)
-            .or_else(|| history.submitted.get(&view))
-            .map(|entry| entry.data)
+            .or_else(|| {
+                history
+                    .submitted
+                    .get(&view)
+                    .filter(|entry| !entry.data.disabled)
+            })
+            .map(|entry| entry.data.jitter)
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ViewHistory<ViewJitter3d>> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ViewHistory<JitterSample>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -148,10 +165,10 @@ impl ViewJitters3d {
         let history = self.lock();
         !history.pending.contains_key(&view)
             && (enabled
-                || history
-                    .submitted
-                    .get(&view)
-                    .is_some_and(|entry| entry.data.current_pixels != Vec2::ZERO))
+                || history.submitted.get(&view).is_some_and(|entry| {
+                    entry.data.jitter.current_pixels != Vec2::ZERO
+                        || entry.data.jitter.previous_pixels != Vec2::ZERO
+                }))
     }
 
     pub(crate) fn record(
@@ -168,12 +185,14 @@ impl ViewJitters3d {
         } else {
             history
                 .previous(frame, view, temporal)
-                .copied()
+                .map(|entry| entry.jitter)
                 .unwrap_or_default()
         };
         jitter.previous_ndc = previous.current_ndc;
         jitter.previous_pixels = previous.current_pixels;
-        history.stage(frame, view, temporal.frame_index, jitter);
+        let disabled = !settings.is_some_and(|settings| settings.enabled)
+            && jitter.previous_pixels == Vec2::ZERO;
+        history.stage(frame, view, temporal, JitterSample { jitter, disabled });
     }
 }
 
@@ -181,7 +200,7 @@ struct ViewSample<T> {
     target: RenderTarget,
     camera: Entity,
     stamp: RenderPresentationStamp,
-    index: u32,
+    sequence: u64,
     data: T,
 }
 
@@ -190,6 +209,8 @@ struct ViewSample<T> {
 pub(crate) struct ViewHistory<T> {
     submitted: HashMap<RenderViewId, ViewSample<T>>,
     pending: HashMap<RenderViewId, ViewSample<T>>,
+    retired: Vec<RenderViewId>,
+    recycled: HashMap<RenderViewId, T>,
 }
 
 impl<T> Default for ViewHistory<T> {
@@ -197,6 +218,8 @@ impl<T> Default for ViewHistory<T> {
         Self {
             submitted: HashMap::new(),
             pending: HashMap::new(),
+            retired: Vec::new(),
+            recycled: HashMap::new(),
         }
     }
 }
@@ -211,26 +234,26 @@ impl<T> ViewHistory<T> {
         let previous = self.submitted.get(&view.id)?;
         (!temporal.history_reset
             && previous.camera == view.camera_entity
-            && previous.target == frame.target().logical_id()
+            && previous.target == temporal.target
             && previous.stamp.source_generation == frame.source_generation()
-            && previous.index.saturating_add(1) == temporal.frame_index)
-            .then_some(&previous.data)
+            && previous.sequence.checked_add(1) == Some(temporal.submission_sequence))
+        .then_some(&previous.data)
     }
 
     pub(crate) fn stage(
         &mut self,
         frame: &RenderFramePacket,
         view: &ExtractedView,
-        index: u32,
+        temporal: ViewTemporalContext,
         data: T,
     ) {
         self.pending.insert(
             view.id,
             ViewSample {
-                target: frame.target().logical_id(),
+                target: temporal.target,
                 camera: view.camera_entity,
                 stamp: frame.presentation_stamp(),
-                index,
+                sequence: temporal.submission_sequence,
                 data,
             },
         );
@@ -238,7 +261,7 @@ impl<T> ViewHistory<T> {
 
     pub(crate) fn finish(&mut self, frame: &RenderFramePacket, submitted: bool) {
         let stamp = frame.presentation_stamp();
-        let target = frame.target().logical_id();
+        let target = frame.temporal_target();
         if submitted {
             self.submitted.retain(|id, sample| {
                 sample.target != target || frame.views().iter().any(|view| view.id == *id)
@@ -249,34 +272,67 @@ impl<T> ViewHistory<T> {
                 .pending
                 .remove(&view.id)
                 .filter(|sample| sample.stamp == stamp && sample.target == target);
-            if submitted {
-                if let Some(sample) = pending {
-                    self.submitted.insert(view.id, sample);
-                } else if self
+            if let Some(sample) = pending {
+                if submitted {
+                    if let Some(retired) = self.submitted.insert(view.id, sample) {
+                        self.recycled.insert(view.id, retired.data);
+                    }
+                } else if self.submitted.contains_key(&view.id) {
+                    self.recycled.insert(view.id, sample.data);
+                }
+            } else if submitted
+                && self
                     .submitted
                     .get(&view.id)
                     .is_some_and(|sample| sample.target == target)
-                {
-                    self.submitted.remove(&view.id);
-                }
+            {
+                self.submitted.remove(&view.id);
             }
         }
+        self.recycled
+            .retain(|id, _| self.submitted.contains_key(id));
     }
 
-    pub(crate) fn retain_views(
+    pub(crate) fn take_recycled(&mut self, view: RenderViewId) -> Option<T> {
+        self.recycled.remove(&view)
+    }
+
+    pub(crate) fn stage_retirements(
         &mut self,
         world: &World,
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.submitted.retain(|id, sample| {
-            world.get::<Camera3d>(sample.camera).is_some()
-                && (!complete
-                    || frames.iter().any(|frame| {
-                        frame.target().logical_id() == sample.target
-                            && frame.views().iter().any(|view| view.id == *id)
-                    }))
-        });
+        self.retired.clear();
+        self.retired
+            .extend(self.submitted.iter().filter_map(|(&id, sample)| {
+                let missing = world.get::<Camera3d>(sample.camera).is_none()
+                    || (complete
+                        && !frames.iter().any(|frame| {
+                            frame.temporal_target() == sample.target
+                                && frame.views().iter().any(|view| view.id == id)
+                        }));
+                missing.then_some(id)
+            }));
+    }
+
+    pub(crate) fn finish_retirements(&mut self, submitted: bool) {
+        if submitted {
+            for view in &self.retired {
+                self.submitted.remove(view);
+                self.recycled.remove(view);
+            }
+        }
+        self.retired.clear();
+    }
+
+    pub(crate) fn retire_windows(&mut self) {
+        self.submitted
+            .retain(|_, sample| sample.target.window_id(None).is_none());
+        self.pending
+            .retain(|_, sample| sample.target.window_id(None).is_none());
+        self.recycled
+            .retain(|id, _| self.submitted.contains_key(id));
     }
 
     pub(crate) fn retire_target(
@@ -289,9 +345,20 @@ impl<T> ViewHistory<T> {
         };
         self.submitted.retain(keep);
         self.pending.retain(keep);
+        self.recycled
+            .retain(|id, _| self.submitted.contains_key(id));
     }
 
     pub(crate) fn abort(&mut self) {
-        self.pending.clear();
+        self.finish_retirements(false);
+        for (id, sample) in self.pending.drain() {
+            if self.submitted.contains_key(&id) {
+                self.recycled.insert(id, sample.data);
+            }
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/motion.rs"]
+mod tests;

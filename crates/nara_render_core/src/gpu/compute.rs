@@ -1,24 +1,24 @@
 //! Ordered WebGPU compute dispatches that share Nara's device and submission lifetime.
 
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::{BTreeMap, btree_map::Entry},
+    future::poll_fn,
+    ops::Range,
+    sync::{Arc, Mutex},
+    task::{Poll, Waker},
 };
-
-static NEXT_COMPUTE_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 use naga::{AddressSpace, ImageClass, StorageAccess, TypeInner};
 
-use super::{GpuContext, GpuEpoch, GpuSubmission, WgpuRenderError};
+use super::{
+    GpuContext, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, WgpuImageOutput, WgpuRenderError,
+    device::{capture_gpu_errors, scoped_gpu_error},
+};
 use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
 
 /// A whole-buffer storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]
 pub struct ComputeBuffer {
-    id: u64,
     raw: wgpu::Buffer,
     epoch: GpuEpoch,
 }
@@ -59,25 +59,34 @@ impl ComputeBuffer {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(
         gpu: &GpuContext,
         label: &str,
         size: u64,
         usage: wgpu::BufferUsages,
     ) -> Result<Self, WgpuRenderError> {
+        pollster::block_on(Self::new_async(gpu, label, size, usage))
+    }
+
+    /// Allocates a buffer and waits for the device's creation errors on native or WebGPU.
+    pub async fn new_async(
+        gpu: &GpuContext,
+        label: &str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<Self, WgpuRenderError> {
         Self::validate(size, usage, &gpu.device().limits())?;
-        let owner = gpu.owner()?;
-        gpu.collect(&owner)?;
-        let raw = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        });
-        owner.check_live()?;
-        let id = NEXT_COMPUTE_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+        let raw = validated_creation(gpu, || {
+            gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        })
+        .await?;
         Ok(Self {
-            id,
             raw,
             epoch: gpu.epoch(),
         })
@@ -147,15 +156,25 @@ pub struct ComputePingPongBuffer {
 }
 
 impl ComputePingPongBuffer {
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(
         gpu: &GpuContext,
         label: &str,
         size: u64,
         usage: wgpu::BufferUsages,
     ) -> Result<Self, WgpuRenderError> {
+        pollster::block_on(Self::new_async(gpu, label, size, usage))
+    }
+
+    pub async fn new_async(
+        gpu: &GpuContext,
+        label: &str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<Self, WgpuRenderError> {
         Ok(Self {
-            current: ComputeBuffer::new(gpu, &format!("{label} A"), size, usage)?,
-            next: ComputeBuffer::new(gpu, &format!("{label} B"), size, usage)?,
+            current: ComputeBuffer::new_async(gpu, &format!("{label} A"), size, usage).await?,
+            next: ComputeBuffer::new_async(gpu, &format!("{label} B"), size, usage).await?,
         })
     }
 
@@ -197,9 +216,11 @@ struct ShaderGroup {
 
 #[derive(Debug, Clone, Copy)]
 enum BindingKind {
-    StorageBuffer { read_only: bool, min_size: u32 },
-    UniformBuffer { min_size: u32 },
-    TextureView { storage: bool },
+    Buffer {
+        ty: wgpu::BufferBindingType,
+        min_size: u32,
+    },
+    Texture(Option<StorageAccess>),
     Sampler,
 }
 
@@ -319,70 +340,69 @@ impl ComputePipelineSpec<'_> {
                     "compute bind group or binding index",
                 ));
             }
+            use wgpu::BufferBindingType::{Storage, Uniform};
+            if matches!(ty, TypeInner::BindingArray { .. }) {
+                return Err(invalid("unsupported compute resource type"));
+            }
+            let min_size = || ty.size(module.to_ctx());
             let kind = match (global.space, ty) {
-                (AddressSpace::Storage { access }, ty)
-                    if !matches!(ty, TypeInner::BindingArray { .. }) =>
-                {
-                    BindingKind::StorageBuffer {
+                (AddressSpace::Storage { access }, _) => BindingKind::Buffer {
+                    ty: Storage {
                         read_only: access == StorageAccess::LOAD,
-                        min_size: ty.size(module.to_ctx()),
-                    }
-                }
-                (AddressSpace::Uniform, ty) if !matches!(ty, TypeInner::BindingArray { .. }) => {
-                    BindingKind::UniformBuffer {
-                        min_size: ty.size(module.to_ctx()),
-                    }
-                }
-                (
-                    AddressSpace::Handle,
-                    TypeInner::Image {
-                        class: ImageClass::Storage { .. },
-                        ..
                     },
-                ) => BindingKind::TextureView { storage: true },
-                (
-                    AddressSpace::Handle,
-                    TypeInner::Image {
-                        class: ImageClass::Sampled { .. } | ImageClass::Depth { .. },
-                        ..
-                    },
-                ) => BindingKind::TextureView { storage: false },
+                    min_size: min_size(),
+                },
+                (AddressSpace::Uniform, _) => BindingKind::Buffer {
+                    ty: Uniform,
+                    min_size: min_size(),
+                },
+                (AddressSpace::Handle, TypeInner::Image { class, .. }) => match class {
+                    ImageClass::Storage { access, .. } => BindingKind::Texture(Some(*access)),
+                    ImageClass::Sampled { .. } | ImageClass::Depth { .. } => {
+                        BindingKind::Texture(None)
+                    }
+                    _ => return Err(invalid("unsupported compute resource type")),
+                },
                 (AddressSpace::Handle, TypeInner::Sampler { .. }) => BindingKind::Sampler,
                 _ => return Err(invalid("unsupported compute resource type")),
             };
-            let (counter, maximum, name) = match kind {
-                BindingKind::StorageBuffer { .. } => (
-                    0,
-                    limits.max_storage_buffers_per_shader_stage,
-                    "compute storage buffers",
-                ),
-                BindingKind::UniformBuffer { .. } => (
-                    1,
-                    limits.max_uniform_buffers_per_shader_stage,
-                    "compute uniform buffers",
-                ),
-                BindingKind::TextureView { storage: false } => (
-                    2,
-                    limits.max_sampled_textures_per_shader_stage,
-                    "compute sampled textures",
-                ),
-                BindingKind::TextureView { storage: true } => (
-                    3,
-                    limits.max_storage_textures_per_shader_stage,
-                    "compute storage textures",
-                ),
-                BindingKind::Sampler => {
-                    (4, limits.max_samplers_per_shader_stage, "compute samplers")
+            let counter = match kind {
+                BindingKind::Buffer { ty, min_size } => {
+                    let (index, max_size) = if ty == Uniform {
+                        (1, limits.max_uniform_buffer_binding_size)
+                    } else {
+                        (0, limits.max_storage_buffer_binding_size)
+                    };
+                    if u64::from(min_size) > max_size.min(limits.max_buffer_size) {
+                        return Err(WgpuRenderError::Capacity("compute buffer binding size"));
+                    }
+                    index
                 }
+                BindingKind::Texture(None) => 2,
+                BindingKind::Texture(Some(_)) => 3,
+                BindingKind::Sampler => 4,
             };
             counts[counter] += 1;
-            if counts[counter] > maximum {
-                return Err(WgpuRenderError::Capacity(name));
-            }
             groups
                 .entry(binding.group)
                 .or_default()
                 .insert(binding.binding, kind);
+        }
+        for (count, maximum) in counts.into_iter().zip([
+            limits.max_storage_buffers_per_shader_stage,
+            limits.max_uniform_buffers_per_shader_stage,
+            limits.max_sampled_textures_per_shader_stage,
+            limits.max_storage_textures_per_shader_stage,
+            limits.max_samplers_per_shader_stage,
+        ]) {
+            if count > maximum {
+                return Err(WgpuRenderError::Capacity("compute stage bindings"));
+            }
+        }
+        let max_buffers = limits.max_buffers_and_acceleration_structures_per_shader_stage;
+        // Browser contexts zero native-only limits after negotiating their device descriptor.
+        if max_buffers != 0 && counts[0] + counts[1] > max_buffers {
+            return Err(WgpuRenderError::Capacity("compute buffers"));
         }
         if workgroup_bytes > u64::from(limits.max_compute_workgroup_storage_size) {
             return Err(WgpuRenderError::Capacity("compute workgroup storage"));
@@ -413,10 +433,26 @@ pub enum ComputeBinding<'a> {
         binding: u32,
         buffer: &'a ComputeBuffer,
     },
+    /// Caller-owned view. The caller must retain any pool lease through GPU completion.
+    /// Use [`Self::ImageOutput`] for a pooled render output. When binding multiple views of
+    /// a mipmapped or array texture with a writable binding, use [`Self::Texture`] so the graph
+    /// can check the subresources before recording.
     TextureView {
         binding: u32,
         view: &'a wgpu::TextureView,
         storage: bool,
+    },
+    /// Creates a view with a known subresource range for dispatch hazard validation.
+    /// The caller owns the texture and any external lease. Access comes from the shader.
+    Texture {
+        binding: u32,
+        texture: &'a wgpu::Texture,
+        view: &'a wgpu::TextureViewDescriptor<'a>,
+    },
+    /// Samples a submitted, same-epoch render output. The graph owns the lease.
+    ImageOutput {
+        binding: u32,
+        image: &'a WgpuImageOutput,
     },
     Sampler {
         binding: u32,
@@ -430,7 +466,19 @@ impl<'a> ComputeBinding<'a> {
             Self::StorageBuffer { binding, .. }
             | Self::UniformBuffer { binding, .. }
             | Self::TextureView { binding, .. }
+            | Self::Texture { binding, .. }
+            | Self::ImageOutput { binding, .. }
             | Self::Sampler { binding, .. } => binding,
+        }
+    }
+
+    fn buffer(self) -> Option<(&'a ComputeBuffer, wgpu::BufferBindingType)> {
+        match self {
+            Self::StorageBuffer {
+                buffer, read_only, ..
+            } => Some((buffer, wgpu::BufferBindingType::Storage { read_only })),
+            Self::UniformBuffer { buffer, .. } => Some((buffer, wgpu::BufferBindingType::Uniform)),
+            _ => None,
         }
     }
 
@@ -438,51 +486,187 @@ impl<'a> ComputeBinding<'a> {
         self,
         gpu: &GpuContext,
         kind: BindingKind,
-    ) -> Result<wgpu::BindingResource<'a>, WgpuRenderError> {
-        match (self, kind) {
-            (
-                Self::StorageBuffer {
-                    buffer, read_only, ..
-                },
-                BindingKind::StorageBuffer {
-                    read_only: expected,
-                    min_size,
-                },
-            ) if read_only == expected => {
-                buffer_resource(gpu, buffer, wgpu::BufferUsages::STORAGE, min_size)
+        textures: &mut Vec<TextureAccess<'a>>,
+    ) -> Result<PassResource<'a>, WgpuRenderError> {
+        use wgpu::BindingResource as Resource;
+        if let BindingKind::Buffer { ty, min_size } = kind
+            && let Some((buffer, binding_type)) = self.buffer()
+            && ty == binding_type
+        {
+            let usage = if ty == wgpu::BufferBindingType::Uniform {
+                wgpu::BufferUsages::UNIFORM
+            } else {
+                wgpu::BufferUsages::STORAGE
+            };
+            check_epoch(gpu, buffer.epoch)?;
+            buffer.require_usage(usage)?;
+            if buffer.raw.size() < u64::from(min_size) {
+                return Err(invalid(format!(
+                    "compute binding requires at least {min_size} bytes"
+                )));
             }
-            (Self::UniformBuffer { buffer, .. }, BindingKind::UniformBuffer { min_size }) => {
-                buffer_resource(gpu, buffer, wgpu::BufferUsages::UNIFORM, min_size)
-            }
-            (
-                Self::TextureView { view, storage, .. },
-                BindingKind::TextureView { storage: expected },
-            ) if storage == expected => Ok(wgpu::BindingResource::TextureView(view)),
-            (Self::Sampler { sampler, .. }, BindingKind::Sampler) => {
-                Ok(wgpu::BindingResource::Sampler(sampler))
-            }
-            _ => Err(invalid(format!(
-                "compute binding {} does not match the shader's resource type or access",
-                self.index()
-            ))),
+            return Ok(PassResource::Borrowed(buffer.raw.as_entire_binding()));
         }
+        let resource = match (self, kind) {
+            (Self::TextureView { view, storage, .. }, BindingKind::Texture(expected))
+                if storage == expected.is_some() =>
+            {
+                Resource::TextureView(view)
+            }
+            (Self::Texture { texture, view, .. }, BindingKind::Texture(storage)) => {
+                TextureAccess {
+                    texture,
+                    opaque_view: None,
+                    range: Some(view_range(texture, view)?),
+                    aspect: view.aspect,
+                    writable: texture_writable(storage),
+                }
+                .register(textures)?;
+                return Ok(PassResource::CreatedView(texture.create_view(view)));
+            }
+            (Self::ImageOutput { image, .. }, BindingKind::Texture(None)) => {
+                image.texture_for_submission(gpu)?;
+                Resource::TextureView(image.0.target().view)
+            }
+            (Self::Sampler { sampler, .. }, BindingKind::Sampler) => Resource::Sampler(sampler),
+            _ => {
+                return Err(invalid(format!(
+                    "compute binding {} does not match the shader's resource type or access",
+                    self.index()
+                )));
+            }
+        };
+        if let (Resource::TextureView(view), BindingKind::Texture(storage)) = (&resource, kind) {
+            let view = *view;
+            let texture = view.texture();
+            // A pooled image output views the sole mip, layer, and color aspect.
+            let format = texture.format();
+            let single_subresource = texture.mip_level_count() == 1
+                && array_layers(texture) == 1
+                && !format.is_combined_depth_stencil_format()
+                && !format.is_multi_planar_format();
+            TextureAccess {
+                texture,
+                opaque_view: Some(view),
+                range: single_subresource.then_some((0..1, 0..1)),
+                aspect: wgpu::TextureAspect::All,
+                writable: texture_writable(storage),
+            }
+            .register(textures)?;
+        }
+        Ok(PassResource::Borrowed(resource))
     }
 }
 
-fn buffer_resource<'a>(
-    gpu: &GpuContext,
-    buffer: &'a ComputeBuffer,
-    usage: wgpu::BufferUsages,
-    min_size: u32,
-) -> Result<wgpu::BindingResource<'a>, WgpuRenderError> {
-    check_epoch(gpu, buffer.epoch)?;
-    buffer.require_usage(usage)?;
-    if buffer.raw.size() < u64::from(min_size) {
-        return Err(invalid(format!(
-            "compute binding requires at least {min_size} bytes"
-        )));
+enum PassResource<'a> {
+    Borrowed(wgpu::BindingResource<'a>),
+    CreatedView(wgpu::TextureView),
+}
+
+fn texture_writable(storage: Option<StorageAccess>) -> bool {
+    storage.is_some_and(|access| access.intersects(StorageAccess::STORE | StorageAccess::ATOMIC))
+}
+
+struct TextureAccess<'a> {
+    texture: &'a wgpu::Texture,
+    opaque_view: Option<&'a wgpu::TextureView>,
+    range: Option<(Range<u32>, Range<u32>)>,
+    aspect: wgpu::TextureAspect,
+    writable: bool,
+}
+
+impl<'a> TextureAccess<'a> {
+    fn register(self, textures: &mut Vec<Self>) -> Result<(), WgpuRenderError> {
+        for prior in textures.iter() {
+            self.validate_pair(prior)?;
+        }
+        textures.push(self);
+        Ok(())
     }
-    Ok(buffer.raw.as_entire_binding())
+
+    fn validate_pair(&self, other: &Self) -> Result<(), WgpuRenderError> {
+        use wgpu::TextureAspect::All;
+        if self.texture != other.texture
+            || !(self.writable || other.writable)
+            || self.aspect != other.aspect && self.aspect != All && other.aspect != All
+        {
+            return Ok(());
+        }
+        let overlaps = match (&self.range, &other.range) {
+            (Some((mips, layers)), Some((other_mips, other_layers))) => {
+                mips.start < other_mips.end
+                    && other_mips.start < mips.end
+                    && layers.start < other_layers.end
+                    && other_layers.start < layers.end
+            }
+            _ if self.opaque_view.is_some() && self.opaque_view == other.opaque_view => true,
+            // WGPU does not expose the ranges of opaque views.
+            _ => {
+                return Err(invalid(
+                    "compute bindings sharing a writable texture require explicit view descriptors",
+                ));
+            }
+        };
+        if !overlaps {
+            return Ok(());
+        }
+        Err(invalid(
+            "compute pass aliases a writable texture subresource",
+        ))
+    }
+}
+
+fn array_layers(texture: &wgpu::Texture) -> u32 {
+    match texture.dimension() {
+        wgpu::TextureDimension::D2 => texture.depth_or_array_layers(),
+        _ => 1,
+    }
+}
+
+fn view_range(
+    texture: &wgpu::Texture,
+    view: &wgpu::TextureViewDescriptor<'_>,
+) -> Result<(Range<u32>, Range<u32>), WgpuRenderError> {
+    use wgpu::TextureViewDimension as View;
+
+    if texture
+        .format()
+        .aspect_specific_format(view.aspect)
+        .is_none()
+    {
+        return Err(invalid(
+            "compute texture view aspect is invalid for its format",
+        ));
+    }
+    let layers = array_layers(texture);
+    let default_layers = match view.dimension {
+        Some(View::Cube) => 6,
+        Some(View::D2Array | View::CubeArray) | None => {
+            layers.saturating_sub(view.base_array_layer)
+        }
+        _ => 1,
+    };
+    let mips = subresources(
+        view.base_mip_level,
+        view.mip_level_count,
+        texture.mip_level_count(),
+    )?;
+    let layers = subresources(
+        view.base_array_layer,
+        Some(view.array_layer_count.unwrap_or(default_layers)),
+        layers,
+    )?;
+    Ok((mips, layers))
+}
+
+fn subresources(base: u32, count: Option<u32>, total: u32) -> Result<Range<u32>, WgpuRenderError> {
+    let end = count.map_or(Some(total), |count| base.checked_add(count));
+    match end {
+        Some(end) if base < end && end <= total => Ok(base..end),
+        _ => Err(invalid(
+            "compute texture view subresource range is out of bounds",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -505,11 +689,91 @@ impl ComputePassSpec<'_> {
         workgroups: [u32; 3],
         limits: &wgpu::Limits,
     ) -> Result<(), WgpuRenderError> {
-        let max = limits.max_compute_workgroups_per_dimension;
+        let max = core_limits(limits).max_compute_workgroups_per_dimension;
         if workgroups.into_iter().any(|size| size == 0 || size > max) {
             return Err(invalid(format!(
                 "compute dispatch {workgroups:?} requires dimensions in 1..={max}"
             )));
+        }
+        Ok(())
+    }
+
+    fn create_groups(
+        &self,
+        gpu: &GpuContext,
+        dispatch: &mut Dispatch,
+    ) -> Result<(), WgpuRenderError> {
+        if self.bind_groups.len() != self.pipeline.groups.len() {
+            return Err(invalid("missing or extra compute bind groups"));
+        }
+        let mut buffers = Vec::new();
+        let mut textures = Vec::new();
+        for group in self.bind_groups {
+            if dispatch
+                .groups
+                .iter()
+                .any(|(index, _)| *index == group.group)
+            {
+                return Err(invalid(format!(
+                    "duplicate compute bind group {}",
+                    group.group
+                )));
+            }
+            let reflected =
+                self.pipeline.groups.get(&group.group).ok_or_else(|| {
+                    invalid(format!("unexpected compute bind group {}", group.group))
+                })?;
+            let mut entries = BTreeMap::new();
+            for &binding in group.bindings {
+                let index = binding.index();
+                let Entry::Vacant(entry) = entries.entry(index) else {
+                    return Err(invalid(format!(
+                        "duplicate compute binding {}:{index}",
+                        group.group
+                    )));
+                };
+                let kind = *reflected.bindings.get(&index).ok_or_else(|| {
+                    invalid(format!(
+                        "unexpected compute binding {}:{index}",
+                        group.group
+                    ))
+                })?;
+                entry.insert(binding.resource(gpu, kind, &mut textures)?);
+                if let Some((buffer, ty)) = binding.buffer() {
+                    let writable = ty == (wgpu::BufferBindingType::Storage { read_only: false });
+                    if buffers
+                        .iter()
+                        .any(|&(other, prior)| other == &buffer.raw && (prior || writable))
+                    {
+                        return Err(invalid("compute pass aliases a writable buffer"));
+                    }
+                    buffers.push((&buffer.raw, writable));
+                } else if let ComputeBinding::ImageOutput { image, .. } = binding {
+                    dispatch.images.push(image.clone());
+                }
+            }
+            if entries.len() != reflected.bindings.len() {
+                return Err(invalid(format!(
+                    "missing bindings for compute group {}",
+                    group.group
+                )));
+            }
+            let bindings: Vec<_> = entries
+                .iter()
+                .map(|(&binding, resource)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: match resource {
+                        PassResource::Borrowed(resource) => resource.clone(),
+                        PassResource::CreatedView(view) => wgpu::BindingResource::TextureView(view),
+                    },
+                })
+                .collect();
+            let binding = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(self.label),
+                layout: &reflected.layout,
+                entries: &bindings,
+            });
+            dispatch.groups.push((group.group, binding));
         }
         Ok(())
     }
@@ -520,6 +784,7 @@ struct Dispatch {
     pipeline: wgpu::ComputePipeline,
     groups: Vec<(u32, wgpu::BindGroup)>,
     workgroups: [u32; 3],
+    images: Vec<WgpuImageOutput>,
 }
 
 /// Reusable sequence of dispatches. Pass boundaries let WGPU transition resources between steps.
@@ -552,118 +817,47 @@ impl GpuComputeGraph {
         self.check_epoch(gpu)?;
         check_epoch(gpu, spec.pipeline.epoch)?;
         ComputePassSpec::validate_dispatch(spec.workgroups, &gpu.device().limits())?;
-        let mut groups = BTreeMap::new();
-        let mut buffers = BTreeMap::new();
-        for group in spec.bind_groups {
-            let reflected =
-                spec.pipeline.groups.get(&group.group).ok_or_else(|| {
-                    invalid(format!("unexpected compute bind group {}", group.group))
-                })?;
-            let mut entries = BTreeMap::new();
-            for &binding in group.bindings {
-                let index = binding.index();
-                let kind = *reflected.bindings.get(&index).ok_or_else(|| {
-                    invalid(format!(
-                        "unexpected compute binding {}:{index}",
-                        group.group
-                    ))
-                })?;
-                let resource = binding.resource(gpu, kind)?;
-                let buffer_access = match binding {
-                    ComputeBinding::StorageBuffer {
-                        buffer, read_only, ..
-                    } => Some((buffer.id, !read_only)),
-                    ComputeBinding::UniformBuffer { buffer, .. } => Some((buffer.id, false)),
-                    _ => None,
-                };
-                if let Some((buffer_id, writable)) = buffer_access
-                    && buffers
-                        .insert(buffer_id, writable)
-                        .is_some_and(|prior| prior || writable)
-                {
-                    return Err(invalid("compute pass aliases a writable buffer"));
-                }
-                if entries
-                    .insert(
-                        index,
-                        wgpu::BindGroupEntry {
-                            binding: index,
-                            resource,
-                        },
-                    )
-                    .is_some()
-                {
-                    return Err(invalid(format!(
-                        "duplicate compute binding {}:{index}",
-                        group.group
-                    )));
-                }
-            }
-            if entries.len() != reflected.bindings.len() {
-                return Err(invalid(format!(
-                    "missing bindings for compute group {}",
-                    group.group
-                )));
-            }
-            if groups
-                .insert(
-                    group.group,
-                    (&reflected.layout, entries.into_values().collect::<Vec<_>>()),
-                )
-                .is_some()
-            {
-                return Err(invalid(format!(
-                    "duplicate compute bind group {}",
-                    group.group
-                )));
-            }
-        }
-        if groups.len() != spec.pipeline.groups.len() {
-            return Err(invalid("missing compute bind groups"));
-        }
-        let groups = validated_creation(gpu, || {
-            groups
-                .into_iter()
-                .map(|(index, (layout, entries))| {
-                    (
-                        index,
-                        gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some(spec.label),
-                            layout,
-                            entries: &entries,
-                        }),
-                    )
-                })
-                .collect()
-        })
-        .await?;
-        self.passes.push(Arc::new(Dispatch {
+        let mut dispatch = Dispatch {
             label: spec.label.into(),
             pipeline: spec.pipeline.pipeline.clone(),
-            groups,
+            groups: Vec::with_capacity(spec.bind_groups.len()),
             workgroups: spec.workgroups,
-        }));
+            images: Vec::new(),
+        };
+        validated_creation(gpu, || spec.create_groups(gpu, &mut dispatch)).await??;
+        self.passes.push(Arc::new(dispatch));
         self.epoch = Some(gpu.epoch());
         Ok(())
     }
 
-    /// Records into an encoder from this context's device. WGPU retains the encoded resources.
+    /// Records a graph of caller-owned resources into an encoder from this context's device.
+    /// Graphs with [`ComputeBinding::ImageOutput`] must use [`Self::submit`] so their leases stay
+    /// alive through verified completion.
     pub fn record_into(
         &self,
         gpu: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<(), WgpuRenderError> {
         self.check_epoch(gpu)?;
+        let has_image_bindings = self.passes.iter().any(|pass| !pass.images.is_empty());
+        if has_image_bindings {
+            return Err(invalid(
+                "compute graphs with image output leases must use submit",
+            ));
+        }
         self.encode(encoder);
         Ok(())
     }
 
-    /// Retains the pipeline and all bind groups through verified queue completion.
+    /// Retains the pipeline, bind groups, and image output leases through verified completion.
     /// Poll the context to service completion callbacks and retire the retained handles.
     pub fn submit(&self, gpu: &GpuContext) -> Result<GpuSubmission, WgpuRenderError> {
         let owner = gpu.owner()?;
         gpu.collect(&owner)?;
         self.check_epoch(gpu)?;
+        for image in self.passes.iter().flat_map(|dispatch| &dispatch.images) {
+            image.texture_for_submission(gpu)?;
+        }
         let mut encoder = gpu.device().create_command_encoder(&Default::default());
         self.encode(&mut encoder);
         gpu.submit_owned(
@@ -702,47 +896,117 @@ pub fn readback_compute_buffer(
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, WgpuRenderError> {
     let start = std::time::Instant::now();
+    pollster::block_on(readback(gpu, buffer, |submission| {
+        super::poll_gpu(
+            gpu,
+            Some(submission),
+            timeout.saturating_sub(start.elapsed()),
+        )
+    }))
+}
+
+/// Copies and maps a buffer with `COPY_SRC`. The browser drives the completion callback.
+/// On native, drive [`GpuContext::poll`] on the owner thread between polls of this future.
+pub async fn readback_compute_buffer_async(
+    gpu: &GpuContext,
+    buffer: &ComputeBuffer,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    readback(gpu, buffer, |_| Ok(())).await
+}
+
+async fn readback(
+    gpu: &GpuContext,
+    buffer: &ComputeBuffer,
+    drive: impl FnOnce(wgpu::SubmissionIndex) -> Result<(), WgpuRenderError>,
+) -> Result<Vec<u8>, WgpuRenderError> {
     check_epoch(gpu, buffer.epoch)?;
     buffer.require_usage(wgpu::BufferUsages::COPY_SRC)?;
-    let owner = gpu.owner()?;
-    gpu.collect(&owner)?;
-    let staging = gpu.create_map_buffer(&wgpu::BufferDescriptor {
-        label: Some("compute readback"),
-        size: buffer.raw.size(),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device().create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(&buffer.raw, 0, staging.buffer(), 0, buffer.raw.size());
-    let (ticket, submission) = gpu.submit_owned(
-        &owner,
-        [encoder.finish()],
-        vec![Box::new((buffer.clone(), staging.buffer().clone()))],
-    )?;
-    let map = gpu.map_buffer_owned(&owner, &ticket, &staging, wgpu::MapMode::Read)?;
-    let result = gpu.device().poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
-        timeout: Some(timeout.saturating_sub(start.elapsed())),
-    });
-    gpu.collect(&owner)?;
-    result.map_err(|error| WgpuRenderError::Device(error.to_string()))?;
-    if map.status(gpu.epoch()) != super::GpuWorkStatus::Complete {
-        return Err(WgpuRenderError::Device(
-            "compute readback map did not complete".into(),
-        ));
+    let staging = validated_creation(gpu, || {
+        gpu.create_map_buffer(&wgpu::BufferDescriptor {
+            label: Some("compute readback"),
+            size: buffer.raw.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    })
+    .await?;
+    let completion = Arc::new(Mutex::new(ReadbackCompletion::default()));
+    let (map, submission) = {
+        let owner = gpu.owner()?;
+        gpu.collect(&owner)?;
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&buffer.raw, 0, staging.buffer(), 0, buffer.raw.size());
+        let (ticket, submission) = gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?;
+        let map = gpu.map_buffer_owned(&owner, &ticket, &staging, wgpu::MapMode::Read)?;
+        // The map and managed proof callbacks are delivered before this notification.
+        let wake = Arc::downgrade(&completion);
+        gpu.queue().on_submitted_work_done(move || {
+            if let Some(completion) = wake.upgrade() {
+                let waker = {
+                    let mut completion = completion
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    completion.done = true;
+                    completion.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        });
+        (map, submission)
+    };
+    drive(submission)?;
+    poll_fn(|context| {
+        gpu.callbacks().check_live()?;
+        let mut completion = completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if completion.done {
+            Poll::Ready(Ok::<(), WgpuRenderError>(()))
+        } else {
+            completion.waker = Some(context.waker().clone());
+            Poll::Pending
+        }
+    })
+    .await?;
+    gpu.collect(&gpu.owner()?)?;
+    readback_bytes(gpu, staging.buffer(), map)
+}
+
+#[derive(Default)]
+struct ReadbackCompletion {
+    done: bool,
+    waker: Option<Waker>,
+}
+
+fn readback_bytes(
+    gpu: &GpuContext,
+    buffer: &wgpu::Buffer,
+    map: GpuMap,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    match map.status(gpu.epoch()) {
+        GpuWorkStatus::Complete => (),
+        GpuWorkStatus::Cancelled => return Err(WgpuRenderError::StaleSubmission),
+        GpuWorkStatus::Pending | GpuWorkStatus::Failed => {
+            return Err(WgpuRenderError::Device(
+                "compute readback map did not complete".into(),
+            ));
+        }
     }
-    let mapped = staging
-        .buffer()
-        .get_mapped_range(..)
-        .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
-    let mut bytes = Vec::new();
+    let bytes = (|| {
+        let mapped = buffer
+            .get_mapped_range(..)
+            .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(mapped.len())
+            .map_err(|_| WgpuRenderError::Capacity("compute readback bytes"))?;
+        bytes.extend_from_slice(&mapped);
+        Ok(bytes)
+    })();
+    buffer.unmap();
     bytes
-        .try_reserve_exact(mapped.len())
-        .map_err(|_| WgpuRenderError::Capacity("compute readback bytes"))?;
-    bytes.extend_from_slice(&mapped);
-    drop(mapped);
-    staging.buffer().unmap();
-    Ok(bytes)
 }
 
 async fn validated_creation<T>(
@@ -752,18 +1016,11 @@ async fn validated_creation<T>(
     let (value, errors) = {
         let owner = gpu.owner()?;
         gpu.collect(&owner)?;
-        let device = gpu.device();
-        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let value = create();
-        (value, [validation.pop(), internal.pop(), oom.pop()])
+        capture_gpu_errors(gpu.device(), create)
     };
     for error in errors {
-        match error.await {
-            Some(wgpu::Error::Validation { description, .. }) => return Err(invalid(description)),
-            Some(error) => return Err(WgpuRenderError::Device(error.to_string())),
-            None => {}
+        if let Some(error) = error.await {
+            return Err(scoped_gpu_error(error));
         }
     }
     gpu.callbacks().check_live()?;

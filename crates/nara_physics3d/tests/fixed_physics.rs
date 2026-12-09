@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use bevy_ecs::prelude::{IntoScheduleConfigs, MessageReader, ResMut, Resource};
-use nara_app::{App, CoreStage, FixedTime};
+use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
@@ -247,6 +247,56 @@ fn dynamic_pose_uses_the_fixed_delta_and_solver_authority() {
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(ball).unwrap().translation.y > 2.9);
     assert!(app.world().get::<Teleport3d>(ball).is_none());
+}
+
+#[test]
+fn teleports_advance_spatial_discontinuity_only_when_accepted() {
+    for kind in [
+        None,
+        Some(RigidBody3d::Static),
+        Some(RigidBody3d::Kinematic),
+        Some(RigidBody3d::KinematicVelocity),
+        Some(RigidBody3d::Dynamic),
+    ] {
+        let mut app = physics_app();
+        let mut body = app
+            .world_mut()
+            .unwrap()
+            .spawn((Collider3d::Sphere { radius: 0.0 }, Teleport3d));
+        if let Some(kind) = kind {
+            body.insert(kind);
+        }
+        let entity = body.id();
+        tick(&mut app, 1);
+        assert_eq!(
+            physics(&app).body_error(entity),
+            Some(PhysicsError::InvalidCollider)
+        );
+        assert!(app.world().get::<Teleport3d>(entity).is_some());
+        assert!(app.world().get::<SpatialDiscontinuity>(entity).is_none());
+
+        app.world_mut().unwrap().entity_mut(entity).insert(BALL);
+        tick(&mut app, 1);
+        let generation = |app: &App| {
+            app.world()
+                .get::<SpatialDiscontinuity>(entity)
+                .unwrap()
+                .generation()
+        };
+        assert_eq!(physics(&app).body_error(entity), None);
+        assert_eq!(generation(&app), 1);
+        assert!(app.world().get::<Teleport3d>(entity).is_none());
+        tick(&mut app, 2);
+        assert_eq!(generation(&app), 1);
+
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert((Transform3d::from_translation(Vec3::Y * 6.0), Teleport3d));
+        tick(&mut app, 2);
+        assert_eq!(generation(&app), 2);
+        assert!(app.world().get::<Teleport3d>(entity).is_none());
+    }
 }
 
 #[derive(Default, Resource)]

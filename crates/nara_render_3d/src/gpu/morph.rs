@@ -11,15 +11,32 @@ use super::mesh::MeshKey;
 pub(super) struct MorphFrame {
     meshes: HashMap<MeshKey, Option<MorphMesh>>,
     pub(super) words: Vec<u32>,
+    current_words: usize,
     pub(super) capacity_exceeded: bool,
 }
 
 impl MorphFrame {
     pub(super) fn clear(&mut self) {
         self.words.clear();
+        self.current_words = 0;
         self.capacity_exceeded = false;
         for data in self.meshes.values_mut().flatten() {
             data.frame_offset = None;
+        }
+    }
+
+    pub(super) fn reset_previous(&mut self) {
+        if self.words.len() == self.current_words {
+            return;
+        }
+        self.words.truncate(self.current_words);
+        for data in self.meshes.values_mut().flatten() {
+            if data
+                .frame_offset
+                .is_some_and(|offset| offset as usize >= self.current_words)
+            {
+                data.frame_offset = None;
+            }
         }
     }
 
@@ -62,6 +79,7 @@ impl MorphFrame {
             self.capacity_exceeded = true;
             return ([0; 4], None);
         };
+        self.current_words = self.words.len();
         (draw, bounds)
     }
 

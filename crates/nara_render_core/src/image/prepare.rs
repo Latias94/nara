@@ -187,4 +187,5 @@ pub fn image_content_hash(image: &ImageAsset) -> RenderResourceContentHash {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/image/prepare.rs"]
 mod tests;

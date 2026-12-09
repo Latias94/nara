@@ -56,7 +56,7 @@ pub use cache::{
 pub use compute::readback_compute_buffer;
 pub use compute::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
-    ComputePipelineSpec, ComputeShader, GpuComputeGraph,
+    ComputePipelineSpec, ComputeShader, GpuComputeGraph, readback_compute_buffer_async,
 };
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};

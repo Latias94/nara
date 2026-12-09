@@ -4,7 +4,7 @@
 //! next version. The compiler keeps versions in the same physical slot and orders the update
 //! after all readers of the previous version. The caller owns imported bindings and leases.
 
-use std::{collections::BTreeSet, fmt};
+use std::collections::BTreeSet;
 
 /// A registration name and diagnostic label. Multiple instances can share a label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -413,85 +413,38 @@ impl<D, N> CompiledRenderGraph<D, N> {
 }
 
 /// An invalid graph declaration or dependency.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GraphError {
+    #[error("duplicate render pass {:?}", .0.0)]
     DuplicatePass(PassId),
+    #[error("undeclared previous render resource version {0:?}")]
     InvalidPreviousVersion(ResourceId),
+    #[error("render resource version {0:?} has multiple successors")]
     BranchedVersion(ResourceId),
-    UndeclaredPass {
-        pass: PassId,
-        after: PassIndex,
-    },
-    UndeclaredResource {
-        pass: PassId,
-        resource: ResourceId,
-    },
-    MissingProducer {
-        pass: PassId,
-        resource: ResourceId,
-    },
+    #[error("render pass {:?} must run after undeclared pass {after:?}", .pass.0)]
+    UndeclaredPass { pass: PassId, after: PassIndex },
+    #[error("render pass {:?} uses undeclared resource {resource:?}", .pass.0)]
+    UndeclaredResource { pass: PassId, resource: ResourceId },
+    #[error("render pass {:?} reads resource version {resource:?} without a producer", .pass.0)]
+    MissingProducer { pass: PassId, resource: ResourceId },
+    #[error("render resource version {resource:?} has multiple producers {:?} and {:?}", .first.0, .second.0)]
     MultipleProducers {
         resource: ResourceId,
         first: PassId,
         second: PassId,
     },
     /// The path follows dependencies forward and repeats the starting pass at the end.
-    Cycle {
-        passes: Vec<PassId>,
-    },
+    #[error("render pass dependency cycle{}", cycle_suffix(.passes))]
+    Cycle { passes: Vec<PassId> },
 }
 
-impl fmt::Display for GraphError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicatePass(pass) => write!(f, "duplicate render pass {:?}", pass.0),
-            Self::InvalidPreviousVersion(resource) => {
-                write!(
-                    f,
-                    "undeclared previous render resource version {resource:?}"
-                )
-            }
-            Self::BranchedVersion(resource) => {
-                write!(
-                    f,
-                    "render resource version {resource:?} has multiple successors"
-                )
-            }
-            Self::UndeclaredPass { pass, after } => write!(
-                f,
-                "render pass {:?} must run after undeclared pass {after:?}",
-                pass.0
-            ),
-            Self::UndeclaredResource { pass, resource } => write!(
-                f,
-                "render pass {:?} uses undeclared resource {resource:?}",
-                pass.0
-            ),
-            Self::MissingProducer { pass, resource } => write!(
-                f,
-                "render pass {:?} reads resource version {resource:?} without a producer",
-                pass.0
-            ),
-            Self::MultipleProducers {
-                resource,
-                first,
-                second,
-            } => write!(
-                f,
-                "render resource version {resource:?} has multiple producers {:?} and {:?}",
-                first.0, second.0
-            ),
-            Self::Cycle { passes } => {
-                f.write_str("render pass dependency cycle")?;
-                let mut separator = " ";
-                for pass in passes {
-                    write!(f, "{separator}{:?}", pass.0)?;
-                    separator = " -> ";
-                }
-                Ok(())
-            }
-        }
+fn cycle_suffix(passes: &[PassId]) -> String {
+    let mut suffix = String::new();
+    let mut separator = " ";
+    for pass in passes {
+        use std::fmt::Write;
+        let _ = write!(suffix, "{separator}{:?}", pass.0);
+        separator = " -> ";
     }
+    suffix
 }
-
-impl std::error::Error for GraphError {}

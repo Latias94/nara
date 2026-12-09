@@ -144,7 +144,7 @@ struct SubmissionRecording<'a> {
 
 struct TargetReport {
     packet: RenderFramePacket,
-    image_output: bool,
+    image_output: Option<usize>,
     views: usize,
     world_instances: usize,
     draw_calls: usize,
@@ -269,9 +269,9 @@ impl Renderer {
         self.resources.textures.stats()
     }
 
-    /// Estimated backing memory available for reuse in the renderer's texture pool.
+    /// Estimated backing memory available for reuse in the transient and history pools.
     pub fn estimated_idle_texture_bytes(&self) -> u64 {
-        self.resources.textures.estimated_idle_bytes()
+        self.resources.texture_residency().0
     }
 
     /// Sets the shared pool's budget for retaining idle attachments.
@@ -310,11 +310,7 @@ impl Renderer {
             Ok(status)
         });
         match &result {
-            Err(
-                WgpuRenderError::Device(_)
-                | WgpuRenderError::DeviceLost
-                | WgpuRenderError::DeviceUnavailable,
-            ) => self.discard_caches(),
+            Err(error) if invalidates_gpu_caches(error) => self.discard_caches(),
             #[cfg(feature = "gpu-timestamps")]
             Ok(_) => {
                 if let Some(timing) = &mut self.timing {
@@ -337,6 +333,31 @@ impl Renderer {
         self.timing.as_ref()?.latest_passes()
     }
 
+    /// Returns the retained frame and optional graph timings after polling the renderer.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn gpu_timings_for_submission(
+        &self,
+        ticket: super::SubmissionTicket,
+    ) -> Option<(super::GpuFrameTiming, Option<&super::GpuPassTimings>)> {
+        self.timing.as_ref()?.for_submission(ticket)
+    }
+
+    /// Drains retained timing samples for export after polling the renderer.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn drain_gpu_timings(
+        &mut self,
+    ) -> impl Iterator<
+        Item = (
+            super::SubmissionTicket,
+            super::GpuFrameTiming,
+            Option<super::GpuPassTimings>,
+        ),
+    > + '_ {
+        self.timing
+            .iter_mut()
+            .flat_map(super::GpuTimestampProfiler::drain_completed)
+    }
+
     /// Converts the latest completed pass timings to this recorder's timeline. Enable render
     /// diagnostics when submitting frames to request per-pass timestamp queries.
     #[cfg(feature = "gpu-timestamps")]
@@ -348,8 +369,8 @@ impl Renderer {
             .map_or_else(Vec::new, |timings| timings.to_trace_spans(recorder))
     }
 
-    /// Adds this report's allocations and the current texture pool residency. A GPU timing is
-    /// available when its submission and frame match the report and snapshot.
+    /// Adds this report's allocations and the current transient and history pool residency.
+    /// Includes GPU time when the retained timing matches the report and snapshot.
     pub fn populate_gpu_budget(
         &self,
         snapshot: &mut nara_app::profiling::RuntimeBudgetSnapshot,
@@ -357,13 +378,12 @@ impl Renderer {
     ) {
         snapshot.gpu_created_buffers = report.work.created_buffer_calls;
         snapshot.gpu_created_textures = report.work.created_texture_calls;
-        let (idle_bytes, active) = self.resources.textures.residency();
+        let (idle_bytes, active) = self.resources.texture_residency();
         snapshot.gpu_idle_texture_bytes = idle_bytes;
         snapshot.gpu_active_textures = active as u64;
         snapshot.gpu_frame_ms = None;
         #[cfg(feature = "gpu-timestamps")]
-        if let Some(timing) = self.timing.as_ref()
-            && let Some(frame) = timing.latest_for_submission(report.ticket.ticket())
+        if let Some((frame, _)) = self.gpu_timings_for_submission(report.ticket.ticket())
             && frame.frame_index == snapshot.frame_index
         {
             snapshot.gpu_frame_ms = Some(frame.duration.as_secs_f64() * 1_000.0);
@@ -390,6 +410,20 @@ impl Renderer {
         let resources = (resources, self.timing);
         self.context.retire_on_worker(resources);
         passes
+    }
+
+    /// Withdraws the window's presentation and temporal histories on surface reconfiguration.
+    pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        self.resources
+            .retire_history(|target| target.window_id(None) == Some(window));
+        self.passes.on_surface_invalidated(world, window);
+    }
+
+    /// Withdraws window histories and presentation as the host detaches its surfaces.
+    pub fn on_surface_detached(&mut self, world: &mut World) {
+        self.resources
+            .retire_history(|target| target.window_id(None).is_some());
+        self.passes.on_surface_detached(world);
     }
 
     /// Draws into an acquired attachment with views prepared from `world`. The caller presents it
@@ -460,14 +494,14 @@ impl Renderer {
         let frames: Vec<_> = frame.packets().iter().collect();
         self.passes
             .begin_frame_extraction(&context, world, &frames, true);
-        Ok(self
-            .resolve_frame_image_order(world, frames.iter().copied())?
-            .map(|ordered| {
-                ordered
-                    .into_iter()
-                    .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
-                    .collect()
-            }))
+        let result = self.resolve_frame_image_order(world, frames.iter().copied());
+        self.passes.finish_frame_extraction(false);
+        Ok(result?.map(|ordered| {
+            ordered
+                .into_iter()
+                .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
+                .collect()
+        }))
     }
 
     fn render_window_batch(
@@ -753,7 +787,6 @@ impl Renderer {
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
         let submission_id = next_presentation_id()?;
-        let prepare_overlays = frame.is_some();
         let context = self.context.clone();
         let owner = context.owner()?;
         context.collect(&owner)?;
@@ -763,6 +796,35 @@ impl Renderer {
         );
         self.passes
             .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
+        let result = self.encode_submission(
+            world,
+            jobs,
+            (frame.is_some(), frames.is_empty()),
+            selected_images,
+            submission_id,
+            (&context, &owner),
+        );
+        let committed = result
+            .as_ref()
+            .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty());
+        self.passes.finish_frame_extraction(committed);
+        let output = result?;
+        for target in &output.report.targets {
+            let image = target.image_output.map(|index| &output.images[index].1);
+            self.passes.on_submitted(world, &target.packet, image);
+        }
+        Ok(output)
+    }
+
+    fn encode_submission(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
+        (prepare_overlays, commit_empty): (bool, bool),
+        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
+        submission_id: NonZeroU64,
+        (context, owner): (&GpuContext, &super::work::GpuBoundary<'_>),
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
         let order =
             self.resolve_frame_image_order(world, jobs.iter().map(|(input, _)| input.packet()))?;
         let ordered_inputs = order.map(|order| {
@@ -775,33 +837,23 @@ impl Renderer {
                 })
                 .collect::<Vec<_>>()
         });
-        let reordered_jobs;
-        let jobs = if let Some(inputs) = &ordered_inputs {
-            reordered_jobs = inputs
+        let reordered_jobs = ordered_inputs.as_ref().map(|inputs| {
+            inputs
                 .iter()
                 .map(|(index, input)| (input, jobs[*index].1))
-                .collect::<Vec<_>>();
-            &reordered_jobs[..]
-        } else {
-            jobs
-        };
-        let filtered_jobs;
+                .collect::<Vec<_>>()
+        });
+        let jobs = reordered_jobs.as_deref().unwrap_or(jobs);
         let mut needs_fresh_extraction = HashSet::new();
-        let jobs = if let Some(selected_images) = selected_images {
-            filtered_jobs = retry_jobs(world, jobs, selected_images, &mut needs_fresh_extraction);
-            &filtered_jobs
-        } else {
-            jobs
-        };
+        let filtered_jobs = selected_images
+            .map(|images| retry_jobs(world, jobs, images, &mut needs_fresh_extraction));
+        let jobs = filtered_jobs.as_deref().unwrap_or(jobs);
         for (input, target) in jobs {
             if target.is_none() {
                 self.validate_extent(input, input.packet.target().extent())?;
             }
         }
         let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
-        if outputs > TextureCache::MAX_ACTIVE {
-            return Err(WgpuRenderError::Capacity("render frame texture leases"));
-        }
         // Freeze the target graphs from CPU snapshots before starting the GPU frame.
         let plans = match self.plan_submission(world, jobs, outputs) {
             Ok(plans) => plans,
@@ -811,12 +863,7 @@ impl Renderer {
                     .check_signal(&mut self.error_cursor)
                     .err()
                     .unwrap_or(error);
-                if matches!(
-                    error,
-                    WgpuRenderError::Device(_)
-                        | WgpuRenderError::DeviceLost
-                        | WgpuRenderError::DeviceUnavailable
-                ) {
+                if invalidates_gpu_caches(&error) {
                     self.discard_caches();
                 }
                 return Err(error);
@@ -953,7 +1000,7 @@ impl Renderer {
                 targets.push(TargetReport {
                     views: frame.packet.views().len(),
                     packet: frame.packet,
-                    image_output: target.is_none(),
+                    image_output: target.is_none().then(|| images.len() - 1),
                     world_instances,
                     draw_calls,
                     passes: Arc::clone(&plan.frame.pass_ids),
@@ -961,32 +1008,28 @@ impl Renderer {
                 });
                 Ok(())
             });
-        let mut retired_submission = None;
-        let rendered = (|| {
-            let mut retire_writes = || {
-                if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
-                    retired_submission = context
-                        .submit_owned(&owner, [], Vec::new())
-                        .ok()
-                        .map(|(ticket, _)| ticket);
-                }
-            };
-            if let Err(error) = encoded {
-                drop(encoder);
-                drop(commands);
-                // Retire queued staging writes after dropping the failed encoder.
-                retire_writes();
-                self.context.check_signal(&mut self.error_cursor)?;
-                return Err(error);
-            }
+        let encoded = encoded.map(|()| {
             #[cfg(feature = "gpu-timestamps")]
             if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
                 profiler.resolve_recording(recording, &mut encoder);
             }
             commands.push(encoder.finish());
-            if let Err(error) = self.context.check_signal(&mut self.error_cursor) {
+        });
+        let mut retired_submission = None;
+        let rendered = (|| {
+            if let Err(error) = self
+                .context
+                .check_signal(&mut self.error_cursor)
+                .and(encoded)
+            {
                 drop(commands);
-                retire_writes();
+                // Retire queued staging writes after dropping the failed commands.
+                if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
+                    retired_submission = context
+                        .submit_owned(owner, [], Vec::new())
+                        .ok()
+                        .map(|(ticket, _)| ticket);
+                }
                 return Err(error);
             }
             let mut retained = Vec::new();
@@ -998,13 +1041,12 @@ impl Renderer {
             let submitted_at = timing
                 .as_ref()
                 .map(|_| nara_app::profiling::TraceInstant::now());
-            let (ticket, submission) = context.submit_owned(&owner, commands, retained)?;
-            let mut image_outputs = images.iter();
+            let (ticket, submission) = context.submit_owned(owner, commands, retained)?;
             for target in &targets {
-                if target.image_output
-                    && let Some((_, image)) = image_outputs.next()
-                {
-                    image.mark_produced(&ticket, target.packet.presentation_stamp());
+                if let Some(index) = target.image_output {
+                    images[index]
+                        .1
+                        .mark_produced(&ticket, target.packet.presentation_stamp());
                 }
             }
             #[cfg(feature = "gpu-timestamps")]
@@ -1014,8 +1056,8 @@ impl Renderer {
                 profiler.submit_recording(
                     recording,
                     (packet, submitted_at),
-                    &context,
-                    &owner,
+                    context,
+                    owner,
                     &ticket,
                 );
             }
@@ -1029,11 +1071,16 @@ impl Renderer {
                 needs_fresh_extraction,
             })
         })();
+        let report = rendered.as_ref().ok();
         self.resources.end_frame(
-            &context,
-            &owner,
-            rendered.as_ref().ok().map(|report| &report.ticket),
-            retired_submission.as_ref(),
+            context,
+            owner,
+            report
+                .filter(|report| commit_empty || !report.targets.is_empty())
+                .map(|report| &report.ticket),
+            report
+                .map(|report| &report.ticket)
+                .or(retired_submission.as_ref()),
         );
         if rendered.is_err() {
             self.passes.abort_frame();
@@ -1041,25 +1088,13 @@ impl Renderer {
                 output.0.discard();
             }
         }
-        if matches!(
-            rendered,
-            Err(WgpuRenderError::Device(_)
-                | WgpuRenderError::DeviceLost
-                | WgpuRenderError::DeviceUnavailable)
-        ) {
+        if rendered.as_ref().is_err_and(invalidates_gpu_caches) {
             self.discard_caches();
         }
-        let report = rendered?;
-        let mut image_outputs = images.iter().map(|(_, output)| output);
-        for target in &report.targets {
-            let output = if target.image_output {
-                image_outputs.next()
-            } else {
-                None
-            };
-            self.passes.on_submitted(world, &target.packet, output);
-        }
-        Ok(RenderFrameOutput { report, images })
+        Ok(RenderFrameOutput {
+            report: rendered?,
+            images,
+        })
     }
 
     fn resolve_frame_image_order<'a>(
@@ -1086,6 +1121,15 @@ impl Renderer {
             reads.into_iter().map(Ok),
         )?))
     }
+}
+
+fn invalidates_gpu_caches(error: &WgpuRenderError) -> bool {
+    matches!(
+        error,
+        WgpuRenderError::Device(_)
+            | WgpuRenderError::DeviceLost
+            | WgpuRenderError::DeviceUnavailable
+    )
 }
 
 type FrameImageOrder = Vec<(usize, Vec<RenderImagePacket>)>;

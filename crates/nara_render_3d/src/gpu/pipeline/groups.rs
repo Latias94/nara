@@ -19,7 +19,7 @@ use crate::{CameraShading3d, Material3d};
 use super::create_custom_layout;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, DrawLayer, DrawPass, MaterialLayoutTier,
-    MaterialPipelineKey, MeshPipeline, MotionShader, PassPipeline, PipelineKey, Pipelines,
+    MaterialPipelineKey, MeshPipeline, MotionShaders, PassPipeline, PipelineKey, Pipelines,
     PreparedPipeline, WgpuRenderError,
     promotion::{Promotion, ValidationState, resource_readiness},
 };
@@ -435,6 +435,19 @@ impl Pipelines {
         Some(&self.material_selection.get(&entity)?.resources)
     }
 
+    pub(in crate::gpu) fn motion_material(
+        &self,
+        entity: Entity,
+    ) -> Option<([u8; 32], Arc<PreparedResourceKey>)> {
+        let selected = self.material_selection.get(&entity)?;
+        selected.material.shader().hooks().vertex_displace.then(|| {
+            (
+                selected.material.digest(),
+                Arc::clone(selected.resources.key()),
+            )
+        })
+    }
+
     pub(in crate::gpu) fn frame_material(
         &self,
         entity: Entity,
@@ -721,10 +734,7 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let motion = missing
-            .iter()
-            .any(|pass| matches!(pass, PassPipeline::Motion(..)))
-            .then(|| MotionShader::new(&self.device, shader.map(CompiledMaterial3d::source)));
+        let motion_source = shader.map(CompiledMaterial3d::source);
         let (shader, layout) = if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
             (create_shader(&self.device, shader), layout)
@@ -734,10 +744,9 @@ impl Pipelines {
                 None,
             )
         };
+        let mut motion_shaders = MotionShaders::default();
         for pass in missing {
-            let motion = motion
-                .as_ref()
-                .filter(|_| matches!(pass, PassPipeline::Motion(..)));
+            let motion = motion_shaders.for_pass(&self.device, pass, motion_source);
             let pipeline =
                 self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), motion);
             group.passes.insert(pass, (pipeline, layout.clone()));
@@ -764,13 +773,11 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
-                let motion = needs_motion
-                    .then(|| MotionShader::new(&compiler.device, Some(shader.source())));
+                let mut motion_shaders = MotionShaders::default();
+                let source = shader.source();
                 let shader = create_shader(&compiler.device, &shader);
                 for pass in missing {
-                    let motion = motion
-                        .as_ref()
-                        .filter(|_| matches!(pass, PassPipeline::Motion(..)));
+                    let motion = motion_shaders.for_pass(&compiler.device, pass, Some(source));
                     let pipeline = compiler.create(pass, &shader, layout.as_ref(), motion);
                     group.passes.insert(pass, (pipeline, layout.clone()));
                 }

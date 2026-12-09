@@ -191,6 +191,7 @@ pub(super) struct GpuDriven {
     limits: Option<CullLimits>,
     pub(super) requested: GpuDrivenMode,
     views: HashMap<ViewKey, CullView>,
+    retired: Vec<ViewKey>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
     scratch: CullScratch,
     pub(super) pool: MeshPool,
@@ -222,13 +223,26 @@ impl GpuDriven {
             .filter(|_| self.requested != GpuDrivenMode::CpuDirect)
     }
 
-    pub(super) fn retain_views(&mut self, frames: &[&RenderFramePacket]) {
-        self.views.retain(|&(target, id), _| {
-            frames.iter().any(|frame| {
-                frame.target().logical_id() == target
-                    && frame.views().iter().any(|view| view.id == id)
-            })
-        });
+    pub(super) fn stage_retirements(&mut self, frames: &[&RenderFramePacket], complete: bool) {
+        self.retired.clear();
+        if complete {
+            self.retired
+                .extend(self.views.keys().copied().filter(|&(target, id)| {
+                    !frames.iter().any(|frame| {
+                        frame.target().logical_id() == target
+                            && frame.views().iter().any(|view| view.id == id)
+                    })
+                }));
+        }
+    }
+
+    pub(super) fn finish_retirements(&mut self, submitted: bool) {
+        if submitted {
+            for key in &self.retired {
+                self.views.remove(key);
+            }
+        }
+        self.retired.clear();
     }
 
     pub(super) fn retire_target(

@@ -83,10 +83,13 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
             prev_world_to_clip: Mat4::IDENTITY,
             prev_relative_world_to_clip: Mat4::IDENTITY,
             prev_origin: Vec3::X,
+            prev_forward: Vec3::NEG_Z,
             time_seconds: 0.0,
             delta_seconds: 0.0,
             frame_index: 0,
             history_reset: true,
+            target: RenderTarget::Image(image),
+            submission_sequence: 1,
         },
     };
     let other = View3dMetadata {

@@ -91,4 +91,5 @@ fn encode(identity: blake3::Hash, payload: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/gpu/pipeline_cache/file.rs"]
 mod tests;

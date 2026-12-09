@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use super::post_process::CanvasViewport;
+use super::post_process::{
+    CanvasViewport,
+    pipeline::{bind_group, binding, create_fullscreen_pipeline},
+};
 
 use crate::{WorldCanvasFrame, shader::builtin::CANVAS};
 
@@ -21,40 +24,24 @@ impl CanvasPipelines {
             .entry(context.target.format)
             .or_insert_with(|| create_pipeline(context.device, context.target.format));
         let viewport = canvas.map(CanvasViewport::new);
-        let rect = viewport.map_or(
-            [
-                0.0,
-                0.0,
-                context.target.extent.width as f32,
-                context.target.extent.height as f32,
-            ],
-            CanvasViewport::edges,
-        );
+        let rect = CanvasViewport::target_edges(viewport, context.target.extent);
         let uniform = context.upload_buffer(
             "nara_canvas_rect",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rect),
         )?;
-        let binding = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_canvas_source"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniform,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(16),
-                        }),
-                    },
-                ],
-            });
+        use wgpu::BindingResource::{Buffer, TextureView};
+        let rect = Buffer(wgpu::BufferBinding {
+            buffer: &uniform,
+            offset: 0,
+            size: wgpu::BufferSize::new(16),
+        });
+        let binding = bind_group(
+            context.device,
+            "nara_canvas_source",
+            &pipeline.get_bind_group_layout(0),
+            &[binding(0, TextureView(source)), binding(1, rect)],
+        );
 
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
             premultiplied_clear_color(canvas.bar_color())
@@ -77,29 +64,12 @@ fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::
         label: Some("nara_canvas_shader"),
         source: wgpu::ShaderSource::Wgsl(CANVAS.into()),
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nara_canvas_pipeline"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    create_fullscreen_pipeline(
+        device,
+        "nara_canvas_pipeline",
+        None,
+        (&shader, "vs_main"),
+        (&shader, "fs_main"),
+        format.into(),
+    )
 }
