@@ -188,9 +188,10 @@ pub mod prelude {
     #[cfg(feature = "audio")]
     pub use nara_audio::{
         AttenuationModel, AudioAttenuation, AudioBusId, AudioClip, AudioClipBank, AudioClipSource,
-        AudioClockMode, AudioCone3d, AudioFinished, AudioListener, AudioListener3d, AudioMixAsset,
-        AudioMixer, AudioOcclusion, AudioPlayback, AudioPlayer, AudioSendId, AudioStream,
-        AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings, BusDucking, BusEffectConfig,
+        AudioClockMode, AudioCone3d, AudioDopplerSettings, AudioFinished, AudioListener,
+        AudioListener3d, AudioMixAsset, AudioMixer, AudioOcclusion, AudioPlayback, AudioPlayer,
+        AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamPlayback, AudioStreamPlayer,
+        AudioStreamSettings, AudioVelocity3d, BusDucking, BusEffectConfig,
         LookaheadLimiterSettings, OneShotOptions, ReverbSendConfig, SpatialAudio, SpatialAudio3d,
         StreamPlayback, builtin_audio_schemas,
     };

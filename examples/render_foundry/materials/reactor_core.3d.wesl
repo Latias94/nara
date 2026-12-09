@@ -9,7 +9,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
     let phase = atan2(-axis.y, axis.x);
     let pulse = 0.026 * sin(phase) + 0.056 * sin(10.0 * p.y + 3.0 * p.x - phase)
         + 0.028 * sin(7.0 * p.z - 5.0 * p.x + 2.0 * phase);
-    return VertexDisplaceOutput(input.world_position + input.world_normal * pulse,
+    return VertexDisplaceOutput(input.world_normal * pulse,
         input.world_normal, input.world_tangent);
 }
 

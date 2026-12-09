@@ -394,11 +394,9 @@ fn screen_reflection(world: vec3f, ray: vec3f, up: vec3f, n: vec3f) -> vec4f {
 }
 
 fn water_diffuse(n: vec3f, sun: vec3f, caster: vec3f) -> vec3f {
-    // Cosine-weight the upper hemisphere. An upward normal sees two thirds zenith
-    // in the linear horizon-to-zenith gradient. A downward normal sees no sky.
-    let sky_view = 0.5 + 0.5 * clamp(n.y, -1.0, 1.0);
-    let sky = mix(surface.view.sky_horizon.rgb, surface.view.sky_zenith.rgb,
-        0.18 + 0.49 * sky_view) * sky_view;
+    // Match terrain indirect sky scaling so shallow water and foam stay physically
+    // consistent with adjacent beaches under sky-dominated dusk and night lighting.
+    let sky = sky_radiance(surface.view, n) * 0.35;
     let direct = sun * max(dot(n, surface.view.sun_direction.xyz), 0.0)
         + caster * max(dot(n, surface.view.caster_direction.xyz), 0.0);
     return surface.view.ambient.rgb + sky + direct / PI;
@@ -575,11 +573,16 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let highlight = direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, sun)
         * sunlight
         + direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, surface.view.caster_direction.xyz) * caster_light;
-    let backlight = pow(clamp(dot(v, -sun + n * 0.45), 0.0, 1.0), 4.0);
     let crest = smoothstep(0.02, 0.48, input.crest_height);
-    let elevation = smoothstep(0.0, 0.26, dot(sun, up));
-    let transmission = backlight * crest * elevation * max(facing, 0.0);
-    let subsurface = surface.subsurface.rgb * surface.view.sun_radiance.rgb * (transmission * cloud);
+    let sun_subsurface = pow(clamp(dot(v, -sun + n * 0.45), 0.0, 1.0), 4.0)
+        * smoothstep(0.0, 0.26, dot(sun, up))
+        * sunlight;
+    let caster_dir = surface.view.caster_direction.xyz;
+    let caster_subsurface = pow(clamp(dot(v, -caster_dir + n * 0.45), 0.0, 1.0), 4.0)
+        * smoothstep(0.0, 0.26, dot(caster_dir, up))
+        * caster_light;
+    let subsurface = surface.subsurface.rgb * ((sun_subsurface + caster_subsurface) / PI)
+        * (crest * max(facing, 0.0));
     var color = mix(transmitted, reflection, reflectance) + highlight + local.specular + subsurface;
     let column_width = fwidth(column);
     if surface.foam.w > 0.0 && behind_water && facing > 0.0 {

@@ -1865,14 +1865,21 @@ mod gpu {
 
         let control = Material3d::from_wgsl_with_options(
             "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-                return VertexDisplaceOutput(input.world_position, input.world_normal, input.world_tangent);
-            }", ProceduralTree3d::wind_sway_shader().unwrap().compiled().options(),
-        ).unwrap();
-        for (pair, custom) in trees.into_iter().zip(data) {
+                return VertexDisplaceOutput(vec3f(0.0), input.world_normal, input.world_tangent);
+            }",
+            ProceduralTree3d::wind_sway_shader()
+                .unwrap()
+                .compiled()
+                .options(),
+        )
+        .unwrap();
+        for ((pair, custom), x) in trees.into_iter().zip(data).zip([-4.2_f32, 4.2]) {
+            let origin_xz = Vec2::new(x, -2.0);
             for (entity, mesh) in pair.into_iter().zip([&tree.bark[0], &tree.canopy[0]]) {
-                world
-                    .entity_mut(entity)
-                    .insert((baked_sway(mesh, custom, wind, time), control.clone()));
+                world.entity_mut(entity).insert((
+                    baked_sway(mesh, custom, origin_xz, wind, time),
+                    control.clone(),
+                ));
             }
         }
         let (baked, _) = capture.draw(&world, &[image], &[view]);
@@ -1918,19 +1925,40 @@ mod gpu {
         );
     }
 
+    fn sample_wind_field(wind: WorldWind3d, world_xz: Vec2, time: f32) -> [f32; 4] {
+        use nara_render_data::wind3d::{SIZE, texel};
+
+        let wind = wind.sanitized();
+        let uv = (world_xz.as_dvec2()
+            - wind.direction.as_dvec2() * (f64::from(wind.speed) * f64::from(time)))
+            / f64::from(wind.noise_scale);
+        let wrap = |v: f64| v.rem_euclid(1.0) as f32;
+        let position = Vec2::new(wrap(uv.x), wrap(uv.y)) * SIZE as f32 - 0.5;
+        let base = position.floor();
+        let weight = position - base;
+        let corner = |x, y| texel(base.x as i32 + x, base.y as i32 + y);
+        let samples = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+        std::array::from_fn(|channel| {
+            let [a, b, c, d] = samples.map(|pixel| f32::from(pixel[channel]));
+            let top = a + (b - a) * weight.x;
+            let bottom = c + (d - c) * weight.x;
+            (top + (bottom - top) * weight.y) * (2.0 / 255.0) - 1.0
+        })
+    }
+
     fn baked_sway(
         mesh: &MeshAsset,
         instance: MaterialInstanceData3d,
+        origin_xz: Vec2,
         wind: WorldWind3d,
         time: f32,
     ) -> Mesh3d {
-        let [phase, sway, flutter, height] = instance.0.to_array();
-        let direction = Vec3::new(wind.direction.x, 0.0, wind.direction.y);
-        let lateral = Vec3::new(-wind.direction.y * 0.96, 0.28, wind.direction.x * 0.96);
-        let sway = sway
-            * (0.25
-                + (0.5 + 0.25 * wind.gust_strength)
-                    * (std::f32::consts::TAU * wind.gust_frequency * time + phase).sin());
+        let [phase, sway_scale, flutter_scale, height] = instance.0.to_array();
+        let height = height.max(0.5);
+        let response = (wind.speed * 0.25).min(1.0);
+        let base_phase =
+            (phase.clamp(-1.0e6, 1.0e6) * 0.159_154_94).rem_euclid(1.0) * std::f32::consts::TAU;
+        let cycles = (time * wind.gust_frequency).rem_euclid(1.0);
         let attrs = mesh.attributes();
         let mut displaced = Vec::new();
         let mut normals = Vec::new();
@@ -1938,12 +1966,24 @@ mod gpu {
         for (i, &local) in mesh.positions().iter().enumerate() {
             let flex = attrs.tex_coords_1.as_ref().map_or(0.0, |uv| uv[i].x);
             let h = (local.y / height).clamp(0.0, 1.0);
+            let field = sample_wind_field(wind, origin_xz + Vec2::new(local.x, local.z), time);
+            let gust = 0.75 * field[0] + 0.25 * field[1];
+            let sway_phase =
+                cycles * std::f32::consts::TAU + base_phase + 0.35 * gust * wind.gust_strength;
+            let sway = sway_scale.clamp(0.0, 1.5)
+                * response
+                * (0.25 + (0.5 + 0.25 * wind.gust_strength) * sway_phase.sin());
+            let dir = wind.direction + Vec2::new(field[2], field[3]) * (0.35 * wind.turbulence);
+            let along = Vec3::new(dir.x, 0.0, dir.y).normalize();
+            let lateral = Vec3::new(-along.z * 0.96, 0.28, along.x * 0.96);
             let angle = time * (10.0 + 12.0 * wind.turbulence)
-                + phase * 1.73
-                + local.dot(Vec3::new(2.4, 1.6, -1.9));
-            let amplitude = flutter * (0.4 + 0.6 * wind.turbulence) * flex;
+                + base_phase * 1.73
+                + local.dot(Vec3::new(2.4, 1.6, -1.9))
+                + field[1];
+            let amplitude =
+                flutter_scale.clamp(0.0, 0.25) * response * (0.4 + 0.6 * wind.turbulence) * flex;
             let ripple = amplitude * angle.sin();
-            let position = local + direction * (sway * h * h) + lateral * (ripple * h);
+            let position = local + along * (sway * h * h) + lateral * (ripple * h);
             if local.y == 0.0 {
                 assert_eq!(position, local);
             }
@@ -1953,7 +1993,7 @@ mod gpu {
             } else {
                 0.0
             };
-            let slope = direction * (2.0 * sway * h * dh)
+            let slope = along * (2.0 * sway * h * dh)
                 + lateral * (ripple * dh + 1.6 * h * amplitude * angle.cos());
             let n = attrs.normals.as_ref().unwrap()[i];
             let t = attrs.tangents.as_ref().unwrap()[i];

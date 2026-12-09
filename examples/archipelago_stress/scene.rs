@@ -295,7 +295,7 @@ fn spawn_atmosphere(
         ..Default::default()
     });
     world.spawn(VolumetricGodrays3d {
-        intensity: 0.55,
+        intensity: 0.22,
         density: 0.025,
         anisotropy: 0.82,
         temporal_blend: 0.75,
@@ -359,11 +359,11 @@ fn spawn_atmosphere(
             ..Default::default()
         },
         AutoExposure3d {
-            min_ev: -2.2,
             max_ev: 5.7,
             adaptation_speed_up: 5.5,
             adaptation_speed_down: 4.0,
             exposure_compensation_ev: 0.12,
+            low_light_bias_ev: -2.6,
             low_percentile: 0.16,
             high_percentile: 0.87,
             ..Default::default()
@@ -837,8 +837,6 @@ fn light_and_weather(
     cycle: Query<&DayNightCycle3d>,
     mut lamps: Query<(&mut PointLight, &mut StandardMaterial, &mut Lantern)>,
     mut clouds: Query<&mut VolumetricClouds3d>,
-    mut shafts: Query<&mut VolumetricGodrays3d>,
-    mut ocean: Query<&mut Water3d>,
 ) {
     let Ok(cycle) = cycle.single() else {
         return;
@@ -868,36 +866,9 @@ fn light_and_weather(
         let weather = VolumetricClouds3d {
             coverage: 0.20 + daylight * 0.26,
             density: 0.0035 + daylight * (0.0125 - 0.0035 * high_sun),
-            ambient_tint: Color::rgb(0.012, 0.026, 0.058)
-                .lerp(Color::rgb(0.42, 0.54, 0.72), daylight),
             ..*clouds
         };
         clouds.set_if_neq(weather);
-    }
-    if let Ok(mut shafts) = shafts.single_mut() {
-        let twilight = if sky.sun_direction.x < 0.0 {
-            Color::rgb(0.43, 0.28, 0.15)
-        } else {
-            Color::rgb(0.080, 0.10, 0.14)
-        };
-        let scattering = VolumetricGodrays3d {
-            tint: Color::rgb(0.042, 0.075, 0.15).lerp(
-                twilight.lerp(Color::rgb(0.046, 0.065, 0.089), high_sun),
-                daylight,
-            ),
-            ..*shafts
-        };
-        shafts.set_if_neq(scattering);
-    }
-    if let Ok(mut ocean) = ocean.single_mut() {
-        // Water's absorption colors and foam are authored in scene radiance.
-        let colors = Water3d {
-            shallow_color: Color::rgb(0.002, 0.018, 0.029).lerp(SHALLOW_WATER, daylight),
-            deep_color: Color::rgb(0.001, 0.005, 0.013).lerp(DEEP_WATER, daylight),
-            foam_color: Color::rgb(0.023, 0.043, 0.061).lerp(SEA_FOAM, daylight),
-            ..*ocean
-        };
-        ocean.set_if_neq(colors);
     }
 }
 

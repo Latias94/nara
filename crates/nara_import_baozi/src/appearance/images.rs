@@ -91,7 +91,9 @@ impl ImageProfile {
         let image = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?;
         if let Self::AlphaCoverage { cutoff } = self {
             // Retain exact alpha codes for masked sampling. BC7 can move them across the cutoff.
-            return Ok(image.generate_alpha_coverage_mips(f32::from(cutoff) / 255.0)?);
+            return Ok(image.generate_mips(ImageMipFilter::AlphaCoverage {
+                cutoff: f32::from(cutoff) / 255.0,
+            })?);
         }
         let filter = if self == Self::Normal {
             ImageMipFilter::Normal

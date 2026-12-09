@@ -63,6 +63,7 @@ pub(super) fn install(
         SpatialAudio3d {
             min_distance: 2.0,
             max_distance: 24.0,
+            ..SpatialAudio3d::default()
         },
     ));
     world.insert_resource(RelayAudio {

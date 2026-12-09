@@ -287,10 +287,11 @@ impl std::ops::BitOr for ImageFlags {
 }
 
 /// Selects what the mip filter averages across source texels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImageMipFilter {
     Color,
     Normal,
+    AlphaCoverage { cutoff: f32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +527,9 @@ impl ImageAsset {
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     pub fn generate_mips(self, filter: ImageMipFilter) -> Result<Self, ImageAssetCreateError> {
+        if let ImageMipFilter::AlphaCoverage { cutoff } = filter {
+            return self.generate_alpha_coverage_mips(cutoff);
+        }
         if self.format != ImageFormat::Rgba8
             || (filter == ImageMipFilter::Normal && self.color_space != ImageColorSpace::Linear)
         {

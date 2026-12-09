@@ -126,6 +126,7 @@ pub(crate) fn install_footstep_audio(app: &mut App) -> GameResult<()> {
         SpatialAudio3d {
             min_distance: 2.0,
             max_distance: 24.0,
+            ..SpatialAudio3d::default()
         },
     ));
     app.add_systems(

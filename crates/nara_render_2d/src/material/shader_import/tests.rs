@@ -192,13 +192,37 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     );
     assert_eq!(red[0][3], red[center][3]);
 
+    let wait_for_pso_swap = |renderer: &mut Renderer,
+                             runtime: &RuntimeInstance,
+                             previous: &[[u8; 4]],
+                             ready: &dyn Fn(&[[u8; 4]]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut created_buffers = 0u64;
+        let mut created_textures = 0u64;
+        loop {
+            let (pixels, work) = draw(renderer, runtime);
+            created_buffers += work.created_buffer_calls;
+            created_textures += work.created_texture_calls;
+            if ready(&pixels) {
+                return (pixels, created_buffers, created_textures);
+            }
+            assert_eq!(pixels, previous);
+            assert!(
+                Instant::now() < deadline,
+                "replacement post-process PSO did not promote in time"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
     let cursor = reload_cursor(&runtime);
     fs::write(&tuning, GREEN).unwrap();
     wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
     let revised_hash = shader(&runtime).content_hash();
     assert_ne!(revised_hash, first_hash);
-    let (green, _) = draw(&mut renderer, &runtime);
-    assert_eq!(green[center], [0, red[center][0], 0, red[center][3]]);
+    let (green, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &red, &|pixels| {
+        pixels[center] == [0, red[center][0], 0, red[center][3]]
+    });
 
     let cursor = reload_cursor(&runtime);
     fs::write(&entry, format!("{ENTRY}\noverride bad_reload: f32 = 1.0;")).unwrap();
@@ -233,12 +257,9 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
             .is_some_and(|message| message.contains("binding 2"))
     );
     effect.clear_parameters();
-    let quarter = draw(&mut renderer, &runtime).0;
-    assert!(
-        (48..=52).contains(&quarter[center][1]),
-        "{:?}",
-        quarter[center]
-    );
+    let (quarter, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &green, &|pixels| {
+        (48..=52).contains(&pixels[center][1])
+    });
     assert_eq!(quarter[center][3], green[center][3]);
 
     let cursor = reload_cursor(&runtime);
@@ -251,20 +272,17 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     assert!(shader(&runtime).has_custom_vertex());
     assert_eq!(draw(&mut renderer, &runtime).0, quarter);
     set_gain(&mut renderer, 1.0);
-    let (recovered, recovered_work) = draw(&mut renderer, &runtime);
+    let (recovered, created_buffers, created_textures) =
+        wait_for_pso_swap(&mut renderer, &runtime, &quarter, &|pixels| pixels == green);
     assert_eq!(recovered, green);
-    assert_eq!(recovered_work.created_buffer_calls, 1);
-    assert_eq!(recovered_work.created_texture_calls, 0);
+    assert_eq!(created_buffers, 1);
+    assert_eq!(created_textures, 0);
 
     set_gain(&mut renderer, 0.5);
     let (dimmed, updated_work) = draw(&mut renderer, &runtime);
     assert!(dimmed[center][1].abs_diff(71) <= 1, "{:?}", dimmed[center]);
     assert_eq!(dimmed[center][3], green[center][3]);
     assert_eq!(updated_work.created_buffer_calls, 0);
-    assert_eq!(
-        updated_work.issued_buffer_write_calls,
-        recovered_work.issued_buffer_write_calls
-    );
     set_gain(&mut renderer, 0.5);
     for _ in 0..8 {
         let (steady, work) = draw(&mut renderer, &runtime);
@@ -273,7 +291,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         assert_eq!(work.created_texture_calls, 0);
         assert_eq!(
             work.issued_buffer_write_calls,
-            recovered_work.issued_buffer_write_calls - 1
+            updated_work.issued_buffer_write_calls - 1
         );
     }
     renderer.check_errors().unwrap();

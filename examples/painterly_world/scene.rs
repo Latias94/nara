@@ -10,7 +10,7 @@ use nara::{
     app::RuntimeTimeSettings,
     asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
     core::{Mat3, spline::CatmullRomKind},
-    ecs::{DetectChangesMut, With, Without},
+    ecs::Without,
     physics3d::RigidBody3d,
     prelude::*,
     render_wgpu::{
@@ -144,7 +144,6 @@ pub fn setup_world(
             PostProcessStage::BeforeToneMapping,
             PainterlyPostProcess::new(target, lanterns),
         )?;
-    app.add_systems(CoreStage::Update, shade_clouds_and_water)?;
     if motion == SceneMotion::Interactive {
         app.add_systems(CoreStage::Update, handle_keys)?;
     }
@@ -191,8 +190,8 @@ fn spawn_atmosphere(
         sky,
         GtaoSettings::default(),
         AutoExposure3d {
-            min_ev: -1.55,
             exposure_compensation_ev: 0.55,
+            low_light_bias_ev: -3.2,
             adaptation_speed_up: 6.0,
             adaptation_speed_down: 4.0,
             low_percentile: 0.20,
@@ -242,6 +241,7 @@ fn spawn_atmosphere(
             light_steps: 7,
             silver_lining: 0.66,
             detail_erosion: 0.47,
+            ambient_tint: Color::rgb(0.92, 0.98, 1.0),
             ..Default::default()
         },
     ));
@@ -252,36 +252,6 @@ fn spawn_atmosphere(
         max_distance: 125.0,
         ..Default::default()
     });
-}
-
-fn shade_clouds_and_water(
-    skies: Query<&AtmosphericSky3d, With<Camera3d>>,
-    mut clouds: Query<&mut VolumetricClouds3d>,
-    mut ponds: Query<&mut Water3d>,
-) {
-    let Some(sky) = skies.iter().next() else {
-        return;
-    };
-    let daylight = falloff(-0.21, 0.22, sky.sun_direction.y);
-    for mut cloud in &mut clouds {
-        let ambient_tint =
-            Color::rgb(0.030, 0.062, 0.13).lerp(Color::rgb(0.92, 0.98, 1.0), daylight);
-        cloud.set_if_neq(VolumetricClouds3d {
-            ambient_tint,
-            ..*cloud
-        });
-    }
-    for mut pond in &mut ponds {
-        pond.set_if_neq(Water3d {
-            shallow_color: Color::rgb(0.002, 0.009, 0.026)
-                .lerp(Color::rgb(0.045, 0.29, 0.18), daylight),
-            deep_color: Color::rgb(0.001, 0.004, 0.016)
-                .lerp(Color::rgb(0.010, 0.076, 0.083), daylight),
-            foam_color: Color::rgb(0.009, 0.022, 0.048).lerp(srgb(0xcadfc0), daylight),
-            roughness: 0.10 + daylight * 0.09,
-            ..*pond
-        });
-    }
 }
 
 fn look_at(eye: Vec3, target: Vec3) -> Transform3d {
@@ -479,11 +449,14 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
             wave_amplitude: 0.022,
             wave_frequency: 1.73,
             wave_speed: 0.71,
+            shallow_color: Color::rgb(0.045, 0.29, 0.18),
+            deep_color: Color::rgb(0.010, 0.076, 0.083),
             absorption: Vec3::new(1.1, 0.34, 0.37),
             subsurface_color: Color::rgb(0.073, 0.37, 0.23),
+            foam_color: srgb(0xcadfc0),
             foam_depth: 0.21,
             refraction_strength: 0.017,
-            roughness: 0.19,
+            roughness: 0.16,
             ..Default::default()
         },
     ));
