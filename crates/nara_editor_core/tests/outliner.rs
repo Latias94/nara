@@ -1,11 +1,22 @@
-use nara_core::vfs::AssetPath;
-use nara_reflect::ComponentSchemaVersion;
-use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, UnknownComponent,
-};
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
-use super::*;
-use crate::{EditorCommand, EditorDocument, EditorRegistry};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_editor_core::{
+    EditorCommand, EditorDocument, EditorRegistry, EditorSession, HierarchyModel,
+    outliner::{
+        LiveComponentFilter, LiveOutlinerEntity, LiveOutlinerStamp, OutlinerError, OutlinerLens,
+        OutlinerQuery, OutlinerRow, OutlinerScanBudget, OutlinerSnapshot, OutlinerStamp,
+        PrefabOverrideCounts, PrefabResolution, SpatialOutlinerRow,
+    },
+};
+use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
+use nara_scene::{
+    LiveEntityAddress, SceneInstanceId,
+    authoring::{
+        PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+        UnknownComponent,
+    },
+};
 
 fn entity_id(number: usize) -> EntityUuid {
     format!("fc46193e-2e80-4a44-934a-{number:012x}")

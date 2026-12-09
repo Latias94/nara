@@ -1,14 +1,16 @@
-use std::{fs, path::PathBuf};
+use std::fs;
 
 use super::*;
+use crate as asset_api;
 use crate::{
     AssetEvent, AssetEventKind, AssetImporter, AssetPlugin, ImportContext, ImportError,
-    ImportedBundle, ImportedProduct, ImporterRegistry,
+    ImportedBundle, ImporterRegistry,
 };
 
-const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";
-const COMPANION: &str = "0193a100-1111-7000-8000-000000000002";
-const IMPORTER: &str = "test.runtime";
+#[path = "../../tests/support/runtime_project_imports.rs"]
+mod fixtures;
+
+use fixtures::{COMPANION, ENTRY, IMPORTER, app, compound_registry, project};
 
 struct BytesLoader;
 
@@ -45,75 +47,6 @@ impl AssetLoader for EquivalentBytesLoader {
     fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
         previous == candidate
     }
-}
-
-fn project(
-    registry: ImporterRegistry,
-    bytes: &[u8],
-) -> (tempfile::TempDir, PathBuf, RuntimeAssetSource) {
-    let directory = tempfile::tempdir().unwrap();
-    let assets = directory.path().join("assets");
-    fs::create_dir(&assets).unwrap();
-    let entry = assets.join("entry.fixture");
-    fs::write(&entry, bytes).unwrap();
-    fs::write(
-        assets.join("entry.fixture.meta"),
-        format!(r#"(id: "{ENTRY}", importer: "{IMPORTER}", settings: ())"#),
-    )
-    .unwrap();
-    fs::write(assets.join("companion.bin"), b"external").unwrap();
-    fs::write(
-        assets.join("companion.bin.meta"),
-        format!(r#"(id: "{COMPANION}", importer: "nara.raw", settings: ())"#),
-    )
-    .unwrap();
-    let source = RuntimeAssetSource::from_project_dir_with_importers(
-        directory.path(),
-        "assets",
-        registry,
-        "test",
-    )
-    .unwrap();
-    (directory, entry, source)
-}
-
-fn compound_registry() -> ImporterRegistry {
-    let mut registry = ImporterRegistry::new();
-    registry
-        .register_adapter(IMPORTER, "1", |bytes, ctx| {
-            let mut fields = bytes.splitn(2, |&byte| byte == b'|');
-            let primary = fields.next().unwrap_or_default();
-            let auxiliary = ctx.named_subproduct("auxiliary")?;
-            let subproducts: Vec<_> = fields
-                .map(|bytes| {
-                    ImportedProduct::new(auxiliary, NpakEntryKind::Raw, bytes.to_vec(), vec![])
-                })
-                .collect();
-            ImportedBundle::new(
-                ImportedProduct::new(
-                    AssetProductRef::primary(ctx.source_id()),
-                    NpakEntryKind::Raw,
-                    primary.to_vec(),
-                    subproducts
-                        .iter()
-                        .map(|product| product.reference)
-                        .collect(),
-                ),
-                subproducts,
-            )
-        })
-        .unwrap();
-    registry
-}
-
-fn app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
-    let mut app = App::new();
-    app.add_plugin(AssetPlugin).unwrap();
-    app.set_asset_source(source.clone()).unwrap();
-    app.register_asset_loader(loader).unwrap();
-    app.add_plugin(crate::watch::ProjectImportWatchPlugin)
-        .unwrap();
-    app
 }
 
 fn load_pair(world: &mut World, source: &RuntimeAssetSource) -> [Handle<Vec<u8>>; 2] {
@@ -158,43 +91,6 @@ fn product_overlay_keeps_import_watching_for_siblings_and_pins_its_override() {
     let assets = world.resource::<Assets<Vec<u8>>>();
     assert_eq!(assets.get(snapshot).unwrap(), b"snapshot");
     assert_eq!(assets.get(sibling).unwrap(), b"second");
-}
-
-#[cfg(feature = "cook")]
-#[test]
-fn preview_imports_survive_an_unavailable_cache_and_reject_non_regular_entries() {
-    let (directory, _, source) = project(compound_registry(), b"first|auxiliary");
-    let root = directory.path();
-    let id = ENTRY.parse().unwrap();
-    let read = |source: &RuntimeAssetSource| source.backend().read_asset(id, None).unwrap();
-    assert_eq!(read(&source), b"first");
-    assert!(!root.join(".nara").exists());
-
-    let mount = || {
-        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-            root,
-            "assets",
-            compound_registry(),
-        )
-        .unwrap()
-    };
-    let state = root.join(".nara");
-    fs::write(&state, b"unavailable").unwrap();
-    assert_eq!(read(&mount()), b"first");
-    assert_eq!(fs::read(&state).unwrap(), b"unavailable");
-    fs::remove_file(&state).unwrap();
-
-    assert_eq!(read(&mount()), b"first");
-    let entry = fs::read_dir(state.join("cache"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::remove_file(&entry).unwrap();
-    fs::create_dir(&entry).unwrap();
-    assert_eq!(read(&mount()), b"first");
-    assert!(entry.is_dir());
 }
 
 #[test]
@@ -708,74 +604,6 @@ fn project_import_observations_are_scoped_to_the_watched_root() {
         world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
         b"second"
     );
-}
-
-#[test]
-fn queuing_a_typed_decoded_link_defers_project_import_until_publication() {
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::{Duration, Instant},
-    };
-
-    struct RawBytes;
-
-    impl AssetLoader for RawBytes {
-        type Asset = Vec<u8>;
-        type Error = io::Error;
-
-        fn cooked_kind(&self) -> Option<NpakEntryKind> {
-            Some(NpakEntryKind::Raw)
-        }
-
-        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
-            Ok(bytes.to_vec())
-        }
-    }
-
-    let reads = Arc::new(AtomicUsize::new(0));
-    let mut registry = ImporterRegistry::new();
-    let observed = Arc::clone(&reads);
-    registry
-        .register_adapter(IMPORTER, "1", move |bytes, context| {
-            observed.fetch_add(1, Ordering::Relaxed);
-            let auxiliary = context.named_subproduct("linked")?;
-            ImportedBundle::new(
-                ImportedProduct::new(
-                    AssetProductRef::primary(context.source_id()),
-                    NpakEntryKind::Raw,
-                    Vec::new(),
-                    vec![],
-                ),
-                vec![ImportedProduct::new(
-                    auxiliary,
-                    NpakEntryKind::Raw,
-                    bytes.to_vec(),
-                    vec![],
-                )],
-            )
-        })
-        .unwrap();
-    let (_directory, _, source) = project(registry, b"linked product");
-    let mut app = app(&source, RawBytes);
-    let reference = AssetProductRef::named(ENTRY.parse().unwrap(), "linked").unwrap();
-    let handle = app
-        .world_mut()
-        .unwrap()
-        .resource_mut::<AssetServer>()
-        .load_linked_product::<Vec<u8>>(reference)
-        .unwrap();
-    assert_eq!(reads.load(Ordering::Relaxed), 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update_with_delta(Duration::ZERO).unwrap();
-        if let Some(value) = app.world().resource::<Assets<Vec<u8>>>().get(handle) {
-            assert_eq!(value, b"linked product");
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
 #[test]

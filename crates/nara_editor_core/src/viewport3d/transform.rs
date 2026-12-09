@@ -11,9 +11,6 @@ use thiserror::Error;
 use super::{Gizmo3D, GizmoDelta3D, GizmoMode3D};
 use crate::{EditorCommand, EditorError, EditorSession, spatial_ai::GizmoLease};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Debug, Error)]
 pub enum GizmoTransformError3D {
     #[error(transparent)]

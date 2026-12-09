@@ -249,6 +249,3 @@ fn validate_camera_transform(entity: Entity, matrix: Mat3) -> Result<(), CameraE
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

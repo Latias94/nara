@@ -50,7 +50,7 @@ pub use cache::{
     SamplerCache,
 };
 #[cfg(feature = "debug-draw")]
-pub use debug::{DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
+pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
     validate_custom_pipeline,

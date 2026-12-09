@@ -12,6 +12,8 @@ mod area;
 mod authored;
 mod character;
 mod collider;
+#[cfg(feature = "debug-draw")]
+mod debug_draw;
 #[cfg(test)]
 mod determinism_tests;
 mod dynamics;
@@ -45,6 +47,8 @@ pub use collider::{
     Collider3d, ColliderMesh3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d,
     PhysicsMaterial3d,
 };
+#[cfg(feature = "debug-draw")]
+pub use debug_draw::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, draw_physics_world_3d};
 pub use dynamics::{
     Ccd3d, ColliderMass3d, Damping3d, Dominance3d, ExternalForce3d, ExternalForceAtPoint3d,
     ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d, LockedAxes3d, MassProperties3d,

@@ -41,8 +41,13 @@ pub mod runtime_integration {
 }
 
 pub use canvas::{WorldCanvas, WorldCanvasFrame};
+#[cfg(all(feature = "debug-draw", feature = "wgpu"))]
+pub use debug_draw::DebugDrawPass;
 #[cfg(feature = "debug-draw")]
-pub use debug_draw::{DebugDraw2d, DebugDraw3d, DebugDrawPass};
+pub use debug_draw::{
+    DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
+    DebugDrawPlugin, DeveloperDebugGeometry,
+};
 pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{

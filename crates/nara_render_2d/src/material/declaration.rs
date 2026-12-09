@@ -259,6 +259,3 @@ fn hash_kind(hasher: &mut blake3::Hasher, kind: MaterialParameterKind) {
         MaterialParameterKind::Vec4 => 5,
     }]);
 }
-
-#[cfg(test)]
-mod tests;

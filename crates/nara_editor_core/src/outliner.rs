@@ -14,9 +14,6 @@ use thiserror::Error;
 
 use crate::{DocumentRevision, EditorSession, HierarchyModel};
 
-#[cfg(test)]
-mod tests;
-
 /// Identifies the authored projection or live sample captured by an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutlinerStamp {

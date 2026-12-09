@@ -1,8 +1,12 @@
-use super::*;
-use crate::material::{MaterialParameters, MaterialUniformField};
+#![cfg(feature = "material")]
+
+use nara_render_2d::material::{
+    AlphaMode2d, Material2dDeclaration, MaterialDeclarationError, MaterialParameterKind,
+    MaterialParameterLayout, MaterialParameters, MaterialTextureDeclaration, MaterialUniformField,
+};
 
 #[derive(MaterialParameters)]
-#[material(crate = crate::material)]
+#[material(crate = nara_render_2d::material)]
 struct Palette {
     #[material(id = "palette.tint")]
     tint: glam::Vec4,

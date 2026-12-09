@@ -13,6 +13,7 @@ nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_physics.workspace = true
 nara_reflect.workspace = true
+nara_render_core = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene.workspace = true
 rapier2d.workspace = true
 thiserror.workspace = true
@@ -21,4 +22,5 @@ thiserror.workspace = true
 nara_input = { workspace = true, features = ["replay"] }
 
 [features]
+debug-draw = ["dep:nara_render_core"]
 scene-runtime = ["dep:nara_asset", "nara_scene/runtime"]
