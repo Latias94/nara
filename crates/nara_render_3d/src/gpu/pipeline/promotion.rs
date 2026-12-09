@@ -4,7 +4,7 @@ use std::{future::Future, pin::Pin, task::Context};
 
 use nara_render_core::gpu::WgpuRenderError;
 #[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::validate_custom_pipeline;
+use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 #[cfg(any(target_family = "wasm", test))]
 pub(in crate::gpu) type Validation = Pin<Box<dyn Future<Output = Result<(), WgpuRenderError>>>>;
@@ -13,6 +13,11 @@ pub(super) enum ValidationState<T> {
     Ready(Result<T, WgpuRenderError>),
     #[cfg(any(target_family = "wasm", test))]
     Pending(T, Validation),
+    #[cfg(not(target_family = "wasm"))]
+    Compiling {
+        job: NativePipelineJob<T>,
+        last_poll: u64,
+    },
 }
 
 impl<T> ValidationState<T> {
@@ -57,6 +62,34 @@ impl<T> ValidationState<T> {
                 let _ = waker;
                 ready
             }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn complete_native(&mut self, frame: u64, waker: Option<&Waker>) -> Option<T>
+    where
+        T: Clone,
+    {
+        if let Self::Compiling { job, last_poll } = self
+            && *last_poll != frame
+        {
+            *last_poll = frame;
+            if let Poll::Ready(result) = job.poll(waker) {
+                let published = result.as_ref().ok().cloned();
+                *self = Self::Ready(result);
+                return published;
+            }
+        }
+        None
+    }
+
+    pub(super) fn result(&self) -> Poll<Result<T, WgpuRenderError>>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Ready(result) => Poll::Ready(result.clone()),
+            _ => Poll::Pending,
         }
     }
 }

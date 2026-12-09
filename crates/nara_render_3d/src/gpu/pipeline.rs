@@ -266,6 +266,14 @@ impl Pipelines {
                 storage_entry::<u32>(2, VERTEX),
                 storage_entry::<SurfaceData>(3, FRAGMENT),
                 storage_entry::<u32>(4, VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: VERTEX,
+                    ..texture_layout_entry(5)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    visibility: VERTEX,
+                    ..sampler_layout_entry(6)
+                },
             ],
         );
         let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =
@@ -379,36 +387,20 @@ impl Pipelines {
         layout: &Material3dResourceLayout,
         frame: u64,
     ) -> Result<Option<wgpu::BindGroupLayout>, WgpuRenderError> {
-        if layout.bindings().is_empty() {
-            return Ok(None);
+        match self.cached_custom_layout(layout, frame) {
+            Some(cached) => Ok(Some(cached)),
+            None => create_custom_layout(&self.device, layout),
         }
-        if let Some((cached, used)) = self.custom_layouts.get_mut(layout) {
-            *used = frame;
-            return Ok(Some(cached.clone()));
-        }
-        let limits = self.device.limits();
-        if limits.max_bind_groups < 4
-            || layout
-                .bindings()
-                .iter()
-                .any(|entry| entry.binding >= limits.max_bindings_per_bind_group)
-        {
-            return Err(WgpuRenderError::Capacity(
-                "3D custom material bind group layout",
-            ));
-        }
-        let entries = layout
-            .bindings()
-            .iter()
-            .map(|entry| custom_entry(entry.binding, entry.kind))
-            .collect::<Vec<_>>();
-        let group = self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("nara_3d_material_custom"),
-                entries: &entries,
-            });
-        Ok(Some(group))
+    }
+
+    fn cached_custom_layout(
+        &mut self,
+        layout: &Material3dResourceLayout,
+        frame: u64,
+    ) -> Option<wgpu::BindGroupLayout> {
+        let (cached, used) = self.custom_layouts.get_mut(layout)?;
+        *used = frame;
+        Some(cached.clone())
     }
 
     pub(super) fn sky(
@@ -494,16 +486,53 @@ impl Pipelines {
     ) -> wgpu::RenderPipeline {
         #[cfg(test)]
         self.creations.set(self.creations.get() + 1);
+        self.pipeline_compiler(tier).create(kind, shader, group)
+    }
+
+    fn pipeline_compiler(&self, tier: MaterialLayoutTier) -> PipelineCompiler {
+        let view = match tier {
+            MaterialLayoutTier::UnlitCustom => &self.unlit_view_layout,
+            MaterialLayoutTier::LeanPbr => &self.view_layout,
+            MaterialLayoutTier::FullPbr => &self.full_view_layout,
+        };
+        PipelineCompiler {
+            device: self.device.clone(),
+            pipeline_cache: self.pipeline_cache.clone(),
+            view: view.clone(),
+            material: self.material_layout(tier).clone(),
+            depth: self.depth_view_layout.clone(),
+            geometry: self.geometry_layout.clone(),
+            shadow: self.shadow_camera_layout.clone(),
+            sky: self.sky_view_layout.clone(),
+            atmosphere: self.atmospheric_sky_layout.clone(),
+        }
+    }
+}
+
+struct PipelineCompiler {
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    view: wgpu::BindGroupLayout,
+    material: wgpu::BindGroupLayout,
+    depth: wgpu::BindGroupLayout,
+    geometry: wgpu::BindGroupLayout,
+    shadow: wgpu::BindGroupLayout,
+    sky: wgpu::BindGroupLayout,
+    atmosphere: wgpu::BindGroupLayout,
+}
+
+impl PipelineCompiler {
+    fn create(
+        &self,
+        kind: PassPipeline,
+        shader: &wgpu::ShaderModule,
+        group: Option<&wgpu::BindGroupLayout>,
+    ) -> wgpu::RenderPipeline {
         let device = &self.device;
-        let material_layout = self.material_layout(tier);
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
         {
             PassPipeline::Mesh(key, format, _, layer) => (
-                match tier {
-                    MaterialLayoutTier::UnlitCustom => &self.unlit_view_layout,
-                    MaterialLayoutTier::LeanPbr => &self.view_layout,
-                    MaterialLayoutTier::FullPbr => &self.full_view_layout,
-                },
+                &self.view,
                 true,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
@@ -524,7 +553,7 @@ impl Pipelines {
                 Some(color_target(format, key.alpha == Alpha::Blend)),
             ),
             PassPipeline::Wireframe(key, format, _) => (
-                &self.depth_view_layout,
+                &self.depth,
                 false,
                 "vs_mesh",
                 Some(if key.dithered {
@@ -539,9 +568,9 @@ impl Pipelines {
             ),
             PassPipeline::Sky(format, _, atmosphere) => (
                 if atmosphere {
-                    &self.atmospheric_sky_layout
+                    &self.atmosphere
                 } else {
-                    &self.sky_view_layout
+                    &self.sky
                 },
                 false,
                 "vs_sky",
@@ -552,7 +581,7 @@ impl Pipelines {
                 Some(color_target(format, !atmosphere)),
             ),
             PassPipeline::Depth(key, _, _) => (
-                &self.depth_view_layout,
+                &self.depth,
                 key.alpha == Alpha::Mask,
                 "vs_mesh",
                 match (key.alpha == Alpha::Mask, key.dithered) {
@@ -567,7 +596,7 @@ impl Pipelines {
                 None,
             ),
             PassPipeline::Outline(key, _, occluded) => (
-                &self.depth_view_layout,
+                &self.depth,
                 key.alpha != Alpha::Opaque,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
@@ -599,7 +628,7 @@ impl Pipelines {
                 }),
             ),
             PassPipeline::Shadow(key) => (
-                &self.shadow_camera_layout,
+                &self.shadow,
                 key.alpha == Alpha::Mask,
                 "vs_shadow",
                 (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
@@ -634,8 +663,8 @@ impl Pipelines {
         let sky = matches!(kind, PassPipeline::Sky(..));
         let bind_groups = [
             Some(view),
-            (!sky).then_some(&self.geometry_layout),
-            uses_material.then_some(material_layout),
+            (!sky).then_some(&self.geometry),
+            uses_material.then_some(&self.material),
             group,
         ];
         let group_count = if group.is_some() {
@@ -706,6 +735,37 @@ impl Pipelines {
             cache: self.pipeline_cache.as_ref(),
         })
     }
+}
+
+fn create_custom_layout(
+    device: &wgpu::Device,
+    layout: &Material3dResourceLayout,
+) -> Result<Option<wgpu::BindGroupLayout>, WgpuRenderError> {
+    if layout.bindings().is_empty() {
+        return Ok(None);
+    }
+    let limits = device.limits();
+    if limits.max_bind_groups < 4
+        || layout
+            .bindings()
+            .iter()
+            .any(|entry| entry.binding >= limits.max_bindings_per_bind_group)
+    {
+        return Err(WgpuRenderError::Capacity(
+            "3D custom material bind group layout",
+        ));
+    }
+    let entries = layout
+        .bindings()
+        .iter()
+        .map(|entry| custom_entry(entry.binding, entry.kind))
+        .collect::<Vec<_>>();
+    Ok(Some(device.create_bind_group_layout(
+        &wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_3d_material_custom"),
+            entries: &entries,
+        },
+    )))
 }
 
 fn fallback_source(tier: MaterialLayoutTier) -> &'static str {

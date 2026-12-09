@@ -3,6 +3,8 @@ use std::{collections::BTreeMap, fmt};
 use nara_asset::{AssetProductRef, ImportContext, ImportError, import_settings_serde as serde};
 use serde::{Deserialize, Deserializer, de};
 
+pub(super) const MASK_IMAGE_PROFILE_PREFIX: &str = "srgb-mask-";
+
 /// Non-destructive model remaps stored in the `settings` field of a `.meta` sidecar.
 /// The slot keys are exact and case-sensitive. `nara inspect --asset` lists them with
 /// the effective product references. glTF identities that contain control characters
@@ -20,7 +22,8 @@ pub struct BaoziImportSettings {
     #[serde(deserialize_with = "material_overrides")]
     pub material_overrides: BTreeMap<String, AssetProductRef>,
     /// Image targets keyed by `image:<profile>:<identity>` for bindings of retained materials.
-    /// Profiles are `srgb`, `linear`, `normal`, and `occlusion`. glTF identities prefer
+    /// Profiles are `srgb`, `linear`, `normal`, `occlusion`, and `srgb-mask-<alpha code>`
+    /// (the minimum passing RGBA8 code, 0 through 255). glTF identities prefer
     /// `name:<unique image name>`, then `uri:<unique URI>`, then `gltf:<source ordinal>`.
     /// OBJ uses `obj:<resolved image path>`. Every use of that profile and identity is remapped.
     /// The imported sampler and UV options are preserved. Use a target with the slot's color space.
@@ -74,12 +77,7 @@ fn texture_overrides<'de, D: Deserializer<'de>>(
 ) -> Result<BTreeMap<String, AssetProductRef>, D::Error> {
     deserialize_overrides(deserializer, "texture", |slot| {
         let mut components = slot.splitn(4, ':');
-        if components.next() != Some("image")
-            || !matches!(
-                components.next(),
-                Some("srgb" | "linear" | "normal" | "occlusion")
-            )
-        {
+        if components.next() != Some("image") || !components.next().is_some_and(is_image_profile) {
             return false;
         }
         match (components.next(), components.next()) {
@@ -88,6 +86,16 @@ fn texture_overrides<'de, D: Deserializer<'de>>(
             _ => false,
         }
     })
+}
+
+fn is_image_profile(profile: &str) -> bool {
+    matches!(profile, "srgb" | "linear" | "normal" | "occlusion")
+        || profile
+            .strip_prefix(MASK_IMAGE_PROFILE_PREFIX)
+            .is_some_and(|code| {
+                code.parse::<u8>()
+                    .is_ok_and(|cutoff| cutoff.to_string() == code)
+            })
 }
 
 pub(super) fn is_slot_label(label: &str) -> bool {

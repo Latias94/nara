@@ -11,7 +11,7 @@ use nara_render_core::material::{
 
 use super::{
     Alpha, DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline,
-    PipelineKey, Pipelines,
+    PipelineKey, Pipelines, groups::GroupShader,
 };
 
 /// Color attachments and MSAA modes the host plans to render.
@@ -136,7 +136,8 @@ impl Pipelines {
         if remaining == 0 {
             return;
         }
-        match self.ensure_group(key, group.shader, group.passes, None, (frame, true)) {
+        let shader = group.shader.map_or(GroupShader::Stock, GroupShader::Custom);
+        match self.ensure_group(key, shader, group.passes, None, (frame, true)) {
             Poll::Ready(Ok(_)) => report.compiled += remaining,
             Poll::Ready(Err(_)) => report.failed += remaining,
             Poll::Pending => report.skipped += remaining,

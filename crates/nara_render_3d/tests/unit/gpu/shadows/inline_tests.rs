@@ -17,7 +17,15 @@ fn cascade_keeps_the_comparison_margin_after_texel_snapping() {
         Vec3::ZERO,
     ]
     .map(|axis| center + axis * 4.0);
-    let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION, 3.0).unwrap();
+    let fit = fit_cascade(
+        corners,
+        Mat4::IDENTITY,
+        &[],
+        SHADOW_RESOLUTION,
+        3.0,
+        Vec3::ZERO,
+    )
+    .unwrap();
     let margin = corners
         .iter()
         .map(|&corner| {
@@ -42,13 +50,22 @@ fn cascade_depth_span_changes_without_widening_its_texels() {
     ]
     .map(Vec3::from_array);
     let high_caster = Aabb3d::new(Vec3::new(-1.0, -1.0, 90.0), Vec3::new(1.0, 1.0, 100.0)).unwrap();
-    let fit = fit_cascade(corners, Mat4::IDENTITY, &[], SHADOW_RESOLUTION, 3.0).unwrap();
+    let fit = fit_cascade(
+        corners,
+        Mat4::IDENTITY,
+        &[],
+        SHADOW_RESOLUTION,
+        3.0,
+        Vec3::ZERO,
+    )
+    .unwrap();
     let extended = fit_cascade(
         corners,
         Mat4::IDENTITY,
         &[high_caster],
         SHADOW_RESOLUTION,
         3.0,
+        Vec3::ZERO,
     )
     .unwrap();
     assert_eq!(fit.texel_size, extended.texel_size);

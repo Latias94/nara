@@ -242,7 +242,11 @@ pub enum Material3dShaderError {
 ///
 /// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
 /// shadow passes. Its `instance_index` identifies the same draw across those passes.
-/// It can read shared vertex geometry and custom group 3 bindings with vertex visibility.
+/// Its output contains a world-axis displacement in meters (zero for identity), applied before
+/// the camera-relative projection, and the displaced world normal and tangent. It can read shared
+/// vertex geometry, `world_wind_noise` with `world_wind_sampler` at `input.wind_uv`, and custom
+/// group 3 bindings with vertex visibility. The periodic wind UV includes advection and preserves
+/// local vertex detail at large world coordinates.
 /// `surface_override` shares its inputs and alpha threshold across color and coverage passes
 /// and can read shared draw and surface buffers, stock material maps, and custom bindings.
 /// Finite alpha and cutoff values are clamped to `[0, 1]`. Non-finite values use alpha `0`
@@ -569,7 +573,7 @@ impl Hook {
 
     const fn allows_binding(self, group: u32, binding: u32) -> bool {
         match self {
-            Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4) | (3, 0 | 1 | 4..)),
+            Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4..=6) | (3, 0 | 1 | 4..)),
             Self::Surface => matches!((group, binding), (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)),
             Self::Lighting => match group {
                 0 => !matches!(binding, 2 | 3 | 6),

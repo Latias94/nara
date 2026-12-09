@@ -242,6 +242,9 @@ fn check_texture_sampler_budgets(
         MaterialLayoutTier::LeanPbr => (10, 7),
         MaterialLayoutTier::UnlitCustom => (1, 1),
     };
+    // The wind texture and sampler in group 1 are vertex-only. Every tier already
+    // reserves at least one texture and sampler in the fragment budget, so even
+    // UnlitCustom's maximum group 3 layout fits the vertex limits (1 + 15).
     let mut textures = 0;
     let mut samplers = 0;
     for binding in bindings {

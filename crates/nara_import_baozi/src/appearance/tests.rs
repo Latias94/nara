@@ -10,6 +10,8 @@ use nara_core::Vec4;
 use super::super::BaoziImporter;
 use super::*;
 
+mod alpha_coverage;
+
 const PIXELS: [u8; 8] = [96, 144, 192, 128, 192, 144, 96, 255];
 const OBJ: &[u8] = b"mtllib mats/palette.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
 
@@ -251,7 +253,7 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
             .iter()
             .all(|p| refs.contains_key(&p.material.unwrap()))
     );
-    assert_eq!(products.len(), 6);
+    assert_eq!(products.len(), 7);
     assert_eq!(product(selected).kind, NpakEntryKind::Material3d);
     assert_eq!(
         Material3dAsset::from_cooked(&product(implicit).bytes)
@@ -273,9 +275,15 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let base = d.base_color_texture.unwrap();
     let mr = d.metallic_roughness_texture.unwrap();
     let normal = d.normal_texture.unwrap();
-    assert_eq!(base.image, d.emissive_texture.unwrap().image);
+    let emissive = d.emissive_texture.unwrap();
+    assert_ne!(base.image, emissive.image);
     assert_eq!(
         base.image,
+        ctx.named_subproduct("image:srgb-mask-192:uri:shared.png")
+            .unwrap()
+    );
+    assert_eq!(
+        emissive.image,
         ctx.named_subproduct("image:srgb:uri:shared.png").unwrap()
     );
     assert_eq!(base.uv_set, TextureUvSet::Uv0);
@@ -293,9 +301,10 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
             ..SamplerDescriptor::LINEAR_CLAMP
         }
     );
-    assert_eq!(product(selected).dependencies.len(), 4);
+    assert_eq!(product(selected).dependencies.len(), 5);
     for (image_ref, color, format) in [
-        (base.image, ImageColorSpace::Srgb, ImageFormat::Bc7),
+        (base.image, ImageColorSpace::Srgb, ImageFormat::Rgba8),
+        (emissive.image, ImageColorSpace::Srgb, ImageFormat::Bc7),
         (mr.image, ImageColorSpace::Linear, ImageFormat::Bc7),
         (normal.image, ImageColorSpace::Linear, ImageFormat::Bc5),
         (

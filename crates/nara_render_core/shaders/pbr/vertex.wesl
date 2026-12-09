@@ -26,8 +26,12 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let world_from_local = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
     // Rebase the translation before adding local vertices, preserving small triangles at large origins.
     let translation = world_from_local[3].xyz - origin;
-    let relative = (world_from_local * vec4(local.xyz, 0.0)).xyz + translation;
-    let world = relative + origin;
+    let world_offset = (world_from_local * vec4(local.xyz, 0.0)).xyz;
+    let relative = world_offset + translation;
+    // Use the camera basis for the hook inputs in every pass, even if the shadow
+    // projection uses a different origin.
+    let camera_relative = world_offset + (world_from_local[3].xyz - view.camera_world_origin.xyz);
+    let world = camera_relative + view.camera_world_origin.xyz;
     let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
     // Cofactors follow the deformed triangle winding. Compensate for the pipeline's
     // front-face flip when the draw shares one reflected pose, then orient per fragment.
@@ -46,10 +50,11 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
         local.xyz, unit(local_normal, vec3f(0.0)), vec4f(local_tangent, vertex.tangent.w * skin_sign),
         world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
         draw.custom, view.wind_motion.z, view.wind_params, view.wind_motion,
+        view.wind_uv_origin.xy + camera_relative.xz / max(view.wind_motion.y, 0.001),
     ));
-    let displaced_relative = relative + (displaced.world_position - world);
+    let displaced_relative = relative + displaced.displacement;
     return Varyings(
-        projection * vec4f(displaced_relative, 1.0), displaced.world_position, displaced.world_normal,
+        projection * vec4f(displaced_relative, 1.0), world + displaced.displacement, displaced.world_normal,
         displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative,
     );
 }

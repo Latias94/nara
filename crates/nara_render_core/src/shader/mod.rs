@@ -12,8 +12,12 @@ pub mod builtin {
     any(unix, windows)
 ))]
 mod import;
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+mod native_pipeline_job;
 #[cfg(feature = "material")]
 mod post_process;
+#[cfg(feature = "runtime")]
+mod reload;
 #[cfg(any(feature = "material", feature = "shader-wesl"))]
 pub use nara_shader_build::uniformity;
 #[cfg(feature = "shader-wesl")]
@@ -38,12 +42,17 @@ pub use self::import::register_material_3d_wesl_importer;
     any(unix, windows)
 ))]
 pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
+#[doc(hidden)]
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub use self::native_pipeline_job::NativePipelineJob;
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
 #[cfg(feature = "material")]
 pub use self::post_process::{
     PostProcessShaderAsset, PostProcessShaderError, validate_post_process_wgsl,
 };
+#[cfg(feature = "runtime")]
+pub use self::reload::ShaderAssetFailure;
 #[cfg(feature = "shader-wesl")]
 pub use self::wesl::{
     LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, lower_wesl_modules,

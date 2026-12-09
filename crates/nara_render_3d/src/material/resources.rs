@@ -146,18 +146,18 @@ impl MaterialResources {
         typed_uniform: bool,
     ) -> Result<(), Material3dResourceError> {
         for entry in layout.bindings() {
-            let supplied = match entry.kind {
+            match entry.kind {
                 Material3dBindingKind::SceneColorImage
-                | Material3dBindingKind::SceneColorSampler => true,
-                Material3dBindingKind::Uniform { .. } if typed_uniform => true,
-                _ => self.bindings.contains_key(&entry.binding),
-            };
-            if !supplied {
-                return Err(Material3dResourceError::Missing {
+                | Material3dBindingKind::SceneColorSampler => continue,
+                Material3dBindingKind::Uniform { .. } if typed_uniform => continue,
+                _ => {}
+            }
+            self.get(entry.binding)
+                .ok_or_else(|| Material3dResourceError::Missing {
                     binding: entry.binding,
                     kind: binding_kind_name(entry.kind),
-                });
-            }
+                })?
+                .validate(entry.binding, entry.kind)?;
         }
         Ok(())
     }

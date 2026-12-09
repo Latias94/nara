@@ -1416,7 +1416,7 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     renderer.check_errors().unwrap();
 }
 
-fn test_pipeline(
+pub(super) fn test_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     fragment: &str,

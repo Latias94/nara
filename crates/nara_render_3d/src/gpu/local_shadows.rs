@@ -10,7 +10,11 @@ use nara_scene::spatial::Frustum;
 
 use crate::ShadowConfig3d;
 
-use super::{lighting::ViewLights, pipeline::DEPTH_FORMAT, shadows::projection_margin};
+use super::{
+    lighting::ViewLights,
+    pipeline::DEPTH_FORMAT,
+    shadows::{ShadowProjection, projection_margin},
+};
 
 const MAX_TILES_PER_AXIS: u32 = 8;
 pub(super) const MAX_TILES: u32 = MAX_TILES_PER_AXIS * MAX_TILES_PER_AXIS;
@@ -32,7 +36,7 @@ pub(super) const POINT_FACE_COUNT: u32 = POINT_DIRECTIONS.len() as u32;
 pub(super) struct LocalShadows {
     pub(super) layout: AtlasLayout,
     pub(super) light_tiles: Vec<(usize, u32)>,
-    pub(super) matrices: Vec<Mat4>,
+    pub(super) matrices: Vec<ShadowProjection>,
 }
 
 impl LocalShadows {
@@ -79,10 +83,13 @@ impl LocalShadows {
             let [_, normal_bias, softness, _] = lights.data[index].shadow_filter;
             let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, tile_side);
             if let Ok(projections) = light.projections(tile_side, margin) {
-                let mut matrices = [Mat4::IDENTITY; POINT_FACE_COUNT as usize];
+                let mut matrices = [ShadowProjection {
+                    origin: light.position,
+                    relative: Mat4::IDENTITY,
+                }; POINT_FACE_COUNT as usize];
                 let valid = matrices.iter_mut().zip(projections).all(|(slot, matrix)| {
                     *slot = matrix;
-                    Frustum::from_clip_matrix(matrix).is_some()
+                    Frustum::from_clip_matrix(matrix.relative).is_some()
                 });
                 if valid {
                     tiles += light.tile_count();
@@ -198,7 +205,7 @@ impl LocalShadowLight {
         &self,
         resolution: u32,
         margin: f32,
-    ) -> Result<impl Iterator<Item = Mat4> + '_, WgpuRenderError> {
+    ) -> Result<impl Iterator<Item = ShadowProjection> + '_, WgpuRenderError> {
         let (directions, half_angle) = match &self.spot {
             Some((direction, angle)) => (std::slice::from_ref(direction), *angle),
             None => (POINT_DIRECTIONS.as_slice(), FRAC_PI_4),
@@ -234,7 +241,10 @@ impl LocalShadowLight {
             } else {
                 Vec3::Z
             };
-            clip_from_light * look_to_mat4(self.position, direction, up)
+            ShadowProjection {
+                origin: self.position,
+                relative: clip_from_light * look_to_mat4(Vec3::ZERO, direction, up),
+            }
         }))
     }
 }

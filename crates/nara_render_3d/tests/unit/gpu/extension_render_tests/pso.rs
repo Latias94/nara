@@ -670,7 +670,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     let bad = Material3d::from_wgsl(
         "@group(3) @binding(4) var extra_image: texture_2d<f32>;\n\
          fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {\n\
-             return VertexDisplaceOutput(input.world_position + vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
+             return VertexDisplaceOutput(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
          }\n\
          fn lighting_custom(input: LightingCustomInput) -> vec3f { return textureLoad(extra_image, vec2i(0), 0).xyz; }",
     ).unwrap();

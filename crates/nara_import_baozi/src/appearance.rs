@@ -134,6 +134,7 @@ pub(super) fn encode(
                 |reason| material_error(material, index, format!("{role:?} texture: {reason}"));
             let (color_space, uv_set, uv_transform) =
                 texture_options(binding).map_err(texture_error)?;
+            let profile = ImageProfile::for_binding(role, color_space, format, &descriptor);
             let slot = match role {
                 BaseColor | Diffuse => &mut descriptor.base_color_texture,
                 MetallicRoughness => &mut descriptor.metallic_roughness_texture,
@@ -171,7 +172,7 @@ pub(super) fn encode(
                 format,
                 ctx,
                 texture.image,
-                ImageProfile::for_binding(role, color_space),
+                profile,
                 &settings.texture_overrides,
             )?;
             if image.source_id() == ctx.source_id()

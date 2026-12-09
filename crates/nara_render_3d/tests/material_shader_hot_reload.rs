@@ -1,0 +1,283 @@
+#![cfg(not(target_family = "wasm"))]
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetEventKind, AssetEvents, AssetLoadContext, AssetLoadError, AssetLoader,
+    AssetPlugin, AssetProductRef, AssetStates, Assets, NpakEntryKind, RuntimeAssetMode,
+    RuntimeAssetSource, evict_runtime_asset, load_asset_product_sync,
+    model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d},
+    reload_asset_product_sync, set_runtime_asset_source,
+};
+use nara_core::{Color, Mat4, Vec3};
+use nara_ecs::{Schedule, World};
+use nara_render_3d::{
+    Camera3d, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,
+    Mesh3d, Projection3d, StandardMaterial,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
+    material::{Material3dShaderAssetError, Material3dShaderError, compile_material_3d},
+};
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+
+// Supply source through the runtime reload API so this test also runs in a standalone
+// renderer checkout without authoring and the native project watcher features.
+struct HookSourceLoader;
+
+impl AssetLoader for HookSourceLoader {
+    type Asset = Material3dShaderAsset;
+    type Error = Material3dShaderAssetError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Material3dShader)
+    }
+
+    fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
+        let source = std::str::from_utf8(bytes)?;
+        let shader = compile_material_3d(
+            source,
+            None,
+            Material3dOptions {
+                tier: MaterialLayoutTier::UnlitCustom,
+                vertex_bounds_padding: 1.0,
+                ..Default::default()
+            },
+        )?;
+        Ok(Material3dShaderAsset::from_compiled(shader))
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn live_material_asset_replacements_swap_color_and_depth_together() {
+    let reference =
+        AssetProductRef::primary("0193a100-1111-7000-8000-000000000064".parse().unwrap());
+    let source = |displacement: f32, lighting: &str| {
+        let hooks = format!(
+            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {{
+                 return VertexDisplaceOutput(vec3f({displacement}, 0.0, 0.0), input.world_normal, input.world_tangent);
+             }}
+             fn lighting_custom(input: LightingCustomInput) -> vec3f {{ {lighting} }}"
+        );
+        RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+            .with_product_overrides(
+                [(
+                    reference,
+                    NpakEntryKind::Material3dShader,
+                    hooks.into_bytes(),
+                )],
+                None,
+            )
+    };
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.register_asset_loader(HookSourceLoader).unwrap();
+    app.set_asset_source(source(0.0, "return vec3f(1.0, 0.0, 0.0);"))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_product_sync::<Material3dShaderAsset>(world, reference).unwrap();
+    let live =
+        Material3d::from_live_asset(handle, world.resource::<Assets<Material3dShaderAsset>>())
+            .unwrap();
+    let authored_generation = live.material_gen();
+    let mesh = Mesh3d(Arc::new(
+        MeshAsset::new(
+            vec![
+                Vec3::new(-0.25, -0.25, 0.0),
+                Vec3::new(0.25, -0.25, 0.0),
+                Vec3::new(0.25, 0.25, 0.0),
+                Vec3::new(-0.25, 0.25, 0.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    ));
+    let stock = StandardMaterial(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::WHITE,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    let mesh = world
+        .spawn((
+            mesh,
+            stock,
+            live,
+            Transform3d::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
+        ))
+        .id();
+    register_spatial_3d(world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(world);
+
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let ortho = Projection3d::Orthographic {
+        viewport_height: 2.0,
+        near: 0.0,
+        far: 8.0,
+    };
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::Image(image.image()),
+        viewport,
+        ortho.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let mut renderer = Renderer::new(
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap(),
+    );
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .unwrap();
+    let draw = |renderer: &mut Renderer, world: &World| {
+        let input = RenderInput::capture(world, packet.clone());
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
+        renderer.check_errors().unwrap();
+        assert_eq!(
+            world.get::<Material3d>(mesh).unwrap().material_gen(),
+            authored_generation
+        );
+        pixels
+    };
+    let reload = |world: &mut World, displacement, lighting| {
+        set_runtime_asset_source(world, source(displacement, lighting)).unwrap();
+        reload_asset_product_sync::<Material3dShaderAsset>(world, reference)
+    };
+    let pixel = |pixels: &[u8], x: usize| -> [u8; 4] {
+        let index = (16 * extent.width as usize + x) * 4;
+        pixels[index..index + 4].try_into().unwrap()
+    };
+
+    let red = draw(&mut renderer, world);
+    assert_eq!(pixel(&red, 8), [255, 0, 0, 255]);
+    assert_eq!(pixel(&red, 24), [0, 0, 0, 255]);
+    assert_eq!(
+        reload(world, 1.0, "return vec3f(0.0, 1.0, 0.0);").unwrap(),
+        handle
+    );
+    assert_eq!(draw(&mut renderer, world), red);
+    let states = world.resource::<AssetStates>();
+    let usable = states.version(handle.id());
+    let revision = states.published_slot_revision(handle.id()).unwrap().clone();
+    for source in [
+        "return vec3f(1.0;",
+        "return 1.0;",
+        "if input.uv0.x > 0.5 { return vec3f(dpdx(input.uv0.x)); } return vec3f(0.0);",
+    ] {
+        let error = reload(world, 1.0, source).unwrap_err();
+        assert!(
+            matches!(error, AssetLoadError::Decode { ref source, .. }
+            if matches!(source.downcast_ref::<Material3dShaderAssetError>(), Some(Material3dShaderAssetError::Shader(Material3dShaderError::Invalid(_))))),
+            "{error}"
+        );
+        let (_, event) = world.resource::<AssetEvents>().latest_reload().unwrap();
+        assert_eq!(
+            (event.id(), event.kind()),
+            (handle.id(), AssetEventKind::ReloadFailed)
+        );
+        assert_eq!(
+            &world
+                .resource::<Assets<Material3dShaderAsset>>()
+                .slot_revision(handle),
+            &revision
+        );
+        let failure = world
+            .get::<Material3d>(mesh)
+            .unwrap()
+            .shader_asset_failure(world)
+            .unwrap();
+        assert_eq!(
+            (failure.handle, failure.usable_version),
+            (handle.id(), usable)
+        );
+        if source.contains("dpdx") {
+            assert!(
+                failure
+                    .message
+                    .contains("dpdx requires uniform fragment control flow"),
+                "{failure:?}"
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(draw(&mut renderer, world), red);
+        }
+    }
+
+    assert_eq!(
+        reload(world, 1.0, "return vec3f(0.0, 0.0, 1.0);").unwrap(),
+        handle
+    );
+    assert_eq!(draw(&mut renderer, world), red);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blue = loop {
+        let pixels = draw(&mut renderer, world);
+        if pixel(&pixels, 24) == [0, 0, 255, 255] {
+            break pixels;
+        }
+        assert_eq!(pixels, red);
+        assert!(
+            Instant::now() < deadline,
+            "the replacement pass group did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(pixel(&blue, 8), [0, 0, 0, 255]);
+    assert!(
+        world
+            .get::<Material3d>(mesh)
+            .unwrap()
+            .shader_asset_failure(world)
+            .is_none()
+    );
+
+    evict_runtime_asset::<Material3dShaderAsset>(world, reference)
+        .unwrap()
+        .unwrap();
+    let stock = draw(&mut renderer, world);
+    assert_eq!(pixel(&stock, 8), [255; 4]);
+    assert_eq!(pixel(&stock, 24), [0, 0, 0, 255]);
+    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+        let directory = PathBuf::from(directory);
+        for (name, pixels) in [
+            ("material-reload-last-good.png", red),
+            ("material-reload-fixed.png", blue),
+        ] {
+            write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();
+        }
+    }
+}

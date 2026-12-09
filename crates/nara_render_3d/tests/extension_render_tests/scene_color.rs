@@ -65,7 +65,7 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
 @group(3) @binding(5) var tint_sampler: sampler;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz, input.world_normal, input.world_tangent);
+    return VertexDisplaceOutput(material_storage[0].xyz, input.world_normal, input.world_tangent);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
@@ -85,7 +85,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz, input.world_normal, input.world_tangent);
+    return VertexDisplaceOutput(material_storage[0].xyz, input.world_normal, input.world_tangent);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

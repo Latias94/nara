@@ -6,8 +6,8 @@ use nara_ecs::World;
 use crate::{Color, Extent2d, RenderFramePacket, RenderImage2d};
 
 use super::{
-    GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, SceneComposite,
-    WgpuRenderError,
+    GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope, RenderPassContext,
+    SceneComposite, WgpuRenderError,
     effects_2d::unit,
     pipeline::{BindingCache, FullscreenPipeline},
 };
@@ -23,6 +23,7 @@ pub(super) fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFrameP
 #[derive(Default)]
 pub struct Fxaa {
     filter: Option<Box<TargetFilter>>,
+    scope: PostProcessViewScope,
     effect: EffectState,
 }
 
@@ -37,9 +38,24 @@ impl Fxaa {
         self.filter = Some(Box::new(filter));
         self
     }
+
+    /// Restricts the output to selected world viewports.
+    #[must_use]
+    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+        self.set_view_scope(scope);
+        self
+    }
+
+    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+        self.scope = scope;
+    }
 }
 
 impl PostProcessPass for Fxaa {
+    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+        self.scope.clone()
+    }
+
     fn plan(
         &self,
         _: &World,
@@ -87,6 +103,7 @@ pub struct ColorGrading {
     domain: LutDomain,
     lut: Option<GradingLut>,
     filter: Option<Box<TargetFilter>>,
+    scope: PostProcessViewScope,
     effect: EffectState,
 }
 
@@ -107,6 +124,7 @@ impl ColorGrading {
             domain: LutDomain::Srgb,
             lut: None,
             filter: None,
+            scope: PostProcessViewScope::Target,
             effect: EffectState::default(),
         })
     }
@@ -130,6 +148,17 @@ impl ColorGrading {
     ) -> Self {
         self.filter = Some(Box::new(filter));
         self
+    }
+
+    /// Restricts the output to selected world viewports.
+    #[must_use]
+    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+        self.set_view_scope(scope);
+        self
+    }
+
+    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+        self.scope = scope;
     }
 
     /// Replaces the LUT, reusing its GPU texture whenever the cube size is unchanged.
@@ -214,6 +243,10 @@ impl GradingLut {
 }
 
 impl PostProcessPass for ColorGrading {
+    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+        self.scope.clone()
+    }
+
     fn plan(
         &self,
         _: &World,
@@ -279,6 +312,7 @@ pub struct Vignette {
     smoothness: f32,
     roundness: f32,
     filter: Option<Box<TargetFilter>>,
+    scope: PostProcessViewScope,
     effect: EffectState,
 }
 
@@ -292,6 +326,7 @@ impl Vignette {
             smoothness: unit(smoothness),
             roundness: 0.0,
             filter: None,
+            scope: PostProcessViewScope::Target,
             effect: EffectState::default(),
         }
     }
@@ -305,6 +340,17 @@ impl Vignette {
     ) -> Self {
         self.filter = Some(Box::new(filter));
         self
+    }
+
+    /// Restricts the output to selected world viewports.
+    #[must_use]
+    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+        self.set_view_scope(scope);
+        self
+    }
+
+    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+        self.scope = scope;
     }
 
     /// Interpolates between a vignette fitted to the raster and a circle in physical pixels.
@@ -328,6 +374,10 @@ impl Vignette {
 }
 
 impl PostProcessPass for Vignette {
+    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+        self.scope.clone()
+    }
+
     fn plan(
         &self,
         _: &World,
@@ -376,6 +426,7 @@ pub struct SelectionOutline {
     source: MaskSource,
     color: [f32; 4],
     mask: Option<wgpu::TextureView>,
+    scope: PostProcessViewScope,
     viewports: Vec<[u32; 4]>,
     effect: EffectState,
 }
@@ -412,6 +463,7 @@ impl SelectionOutline {
             source,
             color: [0.0; 4],
             mask: None,
+            scope: PostProcessViewScope::Target,
             viewports: Vec::new(),
             effect: EffectState::default(),
         };
@@ -423,9 +475,24 @@ impl SelectionOutline {
         let a = unit(color.a);
         self.color = [unit(color.r) * a, unit(color.g) * a, unit(color.b) * a, a];
     }
+
+    /// Restricts the output to selected world viewports.
+    #[must_use]
+    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+        self.set_view_scope(scope);
+        self
+    }
+
+    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+        self.scope = scope;
+    }
 }
 
 impl PostProcessPass for SelectionOutline {
+    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+        self.scope.clone()
+    }
+
     fn required_view_transients(&self) -> &[&'static str] {
         match &self.source {
             MaskSource::View(label) if self.color[3] > 0.0 => label,
@@ -752,9 +819,12 @@ impl EffectState {
                 entries: &entries,
             })
         });
-        native
-            .pipeline
-            .draw_to(context.encoder, context.target.view, &[group]);
+        let mut pass = context.begin_color_pass(
+            effect.entry().0,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+        native.pipeline.draw(&mut pass, &[group]);
+        drop(pass);
         context.record_draw_calls(1);
     }
 }

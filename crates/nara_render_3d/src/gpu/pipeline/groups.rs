@@ -10,9 +10,13 @@ use std::{
 
 use nara_ecs::{Entity, World};
 use nara_render_core::{gpu::RenderPassContext, material::Material3dOptions};
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 use crate::{CameraShading3d, Material3d};
 
+#[cfg(not(target_family = "wasm"))]
+use super::create_custom_layout;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, DrawLayer, DrawPass, MaterialLayoutTier,
     MaterialPipelineKey, MeshPipeline, PassPipeline, PipelineKey, Pipelines, PreparedPipeline,
@@ -32,6 +36,7 @@ struct MaterialRequest {
     recorded: HashSet<PassPipeline>,
     candidate: HashSet<PassPipeline>,
     scene_color: bool,
+    reload_failed: bool,
 }
 
 impl MaterialRequests {
@@ -90,6 +95,7 @@ impl MaterialRequests {
                     recorded: HashSet::new(),
                     candidate: HashSet::new(),
                     scene_color: draw.route.scene_color,
+                    reload_failed: scene.instances.live_materials.reload_failed(custom),
                 });
             let mesh = MeshPipeline::for_draw(draw, material.alpha);
             let occluded =
@@ -193,14 +199,40 @@ pub(in crate::gpu) struct DrawPipeline {
 
 type ResourceResults = HashMap<u64, Result<Arc<PreparedResources>, WgpuRenderError>>;
 
+#[derive(Clone, Copy)]
+pub(super) enum GroupShader<'a> {
+    Stock,
+    Custom(&'a CompiledMaterial3d),
+    #[cfg(not(target_family = "wasm"))]
+    NativeReplacement(&'a Arc<CompiledMaterial3d>),
+}
+
+impl<'a> GroupShader<'a> {
+    fn compiled(self) -> Option<&'a CompiledMaterial3d> {
+        match self {
+            Self::Stock => None,
+            Self::Custom(shader) => Some(shader),
+            #[cfg(not(target_family = "wasm"))]
+            Self::NativeReplacement(shader) => Some(shader),
+        }
+    }
+}
+
 impl Pipelines {
     pub(in crate::gpu) fn capture_last_good(
         &mut self,
         world: &World,
         options: &mut HashMap<Entity, Material3dOptions>,
     ) {
-        self.promotions
-            .retain(|entity, _| world.get::<Material3d>(*entity).is_some());
+        self.promotions.retain(|entity, state| {
+            world.get::<Material3d>(*entity).is_some_and(|authored| {
+                state
+                    .promotion
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.material.matches_resident_shader(authored, world))
+            })
+        });
         options.extend(self.promotions.iter().filter_map(|(&entity, state)| {
             Some((entity, state.promotion.active.as_ref()?.material.options()))
         }));
@@ -253,7 +285,7 @@ impl Pipelines {
                 .cloned()
             {
                 match self.material_group(
-                    selected.material.shader(),
+                    GroupShader::Custom(selected.material.shader()),
                     &request.recorded,
                     Some(&selected.pipelines),
                     frame,
@@ -286,15 +318,32 @@ impl Pipelines {
     ) -> Poll<Result<ValidatedMaterial, WgpuRenderError>> {
         let material = &request.material;
         let generation = material.material_gen();
+        let active = state.promotion.active.as_ref();
+        if request.reload_failed && active.is_some() {
+            return Poll::Pending;
+        }
         if let Some((rejected, error)) = &state.resource_error
             && *rejected == generation
         {
             return Poll::Ready(Err(error.clone()));
         }
         state.resource_error = None;
-        let active = state.promotion.active.as_ref();
+        if let Err(error) = material.validate_live_parameters() {
+            let error = WgpuRenderError::Validation(error.to_string());
+            state.resource_error = Some((generation, error.clone()));
+            return Poll::Ready(Err(error));
+        }
+        let shader = GroupShader::Custom(material.shader());
+        #[cfg(not(target_family = "wasm"))]
+        let shader = if material.shader_asset().is_some()
+            && active.is_some_and(|active| active.material.digest() != material.digest())
+        {
+            GroupShader::NativeReplacement(material.shared_shader())
+        } else {
+            shader
+        };
         let pipelines = match self.material_group(
-            material.shader(),
+            shader,
             &request.candidate,
             active.map(|active| &active.pipelines),
             frame,
@@ -379,17 +428,18 @@ impl Pipelines {
 
     fn material_group(
         &mut self,
-        shader: &CompiledMaterial3d,
+        source: GroupShader<'_>,
         passes: &HashSet<PassPipeline>,
         active: Option<&Arc<PipelineGroup>>,
         frame: u64,
     ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
+        let shader = source.compiled().expect("material group requires a shader");
         if let Some(active) = active.filter(|active| active.covers(shader, passes)) {
             return Poll::Ready(Ok(Arc::clone(active)));
         }
         self.ensure_group(
             MaterialPipelineKey::custom(shader),
-            Some(shader),
+            source,
             passes
                 .iter()
                 .copied()
@@ -435,7 +485,7 @@ impl Pipelines {
     pub(super) fn ensure_group(
         &mut self,
         material: MaterialPipelineKey,
-        shader: Option<&CompiledMaterial3d>,
+        shader: GroupShader<'_>,
         passes: HashSet<PassPipeline>,
         active: Option<&Arc<PipelineGroup>>,
         (frame, prewarm): (u64, bool),
@@ -448,11 +498,17 @@ impl Pipelines {
             group.used = frame;
             group.draw_requested |= !prewarm;
             group.prewarm |= prewarm && !matches!(group.validation, ValidationState::Ready(Ok(_)));
-            return match &group.validation {
-                ValidationState::Ready(result) => Poll::Ready(result.clone()),
-                #[cfg(any(target_family = "wasm", test))]
-                ValidationState::Pending(..) => Poll::Pending,
-            };
+            #[cfg(not(target_family = "wasm"))]
+            let completed = group
+                .validation
+                .complete_native(frame, self.redraw_waker.as_ref());
+            let result = group.validation.result();
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(compiled) = completed {
+                group.prewarm = false;
+                self.publish_group(&compiled, frame);
+            }
+            return result;
         }
         #[cfg(any(target_family = "wasm", test))]
         if !prewarm {
@@ -489,6 +545,31 @@ impl Pipelines {
         if missing.is_empty() {
             return Poll::Ready(Ok(Arc::new(group)));
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let GroupShader::NativeReplacement(shader) = shader {
+            let job = match self.compile_replacement(group, shader, missing, frame) {
+                Ok(job) => job,
+                Err(WgpuRenderError::TargetsBusy) => {
+                    self.wake_redraw();
+                    return Poll::Pending;
+                }
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            self.groups.insert(
+                key,
+                TrackedGroup {
+                    validation: ValidationState::Compiling {
+                        job,
+                        last_poll: frame,
+                    },
+                    used: frame,
+                    prewarm: false,
+                    draw_requested: true,
+                },
+            );
+            return Poll::Pending;
+        }
+        let shader = shader.compiled();
         let device = self.device.clone();
         let create = || {
             self.compile_group(&mut group, shader, missing, frame)?;
@@ -506,16 +587,10 @@ impl Pipelines {
             state => state,
         };
         let validation = state.poll(self.redraw_waker.as_ref());
-        let result = match &validation {
-            ValidationState::Ready(result) => {
-                if let Ok(group) = result {
-                    self.publish_group(group, frame);
-                }
-                Poll::Ready(result.clone())
-            }
-            #[cfg(any(target_family = "wasm", test))]
-            ValidationState::Pending(..) => Poll::Pending,
-        };
+        let result = validation.result();
+        if let Poll::Ready(Ok(group)) = &result {
+            self.publish_group(group, frame);
+        }
         if !prewarm || !matches!(result, Poll::Ready(Ok(_))) {
             self.groups.insert(
                 key,
@@ -575,14 +650,7 @@ impl Pipelines {
     ) -> Result<(), WgpuRenderError> {
         let (shader, layout) = if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
-            (
-                self.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("nara_custom_material_3d"),
-                        source: wgpu::ShaderSource::Wgsl(shader.source().into()),
-                    }),
-                layout,
-            )
+            (create_shader(&self.device, shader), layout)
         } else {
             (
                 self.stock_shader(group.material.tier, group.material.fallback),
@@ -595,6 +663,36 @@ impl Pipelines {
             group.passes.insert(pass, (pipeline, layout.clone()));
         }
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn compile_replacement(
+        &mut self,
+        mut group: PipelineGroup,
+        shader: &Arc<CompiledMaterial3d>,
+        missing: Vec<PassPipeline>,
+        frame: u64,
+    ) -> Result<NativePipelineJob<Arc<PipelineGroup>>, WgpuRenderError> {
+        let shader = Arc::clone(shader);
+        let compiler = self.pipeline_compiler(group.material.tier);
+        let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
+        let job = NativePipelineJob::start(move || {
+            validate_custom_pipeline(&compiler.device, || {
+                let layout = match cached_layout {
+                    Some(layout) => Some(layout),
+                    None => create_custom_layout(&compiler.device, shader.resource_layout())?,
+                };
+                let shader = create_shader(&compiler.device, &shader);
+                for pass in missing {
+                    let pipeline = compiler.create(pass, &shader, layout.as_ref());
+                    group.passes.insert(pass, (pipeline, layout.clone()));
+                }
+                Ok(Arc::new(group))
+            })?
+        })?;
+        // If the worker already finished, schedule the frame that will publish its result.
+        job.set_waker(self.redraw_waker.as_ref());
+        Ok(job)
     }
 
     fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
@@ -618,4 +716,11 @@ impl Pipelines {
             waker.wake_by_ref();
         }
     }
+}
+
+fn create_shader(device: &wgpu::Device, shader: &CompiledMaterial3d) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_custom_material_3d"),
+        source: wgpu::ShaderSource::Wgsl(shader.source().into()),
+    })
 }
