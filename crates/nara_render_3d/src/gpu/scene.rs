@@ -153,6 +153,7 @@ pub(super) struct ViewSettings {
     pub(super) cut: Option<u64>,
     pub(super) jitter: Option<crate::TemporalJitter3d>,
     pub(super) motion_vectors: bool,
+    pub(super) ssr: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
     fog: Option<Fog3d>,
     exposure: f32,
@@ -253,6 +254,15 @@ impl Scene {
             let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let background = Background::capture(world, view.camera_entity);
+            let effects = frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit;
+            let taa = effects
+                && world
+                    .get::<crate::TaaSettings>(view.camera_entity)
+                    .is_some();
+            let motion_blur = effects
+                && world
+                    .get::<crate::MotionBlurSettings>(view.camera_entity)
+                    .is_some();
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,
@@ -281,10 +291,18 @@ impl Scene {
                     jitter: camera
                         .and(world.get::<crate::TemporalJitter3d>(view.camera_entity))
                         .copied()
+                        .or_else(|| taa.then(crate::TemporalJitter3d::default))
                         .filter(|jitter| jitter.enabled),
-                    motion_vectors: camera
-                        .and(world.get::<crate::MotionVectors3d>(view.camera_entity))
-                        .is_some_and(|motion| motion.enabled),
+                    motion_vectors: taa
+                        || motion_blur
+                        || camera
+                            .and(world.get::<crate::MotionVectors3d>(view.camera_entity))
+                            .is_some_and(|motion| motion.enabled),
+                    ssr: effects
+                        && shading == CameraShading3d::Lit
+                        && world
+                            .get::<crate::SsrSettings>(view.camera_entity)
+                            .is_some(),
                     auto_exposure: world
                         .get::<crate::AutoExposure3d>(view.camera_entity)
                         .copied()
@@ -681,6 +699,27 @@ impl Camera {
             clip.w_axis = Vec4::new(0.0, 0.0, clip.w_axis.z, 0.0);
         }
         clip
+    }
+
+    pub(super) fn world_to_view_normal(self) -> Mat3 {
+        self.mapping
+            .world_to_view_normal_matrix()
+            .unwrap_or_else(|| {
+                let inverse = self.mapping.clip_to_world_matrix();
+                Mat3::from_cols(
+                    inverse.x_axis.truncate().normalize_or_zero(),
+                    inverse.y_axis.truncate().normalize_or_zero(),
+                    -self.forward,
+                )
+                .transpose()
+            })
+    }
+
+    pub(super) fn post_projection(self) -> Mat4 {
+        self.mapping.view_to_clip_matrix().unwrap_or_else(|| {
+            let origin = self.position(None);
+            self.relative_clip(origin) * Mat4::from_mat3(self.world_to_view_normal().transpose())
+        })
     }
 
     pub(super) fn prepare_temporal(

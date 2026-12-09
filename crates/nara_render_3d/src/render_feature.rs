@@ -27,8 +27,11 @@ impl Render3dShared {
 
     /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
     /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
-    /// Alpha is one for a reconstructed surface and zero for background (RGBA all zero).
     /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
+    /// Alpha is zero for background and one for a geometric normal without PBR data.
+    /// With SSR enabled, opaque and masked PBR surfaces encode alpha as `1024 + r + 32 * f`,
+    /// where `r` is perceptual roughness and `f` is the square root of luminance F0, each
+    /// quantized to `0..=31`. The 4× producer uses the same closest sample as depth.
     pub const NORMAL_LABEL: &str = "3d.normal";
 
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.

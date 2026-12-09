@@ -26,6 +26,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stock = SHADERS.iter();
     #[cfg(feature = "material-3d")]
     let stock = stock.chain(material_3d::SHADERS);
+    #[cfg(all(feature = "wgpu", feature = "scene-3d"))]
+    let camera_post = BuiltinShader::stock("CAMERA_POST", "post::camera_post");
+    #[cfg(all(feature = "wgpu", feature = "scene-3d"))]
+    let stock = stock.chain([&camera_post]);
     let out = write_builtins(&resolver, stock)?;
     if cfg!(feature = "shader-wesl") {
         write_public_helpers(

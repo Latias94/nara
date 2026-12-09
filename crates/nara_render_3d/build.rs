@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .join("shaders");
     println!("cargo:shaders_dir={}", shaders.display());
     let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders, core_shaders]);
+    let resolver = MultiRootResolver::new([shaders, core_shaders.clone()]);
     let out = write_builtins(&resolver, SHADERS)?;
     // Material bases already contain the imported PBR declarations and their authored hooks.
     let view = include_str!("shaders/pbr/motion_view.wesl");
@@ -100,5 +100,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         .split_once("// Material replay declarations.")
         .ok_or("missing material replay declarations")?;
     fs::write(out.join("motion_material.txt"), format!("{view}\n{replay}"))?;
+    let reflectance = core_shaders.join("post/reflectance_mesh.wesl");
+    let packing = core_shaders.join("post/surface_reflectance.wesl");
+    println!("cargo:rerun-if-changed={}", reflectance.display());
+    println!("cargo:rerun-if-changed={}", packing.display());
+    let source = fs::read_to_string(reflectance)?;
+    let (_, replay) = source
+        .split_once("// Material replay declarations.")
+        .ok_or("missing reflectance replay declarations")?;
+    let source = fs::read_to_string(packing)?;
+    let (encoder, _) = source
+        .split_once("// Decode for screen-space reflections.")
+        .ok_or("missing reflectance encoder")?;
+    fs::write(
+        out.join("reflectance_material.txt"),
+        format!("{encoder}\n{replay}"),
+    )?;
     Ok(())
 }

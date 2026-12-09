@@ -1,4 +1,4 @@
-use nara_core::{Mat4, Vec3, Vec4};
+use nara_core::{Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::Entity;
 
 use super::*;
@@ -67,6 +67,8 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
     let metadata = View3dMetadata {
         view_proj: Mat4::IDENTITY,
         inv_view_proj: Mat4::IDENTITY,
+        projection: Mat4::IDENTITY,
+        jitter_pixels: Vec2::ZERO,
         camera_position: Vec3::X,
         viewport,
         attachment_extent: extent,

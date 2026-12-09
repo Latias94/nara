@@ -657,8 +657,9 @@ impl RenderViewPass for Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.begin_frame(self.frame);
             gpu.meshes.prune(self.frame, 3);
-            gpu.geometry.prune();
+            gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
+            gpu.normal.prune(self.frame);
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(self.frame);
             gpu.ibl.begin_frame();
@@ -967,6 +968,8 @@ impl RenderViewPass for Gpu3dPass {
                 View3dMetadata {
                     view_proj,
                     inv_view_proj,
+                    projection: jitter.raster_clip(batches.camera.post_projection()),
+                    jitter_pixels: jitter.current_pixels,
                     camera_position: batches.camera.position(settings),
                     viewport: view.viewport,
                     attachment_extent,
@@ -1250,15 +1253,13 @@ impl RenderViewPass for Gpu3dPass {
                     );
                 return Ok(());
             }
-            schedule::NORMAL | schedule::NORMAL_LOAD => {
-                return gtao::record_normals(
-                    context,
-                    &mut gpu.normal,
-                    (view, jitter),
-                    pass.read(0)?.target,
-                    pass.write(0)?.target,
-                    step == schedule::NORMAL_LOAD,
-                );
+            schedule::NORMAL
+            | schedule::NORMAL_LOAD
+            | schedule::NORMAL_MSAA
+            | schedule::NORMAL_MSAA_LOAD => {
+                return gpu
+                    .normal
+                    .record(context, (view, jitter), pass, step, self.frame);
             }
             schedule::OUTLINE_CLEAR => {
                 gpu.msaa
@@ -1387,6 +1388,9 @@ impl RenderViewPass for Gpu3dPass {
             &mut self.after_transparent[..],
         ];
         match step {
+            schedule::REFLECTANCE | schedule::REFLECTANCE_LOAD => {
+                gpu.record_reflectance(context, record, pass, step == schedule::REFLECTANCE_LOAD)
+            }
             schedule::MOTION | schedule::MOTION_LOAD => {
                 let inputs = motion::MotionInputs::new(
                     batches.camera,
@@ -1582,7 +1586,7 @@ struct DeviceData {
     lightmaps: LightmapCache,
     probe_buffer: ProbeBuffer,
     gtao: Option<GtaoPipelines>,
-    normal: Option<wgpu::RenderPipeline>,
+    normal: gtao::NormalPipelines,
     msaa: Option<MsaaPipelines>,
     motion: motion::MotionPipelines,
 }
@@ -1610,7 +1614,7 @@ impl DeviceData {
             lightmaps: LightmapCache::default(),
             probe_buffer: ProbeBuffer::default(),
             gtao: None,
-            normal: None,
+            normal: gtao::NormalPipelines::default(),
             msaa: None,
             motion: motion::MotionPipelines::default(),
         }
@@ -1901,6 +1905,7 @@ enum DrawPass {
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),
     Motion(MsaaSamples, bool),
+    Reflectance(MsaaSamples),
     Outline(MsaaSamples),
     Shadow,
 }
@@ -1908,7 +1913,7 @@ enum DrawPass {
 impl DrawPass {
     fn uses_surface(self, alpha: Alpha) -> bool {
         match self {
-            Self::Scene(..) => true,
+            Self::Scene(..) | Self::Reflectance(..) => true,
             Self::Wireframe(..) => false,
             Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == Alpha::Mask,
             Self::Outline(..) => alpha != Alpha::Opaque,

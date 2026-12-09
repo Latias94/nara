@@ -389,6 +389,11 @@ impl<'a> RenderPassContext<'a> {
         self.work.created_geometry_bind_group_calls += 1;
     }
 
+    /// Counts a new binding allocated by a post-process pass or its attachment producer.
+    pub fn record_post_process_bind_group_creation(&mut self) {
+        self.work.created_post_process_bind_group_calls += 1;
+    }
+
     pub fn create_sampled_texture(
         &mut self,
         label: &str,

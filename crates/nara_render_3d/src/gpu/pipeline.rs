@@ -117,6 +117,7 @@ pub(super) enum PassPipeline {
     Sky(wgpu::TextureFormat, MsaaSamples, bool),
     Depth(MeshPipeline, MsaaSamples, bool),
     Motion(MeshPipeline, MsaaSamples, bool),
+    Reflectance(MeshPipeline, MsaaSamples),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
@@ -134,6 +135,7 @@ impl PassPipeline {
                 samples,
                 wireframe,
             ),
+            DrawPass::Reflectance(samples) => Self::Reflectance(key, samples),
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
             DrawPass::Shadow => Self::Shadow(MeshPipeline {
                 dithered: false,
@@ -144,7 +146,7 @@ impl PassPipeline {
 
     fn uses_hooks(self, material: &CompiledMaterial3d) -> bool {
         let hooks = material.hooks();
-        matches!(self, Self::Mesh(..))
+        matches!(self, Self::Mesh(..) | Self::Reflectance(..))
             || hooks.vertex_displace
             || hooks.surface_override
                 && match self {
@@ -457,14 +459,14 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let mut motion_shaders = MotionShaders::default();
-        let motion = motion_shaders.for_pass(
+        let mut replay_shaders = ReplayShaders::default();
+        let replay = replay_shaders.for_pass(
             &self.device,
             kind,
             (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier)),
         );
-        let shader = if let Some(motion) = motion {
-            motion.module.clone()
+        let shader = if let Some(replay) = replay {
+            replay.module.clone()
         } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
             self.atmospheric_shader
                 .get_or_insert_with(|| {
@@ -478,7 +480,7 @@ impl Pipelines {
         } else {
             self.stock_shader(tier, fallback)
         };
-        let pipeline = self.create_pipeline(kind, tier, &shader, None, motion);
+        let pipeline = self.create_pipeline(kind, tier, &shader, None, replay);
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
     }
@@ -502,12 +504,12 @@ impl Pipelines {
         tier: MaterialLayoutTier,
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
-        motion: Option<&MotionShader>,
+        replay: Option<&ReplayShader>,
     ) -> wgpu::RenderPipeline {
         #[cfg(test)]
         self.creations.set(self.creations.get() + 1);
-        self.pipeline_compiler(tier, motion.is_some())
-            .create(kind, shader, group, motion)
+        self.pipeline_compiler(tier, matches!(kind, PassPipeline::Motion(..)))
+            .create(kind, shader, group, replay)
     }
 
     pub(super) fn motion_view_layout(&self) -> &wgpu::BindGroupLayout {
@@ -576,7 +578,7 @@ impl PipelineCompiler {
         kind: PassPipeline,
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
-        motion: Option<&MotionShader>,
+        replay: Option<&ReplayShader>,
     ) -> wgpu::RenderPipeline {
         let device = &self.device;
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
@@ -664,6 +666,25 @@ impl PipelineCompiler {
                 },
                 Some(color_target(motion::FORMAT, false)),
             ),
+            PassPipeline::Reflectance(key, _) => (
+                &self.depth,
+                true,
+                "vs_mesh",
+                Some(match (key.alpha == Alpha::Mask, key.dithered) {
+                    (false, false) => "fs_opaque",
+                    (true, false) => "fs_mask",
+                    (false, true) => "fs_opaque_lod",
+                    (true, true) => "fs_mask_lod",
+                }),
+                key.primitive(),
+                false,
+                wgpu::CompareFunction::Equal,
+                Some(wgpu::ColorTargetState {
+                    format: super::gtao::NORMAL_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALPHA,
+                }),
+            ),
             PassPipeline::Outline(key, _, occluded) => (
                 &self.depth,
                 key.alpha != Alpha::Opaque,
@@ -709,16 +730,15 @@ impl PipelineCompiler {
         };
         let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..) if key.indirect);
         let vertex = if indirect { "vs_mesh_indirect" } else { vertex };
-        let motion_entries = motion.map(|shader| {
-            (
-                format!("{}{}", shader.prefix, vertex),
-                fragment.map(|entry| format!("{}{}", shader.prefix, entry)),
-            )
-        });
-        let (shader, vertex, fragment) = motion_entries.as_ref().zip(motion).map_or(
-            (shader, vertex, fragment),
-            |((vertex, fragment), motion)| (&motion.module, vertex.as_str(), fragment.as_deref()),
-        );
+        let replay_vertex = replay
+            .filter(|_| matches!(kind, PassPipeline::Motion(..)))
+            .map(|shader| format!("{}{}", shader.prefix, vertex));
+        let replay_fragment = replay
+            .zip(fragment)
+            .map(|(shader, entry)| format!("{}{}", shader.prefix, entry));
+        let shader = replay.map_or(shader, |replay| &replay.module);
+        let vertex = replay_vertex.as_deref().unwrap_or(vertex);
+        let fragment = replay_fragment.as_deref().or(fragment);
         let mesh_buffers = [
             Some(Vertex::LAYOUT),
             Some(wgpu::VertexBufferLayout {
@@ -737,6 +757,7 @@ impl PipelineCompiler {
             | PassPipeline::Sky(_, samples, _)
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Motion(_, samples, _)
+            | PassPipeline::Reflectance(_, samples)
             | PassPipeline::Outline(_, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
@@ -817,60 +838,89 @@ impl PipelineCompiler {
     }
 }
 
-struct MotionShader {
+struct ReplayShader {
     module: wgpu::ShaderModule,
     prefix: String,
 }
 
 #[derive(Default)]
-struct MotionShaders([Option<MotionShader>; 2]);
+struct ReplayShaders {
+    motion: [Option<ReplayShader>; 2],
+    reflectance: Option<ReplayShader>,
+}
 
-impl MotionShaders {
+impl ReplayShaders {
     fn for_pass(
         &mut self,
         device: &wgpu::Device,
         pass: PassPipeline,
         material: Option<&str>,
-    ) -> Option<&MotionShader> {
-        let PassPipeline::Motion(_, samples, _) = pass else {
-            return None;
-        };
-        let per_sample = samples == MsaaSamples::X4;
-        Some(
-            self.0[usize::from(per_sample)]
-                .get_or_insert_with(|| MotionShader::new(device, material, per_sample)),
-        )
+    ) -> Option<&ReplayShader> {
+        match pass {
+            PassPipeline::Motion(_, samples, _) => {
+                let per_sample = samples == MsaaSamples::X4;
+                Some(
+                    self.motion[usize::from(per_sample)]
+                        .get_or_insert_with(|| ReplayShader::motion(device, material, per_sample)),
+                )
+            }
+            PassPipeline::Reflectance(..) => Some(self.reflectance.get_or_insert_with(|| {
+                // Keep the cooked material base byte-for-byte stable and append the replay only
+                // to this pipeline's module. Material and vertex hooks still run as authored.
+                ReplayShader::append(
+                    device,
+                    material.unwrap_or(PBR),
+                    "nara_reflectance_",
+                    include_str!(concat!(env!("OUT_DIR"), "/reflectance_material.txt")),
+                )
+            })),
+            _ => None,
+        }
     }
 }
 
-impl MotionShader {
-    fn new(device: &wgpu::Device, material: Option<&str>, per_sample: bool) -> Self {
+impl ReplayShader {
+    fn motion(device: &wgpu::Device, material: Option<&str>, per_sample: bool) -> Self {
         const PREFIX: &str = "nara_motion_";
         const SAMPLE_INTERPOLATION: &str = "@interpolate(perspective, sample)";
         const EXTENSION: &str = include_str!(concat!(env!("OUT_DIR"), "/motion_material.txt"));
-        let mut prefix = PREFIX.to_owned();
-        let source = if let Some(material) = material {
-            // Authored materials may define their own helpers with this prefix.
-            while material.contains(&prefix) {
-                prefix.push('_');
-            }
-            let extension = EXTENSION.replace(PREFIX, &prefix);
-            let extension = if per_sample {
-                extension
+        if let Some(material) = material {
+            return if per_sample {
+                Self::append(device, material, PREFIX, EXTENSION)
             } else {
-                extension.replace(SAMPLE_INTERPOLATION, "")
+                Self::append(
+                    device,
+                    material,
+                    PREFIX,
+                    &EXTENSION.replace(SAMPLE_INTERPOLATION, ""),
+                )
             };
-            Cow::Owned(format!("{material}\n\n{extension}"))
+        }
+        let stock = crate::shader::builtin::MOTION_MESH;
+        let source = if per_sample {
+            Cow::Borrowed(stock)
         } else {
-            let stock = crate::shader::builtin::MOTION_MESH;
-            if per_sample {
-                Cow::Borrowed(stock)
-            } else {
-                Cow::Owned(stock.replace(SAMPLE_INTERPOLATION, ""))
-            }
+            Cow::Owned(stock.replace(SAMPLE_INTERPOLATION, ""))
         };
+        Self::new(device, PREFIX.to_owned(), source)
+    }
+
+    fn append(device: &wgpu::Device, material: &str, base_prefix: &str, extension: &str) -> Self {
+        let mut prefix = base_prefix.to_owned();
+        while material.contains(&prefix) {
+            prefix.push('_');
+        }
+        let extension = extension.replace(base_prefix, &prefix);
+        Self::new(
+            device,
+            prefix,
+            Cow::Owned(format!("{material}\n\n{extension}")),
+        )
+    }
+
+    fn new(device: &wgpu::Device, prefix: String, source: Cow<'_, str>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_motion_mesh"),
+            label: Some("nara_3d_material_replay"),
             source: wgpu::ShaderSource::Wgsl(source),
         });
         Self { module, prefix }

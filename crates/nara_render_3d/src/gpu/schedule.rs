@@ -7,7 +7,7 @@ use nara_render_core::{
 use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d};
 
 use super::{
-    Gpu3dPass, gtao, ibl, local_shadows, motion, msaa,
+    DrawPass, Gpu3dPass, gtao, ibl, local_shadows, motion, msaa,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
     scene::ViewSettings,
     shadows, validate_viewport,
@@ -52,6 +52,10 @@ pub(super) const MOTION_BACKGROUND: u8 = 35;
 pub(super) const MOTION: u8 = 36;
 pub(super) const MOTION_LOAD: u8 = 37;
 pub(super) const MOTION_RESOLVE: u8 = 38;
+pub(super) const REFLECTANCE: u8 = 39;
+pub(super) const REFLECTANCE_LOAD: u8 = 40;
+pub(super) const NORMAL_MSAA: u8 = 41;
+pub(super) const NORMAL_MSAA_LOAD: u8 = 42;
 
 #[derive(Clone, Default)]
 pub(super) struct SharedPlan {
@@ -256,6 +260,9 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+    let reflectance = publish_normal
+        && settings.is_some_and(|settings| settings.ssr)
+        && !batches.all_opaque().is_empty();
     let needs_final_depth = keep_depth || publish_depth || publish_normal;
     let prior_scene = graph.scene_color();
     let baked = renderer
@@ -311,7 +318,7 @@ pub(super) fn plan(
                 preserves_outside,
             )?;
             if publish_normal {
-                plan_normals(graph, depth, preserves_outside)?;
+                plan_normals(graph, depth, None, preserves_outside)?;
             }
             if keep_depth {
                 graph.set_view_depth(depth);
@@ -426,10 +433,12 @@ pub(super) fn plan(
     });
 
     let (opaque_color, color_input) = if multisampled {
-        let color = graph.transient(
-            "3d.msaa_color",
-            msaa::color_descriptor(extent, graph.format()),
-        );
+        let mut descriptor = msaa::color_descriptor(extent, graph.format());
+        if reflectance {
+            // The material replay takes over this allocation after the MSAA color resolve.
+            descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        }
+        let color = graph.transient("3d.msaa_color", descriptor);
         if seed_prior {
             graph.add_pass(PassId("3d.msaa_seed"), MSAA_SEED, &[prior_scene], &[color]);
             (graph.next_version(color), Some(color))
@@ -781,22 +790,45 @@ pub(super) fn plan(
     } else {
         raster_depth
     };
-    if publish_normal {
-        plan_normals(graph, final_depth, preserves_outside)?;
-    }
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
     let mut materials = renderer.material_requests.borrow_mut();
+    let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
+    if reflectance {
+        plan_reflectance(
+            graph,
+            [raster_depth, final_depth],
+            opaque_snapshot,
+            samples,
+            preserves_outside,
+        )?;
+        materials.capture_opaque_replay(
+            &renderer.scene,
+            batches,
+            DrawPass::Reflectance(samples),
+            &renderer.draws.instances,
+        );
+    } else if publish_normal {
+        plan_normals(graph, final_depth, None, preserves_outside)?;
+    }
     if motion {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.
         plan_motion(
             graph,
             Some((raster_depth, samples)),
-            scene_color_copy.filter(|_| scene_color_opaque),
+            opaque_snapshot,
             preserves_outside,
         )?;
-        materials.capture_motion(&renderer.scene, batches, samples, &renderer.draws.instances);
+        materials.capture_opaque_replay(
+            &renderer.scene,
+            batches,
+            DrawPass::Motion(
+                samples,
+                batches.shading == crate::CameraShading3d::Wireframe,
+            ),
+            &renderer.draws.instances,
+        );
     }
     materials.capture(
         &renderer.scene,
@@ -994,8 +1026,9 @@ fn plan_depth_resolve(
 fn plan_normals(
     graph: &mut ViewGraph<'_>,
     depth: ResourceId,
+    samples: Option<[ResourceId; 2]>,
     load: bool,
-) -> Result<(), WgpuRenderError> {
+) -> Result<ResourceId, WgpuRenderError> {
     let (normals, prior) = plan_attachment(
         graph,
         Render3dShared::NORMAL_LABEL,
@@ -1003,13 +1036,49 @@ fn plan_normals(
         true,
         load,
     )?;
-    let reads = [depth, prior.unwrap_or(depth)];
+    let mut reads = vec![depth];
+    reads.extend(samples.into_iter().flatten());
+    reads.extend(prior);
+    let step = match (samples.is_some(), prior.is_some()) {
+        (false, false) => NORMAL,
+        (false, true) => NORMAL_LOAD,
+        (true, false) => NORMAL_MSAA,
+        (true, true) => NORMAL_MSAA_LOAD,
+    };
     graph.add_pass(
         PassId(Render3dShared::NORMAL_LABEL),
-        if prior.is_some() { NORMAL_LOAD } else { NORMAL },
-        &reads[..1 + usize::from(prior.is_some())],
+        step,
+        &reads,
         &[normals],
     );
+    Ok(normals)
+}
+
+fn plan_reflectance(
+    graph: &mut ViewGraph<'_>,
+    [raster_depth, depth]: [ResourceId; 2],
+    scene_color: Option<ResourceId>,
+    samples: MsaaSamples,
+    preserve: bool,
+) -> Result<(), WgpuRenderError> {
+    let mut reads = vec![raster_depth];
+    let (step, target) = if samples == MsaaSamples::X4 {
+        let mut descriptor = msaa::color_descriptor(graph.extent(), gtao::NORMAL_FORMAT);
+        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        (
+            REFLECTANCE,
+            graph.transient("3d.normal_samples", descriptor),
+        )
+    } else {
+        let normal = plan_normals(graph, depth, None, preserve)?;
+        reads.push(normal);
+        (REFLECTANCE_LOAD, graph.next_version(normal))
+    };
+    reads.extend(scene_color);
+    graph.add_pass(PassId("3d.reflectance"), step, &reads, &[target]);
+    if samples == MsaaSamples::X4 {
+        plan_normals(graph, depth, Some([target, raster_depth]), preserve)?;
+    }
     Ok(())
 }
 

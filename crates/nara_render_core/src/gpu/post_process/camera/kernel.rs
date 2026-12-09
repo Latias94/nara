@@ -1,0 +1,296 @@
+use std::{collections::HashMap, mem::size_of};
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::gpu::{
+    GpuEpoch, RenderPassContext, View3dMetadata, WgpuRenderError, begin_color_pass,
+    sampler_layout_entry, texture_layout_entry,
+};
+
+use super::super::{
+    SceneComposite,
+    pipeline::{BindingCache, bind_group, binding, create_fullscreen_pipeline},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct CameraUniform {
+    projection: [[f32; 4]; 4],
+    inverse_projection: [[f32; 4]; 4],
+    viewport: [f32; 4],
+    bounds: [f32; 4],
+    parameters: [f32; 4],
+    extra: [f32; 4],
+}
+
+impl CameraUniform {
+    pub(super) fn new(view: View3dMetadata, parameters: [f32; 4], extra: [f32; 4]) -> Self {
+        let rect = view.viewport;
+        Self {
+            projection: view.projection.to_cols_array_2d(),
+            inverse_projection: view.projection.inverse().to_cols_array_2d(),
+            viewport: [
+                rect.physical_x,
+                rect.physical_y,
+                rect.physical_width,
+                rect.physical_height,
+            ]
+            .map(|pixel| pixel as f32),
+            bounds: view.scene_color_bounds.to_array(),
+            parameters,
+            extra,
+        }
+    }
+
+    pub(super) fn scissor(&self) -> [u32; 4] {
+        self.viewport.map(|pixel| pixel as u32)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Kernel {
+    Taa,
+    MotionBlur,
+    DepthOfField,
+    Ssr,
+}
+
+impl Kernel {
+    const fn entries(self) -> (&'static str, Option<(&'static str, wgpu::TextureFormat)>) {
+        match self {
+            Self::Taa => ("fs_taa", Some(("fs_sharpen", SceneComposite::FORMAT))),
+            Self::MotionBlur => (
+                "fs_motion_blur",
+                Some(("fs_motion_tiles", wgpu::TextureFormat::Rg16Float)),
+            ),
+            Self::DepthOfField => ("fs_depth_of_field", None),
+            Self::Ssr => ("fs_ssr", None),
+        }
+    }
+}
+
+pub(super) struct NativeKernel {
+    kind: Kernel,
+    device: Option<DeviceKernel>,
+    frame: u64,
+    used: u64,
+}
+
+impl NativeKernel {
+    pub(super) const fn new(kind: Kernel) -> Self {
+        Self {
+            kind,
+            device: None,
+            frame: 0,
+            used: 0,
+        }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        self.used = 0;
+        if let Some(device) = &mut self.device {
+            device.bindings.prune(self.frame);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.device = None;
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        uniform: &CameraUniform,
+    ) -> Result<CameraDraw<'_>, WgpuRenderError> {
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| device.epoch != context.epoch)
+        {
+            self.clear();
+        }
+        let device = self
+            .device
+            .get_or_insert_with(|| DeviceKernel::new(context, self.kind));
+        // Queue writes precede every encoded pass. Give each invocation, including those on
+        // later image targets, its own aligned range until the renderer submits the frame.
+        let offset = self.used * device.stride;
+        let end = offset + device.stride;
+        let limits = context.device.limits();
+        let dynamic_offset = u32::try_from(offset)
+            .map_err(|_| WgpuRenderError::Capacity("camera post uniform offsets"))?;
+        if end > limits.max_buffer_size {
+            return Err(WgpuRenderError::Capacity("camera post uniform buffer"));
+        }
+        if end > device.uniforms.size() {
+            device.uniforms =
+                uniform_buffer(context, end.next_power_of_two().min(limits.max_buffer_size));
+            device.bindings.0.clear();
+        }
+        context.write_buffer(&device.uniforms, offset, bytemuck::bytes_of(uniform));
+        self.used += 1;
+        Ok(CameraDraw {
+            device,
+            frame: self.frame,
+            dynamic_offset,
+        })
+    }
+}
+
+struct DeviceKernel {
+    epoch: GpuEpoch,
+    stride: u64,
+    uniforms: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    secondary: Option<wgpu::RenderPipeline>,
+    bindings: BindingCache<[wgpu::TextureView; 4], wgpu::BindGroup>,
+}
+
+const UNIFORM_SIZE: Option<wgpu::BufferSize> =
+    wgpu::BufferSize::new(size_of::<CameraUniform>() as u64);
+
+impl DeviceKernel {
+    fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Self {
+        let device = context.device;
+        let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
+            device.limits().min_uniform_buffer_offset_alignment,
+        ));
+        let uniforms = uniform_buffer(context, stride);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_camera_post"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: UNIFORM_SIZE,
+                    },
+                    count: None,
+                },
+                texture_layout_entry(1),
+                sampler_layout_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                texture_layout_entry(4),
+                texture_layout_entry(5),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_camera_post"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara_camera_post"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::CAMERA_POST.into()),
+        });
+        let pipeline = |entry, format: wgpu::TextureFormat| {
+            create_fullscreen_pipeline(
+                device,
+                entry,
+                Some(&pipeline_layout),
+                (&shader, "vs_main"),
+                (&shader, entry),
+                format.into(),
+            )
+        };
+        let (entry, secondary) = kind.entries();
+        Self {
+            epoch: context.epoch,
+            stride,
+            uniforms,
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("nara_camera_post_linear"),
+                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            layout,
+            pipeline: pipeline(entry, SceneComposite::FORMAT),
+            secondary: secondary.map(|(entry, format)| pipeline(entry, format)),
+            bindings: BindingCache(HashMap::new()),
+        }
+    }
+}
+
+pub(super) struct CameraDraw<'a> {
+    device: &'a mut DeviceKernel,
+    frame: u64,
+    dynamic_offset: u32,
+}
+
+impl CameraDraw<'_> {
+    pub(super) fn draw(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        secondary: bool,
+        (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
+        textures: [&wgpu::TextureView; 4],
+    ) {
+        let device = &mut self.device;
+        let group = device
+            .bindings
+            .get_or_create(&textures.map(Clone::clone), self.frame, || {
+                context.record_post_process_bind_group_creation();
+                bind_group(
+                    context.device,
+                    "nara_camera_post",
+                    &device.layout,
+                    &[
+                        binding(
+                            0,
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &device.uniforms,
+                                offset: 0,
+                                size: UNIFORM_SIZE,
+                            }),
+                        ),
+                        binding(1, wgpu::BindingResource::TextureView(textures[0])),
+                        binding(2, wgpu::BindingResource::Sampler(&device.sampler)),
+                        binding(3, wgpu::BindingResource::TextureView(textures[1])),
+                        binding(4, wgpu::BindingResource::TextureView(textures[2])),
+                        binding(5, wgpu::BindingResource::TextureView(textures[3])),
+                    ],
+                )
+            });
+        let pipeline = if secondary {
+            device.secondary.as_ref().expect("secondary camera kernel")
+        } else {
+            &device.pipeline
+        };
+        let mut pass = begin_color_pass(
+            context.encoder,
+            target,
+            "nara_camera_post",
+            wgpu::LoadOp::Load,
+        );
+        pass.set_scissor_rect(x, y, width, height);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[self.dynamic_offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+    }
+}
+
+fn uniform_buffer(context: &mut RenderPassContext<'_>, size: u64) -> wgpu::Buffer {
+    context.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_camera_post_uniforms"),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}

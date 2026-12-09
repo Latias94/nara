@@ -19,8 +19,8 @@ use crate::{CameraShading3d, Material3d};
 use super::create_custom_layout;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, DrawLayer, DrawPass, MaterialLayoutTier,
-    MaterialPipelineKey, MeshPipeline, MotionShaders, PassPipeline, PipelineKey, Pipelines,
-    PreparedPipeline, WgpuRenderError,
+    MaterialPipelineKey, MeshPipeline, PassPipeline, PipelineKey, Pipelines, PreparedPipeline,
+    ReplayShaders, WgpuRenderError,
     promotion::{Promotion, ValidationState, resource_readiness},
 };
 use crate::gpu::{
@@ -45,22 +45,17 @@ struct MaterialRequest {
 }
 
 impl MaterialRequests {
-    pub(in crate::gpu) fn capture_motion(
+    pub(in crate::gpu) fn capture_opaque_replay(
         &mut self,
         scene: &Scene,
         view: &ViewBatches,
-        samples: crate::MsaaSamples,
+        pass: DrawPass,
         instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
         for batch in view.all_opaque() {
             for &index in &instances[batch.instances.start as usize..batch.instances.end as usize] {
-                self.add(
-                    scene,
-                    index as usize,
-                    DrawPass::Motion(samples, wireframe),
-                    wireframe,
-                );
+                self.add(scene, index as usize, pass, wireframe);
             }
         }
     }
@@ -734,7 +729,10 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let motion_source = shader.map(CompiledMaterial3d::source);
+        let replay_source = shader.map_or_else(
+            || super::fallback_source(group.material.tier),
+            CompiledMaterial3d::source,
+        );
         let (shader, layout) = if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
             (create_shader(&self.device, shader), layout)
@@ -744,11 +742,11 @@ impl Pipelines {
                 None,
             )
         };
-        let mut motion_shaders = MotionShaders::default();
+        let mut replay_shaders = ReplayShaders::default();
         for pass in missing {
-            let motion = motion_shaders.for_pass(&self.device, pass, motion_source);
+            let replay = replay_shaders.for_pass(&self.device, pass, Some(replay_source));
             let pipeline =
-                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), motion);
+                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), replay);
             group.passes.insert(pass, (pipeline, layout.clone()));
         }
         Ok(())
@@ -773,12 +771,12 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
-                let mut motion_shaders = MotionShaders::default();
+                let mut replay_shaders = ReplayShaders::default();
                 let source = shader.source();
                 let shader = create_shader(&compiler.device, &shader);
                 for pass in missing {
-                    let motion = motion_shaders.for_pass(&compiler.device, pass, Some(source));
-                    let pipeline = compiler.create(pass, &shader, layout.as_ref(), motion);
+                    let replay = replay_shaders.for_pass(&compiler.device, pass, Some(source));
+                    let pipeline = compiler.create(pass, &shader, layout.as_ref(), replay);
                     group.passes.insert(pass, (pipeline, layout.clone()));
                 }
                 Ok(Arc::new(group))
