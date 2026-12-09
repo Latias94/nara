@@ -17,6 +17,16 @@ use crate::gpu::{
 
 const HISTORY_IDLE_FRAMES: u64 = 4;
 
+fn frame_texture_cache(backend: wgpu::Backend) -> TextureCache {
+    // WebGPU completion is asynchronous. Leave room for a second full frame while the
+    // first still owns its leases. Renderer preflight bounds each submission separately.
+    if backend == wgpu::Backend::BrowserWebGpu {
+        TextureCache::with_max_active(2 * TextureCache::MAX_ACTIVE)
+    } else {
+        TextureCache::default()
+    }
+}
+
 /// A named history allocation within one render view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PersistentTextureKey {
@@ -184,7 +194,7 @@ impl GpuFrameResources {
             samplers: SamplerCache::new(context.device()),
             frame: 0,
             view_3d_metadata: HashMap::new(),
-            textures: TextureCache::default(),
+            textures: frame_texture_cache(context.adapter().get_info().backend),
             persistent_textures: TextureCache::with_max_active(128),
             transients: Vec::new(),
             committed_frames: 0,
@@ -785,7 +795,7 @@ mod tests {
             .unwrap();
         assert!(!recreated.history_valid);
         finish(&mut resources, true);
-        // Saturating the dedicated persistent pool (without starving the 24-lease transient pool)
+        // Saturating the dedicated persistent pool (without starving the transient pool)
         // and then replacing a view after GPU completion must reclaim inactive history cleanly.
         resources.persistent_textures = TextureCache::with_max_active(8);
         resources.persistent.clear();
@@ -813,6 +823,40 @@ mod tests {
         finish(&mut resources, true);
         resources.discard_caches();
         assert!(resources.persistent.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn webgpu_frame_texture_pool_holds_two_frames_until_leases_return() {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let cache = frame_texture_cache(wgpu::Backend::BrowserWebGpu);
+        let descriptor = PooledTextureDescriptor::target(
+            Extent2d::new(4, 4).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut work = WgpuNativeWorkStats::default();
+        let mut acquire_frame = || {
+            cache.check_available(TextureCache::MAX_ACTIVE).unwrap();
+            (0..TextureCache::MAX_ACTIVE)
+                .map(|_| cache.acquire(&gpu, descriptor, &mut work).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let first = acquire_frame();
+        let second = acquire_frame();
+        assert!(matches!(
+            cache.check_available(1),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert_ne!(first[0].target().view, second[0].target().view);
+        drop(first);
+        let third = acquire_frame();
+        assert_eq!(cache.stats().created, (2 * TextureCache::MAX_ACTIVE) as u64);
+        drop((second, third));
     }
 
     #[test]

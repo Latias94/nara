@@ -1,0 +1,174 @@
+use nara::{
+    asset::{
+        add_asset,
+        web::{wasm_bindgen, wasm_bindgen_futures},
+    },
+    core::Mat4,
+    ecs::{Local, Single, With, Without},
+    prelude::*,
+    render_core::{
+        ViewDimension, graph::PassId, shader::PostProcessShaderAsset, view::CameraViewIdentity,
+    },
+    render_wgpu::{
+        CustomPostProcess, PostProcessStage, PostProcessViewScope, RenderPassRegistry,
+        WgpuRenderError,
+        post_process::{BloomMode, HdrSettings, ToneMapping},
+        wgpu,
+    },
+    render3d::{
+        CLOUD_SHADOW_LABEL, Gpu3dPass, RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
+    },
+    world3d::Terrain3d,
+};
+
+pub(super) const CAMERA_CUT_FRAME: u32 = 30;
+
+#[derive(Component)]
+pub(super) struct Boat;
+
+#[derive(Component)]
+pub(super) struct Walker;
+
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export function grade_enabled() { return globalThis.__nara_e2e?.grade ?? true; }
+export function view_sample(side, frame, reset, follows, shadow, wind) {
+    globalThis.__nara_e2e?.view(side, frame, reset, follows, shadow, wind);
+}
+"#)]
+extern "C" {
+    fn grade_enabled() -> bool;
+    fn view_sample(side: u32, frame: u32, reset: bool, follows: bool, shadow: bool, wind: bool);
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
+    async {
+        let mut app = crate::boot::app(DefaultPlugins::headless()).await?;
+        app.add_plugins(RenderPlugin::default())?;
+        let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+            .await
+            .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
+        let source = app.world().resource::<RuntimeAssetSource>().clone();
+        let world = app.world_mut()?;
+        nara::render3d::configure_pso_prewarm(world, manifest, &source)?;
+        let left = crate::coast::populate(world)?;
+        let identity = world
+            .get_mut::<CameraViewIdentity<Camera3d>>(left)
+            .ok_or("missing camera identity")?;
+        let view = CameraViewIdentity::acquire(identity).ok_or("exhausted view identities")?;
+        let shader = add_asset(
+            world,
+            PostProcessShaderAsset::from_wgsl(include_str!("amber.wgsl"))?,
+        )?;
+        let mut registry = world.non_send_mut::<RenderPassRegistry>();
+        registry.register_post_process(
+            PassId("coast.amber"),
+            PostProcessStage::AfterBloom,
+            CustomPostProcess::new(shader)
+                .with_view_scope(PostProcessViewScope::Views(vec![view]))
+                .with_target_filter(|_| grade_enabled()),
+        )?;
+        registry
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .ok_or("missing 3D renderer")?
+            .register_feature(
+                RenderFeature3dStage::AfterTransparent,
+                HistoryWitness::default(),
+            );
+        app.insert_resource(HdrSettings {
+            tone_mapping: ToneMapping::AgX,
+            bloom: BloomMode::MipChain,
+        })?
+        .insert_resource(nara::render_wgpu::PostProcess2d {
+            bloom: Some(nara::render_wgpu::Bloom2d {
+                threshold: 0.8,
+                intensity: 0.19,
+                radius: 5.0,
+            }),
+            ..Default::default()
+        })?
+        .add_systems(Update, animate)?;
+        app.add_systems(Update, walk)?;
+        crate::canvas::start(app).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+pub(super) fn camera_pose(frame: u32) -> Transform3d {
+    let t = frame as f32 * 0.027;
+    let offset = if frame >= CAMERA_CUT_FRAME {
+        Vec3::new(-6.0, 1.1, -2.0)
+    } else {
+        Vec3::ZERO
+    };
+    let eye = Vec3::new(12.0 + 3.0 * t.sin(), 8.0 + 0.6 * t.cos(), 30.0) + offset;
+    Transform3d::looking_at(eye, Vec3::new(-3.0, 1.8, -7.0), Vec3::Y).unwrap()
+}
+
+fn animate(
+    mut frame: Local<u32>,
+    time: Res<VirtualTime>,
+    mut cameras: Query<(&mut Camera3d, &mut Transform3d)>,
+    mut boat: Single<&mut Transform3d, (With<Boat>, Without<Camera3d>)>,
+) {
+    for (mut camera, mut pose) in &mut cameras {
+        *pose = camera_pose(*frame);
+        if *frame == CAMERA_CUT_FRAME {
+            camera.reset_history();
+        }
+    }
+    *frame += 1;
+    let t = time.elapsed.as_secs_f32() * 0.8;
+    boat.translation.x = 9.0 + 3.1 * t.sin();
+    boat.translation.y = 0.34 + 0.14 * (2.7 * t).sin();
+    boat.translation.z = 1.0 + 2.5 * t.cos();
+    boat.rotation = Quat::from_rotation_y((-2.5 * t.sin()).atan2(3.1 * t.cos()));
+}
+
+fn walk(
+    time: Res<VirtualTime>,
+    terrain: Single<&Terrain3d>,
+    mut walker: Single<&mut Transform3d, With<Walker>>,
+) {
+    let t = time.elapsed.as_secs_f32();
+    let x = -8.0 + 3.0 * t.sin();
+    let z = 7.0 + 1.5 * t.cos();
+    if let Some(y) = terrain.heightfield.sample_height(x, z) {
+        walker.translation = Vec3::new(x, y, z);
+    }
+}
+
+#[derive(Default)]
+struct HistoryWitness([Option<Mat4>; 2]);
+
+impl RenderFeature3d for HistoryWitness {
+    fn shared_texture_inputs(&self) -> &'static [&'static str] {
+        &[CLOUD_SHADOW_LABEL]
+    }
+
+    fn record(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        _: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let side = usize::from(view.view.viewport.physical_x > 0);
+        let temporal = view.temporal;
+        let follows = self.0[side]
+            .replace(view.view_proj)
+            .is_some_and(|previous| {
+                temporal.prev_world_to_clip.abs_diff_eq(previous, 1e-5)
+                    && !view.view_proj.abs_diff_eq(previous, 1e-6)
+            });
+        view_sample(
+            side as u32,
+            temporal.frame_index,
+            temporal.history_reset,
+            follows,
+            view.shared_texture(CLOUD_SHADOW_LABEL).is_some() && view.cloud_shadow.is_some(),
+            view.wind.noise_residency.strong_count() > 0 && view.wind.params.speed == 11.0,
+        );
+        Ok(())
+    }
+}

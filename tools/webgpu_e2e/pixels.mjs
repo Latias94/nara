@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { inflateSync } from "node:zlib";
+
+function paeth(left, above, diagonal) {
+  const estimate = left + above - diagonal;
+  const a = Math.abs(estimate - left), b = Math.abs(estimate - above), c = Math.abs(estimate - diagonal);
+  if (a <= b && a <= c) return left;
+  return b <= c ? above : diagonal;
+}
+
+// CDP emits non-interlaced 8-bit RGB or RGBA PNGs. Decode the captured bytes directly.
+export function decodePng(png) {
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.equal(png.toString("ascii", 12, 16), "IHDR");
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  const channels = { 2: 3, 6: 4 }[png[25]];
+  assert.ok(width > 0 && height > 0 && channels && png[24] === 8 && png[28] === 0,
+    "Unsupported CDP screenshot format");
+  const chunks = [];
+  for (let offset = 8; offset + 12 <= png.length;) {
+    const size = png.readUInt32BE(offset);
+    assert.ok(offset + size + 12 <= png.length, "Truncated PNG chunk");
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    if (type === "IDAT") chunks.push(png.subarray(offset + 8, offset + 8 + size));
+    if (type === "IEND") break;
+    offset += size + 12;
+  }
+  const stride = width * channels;
+  const length = (stride + 1) * height;
+  const filtered = inflateSync(Buffer.concat(chunks), { maxOutputLength: length });
+  assert.equal(filtered.length, length, "Truncated PNG pixels");
+  const data = Buffer.alloc(stride * height);
+  const filters = [() => 0, (a) => a, (_, b) => b, (a, b) => (a + b) >> 1, paeth];
+  for (let y = 0; y < height; y += 1) {
+    const input = y * (stride + 1), row = y * stride;
+    const predictor = filters[filtered[input]];
+    assert.ok(predictor, "Invalid PNG row filter");
+    for (let x = 0; x < stride; x += 1) {
+      const left = x >= channels ? data[row + x - channels] : 0;
+      const above = y > 0 ? data[row + x - stride] : 0;
+      const diagonal = y > 0 && x >= channels ? data[row + x - stride - channels] : 0;
+      data[row + x] = (filtered[input + x + 1] + predictor(left, above, diagonal)) & 255;
+    }
+  }
+  return { width, height, channels, data };
+}
+
+const rgbOffset = (image, x, y) => (y * image.width + x) * image.channels;
+const rounded = (value) => Number(value.toFixed(4));
+
+export function richness(image, left = 0, right = image.width) {
+  const colors = new Set();
+  let sum = 0, squares = 0;
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = left; x < right; x += 1) {
+      const offset = rgbOffset(image, x, y);
+      const r = image.data[offset], g = image.data[offset + 1], b = image.data[offset + 2];
+      colors.add((r << 16) | (g << 8) | b);
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      sum += luma;
+      squares += luma * luma;
+    }
+  }
+  const pixels = (right - left) * image.height;
+  return { uniqueRgb: colors.size, lumaVariance: rounded(squares / pixels - (sum / pixels) ** 2) };
+}
+
+export function compare(a, b, aStart, bStart, width) {
+  assert.equal(a.height, b.height);
+  const channels = [0, 0, 0];
+  let absolute = 0, warmer = 0;
+  for (let y = 0; y < a.height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = rgbOffset(a, x + aStart, y), j = rgbOffset(b, x + bStart, y);
+      const r = a.data[i] - b.data[j], g = a.data[i + 1] - b.data[j + 1], blue = a.data[i + 2] - b.data[j + 2];
+      channels[0] += r;
+      channels[1] += g;
+      channels[2] += blue;
+      absolute += Math.abs(r) + Math.abs(g) + Math.abs(blue);
+      if (r - blue > 8) warmer += 1;
+    }
+  }
+  const pixels = width * a.height;
+  return { meanAbsoluteRgb: rounded(absolute / (3 * pixels)),
+    signedRgb: channels.map((value) => rounded(value / pixels)),
+    warmerPixelRatio: rounded(warmer / pixels) };
+}
+
+export function firstGamePixels(image) {
+  let player = 0, playerX = 0, wall = 0, hud = 0;
+  for (let y = Math.floor(image.height * 0.43); y < image.height * 0.57; y += 1) {
+    for (let x = 0; x < image.width; x += 1) {
+      const i = rgbOffset(image, x, y);
+      const r = image.data[i], g = image.data[i + 1], b = image.data[i + 2];
+      if (g > 170 && ((r < 125 && b > 150) || (r > 160 && b < 175 && g > r))) {
+        player += 1;
+        playerX += x;
+      }
+      if (r > g + 38 && r > b + 55) wall += 1;
+    }
+  }
+  for (let y = 16; y < Math.min(80, image.height); y += 1) {
+    for (let x = 16; x < Math.min(620, image.width); x += 1) {
+      const i = rgbOffset(image, x, y);
+      if (image.data[i] >= 185 && image.data[i + 1] >= 210 && image.data[i + 2] >= 210) hud += 1;
+    }
+  }
+  // Sample the centers of an unobstructed patch of the example's 24-unit tiles.
+  const swatches = [new Set(), new Set()];
+  const step = image.height * 24 / 300;
+  for (let row = 2; row < 5; row += 1) {
+    for (let column = -9; column < -3; column += 1) {
+      const x = Math.floor(image.width / 2 + (column + 0.5) * step);
+      const y = Math.floor(image.height / 2 + (row + 0.5) * step);
+      const i = rgbOffset(image, x, y);
+      swatches[(row + column) & 1].add(image.data.subarray(i, i + 3).toString("hex"));
+    }
+  }
+  return { playerPixels: player, playerCenterX: player > 0 ? rounded(playerX / player) : null,
+    wallPixels: wall, hudTextPixels: hud, checkerColors: swatches.map((colors) => [...colors]) };
+}

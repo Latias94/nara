@@ -1,0 +1,6 @@
+[project]
+name = "Nara WebGPU Qualification"
+version = "0.1.0"
+
+[delivery]
+scenes = ["4a239b26-2f83-450e-98fa-12cdeac03197"]

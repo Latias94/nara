@@ -1,0 +1,27 @@
+[package]
+name = "@PACKAGE@"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+autobins = false
+
+[[bin]]
+name = "game"
+path = "src/main.rs"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+nara = { path = @NARA@, default-features = false, features = ["@PROFILE@", "asset-cooked"] }
+
+[patch.crates-io]
+winit = { path = @WINIT@ }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
