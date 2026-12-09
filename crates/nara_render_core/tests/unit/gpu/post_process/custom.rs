@@ -1,4 +1,3 @@
-
 use std::{cell::Cell, rc::Rc};
 
 use nara_app::{App, RuntimeInstance};

@@ -1,6 +1,14 @@
 //! Ordered WebGPU compute dispatches that share Nara's device and submission lifetime.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+static NEXT_COMPUTE_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 use naga::{AddressSpace, ImageClass, StorageAccess, TypeInner};
 
@@ -10,6 +18,7 @@ use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
 /// A whole-buffer storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]
 pub struct ComputeBuffer {
+    id: u64,
     raw: wgpu::Buffer,
     epoch: GpuEpoch,
 }
@@ -66,7 +75,9 @@ impl ComputeBuffer {
             mapped_at_creation: false,
         });
         owner.check_live()?;
+        let id = NEXT_COMPUTE_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            id,
             raw,
             epoch: gpu.epoch(),
         })
@@ -561,13 +572,13 @@ impl GpuComputeGraph {
                 let buffer_access = match binding {
                     ComputeBinding::StorageBuffer {
                         buffer, read_only, ..
-                    } => Some((&buffer.raw, !read_only)),
-                    ComputeBinding::UniformBuffer { buffer, .. } => Some((&buffer.raw, false)),
+                    } => Some((buffer.id, !read_only)),
+                    ComputeBinding::UniformBuffer { buffer, .. } => Some((buffer.id, false)),
                     _ => None,
                 };
-                if let Some((buffer, writable)) = buffer_access
+                if let Some((buffer_id, writable)) = buffer_access
                     && buffers
-                        .insert(buffer, writable)
+                        .insert(buffer_id, writable)
                         .is_some_and(|prior| prior || writable)
                 {
                     return Err(invalid("compute pass aliases a writable buffer"));

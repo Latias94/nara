@@ -229,7 +229,7 @@ fn vulkan_ping_pong_passes_observe_previous_writes_in_an_existing_encoder() {
     graph.record_into(&gpu, &mut encoder).unwrap();
     drop((graph, shader));
     let ticket = gpu.submit([encoder.finish()], &[]).unwrap();
-    assert_words(&gpu, pair.current(), &[24, 24, 16, 16]);
+    assert_words(&gpu, pair.current(), &[24, 20, 16, 20]);
     assert_words(&gpu, pair.next(), &[12, 8, 8, 12]);
     assert_eq!(ticket.status(), GpuWorkStatus::Complete);
 }

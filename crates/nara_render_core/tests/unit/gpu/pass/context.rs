@@ -1,4 +1,3 @@
-
 use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
 

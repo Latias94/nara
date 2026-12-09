@@ -1,4 +1,3 @@
-
 use nara_core::{Color, Mat3};
 use nara_ecs::Entity;
 use nara_window::WindowResolution;

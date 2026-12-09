@@ -1,4 +1,3 @@
-
 use nara_asset::image::AnisotropyClamp;
 
 use super::*;
