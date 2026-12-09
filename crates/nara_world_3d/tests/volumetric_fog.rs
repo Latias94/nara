@@ -1,0 +1,749 @@
+use nara_core::Vec3;
+use nara_world_3d::{FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d};
+
+#[test]
+fn volumetric_fog_defaults_bound_the_froxel_grid() {
+    let fog = VolumetricFog3d::default();
+
+    assert!(fog.enabled);
+    assert_eq!(fog.max_distance, 160.0);
+    assert_eq!(fog.near_plane, 0.25);
+    assert_eq!(fog.temporal_blend, 0.88);
+    assert_eq!(fog.grid_dimensions, [128, 72, 64]);
+    assert!(fog.sanitized().grid_dimensions.into_iter().product::<u32>() <= 1_048_576);
+}
+
+#[test]
+fn volumetric_fog_replaces_nonfinite_settings_and_clamps_limits() {
+    let defaults = VolumetricFog3d::default();
+    let fog = VolumetricFog3d {
+        base_density: f32::INFINITY,
+        height_falloff: f32::NAN,
+        base_height: f32::NEG_INFINITY,
+        albedo: Vec3::new(-1.0, f32::NAN, 2.0),
+        anisotropy: 4.0,
+        max_distance: f32::INFINITY,
+        near_plane: 0.0,
+        depth_distribution: -1.0,
+        temporal_blend: 1.0,
+        grid_dimensions: [u32::MAX; 3],
+        extinction_scale: f32::NAN,
+        emissive_color: Vec3::new(-1.0, f32::INFINITY, 3.0),
+        sky_coupling: -1.0,
+        ..defaults
+    }
+    .sanitized();
+
+    assert_eq!(fog.base_density, defaults.base_density);
+    assert_eq!(fog.height_falloff, defaults.height_falloff);
+    assert_eq!(fog.base_height, defaults.base_height);
+    assert_eq!(fog.albedo, Vec3::new(0.0, defaults.albedo.y, 2.0));
+    assert_eq!(fog.anisotropy, 0.9);
+    assert_eq!(fog.max_distance, defaults.max_distance);
+    assert!(fog.near_plane > 0.0);
+    assert!(fog.depth_distribution > 0.0);
+    assert_eq!(fog.temporal_blend, 0.95);
+    assert!(
+        fog.grid_dimensions
+            .into_iter()
+            .all(|dimension| dimension <= 256)
+    );
+    assert!(fog.grid_dimensions.into_iter().product::<u32>() <= 1_048_576);
+    assert_eq!(fog.extinction_scale, defaults.extinction_scale);
+    assert_eq!(fog.emissive_color, Vec3::new(0.0, 0.0, 3.0));
+    assert_eq!(fog.sky_coupling, 0.0);
+}
+
+#[test]
+fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
+    let defaults = FogVolume3d::default();
+    let volume = FogVolume3d {
+        shape: FogVolumeShape3d::Ellipsoid,
+        half_extents: Vec3::new(-2.0, f32::NAN, f32::INFINITY),
+        density: f32::INFINITY,
+        albedo: Vec3::new(-1.0, 0.5, 2.0),
+        emissive: Vec3::new(1.0, -1.0, f32::NAN),
+        edge_falloff: 2.0,
+        blend_mode: FogVolumeBlend3d::Max,
+        anisotropy_override: Some(-2.0),
+    }
+    .sanitized();
+
+    assert_eq!(volume.shape, FogVolumeShape3d::Ellipsoid);
+    assert_eq!(volume.half_extents.x, 2.0);
+    assert_eq!(volume.half_extents.y, defaults.half_extents.y);
+    assert_eq!(volume.half_extents.z, defaults.half_extents.z);
+    assert_eq!(volume.density, defaults.density);
+    assert_eq!(volume.albedo, Vec3::new(0.0, 0.5, 2.0));
+    assert_eq!(volume.emissive, Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(volume.edge_falloff, 1.0);
+    assert_eq!(volume.blend_mode, FogVolumeBlend3d::Max);
+    assert_eq!(volume.anisotropy_override, Some(-0.9));
+}
+
+#[test]
+fn world_plugin_registers_fog_schemas_and_native_codecs() {
+    use nara_app::App;
+    use nara_asset::AssetPlugin;
+    use nara_reflect::{ComponentRegistryPlugin, ComponentValue, Schema, component_registry};
+    use nara_render_3d::Render3dPlugin;
+    use nara_scene::{ScenePlugin, spatial::Spatial3dPlugin};
+    use nara_world_3d::World3dPlugin;
+
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        Spatial3dPlugin,
+        Render3dPlugin,
+        World3dPlugin,
+    ))
+    .unwrap();
+    let registry = component_registry(app.world()).unwrap();
+    for schema in [
+        VolumetricFog3d::type_schema().unwrap(),
+        FogVolume3d::type_schema().unwrap(),
+    ] {
+        assert!(registry.components().contains(&schema));
+    }
+
+    let fog = VolumetricFog3d {
+        grid_dimensions: [39, 30, 24],
+        ..Default::default()
+    };
+    let value = fog.encode_component().unwrap();
+    assert_eq!(
+        VolumetricFog3d::decode_component((&value).into()).unwrap(),
+        fog
+    );
+    assert_eq!(
+        VolumetricFog3d::decode_postcard(&fog.encode_postcard().unwrap()).unwrap(),
+        fog
+    );
+    if let ComponentValue::Map(mut fields) = value {
+        fields.insert("grid_dimensions".into(), ComponentValue::List(Vec::new()));
+        assert!(VolumetricFog3d::decode_component((&ComponentValue::Map(fields)).into()).is_err());
+    } else {
+        panic!("volumetric fog must encode as a map");
+    }
+    let volume = FogVolume3d {
+        shape: FogVolumeShape3d::Ellipsoid,
+        blend_mode: FogVolumeBlend3d::Override,
+        anisotropy_override: Some(0.45),
+        ..Default::default()
+    };
+    assert_eq!(
+        FogVolume3d::decode_postcard(&volume.encode_postcard().unwrap()).unwrap(),
+        volume
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::{ops::Range, path::Path};
+
+    use nara_core::{Color, Quat, Vec2};
+    use nara_ecs::{Entity, World};
+    use nara_render_3d::{
+        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
+        PointLight, Projection3d, ShadowConfig3d, SpotLight, StandardMaterial, TemporalJitter3d,
+        geometry,
+    };
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
+        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+        ViewportRect, build_image_render_frame_packet,
+        gpu::{
+            GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
+        },
+    };
+    use nara_render_data::RenderLayers;
+    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+    use nara_world_3d::{VolumetricClouds3d, install_world_3d_features};
+
+    use super::*;
+
+    struct FogFrame {
+        extent: Extent2d,
+        pixels: Vec<u8>,
+        work: WgpuNativeWorkStats,
+        fog_passes: usize,
+    }
+
+    impl FogFrame {
+        fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+            self.pixels.as_chunks::<4>().0[(y * self.extent.width + x) as usize]
+        }
+
+        fn channel(&self, x: Range<u32>, y: Range<u32>, channel: usize) -> f32 {
+            let count = x.len() * y.len();
+            y.flat_map(|row| {
+                x.clone()
+                    .map(move |column| f32::from(self.pixel(column, row)[channel]))
+            })
+            .sum::<f32>()
+                / count as f32
+        }
+
+        fn assert_region_equals(&self, other: &Self, x: Range<u32>, y: Range<u32>) {
+            for row in y {
+                for column in x.clone() {
+                    assert_eq!(
+                        self.pixel(column, row),
+                        other.pixel(column, row),
+                        "({column}, {row})"
+                    );
+                }
+            }
+        }
+
+        fn save(&self, name: &str) {
+            if let Some(directory) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
+                let path = Path::new(&directory).join(format!("{name}.png"));
+                write_rgba8_png(path, self.extent.width, self.extent.height, &self.pixels).unwrap();
+            }
+        }
+    }
+
+    struct TestView {
+        id: RenderViewId,
+        camera: Entity,
+        pose: Transform3d,
+        projection: Projection3d,
+    }
+
+    impl TestView {
+        fn new(camera: Entity, projection: Projection3d) -> Self {
+            Self {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera,
+                pose: Transform3d::IDENTITY,
+                projection,
+            }
+        }
+
+        fn orthographic(camera: Entity, viewport_height: f32) -> Self {
+            Self::new(
+                camera,
+                Projection3d::Orthographic {
+                    viewport_height,
+                    near: 0.1,
+                    far: 80.0,
+                },
+            )
+        }
+    }
+
+    struct FogRenderTest {
+        gpu: GpuContext,
+        renderer: Renderer,
+        image: RenderImagePacket,
+        source: RenderFrameSourceGeneration,
+        frame_index: u64,
+    }
+
+    impl FogRenderTest {
+        fn new(width: u32, height: u32) -> Self {
+            let gpu = GpuContext::request(
+                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+                }),
+                None,
+            )
+            .expect("native Vulkan adapter");
+            let info = gpu.adapter().get_info();
+            assert_eq!(info.backend, wgpu::Backend::Vulkan);
+            eprintln!("Froxel fog adapter: {} ({:?})", info.name, info.backend);
+            let mut renderer = Renderer::new(gpu.clone());
+            let mut pass = Gpu3dPass::default();
+            install_world_3d_features(&mut pass);
+            renderer
+                .passes_mut()
+                .register_view_pass(ViewDimension::ThreeD, pass)
+                .unwrap();
+            Self {
+                gpu,
+                renderer,
+                image: Self::image(RenderImage2d::allocate_handle().unwrap(), width, height),
+                source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                frame_index: 0,
+            }
+        }
+
+        fn image(
+            handle: nara_asset::Handle<RenderImage2d>,
+            width: u32,
+            height: u32,
+        ) -> RenderImagePacket {
+            RenderImagePacket::new(handle, Extent2d::new(width, height).unwrap())
+                .unwrap()
+                .with_post_process_mode(PostProcessMode::Disabled)
+        }
+
+        fn draw(&mut self, world: &World, cameras: &[TestView]) -> FogFrame {
+            let extent = self.image.extent();
+            let width = extent.width / cameras.len() as u32;
+            let mut views = ExtractedViews::default();
+            let clear = Color::rgb(0.004, 0.006, 0.01);
+            for (index, camera) in cameras.iter().enumerate() {
+                let viewport =
+                    ViewportRect::new(index as u32 * width, 0, width, extent.height).unwrap();
+                views.push(ExtractedView {
+                    id: camera.id,
+                    camera_entity: camera.camera,
+                    target: RenderTarget::Image(self.image.image()),
+                    viewport,
+                    mapping: camera
+                        .projection
+                        .view_mapping(camera.pose.affine().into(), viewport)
+                        .unwrap()
+                        .into(),
+                    order: index as i32,
+                    load: if index == 0 {
+                        ViewLoadOp::Clear(clear)
+                    } else {
+                        ViewLoadOp::ClearViewport(clear)
+                    },
+                });
+            }
+            let packet =
+                build_image_render_frame_packet(self.source, self.frame_index, &views, self.image)
+                    .unwrap()
+                    .unwrap();
+            let target = packet.target();
+            self.frame_index += 1;
+            let (output, report) = self
+                .renderer
+                .render_to_image(world, &RenderInput::capture(world, packet))
+                .expect("render fog frame");
+            let pixels = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
+            drop(output);
+            self.renderer.poll_gpu().unwrap();
+            self.renderer.check_errors().unwrap();
+            let fog_passes = report
+                .pass_ids(target)
+                .iter()
+                .filter(|pass| pass.0 == "3d.after_transparent")
+                .count();
+            FogFrame {
+                extent,
+                pixels,
+                work: report.work,
+                fog_passes,
+            }
+        }
+    }
+
+    fn cuboid(world: &mut World, position: Vec3, size: Vec3) -> Entity {
+        let transform = Transform3d::from_translation(position);
+        world
+            .spawn((
+                Mesh3d(geometry::cuboid(size).unwrap()),
+                StandardMaterial::unlit(Color::rgb(0.035, 0.05, 0.075)),
+                transform,
+                GlobalTransform3d::from_transform(transform),
+            ))
+            .id()
+    }
+
+    fn volume(
+        world: &mut World,
+        fog: FogVolume3d,
+        pose: Transform3d,
+        layers: RenderLayers,
+    ) -> Entity {
+        world
+            .spawn((fog, pose, GlobalTransform3d::from_transform(pose), layers))
+            .id()
+    }
+
+    fn atmosphere() -> VolumetricFog3d {
+        VolumetricFog3d {
+            base_density: 0.07,
+            height_falloff: 0.16,
+            albedo: Vec3::ONE,
+            ambient_inscatter: Vec3::ZERO,
+            anisotropy: 0.0,
+            max_distance: 32.0,
+            temporal_blend: 0.0,
+            grid_dimensions: [112, 72, 64],
+            sky_coupling: 0.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn directional_cascades_cast_visible_volumetric_light_shafts() {
+        let mut world = World::new();
+        world.spawn(atmosphere());
+        world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 512,
+            shadow_distance: 36.0,
+            ..Default::default()
+        });
+        let sun_pose = Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::Z).unwrap();
+        world.spawn((
+            DirectionalLight {
+                color: Color::rgb(1.0, 0.83, 0.63),
+                intensity: 6.0,
+                shadows_enabled: true,
+            },
+            sun_pose,
+            GlobalTransform3d::from_transform(sun_pose),
+        ));
+        let blocker = cuboid(
+            &mut world,
+            Vec3::new(0.0, 3.5, -15.0),
+            Vec3::new(2.4, 0.55, 25.5),
+        );
+        let camera = TestView::orthographic(world.spawn(Camera3d::default()).id(), 5.4);
+        let mut render = FogRenderTest::new(256, 160);
+
+        let shadowed = render.draw(&world, std::slice::from_ref(&camera));
+        world.entity_mut(blocker).insert(NotShadowCaster);
+        let unshadowed = render.draw(&world, std::slice::from_ref(&camera));
+        shadowed.save("directional-csm");
+        unshadowed.save("directional-unoccluded");
+
+        let shadow = shadowed.channel(119..137, 82..122, 0);
+        let lit = shadowed.channel(43..68, 82..122, 0);
+        let no_caster = unshadowed.channel(119..137, 82..122, 0);
+        eprintln!(
+            "Directional red in the shaft: {shadow:.1}, beside: {lit:.1}, unoccluded: {no_caster:.1}"
+        );
+        assert!(lit - shadow > 24.0 && no_caster - shadow > 24.0);
+        assert!((lit - no_caster).abs() < 5.0);
+
+        let clouds = world
+            .spawn(VolumetricClouds3d {
+                base_altitude: 48.0,
+                layer_thickness: 112.0,
+                coverage: 1.0,
+                density: 0.09,
+                cloud_scale: 0.014,
+                wind_velocity: Vec2::ZERO,
+                temporal_blend: 0.0,
+                shadow_strength: 0.0,
+                shadow_extent: 96.0,
+                ..Default::default()
+            })
+            .id();
+        let clouds_without_shadows = render.draw(&world, std::slice::from_ref(&camera));
+        world
+            .get_mut::<VolumetricClouds3d>(clouds)
+            .unwrap()
+            .shadow_strength = 1.0;
+        let cloud_shadow = render.draw(&world, &[camera]);
+        cloud_shadow.save("directional-cloud-shadow");
+        let shadow_drop = clouds_without_shadows.channel(43..213, 82..122, 0)
+            - cloud_shadow.channel(43..213, 82..122, 0);
+        eprintln!("Cloud projection reduced mean red by {shadow_drop:.1}");
+        assert!(shadow_drop > 20.0);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn clustered_point_and_spot_lights_cast_colored_fog() {
+        let mut world = World::new();
+        world.spawn(VolumetricFog3d {
+            height_falloff: 0.0,
+            ..atmosphere()
+        });
+        world.insert_resource(ShadowConfig3d {
+            local_shadow_resolution: 256,
+            local_shadow_budget: 8,
+            ..Default::default()
+        });
+        let point_pose = Transform3d::from_xyz(-2.55, 1.55, -8.0);
+        let point = world
+            .spawn((
+                PointLight {
+                    color: Color::rgb(1.0, 0.025, 0.01),
+                    intensity: 22.0,
+                    range: 4.4,
+                    shadows_enabled: true,
+                },
+                point_pose,
+                GlobalTransform3d::from_transform(point_pose),
+            ))
+            .id();
+        let spot_pose =
+            Transform3d::looking_to(Vec3::new(2.55, 1.65, -8.0), Vec3::NEG_Y, Vec3::Z).unwrap();
+        let spot = world
+            .spawn((
+                SpotLight {
+                    color: Color::rgb(0.01, 0.06, 1.0),
+                    intensity: 42.0,
+                    range: 4.4,
+                    inner_angle: 0.43,
+                    outer_angle: 0.68,
+                    shadows_enabled: true,
+                },
+                spot_pose,
+                GlobalTransform3d::from_transform(spot_pose),
+            ))
+            .id();
+        for x in [-2.55, 2.55] {
+            cuboid(
+                &mut world,
+                Vec3::new(x, 0.65, -8.0),
+                Vec3::new(1.08, 0.20, 3.1),
+            );
+        }
+        let camera = TestView::orthographic(world.spawn(Camera3d::default()).id(), 6.0);
+        let mut render = FogRenderTest::new(288, 160);
+        let shadowed = render.draw(&world, std::slice::from_ref(&camera));
+        world.get_mut::<PointLight>(point).unwrap().shadows_enabled = false;
+        world.get_mut::<SpotLight>(spot).unwrap().shadows_enabled = false;
+        let lit = render.draw(&world, &[camera]);
+        shadowed.save("clustered-local-shadows");
+        lit.save("clustered-local-unoccluded");
+
+        let red = lit.channel(66..86, 94..114, 0);
+        let blue = lit.channel(202..222, 94..114, 2);
+        let red_shadow = shadowed.channel(66..86, 94..114, 0);
+        let blue_shadow = shadowed.channel(202..222, 94..114, 2);
+        eprintln!("Point red {red:.1} → {red_shadow:.1}, spot blue {blue:.1} → {blue_shadow:.1}");
+        assert!(red - lit.channel(66..86, 94..114, 2) > 35.0);
+        assert!(blue - lit.channel(202..222, 94..114, 0) > 35.0);
+        assert!(red - lit.channel(130..155, 94..114, 0) > 25.0);
+        assert!(blue - lit.channel(130..155, 94..114, 2) > 25.0);
+        assert!(red - red_shadow > 12.0 && blue - blue_shadow > 12.0);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn transformed_fog_volumes_respect_geometry_and_render_layers() {
+        let mut world = World::new();
+        let layers = RenderLayers::layer(3);
+        let cameras = [layers, RenderLayers::layer(4)].map(|layer| {
+            TestView::orthographic(world.spawn((Camera3d::default(), layer)).id(), 4.0)
+        });
+        let mut render = FogRenderTest::new(384, 128);
+        let clear = render.draw(&world, &cameras);
+        assert_eq!(clear.fog_passes, 0);
+        let box_pose = Transform3d::from_xyz(-1.35, 0.0, -7.0)
+            .with_rotation(Quat::from_rotation_z(0.15))
+            .with_scale(Vec3::new(1.1, 0.9, 1.0));
+        let box_id = volume(
+            &mut world,
+            FogVolume3d {
+                half_extents: Vec3::new(0.83, 0.98, 0.9),
+                density: 0.55,
+                emissive: Vec3::new(0.75, 0.14, 0.03),
+                edge_falloff: 0.07,
+                ..Default::default()
+            },
+            box_pose,
+            layers,
+        );
+        let ellipsoid_id = volume(
+            &mut world,
+            FogVolume3d {
+                shape: FogVolumeShape3d::Ellipsoid,
+                half_extents: Vec3::new(0.89, 0.77, 1.17),
+                density: 0.58,
+                emissive: Vec3::new(0.025, 0.55, 0.69),
+                edge_falloff: 0.18,
+                ..Default::default()
+            },
+            Transform3d::from_xyz(1.35, 0.0, -8.0).with_scale(Vec3::new(1.0, 1.18, 1.2)),
+            layers,
+        );
+        for (position, visible) in [
+            (Vec3::new(0.0, 0.0, 12.0), true),
+            (Vec3::new(0.0, 0.0, -124.0), true),
+            (Vec3::new(18.0, 0.0, -5.0), true),
+            (Vec3::new(0.0, 0.0, -5.0), false),
+        ] {
+            let entity = volume(
+                &mut world,
+                FogVolume3d {
+                    half_extents: Vec3::splat(3.0),
+                    emissive: Vec3::ONE,
+                    ..Default::default()
+                },
+                Transform3d::from_translation(position),
+                layers,
+            );
+            if !visible {
+                world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
+            }
+        }
+
+        let fog = render.draw(&world, &cameras);
+        fog.save("local-volumes-layer-isolation");
+        assert_eq!(fog.fog_passes, 1);
+        assert!(fog.pixel(53, 64)[0] > 100 && fog.pixel(139, 64)[2] > 100);
+        assert!(fog.pixel(37, 45)[0] > 80);
+        assert_eq!(fog.pixel(160, 42), clear.pixel(160, 42)); // Ellipsoid bounding-box corner.
+        fog.assert_region_equals(&clear, 0..192, 0..27);
+        fog.assert_region_equals(&clear, 86..107, 0..128);
+        fog.assert_region_equals(&clear, 192..384, 0..128);
+        world.entity_mut(box_id).insert(InheritedVisibility::HIDDEN);
+        let hidden = render.draw(&world, &cameras);
+        hidden.assert_region_equals(&clear, 0..90, 0..128);
+        world.despawn(ellipsoid_id);
+        let inactive = render.draw(&world, &cameras);
+        assert_eq!(inactive.fog_passes, 0);
+        assert_eq!(inactive.pixels, clear.pixels);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn temporal_history_resets_and_split_view_grids_are_isolated() {
+        let mut world = World::new();
+        let layers = [RenderLayers::layer(3), RenderLayers::layer(4)];
+        let mut cameras = layers.map(|layer| {
+            TestView::orthographic(
+                world
+                    .spawn((Camera3d::default(), TemporalJitter3d::default(), layer))
+                    .id(),
+                5.0,
+            )
+        });
+        let settings = VolumetricFog3d {
+            base_density: 0.0,
+            max_distance: 18.0,
+            grid_dimensions: [64, 48, 32],
+            temporal_blend: 0.88,
+            ..atmosphere()
+        };
+        world.spawn((settings, layers[0]));
+        world.spawn((
+            VolumetricFog3d {
+                grid_dimensions: [43, 31, 24],
+                depth_distribution: 1.45,
+                ..settings
+            },
+            layers[1],
+        ));
+        let [left, _right] = layers
+            .into_iter()
+            .zip([Vec3::new(0.7, 0.055, 0.02), Vec3::new(0.02, 0.15, 0.7)])
+            .map(|(layers, emissive)| {
+                volume(
+                    &mut world,
+                    FogVolume3d {
+                        half_extents: Vec3::splat(24.0),
+                        density: 0.15,
+                        emissive,
+                        ..Default::default()
+                    },
+                    Transform3d::from_xyz(0.0, 0.0, -8.0),
+                    layers,
+                )
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut render = FogRenderTest::new(320, 128);
+        let initial = render.draw(&world, &cameras);
+        for _ in 0..4 {
+            render.draw(&world, &cameras);
+        }
+        assert_eq!(initial.fog_passes, 2);
+        assert!(initial.pixel(80, 64)[0] > initial.pixel(80, 64)[2] + 60);
+        assert!(initial.pixel(240, 64)[2] > initial.pixel(240, 64)[0] + 60);
+
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.12;
+        cameras[0].pose.translation.x += 1.6;
+        let moved = render.draw(&world, &cameras);
+        let overlap = moved.channel(60..100, 50..77, 0);
+        let uncovered = moved.channel(148..158, 50..77, 0);
+        eprintln!("Reprojected red {overlap:.1}, newly revealed red {uncovered:.1}");
+        assert!(overlap - uncovered > 35.0);
+        moved.save("temporal-reprojection-split-view");
+        let mut last = overlap;
+        for _ in 0..18 {
+            let frame = render.draw(&world, &cameras);
+            let now = frame.channel(60..100, 50..77, 0);
+            assert!(
+                now > 50.0 && now <= last + 1.0 && last - now < 18.0,
+                "{last:.1} → {now:.1}"
+            );
+            assert!(
+                (frame.channel(211..261, 50..77, 2) - initial.channel(211..261, 50..77, 2)).abs()
+                    <= 1.0
+            );
+            last = now;
+        }
+        assert!(overlap - last > 30.0 && last - uncovered < 24.0);
+
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.4;
+        world
+            .entity_mut(cameras[0].camera)
+            .insert(CameraCut3d::default());
+        let cut = render.draw(&world, &cameras);
+        cut.save("temporal-camera-cut");
+        assert!(cut.channel(60..100, 50..77, 0) - last > 40.0);
+        assert!((cut.channel(60..100, 50..77, 0) - cut.channel(148..158, 50..77, 0)).abs() < 1.0);
+        cut.assert_region_equals(&initial, 180..310, 30..100);
+
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.12;
+        render.image = FogRenderTest::image(render.image.image(), 352, 128);
+        let resized = render.draw(&world, &cameras);
+        assert!((resized.channel(60..100, 50..77, 0) - uncovered).abs() < 2.0);
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.4;
+        render.image = FogRenderTest::image(RenderImage2d::allocate_handle().unwrap(), 352, 128);
+        let switched = render.draw(&world, &cameras);
+        assert!(
+            (switched.channel(60..100, 50..77, 0) - cut.channel(60..100, 50..77, 0)).abs() < 2.0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn steady_frames_reuse_froxel_textures_and_buffers_under_msaa() {
+        for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
+            let mut world = World::new();
+            let camera = TestView::new(
+                world
+                    .spawn(Camera3d {
+                        msaa,
+                        ..Default::default()
+                    })
+                    .id(),
+                Projection3d::default(),
+            );
+            let cameras = [camera];
+            let mut render = FogRenderTest::new(256, 144);
+            let slab = cuboid(
+                &mut world,
+                Vec3::new(0.0, 0.0, -3.75),
+                Vec3::new(1.0, 0.6, 0.5),
+            );
+            world.entity_mut(slab).insert(NotShadowCaster);
+            let clear = render.draw(&world, &cameras);
+            volume(
+                &mut world,
+                FogVolume3d {
+                    half_extents: Vec3::new(3.1, 1.45, 2.2),
+                    density: 0.4,
+                    emissive: Vec3::new(0.18, 0.57, 0.92),
+                    edge_falloff: 0.35,
+                    ..Default::default()
+                },
+                Transform3d::from_xyz(0.0, 0.0, -9.0),
+                RenderLayers::DEFAULT,
+            );
+            for _ in 0..4 {
+                render.draw(&world, &cameras);
+            }
+            for frame in 0..8 {
+                let fog = render.draw(&world, &cameras);
+                assert_eq!(fog.work.created_buffer_calls, 0, "{msaa:?} frame {frame}");
+                assert_eq!(fog.work.created_texture_calls, 0, "{msaa:?} frame {frame}");
+                assert_eq!(fog.fog_passes, 1);
+                fog.assert_region_equals(&clear, 116..140, 63..81);
+                assert!(fog.pixel(98, 74)[2] > clear.pixel(98, 74)[2] + 55);
+                if frame == 7 {
+                    fog.save(&format!("depth-composite-{}x-msaa", msaa.count()));
+                }
+            }
+        }
+    }
+}

@@ -41,6 +41,30 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Empty,
         ..BuiltinShader::stock("GODRAYS_3D", "world3d::godrays")
     },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("FROXEL_INJECT", "world3d::froxel_inject")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &[
+            ("PBR_LIT", true),
+            ("PBR_FULL", false),
+            ("CUSTOM_MATERIAL", false),
+        ],
+        ..BuiltinShader::stock("FROXEL_LIGHT", "world3d::froxel_light")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock(
+            "FROXEL_TEMPORAL_INTEGRATE",
+            "world3d::froxel_temporal_integrate",
+        )
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        ..BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply")
+    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

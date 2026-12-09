@@ -87,6 +87,26 @@ mod tests {
                     (Fragment, "fs_main"),
                 ][..],
             ),
+            (
+                "FROXEL_INJECT",
+                builtin::FROXEL_INJECT,
+                &[(Compute, "cs_main")][..],
+            ),
+            (
+                "FROXEL_LIGHT",
+                builtin::FROXEL_LIGHT,
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "FROXEL_TEMPORAL_INTEGRATE",
+                builtin::FROXEL_TEMPORAL_INTEGRATE,
+                &[(Compute, "cs_main")][..],
+            ),
+            (
+                "FROXEL_APPLY",
+                builtin::FROXEL_APPLY,
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
             let capabilities = if name == "WATER_3D" {
