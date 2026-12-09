@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ops::Range,
     sync::{RwLock, Weak},
 };
 
@@ -18,7 +19,10 @@ use crate::{
 };
 use nara_render_data::RenderLayers;
 
-use super::QueuedSpriteItem;
+use super::{
+    QueuedSpriteItem,
+    clip::{ClipEntry, ViewClip},
+};
 
 /// Original batch and instance position, including instances omitted from picking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,7 +98,37 @@ impl PresentedPick2d {
 struct PresentedView {
     view: ExtractedView,
     layers: RenderLayers,
-    picks: Vec<PresentedPick2d>,
+    draws: PresentedDraws2d,
+}
+
+#[derive(Default)]
+pub(crate) struct PresentedDraws2d {
+    pub(crate) geometry: Vec<PresentedPick2d>,
+    pub(crate) masks: Vec<ClipEntry>,
+    pub(crate) clipped_runs: Vec<(Range<usize>, ViewClip)>,
+}
+
+impl PresentedDraws2d {
+    fn topmost(&self, pixel: Vec2, matches: impl Fn(&PresentedPick2d) -> bool) -> Option<Entity> {
+        if self.clipped_runs.is_empty() {
+            return self
+                .geometry
+                .iter()
+                .rev()
+                .find(|pick| matches(pick))
+                .map(PresentedPick2d::entity);
+        }
+        self.clipped_runs.iter().rev().find_map(|(range, clip)| {
+            if !clip.contains(pixel, &self.masks) {
+                return None;
+            }
+            self.geometry[range.clone()]
+                .iter()
+                .rev()
+                .find(|pick| matches(pick))
+                .map(PresentedPick2d::entity)
+        })
+    }
 }
 
 pub(crate) type PickLiveness = dyn Fn() -> bool + Send + Sync;
@@ -123,7 +157,7 @@ impl PresentedTarget2d {
                     PresentedView {
                         view,
                         layers: RenderLayers::default(),
-                        picks: Vec::new(),
+                        draws: PresentedDraws2d::default(),
                     },
                 )
             })
@@ -141,10 +175,10 @@ impl PresentedTarget2d {
         &mut self,
         view: RenderViewId,
         layers: RenderLayers,
-    ) -> Option<&mut Vec<PresentedPick2d>> {
+    ) -> Option<&mut PresentedDraws2d> {
         let presented = self.views.get_mut(&view)?;
         presented.layers = layers;
-        Some(&mut presented.picks)
+        Some(&mut presented.draws)
     }
 
     pub(crate) fn set_producer_live(&mut self, live: Weak<PickLiveness>) {
@@ -251,14 +285,10 @@ impl PresentedTarget2d {
         let clip = viewport_physical_to_clip(presented.view.viewport, raster_position)?;
         let mapping = presented.view.mapping_2d()?;
         let world_position = mapping.clip_to_world(clip);
-        let entity = presented
-            .picks
-            .iter()
-            .rev()
-            .find(|pick| {
-                entities.contains(pick.entity()) && pick.contains(clip, mapping, presented.layers)
-            })?
-            .entity();
+        let pixel_center = raster_position.floor() + Vec2::splat(0.5);
+        let entity = presented.draws.topmost(pixel_center, |pick| {
+            entities.contains(pick.entity()) && pick.contains(clip, mapping, presented.layers)
+        })?;
         Some(PointerPickEvent2d {
             entity,
             camera: presented.view.camera_entity,

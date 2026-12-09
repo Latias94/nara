@@ -50,7 +50,7 @@ struct HydratedMesh {
     texture: Option<AssetRequest<ImageAsset>>,
 }
 
-struct AssetRequest<T> {
+pub(crate) struct AssetRequest<T> {
     reference: AssetProductRef,
     handle: Option<Handle<T>>,
     generation: u64,
@@ -95,7 +95,7 @@ fn hydrate(
         };
         let mut fresh = HydratedMesh::default();
         let state = tracked.as_deref_mut().unwrap_or(&mut fresh);
-        let mesh = ready(
+        let mesh = ready_product(
             source.mesh,
             &mut state.mesh,
             &mut server,
@@ -104,7 +104,7 @@ fn hydrate(
             &mut commands,
         );
         let texture = if let Some(reference) = source.texture {
-            ready(
+            ready_product(
                 reference,
                 &mut state.texture,
                 &mut server,
@@ -157,7 +157,7 @@ fn hydrate(
     }
 }
 
-fn ready<T: Asset>(
+pub(crate) fn ready_product<T: Asset>(
     reference: AssetProductRef,
     request: &mut Option<AssetRequest<T>>,
     server: &mut AssetServer,

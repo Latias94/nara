@@ -16,6 +16,7 @@ pub enum CanvasBlendMode2d {
 }
 
 /// Composites the entity and its descendants as one painter-ordered layer.
+/// The first eligible descendant in painter order anchors the layer before viewport culling.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[require(Transform2d)]
 #[schema(

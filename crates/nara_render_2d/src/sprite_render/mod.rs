@@ -4,6 +4,8 @@
 //! ascending sort key and descending world Y. Equal keys use hierarchy order within each
 //! root and entity index across roots.
 
+#[cfg(feature = "wgpu")]
+pub(crate) mod clip;
 mod extract;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
@@ -25,6 +27,8 @@ use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
 #[cfg(feature = "wgpu")]
 pub(crate) use crate::sprite_render::extract::retains_tile_geometry;
+#[cfg(feature = "wgpu")]
+pub(crate) use crate::sprite_render::queue::painter_order;
 #[cfg(test)]
 use crate::sprite_render::queue::{
     build_sprite_batches, compare_queued_sprite_items, world_to_clip_instance,
@@ -92,7 +96,7 @@ impl Plugin for SpriteRenderPlugin {
         #[cfg(feature = "wgpu")]
         {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
-            app.init_resource::<subtrees::ExtractedSubtrees>()?;
+            subtrees::install(app)?;
             app.add_systems(
                 CoreStage::Extract,
                 subtrees::extract_subtrees.after(RenderExtractSet::Views),

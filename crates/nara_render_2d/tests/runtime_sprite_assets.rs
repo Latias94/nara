@@ -126,6 +126,81 @@ mod loader {
         ));
     }
 
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn dynamically_spawned_multimeshes_load_and_reload_exact_image_products() {
+        use nara_asset::{
+            AssetProductRef, AssetServer, RuntimeAssetMode, source::asset_product_path,
+        };
+        use nara_core::vfs::MemoryAssetSource;
+        use nara_render_2d::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances};
+        use std::time::{Duration, Instant};
+
+        let refs = ["color", "normal"].map(|name| AssetProductRef::named(id(6), name).unwrap());
+        let mut files = MemoryAssetSource::new();
+        for (reference, red) in refs.into_iter().zip([17, 42]) {
+            files
+                .insert(
+                    &asset_product_path(reference),
+                    image(red).encode_cooked().unwrap(),
+                )
+                .unwrap();
+        }
+        let mut app = render_app(RuntimeAssetSource::from_memory_products(
+            RuntimeAssetMode::Cooked,
+            files,
+            refs.map(|reference| (reference, NpakEntryKind::Image)),
+        ));
+        app.add_plugins(nara_render_core::image::ImagePlugin)
+            .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.world_mut().unwrap().spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap(),
+            texture_source: Some(refs[0]),
+            normal_map_source: Some(refs[1]),
+            ..Default::default()
+        });
+        let drive = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                app.update_with_delta(Duration::ZERO).unwrap();
+                let world = app.world();
+                let server = world.resource::<AssetServer>();
+                let images = world.resource::<Assets<ImageAsset>>();
+                let handles =
+                    refs.map(|reference| server.get_product_handle::<ImageAsset>(reference));
+                if let [Some(color), Some(normal)] = handles
+                    && images.get(color) == Some(&image(17))
+                    && images.get(normal) == Some(&image(42))
+                {
+                    break [color, normal];
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "MultiMesh2d image products were never loaded"
+                );
+                std::thread::yield_now();
+            }
+        };
+        let handles = drive(&mut app);
+        let states = app.world().resource::<AssetStates>();
+        let versions = handles.map(|handle| states.version(handle.id()).unwrap());
+        let world = app.world_mut().unwrap();
+        for handle in handles {
+            assert!(
+                world
+                    .resource_mut::<Assets<ImageAsset>>()
+                    .remove(handle)
+                    .is_some()
+            );
+        }
+        assert_eq!(drive(&mut app), handles);
+        let states = app.world().resource::<AssetStates>();
+        for (handle, version) in handles.into_iter().zip(versions) {
+            assert!(states.version(handle.id()).unwrap() > version);
+        }
+    }
+
     #[cfg(feature = "material-authoring")]
     #[test]
     fn sprite_render_loads_source_materials_and_tracks_the_same_shader_dependency() {

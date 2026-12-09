@@ -6,7 +6,7 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::{AssetId, Vec2};
-use nara_render_data::{Terrain3dSource, TerrainLayer3d};
+use nara_render_data::{MultiMesh2d, Terrain3dSource, TerrainLayer3d};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cooked::{CookedPrefab, CookedScene},
@@ -22,6 +22,9 @@ const SOURCE: &str = "0193a100-1111-7000-8000-000000000071";
 const ENTITY: &str = "0193a100-1111-7000-8000-000000000072";
 const HEIGHTFIELD: &str = "heightfield";
 const SPRITE_NORMAL: &str = "sprite-normal";
+const AUDIO: &str = "audio";
+const MULTI_TEXTURE: &str = "multimesh-texture";
+const MULTI_NORMAL: &str = "multimesh-normal";
 const LAYER_IMAGES: [[&str; 3]; 4] = [
     ["grass-color", "grass-normal", "grass-roughness-ao"],
     ["sand-color", "sand-normal", "sand-roughness-ao"],
@@ -61,8 +64,9 @@ fn cook_rejects_heightfield_subproducts_in_every_terrain_texture_slot() {
             for index in 0..4 {
                 let mut terrain = Terrain3dSource::default();
                 terrain.layers[index] = layer;
-                let result =
-                    cook_fixture(project.path(), prefab, &terrain, &SpriteSource::default());
+                let result = cook_fixture(project.path(), prefab, |entity| {
+                    entity.set(&terrain).unwrap()
+                });
                 assert_heightfield_rejected(
                     result,
                     &format!("prefab={prefab} layers[{index}].{field}"),
@@ -80,13 +84,47 @@ fn cook_rejects_heightfield_subproduct_as_sprite_normal_map() {
             normal_map: Some(subproduct(HEIGHTFIELD)),
             ..Default::default()
         };
-        let result = cook_fixture(project.path(), prefab, &Terrain3dSource::default(), &sprite);
+        let result = cook_fixture(project.path(), prefab, |entity| {
+            entity.set(&sprite).unwrap()
+        });
         assert_heightfield_rejected(result, &format!("prefab={prefab} SpriteSource.normal_map"));
     }
 }
 
 #[test]
-fn cook_packs_exact_terrain_and_sprite_image_subproducts() {
+fn cook_rejects_audio_subproducts_in_both_multimesh_image_slots() {
+    let audio = subproduct(AUDIO);
+    for prefab in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        for mesh in [
+            MultiMesh2d {
+                texture_source: Some(audio),
+                normal_map_source: Some(subproduct(MULTI_NORMAL)),
+                ..Default::default()
+            },
+            MultiMesh2d {
+                texture_source: Some(subproduct(MULTI_TEXTURE)),
+                normal_map_source: Some(audio),
+                ..Default::default()
+            },
+        ] {
+            let error = cook_fixture(project.path(), prefab, |entity| entity.set(&mesh).unwrap())
+                .expect_err("a MultiMesh2d image slot refers to Audio");
+            assert!(
+                matches!(error, DeliveryError::WrongProductKind {
+                owner,
+                reference,
+                expected: NpakEntryKind::Image,
+                actual: NpakEntryKind::Audio,
+            } if owner == AssetProductRef::primary(ENTRY.parse().unwrap()) && reference == audio),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cook_packs_exact_terrain_sprite_and_multimesh_image_subproducts() {
     let mut terrain = Terrain3dSource::default();
     for (layer, [color, normal, roughness_ao]) in terrain.layers.iter_mut().zip(LAYER_IMAGES) {
         layer.base_color_texture = Some(subproduct(color));
@@ -97,10 +135,15 @@ fn cook_packs_exact_terrain_and_sprite_image_subproducts() {
         normal_map: Some(subproduct(SPRITE_NORMAL)),
         ..Default::default()
     };
+    let mesh = MultiMesh2d {
+        texture_source: Some(subproduct(MULTI_TEXTURE)),
+        normal_map_source: Some(subproduct(MULTI_NORMAL)),
+        ..Default::default()
+    };
     let mut expected: Vec<_> = LAYER_IMAGES
         .into_iter()
         .flatten()
-        .chain([SPRITE_NORMAL])
+        .chain([SPRITE_NORMAL, MULTI_TEXTURE, MULTI_NORMAL])
         .map(subproduct)
         .collect();
     expected.sort_unstable();
@@ -108,7 +151,12 @@ fn cook_packs_exact_terrain_and_sprite_image_subproducts() {
     let entry: AssetId = ENTRY.parse().unwrap();
     for prefab in [false, true] {
         let project = tempfile::tempdir().unwrap();
-        let report = cook_fixture(project.path(), prefab, &terrain, &sprite).unwrap();
+        let report = cook_fixture(project.path(), prefab, |entity| {
+            entity.set(&terrain).unwrap();
+            entity.set(&sprite).unwrap();
+            entity.set(&mesh).unwrap();
+        })
+        .unwrap();
         let archive = NpakArchive::open(&report.archive).unwrap();
         let dependencies = if prefab {
             let bytes = archive.read_kind(entry, NpakEntryKind::Prefab).unwrap();
@@ -159,8 +207,7 @@ fn assert_heightfield_rejected(result: Result<DeliveryReport, DeliveryError>, sl
 fn cook_fixture(
     project: &Path,
     prefab: bool,
-    terrain: &Terrain3dSource,
-    sprite: &SpriteSource,
+    configure: impl FnOnce(&mut SceneEntity),
 ) -> Result<DeliveryReport, DeliveryError> {
     let (document_kind, roots) = if prefab {
         ("prefab", "assets")
@@ -184,8 +231,7 @@ fn cook_fixture(
     .unwrap();
 
     let mut entity = SceneEntity::new(ENTITY.parse().unwrap(), "Surface");
-    entity.set(terrain).unwrap();
-    entity.set(sprite).unwrap();
+    configure(&mut entity);
     let mut document = SceneDocument::new(ENTRY.parse().unwrap());
     document.entities.push(entity);
     let schemas = scene_schemas(&Default::default()).unwrap();
@@ -225,6 +271,21 @@ fn cook_fixture(
                     Vec::new(),
                 ),
             ];
+            let wav = b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\xbb\x00\x00\x00\x77\x01\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00\x00";
+            products.push(ImportedProduct::new(
+                context.named_subproduct(AUDIO)?,
+                NpakEntryKind::Audio,
+                nara_audio::cook_audio(wav).unwrap(),
+                Vec::new(),
+            ));
+            for (name, bytes) in [(MULTI_TEXTURE, &srgb), (MULTI_NORMAL, &linear)] {
+                products.push(ImportedProduct::new(
+                    context.named_subproduct(name)?,
+                    NpakEntryKind::Image,
+                    bytes.clone(),
+                    Vec::new(),
+                ));
+            }
             for [color, normal, roughness_ao] in LAYER_IMAGES {
                 for (name, bytes) in [(color, &srgb), (normal, &linear), (roughness_ao, &linear)] {
                     products.push(ImportedProduct::new(

@@ -174,6 +174,7 @@ pub(crate) fn sanitize_normal_scale(scale: f32) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PainterOrder {
     pub layer: i32,
     pub z: f32,

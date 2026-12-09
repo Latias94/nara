@@ -15,7 +15,7 @@ pub use nara_render_data::mesh2d::{
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
 #[cfg(feature = "image-runtime")]
-mod hydration;
+pub(crate) mod hydration;
 #[cfg(feature = "image-runtime")]
 pub use hydration::{
     MESH_2D_SOURCE_HYDRATION_PLUGIN_ID, Mesh2dSourceHydrationPlugin, Mesh2dSourceHydrationSet,

@@ -21,9 +21,8 @@ use crate::{
     sprite::{PainterOrder, Sprite},
     sprite_render::{
         NormalMapState,
-        batching::{
-            QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
-        },
+        batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
+        painter_order,
         presentation::PickMesh2d,
         subtrees::{ExtractedMultiMesh2d, ExtractedSubtrees},
     },
@@ -34,7 +33,7 @@ use nara_render_data::{AlphaMode2d, RenderLayers};
 
 use super::{
     Draw, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource, NativeScene, Projection,
-    ViewLighting, append_uniform, multi_mesh::MultiMeshUniform,
+    ViewLighting, append_uniform, canvas::CanvasViews, multi_mesh::MultiMeshUniform,
 };
 
 // Adapts indexed mesh attributes to the stock sprite fragment interface.
@@ -74,13 +73,13 @@ enum Geometry {
 
 pub(super) struct QueuedGeometry {
     geometry: Geometry,
-    order: PainterOrder,
+    pub(super) order: PainterOrder,
     pub(super) entity: Entity,
     pub(super) unlit: bool,
     pub(super) alpha_mode: AlphaMode2d,
     pub(super) normal_candidate: bool,
     pub(super) before: DrawPosition,
-    uniform_offset: Option<u64>,
+    uniform_offset: Option<u32>,
 }
 
 #[derive(Default)]
@@ -109,7 +108,7 @@ impl MeshQueue {
         }
         self.mesh_sources.clear();
         self.multi_mesh_sources.clear();
-        self.hierarchy.indices.clear();
+        self.hierarchy.clear();
         self.transforms.clear();
     }
 
@@ -145,6 +144,7 @@ impl MeshQueue {
         world: &World,
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
+        canvas: &mut CanvasViews,
     ) {
         self.clear();
         let meshes = world
@@ -170,7 +170,15 @@ impl MeshQueue {
                 CameraLayers2d::for_view(camera_layers, view, |entity| world.get(entity).copied());
             let queued = &mut self.views[index];
             queued.layers = layers;
+            let mut canvas = canvas.view_capture(world, index, view);
             for mesh in meshes.iter().filter(|mesh| layers.intersects(mesh.layers)) {
+                let order = mesh_order(mesh);
+                if canvas
+                    .as_mut()
+                    .is_some_and(|canvas| !canvas.candidate(mesh.entity, order))
+                {
+                    continue;
+                }
                 let mut affine = mesh.affine;
                 if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
                     affine.translation = pose.presented;
@@ -178,6 +186,9 @@ impl MeshQueue {
                 let Some(transform) = MeshInstance::project(mapping, affine, mesh) else {
                     continue;
                 };
+                if let Some(canvas) = &mut canvas {
+                    canvas.draw(mesh.entity);
+                }
                 hierarchy.capture(world, mesh.entity);
                 let source = self.mesh_sources.len();
                 self.mesh_sources.push(ExtractedMesh2d {
@@ -187,7 +198,7 @@ impl MeshQueue {
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::Mesh { source, transform },
                     entity: mesh.entity,
-                    order: mesh_order(mesh),
+                    order,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.instance.alpha_mode,
                     normal_candidate: false,
@@ -199,6 +210,18 @@ impl MeshQueue {
                 .iter()
                 .filter(|mesh| layers.intersects(mesh.layers))
             {
+                let order = PainterOrder {
+                    layer: mesh.mesh.layer,
+                    z: mesh.global.z() + mesh.mesh.z_order,
+                    sort_key: 0,
+                    sort_y: 0.0,
+                };
+                if canvas
+                    .as_mut()
+                    .is_some_and(|canvas| !canvas.candidate(mesh.entity, order))
+                {
+                    continue;
+                }
                 let mut affine = mesh.global.affine();
                 if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
                     affine.translation = pose.presented;
@@ -206,18 +229,16 @@ impl MeshQueue {
                 let Some(uniform) = MultiMeshUniform::project(mesh, affine, mapping) else {
                     continue;
                 };
+                if let Some(canvas) = &mut canvas {
+                    canvas.draw(mesh.entity);
+                }
                 hierarchy.capture(world, mesh.entity);
                 let source = self.multi_mesh_sources.len();
                 self.multi_mesh_sources.push(mesh.clone());
                 queued.draws.push(QueuedGeometry {
                     geometry: Geometry::MultiMesh { source, uniform },
                     entity: mesh.entity,
-                    order: PainterOrder {
-                        layer: mesh.mesh.layer,
-                        z: mesh.global.z() + mesh.mesh.z_order,
-                        sort_key: 0,
-                        sort_y: 0.0,
-                    },
+                    order,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.mesh.blend_mode,
                     normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
@@ -284,7 +305,7 @@ impl MeshQueue {
                             &mut self.parallax,
                         )
                     },
-                    |items| queued_order(&items[instance]),
+                    |items| painter_order(&items[instance]),
                 );
                 while let Some(mesh) = meshes.get_mut(*cursor) {
                     let mut compare = mesh.order.cmp(&order);
@@ -315,11 +336,10 @@ impl MeshQueue {
     ) -> Result<(), WgpuRenderError> {
         for draw in self.views.iter_mut().flat_map(|view| &mut view.draws) {
             if let Geometry::MultiMesh { uniform, .. } = &draw.geometry {
-                draw.uniform_offset = Some(append_uniform(
-                    bytes,
-                    alignment,
-                    bytemuck::bytes_of(uniform),
-                )?);
+                let offset = append_uniform(bytes, alignment, bytemuck::bytes_of(uniform))?;
+                draw.uniform_offset = Some(u32::try_from(offset).map_err(|_| {
+                    WgpuRenderError::Capacity("MultiMesh2d uniform offset exceeds WGPU limits")
+                })?);
             }
         }
         Ok(())
@@ -394,13 +414,17 @@ impl MeshQueue {
 }
 
 #[derive(Default)]
-struct HierarchyOrders {
+pub(super) struct HierarchyOrders {
     indices: HashMap<Entity, usize>,
     paths: Vec<(u32, Vec<usize>)>,
 }
 
 impl HierarchyOrders {
-    fn capture(&mut self, world: &World, entity: Entity) {
+    pub(super) fn clear(&mut self) {
+        self.indices.clear();
+    }
+
+    pub(super) fn capture(&mut self, world: &World, entity: Entity) {
         let index = self.indices.len();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.indices.entry(entity) {
             if index == self.paths.len() {
@@ -412,7 +436,7 @@ impl HierarchyOrders {
         }
     }
 
-    fn order(&self, entity: Entity) -> &(u32, Vec<usize>) {
+    pub(super) fn order(&self, entity: Entity) -> &(u32, Vec<usize>) {
         &self.paths[self.indices[&entity]]
     }
 }
@@ -423,15 +447,6 @@ fn mesh_order(mesh: &ExtractedMesh2d) -> PainterOrder {
         z: mesh.z,
         sort_key: 0,
         sort_y: 0.0,
-    }
-}
-
-fn queued_order(item: &QueuedSpriteItem) -> PainterOrder {
-    PainterOrder {
-        layer: item.layer,
-        z: item.world_z,
-        sort_key: item.sort_key,
-        sort_y: item.world_sort_y,
     }
 }
 
@@ -700,6 +715,7 @@ impl NativeScene {
             }),
             normal_binding: None,
             view_binding: None,
+            view_uniform_offset: None,
             immediates: None,
         })
     }
