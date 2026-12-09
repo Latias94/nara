@@ -1,4 +1,10 @@
-# Nara
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/brand/nara-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/brand/nara-lockup-light.svg" />
+    <img src="docs/images/brand/nara-lockup-dark.svg" alt="Nara — Open-Source Rust 2D/3D Game Engine" width="320" />
+  </picture>
+</p>
 
 > **Write with Rust and AI. Polish visually. Ship lean 2D and 3D games to desktop and WebGPU.**
 
