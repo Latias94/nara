@@ -1,14 +1,13 @@
 use std::{error::Error, sync::Arc, time::Duration};
 
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
+    asset::model::{MeshAsset, MeshAttributes},
     core::Vec4,
     prelude::*,
-    render_core::{RenderFrameTarget, ViewDimension, ViewportRect, graph::PassId},
-    render_wgpu::{GpuContext, RenderPassRegistry, Renderer, wgpu},
+    render_core::{RenderFrameTarget, ViewportRect, graph::PassId},
 };
 
-use super::{DepthProbe, read_image, render_images};
+use super::{offscreen_builder, read_pixels, start_with_depth_probe};
 
 #[derive(MaterialParameters)]
 struct ProbeParameters {
@@ -17,11 +16,6 @@ struct ProbeParameters {
 }
 
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )?;
-    let mut renderer = Renderer::new(gpu.clone());
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
     #[cfg(feature = "render-2d")]
     app.add_plugins((
@@ -29,11 +23,11 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         nara::render_core::image::ImagePreparePlugin,
         nara::render2d::sprite_render::SpriteRenderPlugin,
     ))?;
-    let world = app.world_mut()?;
     let extent = Extent2d::new(64, 64).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    world.resource_mut::<RenderImageTargets>().insert(image);
+    let mut builder = offscreen_builder(app, extent, Some(1))?;
+    let image = builder.primary_image();
     let target = RenderTarget::Image(image.image());
+    let world = builder.app_mut().world_mut()?;
     #[cfg(feature = "render-2d")]
     for (order, clear_color) in [(-1, Some(Color::rgb(0.0, 0.0, 0.32))), (1, None)] {
         world.spawn((
@@ -85,7 +79,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             ..Default::default()
         },
     )?);
-    let material = Arc::new(Material3dAsset::new(Material3dDescriptor::default())?);
+    let material = StandardMaterial::default();
     let custom = Material3d::from_parameters(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return material_parameters.tint.rgb; }",
         &ProbeParameters { tint: Vec4::Y },
@@ -94,27 +88,24 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         world
             .spawn((
                 Mesh3d(Arc::clone(&triangle)),
-                StandardMaterial(Arc::clone(&material)),
+                material.clone(),
                 custom.clone(),
                 Transform3d::from_translation(Vec3::X * offset),
             ))
             .id()
     });
 
-    *renderer.passes_mut() = world
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-    renderer.passes_mut().register_view_overlay(
-        ViewDimension::ThreeD,
-        PassId("demo.msaa-depth-probe"),
-        DepthProbe,
-    )?;
-    let mut runtime = RuntimeInstance::start(app)?;
-    runtime.drive(Duration::from_millis(16))?;
+    let mut runner = start_with_depth_probe(builder, PassId("demo.msaa-depth-probe"))?;
+    let delta = Duration::from_millis(16);
+    runner.runtime_mut().drive(delta)?;
     #[cfg(feature = "render-2d")]
     {
-        use nara::render_core::ExtractedViews;
-        let views = runtime.world().resource::<ExtractedViews>().as_slice();
+        use nara::render_core::{ExtractedViews, ViewDimension};
+        let views = runner
+            .runtime()
+            .world()
+            .resource::<ExtractedViews>()
+            .as_slice();
         let expected = [
             ViewDimension::TwoD,
             ViewDimension::ThreeD,
@@ -124,12 +115,14 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             return Err("expected two 2D views and one 3D view in the mixed MSAA probe".into());
         }
     }
-    let reference = read_image(&gpu, &render_images(&mut renderer, &runtime, 1)?, extent)?;
-    runtime.with_driver_scope(|scope| {
+    let output = runner.render_current()?;
+    let reference = read_pixels(&runner, output, extent)?;
+    runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             world.get_mut::<Camera3d>(camera).unwrap().msaa = MsaaSamples::X4;
         })
     })?;
+    runner.warm_up_again(2);
 
     let target = RenderFrameTarget::Image(image);
     let mut softened = 0;
@@ -138,30 +131,15 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let [left_index, right_index] = [pixel_index(23, 32), pixel_index(41, 32)];
     let mut right_before = [0; 4];
     for frame in 2..=11 {
-        runtime.drive(Duration::from_millis(16))?;
-        let output = render_images(&mut renderer, &runtime, frame)?;
+        let output = runner.step(delta)?;
         if output.report.world_instances(target) != 2 {
             return Err("expected two visible mesh instances after frustum culling".into());
         }
-        if frame >= 4
-            && (output.report.work.created_buffer_calls != 0
-                || output.report.work.created_texture_calls != 0)
-        {
-            return Err(format!(
-                "warmed 4x MSAA allocated GPU resources: {:?}",
-                output.report.work
-            )
-            .into());
-        }
         if frame < 11 {
-            gpu.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(output.report.submission),
-                timeout: Some(Duration::from_secs(10)),
-            })?;
             continue;
         }
 
-        let pixels = read_image(&gpu, &output, extent)?;
+        let pixels = read_pixels(&runner, output, extent)?;
         right_before = pixels[right_index];
         for (index, (&pixel, &before)) in pixels.iter().zip(&reference).enumerate() {
             let index = index as u32;
@@ -184,7 +162,8 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     if softened < 16 || covered_halves.iter().any(|&count| count < 16) {
         return Err(format!("missing MSAA edge coverage or static instances: {softened} edge pixels, {covered_halves:?} filled pixels").into());
     }
-    runtime
+    runner
+        .runtime_mut()
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 world
@@ -194,8 +173,9 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             })
         })?
         .output?;
-    runtime.drive(Duration::from_millis(16))?;
-    let recolored = read_image(&gpu, &render_images(&mut renderer, &runtime, 12)?, extent)?;
+    runner.warm_up_again(1);
+    let output = runner.step(delta)?;
+    let recolored = read_pixels(&runner, output, extent)?;
     let (left_red, right_green) = (recolored[left_index], recolored[right_index]);
     if left_red[0] < 200 || left_red[1] > 32 || right_green[1] < 200 || right_green != right_before
     {
@@ -204,11 +184,10 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
+    let backend = runner.renderer().context().adapter().get_info().backend;
+    runner.finish()?;
     println!(
-        "{:?}: 4x MSAA softened {softened} edge pixels, preserved the prior viewport, drew two visible instances, changed one typed material, and reused all GPU buffers and textures over eight frames",
-        gpu.adapter().get_info().backend,
+        "{backend:?}: 4x MSAA softened {softened} edge pixels, preserved the prior viewport, drew two visible instances, changed one typed material, and reused all GPU buffers and textures over eight frames"
     );
     Ok(())
 }

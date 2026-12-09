@@ -1,24 +1,12 @@
 //! Headless GPU verification (`--verify`) and per-pass benchmark (`--bench`) harness using
 //! the engine's shared RGBA8 readback and PNG writer.
 
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    fs,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{error::Error, fs, path::PathBuf, time::Duration};
 
 use nara::{
     prelude::*,
-    render_core::{
-        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameTarget, RenderImage2d,
-        RenderImagePacket, RenderTarget, ViewDimension,
-    },
-    render_wgpu::{
-        GpuContext, RenderDiagnostics, RenderFrameOutput, RenderPassRegistry, RenderReport,
-        Renderer, WgpuImageOutput, readback_rgba8, wgpu, write_rgba8_png,
-    },
+    render_core::{RenderFrameTarget, ViewDimension},
+    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, RenderReport, write_rgba8_png},
     render3d::Gpu3dPass,
 };
 
@@ -97,153 +85,95 @@ fn run_offscreen_session(
     custom_pipeline: bool,
     capture_final_pixels: bool,
 ) -> Result<Captures, Box<dyn Error>> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let context = GpuContext::request(instance, None)?;
-    let info = context.adapter().get_info();
-    let mut renderer = Renderer::new(context.clone());
-
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let info = gpu.adapter().get_info();
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-
-    let main_packet = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    app.world_mut()?
-        .resource_mut::<RenderImageTargets>()
-        .insert(main_packet);
-    let mut diagnostics = RenderDiagnostics::default();
-    diagnostics.set_enabled(true);
-    app.insert_resource(diagnostics)?;
-
+    let config = OffscreenRunnerConfig {
+        warmup_frames: WARMUP_FRAMES,
+        assert_zero_steady_allocations: true,
+        gpu_timeout: Duration::from_secs(10),
+        diagnostics: true,
+    };
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let main_packet = builder.primary_image();
     let handles = setup_foundry(
-        &mut app,
+        builder.app_mut(),
         RenderTarget::Image(main_packet.image()),
         custom_pipeline,
         false,
     )?;
 
-    *renderer.passes_mut() = app
-        .world_mut()?
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing RenderPassRegistry")?;
-    if let Some(inventory) = &handles.prewarm {
-        let pass = renderer
-            .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
-            .ok_or("missing stock 3D view pass")?;
-        let counts = inventory.prewarm(&context, pass)?;
-        app.world_mut()?
-            .resource_mut::<FoundryHudState>()
-            .report_prewarm(counts);
-    }
-
-    let mut runtime = RuntimeInstance::start(app)?;
-    let mut cpu_samples = Vec::new();
-    let mut gpu_samples = Vec::new();
-    let mut pass_samples: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
-    let mut pass_order: Vec<String> = Vec::new();
-    let mut last_draws = 0usize;
-    let mut last_instances = 0usize;
+    let mut runner = builder.start_with(|renderer, app| -> Result<(), Box<dyn Error>> {
+        if let Some(inventory) = &handles.prewarm {
+            let gpu = renderer.context().clone();
+            let pass = renderer
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                .ok_or("missing stock 3D view pass")?;
+            let counts = inventory.prewarm(&gpu, pass)?;
+            app.world_mut()?
+                .resource_mut::<FoundryHudState>()
+                .report_prewarm(counts);
+        }
+        Ok(())
+    })?;
+    let output = runner.step_frames(total_frames, Duration::from_millis(16))?;
+    let target = RenderFrameTarget::Image(main_packet);
+    let last_draws = output.report.draw_calls(target);
+    let last_instances = output.report.world_instances(target);
     let mut main = None;
     let mut rtt = None;
-
-    for frame_index in 1..=total_frames {
-        let start = Instant::now();
-        runtime.drive(Duration::from_millis(16))?;
-        let output = render_all_targets(&mut renderer, &runtime, frame_index)?;
-        let cpu_elapsed = start.elapsed();
-
-        let is_steady = frame_index > WARMUP_FRAMES;
-        if is_steady {
-            let work = output.report.work;
-            if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
-                return Err(format!(
-                    "steady frame {frame_index} allocated GPU resources: {work:?}"
-                )
-                .into());
-            }
-            cpu_samples.push(cpu_elapsed);
-        }
-        last_draws = output
-            .report
-            .draw_calls(RenderFrameTarget::Image(main_packet));
-        last_instances = output
-            .report
-            .world_instances(RenderFrameTarget::Image(main_packet));
-
-        if capture_final_pixels && frame_index == total_frames {
-            verify_graph(
-                &renderer,
-                &output.report,
-                main_packet,
-                handles.rtt_packet,
-                custom_pipeline,
-            )?;
-            for (packet, image) in &output.images {
-                let slot = if packet.image() == main_packet.image() {
-                    &mut main
-                } else if packet.image() == handles.rtt_packet.image() {
-                    if main.is_some() {
-                        return Err("the security feed was rendered after its monitor".into());
-                    }
-                    &mut rtt
-                } else {
-                    continue;
-                };
-                let extent = packet.extent();
-                let pixels = read_image(&context, image, extent)?;
-                *slot = Some(Capture { extent, pixels });
-            }
-        }
-
-        context.device().poll(wgpu::PollType::Wait {
-            submission_index: Some(output.report.submission),
-            timeout: Some(Duration::from_secs(10)),
-        })?;
-        renderer.poll_gpu()?;
-
-        if is_steady {
-            if let Some(timing) = renderer.latest_gpu_timing() {
-                gpu_samples.push(timing.duration);
-            }
-            if let Some(pass_timings) = renderer.latest_gpu_pass_timings() {
-                for p in pass_timings.passes.iter() {
-                    if let Some(duration) = p.duration {
-                        let target_tag =
-                            if p.target == RenderTarget::Image(handles.rtt_packet.image()) {
-                                "rtt"
-                            } else {
-                                "main"
-                            };
-                        let key = format!("{target_tag}:{}", p.id.0);
-                        if !pass_samples.contains_key(&key) {
-                            pass_order.push(key.clone());
-                        }
-                        pass_samples.entry(key).or_default().push(duration);
-                    }
+    if capture_final_pixels {
+        verify_graph(
+            &output.report,
+            main_packet,
+            handles.rtt_packet,
+            custom_pipeline,
+        )?;
+        for (packet, _) in &output.images {
+            let slot = if packet.image() == main_packet.image() {
+                &mut main
+            } else if packet.image() == handles.rtt_packet.image() {
+                if main.is_some() {
+                    return Err("the security feed was rendered after its monitor".into());
                 }
-            }
+                &mut rtt
+            } else {
+                continue;
+            };
+            let bytes = runner.readback_target(&output, packet.image())?;
+            *slot = Some(Capture {
+                extent: packet.extent(),
+                pixels: bytes.as_chunks::<4>().0.to_vec(),
+            });
         }
     }
 
     if !custom_pipeline {
-        let pass = renderer
-            .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
-            .ok_or("missing stock 3D view pass")?;
-        let world = runtime.world();
+        let world = runner.runtime().world();
         let mut materials = world
             .try_query_filtered::<(Entity, &Name), nara::ecs::With<Material3d>>()
             .ok_or("missing Foundry WESL materials")?;
-        for (entity, name) in materials.iter(world) {
+        let names: Vec<_> = materials
+            .iter(world)
+            .map(|(entity, name)| (entity, name.clone()))
+            .collect();
+        let pass = runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .ok_or("missing stock 3D view pass")?;
+        for (entity, name) in names {
             if let Some(error) = pass.material_pipeline_error(entity) {
                 return Err(format!("{}: {error}", name.as_str()).into());
             }
         }
     }
-    renderer.check_errors()?;
-    let idle_mb = renderer.estimated_idle_texture_bytes() as f64 / (1024.0 * 1024.0);
-    let cache = renderer.texture_cache_stats();
-    runtime.finish()?;
+    let idle_mb = runner.renderer().estimated_idle_texture_bytes() as f64 / (1024.0 * 1024.0);
+    let cache = runner.renderer().texture_cache_stats();
+    let summary = runner.timing_summary();
+    runner.finish()?;
 
     println!(
         "Backend: {:?} ({}) | {}x{} | draws={last_draws} instances={last_instances} | pool(created={}, reused={}, idle={} / {:.1} MiB)",
@@ -256,25 +186,11 @@ fn run_offscreen_session(
         cache.idle,
         idle_mb
     );
-    println!(
-        "CPU frame: {} | GPU total: {}",
-        format_stats(&mut cpu_samples),
-        format_stats(&mut gpu_samples),
-    );
-    if !pass_order.is_empty() {
-        println!("Per-Pass GPU Timings (compiled RenderGraph order):");
-        for key in &pass_order {
-            if let Some(samples) = pass_samples.get_mut(key) {
-                println!("  {key:<34} {}", format_stats(samples));
-            }
-        }
-    }
-
+    println!("{summary}");
     Ok((main, rtt))
 }
 
 fn verify_graph(
-    renderer: &Renderer,
     report: &RenderReport,
     main: RenderImagePacket,
     rtt: RenderImagePacket,
@@ -306,8 +222,6 @@ fn verify_graph(
             "fret.ui.screen",
         ]
     };
-    let mut diagnostics = RenderDiagnostics::default();
-    diagnostics.set_enabled(true);
     for (packet, passes) in [
         (main, required_main),
         (
@@ -325,53 +239,23 @@ fn verify_graph(
     .into_iter()
     .take(if custom_pipeline { 1 } else { 2 })
     {
-        let rendered = report
-            .presented_packet(RenderFrameTarget::Image(packet))
-            .ok_or("missing Foundry render target in the final frame")?;
-        diagnostics.presented(renderer, rendered, report);
-        let frame = diagnostics
-            .latest_frame()
-            .ok_or("missing Foundry render graph diagnostics")?;
-        let mut recorded = frame.passes.iter();
+        let target = RenderFrameTarget::Image(packet);
+        if !report.includes_target(target) {
+            return Err("missing Foundry render target in the final frame".into());
+        }
+        let pass_ids = report.pass_ids(target);
+        let mut recorded = pass_ids.iter();
         for &required in passes {
             if !recorded.any(|pass| pass.0 == required) {
                 return Err(format!(
-                    "{:?}: expected ordered pass {required} in {:?}",
-                    frame.target, frame.passes
+                    "{:?}: expected ordered pass {required} in {pass_ids:?}",
+                    target.logical_id(),
                 )
                 .into());
             }
         }
     }
     Ok(())
-}
-
-fn render_all_targets(
-    renderer: &mut Renderer,
-    runtime: &RuntimeInstance,
-    frame_index: u64,
-) -> Result<RenderFrameOutput, Box<dyn Error>> {
-    let world = runtime.world();
-    let views = world.resource::<ExtractedViews>();
-    let mut builder = RenderFrameBuilder::new(runtime.generation().into(), frame_index, views);
-    builder.add_image_targets(views.image_targets());
-    let frame = builder.build()?;
-    Ok(renderer.render_frame(world, &frame, &[])?)
-}
-
-fn read_image(
-    context: &GpuContext,
-    output: &WgpuImageOutput,
-    _extent: Extent2d,
-) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
-    let texture = output
-        .native_texture()
-        .ok_or("GPU device lost during readback")?;
-    let bytes = readback_rgba8(context, texture)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|px| [px[0], px[1], px[2], px[3]])
-        .collect())
 }
 
 fn verify_captures(captures: &[(&str, Capture)]) -> Result<(), Box<dyn Error>> {
@@ -424,20 +308,4 @@ fn verify_visual_richness(label: &str, capture: &Capture) -> Result<(), Box<dyn 
         .into());
     }
     Ok(())
-}
-
-fn format_stats(samples: &mut [Duration]) -> String {
-    if samples.is_empty() {
-        return "unavailable".to_owned();
-    }
-    samples.sort_unstable();
-    let n = samples.len();
-    let mean = samples.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0 / n as f64;
-    let pct = |p: usize| samples[(n * p / 100).min(n - 1)].as_secs_f64() * 1000.0;
-    format!(
-        "mean={mean:.3} ms, p50={:.3} ms, p95={:.3} ms, p99={:.3} ms (n={n})",
-        pct(50),
-        pct(95),
-        pct(99),
-    )
 }

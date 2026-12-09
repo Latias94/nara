@@ -1,7 +1,6 @@
 //! Headless verification and per-pass timing on the same scene used by the windowed host.
 
 use std::{
-    collections::BTreeMap,
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -9,11 +8,8 @@ use std::{
 
 use nara::{
     prelude::*,
-    render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
-    render_wgpu::{
-        GpuContext, RenderDiagnostics, RenderFrameOutput, RenderPassRegistry, Renderer, poll_gpu,
-        readback_rgba8, wgpu, write_rgba8_png,
-    },
+    render_core::RenderFrameTarget,
+    render_wgpu::{GpuContext, OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png},
     world3d::{Water3d, WaterFloater3d, WorldInteractorState3d},
 };
 
@@ -95,9 +91,7 @@ pub fn run_bench(extent: Extent2d, frames: u64, preset: Preset, ocean: Ocean) ->
 }
 
 fn request_gpu(extent: Extent2d) -> DemoResult<GpuContext> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let gpu = GpuContext::request(instance, None)?;
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     let limit = gpu.device().limits().max_texture_dimension_2d;
     if extent.width > limit || extent.height > limit {
@@ -127,109 +121,53 @@ fn offscreen_session(
         .ok_or("frame count overflows with warmup")?;
     let label = format!("{} / {}", preset.label(), ocean.label());
     println!("\n{label} | warmup {WARMUP_FRAMES}, measure {measured_frames}");
-    let mut renderer = Renderer::new(gpu.clone());
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    app.world_mut()?
-        .resource_mut::<RenderImageTargets>()
-        .insert(image);
-    let mut diagnostics = RenderDiagnostics::default();
-    diagnostics.set_enabled(true);
-    app.insert_resource(diagnostics)?;
+    let config = OffscreenRunnerConfig {
+        warmup_frames: WARMUP_FRAMES,
+        assert_zero_steady_allocations: true,
+        gpu_timeout: GPU_TIMEOUT,
+        diagnostics: !capture,
+    };
+    let mut builder = OffscreenRunner::builder(gpu.clone(), app, extent, config)?;
+    let image = builder.primary_image();
     let scene = scene::setup(
-        &mut app,
+        builder.app_mut(),
         RenderTarget::Image(image.image()),
         preset,
         ocean,
         false,
     )?;
-    *renderer.passes_mut() = app
-        .world_mut()?
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-
-    let mut runtime = RuntimeInstance::start(app)?;
-    let boat_start = hull_position(runtime.world(), scene.sailboat)?;
-    let skiff_start = hull_position(runtime.world(), scene.skiff)?;
-    let mut pixels = Vec::new();
-    let mut samples = FrameSamples::default();
+    let mut runner = builder.start()?;
+    let boat_start = hull_position(runner.runtime().world(), scene.sailboat)?;
+    let skiff_start = hull_position(runner.runtime().world(), scene.skiff)?;
     let target = RenderFrameTarget::Image(image);
-    for index in 1..=total_frames {
-        let start = Instant::now();
-        runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
-        let output = render(&mut renderer, &runtime, index)?;
-        let cpu_time = start.elapsed();
-        if index > WARMUP_FRAMES {
-            let work = output.report.work;
-            if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
-                return Err(format!(
-                    "{label}: steady frame {index} allocated GPU resources: {work:?}"
-                )
-                .into());
-            }
-        }
+    let output = runner.step_frames(total_frames, FixedTime::DEFAULT_TIMESTEP)?;
+    println!(
+        "Draws: {} | recorded world instances: {}",
+        output.report.draw_calls(target),
+        output.report.world_instances(target)
+    );
+    let pixels = if capture {
+        runner.readback_primary(&output)?
+    } else {
+        Vec::new()
+    };
+    drop(output);
 
-        poll_gpu(gpu, Some(output.report.submission.clone()), GPU_TIMEOUT)?;
-        renderer.poll_gpu()?;
-        if index > WARMUP_FRAMES {
-            samples.record(&renderer, index, cpu_time, !capture);
-        }
-        if index == total_frames {
-            println!(
-                "Draws: {} | recorded world instances: {}",
-                output.report.draw_calls(target),
-                output.report.world_instances(target)
-            );
-            if capture {
-                let (_, result) = output
-                    .images
-                    .iter()
-                    .find(|(packet, _)| packet.image() == image.image())
-                    .ok_or("missing offscreen output")?;
-                pixels = readback_rgba8(
-                    gpu,
-                    result.native_texture().ok_or("GPU lost during readback")?,
-                )?;
-            }
-        }
-    }
-
-    renderer.check_errors()?;
-    samples.print();
+    println!("{}", runner.timing_summary());
     println!("Steady allocations: 0 buffer calls, 0 texture calls ({measured_frames} frames)");
     if capture {
-        verify_boats(runtime.world(), &scene, boat_start, skiff_start)?;
+        verify_boats(runner.runtime().world(), &scene, boat_start, skiff_start)?;
         if preset == Preset::Noon && matches!(ocean, Ocean::Fft) {
-            verify_live_transitions(
-                gpu,
-                &mut renderer,
-                &mut runtime,
-                &scene,
-                image,
-                &pixels,
-                total_frames,
-            )?;
+            verify_live_transitions(&mut runner, &scene, &pixels)?;
         }
         if preset == Preset::Noon {
-            verify_lagoon_circuit(&mut runtime, &scene, skiff_start)?;
+            verify_lagoon_circuit(runner.runtime_mut(), &scene, skiff_start)?;
         }
     }
-    runtime.finish()?;
+    runner.finish()?;
     Ok(pixels)
-}
-
-fn render(
-    renderer: &mut Renderer,
-    runtime: &RuntimeInstance,
-    frame_index: u64,
-) -> DemoResult<RenderFrameOutput> {
-    let world = runtime.world();
-    let views = world.resource::<ExtractedViews>();
-    let mut builder = RenderFrameBuilder::new(runtime.generation().into(), frame_index, views);
-    builder.add_image_targets(views.image_targets());
-    Ok(renderer.render_frame(world, &builder.build()?, &[])?)
 }
 
 fn hull_position(world: &World, hull: Entity) -> DemoResult<Vec3> {
@@ -392,57 +330,25 @@ fn verify_glb_container(glb: &[u8]) -> DemoResult {
 }
 
 fn step_transition(
-    gpu: &GpuContext,
-    renderer: &mut Renderer,
-    runtime: &mut RuntimeInstance,
-    image: RenderImagePacket,
-    frame_index: &mut u64,
+    runner: &mut OffscreenRunner,
     label: &str,
     (warmup, steady): (u64, u64),
 ) -> DemoResult<Vec<u8>> {
-    let mut last_pixels = Vec::new();
-    for step in 1..=(warmup + steady) {
-        *frame_index += 1;
-        runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
-        let output = render(renderer, runtime, *frame_index)?;
-        if step > warmup {
-            let work = output.report.work;
-            if work.created_buffer_calls != 0 || work.created_texture_calls != 0 {
-                return Err(format!(
-                    "live transition `{label}` frame {step} allocated GPU resources: {work:?}"
-                )
-                .into());
-            }
-        }
-        poll_gpu(gpu, Some(output.report.submission.clone()), GPU_TIMEOUT)?;
-        renderer.poll_gpu()?;
-        if step == warmup + steady {
-            let (_, result) = output
-                .images
-                .iter()
-                .find(|(packet, _)| packet.image() == image.image())
-                .ok_or("missing offscreen output during live transition")?;
-            last_pixels = readback_rgba8(
-                gpu,
-                result.native_texture().ok_or("GPU lost during readback")?,
-            )?;
-        }
-    }
-    renderer.check_errors()?;
-    Ok(last_pixels)
+    runner.warm_up_again(warmup);
+    let output = runner
+        .step_frames(warmup + steady, FixedTime::DEFAULT_TIMESTEP)
+        .map_err(|error| format!("live transition `{label}`: {error}"))?;
+    Ok(runner.readback_primary(&output)?)
 }
 
 fn verify_live_transitions(
-    gpu: &GpuContext,
-    renderer: &mut Renderer,
-    runtime: &mut RuntimeInstance,
+    runner: &mut OffscreenRunner,
     scene: &SceneHandles,
-    image: RenderImagePacket,
     noon_fft_pixels: &[u8],
-    mut frame_index: u64,
 ) -> DemoResult {
     // 1. Live FFT -> Gerstner ocean toggle on the active scene.
-    runtime
+    runner
+        .runtime_mut()
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| -> DemoResult {
                 let mut water = world
@@ -453,15 +359,7 @@ fn verify_live_transitions(
             })
         })?
         .output?;
-    let gerstner_pixels = step_transition(
-        gpu,
-        renderer,
-        runtime,
-        image,
-        &mut frame_index,
-        "FFT->Gerstner",
-        (6, 4),
-    )?;
+    let gerstner_pixels = step_transition(runner, "FFT->Gerstner", (6, 4))?;
     verify_difference(
         "Live toggle FFT -> Gerstner",
         noon_fft_pixels,
@@ -469,10 +367,11 @@ fn verify_live_transitions(
         1.5,
         0.035,
     )?;
-    verify_floating(runtime.world(), scene, scene.sailboat)?;
+    verify_floating(runner.runtime().world(), scene, scene.sailboat)?;
 
     // 2. Live Gerstner -> FFT ocean restore.
-    runtime
+    runner
+        .runtime_mut()
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| -> DemoResult {
                 let mut water = world
@@ -483,19 +382,11 @@ fn verify_live_transitions(
             })
         })?
         .output?;
-    let _restored_fft = step_transition(
-        gpu,
-        renderer,
-        runtime,
-        image,
-        &mut frame_index,
-        "Gerstner->FFT",
-        (6, 4),
-    )?;
-    verify_floating(runtime.world(), scene, scene.sailboat)?;
+    let _restored_fft = step_transition(runner, "Gerstner->FFT", (6, 4))?;
+    verify_floating(runner.runtime().world(), scene, scene.sailboat)?;
 
     // 3. Fixed-camera live Noon -> Night transition (isolating lighting + auto-exposure delta).
-    runtime.with_driver_scope(|scope| {
+    runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             let mut query = world.query::<(&mut Camera3d, &mut DayNightCycle3d)>();
             for (mut camera, mut cycle) in query.iter_mut(world) {
@@ -504,15 +395,7 @@ fn verify_live_transitions(
             }
         });
     })?;
-    let fixed_night_pixels = step_transition(
-        gpu,
-        renderer,
-        runtime,
-        image,
-        &mut frame_index,
-        "Noon->Night fixed camera",
-        (16, 4),
-    )?;
+    let fixed_night_pixels = step_transition(runner, "Noon->Night fixed camera", (16, 4))?;
     verify_difference(
         "Fixed-camera live Noon -> Night",
         noon_fft_pixels,
@@ -522,7 +405,7 @@ fn verify_live_transitions(
     )?;
 
     // Restore Noon before proceeding to the 25 s physics circuit.
-    runtime.with_driver_scope(|scope| {
+    runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             let mut query = world.query::<(&mut Camera3d, &mut DayNightCycle3d)>();
             for (mut camera, mut cycle) in query.iter_mut(world) {
@@ -531,86 +414,11 @@ fn verify_live_transitions(
             }
         });
     })?;
-    let _ = step_transition(
-        gpu,
-        renderer,
-        runtime,
-        image,
-        &mut frame_index,
-        "Night->Noon restore",
-        (8, 2),
-    )?;
+    let _ = step_transition(runner, "Night->Noon restore", (8, 2))?;
     println!(
         "Live state transitions passed: FFT<->Gerstner & fixed-camera Noon->Night (0 steady allocations)"
     );
     Ok(())
-}
-
-#[derive(Default)]
-struct FrameSamples {
-    cpu: Vec<Duration>,
-    gpu: Vec<Duration>,
-    pass_order: Vec<&'static str>,
-    passes: BTreeMap<&'static str, Vec<Duration>>,
-}
-
-impl FrameSamples {
-    fn record(&mut self, renderer: &Renderer, frame_index: u64, cpu: Duration, per_pass: bool) {
-        self.cpu.push(cpu);
-        if let Some(timing) = renderer
-            .latest_gpu_timing()
-            .filter(|timing| timing.frame_index == frame_index)
-        {
-            self.gpu.push(timing.duration);
-        }
-        if per_pass
-            && let Some(timing) = renderer
-                .latest_gpu_pass_timings()
-                .filter(|timing| timing.frame.frame_index == frame_index)
-        {
-            for pass in timing.passes.iter() {
-                if let Some(duration) = pass.duration {
-                    let key = pass.id.0;
-                    self.passes
-                        .entry(key)
-                        .or_insert_with(|| {
-                            self.pass_order.push(key);
-                            Vec::new()
-                        })
-                        .push(duration);
-                }
-            }
-        }
-    }
-
-    fn print(&mut self) {
-        println!(
-            "CPU frame: {} | GPU total: {}",
-            timings(&mut self.cpu),
-            timings(&mut self.gpu)
-        );
-        for key in &self.pass_order {
-            if let Some(pass) = self.passes.get_mut(key) {
-                println!("  {key:<32} {}", timings(pass));
-            }
-        }
-    }
-}
-
-fn timings(samples: &mut [Duration]) -> String {
-    if samples.is_empty() {
-        return "unavailable".into();
-    }
-    samples.sort_unstable();
-    let count = samples.len();
-    let mean = samples.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0 / count as f64;
-    let percentile = |q: usize| samples[(count * q).div_ceil(100) - 1].as_secs_f64() * 1000.0;
-    format!(
-        "mean={mean:.3} ms, p50={:.3} ms, p95={:.3} ms, p99={:.3} ms (n={count})",
-        percentile(50),
-        percentile(95),
-        percentile(99)
-    )
 }
 
 fn verify_image(label: &str, rgba: &[u8]) -> DemoResult {

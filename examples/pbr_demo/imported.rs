@@ -5,12 +5,10 @@ use nara::{
     core::Affine3A,
     ecs::bevy_ecs::system::RunSystemOnce,
     prelude::*,
-    render_core::RenderImageTargets,
-    render_wgpu::{GpuContext, RenderPassRegistry, Renderer, wgpu},
     scene::spatial::{GlobalTransform3d, propagate_spatial_3d},
 };
 
-use super::{read_image, render_images, showcase};
+use super::{offscreen_builder, read_pixels, showcase};
 
 #[derive(Component)]
 struct OrbitCenter(Vec3);
@@ -41,12 +39,10 @@ pub(super) fn verify(
     app.add_plugins(DefaultPlugins::headless())?
         .add_plugins(RenderPlugin::default())?;
     let extent = Extent2d::new(320, 240).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    app.world_mut()?
-        .resource_mut::<RenderImageTargets>()
-        .insert(image);
-    let model = setup(&mut app, id, archive, RenderTarget::Image(image.image()))?;
-    let world = app.world_mut()?;
+    let mut builder = offscreen_builder(app, extent, Some(2))?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let model = setup(builder.app_mut(), id, archive, target)?;
+    let world = builder.app_mut().world_mut()?;
     let clips = world
         .get::<ModelAnimations>(model)
         .ok_or("missing model animations")?
@@ -59,36 +55,11 @@ pub(super) fn verify(
         .flat_map(|material| material.0.dependencies().map(|(image, _)| image))
         .collect::<HashSet<_>>()
         .len();
-    let context = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )?;
-    let backend = context.adapter().get_info().backend;
-    let mut renderer = Renderer::new(context.clone());
-    *renderer.passes_mut() = world
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-    let mut runtime = RuntimeInstance::start(app)?;
-    let mut baseline = Vec::new();
-    for frame in 1..=10 {
-        runtime.drive(Duration::from_millis(17))?;
-        let output = render_images(&mut renderer, &runtime, frame)?;
-        let work = output.report.work;
-        if frame > 2 && (work.created_texture_calls != 0 || work.created_buffer_calls != 0) {
-            return Err(format!(
-                "imported model allocated GPU resources on steady frame {frame}: {work:?}"
-            )
-            .into());
-        }
-        if frame == 10 {
-            baseline = read_image(&context, &output, extent)?;
-        } else {
-            context.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(output.report.submission),
-                timeout: Some(Duration::from_secs(10)),
-            })?;
-        }
-    }
+    let mut runner = builder.start()?;
+    let delta = Duration::from_millis(17);
+    let output = runner.step_frames(10, delta)?;
+    let baseline = read_pixels(&runner, output, extent)?;
+
     let mut changed = 0;
     if let Some(&first) = clips.first() {
         let mut player = AnimationPlayer::new(first);
@@ -96,13 +67,14 @@ pub(super) fn verify(
         if let Some(&second) = clips.get(1) {
             player.cross_fade_to(second, Duration::from_millis(150));
         }
+        let runtime = runner.runtime_mut();
         runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 world.entity_mut(model).insert(player);
             })
         })?;
         for _ in 0..32 {
-            runtime.drive(Duration::from_millis(17))?;
+            runtime.drive(delta)?;
         }
         if let Some(error) = runtime
             .world()
@@ -111,8 +83,9 @@ pub(super) fn verify(
         {
             return Err(format!("imported animation failed: {error}").into());
         }
-        let output = render_images(&mut renderer, &runtime, 11)?;
-        let animated = read_image(&context, &output, extent)?;
+        runner.warm_up_again(1);
+        let output = runner.render_current()?;
+        let animated = read_pixels(&runner, output, extent)?;
         changed = baseline
             .iter()
             .zip(&animated)
@@ -122,17 +95,14 @@ pub(super) fn verify(
             return Err(format!("imported animation changed only {changed} pixels").into());
         }
     }
-    runtime.with_driver_scope(|scope| {
+    runner.warm_up_again(1);
+    runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             world.entity_mut(model).insert(Visibility::Hidden);
         })
     })?;
-    runtime.drive(Duration::from_millis(17))?;
-    let sky = read_image(
-        &context,
-        &render_images(&mut renderer, &runtime, 12)?,
-        extent,
-    )?;
+    let output = runner.step(delta)?;
+    let sky = read_pixels(&runner, output, extent)?;
     let coverage = baseline
         .iter()
         .zip(&sky)
@@ -141,8 +111,8 @@ pub(super) fn verify(
     if coverage < 16 {
         return Err(format!("imported model covered only {coverage} pixels").into());
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
+    let backend = runner.renderer().context().adapter().get_info().backend;
+    runner.finish()?;
     println!(
         "{backend:?}: model {id}, {texture_products} texture products, {coverage} covered pixels, {changed} animated pixels, 8 steady allocation-free frames"
     );

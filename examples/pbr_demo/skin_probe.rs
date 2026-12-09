@@ -4,38 +4,38 @@ use nara::{
     asset::{
         AssetProductRef,
         model::{
-            Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-            SkeletonAsset, SkeletonJoint, TextureUvSet, VertexSkin,
+            MaterialTexture, MeshAsset, MeshAttributes, SkeletonAsset, SkeletonJoint, TextureUvSet,
+            VertexSkin,
         },
     },
     core::{Affine3A, Vec4},
     prelude::*,
     render_core::ViewportRect,
-    render_wgpu::{Renderer, post_process::HdrSettings},
+    render_wgpu::{GpuContext, OffscreenRunner, OffscreenRunnerConfig, post_process::HdrSettings},
 };
 
-use super::{read_image, render_images};
+use super::{DEPTH_PROBE_PASS, read_pixels, start_with_depth_probe};
 
 const VIEW_SIDE: u32 = 64;
 const CENTERS: [f32; 2] = [-0.5, 0.5];
 const HANDEDNESS: [f32; 2] = [1.0, -1.0];
 const NORMAL_TEXEL: [u8; 4] = [191, 191, 218, 255];
 
-pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
+pub(super) fn verify(gpu: GpuContext) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(2 * VIEW_SIDE, VIEW_SIDE).unwrap();
-    let target = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-    let world = app.world_mut()?;
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let world = builder.app_mut().world_mut()?;
     world.insert_resource(HdrSettings::default());
-    world.resource_mut::<RenderImageTargets>().insert(target);
     for (index, z, rotation) in [
         (0, 2.0, Quat::IDENTITY),
         (1, -2.0, Quat::from_rotation_y(std::f32::consts::PI)),
     ] {
         world.spawn((
             Camera3d {
-                target: RenderTarget::Image(target.image()),
+                target,
                 viewport: ViewportRect::new(index * VIEW_SIDE, 0, VIEW_SIDE, VIEW_SIDE),
                 clear_color: (index == 0).then_some(Color::TRANSPARENT),
                 order: index as i32,
@@ -66,20 +66,13 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
             NORMAL_TEXEL.to_vec(),
         )?,
     );
-    let material = |double_sided| {
-        Material3dAsset::new(Material3dDescriptor {
-            double_sided,
-            normal_texture: Some(MaterialTexture {
-                image: normal_map,
-                sampler: Default::default(),
-                uv_set: TextureUvSet::Uv0,
-                uv_transform: Default::default(),
-            }),
-            ..Default::default()
-        })
-        .map(|asset| StandardMaterial(Arc::new(asset)))
-    };
-    let materials = [material(false)?, material(true)?];
+    let material = StandardMaterial::default().normal_map(MaterialTexture {
+        image: normal_map,
+        sampler: Default::default(),
+        uv_set: TextureUvSet::Uv0,
+        uv_transform: Default::default(),
+    });
+    let materials = [material.clone(), material.double_sided(true)];
 
     // Each root joint controls one quad in the rigid-weight fixture.
     let corners = [(-0.3, -0.6), (0.3, -0.6), (0.3, 0.6), (-0.3, 0.6)];
@@ -156,10 +149,10 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
         .entity_mut(sample)
         .insert(MeshSkin3d::new(skeleton, joints.to_vec())?);
 
-    let mut runtime = RuntimeInstance::start(app)?;
-    let mut frame = 0;
+    let mut runner = start_with_depth_probe(builder, DEPTH_PROBE_PASS)?;
+    let delta = Duration::from_millis(17);
     for (material, double_sided) in materials.iter().zip([false, true]) {
-        runtime.with_driver_scope(|scope| {
+        runner.runtime_mut().with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 world.entity_mut(sample).insert(material.clone());
             })
@@ -167,7 +160,7 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
         for world_sign in [1.0, -1.0] {
             for skin_signs in [[1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]] {
                 let mixed = skin_signs[0] != skin_signs[1];
-                runtime.with_driver_scope(|scope| {
+                runner.runtime_mut().with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
                         set_pose(
                             world,
@@ -179,10 +172,8 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
                         );
                     })
                 })?;
-                runtime.drive(Duration::from_millis(17))?;
-                frame += 1;
-                let output = render_images(renderer, &runtime, frame)?;
-                let pixels = read_image(renderer.context(), &output, extent)?;
+                let output = runner.step(delta)?;
+                let pixels = read_pixels(&runner, output, extent)?;
                 for (view, face_sign) in [1.0, -1.0].into_iter().enumerate() {
                     for (part, skin_sign) in skin_signs.into_iter().enumerate() {
                         let posed_x = CENTERS[part] * if mixed { 1.0 } else { skin_sign };
@@ -204,7 +195,7 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
     }
 
     // Both joints reflect, but their equal-weight blend is a half turn with positive winding.
-    runtime.with_driver_scope(|scope| {
+    runner.runtime_mut().with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             world
                 .entity_mut(sample)
@@ -212,7 +203,7 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
         })
     })?;
     for world_sign in [1.0, -1.0] {
-        runtime.with_driver_scope(|scope| {
+        runner.runtime_mut().with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 set_pose(
                     world,
@@ -224,10 +215,8 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
                 );
             })
         })?;
-        runtime.drive(Duration::from_millis(17))?;
-        frame += 1;
-        let output = render_images(renderer, &runtime, frame)?;
-        let pixels = read_image(renderer.context(), &output, extent)?;
+        let output = runner.step(delta)?;
+        let pixels = read_pixels(&runner, output, extent)?;
         for (view, face_sign) in [1.0, -1.0].into_iter().enumerate() {
             for (center, handedness) in CENTERS.into_iter().zip(HANDEDNESS) {
                 let clip_x = -0.5 * center * world_sign * face_sign;
@@ -240,8 +229,8 @@ pub(super) fn verify(renderer: &mut Renderer) -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
+    let frame = runner.frame_index();
+    runner.finish()?;
     println!("Mirrored skin: {frame} poses verified from both sides with signed tangents");
     Ok(())
 }

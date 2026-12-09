@@ -147,6 +147,8 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub(super) use native::readback_rgba8_timeout;
+#[cfg(not(target_family = "wasm"))]
 pub use native::{TextureReadback, poll_gpu, readback_rgba8};
 
 #[cfg(not(target_family = "wasm"))]
@@ -307,6 +309,14 @@ mod native {
         gpu: &GpuContext,
         texture: &wgpu::Texture,
     ) -> Result<Vec<u8>, WgpuRenderError> {
+        readback_rgba8_timeout(gpu, texture, GPU_TIMEOUT)
+    }
+
+    pub(in crate::gpu) fn readback_rgba8_timeout(
+        gpu: &GpuContext,
+        texture: &wgpu::Texture,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, WgpuRenderError> {
         let order = ChannelOrder::from_format(texture.format())?;
         let mut encoder = gpu.device().create_command_encoder(&Default::default());
         let readback = TextureReadback::record(gpu, &mut encoder, texture)?;
@@ -314,7 +324,7 @@ mod native {
             let owner = gpu.owner()?;
             gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?.1
         };
-        let mut pixels = readback.read_after(gpu, Some(submission), GPU_TIMEOUT)?;
+        let mut pixels = readback.read_after(gpu, Some(submission), timeout)?;
         order.into_rgba(&mut pixels);
         Ok(pixels)
     }

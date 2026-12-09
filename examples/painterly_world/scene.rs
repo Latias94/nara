@@ -8,7 +8,7 @@ use std::{
 
 use nara::{
     app::RuntimeTimeSettings,
-    asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
+    asset::model::{MeshAsset, MeshAttributes},
     core::{Mat3, spline::CatmullRomKind},
     ecs::Without,
     physics3d::RigidBody3d,
@@ -98,7 +98,7 @@ pub fn setup_world(
 ) -> DemoResult<()> {
     let field = Arc::new(heightfield()?);
     let shapes = Shapes::new()?;
-    let palette = Palette::new()?;
+    let palette = Palette::new();
     let world = app.world_mut()?;
     world.insert_resource(settings);
     world.insert_resource(preset);
@@ -581,23 +581,6 @@ impl Shapes {
     }
 }
 
-fn material(
-    hex: u32,
-    roughness: f32,
-    metallic: f32,
-    emissive: Vec3,
-) -> DemoResult<StandardMaterial> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
-        Material3dDescriptor {
-            base_color: srgb(hex),
-            roughness,
-            metallic,
-            emissive,
-            ..Default::default()
-        },
-    )?)))
-}
-
 struct Palette {
     plaster: StandardMaterial,
     timber: StandardMaterial,
@@ -620,28 +603,38 @@ struct Palette {
 }
 
 impl Palette {
-    fn new() -> DemoResult<Self> {
-        let matte = |hex| material(hex, 0.79, 0.0, Vec3::ZERO);
-        Ok(Self {
-            plaster: matte(0xe6c69c)?,
-            timber: matte(0x654033)?,
-            cedar: matte(0xa97850)?,
-            roof: material(0x243649, 0.61, 0.04, Vec3::ZERO)?,
-            roof_ridge: material(0x3d5970, 0.53, 0.04, Vec3::ZERO)?,
-            stone: matte(0x928979)?,
-            porcelain: matte(0xece2c9)?,
-            metal: material(0x666461, 0.40, 0.60, Vec3::ZERO)?,
-            rubber: matte(0x252631)?,
-            shoji: material(0xf7d5a2, 0.63, 0.0, Vec3::new(0.52, 0.234, 0.071))?,
-            lantern: material(0xffbb5c, 0.42, 0.0, Vec3::new(4.25, 1.52, 0.26))?,
-            red: material(0xbc3533, 0.49, 0.10, Vec3::ZERO)?,
-            green: matte(0x326d66)?,
-            sky_blue: matte(0x599edb)?,
-            trousers: matte(0x394861)?,
-            straw: matte(0xe7bf6f)?,
-            skin: matte(0xd7986d)?,
-            cream: matte(0xfbebc8)?,
-        })
+    fn new() -> Self {
+        let matte = |hex| StandardMaterial::matte(srgb(hex), 0.79);
+        Self {
+            plaster: matte(0xe6c69c),
+            timber: matte(0x654033),
+            cedar: matte(0xa97850),
+            roof: StandardMaterial::from_color(srgb(0x243649))
+                .roughness(0.61)
+                .metallic(0.04),
+            roof_ridge: StandardMaterial::from_color(srgb(0x3d5970))
+                .roughness(0.53)
+                .metallic(0.04),
+            stone: matte(0x928979),
+            porcelain: matte(0xece2c9),
+            metal: StandardMaterial::from_color(srgb(0x666461))
+                .roughness(0.40)
+                .metallic(0.60),
+            rubber: matte(0x252631),
+            shoji: StandardMaterial::matte(srgb(0xf7d5a2), 0.63)
+                .emissive(Vec3::new(0.52, 0.234, 0.071)),
+            lantern: StandardMaterial::matte(srgb(0xffbb5c), 0.42)
+                .emissive(Vec3::new(4.25, 1.52, 0.26)),
+            red: StandardMaterial::from_color(srgb(0xbc3533))
+                .roughness(0.49)
+                .metallic(0.10),
+            green: matte(0x326d66),
+            sky_blue: matte(0x599edb),
+            trousers: matte(0x394861),
+            straw: matte(0xe7bf6f),
+            skin: matte(0xd7986d),
+            cream: matte(0xfbebc8),
+        }
     }
 }
 

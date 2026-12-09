@@ -9,8 +9,10 @@ use std::{
 use nara_asset::model::{MeshAsset, MeshAssetError, MeshAttributes};
 use nara_core::{Vec2, Vec3, Vec4};
 
+mod procedural;
 mod surfaces;
 
+pub use procedural::{extrude, lathe, tube_along_spline};
 pub use surfaces::{cone, cylinder, icosphere, quad, torus};
 
 const MAX_PRIMITIVE_VERTICES: u64 = 262_144;
@@ -118,6 +120,12 @@ pub enum PrimitiveMeshError {
     TessellationLimit,
     #[error("primitive triangle {0} collapses at the requested dimensions")]
     CollapsedTriangle(usize),
+    #[error("invalid lathe profile: {0}")]
+    InvalidProfile(&'static str),
+    #[error("invalid extrusion polygon: {0}")]
+    InvalidPolygon(&'static str),
+    #[error("extrusion polygon intersects itself")]
+    SelfIntersectingPolygon,
     #[error("could not allocate primitive mesh data: {0}")]
     Allocation(#[from] TryReserveError),
     #[error(transparent)]

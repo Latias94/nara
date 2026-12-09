@@ -26,6 +26,8 @@ mod diagnostics;
 mod error;
 mod frame_buffer;
 mod frame_graph;
+#[cfg(not(target_family = "wasm"))]
+mod offscreen;
 mod output;
 mod pass;
 mod pipeline_cache;
@@ -60,6 +62,13 @@ pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
 pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
+#[cfg(all(not(target_family = "wasm"), feature = "gpu-timestamps"))]
+pub use offscreen::OffscreenPassSummary;
+#[cfg(not(target_family = "wasm"))]
+pub use offscreen::{
+    OffscreenDurationSummary, OffscreenFrame, OffscreenRunner, OffscreenRunnerBuilder,
+    OffscreenRunnerConfig, OffscreenRunnerError, OffscreenTimingSummary, render_offscreen_frame,
+};
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
