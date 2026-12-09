@@ -1,0 +1,154 @@
+"""Build, export, and qualify the WebGPU delivery fixtures using the real Nara CLI."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+FIXTURES = HERE / "fixtures"
+TOOLCHAIN = "1.97.1"
+CARGO = ["cargo", f"+{TOOLCHAIN}"]
+SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e")
+
+
+def run(command, cwd, env):
+    subprocess.run([str(arg) for arg in command], cwd=cwd, env=env, check=True)
+
+
+def companion_wasm() -> bytes:
+    # Two functions with no imports: add(i32, i32) and magic() -> 0x4E415241.
+    return bytes.fromhex(
+        "00 61 73 6d 01 00 00 00 "  # Header
+        "01 0b 02 60 02 7f 7f 01 7f 60 00 01 7f "  # Types
+        "03 03 02 00 01 "  # Functions
+        "07 0f 02 03 61 64 64 00 00 05 6d 61 67 69 63 00 01 "  # Exports
+        "0a 12 02 07 00 20 00 20 01 6a 0b 08 00 41 c1 a4 85 f2 04 0b"
+    )
+
+
+def generate_project(project: Path, scenario: str):
+    is_3d = scenario == "waves_10b_10e"
+    shutil.copytree(FIXTURES / "common", project)
+    shutil.copytree(FIXTURES / ("waves_10b_10e" if is_3d else "first_game"),
+                    project, dirs_exist_ok=True)
+    manifest = project / "Cargo.toml.in"
+    browser_dependencies = ""
+    if is_3d:
+        browser_dependencies = (
+            '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
+            'js-sys = "0.3"\n'
+            'web-sys = { version = "0.3", features = ["Document", "HtmlCanvasElement", "Window"] }\n'
+        )
+    (project / "Cargo.toml").write_text(
+        manifest.read_text(encoding="utf-8")
+        .replace("@PACKAGE@", f"nara-webgpu-{scenario.replace('_', '-')}")
+        .replace("@NARA@", json.dumps(REPO.as_posix(), ensure_ascii=False))
+        .replace("@WINIT@", json.dumps((REPO / "vendor/winit").as_posix(), ensure_ascii=False))
+        .replace("@PROFILE@", "full-3d" if is_3d else "full-2d")
+        + browser_dependencies,
+        encoding="utf-8",
+    )
+    manifest.unlink()
+    shutil.copy2(REPO / "Cargo.lock", project / "Cargo.lock")
+
+    if not is_3d:
+        source = project / "src"
+        shutil.copy2(REPO / "examples/first_game.rs", source)
+        shutil.copy2(REPO / "examples/first_game.fret", source)
+        (source / "assets").mkdir()
+        shutil.copy2(REPO / "examples/assets/pickup.wav", source / "assets")
+
+    if scenario == "multi_wasm":
+        shutil.copytree(FIXTURES / "multi_wasm", project, dirs_exist_ok=True)
+        with (project / "nara.toml").open("a", encoding="utf-8") as manifest_file:
+            manifest_file.write('web_static_dir = "web_static"\n'
+                                'web_boot_module = "scripts/guest_boot.js"\n')
+        companion = project / "web_static/wasm/companion.wasm"
+        companion.parent.mkdir()
+        companion.write_bytes(companion_wasm())
+
+
+def qualify(scenario, workspace, args, cli, env):
+    project = workspace / scenario
+    exported = workspace / f"{scenario}-export"
+    screenshot = args.artifacts_dir / f"webgpu_{scenario}.png"
+    report = screenshot.with_suffix(".json")
+    for output in (screenshot, report, screenshot.with_stem(screenshot.stem + "_before")):
+        if output.exists():
+            output.unlink()
+    generate_project(project, scenario)
+    # Replace the workspace's root package set with the standalone fixture, retaining its pins.
+    tree = [*CARGO, "tree", "--target", "wasm32-unknown-unknown", "--prefix", "none"]
+    for extra in ([], ["--locked"]):
+        subprocess.run(tree + extra, cwd=project, env=env, stdout=subprocess.DEVNULL, check=True)
+    lockfile = project / "Cargo.lock"
+    resolved = lockfile.read_bytes()
+    run([cli, "export", project, "--target", "web", "--out", exported, "--trusted"], REPO, env)
+    if lockfile.read_bytes() != resolved:
+        raise RuntimeError("Web export changed the fixture's resolved Cargo.lock")
+
+    command = ["node", HERE / "browser_cdp.mjs", "--dir", exported, "--scenario", scenario,
+               "--screenshot", screenshot, "--report", report, "--scratch-dir", workspace]
+    if args.browser:
+        command.extend(["--browser", args.browser])
+    run(command, REPO, env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenarios", default="all", help=f"all or a comma-separated list of {', '.join(SCENARIOS)}")
+    parser.add_argument("--artifacts-dir", type=Path, required=True)
+    parser.add_argument("--scratch-dir", type=Path, required=True)
+    parser.add_argument("--keep-scratch", action="store_true")
+    parser.add_argument("--browser", help="browser executable path or name on PATH")
+    args = parser.parse_args()
+    scenarios = SCENARIOS if args.scenarios == "all" else tuple(dict.fromkeys(args.scenarios.split(",")))
+    if any(scenario not in SCENARIOS for scenario in scenarios):
+        parser.error("unknown scenario in --scenarios")
+
+    args.artifacts_dir = args.artifacts_dir.resolve()
+    args.scratch_dir = args.scratch_dir.resolve()
+    args.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    args.scratch_dir.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix="webgpu-", dir=args.scratch_dir))
+    env = os.environ.copy()
+    env.update(RUSTUP_TOOLCHAIN=TOOLCHAIN, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
+               TMP=str(workspace), TEMP=str(workspace), TMPDIR=str(workspace))
+    env.setdefault("CARGO_INCREMENTAL", "0")
+    host_target = Path(env.get("CARGO_TARGET_DIR") or args.scratch_dir / "cli-target").resolve()
+    web_target = Path(env.get("NARA_WEBGPU_E2E_TARGET_DIR") or args.scratch_dir / "web-target").resolve()
+
+    failures = []
+    try:
+        env["CARGO_TARGET_DIR"] = str(host_target)
+        run([*CARGO, "build", "--locked", "-p", "nara_project", "--bin", "nara"], REPO, env)
+        cli = host_target / "debug" / ("nara.exe" if os.name == "nt" else "nara")
+        env["CARGO_TARGET_DIR"] = str(web_target)
+        for scenario in scenarios:
+            print(f"\n=== {scenario} ===", flush=True)
+            try:
+                qualify(scenario, workspace, args, cli, env)
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+                failures.append(scenario)
+                print(f"FAIL {scenario}: {error}", file=sys.stderr, flush=True)
+        print(f"{len(scenarios) - len(failures)}/{len(scenarios)} scenarios passed", flush=True)
+    finally:
+        if args.keep_scratch:
+            print(f"Projects and exports: {workspace}", flush=True)
+        elif workspace.resolve().parent == args.scratch_dir:
+            shutil.rmtree(workspace)
+    return bool(failures)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
