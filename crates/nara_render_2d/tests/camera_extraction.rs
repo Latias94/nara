@@ -1,27 +1,32 @@
+#![cfg(feature = "runtime")]
+
 use std::time::Duration;
 
 use nara_app::{
-    FixedTime, FixedUpdateSet, RealTime, RuntimeControl, RuntimeControlRequestResult,
-    RuntimeInstance, RuntimeTimeSettings,
+    App, CoreStage, FixedTime, FixedUpdateSet, RealTime, RuntimeControl,
+    RuntimeControlRequestResult, RuntimeInstance, RuntimeTimeSettings,
 };
 use nara_core::{Mat4, Vec2};
 use nara_ecs::{
-    Commands, World,
+    Commands, Entity, IntoScheduleConfigs, Query, ResMut, World,
     bevy_ecs::{
         entity_disabling::Disabled,
+        error::BevyError,
         schedule::{LogLevel, ScheduleBuildSettings},
     },
 };
-use nara_scene::spatial::{ChildOf, SpatialPlugin, SpatialSet, Transform2d, Visibility};
-use nara_window::{WindowId, WindowPlugin, WindowResolution};
-
-use super::*;
+use nara_render_2d::{Camera2d, Camera2dPlugin, camera::CameraBrain2d};
 use nara_render_core::{
-    ClearColor, Color, Extent2d, ExtractedViews, RenderFramePacket, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp,
-    ViewMapping3d, ViewportRect, build_image_render_frame_packet,
-    build_render_frame_packet_with_world_canvas,
+    ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderFramePacket,
+    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, RenderViewId,
+    ViewDimension, ViewLoadOp, ViewMapping2d, ViewMapping3d, ViewportRect, WorldCanvas,
+    build_image_render_frame_packet, build_render_frame_packet_with_world_canvas,
+    runtime_integration::RenderExtractSet, view::AdditionalViews,
 };
+use nara_scene::spatial::{
+    ChildOf, GlobalTransform2d, SpatialPlugin, SpatialSet, Transform2d, Visibility,
+};
+use nara_window::{Window, WindowId, WindowPlugin, WindowResolution};
 
 fn app(window: bool) -> App {
     let mut app = App::new();
@@ -617,7 +622,7 @@ fn normalized_layouts_follow_window_raster_and_clear_only_their_viewports() {
 
 #[test]
 fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
-    use crate::camera::{
+    use nara_render_2d::camera::{
         CameraBounds2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d,
     };
 
@@ -687,7 +692,8 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
 
 fn virtual_camera_fixture() -> App {
     let mut app = app(false);
-    app.add_plugin(crate::camera::CameraRig2dPlugin).unwrap();
+    app.add_plugin(nara_render_2d::camera::CameraRig2dPlugin)
+        .unwrap();
     strict_extract(&mut app);
     app
 }
@@ -716,7 +722,7 @@ fn virtual_camera_view(app: &App, entity: Entity) -> ViewMapping2d {
 
 #[test]
 fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot() {
-    use crate::camera::VirtualCamera2d;
+    use nara_render_2d::camera::VirtualCamera2d;
     use nara_scene::animation::Easing;
 
     let mut app = virtual_camera_fixture();
@@ -859,8 +865,8 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
 
 #[test]
 fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
-    use crate::camera::VirtualCamera2d;
     use nara_asset::{AssetPlugin, add_asset};
+    use nara_render_2d::camera::VirtualCamera2d;
     use nara_scene::{
         Name,
         animation::AnimationPlugin,
@@ -957,7 +963,9 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
 
 #[test]
 fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
-    use crate::camera::{CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d};
+    use nara_render_2d::camera::{
+        CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d,
+    };
 
     let mut app = App::new();
     app.add_plugins((

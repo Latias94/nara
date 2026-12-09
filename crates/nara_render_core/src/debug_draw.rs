@@ -1,22 +1,105 @@
 //! Optional world-space line overlays for game render hosts.
 //!
-//! Initialize the resources in the world and register [`DebugDrawPass`] with the render host.
+//! Install [`DebugDrawPlugin`] to initialize the resources and register the GPU overlay when
+//! available. The drawing queues and developer schedule also work without a GPU host.
 //! The queued geometry draws in insertion order in each matching view from the last target
 //! clear onward. Call `clear` when replacing the geometry so that every destination can read
 //! the same set of lines. Each queue defaults to 16,384 lines and keeps the earliest valid
 //! segments when full.
 
+#[cfg(feature = "wgpu")]
 mod pass;
+#[cfg(feature = "wgpu")]
 mod projection;
-#[cfg(test)]
+#[cfg(all(test, feature = "wgpu"))]
 mod tests;
 
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Aabb3d, Color, Ray3d, Vec2, Vec3};
-use nara_ecs::{Entity, Resource};
+use nara_ecs::{Entity, IntoScheduleConfigs, ResMut, Resource, SystemSet};
 
 use crate::ViewMapping3d;
 
+#[cfg(feature = "wgpu")]
 pub use pass::DebugDrawPass;
+
+/// Visibility switches for the developer geometry supplied by game plugins.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Resource)]
+pub struct DebugDrawLayers {
+    pub colliders: bool,
+    pub skeletons: bool,
+    pub navigation: bool,
+    pub shadow_frustums: bool,
+}
+
+/// Engine-generated geometry rebuilt each frame, independently of application-owned queues.
+#[derive(Default, Resource)]
+pub struct DeveloperDebugGeometry {
+    pub two_d: DebugDraw2d,
+    pub three_d: DebugDraw3d,
+}
+
+/// Ordered developer-overlay systems in [`CoreStage::PostUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub enum DebugDrawDeveloperSet {
+    /// Clears both developer queues before any layer contributes geometry.
+    Clear,
+    /// Appends the geometry for enabled layers.
+    Populate,
+}
+
+/// Stable ID for the debug drawing plugin.
+pub const DEBUG_DRAW_PLUGIN_ID: PluginId = PluginId::new("nara.render.debug-draw");
+
+/// Installs the drawing queues and developer schedule, plus the GPU overlay when available.
+#[derive(Debug, Default)]
+pub struct DebugDrawPlugin;
+
+impl Plugin for DebugDrawPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(DEBUG_DRAW_PLUGIN_ID, PluginCategory::Render);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<DebugDraw2d>()?
+            .init_resource::<DebugDraw3d>()?
+            .init_resource::<DebugDrawLayers>()?
+            .init_resource::<DeveloperDebugGeometry>()?
+            .configure_sets(
+                CoreStage::PostUpdate,
+                (
+                    DebugDrawDeveloperSet::Clear,
+                    DebugDrawDeveloperSet::Populate,
+                )
+                    .chain(),
+            )?
+            .add_systems(
+                CoreStage::PostUpdate,
+                clear_developer_debug_geometry.in_set(DebugDrawDeveloperSet::Clear),
+            )?;
+        #[cfg(feature = "wgpu")]
+        {
+            use crate::gpu::RenderPassRegistry;
+
+            let world = app.world_mut()?;
+            world.init_non_send::<RenderPassRegistry>();
+            DebugDrawPass::default()
+                .register(&mut world.non_send_mut::<RenderPassRegistry>())
+                .map_err(|error| PluginError::SetupFailed {
+                    plugin: DEBUG_DRAW_PLUGIN_ID,
+                    message: error.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+}
+
+fn clear_developer_debug_geometry(mut geometry: ResMut<DeveloperDebugGeometry>) {
+    geometry.two_d.clear();
+    geometry.three_d.clear();
+}
 
 const DEFAULT_MAX_LINES: usize = 16_384;
 const RECT_EDGES: [[usize; 2]; 4] = [[0, 1], [1, 2], [2, 3], [3, 0]];
@@ -35,11 +118,15 @@ const BOX_EDGES: [[usize; 2]; 12] = [
     [3, 7],
 ];
 
-#[derive(Debug, Clone, Copy)]
-struct Line<Point> {
-    points: [Point; 2],
-    color: [f32; 4],
-    entity: Option<Entity>,
+/// One queued debug line, available for headless geometry inspection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line<Point> {
+    /// World-space endpoints, or entity-local endpoints for an attached 2D line.
+    pub points: [Point; 2],
+    /// Linear sRGB channels with premultiplied alpha.
+    pub color: [f32; 4],
+    /// Optional entity whose presentation transform positions the line.
+    pub entity: Option<Entity>,
 }
 
 /// World-space outlines for 2D views. Colors are linear sRGB with straight alpha.
@@ -75,6 +162,18 @@ impl DebugDraw2d {
     /// Removes all queued geometry and retains the allocation and line limit.
     pub fn clear(&mut self) {
         self.lines.clear();
+    }
+
+    /// Borrows the queued lines in insertion order.
+    #[must_use]
+    pub fn lines(&self) -> &[Line<Vec2>] {
+        &self.lines
+    }
+
+    /// Number of additional lines the queue can hold.
+    #[must_use]
+    pub fn remaining_lines(&self) -> usize {
+        self.max_lines - self.lines.len()
     }
 
     pub fn line(&mut self, from: Vec2, to: Vec2, color: Color) {
@@ -168,6 +267,18 @@ impl DebugDraw3d {
     /// Removes all queued geometry and retains the allocation and line limit.
     pub fn clear(&mut self) {
         self.lines.clear();
+    }
+
+    /// Borrows the queued lines in insertion order.
+    #[must_use]
+    pub fn lines(&self) -> &[Line<Vec3>] {
+        &self.lines
+    }
+
+    /// Number of additional lines the queue can hold.
+    #[must_use]
+    pub fn remaining_lines(&self) -> usize {
+        self.max_lines - self.lines.len()
     }
 
     pub fn line(&mut self, from: Vec3, to: Vec3, color: Color) {
@@ -292,4 +403,72 @@ fn append_lines<Point: Copy + PartialEq>(
         })
     });
     lines.extend(segments.take(remaining));
+}
+
+#[cfg(test)]
+mod developer_tests {
+    use super::*;
+    use nara_ecs::Res;
+    use std::time::Duration;
+
+    #[test]
+    fn developer_queues_clear_before_population_without_touching_application_lines() {
+        fn populate_2d(layers: Res<DebugDrawLayers>, mut geometry: ResMut<DeveloperDebugGeometry>) {
+            if layers.colliders {
+                geometry.two_d.line(Vec2::ZERO, Vec2::Y, Color::WHITE);
+            }
+        }
+
+        fn populate_3d(layers: Res<DebugDrawLayers>, mut geometry: ResMut<DeveloperDebugGeometry>) {
+            if layers.navigation {
+                geometry.three_d.line(Vec3::ZERO, Vec3::Z, Color::WHITE);
+            }
+        }
+
+        let mut app = App::new();
+        app.add_plugin(DebugDrawPlugin).unwrap();
+        app.add_systems(
+            CoreStage::PostUpdate,
+            (populate_2d, populate_3d).in_set(DebugDrawDeveloperSet::Populate),
+        )
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<DebugDraw2d>()
+            .line(Vec2::ZERO, Vec2::X, Color::BLACK);
+        world
+            .resource_mut::<DebugDraw3d>()
+            .line(Vec3::ZERO, Vec3::X, Color::BLACK);
+        let mut generated = world.resource_mut::<DeveloperDebugGeometry>();
+        generated.two_d.set_max_lines(2);
+        generated.three_d.set_max_lines(3);
+        generated.two_d.line(Vec2::ZERO, Vec2::X, Color::BLACK);
+        generated.three_d.line(Vec3::ZERO, Vec3::X, Color::BLACK);
+
+        for (colliders, navigation) in [
+            (false, false),
+            (true, true),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            let mut layers = app.world_mut().unwrap().resource_mut::<DebugDrawLayers>();
+            layers.colliders = colliders;
+            layers.navigation = navigation;
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let generated = app.world().resource::<DeveloperDebugGeometry>();
+            assert_eq!(generated.two_d.lines().len(), usize::from(colliders));
+            assert_eq!(generated.three_d.lines().len(), usize::from(navigation));
+            assert_eq!(
+                generated.two_d.remaining_lines(),
+                2 - usize::from(colliders)
+            );
+            assert_eq!(
+                generated.three_d.remaining_lines(),
+                3 - usize::from(navigation)
+            );
+            assert_eq!(app.world().resource::<DebugDraw2d>().lines().len(), 1);
+            assert_eq!(app.world().resource::<DebugDraw3d>().lines().len(), 1);
+        }
+    }
 }

@@ -2,9 +2,6 @@ use nara_core::{Aabb3d, Affine3A, EntityUuid, Ray3d, Vec3};
 
 use super::{PanelPoint, ViewportCamera3D, bounds_corners, intersect_view_depth};
 
-#[cfg(test)]
-mod tests;
-
 /// Selectable bounds in world space, or local bounds with an invertible affine world transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickCandidate3D {

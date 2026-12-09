@@ -1,12 +1,16 @@
 use std::f32::consts::FRAC_PI_2;
 
-use nara_core::{AssetId, Mat4};
-use nara_scene::authoring::{
-    PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas,
+use nara_core::{Affine3A, AssetId, EntityUuid, Mat3, Mat4, Quat, Vec3};
+use nara_editor_core::{
+    EditorDocument, EditorError, EditorRegistry, EditorSession,
+    viewport3d::{
+        Gizmo3D, GizmoDelta3D, GizmoMode3D, GizmoSelection3D, GizmoSpace, GizmoTransformError3D,
+    },
 };
-
-use super::*;
-use crate::{EditorDocument, EditorRegistry, viewport3d::GizmoSpace};
+use nara_scene::{
+    authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
+    spatial::Transform3d,
+};
 
 fn id(serial: u64) -> EntityUuid {
     format!("fc46193e-2e80-4a44-934a-{serial:012x}")

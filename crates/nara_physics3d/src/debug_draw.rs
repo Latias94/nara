@@ -1,0 +1,399 @@
+use std::{
+    collections::HashSet,
+    f32::consts::{PI, TAU},
+    iter,
+};
+
+use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut, Resource};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_core::{Color, Vec3};
+use nara_render_core::{
+    DEBUG_DRAW_PLUGIN_ID, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
+    DeveloperDebugGeometry,
+};
+use rapier3d::{
+    math::{Pose, Vector},
+    parry::shape::{HeightField, Shape, TriMesh, TypedShape},
+    prelude::{Collider, RigidBody, RigidBodySet},
+};
+
+use crate::{PHYSICS_3D_PLUGIN_ID, PhysicsWorld3d, scene_vector};
+
+const RING_SEGMENTS: usize = 24;
+const CAP_SEGMENTS: usize = RING_SEGMENTS / 2;
+
+/// Colors and terrain budget for the committed 3D physics geometry.
+/// Sensor colors take precedence over body colors.
+#[derive(Clone, Copy, Debug, Resource)]
+pub struct PhysicsDebugDraw3dConfig {
+    pub dynamic_color: Color,
+    pub kinematic_color: Color,
+    pub static_color: Color,
+    pub sleeping_color: Color,
+    pub sensor_color: Color,
+    pub joint_color: Color,
+    /// Maximum lines shared by all heightfields in one draw. Zero hides heightfield outlines.
+    /// The queue's remaining capacity further limits this budget.
+    pub heightfield_max_lines: usize,
+}
+
+impl Default for PhysicsDebugDraw3dConfig {
+    fn default() -> Self {
+        Self {
+            dynamic_color: Color::rgb(0.24, 0.94, 0.54),
+            kinematic_color: Color::rgb(0.25, 0.7, 1.0),
+            static_color: Color::rgb(0.65, 0.72, 0.8),
+            sleeping_color: Color::rgb(0.7, 0.4, 0.15),
+            sensor_color: Color::rgb(0.95, 0.35, 0.85),
+            joint_color: Color::rgb(1.0, 0.8, 0.2),
+            heightfield_max_lines: 4096,
+        }
+    }
+}
+
+impl PhysicsDebugDraw3dConfig {
+    fn collider_color(&self, collider: &Collider, bodies: &RigidBodySet) -> Color {
+        if collider.is_sensor() {
+            return self.sensor_color;
+        }
+        let body = collider.parent().and_then(|handle| bodies.get(handle));
+        match body {
+            Some(body) if body.is_kinematic() => self.kinematic_color,
+            Some(body) if body.is_dynamic() && body.is_sleeping() => self.sleeping_color,
+            Some(body) if body.is_dynamic() => self.dynamic_color,
+            _ => self.static_color,
+        }
+    }
+}
+
+/// Appends collider wireframes and joint anchors from the last completed physics step.
+/// Large meshes sample their indexed triangles and heightfields sample a bounded grid.
+pub fn draw_physics_world_3d(
+    physics: &PhysicsWorld3d,
+    config: &PhysicsDebugDraw3dConfig,
+    draw: &mut DebugDraw3d,
+) {
+    let native = &physics.native;
+    for (_, joint) in native.impulse_joints.iter() {
+        if draw.remaining_lines() == 0 {
+            return;
+        }
+        if joint.data.is_enabled()
+            && let (Some(first), Some(second)) = (
+                native.bodies.get(joint.body1()),
+                native.bodies.get(joint.body2()),
+            )
+        {
+            let from = anchor(first, joint.data.local_anchor1());
+            let to = anchor(second, joint.data.local_anchor2());
+            draw.line(scene_vector(first.translation()), from, config.joint_color);
+            draw.line(from, to, config.joint_color);
+            draw.line(to, scene_vector(second.translation()), config.joint_color);
+        }
+    }
+
+    let mut heightfield_remaining = config.heightfield_max_lines;
+    for (_, collider) in native.colliders.iter() {
+        if draw.remaining_lines() == 0 {
+            return;
+        }
+        if collider.is_enabled() {
+            ShapeLines {
+                draw,
+                pose: *collider.position(),
+                color: config.collider_color(collider, &native.bodies),
+            }
+            .shape(collider.shape(), &mut heightfield_remaining);
+        }
+    }
+}
+
+fn anchor(body: &RigidBody, local: Vector) -> Vec3 {
+    scene_vector(body.position().translation + body.position().rotation * local)
+}
+
+struct ShapeLines<'a> {
+    draw: &'a mut DebugDraw3d,
+    pose: Pose,
+    color: Color,
+}
+
+impl ShapeLines<'_> {
+    fn world_point(&self, point: Vector) -> Vec3 {
+        scene_vector(self.pose.translation + self.pose.rotation * point)
+    }
+
+    fn line(&mut self, a: Vector, b: Vector) {
+        self.draw
+            .line(self.world_point(a), self.world_point(b), self.color);
+    }
+
+    fn outline(&mut self, mut points: impl Iterator<Item = Vector>) {
+        let Some(first) = points.next() else {
+            return;
+        };
+        let mut previous = first;
+        for point in points {
+            if self.draw.remaining_lines() == 0 {
+                return;
+            }
+            self.line(previous, point);
+            previous = point;
+        }
+        self.line(previous, first);
+    }
+
+    fn ring(&mut self, center: Vector, x: Vector, y: Vector) {
+        self.outline((0..RING_SEGMENTS).map(|i| {
+            let (sin, cos) = (TAU * i as f32 / RING_SEGMENTS as f32).sin_cos();
+            center + x * cos + y * sin
+        }));
+    }
+
+    fn shape(&mut self, shape: &dyn Shape, heightfield_remaining: &mut usize) {
+        match shape.as_typed_shape() {
+            TypedShape::Cuboid(shape) => {
+                let corners = [
+                    Vector::NEG_ONE,
+                    Vector::new(1.0, -1.0, -1.0),
+                    Vector::new(1.0, 1.0, -1.0),
+                    Vector::new(-1.0, 1.0, -1.0),
+                    Vector::new(-1.0, -1.0, 1.0),
+                    Vector::new(1.0, -1.0, 1.0),
+                    Vector::ONE,
+                    Vector::new(-1.0, 1.0, 1.0),
+                ]
+                .map(|point| self.world_point(point * shape.half_extents));
+                self.draw.box_outline(corners, self.color);
+            }
+            TypedShape::Ball(shape) => {
+                let [x, y, z] = [Vector::X, Vector::Y, Vector::Z].map(|axis| axis * shape.radius);
+                for (a, b) in [(x, y), (x, z), (y, z)] {
+                    self.ring(Vector::ZERO, a, b);
+                }
+            }
+            TypedShape::Capsule(shape) => {
+                let mut capsule = ShapeLines {
+                    draw: self.draw,
+                    pose: self.pose * shape.canonical_transform(),
+                    color: self.color,
+                };
+                let half_height = shape.half_height();
+                for axis in [Vector::X, Vector::Z] {
+                    let upper = (0..=CAP_SEGMENTS).map(|i| {
+                        let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
+                        axis * (cos * shape.radius) + Vector::Y * (half_height + sin * shape.radius)
+                    });
+                    capsule.outline(upper.clone().chain(upper.map(|point| -point)));
+                }
+                let x = Vector::X * shape.radius;
+                let z = Vector::Z * shape.radius;
+                for height in [-half_height, half_height] {
+                    capsule.ring(Vector::Y * height, x, z);
+                }
+            }
+            TypedShape::Cylinder(shape) => {
+                let top = Vector::Y * shape.half_height;
+                let bottom = -top;
+                let x = Vector::X * shape.radius;
+                let z = Vector::Z * shape.radius;
+                self.ring(top, x, z);
+                self.ring(bottom, x, z);
+                for side in [x, -x, z, -z] {
+                    self.line(top + side, bottom + side);
+                }
+            }
+            TypedShape::Cone(shape) => {
+                let tip = Vector::Y * shape.half_height;
+                let base = -tip;
+                let x = Vector::X * shape.radius;
+                let z = Vector::Z * shape.radius;
+                self.ring(base, x, z);
+                for side in [x, -x, z, -z] {
+                    self.line(base + side, tip);
+                }
+            }
+            TypedShape::ConvexPolyhedron(shape) => {
+                let points = shape.points();
+                let edges = shape.edges();
+                let remaining = self.draw.remaining_lines();
+                if remaining != 0 {
+                    let stride = edges.len().div_ceil(remaining).max(1);
+                    for edge in edges.iter().step_by(stride) {
+                        let [a, b] = edge.vertices;
+                        self.line(points[a as usize], points[b as usize]);
+                    }
+                }
+            }
+            TypedShape::TriMesh(shape) => self.trimesh(shape),
+            TypedShape::HeightField(shape) => self.heightfield(shape, heightfield_remaining),
+            TypedShape::Compound(shape) => {
+                for (local, part) in shape.shapes() {
+                    if self.draw.remaining_lines() == 0 {
+                        break;
+                    }
+                    ShapeLines {
+                        draw: self.draw,
+                        pose: self.pose * *local,
+                        color: self.color,
+                    }
+                    .shape(part.as_ref(), heightfield_remaining);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn trimesh(&mut self, shape: &TriMesh) {
+        let triangles = shape.indices();
+        let triangle_budget = self.draw.remaining_lines().div_ceil(3);
+        if triangle_budget == 0 {
+            return;
+        }
+        let stride = triangles.len().div_ceil(triangle_budget).max(1);
+        let mut edges = HashSet::new();
+        for &[a, b, c] in triangles.iter().step_by(stride) {
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                if self.draw.remaining_lines() == 0 {
+                    return;
+                }
+                if edges.insert([a.min(b), a.max(b)]) {
+                    self.line(shape.vertices()[a as usize], shape.vertices()[b as usize]);
+                }
+            }
+        }
+    }
+
+    fn heightfield(&mut self, shape: &HeightField, remaining: &mut usize) {
+        let budget = (*remaining).min(self.draw.remaining_lines());
+        if budget == 0 {
+            return;
+        }
+        let (rows, columns) = (shape.nrows(), shape.ncols());
+        let stride = heightfield_stride(rows, columns, budget);
+        let point = |row, column| {
+            Vector::new(
+                shape.x_at(column),
+                shape.heights()[(row, column)] * shape.scale().y,
+                shape.z_at(row),
+            )
+        };
+        let horizontal = (0..rows)
+            .step_by(stride)
+            .chain(iter::once(rows))
+            .flat_map(|row| {
+                (0..columns).step_by(stride).map(move |column| {
+                    (
+                        point(row, column),
+                        point(row, column.saturating_add(stride).min(columns)),
+                    )
+                })
+            });
+        let vertical = (0..columns)
+            .step_by(stride)
+            .chain(iter::once(columns))
+            .flat_map(|column| {
+                (0..rows).step_by(stride).map(move |row| {
+                    (
+                        point(row, column),
+                        point(row.saturating_add(stride).min(rows), column),
+                    )
+                })
+            });
+        let before = self.draw.lines().len();
+        for (a, b) in horizontal.chain(vertical).take(budget) {
+            self.line(a, b);
+        }
+        *remaining -= self.draw.lines().len() - before;
+    }
+}
+
+// Select the smallest stride whose grid fits the budget. Both outer boundaries are sampled,
+// including when a dimension is not divisible by the stride.
+fn heightfield_stride(rows: usize, columns: usize, budget: usize) -> usize {
+    let mut low = 1;
+    let mut high = rows.max(columns);
+    while low < high {
+        let stride = low + (high - low) / 2;
+        let (rows, columns) = (rows.div_ceil(stride), columns.div_ceil(stride));
+        let lines = rows
+            .saturating_mul(columns.saturating_add(1))
+            .saturating_add(columns.saturating_mul(rows.saturating_add(1)));
+        if lines <= budget.max(4) {
+            high = stride;
+        } else {
+            low = stride + 1;
+        }
+    }
+    low
+}
+
+/// Populates the collider layer in [`DeveloperDebugGeometry`] after fixed-step simulation.
+/// Install alongside `Physics3dPlugin` and `DebugDrawPlugin`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysicsDebugDraw3dPlugin;
+
+impl Plugin for PhysicsDebugDraw3dPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            PluginId::new("nara.physics3d.debug-draw"),
+            PluginCategory::Render,
+        )
+        .requires_plugins(&[PHYSICS_3D_PLUGIN_ID, DEBUG_DRAW_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<PhysicsDebugDraw3dConfig>()?
+            .add_systems(
+                CoreStage::PostUpdate,
+                populate.in_set(DebugDrawDeveloperSet::Populate),
+            )?;
+        Ok(())
+    }
+}
+
+fn populate(
+    layers: Res<DebugDrawLayers>,
+    physics: Res<PhysicsWorld3d>,
+    config: Res<PhysicsDebugDraw3dConfig>,
+    mut geometry: ResMut<DeveloperDebugGeometry>,
+) {
+    if layers.colliders {
+        draw_physics_world_3d(&physics, &config, &mut geometry.three_d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rapier3d::prelude::ColliderBuilder;
+
+    use super::*;
+
+    // The native dispatcher recognizes cones even though Collider3d currently exposes no cone variant.
+    #[test]
+    fn native_cone_has_a_base_ring_and_spokes_to_its_tip() {
+        let mut physics = PhysicsWorld3d::default();
+        physics.native.colliders.insert(
+            ColliderBuilder::cone(2.0, 1.0)
+                .translation(Vector::new(3.0, 4.0, 5.0))
+                .build(),
+        );
+        let mut draw = DebugDraw3d::default();
+        draw_physics_world_3d(&physics, &PhysicsDebugDraw3dConfig::default(), &mut draw);
+        assert_eq!(draw.lines().len(), RING_SEGMENTS + 4);
+        let tip = Vec3::new(3.0, 6.0, 5.0);
+        let base = Vec3::new(3.0, 2.0, 5.0);
+        for line in &draw.lines()[..RING_SEGMENTS] {
+            for point in line.points {
+                assert!(point.is_finite());
+                assert!((point.y - base.y).abs() < 1e-5);
+                assert!(((point - base).length() - 1.0).abs() < 1e-5);
+            }
+        }
+        for line in &draw.lines()[RING_SEGMENTS..] {
+            assert_eq!(line.points[1], tip);
+            assert!(((line.points[0] - base).length() - 1.0).abs() < 1e-5);
+        }
+    }
+}

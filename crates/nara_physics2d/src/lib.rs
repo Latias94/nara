@@ -41,6 +41,8 @@
 mod area;
 mod character;
 mod compound;
+#[cfg(feature = "debug-draw")]
+mod debug_draw;
 #[cfg(test)]
 mod determinism_tests;
 mod dynamics;
@@ -76,6 +78,8 @@ use thiserror::Error;
 pub use area::{Buoyancy2d, PhysicsArea2d, PointGravity2d};
 pub use character::CharacterMovement;
 pub use compound::{CompoundBox2d, CompoundCollider2d, GridRect, merge_solid_grid_rects};
+#[cfg(feature = "debug-draw")]
+pub use debug_draw::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, draw_physics_world_2d};
 pub use dynamics::{
     Ccd2d, ColliderMass2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
     ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, MassProperties2d,

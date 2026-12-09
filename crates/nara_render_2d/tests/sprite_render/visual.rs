@@ -1,7 +1,7 @@
-use crate::particles::{
+use nara_render_2d::particles::{
     ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
 };
-use crate::sprite::{NineSlice, SpriteAnchor, SpriteScaleMode};
+use nara_render_2d::sprite::{NineSlice, SpriteAnchor, SpriteScaleMode};
 
 use super::*;
 
