@@ -76,6 +76,15 @@ pub trait AssetImporter: Send + Sync + 'static {
         true
     }
 
+    /// Optional semantic settings fingerprint mixed into the contextual cache key alongside the
+    /// complete sidecar. Derive it without reading project files or importing source bytes.
+    fn cache_settings_fingerprint(
+        &self,
+        _ctx: &ImportContext<'_>,
+    ) -> Result<Option<u64>, ImportError> {
+        Ok(None)
+    }
+
     /// Produces the source's complete bundle. Use [`ImporterRegistry::import`] to enforce
     /// the target's cache contract and this importer's source limit.
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError>;

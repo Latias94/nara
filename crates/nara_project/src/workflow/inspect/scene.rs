@@ -201,7 +201,7 @@ fn read_document(
         .map_err(|error| asset.locate(Diagnostic::from(&error)).into())
 }
 
-fn load_prefab(
+pub(super) fn load_prefab(
     index: &Inspection,
     id: AssetId,
     schema: &[ComponentSchema],

@@ -296,7 +296,7 @@ fn nmat_round_trips_material_slots_and_alpha_modes() {
 #[test]
 fn nmat_rejects_invalid_texture_tags_references_and_factors() {
     const FACTORS: usize = 6;
-    const MASK: usize = FACTORS + 18 * 4;
+    const MASK: usize = FACTORS + 33 * 4 + 1;
     const FIRST_IMAGE: usize = MASK + 1 + 4 + 1 + 1 + 1;
     const FIRST_SAMPLER: usize = FIRST_IMAGE + 32 + 1;
     let bytes = material().encode_cooked().unwrap();

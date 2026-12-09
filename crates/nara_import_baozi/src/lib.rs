@@ -15,14 +15,16 @@ mod animation;
 mod appearance;
 mod geometry;
 mod gltf_diagnostics;
+mod gltf_displacement;
 mod io;
+pub mod optimize;
 mod report;
 mod settings;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
 pub use report::{GeometryRepairKind, ModelImportAnimation, ModelImportReport, ModelImportWarning};
-pub use settings::BaoziImportSettings;
+pub use settings::{BaoziImportSettings, GeometryOptimizationSettings};
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -37,11 +39,22 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v3"
+        "nara.baozi.v4"
     }
 
     fn extensions(&self) -> &[&str] {
         MODEL_EXTENSIONS
+    }
+
+    fn cache_settings_fingerprint(
+        &self,
+        ctx: &ImportContext<'_>,
+    ) -> Result<Option<u64>, ImportError> {
+        let settings = BaoziImportSettings::read(ctx)?;
+        Ok(
+            (settings.geometry != GeometryOptimizationSettings::default())
+                .then(|| settings.geometry_settings_hash()),
+        )
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
@@ -82,6 +95,7 @@ pub fn import_with_report(
         format,
         ctx,
         &materials,
+        &settings,
         &mut products,
         &mut warnings,
     )?;

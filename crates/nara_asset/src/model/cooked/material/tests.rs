@@ -3,7 +3,9 @@ use crate::{AssetProductRef, NpakEntryKind, model::Material3dAssetError};
 use super::*;
 
 const EXTENDED_FACTORS: usize = 6 + 11 * size_of::<f32>();
-const ALPHA_TAG: usize = EXTENDED_FACTORS + 7 * size_of::<f32>();
+const TIER2_FACTORS: usize = EXTENDED_FACTORS + 7 * size_of::<f32>();
+const VERTEX_COLOR_FLAG: usize = TIER2_FACTORS + 15 * size_of::<f32>();
+const ALPHA_TAG: usize = VERTEX_COLOR_FLAG + 1;
 const OPAQUE_SHADING_TAG: usize = ALPHA_TAG + 2;
 const OPAQUE_TEXTURES: usize = OPAQUE_SHADING_TAG + 1;
 const TEXTURE_PREFIX: usize = 1 + 32 + 7;
@@ -37,7 +39,7 @@ fn texture(slot: u8) -> MaterialTexture {
 }
 
 #[test]
-fn nmat_preserves_advanced_factors_and_all_ten_texture_slots() {
+fn nmat_preserves_tier2_factors_and_all_fifteen_texture_slots() {
     let descriptor = Material3dDescriptor {
         shading_model: ShadingModel3d::Pbr,
         base_color: Color::rgba(0.25, 0.5, 0.75, 0.875),
@@ -53,6 +55,18 @@ fn nmat_preserves_advanced_factors_and_all_ten_texture_slots() {
         clearcoat_normal_scale: -0.5,
         sheen_color: Vec3::new(0.125, 0.375, 0.875),
         sheen_roughness: 0.625,
+        transmission_factor: 0.375,
+        ior: 1.75,
+        thickness_factor: 0.625,
+        attenuation_distance: 12.0,
+        attenuation_color: Vec3::new(0.2, 0.4, 0.8),
+        subsurface_factor: 0.25,
+        subsurface_color: Vec3::new(0.3, 0.5, 0.7),
+        subsurface_radius: 0.75,
+        anisotropy_strength: 0.5,
+        anisotropy_rotation: -0.75,
+        height_scale: 0.125,
+        use_vertex_colors: true,
         base_color_texture: Some(texture(1)),
         metallic_roughness_texture: Some(texture(2)),
         normal_texture: Some(texture(3)),
@@ -63,22 +77,27 @@ fn nmat_preserves_advanced_factors_and_all_ten_texture_slots() {
         clearcoat_normal_texture: Some(texture(8)),
         sheen_color_texture: Some(texture(9)),
         sheen_roughness_texture: Some(texture(10)),
+        transmission_texture: Some(texture(11)),
+        thickness_texture: Some(texture(12)),
+        subsurface_texture: Some(texture(13)),
+        anisotropy_texture: Some(texture(14)),
+        height_texture: Some(texture(15)),
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
     assert_eq!(&bytes[..6], b"NMAT\x01\x00");
     let extended = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
     assert!(
-        bytes[EXTENDED_FACTORS..ALPHA_TAG]
+        bytes[EXTENDED_FACTORS..TIER2_FACTORS]
             .iter()
             .copied()
             .eq(extended.into_iter().flat_map(f32::to_le_bytes))
     );
     let mask_textures = OPAQUE_TEXTURES + size_of::<f32>();
     let texture_bytes = TEXTURE_PREFIX + 5 * size_of::<f32>();
-    assert_eq!(bytes.len(), mask_textures + 10 * texture_bytes);
-    let last_transform = mask_textures + 9 * texture_bytes + TEXTURE_PREFIX;
-    let transform = [-1.25, 2.5, -10.0, 5.0, -0.625];
+    assert_eq!(bytes.len(), mask_textures + 15 * texture_bytes);
+    let last_transform = mask_textures + 14 * texture_bytes + TEXTURE_PREFIX;
+    let transform = [-1.875, 3.75, -15.0, 7.5, -0.9375];
     assert!(
         bytes[last_transform..]
             .iter()
@@ -92,7 +111,7 @@ fn nmat_preserves_advanced_factors_and_all_ten_texture_slots() {
     assert!(
         decoded
             .dependencies()
-            .eq((1..=10).map(|slot| (texture(slot).image, NpakEntryKind::Image)))
+            .eq((1..=15).map(|slot| (texture(slot).image, NpakEntryKind::Image)))
     );
 }
 
@@ -109,6 +128,10 @@ fn nmat_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
         (defaults.sheen_color, defaults.sheen_roughness),
         (Vec3::ZERO, 0.0)
     );
+    assert_eq!(defaults.ior, 1.5);
+    assert_eq!(defaults.attenuation_distance, f32::INFINITY);
+    assert_eq!(defaults.attenuation_color, Vec3::ONE);
+    assert!(!defaults.use_vertex_colors);
     let uv_transform = UvTransform2d::default();
     assert_eq!(uv_transform.offset, Vec2::ZERO);
     assert_eq!(uv_transform.scale, Vec2::ONE);
@@ -179,6 +202,7 @@ fn nmat_rejects_malformed_extension_data() {
     let sheen_roughness_presence = OPAQUE_TEXTURES + 9;
     for (offset, reason) in [
         (OPAQUE_SHADING_TAG, "unknown shading model"),
+        (VERTEX_COLOR_FLAG, "invalid boolean or presence tag"),
         (sheen_roughness_presence, "invalid boolean or presence tag"),
     ] {
         let mut invalid = bytes.clone();
@@ -221,5 +245,131 @@ fn nmat_rejects_malformed_extension_data() {
                 }
             ))
         ));
+    }
+}
+
+#[test]
+fn nmat_rejects_each_invalid_tier2_factor() {
+    let bytes = Material3dAsset::default().encode_cooked().unwrap();
+    for (index, value, field) in [
+        (0, -0.01_f32, "transmission factor"),
+        (0, 1.01, "transmission factor"),
+        (0, f32::NAN, "transmission factor"),
+        (1, 0.99, "index of refraction"),
+        (1, 3.01, "index of refraction"),
+        (2, -0.01, "thickness factor"),
+        (2, f32::INFINITY, "thickness factor"),
+        (3, 0.0, "attenuation distance"),
+        (3, f32::NEG_INFINITY, "attenuation distance"),
+        (3, f32::NAN, "attenuation distance"),
+        (4, -0.01, "attenuation color"),
+        (5, 1.01, "attenuation color"),
+        (6, f32::NAN, "attenuation color"),
+        (7, 1.01, "subsurface factor"),
+        (8, -0.01, "subsurface color"),
+        (9, 1.01, "subsurface color"),
+        (10, f32::INFINITY, "subsurface color"),
+        (11, -0.01, "subsurface radius"),
+        (11, f32::INFINITY, "subsurface radius"),
+        (12, 1.01, "anisotropy strength"),
+        (13, f32::INFINITY, "anisotropy rotation"),
+        (13, f32::NAN, "anisotropy rotation"),
+        (14, -0.01, "height scale"),
+        (14, f32::INFINITY, "height scale"),
+    ] {
+        let mut invalid = bytes.clone();
+        let start = TIER2_FACTORS + index * size_of::<f32>();
+        invalid[start..][..4].copy_from_slice(&value.to_le_bytes());
+        assert!(
+            matches!(Material3dAsset::from_cooked(&invalid),
+            Err(CookedModelAssetError::Material(Material3dAssetError::InvalidFactor(found)))
+                if found == field),
+            "expected {field} to reject {value}"
+        );
+    }
+}
+
+#[test]
+fn tier2_descriptor_checks_each_added_texture_and_allows_boundary_values() {
+    let mut bad = texture(15);
+    bad.uv_transform.rotation = f32::NAN;
+    for (slot, descriptor) in [
+        (
+            "transmission",
+            Material3dDescriptor {
+                transmission_texture: Some(bad),
+                ..Default::default()
+            },
+        ),
+        (
+            "thickness",
+            Material3dDescriptor {
+                thickness_texture: Some(bad),
+                ..Default::default()
+            },
+        ),
+        (
+            "subsurface",
+            Material3dDescriptor {
+                subsurface_texture: Some(bad),
+                ..Default::default()
+            },
+        ),
+        (
+            "anisotropy",
+            Material3dDescriptor {
+                anisotropy_texture: Some(bad),
+                ..Default::default()
+            },
+        ),
+        (
+            "height",
+            Material3dDescriptor {
+                height_texture: Some(bad),
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert!(matches!(Material3dAsset::new(descriptor),
+            Err(Material3dAssetError::InvalidUvTransform { slot: found }) if found == slot));
+    }
+    let defaults = Material3dDescriptor::default();
+    assert_eq!(defaults.subsurface_color, Vec3::ONE);
+    assert_eq!(
+        [
+            defaults.transmission_factor,
+            defaults.thickness_factor,
+            defaults.subsurface_factor,
+            defaults.subsurface_radius,
+            defaults.anisotropy_strength,
+            defaults.anisotropy_rotation,
+            defaults.height_scale
+        ],
+        [0.0; 7]
+    );
+    assert!(
+        defaults.texture_slots()[10..]
+            .iter()
+            .all(|(_, slot)| slot.is_none())
+    );
+    for ior in [1.0, 3.0] {
+        assert!(
+            Material3dAsset::new(Material3dDescriptor {
+                transmission_factor: 1.0,
+                ior,
+                thickness_factor: 0.0,
+                attenuation_distance: f32::MIN_POSITIVE,
+                attenuation_color: Vec3::new(1.0, 0.0, 0.5),
+                subsurface_factor: 1.0,
+                subsurface_color: Vec3::new(0.0, 1.0, 0.5),
+                subsurface_radius: 0.0,
+                anisotropy_strength: 1.0,
+                anisotropy_rotation: -10.0,
+                height_scale: 0.0,
+                use_vertex_colors: true,
+                ..Default::default()
+            })
+            .is_ok()
+        );
     }
 }

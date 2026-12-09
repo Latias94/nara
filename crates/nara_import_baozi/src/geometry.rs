@@ -12,13 +12,20 @@ use baozi::{
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     model::{
-        ModelNode, ModelPrimitive, ModelSkin, named_mesh_product, named_node_child_id,
-        named_node_id, named_skeleton_product, named_skinned_mesh_product,
+        MeshAsset, MeshTopology, ModelNode, ModelPrimitive, ModelSkin, named_mesh_product,
+        named_node_child_id, named_node_id, named_skeleton_product, named_skinned_mesh_product,
     },
 };
 use nara_core::{Affine3A, AssetId, EntityUuid, Mat4};
 
-use super::{GeometryRepairKind, ModelImportWarning, name_counts};
+use super::{
+    BaoziImportSettings, GeometryOptimizationSettings, GeometryRepairKind, ModelImportWarning,
+    name_counts,
+};
+use crate::optimize::{
+    convex_collision_kind, convex_collision_product, encode_convex_hulls, lod_mesh_product,
+    optimize_mesh_vertex_cache, simplify_mesh_qem, vhacd_decompose_mesh,
+};
 
 mod attachment;
 mod mesh;
@@ -118,6 +125,7 @@ pub(super) fn encode(
     format: &str,
     ctx: &ImportContext<'_>,
     materials: &HashMap<(MeshId, usize), AssetProductRef>,
+    settings: &BaoziImportSettings,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedGeometry, ImportError> {
@@ -254,13 +262,14 @@ pub(super) fn encode(
                 let variant = if skeleton.is_some() { ":skinned" } else { "" };
                 let mut primitives = Vec::with_capacity(mesh.primitives.len());
                 for (index, primitive) in mesh.primitives.iter().enumerate() {
-                    let asset = mesh::convert(primitive, &mesh.default_morph_weights, skeleton)
-                        .map_err(|source| MeshProductError {
-                            mesh: mesh_index,
-                            primitive: index,
-                            source,
-                        })
-                        .map_err(ImportError::adapter)?;
+                    let asset =
+                        mesh::convert(primitive, &mesh.default_morph_weights, skeleton, format)
+                            .map_err(|source| MeshProductError {
+                                mesh: mesh_index,
+                                primitive: index,
+                                source,
+                            })
+                            .map_err(ImportError::adapter)?;
                     let reference = name
                         .and_then(|name| {
                             if skeleton.is_some() {
@@ -282,12 +291,7 @@ pub(super) fn encode(
                     } else {
                         None
                     };
-                    staged.push(ImportedProduct::new(
-                        reference,
-                        NpakEntryKind::Mesh,
-                        asset.encode_cooked().map_err(ImportError::adapter)?,
-                        Vec::new(),
-                    ));
+                    mesh_products(reference, asset, &settings.geometry, &mut staged)?;
                     primitives.push(ModelPrimitive {
                         mesh: reference,
                         material,
@@ -341,6 +345,50 @@ pub(super) fn encode(
         nodes,
         instance_nodes,
     })
+}
+
+fn mesh_products(
+    reference: AssetProductRef,
+    mesh: MeshAsset,
+    settings: &GeometryOptimizationSettings,
+    products: &mut Vec<ImportedProduct>,
+) -> Result<(), ImportError> {
+    let triangles = mesh.topology() == MeshTopology::TriangleList;
+    let mut emit_mesh = |reference, mesh: MeshAsset| {
+        let mesh = if settings.vertex_cache && triangles {
+            optimize_mesh_vertex_cache(&mesh).map_err(ImportError::adapter)?
+        } else {
+            mesh
+        };
+        products.push(ImportedProduct::new(
+            reference,
+            NpakEntryKind::Mesh,
+            mesh.encode_cooked().map_err(ImportError::adapter)?,
+            Vec::new(),
+        ));
+        Ok::<_, ImportError>(())
+    };
+    let collision = if triangles && let Some(spec) = settings.vhacd {
+        Some(vhacd_decompose_mesh(&mesh, spec).map_err(ImportError::adapter)?)
+    } else {
+        None
+    };
+    if triangles {
+        for (level, &spec) in settings.auto_lod.iter().enumerate() {
+            let simplified = simplify_mesh_qem(&mesh, spec).map_err(ImportError::adapter)?;
+            emit_mesh(lod_mesh_product(reference, level), simplified)?;
+        }
+    }
+    emit_mesh(reference, mesh)?;
+    if let Some(hulls) = collision.filter(|hulls| !hulls.is_empty()) {
+        products.push(ImportedProduct::new(
+            convex_collision_product(reference),
+            convex_collision_kind(),
+            encode_convex_hulls(&hulls),
+            Vec::new(),
+        ));
+    }
+    Ok(())
 }
 
 fn source_key(kind: &str, format: &str, source: Option<u32>, row: usize) -> String {

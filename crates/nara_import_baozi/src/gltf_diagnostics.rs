@@ -1,5 +1,4 @@
-//! Baozi's strict Ignore policy drops authored tangents without recording a diagnostic.
-//! Inspect only attribute names in its already validated glTF JSON to recover their locations.
+//! Reads narrow glTF JSON projections alongside Baozi's typed importer.
 
 use baozi::Scene;
 
@@ -17,7 +16,8 @@ pub(super) fn record_ignored_tangents(
     }) {
         return;
     }
-    let Some(meshes) = gltf_json(bytes).and_then(|json| Json(json).member(b"meshes")) else {
+    let Some(meshes) = gltf_json(bytes).and_then(|json| Json::document(json).member(b"meshes"))
+    else {
         return;
     };
     let meshes: Vec<_> = meshes.elements().collect();
@@ -47,9 +47,18 @@ pub(super) fn record_ignored_tangents(
     }
 }
 
-fn gltf_json(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn gltf_json(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.starts_with(b"glTF") {
+        if bytes.get(4..8)? != 2_u32.to_le_bytes()
+            || u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize != bytes.len()
+            || bytes.get(16..20)? != b"JSON"
+        {
+            return None;
+        }
         let length = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
+        if !length.is_multiple_of(4) {
+            return None;
+        }
         bytes.get(20..)?.get(..length)
     } else {
         Some(bytes)
@@ -57,10 +66,14 @@ fn gltf_json(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Clone, Copy)]
-struct Json<'a>(&'a [u8]);
+pub(super) struct Json<'a>(pub(super) &'a [u8]);
 
 impl<'a> Json<'a> {
-    fn member(self, name: &[u8]) -> Option<Self> {
+    pub(super) fn document(bytes: &'a [u8]) -> Self {
+        Self(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+    }
+
+    pub(super) fn member(self, name: &[u8]) -> Option<Self> {
         let mut input = self.0.trim_ascii_start().strip_prefix(b"{")?;
         loop {
             input = input.trim_ascii_start();
@@ -74,7 +87,7 @@ impl<'a> Json<'a> {
         }
     }
 
-    fn elements(self) -> impl Iterator<Item = Self> {
+    pub(super) fn elements(self) -> impl Iterator<Item = Self> {
         let mut input = self
             .0
             .trim_ascii_start()
@@ -85,6 +98,11 @@ impl<'a> Json<'a> {
             input = input.trim_ascii_start().strip_prefix(b",").unwrap_or(input);
             Some(item)
         })
+    }
+
+    pub(super) fn is_string(self, name: &[u8]) -> bool {
+        let mut input = self.0;
+        string(&mut input).is_some_and(|key| key_matches(key, name))
     }
 }
 

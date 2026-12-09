@@ -116,6 +116,7 @@ pub(super) fn convert(
     primitive: &Primitive,
     default_weights: &[f32],
     skeleton: Option<&SkeletonAsset>,
+    format: &str,
 ) -> Result<MeshAsset, ImportError> {
     let limits = ImportLimits::default();
     let primitive = if primitive.is_vertex_domain() {
@@ -193,12 +194,17 @@ pub(super) fn convert(
                 .collect::<Result<_, _>>()
         })
         .transpose()?;
+    let colors = if format == "gltf" {
+        crate::appearance::gltf_color(&primitive)
+    } else {
+        primitive.primary_color()
+    };
     let attributes = MeshAttributes {
         normals,
         tangents,
         tex_coords_0: texcoords(&primitive, 0)?,
         tex_coords_1: texcoords(&primitive, 1)?,
-        colors: primitive.primary_color().map(|attribute| {
+        colors: colors.map(|attribute| {
             attribute
                 .values
                 .iter()

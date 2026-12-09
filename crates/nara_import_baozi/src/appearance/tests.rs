@@ -11,6 +11,7 @@ use super::super::BaoziImporter;
 use super::*;
 
 mod alpha_coverage;
+mod tier2;
 
 const PIXELS: [u8; 8] = [96, 144, 192, 128, 192, 144, 96, 255];
 const OBJ: &[u8] = b"mtllib mats/palette.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";

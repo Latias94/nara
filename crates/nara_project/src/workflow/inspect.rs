@@ -1,5 +1,7 @@
 //! Read-only project, scene, and asset reports. Inspection never starts a build or writes state.
 
+#[cfg(feature = "delivery")]
+pub mod bake_lighting;
 pub(super) mod heightfield;
 #[cfg(feature = "baozi-importer")]
 pub(super) mod model;

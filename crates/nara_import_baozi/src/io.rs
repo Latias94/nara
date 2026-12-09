@@ -12,6 +12,7 @@ use baozi::{
 use nara_asset::{AssetSourcePath, ImportContext, ImportDependencyIo, ImportError};
 
 pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport, ImportError> {
+    let (bytes, displacements) = super::gltf_displacement::project(bytes)?;
     let dependencies = ctx.dependency_io();
     let importer = Importer::default()
         .with_mode(ImportMode::Strict)
@@ -22,7 +23,13 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
         )
         .with_option(
             GltfOptions::default()
-                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
+                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore)
+                .with_extension(super::gltf_displacement::Extension(
+                    "KHR_materials_displacement",
+                ))
+                .with_extension(super::gltf_displacement::Extension(
+                    "EXT_materials_displacement",
+                )),
         )
         .with_option(
             ObjMaterialOptions::default()
@@ -37,26 +44,31 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
                 .with_allow_unknown_elements(true)
                 .with_allow_unknown_list_properties(true),
         );
-    let Some(dependencies) = dependencies else {
+    let mut report = if let Some(dependencies) = dependencies {
+        let entry = AssetPath::new(dependencies.entry_path()).map_err(ImportError::adapter)?;
+        let authority = ProjectIo {
+            entry: entry.clone(),
+            primary: bytes.as_ref().into(),
+            dependencies,
+        };
+        let report = importer
+            .read_asset(&authority, &entry)
+            .map_err(read_error)?;
+        if report
+            .missing_assets()
+            .chain(report.failed_assets())
+            .next()
+            .is_some()
+        {
+            authority.dependencies.invalidate_observations();
+        }
+        report
+    } else {
         let path = ctx.source_path().map_or("model", AssetSourcePath::as_str);
-        return importer.read_bytes(path, bytes).map_err(read_error);
+        importer.read_bytes(path, &bytes).map_err(read_error)?
     };
-    let entry = AssetPath::new(dependencies.entry_path()).map_err(ImportError::adapter)?;
-    let authority = ProjectIo {
-        entry: entry.clone(),
-        primary: bytes.into(),
-        dependencies,
-    };
-    let report = importer
-        .read_asset(&authority, &entry)
-        .map_err(read_error)?;
-    if report
-        .missing_assets()
-        .chain(report.failed_assets())
-        .next()
-        .is_some()
-    {
-        authority.dependencies.invalidate_observations();
+    if report.format.id == "gltf" {
+        super::gltf_displacement::restore(&mut report.scene, &displacements)?;
     }
     Ok(report)
 }

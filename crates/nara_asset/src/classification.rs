@@ -101,6 +101,7 @@ suffix_table! {
         AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), Inherit;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
         SCENE_IMPORTER = "nara.scene", SCENE_EXTENSIONS = &["scene.ron"], Direct(Scene), Inherit;
+        BAKED_SCENE_IMPORTER = "nara.baked-scene", BAKED_SCENE_EXTENSIONS = &["nscn"], Imported(Scene), RequireCooked;
         PREFAB_IMPORTER = "nara.prefab", PREFAB_EXTENSIONS = &["prefab.ron"], Direct(Prefab), Inherit;
         MODEL_IMPORTER = "nara.baozi", MODEL_EXTENSIONS = &["glb", "gltf", "obj", "ply", "stl"], Imported(Model), Inherit;
         MATERIAL_IMPORTER = "nara.material", MATERIAL_EXTENSIONS = &["mat2d.ron"], Direct(Material), Inherit;

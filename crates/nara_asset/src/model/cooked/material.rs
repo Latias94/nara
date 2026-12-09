@@ -18,13 +18,12 @@ const VERSION: u16 = 1;
 
 impl Material3dAsset {
     /// Encodes NMAT v1. After the magic and little-endian `u16` version, the factors are
-    /// little-endian `f32`: linear base RGBA, metallic, roughness, linear emissive RGB, base
-    /// normal scale, occlusion strength, clearcoat factor, clearcoat roughness, clearcoat normal
-    /// scale, linear sheen RGB, and sheen roughness. Then come the alpha tag (0 opaque, 1 mask
-    /// followed by a cutoff `f32`, 2 blend), the double-sided boolean, and the shading model tag
-    /// (0 PBR, 1 unlit).
+    /// little-endian `f32`: legacy material factors followed by transmission, IOR, volume,
+    /// subsurface, anisotropy, and height factors. The vertex-color flag, alpha tag (0 opaque,
+    /// 1 mask followed by a cutoff `f32`, 2 blend), double-sided boolean, and shading model tag
+    /// (0 PBR, 1 unlit) follow the factors.
     ///
-    /// Ten texture options follow in descriptor order. Each starts with a 0/1 presence byte.
+    /// Fifteen texture options follow in descriptor order. Each starts with a 0/1 presence byte.
     /// A present texture holds a 32-byte product, a UV set tag (0 or 1), three filter tags (min,
     /// mag, mip), two address tags (U, V), an anisotropy clamp byte (1–16), and five `f32` values
     /// for the UV transform (offset XY, scale XY, rotation in radians). Filters are 0 nearest or
@@ -53,6 +52,28 @@ impl Material3dAsset {
         );
         write_floats(&mut bytes, descriptor.sheen_color.to_array());
         write_floats(&mut bytes, [descriptor.sheen_roughness]);
+        write_floats(
+            &mut bytes,
+            [
+                descriptor.transmission_factor,
+                descriptor.ior,
+                descriptor.thickness_factor,
+                descriptor.attenuation_distance,
+            ],
+        );
+        write_floats(&mut bytes, descriptor.attenuation_color.to_array());
+        write_floats(&mut bytes, [descriptor.subsurface_factor]);
+        write_floats(&mut bytes, descriptor.subsurface_color.to_array());
+        write_floats(
+            &mut bytes,
+            [
+                descriptor.subsurface_radius,
+                descriptor.anisotropy_strength,
+                descriptor.anisotropy_rotation,
+                descriptor.height_scale,
+            ],
+        );
+        bytes.push(u8::from(descriptor.use_vertex_colors));
         match descriptor.alpha_mode {
             MaterialAlphaMode::Opaque => bytes.push(0),
             MaterialAlphaMode::Mask { cutoff } => {
@@ -89,6 +110,22 @@ impl Material3dAsset {
         ] = reader.floats()?;
         let sheen_color = Vec3::from_array(reader.floats()?);
         let [sheen_roughness] = reader.floats()?;
+        let [
+            transmission_factor,
+            ior,
+            thickness_factor,
+            attenuation_distance,
+        ] = reader.floats()?;
+        let attenuation_color = Vec3::from_array(reader.floats()?);
+        let [subsurface_factor] = reader.floats()?;
+        let subsurface_color = Vec3::from_array(reader.floats()?);
+        let [
+            subsurface_radius,
+            anisotropy_strength,
+            anisotropy_rotation,
+            height_scale,
+        ] = reader.floats()?;
+        let use_vertex_colors = reader.boolean()?;
         let alpha_mode = match reader.array()? {
             [0] => MaterialAlphaMode::Opaque,
             [1] => MaterialAlphaMode::Mask {
@@ -118,6 +155,18 @@ impl Material3dAsset {
             clearcoat_normal_scale,
             sheen_color,
             sheen_roughness,
+            transmission_factor,
+            ior,
+            thickness_factor,
+            attenuation_distance,
+            attenuation_color,
+            subsurface_factor,
+            subsurface_color,
+            subsurface_radius,
+            anisotropy_strength,
+            anisotropy_rotation,
+            height_scale,
+            use_vertex_colors,
             base_color_texture: reader.optional(read_texture)?,
             metallic_roughness_texture: reader.optional(read_texture)?,
             normal_texture: reader.optional(read_texture)?,
@@ -128,6 +177,11 @@ impl Material3dAsset {
             clearcoat_normal_texture: reader.optional(read_texture)?,
             sheen_color_texture: reader.optional(read_texture)?,
             sheen_roughness_texture: reader.optional(read_texture)?,
+            transmission_texture: reader.optional(read_texture)?,
+            thickness_texture: reader.optional(read_texture)?,
+            subsurface_texture: reader.optional(read_texture)?,
+            anisotropy_texture: reader.optional(read_texture)?,
+            height_texture: reader.optional(read_texture)?,
         };
         reader.finish()?;
         Ok(Self::new(descriptor)?)

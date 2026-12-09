@@ -10,8 +10,12 @@ use nara_project::workflow::{
     verify::VerifyOptions,
 };
 #[cfg(feature = "delivery")]
-use nara_project::workflow::{delivery::ExportTarget, shot::ShotOptions};
+use nara_project::workflow::{
+    bake_lighting::BakeLightingOptions, delivery::ExportTarget, shot::ShotOptions,
+};
 
+#[cfg(feature = "delivery")]
+mod bake_lighting;
 mod mcp;
 mod replay;
 #[cfg(feature = "delivery")]
@@ -76,6 +80,12 @@ pub(super) enum Command {
         json: bool,
     },
     #[cfg(feature = "delivery")]
+    BakeLighting {
+        project: PathBuf,
+        options: BakeLightingOptions,
+        json: bool,
+    },
+    #[cfg(feature = "delivery")]
     Cook {
         project: PathBuf,
         trusted: bool,
@@ -109,7 +119,8 @@ pub(super) struct PlayOptions {
 
 fn supports_json(command: &str) -> bool {
     matches!(command, "check" | "inspect" | "replay" | "verify")
-        || cfg!(feature = "delivery") && matches!(command, "cook" | "export" | "shot")
+        || cfg!(feature = "delivery")
+            && matches!(command, "bake-lighting" | "cook" | "export" | "shot")
 }
 
 pub(super) fn requests_json(arguments: &[OsString]) -> bool {
@@ -137,6 +148,8 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         "-h" | "--help" | "help" if arguments.next().is_none() => return Ok(Command::Help),
         "-V" | "--version" if arguments.next().is_none() => return Ok(Command::Version),
         "new" | "check" | "inspect" | "schema" | "play" | "replay" | "verify" | "mcp" => {}
+        #[cfg(feature = "delivery")]
+        "bake-lighting" => return bake_lighting::parse(arguments),
         #[cfg(feature = "delivery")]
         "cook" | "export" | "shot" => {}
         _ => return Err(format!("unknown command {command:?}")),

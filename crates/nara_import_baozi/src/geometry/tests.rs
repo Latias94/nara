@@ -67,6 +67,7 @@ fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct
         format,
         &ctx,
         &materials,
+        &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
     )
@@ -630,6 +631,7 @@ fn gltf_skin_rejects_a_fifth_positive_influence_without_emitting_products() {
         "gltf",
         &ctx,
         &HashMap::new(),
+        &BaoziImportSettings::default(),
         &mut products,
         &mut Vec::new(),
     )

@@ -25,7 +25,7 @@ use disk::{PayloadReader, Staging, read_array, read_bytes, read_cached};
 const CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
 const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v1";
 // Invalidate cached product bytes independently of the NIC1 envelope.
-const COOKED_PRODUCT_FORMAT_VERSION: &[u8] = b"nara.cooked-products.v1";
+const COOKED_PRODUCT_FORMAT_VERSION: &[u8] = b"nara.cooked-products.v2";
 const LOCK_FILE: &str = ".gc.lock";
 const STAGING_PREFIX: &str = ".nara-cache-";
 
@@ -56,6 +56,7 @@ impl ImportCacheKey {
         source: &[u8],
         importer_version: &str,
         uses_source_path: bool,
+        settings_fingerprint: Option<u64>,
         context: &ImportContext<'_>,
     ) -> Self {
         let base = Self::new(
@@ -74,6 +75,10 @@ impl ImportCacheKey {
                 hash_field(&mut hash, project.scope_prefix().as_bytes());
                 hash_field(&mut hash, project.entry_path().as_bytes());
             }
+        }
+        if let Some(fingerprint) = settings_fingerprint {
+            hash_field(&mut hash, b"importer-settings");
+            hash_field(&mut hash, &fingerprint.to_le_bytes());
         }
         Self(hash.finalize())
     }
@@ -199,6 +204,9 @@ impl ImportCache {
             bytes,
             importer.version(),
             importer.uses_source_path(),
+            importer
+                .cache_settings_fingerprint(context)
+                .map_err(ImportCacheError::Produce)?,
             context,
         );
         match self.lookup(|directory| {
