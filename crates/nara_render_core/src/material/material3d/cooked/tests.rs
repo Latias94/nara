@@ -64,7 +64,7 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             let compiled = compile_material_3d(&source, declared, options).unwrap();
             let shader = Material3dShaderAsset::from_compiled(compiled);
             let bytes = shader.encode_cooked().unwrap();
-            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x02\0\0\0");
+            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x03\0\0\0");
             let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
             assert_eq!(cooked.encode_cooked().unwrap(), bytes);
             let (original, decoded) = (shader.compiled(), cooked.compiled());
@@ -166,7 +166,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
 
     for (offset, replacement) in [
         (4, &[2, 0, 0, 0][..]),
-        (8, &[0, 0, 0, 0]),
+        (8, &[2, 0, 0, 0]),
         (TIER_OFFSET, &[MaterialLayoutTier::LeanPbr as u8]),
         (FLAGS_OFFSET, &[VERTEX]),
         (FLAGS_OFFSET, &[super::LIGHTING | SCENE_COLOR]),

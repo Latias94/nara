@@ -16,11 +16,11 @@ use crate::{
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 use crate::{AssetVersion, RuntimeAssetSource};
 
-#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-use super::DecodedAsset;
 use super::{
     AssetLoadError, AssetLoaderRegistry, RegisteredLoader, Request, finish, publication_states,
 };
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+use super::{DecodedAsset, loader::LoadOutcome};
 
 impl AssetServer {
     /// Returns an owned prefetch future without retaining a borrow of the ECS resource.
@@ -253,12 +253,14 @@ pub(super) fn load_sync(
         .resource_mut::<AssetStates>()
         .set_loading(handle, resident);
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-    let result = task.map_or_else(
-        || loader.0.read(request, &source),
-        nara_app::tasks::block_on,
-    );
+    let result = task
+        .map_or_else(
+            || loader.0.read(request, &source),
+            nara_app::tasks::block_on,
+        )
+        .result;
     #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-    let result = loader.0.read(request, &source);
+    let result = loader.0.read(request, &source).result;
     finish(world, handle, result)?;
     Ok(handle)
 }
@@ -297,7 +299,7 @@ pub(crate) fn invalidate_pending_project_imports(world: &mut World) {
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-type Job = Task<Result<DecodedAsset, AssetLoadError>>;
+type Job = Task<LoadOutcome<DecodedAsset>>;
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 #[derive(Default, Resource)]
@@ -319,7 +321,8 @@ struct PendingLoad {
     request: Request,
     version: AssetVersion,
     watch_epoch: u64,
-    task: Job,
+    // A decode that consulted the old catalogue waits here for a fresh attempt.
+    task: Option<Job>,
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -343,7 +346,10 @@ pub(super) fn contains(world: &World, handle: AssetHandleId) -> bool {
 pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<Job> {
     let mut pending = world.get_resource_mut::<PendingLoads>()?;
     let load = pending.loads.remove(&handle)?;
-    (load.watch_epoch == pending.watch_epoch && load.is_current(world)).then_some(load.task)
+    if load.watch_epoch != pending.watch_epoch || !load.is_current(world) {
+        return None;
+    }
+    load.task
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -389,31 +395,58 @@ pub(super) fn spawn(
             request,
             version,
             watch_epoch,
-            task,
+            task: Some(task),
         },
     );
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 pub(super) fn publish_ready(world: &mut World) {
-    let (watch_epoch, completed) = world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
-        let completed = pending
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    let catalogue_pending = crate::watch::project_import_catalogue_pending(world);
+    #[cfg(not(all(feature = "authoring", feature = "hot-reload", any(unix, windows))))]
+    let catalogue_pending = false;
+    let generation = world.resource::<AssetServer>().runtime_source_generation();
+    let completed = world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
+        pending
             .loads
             .extract_if(.., |_, load| {
-                !load.is_current(world) || load.task.is_finished()
+                !load.is_current(world)
+                    || load
+                        .task
+                        .as_ref()
+                        .map_or(!catalogue_pending, Task::is_finished)
             })
-            .collect::<Vec<_>>();
-        (pending.watch_epoch, completed)
+            .collect::<Vec<_>>()
     });
-    for (handle, load) in completed {
+    for (handle, mut load) in completed {
         if !load.is_current(world) {
             continue;
         }
-        if load.watch_epoch != watch_epoch {
+        if generation != world.resource::<AssetServer>().runtime_source_generation() {
             requeue(world, load.request);
-        } else {
-            let _ = finish(world, handle, block_on(load.task));
+            continue;
         }
+        let Some(task) = load.task.take() else {
+            requeue(world, load.request);
+            continue;
+        };
+        let outcome = block_on(task);
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        if outcome.used_project_catalogue {
+            if catalogue_pending {
+                world
+                    .resource_mut::<PendingLoads>()
+                    .loads
+                    .insert(handle, load);
+                continue;
+            }
+            if load.watch_epoch != world.resource::<PendingLoads>().watch_epoch {
+                requeue(world, load.request);
+                continue;
+            }
+        }
+        let _ = finish(world, handle, outcome.result);
     }
 }
 
@@ -466,6 +499,8 @@ fn completed_worker_cannot_overwrite_a_newer_publication() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !app.world().resource::<PendingLoads>().loads[&handle.id()]
         .task
+        .as_ref()
+        .unwrap()
         .is_finished()
     {
         assert!(Instant::now() < deadline, "the asset worker did not finish");

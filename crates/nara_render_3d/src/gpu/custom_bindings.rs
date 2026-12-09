@@ -1,9 +1,12 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use nara_asset::image::SamplerDescriptor;
 use nara_render_core::{
     gpu::{RenderPassContext, WgpuRenderError},
-    material::Material3dBindingKind,
+    material::{Material3dBindingKind, Material3dResourceLayout},
 };
 
 use crate::{
@@ -13,17 +16,43 @@ use crate::{
 
 use super::material::ImageBindings;
 
-/// Immutable resources owned by an admitted material generation, including during cache eviction.
+/// Group 3 resource identity shared by shaders with the same layout and contents.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct PreparedResourceKey {
+    layout: Material3dResourceLayout,
+    uniform: Option<Arc<[u8]>>,
+    resources: [u8; 32],
+}
+
+impl PreparedResourceKey {
+    pub(super) fn new(material: &Material3d) -> Self {
+        Self {
+            layout: material.resource_layout().clone(),
+            uniform: material.uniform_data().cloned(),
+            resources: material.resource_digest(),
+        }
+    }
+}
+
+/// Immutable resources retained by an admitted material, including during cache eviction.
 pub(super) struct PreparedResources {
+    key: Arc<PreparedResourceKey>,
     entries: Vec<(u32, BoundResource)>,
     scene_color_slot: Option<usize>,
 }
 
 impl PreparedResources {
+    pub(super) fn matches(&self, layout: &Material3dResourceLayout, material: &Material3d) -> bool {
+        self.key.layout == *layout
+            && self.key.uniform.as_ref() == material.uniform_data()
+            && self.key.resources == material.resource_digest()
+    }
+
     pub(super) fn prepare(
         context: &mut RenderPassContext<'_>,
         images: &mut ImageBindings,
         material: &Material3d,
+        key: Arc<PreparedResourceKey>,
         frame: u64,
     ) -> Result<Self, WgpuRenderError> {
         material.validate_resources()?;
@@ -97,6 +126,7 @@ impl PreparedResources {
             entries.push((binding, resource));
         }
         Ok(Self {
+            key,
             entries,
             scene_color_slot,
         })

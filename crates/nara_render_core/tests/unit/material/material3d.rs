@@ -7,8 +7,8 @@ use crate::material::{MaterialParameterKind, MaterialUniformField, shader::valid
 use crate::shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
 
 const VERTEX: &str = "
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(vec3f(0.0, 0.5, 0.0), input.world_normal, input.world_tangent);
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(vec3f(0.0, 0.5, 0.0), input.world_normal, input.world_tangent);
 }
 ";
 const SURFACE: &str = "
@@ -25,6 +25,24 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 
 fn material(source: &str) -> Result<CompiledMaterial3d, Material3dShaderError> {
     compile_material_3d(source, None, Material3dOptions::default())
+}
+
+#[test]
+fn rejects_legacy_vertex_output_with_a_displacement_diagnostic() {
+    let error = material(
+        r"
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+    return VertexDisplaceOutput(input.world_position, input.world_normal, input.world_tangent);
+}
+",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("vertex_displace"), "{error}");
+    assert!(
+        error.contains("VertexDisplacement(world_offset, world_normal, world_tangent)"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -117,7 +135,7 @@ fn reject(uv: vec2f) -> vec3f {
     for source in [
         format!("{helper}{LIGHTING}"),
         format!("{helper}{}", LIGHTING.replace("input.shaded_color * vec3f(0.5)", "reject(input.uv0)")),
-        VERTEX.replace("return VertexDisplaceOutput", "if input.uv0.x > 0.5 { discard; }\nreturn VertexDisplaceOutput"),
+        VERTEX.replace("return VertexDisplacement", "if input.uv0.x > 0.5 { discard; }\nreturn VertexDisplacement"),
         LIGHTING.replace("return input.shaded_color", "clip_lod(Varyings(vec4f(0.0), vec3f(0.0), vec3f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), 0u, vec3f(0.0)));\nreturn input.shaded_color"),
     ] {
         assert!(matches!(material(&source), Err(Material3dShaderError::FragmentDiscard { .. })));
@@ -241,9 +259,9 @@ fn deformation(uv: vec2f) -> vec3f {
     return textureSampleLevel(custom_array, custom_sampler, uv, 0, 0.0).rgb
         + textureLoad(custom_array, vec2i(0), 1, 0).rgb;
 }
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let pos = material_storage[0u].xyz + deformation(input.uv0) * material_parameters.amount;
-    return VertexDisplaceOutput(pos, input.world_normal, input.world_tangent);
+    return VertexDisplacement(pos, input.world_normal, input.world_tangent);
 }
 ";
     let typed = MaterialParameterLayout::new(

@@ -271,12 +271,12 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, wind, csm_consumer, cloud_bounds): (
+        (draws, geometry, wind, csm_consumer, cloud_projection): (
             &wgpu::Buffer,
             &mut GeometryBindings,
             crate::WorldWind3dView<'_>,
             impl Fn(&nara_render_core::ExtractedView) -> bool,
-            impl Fn(&nara_render_core::ExtractedView, bool) -> [f32; 4],
+            impl Fn(&nara_render_core::ExtractedView, bool) -> Option<crate::CloudShadowProjection>,
         ),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
@@ -431,7 +431,11 @@ impl FrameData {
                 0.0,
                 0.0,
             ];
-            data.cloud_shadow_bounds = cloud_bounds(view, first_cascade.is_some());
+            if let Some(projection) = cloud_projection(view, first_cascade.is_some()) {
+                let projection = projection.with_default_direction(-lights.sun_direction());
+                data.cloud_shadow_bounds = projection.uniform();
+                data.cloud_shadow_direction = projection.light_direction.extend(0.0).to_array();
+            }
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
             let atmosphere = match scene
                 .views

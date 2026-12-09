@@ -50,16 +50,17 @@ fn import_report(path: &str, bytes: &[u8]) -> ModelImportReport {
 fn encode_scene(scene: &Scene, format: &str) -> (ModelAsset, Vec<ImportedProduct>) {
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
-    let materials = scene
-        .materials_iter()
-        .map(|(id, _)| {
-            (
-                id,
-                ctx.named_subproduct(&format!("material:{}", id.index()))
-                    .unwrap(),
-            )
-        })
-        .collect();
+    let mut materials = HashMap::new();
+    for (mesh, source) in scene.meshes_iter() {
+        for (index, primitive) in source.primitives.iter().enumerate() {
+            if let Some(id) = primitive.material {
+                let reference = ctx
+                    .named_subproduct(&format!("material:{}", id.index()))
+                    .unwrap();
+                materials.insert((mesh, index), reference);
+            }
+        }
+    }
     let mut products = Vec::new();
     let EncodedGeometry { nodes, .. } = encode(
         scene,

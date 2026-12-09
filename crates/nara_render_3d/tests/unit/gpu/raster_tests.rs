@@ -342,8 +342,8 @@ struct MaterialParameters { cutoff: f32 }
 @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(material_storage[0].xyz,
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(material_storage[0].xyz,
         input.world_normal, input.world_tangent);
 }
 

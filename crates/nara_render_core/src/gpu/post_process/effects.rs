@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use nara_asset::Handle;
 use nara_ecs::World;
 
-use crate::{Color, Extent2d, RenderFramePacket, RenderImage2d};
+use crate::{Color, Extent2d, RenderFramePacket, RenderImage2d, ViewportRect};
 
 use super::{
     GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope, RenderPassContext,
@@ -39,7 +39,7 @@ impl Fxaa {
         self
     }
 
-    /// Restricts the output to selected world viewports.
+    /// Restricts filtering to the pixels within each selected world viewport.
     #[must_use]
     pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
         self.set_view_scope(scope);
@@ -342,7 +342,7 @@ impl Vignette {
         self
     }
 
-    /// Restricts the output to selected world viewports.
+    /// Centers and fits the vignette within each selected world viewport.
     #[must_use]
     pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
         self.set_view_scope(scope);
@@ -353,7 +353,7 @@ impl Vignette {
         self.scope = scope;
     }
 
-    /// Interpolates between a vignette fitted to the raster and a circle in physical pixels.
+    /// Interpolates between a vignette fitted to the effect region and a circle in raster pixels.
     #[must_use]
     pub fn with_roundness(mut self, roundness: f32) -> Self {
         self.set_roundness(roundness);
@@ -476,7 +476,7 @@ impl SelectionOutline {
         self.color = [unit(color.r) * a, unit(color.g) * a, unit(color.b) * a, a];
     }
 
-    /// Restricts the output to selected world viewports.
+    /// Restricts mask sampling and outline output to each selected world viewport.
     #[must_use]
     pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
         self.set_view_scope(scope);
@@ -564,17 +564,7 @@ impl PostProcessPass for SelectionOutline {
             self.viewports.clear();
             self.viewports
                 .extend(pass.read_view_indices(1).iter().map(|&index| {
-                    let viewport = context.frame.views()[index].viewport;
-                    let x = viewport.physical_x;
-                    let y = viewport.physical_y;
-                    [
-                        x,
-                        y,
-                        x.saturating_add(viewport.physical_width)
-                            .min(context.target.extent.width),
-                        y.saturating_add(viewport.physical_height)
-                            .min(context.target.extent.height),
-                    ]
+                    viewport_bounds(context.frame.views()[index].viewport, context.target.extent)
                 }));
             Some(OutlineViewports::upload(context, &self.viewports)?)
         } else {
@@ -596,6 +586,18 @@ impl PostProcessPass for SelectionOutline {
         self.effect = EffectState::default();
         self.mask = None;
     }
+}
+
+fn viewport_bounds(viewport: ViewportRect, extent: Extent2d) -> [u32; 4] {
+    let x = viewport.physical_x;
+    let y = viewport.physical_y;
+    [
+        x,
+        y,
+        x.saturating_add(viewport.physical_width).min(extent.width),
+        y.saturating_add(viewport.physical_height)
+            .min(extent.height),
+    ]
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -693,6 +695,10 @@ impl Effect<'_> {
         matches!(self, Self::ColorGrading { .. })
     }
 
+    fn uses_viewport(&self) -> bool {
+        !matches!(self, Self::ColorGrading { .. })
+    }
+
     fn parameters(&self) -> Option<&[f32; 4]> {
         match self {
             Self::Vignette(parameters)
@@ -745,6 +751,7 @@ impl EffectState {
         self.frame = self.frame.saturating_add(1);
         if let Some(native) = &mut self.native {
             native.bindings.prune(self.frame);
+            native.viewport_uniforms.prune(self.frame);
         }
     }
 
@@ -773,14 +780,40 @@ impl EffectState {
                 .get_or_insert_with(|| EffectUniform::new(context));
             uniform.upload(context, *data);
         }
+        let viewport_uniform = if effect.uses_viewport() {
+            let extent = context.target.extent;
+            let bounds = context
+                .active_viewport()
+                .map_or([0, 0, extent.width, extent.height], |viewport| {
+                    viewport_bounds(viewport, extent)
+                });
+            Some(
+                native
+                    .viewport_uniforms
+                    .get_or_create(&bounds, self.frame, || {
+                        // Different viewports in one submission need their own immutable bounds.
+                        let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("nara_post_effect_viewport"),
+                            size: 16,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        context.write_buffer(&buffer, 0, bytemuck::bytes_of(&bounds));
+                        buffer
+                    }),
+            )
+        } else {
+            None
+        };
         let extra = effect.extra();
         let key = EffectBinding {
             source: source.clone(),
             extra: extra.map(|(_, view)| view.clone()),
             viewports: effect.viewports().cloned(),
+            viewport_uniform: viewport_uniform.cloned(),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
-            let mut entries = Vec::with_capacity(4);
+            let mut entries = Vec::with_capacity(5);
             entries.push(wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(source),
@@ -813,6 +846,12 @@ impl EffectState {
                     }),
                 });
             }
+            if let Some(viewport) = viewport_uniform {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: viewport.as_entire_binding(),
+                });
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(effect.entry().0),
                 layout: &native.layout,
@@ -834,6 +873,7 @@ struct EffectBinding {
     source: wgpu::TextureView,
     extra: Option<wgpu::TextureView>,
     viewports: Option<OutlineViewports>,
+    viewport_uniform: Option<wgpu::Buffer>,
 }
 
 struct EffectUniform {
@@ -867,6 +907,7 @@ struct EffectGpu {
     layout: wgpu::BindGroupLayout,
     sampler: Option<wgpu::Sampler>,
     uniform: Option<EffectUniform>,
+    viewport_uniforms: BindingCache<[u32; 4], wgpu::Buffer>,
     pipeline: FullscreenPipeline,
     bindings: BindingCache<EffectBinding, wgpu::BindGroup>,
 }
@@ -911,6 +952,18 @@ impl EffectGpu {
                 count: None,
             });
         }
+        if effect.uses_viewport() {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            });
+        }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
             entries: &entries,
@@ -929,6 +982,7 @@ impl EffectGpu {
             layout,
             sampler,
             uniform: None,
+            viewport_uniforms: BindingCache(HashMap::new()),
             pipeline: FullscreenPipeline::new(
                 device,
                 &shader,

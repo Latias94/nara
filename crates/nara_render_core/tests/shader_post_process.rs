@@ -236,7 +236,7 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a native WGPU adapter"]
+#[ignore = "requires a native Vulkan WGPU adapter"]
 fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_is_ready() {
     use std::time::{Duration, Instant};
 
@@ -253,16 +253,25 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
             write_rgba8_png,
         },
         graph::PassId,
+        material::MaterialParameters,
         runtime_integration::build_window_overlay_frame_packet,
     };
     use nara_window::{WindowId, WindowResolution};
+
+    #[derive(MaterialParameters)]
+    struct Gain {
+        #[material(id = "gain")]
+        gain: f32,
+    }
 
     const PASS: PassId = PassId("test.post_process_asset_replacement");
     let reference =
         AssetProductRef::primary("0193a100-1111-7000-8000-000000000063".parse().unwrap());
     let source = |body: &str| {
         let wgsl = format!(
-            "{BINDINGS}\n@fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{ {body} }}"
+            "{BINDINGS}\nstruct Gain {{ gain: f32 }};\n\
+             @group(0) @binding(2) var<uniform> params: Gain;\n\
+             @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{ {body} }}"
         );
         RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
             .with_product_overrides(
@@ -277,7 +286,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
     let mut app = App::new();
     app.add_plugins((AssetPlugin, RenderPlugin::default()))
         .unwrap();
-    app.set_asset_source(source("return vec4f(1.0, 0.0, 0.0, 1.0);"))
+    app.set_asset_source(source("return vec4f(params.gain, 0.0, 0.0, 1.0);"))
         .unwrap();
     let handle =
         load_asset_product_sync::<PostProcessShaderAsset>(app.world_mut().unwrap(), reference)
@@ -298,19 +307,20 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
     .unwrap()
     .with_image_target(image)
     .unwrap();
-    let mut renderer = Renderer::new(
-        GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap(),
-    );
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
         .register_post_process(
             PASS,
             PostProcessStage::AfterToneMapping,
-            CustomPostProcess::new(handle).with_target_filter(|_| true),
+            CustomPostProcess::new(handle)
+                .with_target_filter(|_| true)
+                .with_parameters(&Gain { gain: 1.0 })
+                .unwrap(),
         )
         .unwrap();
     let draw = |renderer: &mut Renderer, runtime: &RuntimeInstance| {
@@ -337,7 +347,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
     assert_eq!(red[..4], [255, 0, 0, 255]);
     // The green PSO is in flight when the author makes an invalid edit.
     assert_eq!(
-        reload(&mut runtime, "return vec4f(0.0, 1.0, 0.0, 1.0);").unwrap(),
+        reload(&mut runtime, "return vec4f(0.0, params.gain, 0.0, 1.0);").unwrap(),
         handle
     );
     assert_eq!(draw(&mut renderer, &runtime), red);
@@ -395,18 +405,29 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
         }
     }
 
+    let effect = renderer
+        .passes_mut()
+        .post_process_mut::<CustomPostProcess>(PASS)
+        .unwrap();
+    assert!(effect.shader_asset_failure(runtime.world()).is_some());
+    effect.set_parameters(&Gain { gain: 0.25 }).unwrap();
+    let dim_red = draw(&mut renderer, &runtime);
+    assert!(dim_red[0].abs_diff(137) <= 1, "{:?}", &dim_red[..4]);
+    assert_eq!(dim_red[1..4], [0, 0, 255]);
+    assert_eq!(draw(&mut renderer, &runtime), dim_red);
+
     assert_eq!(
-        reload(&mut runtime, "return vec4f(0.0, 0.0, 1.0, 1.0);").unwrap(),
+        reload(&mut runtime, "return vec4f(0.0, 0.0, params.gain, 1.0);").unwrap(),
         handle
     );
-    assert_eq!(draw(&mut renderer, &runtime), red);
+    assert_eq!(draw(&mut renderer, &runtime), dim_red);
     let deadline = Instant::now() + Duration::from_secs(10);
     let blue = loop {
         let pixels = draw(&mut renderer, &runtime);
-        if pixels[..4] == [0, 0, 255, 255] {
+        if pixels[..2] == [0, 0] && pixels[2].abs_diff(137) <= 1 && pixels[3] == 255 {
             break pixels;
         }
-        assert_eq!(pixels, red);
+        assert_eq!(pixels, dim_red);
         assert!(
             Instant::now() < deadline,
             "the replacement PSO did not settle"
@@ -425,6 +446,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
         let directory = std::path::PathBuf::from(directory);
         for (name, pixels) in [
             ("post-reload-last-good.png", red),
+            ("post-reload-last-good-updated-gain.png", dim_red),
             ("post-reload-fixed.png", blue),
         ] {
             write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();

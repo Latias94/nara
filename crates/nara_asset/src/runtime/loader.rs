@@ -1,20 +1,30 @@
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use std::collections::BTreeMap;
+#[cfg(all(
+    feature = "tasks",
+    feature = "authoring",
+    feature = "hot-reload",
+    any(unix, windows),
+    not(target_arch = "wasm32")
+))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{error::Error, fmt, sync::Arc};
 
 use nara_core::AssetId;
 use nara_ecs::World;
 
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use crate::AssetStates;
 use crate::{
     AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetProductRef,
     AssetServer, Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload,
     RuntimeAssetSource, dependency::normalize_edges,
 };
-#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-use crate::{AssetStates, LoadState};
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-use super::project_reload::{ProjectImportObservations, ReloadInput, StagedProjectReload};
+use super::project_reload::{
+    ProjectImportObservations, ProjectReloadCandidate, ReloadInput, StagedProjectReload,
+};
 use super::{
     AssetLoadContext, AssetLoadError, AssetLoader, DecodedAsset, MAX_DEPENDENCY_DECODE_DEPTH,
     PreparedAsset, Request, catch_asset_load,
@@ -74,6 +84,13 @@ impl AssetLoadContext<'_> {
     #[cfg(feature = "authoring")]
     #[must_use]
     pub fn meta_for(&self, id: AssetId) -> Option<crate::AssetMeta> {
+        #[cfg(all(
+            feature = "tasks",
+            feature = "hot-reload",
+            any(unix, windows),
+            not(target_arch = "wasm32")
+        ))]
+        self.observe_project_catalogue();
         self.source.backend().meta(id)
     }
 
@@ -91,6 +108,16 @@ impl AssetLoadContext<'_> {
         reference: AssetProductRef,
         expected: NpakEntryKind,
     ) -> Result<(), AssetError> {
+        #[cfg(all(
+            feature = "tasks",
+            feature = "authoring",
+            feature = "hot-reload",
+            any(unix, windows),
+            not(target_arch = "wasm32")
+        ))]
+        if !self.source.has_product_override(reference) {
+            self.observe_project_catalogue();
+        }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if !self.source.has_product_override(reference)
             && let Some(import) = self
@@ -209,6 +236,8 @@ impl AssetLoadContext<'_> {
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if !self.source.has_product_override(reference) {
+            #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+            self.observe_project_catalogue();
             let id = reference.source_id();
             if let Some(import) = self.project_imports.get(&id)
                 && import.bundle.get(reference).is_some()
@@ -261,6 +290,19 @@ impl AssetLoadContext<'_> {
         }
     }
 
+    #[cfg(all(
+        feature = "tasks",
+        feature = "authoring",
+        feature = "hot-reload",
+        any(unix, windows),
+        not(target_arch = "wasm32")
+    ))]
+    fn observe_project_catalogue(&self) {
+        if self.source.project_import_watch_root().is_some() {
+            self.used_project_catalogue.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn observe_raw_product(&mut self, reference: AssetProductRef, payload: &RuntimeAssetPayload) {
         if payload.mode == RuntimeAssetMode::Source
@@ -296,6 +338,7 @@ pub fn prepare_asset_product<L: AssetLoader>(
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         None,
     )
+    .result
 }
 
 fn prepare_asset_product_inner<L: AssetLoader>(
@@ -305,8 +348,17 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))] reload: Option<
         ReloadInput<'_>,
     >,
-) -> Result<PreparedAsset<L::Asset>, AssetLoadError> {
-    catch_asset_load(reference, || {
+) -> LoadOutcome<PreparedAsset<L::Asset>> {
+    #[cfg(all(
+        feature = "tasks",
+        feature = "authoring",
+        feature = "hot-reload",
+        any(unix, windows),
+        not(target_arch = "wasm32")
+    ))]
+    // Remember catalogue access even when a dependency read fails or a loader unwinds.
+    let used_project_catalogue = AtomicBool::new(false);
+    let result = catch_asset_load(reference, || {
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         let (staged_imports, raw) =
             reload.map_or((None, None), |input| (Some(input.imports), input.raw));
@@ -323,6 +375,14 @@ fn prepare_asset_product_inner<L: AssetLoader>(
             project_imports: BTreeMap::new(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             raw_products: BTreeMap::new(),
+            #[cfg(all(
+                feature = "tasks",
+                feature = "authoring",
+                feature = "hot-reload",
+                any(unix, windows),
+                not(target_arch = "wasm32")
+            ))]
+            used_project_catalogue: &used_project_catalogue,
         };
         let kind = loader.cooked_kind();
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -364,7 +424,18 @@ fn prepare_asset_product_inner<L: AssetLoader>(
                     .collect(),
             },
         })
-    })
+    });
+    LoadOutcome {
+        result,
+        #[cfg(all(
+            feature = "tasks",
+            feature = "authoring",
+            feature = "hot-reload",
+            any(unix, windows),
+            not(target_arch = "wasm32")
+        ))]
+        used_project_catalogue: used_project_catalogue.into_inner(),
+    }
 }
 
 #[derive(Clone)]
@@ -384,6 +455,34 @@ impl PartialEq for RegisteredLoader {
 
 impl Eq for RegisteredLoader {}
 
+pub(super) struct LoadOutcome<T> {
+    pub(super) result: Result<T, AssetLoadError>,
+    #[cfg(all(
+        feature = "tasks",
+        feature = "authoring",
+        feature = "hot-reload",
+        any(unix, windows),
+        not(target_arch = "wasm32")
+    ))]
+    pub(super) used_project_catalogue: bool,
+}
+
+impl<T> LoadOutcome<T> {
+    fn map<U>(self, map: impl FnOnce(T) -> U) -> LoadOutcome<U> {
+        LoadOutcome {
+            result: self.result.map(map),
+            #[cfg(all(
+                feature = "tasks",
+                feature = "authoring",
+                feature = "hot-reload",
+                any(unix, windows),
+                not(target_arch = "wasm32")
+            ))]
+            used_project_catalogue: self.used_project_catalogue,
+        }
+    }
+}
+
 pub(super) trait ErasedLoader: Send + Sync {
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
     fn request(
@@ -391,21 +490,16 @@ pub(super) trait ErasedLoader: Send + Sync {
         server: &mut AssetServer,
         reference: AssetProductRef,
     ) -> Result<AssetHandleId, AssetError>;
-    fn read(
-        &self,
-        request: Request,
-        source: &RuntimeAssetSource,
-    ) -> Result<DecodedAsset, AssetLoadError>;
+    fn read(&self, request: Request, source: &RuntimeAssetSource) -> LoadOutcome<DecodedAsset>;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn stage_project_reload(
-        &self,
-        world: &World,
+    fn prepare_project_reload(
+        self: Arc<Self>,
         reference: AssetProductRef,
         handle: AssetHandleId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
-        previous_inputs: &ProjectImportObservations,
-    ) -> Result<StagedProjectReload, AssetLoadError>;
+        may_retain: bool,
+    ) -> Result<ProjectReloadCandidate, AssetLoadError>;
     fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool;
     fn slot_revision(
         &self,
@@ -436,54 +530,54 @@ impl<L: AssetLoader> ErasedLoader for L {
         server.load_product::<L::Asset>(reference).map(Handle::id)
     }
 
-    fn read(
-        &self,
-        request: Request,
-        source: &RuntimeAssetSource,
-    ) -> Result<DecodedAsset, AssetLoadError> {
-        let prepared = prepare_asset_product(source, request.reference, self)?;
-        Ok(prepared.into_publication(request.handle))
+    fn read(&self, request: Request, source: &RuntimeAssetSource) -> LoadOutcome<DecodedAsset> {
+        prepare_asset_product_inner(
+            source,
+            request.reference,
+            self,
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            None,
+        )
+        .map(|prepared| prepared.into_publication(request.handle))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn stage_project_reload(
-        &self,
-        world: &World,
+    fn prepare_project_reload(
+        self: Arc<Self>,
         reference: AssetProductRef,
         handle: AssetHandleId,
         source: &RuntimeAssetSource,
         input: ReloadInput<'_>,
-        previous_inputs: &ProjectImportObservations,
-    ) -> Result<StagedProjectReload, AssetLoadError> {
-        let prepared = prepare_asset_product_inner(source, reference, self, Some(input))?;
-        let states = world.resource::<AssetStates>();
-        let root = reference.source_id();
-        if let Some(state) = states.state(handle)
-            && state.load_state() == &LoadState::Loaded
-            && world
-                .resource::<AssetServer>()
-                .dependency_graph()
-                .dependencies_of(reference)
-                == prepared.dependency_edges()
-            && previous_inputs.tracks_import(root)
-            && prepared.project_inputs.tracks_import(root)
-            && let Some(previous) = world
-                .resource::<Assets<L::Asset>>()
-                .get(Handle::new(handle))
-            && catch_asset_load(reference, || {
-                Ok(self.equivalent_on_reload(previous, prepared.value()))
-            })?
-        {
-            return Ok(StagedProjectReload::Retain {
-                handle,
-                inputs: prepared.project_inputs,
-                candidate: Box::new(prepared.value),
-            });
-        }
-        Ok(StagedProjectReload::Publish(
-            states.next_version(handle)?,
-            prepared.into_publication(handle),
-        ))
+        may_retain: bool,
+    ) -> Result<ProjectReloadCandidate, AssetLoadError> {
+        let prepared =
+            prepare_asset_product_inner(source, reference, self.as_ref(), Some(input)).result?;
+        let may_retain = may_retain && prepared.project_inputs.tracks_import(reference.source_id());
+        Ok(Box::new(move |world| {
+            if may_retain
+                && world
+                    .resource::<AssetServer>()
+                    .dependency_graph()
+                    .dependencies_of(reference)
+                    == prepared.dependency_edges()
+                && let Some(previous) = world
+                    .resource::<Assets<L::Asset>>()
+                    .get(Handle::new(handle))
+                && catch_asset_load(reference, || {
+                    Ok(self.equivalent_on_reload(previous, prepared.value()))
+                })?
+            {
+                return Ok(StagedProjectReload::Retain {
+                    handle,
+                    inputs: prepared.project_inputs,
+                    candidate: Box::new(prepared.value),
+                });
+            }
+            Ok(StagedProjectReload::Publish(
+                world.resource::<AssetStates>().next_version(handle)?,
+                prepared.into_publication(handle),
+            ))
+        }))
     }
 
     fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool {

@@ -52,9 +52,9 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
         draw.custom, view.wind_motion.z, view.wind_params, view.wind_motion,
         view.wind_uv_origin.xy + camera_relative.xz / max(view.wind_motion.y, 0.001),
     ));
-    let displaced_relative = relative + displaced.displacement;
+    let displaced_relative = relative + displaced.world_offset;
     return Varyings(
-        projection * vec4f(displaced_relative, 1.0), world + displaced.displacement, displaced.world_normal,
+        projection * vec4f(displaced_relative, 1.0), world + displaced.world_offset, displaced.world_normal,
         displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative,
     );
 }

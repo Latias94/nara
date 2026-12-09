@@ -26,6 +26,7 @@ pub struct BaoziImportSettings {
     /// (the minimum passing RGBA8 code, 0 through 255). glTF identities prefer
     /// `name:<unique image name>`, then `uri:<unique URI>`, then `gltf:<source ordinal>`.
     /// OBJ uses `obj:<resolved image path>`. Every use of that profile and identity is remapped.
+    /// A masked profile without its own override uses the matching `srgb` override if present.
     /// The imported sampler and UV options are preserved. Use a target with the slot's color space.
     #[serde(deserialize_with = "texture_overrides")]
     pub texture_overrides: BTreeMap<String, AssetProductRef>,

@@ -79,6 +79,7 @@ pub(super) struct ViewData {
     pub(super) wind_motion: [f32; 4],
     pub(super) cloud_shadow_bounds: [f32; 4],
     pub(super) wind_uv_origin: [f32; 4],
+    pub(super) cloud_shadow_direction: [f32; 4],
 }
 
 impl ViewData {
@@ -359,9 +360,6 @@ impl Scene {
         self.environments.take();
         self.probes.clear();
         self.irradiance_probes.clear();
-        if self.instances.draws.is_empty() {
-            return;
-        }
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = self.view_order.get(index)?;
             let view = draws.view(id).ok()?;

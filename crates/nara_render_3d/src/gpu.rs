@@ -497,7 +497,6 @@ impl Gpu3dPass {
             .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
             .map_or(0.0, |time| time.elapsed_seconds() as f32);
         self.capture_draws(world, frame, outlines);
-        self.scene.capture_probes(world, &self.draws);
         if let Some(gpu) = &mut self.gpu {
             gpu.probe_buffer.clear_target();
         }
@@ -515,42 +514,8 @@ impl Gpu3dPass {
             );
             self.gpu_particles_installed = true;
         }
-        for feature in self
-            .after_opaque
-            .iter_mut()
-            .chain(&mut self.before_transparent)
-            .chain(&mut self.after_transparent)
-        {
-            feature.extract(world, frame);
-        }
-        self.draws.capture_feature_casters(
-            frame.views(),
-            self.after_opaque
-                .iter()
-                .chain(&self.before_transparent)
-                .chain(&self.after_transparent),
-        );
-        let resolution = self
-            .scene
-            .shadow_config
-            .cascade_resolution
-            .min(self.shadow_texture_limit.unwrap_or(u32::MAX));
-        self.active_features_for_target = frame.views().iter().any(|view| {
-            let Ok(batches) = self.draws.view(view.id) else {
-                return false;
-            };
-            let has_csm = batches
-                .cascades_for(
-                    &self.scene,
-                    resolution,
-                    self.publish_csm || self.feature_csm_requested(view),
-                )
-                .is_some();
-            self.feature_stages()
-                .into_iter()
-                .flatten()
-                .any(|feature| schedule::feature_active(feature.as_ref(), view, has_csm))
-        });
+        self.active_features_for_target = self.capture_features(world, frame, self.publish_csm);
+        self.scene.capture_probes(world, &self.draws);
         let decal_frusta = frame.views().iter().filter_map(|view| {
             let batches = self.draws.view(view.id).ok()?;
             let after_opaque = self
@@ -563,6 +528,37 @@ impl Gpu3dPass {
             Some((batches.layers, batches.frustum))
         });
         self.decal_scene.capture(world, decal_frusta);
+    }
+
+    fn capture_features(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        publish_csm: bool,
+    ) -> bool {
+        for feature in self
+            .after_opaque
+            .iter_mut()
+            .chain(&mut self.before_transparent)
+            .chain(&mut self.after_transparent)
+        {
+            feature.extract(world, frame);
+        }
+        let resolution = self
+            .scene
+            .shadow_config
+            .cascade_resolution
+            .min(self.shadow_texture_limit.unwrap_or(u32::MAX));
+        self.draws.capture_features(
+            &self.scene,
+            frame.views(),
+            [
+                &self.after_opaque,
+                &self.before_transparent,
+                &self.after_transparent,
+            ],
+            (resolution, publish_csm),
+        )
     }
 }
 
@@ -729,6 +725,15 @@ impl RenderViewPass for Gpu3dPass {
             self.target_captures.stamp = Some(stamp);
         }
         self.capture_draws(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
+        if self
+            .before_transparent
+            .iter()
+            .chain(&self.after_transparent)
+            .any(|feature| feature.needs_scene_lighting())
+        {
+            // Lighting-only views can also sample masked casters' frame images via shadows.
+            self.capture_features(world, frame, has_consumer(Render3dShared::CSM_LABEL));
+        }
         frame_images::declare(&self.scene, &self.draws, device, read)
     }
 
@@ -1005,7 +1010,9 @@ impl RenderViewPass for Gpu3dPass {
             _ => 0,
         };
         let cloud_shadow =
-            schedule::cloud_projection(self.feature_stages(), view, active_cascades.is_some());
+            schedule::cloud_projection(self.feature_stages(), view, active_cascades.is_some()).map(
+                |projection| projection.with_default_direction(feature_lighting.sun_direction),
+            );
         let shared_textures = shared_plan.textures(pass, scratch_count)?;
         let feature_base = FeatureViewBase {
             wind: (self.wind, self.wind_time, wind_noise),
@@ -1030,6 +1037,7 @@ impl RenderViewPass for Gpu3dPass {
                 context,
                 scratch: None,
                 shared: &shared_textures,
+                scene_lighting_layout: None,
             };
             let stages = [
                 &mut self.after_opaque,
@@ -1041,34 +1049,44 @@ impl RenderViewPass for Gpu3dPass {
             }
             return Ok(());
         }
-        if step == schedule::BEFORE_TRANSPARENT {
-            return raster::record_feature_stage(
-                context,
-                pass,
-                raster::FeatureStageRecord {
-                    label: "nara_3d_before_transparent",
-                    resolves: samples == MsaaSamples::X4 && !transparent && !after_transparent,
-                    needs_scene_color: before.scene_color,
-                    needs_opaque_depth: before.opaque_depth,
-                    needs_shadow_cascades: before.cascades,
-                },
-                feature_base,
+        let late_stage = match step {
+            schedule::BEFORE_TRANSPARENT => Some((
+                "nara_3d_before_transparent",
+                before,
+                !transparent && !after_transparent,
                 &mut self.before_transparent,
-            );
-        }
-        if step == schedule::AFTER_TRANSPARENT {
+            )),
+            schedule::AFTER_TRANSPARENT => Some((
+                "nara_3d_after_transparent",
+                after,
+                true,
+                &mut self.after_transparent,
+            )),
+            _ => None,
+        };
+        if let Some((label, needs, final_color, features)) = late_stage {
+            let scene_lighting = if needs.scene_lighting {
+                let bindings = self.gpu.as_ref().and_then(|gpu| {
+                    let group = gpu.color_bindings.as_ref()?.lean.as_ref()?;
+                    Some((&gpu.pipelines.view_layout, group))
+                });
+                Some(bindings.ok_or(WgpuRenderError::InvalidTarget(
+                    "3D feature stage requires scene lighting bindings",
+                ))?)
+            } else {
+                None
+            };
             return raster::record_feature_stage(
                 context,
                 pass,
                 raster::FeatureStageRecord {
-                    label: "nara_3d_after_transparent",
-                    resolves: samples == MsaaSamples::X4,
-                    needs_scene_color: after.scene_color,
-                    needs_opaque_depth: after.opaque_depth,
-                    needs_shadow_cascades: after.cascades,
+                    label,
+                    resolves: samples == MsaaSamples::X4 && final_color,
+                    needs,
+                    scene_lighting,
                 },
                 feature_base,
-                &mut self.after_transparent,
+                features,
             );
         }
         let decals = schedule::has_decals(self, batches, opaque.active);
@@ -1229,7 +1247,7 @@ impl RenderViewPass for Gpu3dPass {
                             )
                     },
                     |view, has_csm| {
-                        schedule::cloud_bounds(
+                        schedule::cloud_projection(
                             [
                                 &self.after_opaque,
                                 &self.before_transparent,
@@ -1661,6 +1679,7 @@ impl<'a> FeatureViewBase<'a> {
             shadow_cascades: shadow_map
                 .zip(self.active_cascades)
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
+            scene_lighting_group: None,
             lighting: self.lighting,
             wind: self.wind.2.view(self.wind.0, self.wind.1),
             cloud_shadow: self.cloud_shadow,
@@ -1703,9 +1722,13 @@ struct ViewRecord<'a> {
 type FeatureSlice<'a> = &'a mut [Box<dyn RenderFeature3d>];
 
 fn feature_csm_requested(stages: [&[Box<dyn RenderFeature3d>]; 3], view: &ExtractedView) -> bool {
-    stages.into_iter().flatten().any(|feature| {
-        feature.is_active_for_view(view)
-            && (feature.needs_shadow_cascades() || feature.requires_shadow_cascades())
+    stages.into_iter().enumerate().any(|(stage, features)| {
+        features.iter().any(|feature| {
+            feature.is_active_for_view(view)
+                && (feature.needs_shadow_cascades()
+                    || feature.requires_shadow_cascades()
+                    || (stage != 0 && feature.needs_scene_lighting()))
+        })
     })
 }
 

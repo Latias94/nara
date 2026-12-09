@@ -91,6 +91,45 @@ fn staging_contention_is_retryable_but_an_oversized_upload_is_not() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn rgba8_images_and_arrays_fit_a_segmented_staging_budget_in_row_stripes() {
+    const BUDGET: usize = 128 * 1024;
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
+    let backend = staging_backend(BUDGET);
+    let source = RuntimeAssetSource::new(backend.clone());
+    let mut cache = GpuImageCache::new(&gpu, "RGBA8 staging test", 2);
+    cache.set_asset_source(Some(&source));
+    let mut work = WgpuNativeWorkStats::default();
+    let layers: Arc<[ImageAsset]> = Arc::from(std::array::from_fn::<_, 4, _>(|index| {
+        ImageAsset::new(
+            ImageExtent::new(256, 256),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![64 * index as u8; 2 * BUDGET],
+        )
+        .unwrap()
+    }));
+
+    cache.view(&gpu, &mut work, &layers[0], 1).unwrap();
+    assert_eq!(work.issued_texture_write_calls, 2);
+    let array = cache.array_view(&gpu, &mut work, &layers, 1).unwrap();
+    assert_eq!(array.texture().depth_or_array_layers(), 4);
+    assert_eq!(work.issued_texture_write_calls, 10);
+    assert_eq!(backend.budget_used(SegmentMemory::GpuStaging), 0);
+
+    gpu.queue().submit([]);
+    gpu.device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert!(pollster::block_on(scope.pop()).is_none());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());

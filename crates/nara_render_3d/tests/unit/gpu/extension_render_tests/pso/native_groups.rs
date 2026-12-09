@@ -1,0 +1,239 @@
+use std::{
+    sync::mpsc::{Sender, channel},
+    task::{Wake, Waker},
+    time::{Duration, Instant},
+};
+
+use nara_asset::{AssetProductRef, model::MeshTopology};
+use nara_render_core::{
+    gpu::GpuContext,
+    material::{
+        Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+        compile_material_3d,
+    },
+};
+
+use super::*;
+use crate::{MsaaSamples, PsoPrewarmTarget, gpu::material::Alpha};
+
+fn request_gpu() -> GpuContext {
+    GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap()
+}
+
+fn compiled_shader() -> Arc<CompiledMaterial3d> {
+    Arc::new(
+        compile_material_3d(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 1.0, 0.0); }",
+            None,
+            Material3dOptions { tier: MaterialLayoutTier::UnlitCustom, ..Default::default() },
+        ).unwrap(),
+    )
+}
+
+fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
+    PassPipeline::Mesh(
+        MeshPipeline {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            alpha: Alpha::Opaque,
+            dithered: false,
+            double_sided: false,
+            reflected,
+            indirect: false,
+        },
+        format,
+        MsaaSamples::Off,
+        DrawLayer::Opaque,
+    )
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
+    let gpu = request_gpu();
+    let compiled = compiled_shader();
+    let shader = Material3dShaderAsset::from_compiled(compiled.as_ref().clone());
+    let material = MaterialPipelineKey::custom(&compiled);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let first = mesh_variant(format, false);
+    let reflected = mesh_variant(format, true);
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    assert!(matches!(
+        pipelines.ensure_group(
+            material.clone(),
+            GroupShader::NativeReplacement(&compiled),
+            HashSet::from([first]),
+            None,
+            (0, false),
+        ),
+        Poll::Pending
+    ));
+
+    let observed_shader = GroupShader::Custom(&compiled);
+    assert!(matches!(
+        pipelines.ensure_group(
+            material.clone(),
+            observed_shader,
+            HashSet::from([first, reflected]),
+            None,
+            (0, false),
+        ),
+        Poll::Pending
+    ));
+    assert_eq!(
+        pipelines.groups.len(),
+        1,
+        "overlapping passes share the first job"
+    );
+    assert!(matches!(
+        pipelines.ensure_group(
+            material.clone(),
+            observed_shader,
+            HashSet::from([reflected]),
+            None,
+            (0, false),
+        ),
+        Poll::Pending
+    ));
+
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        tier: compiled.options().tier,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: Some(AssetProductRef::primary(
+            "77777777-0000-4000-a000-000000000002".parse().unwrap(),
+        )),
+        shader_digest: Some(compiled.digest()),
+        passes: PsoPassMask::MESH,
+    }])
+    .unwrap();
+    let target = PsoPrewarmTarget {
+        color_formats: vec![format],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), 0, false);
+    assert_eq!((report.compiled, report.skipped, report.failed), (4, 4, 0));
+
+    pipelines.clear_material_groups();
+    let first_passes = HashSet::from([first]);
+    let draw_key = GroupKey {
+        material: material.clone(),
+        passes: PassSet(first_passes.clone()),
+    };
+    assert!(matches!(
+        pipelines.ensure_group(material, observed_shader, first_passes, None, (0, false)),
+        Poll::Pending
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_draw_unpinned = false;
+    for frame in 1.. {
+        pipelines.poll_groups(frame);
+        if let Some(group) = pipelines.groups.get(&draw_key)
+            && matches!(group.validation, ValidationState::Ready(Ok(_)))
+        {
+            assert!(!group.prewarm);
+            saw_draw_unpinned = true;
+        }
+        if pipelines
+            .groups
+            .values()
+            .all(|group| !group.validation.is_pending())
+        {
+            assert!(saw_draw_unpinned);
+            assert!(pipelines.groups.keys().all(|key| *key == draw_key));
+            let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), frame, false);
+            assert_eq!(
+                (
+                    report.compiled,
+                    report.cache_hits,
+                    report.skipped,
+                    report.failed
+                ),
+                (0, 8, 0, 0)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native prewarming did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+struct CompileFinished(Sender<()>);
+
+impl Wake for CompileFinished {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn failed_native_prewarm_yields_one_frame_and_expires_after_reporting() {
+    let gpu = request_gpu();
+    let compiled = compiled_shader();
+    let material = MaterialPipelineKey::custom(&compiled);
+    let pass = mesh_variant(wgpu::TextureFormat::Depth32Float, false);
+    let group_key = GroupKey {
+        material: material.clone(),
+        passes: PassSet(HashSet::from([pass])),
+    };
+    let (finished, completion) = channel();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    pipelines.redraw_waker = Some(Waker::from(Arc::new(CompileFinished(finished))));
+    assert!(matches!(
+        pipelines.ensure_group(
+            material.clone(),
+            GroupShader::NativeReplacement(&compiled),
+            HashSet::from([pass]),
+            None,
+            (0, true),
+        ),
+        Poll::Pending
+    ));
+    completion
+        .recv_timeout(Duration::from_secs(10))
+        .expect("native pipeline compilation finished");
+    for _ in 0..2 {
+        pipelines.poll_groups(0);
+        let group = &pipelines.groups[&group_key];
+        assert!(matches!(
+            group.validation,
+            ValidationState::Compiling { last_poll: 0, .. }
+        ));
+        assert!(group.prewarm);
+    }
+
+    pipelines.poll_groups(1);
+    let group = &pipelines.groups[&group_key];
+    assert!(matches!(
+        group.validation,
+        ValidationState::Ready(Err(WgpuRenderError::Validation(_)))
+    ));
+    assert!(!group.prewarm);
+    assert!(
+        pipelines
+            .cache(pass)
+            .resident(&PipelineKey(pass, material.clone()), 1)
+            .is_none()
+    );
+    for frame in [1, 4] {
+        pipelines.poll_groups(frame);
+        let mut remaining = HashSet::from([pass]);
+        assert_eq!(
+            pipelines.tracked_prewarm_passes(&material, &mut remaining, frame),
+            (1, 0)
+        );
+        assert!(remaining.is_empty());
+        assert!(!pipelines.groups[&group_key].prewarm);
+    }
+    pipelines.poll_groups(8);
+    assert!(!pipelines.groups.contains_key(&group_key));
+}

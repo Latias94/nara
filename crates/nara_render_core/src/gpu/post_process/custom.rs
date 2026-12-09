@@ -91,6 +91,7 @@ impl CustomPostProcess {
 
     /// Updates parameters for all destinations. Identical bytes incur no GPU write.
     /// Replacing values of the same size preserves the uniform buffer and pipelines.
+    /// Values compatible with the active shader also apply during a pending or failed reload.
     pub fn set_parameters<P: MaterialParameters>(
         &mut self,
         parameters: &P,
@@ -222,13 +223,10 @@ impl CustomPostProcess {
         state.revision = Some(revision);
         // Planning precedes begin_frame. Touch pipelines in the frame that will use them.
         let frame = self.frame.saturating_add(1);
-        if self.shader_asset_failure(world).is_some()
-            && let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active)
-        {
-            gpu.validation = None;
-            gpu.reuse_pipeline(active, frame)?;
-            state.pending = None;
+        if self.shader_asset_failure(world).is_some() && state.active.is_some() {
+            state.clear_candidate();
             state.rejected = None;
+            state.reuse_active(self.parameters.as_ref(), frame)?;
             return Ok(Some(Vec::new()));
         }
         let key = pipeline_key(shader);
@@ -277,8 +275,8 @@ impl CustomPostProcess {
                 }
             }
         };
-        if !admitted && let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active) {
-            gpu.reuse_pipeline(active, frame)?;
+        if !admitted {
+            state.reuse_active(self.parameters.as_ref(), frame)?;
         }
         Ok(state.active.is_some().then(Vec::new))
     }
@@ -363,6 +361,7 @@ struct Parameters {
 struct ActiveEffect {
     key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
+    parameter_layout: Option<MaterialParameterLayout>,
     bytes: Option<Arc<[u8]>>,
 }
 
@@ -396,6 +395,22 @@ impl CustomState {
         }
     }
 
+    fn reuse_active(
+        &mut self,
+        parameters: Option<&Parameters>,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        if let (Some(gpu), Some(active)) = (&mut self.gpu, &mut self.active) {
+            gpu.reuse_pipeline(active, frame)?;
+            if let (Some(expected), Some(parameters)) = (&active.parameter_layout, parameters)
+                && layouts_match(expected, &parameters.layout)
+            {
+                active.bytes = Some(Arc::clone(&parameters.bytes));
+            }
+        }
+        Ok(())
+    }
+
     fn admit(
         &mut self,
         device: &wgpu::Device,
@@ -407,17 +422,16 @@ impl CustomState {
     ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
         let key = pipeline_key(shader);
+        if self.active.as_ref().is_some_and(|active| active.key == key) {
+            self.clear_candidate();
+            self.reuse_active(parameters, frame)?;
+            return Ok(true);
+        }
         let destination = (target, callbacks, self.active.is_some());
         let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
         {
             self.pending = None;
-            if let Some(active) = self.active.as_ref().filter(|active| active.key == key) {
-                // The authored shader returned to the active version.
-                gpu.validation = None;
-                Some(gpu.reuse_pipeline(active, frame)?)
-            } else {
-                gpu.plan_pipeline(device, shader, frame, destination)?
-            }
+            gpu.plan_pipeline(device, shader, frame, destination)?
         } else {
             if let Some(gpu) = &mut self.gpu {
                 gpu.validation = None;
@@ -445,6 +459,7 @@ impl CustomState {
         self.active = Some(ActiveEffect {
             key,
             pipeline,
+            parameter_layout: shader.parameter_layout().cloned(),
             bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
         });
         Ok(true)
@@ -514,15 +529,11 @@ impl CustomGpu {
         }
     }
 
-    fn reuse_pipeline(
-        &mut self,
-        active: &ActiveEffect,
-        frame: u64,
-    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+    fn reuse_pipeline(&mut self, active: &ActiveEffect, frame: u64) -> Result<(), WgpuRenderError> {
         // The active effect still owns its pipeline after the cache prunes an idle entry.
         self.pipelines
             .get_or_try_create(active.key, frame, |_| Ok((active.pipeline.clone(), ())))
-            .map(|(pipeline, ())| pipeline)
+            .map(|_| ())
     }
 
     #[cfg(not(target_family = "wasm"))]

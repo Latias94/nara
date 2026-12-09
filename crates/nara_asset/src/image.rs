@@ -527,11 +527,21 @@ impl ImageAsset {
 
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     pub fn generate_mips(self, filter: ImageMipFilter) -> Result<Self, ImageAssetCreateError> {
-        if let ImageMipFilter::AlphaCoverage { cutoff } = filter {
-            return self.generate_alpha_coverage_mips(cutoff);
+        match filter {
+            ImageMipFilter::Color => self.generate_rgba8_mips(mipmap::Rgba8Filter::Color),
+            ImageMipFilter::Normal => self.generate_rgba8_mips(mipmap::Rgba8Filter::Normal),
+            ImageMipFilter::AlphaCoverage { cutoff } => self.generate_alpha_coverage_mips(cutoff),
         }
+    }
+
+    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    fn generate_rgba8_mips(
+        self,
+        filter: mipmap::Rgba8Filter,
+    ) -> Result<Self, ImageAssetCreateError> {
         if self.format != ImageFormat::Rgba8
-            || (filter == ImageMipFilter::Normal && self.color_space != ImageColorSpace::Linear)
+            || (filter == mipmap::Rgba8Filter::Normal
+                && self.color_space != ImageColorSpace::Linear)
         {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
@@ -550,12 +560,8 @@ impl ImageAsset {
         let mut previous = 0;
         for level in 0..count - 1 {
             let extent = self.extent.mip_extent(level).expect("validated mip count");
-            let mip = mipmap::downsample_rgba8(
-                extent,
-                &bytes[previous..],
-                self.color_space,
-                filter == ImageMipFilter::Normal,
-            );
+            let mip =
+                mipmap::downsample_rgba8(extent, &bytes[previous..], self.color_space, filter);
             previous = bytes.len();
             bytes.extend_from_slice(&mip);
         }

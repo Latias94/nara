@@ -183,12 +183,14 @@ fn bloom_scene(pixel: vec2i) -> vec4f {
     let glow = clamp(bloom_at(pixel), vec3f(0.0), vec3f(HALF_FLOAT_MAX));
     // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
     let rgb = scene.rgb + glow * (settings.bloom_intensity * scene.a);
-    return raster_precision(vec4f(rgb, scene.a));
+    return vec4f(rgb, scene.a);
 }
 
 @fragment
 fn fs_bloom_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return bloom_scene(vec2i(position.xy));
+    // AfterBloom effects sample a materialized half-float raster. Fused composites can
+    // keep the sum in f32 through exposure and tone mapping.
+    return raster_precision(bloom_scene(vec2i(position.xy)));
 }
 
 @fragment

@@ -35,6 +35,7 @@ struct ViewData {
     cloud_shadow_bounds: vec4<f32>,
     // Periodic wind UV at the camera origin, wrapped on the CPU in f64.
     wind_uv_origin: vec4f,
+    cloud_shadow_direction: vec4f,
 };
 
 // Match CameraShading3d on the host. Wireframe uses separate raster entry points.

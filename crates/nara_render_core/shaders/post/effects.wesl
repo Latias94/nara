@@ -11,15 +11,21 @@ import package::post::vignette::vignette_multiplier;
 @group(0) @binding(3) var color_lut: texture_3d<f32>;
 @group(0) @binding(4) var selection_mask: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> selection_viewports: array<vec4u>;
+// Raster pixel bounds with an inclusive origin and exclusive end.
+@group(0) @binding(6) var<uniform> effect_viewport: vec4u;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
+fn inclusive_texel_bounds(viewport: vec4u) -> vec4i {
+    return vec4i(vec2i(viewport.xy), vec2i(viewport.zw) - vec2i(1));
+}
+
 @fragment
 fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return fxaa(source, position.xy);
+    return fxaa(source, position.xy, inclusive_texel_bounds(effect_viewport));
 }
 
 @fragment
@@ -42,8 +48,8 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
 @fragment
 fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let color = sanitize_post_color(textureLoad(source, vec2i(position.xy), 0), -POST_HALF_FLOAT_MAX);
-    let extent = vec2f(textureDimensions(source));
-    let uv = position.xy / extent;
+    let extent = vec2f(effect_viewport.zw - effect_viewport.xy);
+    let uv = (position.xy - vec2f(effect_viewport.xy)) / extent;
     let aspect = extent / min(extent.x, extent.y);
     let radial_scale = mix(vec2f(1.0), aspect, parameters.z);
     return vec4f(color.rgb * vignette_multiplier(uv, radial_scale, parameters.x, parameters.y), color.a);
@@ -53,8 +59,8 @@ fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
 fn fs_selection_outline(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
     let color = sanitize_post_color(textureLoad(source, pixel, 0), -POST_HALF_FLOAT_MAX);
-    let last = vec2i(textureDimensions(selection_mask)) - vec2i(1);
-    let outline = parameters * sobel_edge(selection_mask, sobel_taps(pixel, vec4i(vec2i(0), last)));
+    let taps = sobel_taps(pixel, inclusive_texel_bounds(effect_viewport));
+    let outline = parameters * sobel_edge(selection_mask, taps);
     return outline + color * (1.0 - outline.a);
 }
 
@@ -71,8 +77,11 @@ fn fs_selection_outline_views(@builtin(position) position: vec4f) -> @location(0
         let owner = count - 1u;
         let viewport = selection_viewports[owner];
         if contains_pixel(viewport, pixel) {
-            let bounds = vec4i(vec2i(viewport.xy), vec2i(viewport.zw) - vec2i(1));
-            var taps = sobel_taps(vec2i(pixel), bounds);
+            let region = vec4u(
+                max(viewport.xy, effect_viewport.xy),
+                min(viewport.zw, effect_viewport.zw),
+            );
+            var taps = sobel_taps(vec2i(pixel), inclusive_texel_bounds(region));
             for (var k = owner + 1u; k < viewport_count; k += 1u) {
                 let front = selection_viewports[k];
                 for (var i = 0u; i < 8u; i += 1u) {

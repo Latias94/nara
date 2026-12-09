@@ -4,13 +4,14 @@ use nara_core::AssetId;
 use nara_ecs::World;
 
 use crate::{
-    Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetServer, AssetStates, AssetVersion,
-    LoadState, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision,
+    AssetStates, AssetVersion, LoadState, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource,
 };
 
 use super::{
     AssetLoadError, DecodedAsset, ProjectImport, ProjectImportInputs, PublishedProjectImports,
-    RegisteredLoader, publication_states,
+    RegisteredLoader, catch_asset_load, publication_states,
 };
 
 impl ProjectImportInputs {
@@ -78,6 +79,35 @@ pub(super) enum StagedProjectReload {
     },
 }
 
+pub(super) type ProjectReloadCandidate =
+    Box<dyn FnOnce(&World) -> Result<StagedProjectReload, AssetLoadError> + Send + Sync>;
+
+struct ProjectReloadProduct {
+    reference: AssetProductRef,
+    handle: AssetHandleId,
+    slot: AssetSlotRevision,
+    version: AssetVersion,
+    was_loaded: bool,
+    loader: RegisteredLoader,
+    previous: Arc<ProjectImportObservations>,
+}
+
+pub(crate) struct ProjectReload {
+    id: AssetId,
+    products: Vec<ProjectReloadProduct>,
+}
+
+pub(crate) struct PreparedProjectReload {
+    request: ProjectReload,
+    result: Result<ReloadCandidates, AssetLoadError>,
+}
+
+#[derive(Default)]
+struct ReloadCandidates {
+    decoded: Vec<ProjectReloadCandidate>,
+    removed: Vec<(AssetHandleId, AssetProductRef)>,
+}
+
 pub(crate) fn resident_project_import_sources(
     world: &World,
 ) -> std::collections::BTreeSet<AssetId> {
@@ -133,40 +163,60 @@ fn published_project_product<'w>(
     .then_some((reference, loader))
 }
 
-pub(crate) fn refresh_project_import(
-    world: &mut World,
-    source: &RuntimeAssetSource,
-    id: AssetId,
-) -> Result<(), AssetLoadError> {
-    let states = publication_states(world)?;
-    let Some(observations) = world.get_resource::<PublishedProjectImports>() else {
-        return Ok(());
-    };
-    let products: Vec<_> = observations
-        .entries
-        .iter()
-        .filter_map(|(&handle, (slot, inputs))| {
-            let (reference, loader) = published_project_product(world, handle, slot)?;
-            (reference.source_id() == id && !source.has_product_override(reference))
-                .then(|| (reference, handle, loader.clone(), Arc::clone(inputs)))
-        })
-        .collect();
-    if products.is_empty() {
-        return Ok(());
+impl ProjectReload {
+    pub(crate) fn observe(world: &World, source: &RuntimeAssetSource, id: AssetId) -> Option<Self> {
+        let states = world.get_resource::<AssetStates>()?;
+        let products: Vec<_> = world
+            .get_resource::<PublishedProjectImports>()?
+            .entries
+            .iter()
+            .filter_map(|(&handle, (slot, previous))| {
+                let (reference, loader) = published_project_product(world, handle, slot)?;
+                let state = states.state(handle)?;
+                (reference.source_id() == id && !source.has_product_override(reference)).then(
+                    || ProjectReloadProduct {
+                        reference,
+                        handle,
+                        slot: slot.clone(),
+                        version: state.version(),
+                        was_loaded: state.load_state() == &LoadState::Loaded,
+                        loader: loader.clone(),
+                        previous: Arc::clone(previous),
+                    },
+                )
+            })
+            .collect();
+        (!products.is_empty()).then_some(Self { id, products })
     }
 
-    let staged = (|| -> Result<_, AssetLoadError> {
+    pub(crate) fn prepare(self, source: &RuntimeAssetSource) -> PreparedProjectReload {
+        let result = catch_asset_load(AssetProductRef::primary(self.id), || self.decode(source));
+        PreparedProjectReload {
+            request: self,
+            result,
+        }
+    }
+
+    fn decode(&self, source: &RuntimeAssetSource) -> Result<ReloadCandidates, AssetLoadError> {
+        let id = self.id;
         let mut imports = BTreeMap::new();
         if let Some(import) = source.project_import(AssetProductRef::primary(id))? {
             imports.insert(id, import);
         }
-        let mut removed = Vec::new();
-        let mut staged = Vec::new();
-        for (reference, handle, loader, previous) in &products {
+        let mut candidates = ReloadCandidates::default();
+        for product in &self.products {
+            let ProjectReloadProduct {
+                reference,
+                handle,
+                loader,
+                previous,
+                was_loaded,
+                ..
+            } = product;
             let raw = match imports.get(&id) {
                 Some(import) => {
                     if import.bundle.get(*reference).is_none() {
-                        removed.push((*handle, *reference));
+                        candidates.removed.push((*handle, *reference));
                         continue;
                     }
                     None
@@ -187,62 +237,112 @@ pub(crate) fn refresh_project_import(
                 }),
             };
             if root_unchanged
-                && states
-                    .state(*handle)
-                    .is_some_and(|state| state.load_state() == &LoadState::Loaded)
+                && *was_loaded
                 && project_dependencies_match(source, id, &previous.imports, &mut imports)
                 && raw_dependencies_match(source, *reference, &previous.raw_products)
             {
                 continue;
             }
-            staged.push(loader.0.stage_project_reload(
-                world,
-                *reference,
-                *handle,
-                source,
-                ReloadInput {
-                    imports: &mut imports,
-                    raw,
-                },
-                previous,
-            )?);
+            candidates
+                .decoded
+                .push(Arc::clone(&loader.0).prepare_project_reload(
+                    *reference,
+                    *handle,
+                    source,
+                    ReloadInput {
+                        imports: &mut imports,
+                        raw,
+                    },
+                    *was_loaded && previous.tracks_import(id),
+                )?);
         }
-        Ok((staged, removed))
-    })();
-    let (staged, removed) = match staged {
-        Ok(batch) => batch,
-        Err(error) => {
-            let message = error.to_string();
-            for (_, handle, _, _) in products {
-                record_project_reload_failure(world, handle, &message);
-            }
-            return Err(error);
-        }
-    };
-
-    // Hold replaced values and discarded candidates until the whole batch is published.
-    let mut retired = Vec::with_capacity(staged.len());
-    for reload in staged {
-        match reload {
-            StagedProjectReload::Publish(version, publish) => {
-                retired.extend(publish(world, version));
-            }
-            StagedProjectReload::Retain {
-                handle,
-                inputs,
-                candidate,
-            } => {
-                record_project_import_observations(world, handle, inputs);
-                retired.push(candidate);
-            }
-        }
+        Ok(candidates)
     }
-    for (handle, reference) in removed {
-        record_project_reload_failure(
-            world,
-            handle,
-            &AssetLoadError::NotFound { reference }.to_string(),
-        );
+
+    fn is_current(&self, world: &World) -> bool {
+        let Some(observations) = world.get_resource::<PublishedProjectImports>() else {
+            return false;
+        };
+        let Some(states) = world.get_resource::<AssetStates>() else {
+            return false;
+        };
+        self.products.iter().all(|product| {
+            observations
+                .entries
+                .get(&product.handle)
+                .is_some_and(|(slot, inputs)| {
+                    slot == &product.slot && Arc::ptr_eq(inputs, &product.previous)
+                })
+                && published_project_product(world, product.handle, &product.slot).is_some()
+                && states.state(product.handle).is_some_and(|state| {
+                    state.version() == product.version
+                        && (state.load_state() == &LoadState::Loaded) == product.was_loaded
+                })
+        })
+    }
+}
+
+impl PreparedProjectReload {
+    /// A stale result is discarded as a unit, including any diagnostics from that attempt.
+    pub(crate) fn publish(self, world: &mut World) -> Option<Result<(), AssetLoadError>> {
+        if !self.request.is_current(world) {
+            return None;
+        }
+        let result = self.result.and_then(|candidates| candidates.publish(world));
+        if let Err(error) = &result {
+            let message = error.to_string();
+            for product in self.request.products {
+                record_project_reload_failure(world, product.handle, &message);
+            }
+        }
+        Some(result)
+    }
+}
+
+impl ReloadCandidates {
+    fn publish(self, world: &mut World) -> Result<(), AssetLoadError> {
+        publication_states(world)?;
+        let staged = self
+            .decoded
+            .into_iter()
+            .map(|stage| stage(world))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Hold replaced values and discarded candidates until the whole batch is published.
+        let mut retired = Vec::with_capacity(staged.len());
+        for reload in staged {
+            match reload {
+                StagedProjectReload::Publish(version, publish) => {
+                    retired.extend(publish(world, version));
+                }
+                StagedProjectReload::Retain {
+                    handle,
+                    inputs,
+                    candidate,
+                } => {
+                    record_project_import_observations(world, handle, inputs);
+                    retired.push(candidate);
+                }
+            }
+        }
+        for (handle, reference) in self.removed {
+            record_project_reload_failure(
+                world,
+                handle,
+                &AssetLoadError::NotFound { reference }.to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn refresh_project_import(
+    world: &mut World,
+    source: &RuntimeAssetSource,
+    id: AssetId,
+) -> Result<(), AssetLoadError> {
+    if let Some(reload) = ProjectReload::observe(world, source, id) {
+        reload.prepare(source).publish(world).unwrap_or(Ok(()))?;
     }
     Ok(())
 }

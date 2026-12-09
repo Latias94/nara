@@ -23,6 +23,8 @@ use crate::{AssetEvents, AssetServer, AssetStates, Assets, LoadState};
 
 #[cfg(feature = "authoring")]
 mod project_imports;
+#[cfg(all(feature = "authoring", feature = "tasks", not(target_arch = "wasm32")))]
+pub(crate) use project_imports::project_import_catalogue_pending;
 #[cfg(feature = "authoring")]
 pub(crate) use project_imports::project_import_mount_changed;
 #[cfg(feature = "authoring")]

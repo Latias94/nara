@@ -1,8 +1,8 @@
 use nara_render_core::{
     PostProcessMode, RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
     gpu::{
-        ColorGrading, Fxaa, LutDomain, PostProcessPass, PostProcessStage, SelectionOutline,
-        Vignette,
+        ColorGrading, Fxaa, LutDomain, PostProcessPass, PostProcessStage, PostProcessViewScope,
+        SelectionOutline, Vignette,
     },
 };
 
@@ -101,16 +101,6 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     });
     let input = RenderInput::capture(&world, packet.clone());
     let target = ReadbackTarget::new(&renderer, physical, wgpu::TextureFormat::Rgba8Unorm);
-    let mask = gpu.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("test selection mask"),
-        size: size(raster),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
     let mut data = vec![0u8; (raster.width * raster.height) as usize];
     for row in data
         .chunks_exact_mut(raster.width as usize)
@@ -119,17 +109,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     {
         row[5..12].fill(255);
     }
-    gpu.queue().write_texture(
-        mask.as_image_copy(),
-        &data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(raster.width),
-            rows_per_image: Some(raster.height),
-        },
-        size(raster),
-    );
-    let mask = mask.create_view(&Default::default());
+    let mask = upload_selection_mask(&gpu, raster, &data);
     let lut = (0..8)
         .map(|index| {
             let inverse = |bit| if index & bit == 0 { 255 } else { 0 };
@@ -205,6 +185,161 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         assert_eq!(hidden[y * physical.width as usize + x], [0, 0, 0, 255]);
     }
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan WGPU adapter"]
+fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
+    let extent = Extent2d::new(18, 7).unwrap();
+    let isolated = Extent2d::new(9, 7).unwrap();
+    let left = ViewportRect::from_extent(isolated).unwrap();
+    let right = ViewportRect::new(9, 0, 9, 7).unwrap();
+    let world = World::new();
+    let split = RenderInput::capture(
+        &world,
+        viewport_packet(
+            extent,
+            None,
+            [
+                (left, ViewLoadOp::Clear(Color::WHITE)),
+                (right, ViewLoadOp::Load),
+            ],
+        ),
+    );
+    let reference = RenderInput::capture(&world, window_packet(isolated, None, Color::WHITE));
+    let [left_id, right_id] = [split.packet().views()[0].id, split.packet().views()[1].id];
+    let reference_id = reference.packet().views()[0].id;
+    let left_scope = PostProcessViewScope::Views(vec![left_id, reference_id]);
+
+    let mut renderer = vulkan_renderer();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let isolated_target = ReadbackTarget::new(&renderer, isolated, wgpu::TextureFormat::Rgba8Unorm);
+    let pattern = PassId("test.split_effect_pattern");
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            pattern,
+            TestPattern::new(
+                r"
+                @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                    if p.x >= 9.0 {
+                        return vec4f(0.0, 1.0, 0.0, 1.0);
+                    }
+                    let gray = select(0.0, 1.0, p.x >= p.y + 6.0);
+                    return vec4f(vec3f(gray), 1.0);
+                }",
+            ),
+        )
+        .unwrap();
+    let baseline = target.draw(&mut renderer, &split).0;
+
+    let fxaa = PassId("test.split_fxaa");
+    renderer
+        .passes_mut()
+        .register_post_process(
+            fxaa,
+            AFTER,
+            Fxaa::default().with_view_scope(left_scope.clone()),
+        )
+        .unwrap();
+    let antialiased = target.draw(&mut renderer, &split).0;
+    let reference_fxaa = isolated_target.draw(&mut renderer, &reference).0;
+    for (split_row, reference_row) in antialiased
+        .chunks_exact(18)
+        .zip(reference_fxaa.chunks_exact(9))
+    {
+        assert_eq!(&split_row[..9], reference_row);
+    }
+    // The diagonal meets the split at (8, 2). FXAA blends it without pulling in green
+    // from the other view, including when the edge search interpolates across the split.
+    let seam = 2 * 18 + 8;
+    assert_eq!(baseline[seam], [255; 4]);
+    assert!((1..255).contains(&antialiased[seam][0]));
+    assert_eq!(antialiased[seam][..3], [antialiased[seam][0]; 3]);
+    assert_eq!(max_lsb_outside(extent, left, &baseline, &antialiased), 0);
+    assert!(renderer.passes_mut().remove_post_process(fxaa).is_some());
+
+    let data: Vec<_> = (0..extent.height)
+        .flat_map(|_| {
+            (0..extent.width).map(|x| {
+                if (2..4).contains(&x) || x >= 9 {
+                    255
+                } else {
+                    0
+                }
+            })
+        })
+        .collect();
+    let mask = upload_selection_mask(renderer.context(), extent, &data);
+    let outline = PassId("test.split_outline");
+    renderer
+        .passes_mut()
+        .register_post_process(
+            outline,
+            AFTER,
+            SelectionOutline::new(Color::rgb(1.0, 0.0, 0.0), move |_, _| Some(mask.clone()))
+                .with_view_scope(left_scope),
+        )
+        .unwrap();
+    let outlined = target.draw(&mut renderer, &split).0;
+    assert_eq!(outlined[2 * 18 + 1], [255, 0, 0, 255]);
+    assert_eq!(outlined[seam], baseline[seam]);
+    assert_eq!(max_lsb_outside(extent, left, &baseline, &outlined), 0);
+    assert!(renderer.passes_mut().remove_post_process(outline).is_some());
+    assert!(renderer.passes_mut().remove_view_overlay(pattern).is_some());
+
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.split_vignette"),
+            AFTER,
+            Vignette::new(1.0, 1.0).with_roundness(1.0).with_view_scope(
+                PostProcessViewScope::Views(vec![left_id, right_id, reference_id]),
+            ),
+        )
+        .unwrap();
+    let vignetted = target.draw(&mut renderer, &split).0;
+    let reference_vignette = isolated_target.draw(&mut renderer, &reference).0;
+    assert_eq!(reference_vignette[3 * 9 + 4], [255; 4]);
+    assert!(reference_vignette[0][0] < 255);
+    for (split_row, reference_row) in vignetted
+        .chunks_exact(18)
+        .zip(reference_vignette.chunks_exact(9))
+    {
+        assert_eq!(&split_row[..9], reference_row);
+        assert_eq!(&split_row[9..], reference_row);
+    }
+    write_readback_proof(
+        "post-process-stock-split-screen.png",
+        extent,
+        &[&baseline, &antialiased, &outlined, &vignetted],
+    );
+    renderer.check_errors().unwrap();
+}
+
+fn upload_selection_mask(gpu: &GpuContext, extent: Extent2d, data: &[u8]) -> wgpu::TextureView {
+    let mask = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test selection mask"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    gpu.queue().write_texture(
+        mask.as_image_copy(),
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(extent.width),
+            rows_per_image: Some(extent.height),
+        },
+        size(extent),
+    );
+    mask.create_view(&Default::default())
 }
 
 #[test]
@@ -402,6 +537,12 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         rgba: glam::Vec4,
     }
 
+    #[derive(MaterialParameters)]
+    struct OtherTint {
+        #[material(id = "other")]
+        other: glam::Vec4,
+    }
+
     let good = PostProcessShaderAsset::from_wgsl(
         r"
         @group(0) @binding(0) var source: texture_2d<f32>;
@@ -480,26 +621,42 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, incompatible.clone());
     assert_eq!(render(&mut renderer, &world).0, red);
+    let tint = Tint {
+        rgba: glam::Vec4::new(0.0, 1.0, 0.0, 1.0),
+    };
+    let green = [0, 255, 0, 255];
     let effect = renderer
         .passes_mut()
         .post_process_mut::<CustomPostProcess>(id)
         .unwrap();
     let rejection = effect.validation_error().unwrap();
     assert!(rejection.contains("renamed"));
-    effect
-        .set_parameters(&Tint {
-            rgba: glam::Vec4::new(0.0, 1.0, 0.0, 1.0),
-        })
-        .unwrap();
+    effect.set_parameters(&tint).unwrap();
     assert_eq!(
         effect.validation_error().as_deref(),
         Some(rejection.as_str())
     );
     for _ in 0..8 {
         let (pixel, work) = render(&mut renderer, &world);
-        assert_eq!(pixel, red);
+        assert_eq!(pixel, green);
         assert_no_native_creates(work);
     }
+
+    renderer
+        .passes_mut()
+        .post_process_mut::<CustomPostProcess>(id)
+        .unwrap()
+        .set_parameters(&OtherTint {
+            other: glam::Vec4::new(0.0, 0.0, 1.0, 1.0),
+        })
+        .unwrap();
+    assert_eq!(render(&mut renderer, &world).0, green);
+    renderer
+        .passes_mut()
+        .post_process_mut::<CustomPostProcess>(id)
+        .unwrap()
+        .set_parameters(&tint)
+        .unwrap();
 
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
@@ -522,8 +679,8 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, good);
-    let (green, work) = render(&mut renderer, &world);
-    assert_eq!(green, [0, 255, 0, 255]);
+    let (pixel, work) = render(&mut renderer, &world);
+    assert_eq!(pixel, green);
     assert_no_native_creates(work);
     {
         let mut shaders = world.resource_mut::<Assets<PostProcessShaderAsset>>();
@@ -879,10 +1036,27 @@ fn stock_shader_readback<'a>(
         ["vs_main", fragment],
     );
     let view = source.create_view(&Default::default());
-    let entries = [wgpu::BindGroupEntry {
-        binding: 0,
-        resource: wgpu::BindingResource::TextureView(&view),
-    }];
+    let viewport = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue().write_buffer(
+        &viewport,
+        0,
+        bytemuck::bytes_of(&[0, 0, extent.width, extent.height]),
+    );
+    let entries = [
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 6,
+            resource: viewport.as_entire_binding(),
+        },
+    ];
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),

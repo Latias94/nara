@@ -405,20 +405,32 @@ impl RuntimeAssetSource {
         Some((project.directory.root(), project.scope.prefix()?.as_str()))
     }
 
-    pub(crate) fn refresh_project_catalogue(&self) -> Result<(), crate::AssetScanError> {
-        if let Some(project) = &self.import_project
-            && let Some(root) = project.scope.prefix()
-        {
-            let report = crate::ProjectAssetDatabase::scan_read_only(
-                &project.directory,
-                std::slice::from_ref(root),
-            )?;
+    pub(crate) fn read_project_catalogue(
+        &self,
+    ) -> Result<Option<crate::ProjectAssetDatabase>, crate::AssetScanError> {
+        let Some(project) = &self.import_project else {
+            return Ok(None);
+        };
+        project
+            .scope
+            .prefix()
+            .map(|root| {
+                crate::ProjectAssetDatabase::scan_read_only(
+                    &project.directory,
+                    std::slice::from_ref(root),
+                )
+                .map(|report| report.database)
+            })
+            .transpose()
+    }
+
+    pub(crate) fn publish_project_catalogue(&self, database: crate::ProjectAssetDatabase) {
+        if let Some(project) = &self.import_project {
             *project
                 .database
                 .write()
-                .unwrap_or_else(PoisonError::into_inner) = report.database;
+                .unwrap_or_else(PoisonError::into_inner) = database;
         }
-        Ok(())
     }
 
     pub(crate) fn project_import(

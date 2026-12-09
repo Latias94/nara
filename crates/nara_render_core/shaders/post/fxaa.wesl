@@ -1,19 +1,19 @@
 import package::post::sanitize::sanitize_post_color;
 
-fn fxaa_load(image: texture_2d<f32>, last: vec2i, pixel: vec2i) -> vec4f {
-    let color = textureLoad(image, clamp(pixel, vec2i(0), last), 0);
+fn fxaa_load(image: texture_2d<f32>, bounds: vec4i, pixel: vec2i) -> vec4f {
+    let color = textureLoad(image, clamp(pixel, bounds.xy, bounds.zw), 0);
     return sanitize_post_color(color, 0.0);
 }
 
-fn fxaa_sample(image: texture_2d<f32>, last: vec2i, texel: vec2f) -> vec4f {
-    // Sanitize each texel before interpolation. A native bilinear tap can mix an infinite
-    // highlight into a neighboring pixel, even when that highlight has zero weight.
+fn fxaa_sample(image: texture_2d<f32>, bounds: vec4i, texel: vec2f) -> vec4f {
+    // Clamp and sanitize all four texels before interpolation. A native bilinear tap can
+    // cross the viewport or mix an infinite highlight into a neighboring pixel.
     let base = vec2i(floor(texel));
     let weight = fract(texel);
-    let top = mix(fxaa_load(image, last, base),
-        fxaa_load(image, last, base + vec2i(1, 0)), weight.x);
-    let bottom = mix(fxaa_load(image, last, base + vec2i(0, 1)),
-        fxaa_load(image, last, base + vec2i(1, 1)), weight.x);
+    let top = mix(fxaa_load(image, bounds, base),
+        fxaa_load(image, bounds, base + vec2i(1, 0)), weight.x);
+    let bottom = mix(fxaa_load(image, bounds, base + vec2i(0, 1)),
+        fxaa_load(image, bounds, base + vec2i(1, 1)), weight.x);
     return mix(top, bottom, weight.y);
 }
 
@@ -27,14 +27,13 @@ fn fxaa_in_range(color: vec4f, lows: vec2f, highs: vec2f) -> bool {
     return all(metrics >= lows - vec2f(0.0001)) && all(metrics <= highs + vec2f(0.0001));
 }
 
-fn fxaa(image: texture_2d<f32>, position: vec2f) -> vec4f {
-    let last = vec2i(textureDimensions(image)) - vec2i(1);
+fn fxaa(image: texture_2d<f32>, position: vec2f, bounds: vec4i) -> vec4f {
     let pixel = vec2i(position);
-    let center = fxaa_load(image, last, pixel);
-    let nw = fxaa_contrast(fxaa_load(image, last, pixel + vec2i(-1, -1)));
-    let ne = fxaa_contrast(fxaa_load(image, last, pixel + vec2i(1, -1)));
-    let sw = fxaa_contrast(fxaa_load(image, last, pixel + vec2i(-1, 1)));
-    let se = fxaa_contrast(fxaa_load(image, last, pixel + vec2i(1, 1)));
+    let center = fxaa_load(image, bounds, pixel);
+    let nw = fxaa_contrast(fxaa_load(image, bounds, pixel + vec2i(-1, -1)));
+    let ne = fxaa_contrast(fxaa_load(image, bounds, pixel + vec2i(1, -1)));
+    let sw = fxaa_contrast(fxaa_load(image, bounds, pixel + vec2i(-1, 1)));
+    let se = fxaa_contrast(fxaa_load(image, bounds, pixel + vec2i(1, 1)));
     let middle = fxaa_contrast(center);
     let lows = min(middle, min(min(nw, ne), min(sw, se)));
     let highs = max(middle, max(max(nw, ne), max(sw, se)));
@@ -62,10 +61,10 @@ fn fxaa(image: texture_2d<f32>, position: vec2f) -> vec4f {
         // Filter along the estimated edge with a bounded search span in texel units.
         let span = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduction[metric]),
             vec2f(-8.0), vec2f(8.0));
-        let inner = (fxaa_sample(image, last, texel - span / 6.0)
-            + fxaa_sample(image, last, texel + span / 6.0)) * 0.5;
-        let outer = inner * 0.5 + (fxaa_sample(image, last, texel - span * 0.5)
-            + fxaa_sample(image, last, texel + span * 0.5)) * 0.25;
+        let inner = (fxaa_sample(image, bounds, texel - span / 6.0)
+            + fxaa_sample(image, bounds, texel + span / 6.0)) * 0.5;
+        let outer = inner * 0.5 + (fxaa_sample(image, bounds, texel - span * 0.5)
+            + fxaa_sample(image, bounds, texel + span * 0.5)) * 0.25;
         if fxaa_in_range(outer, lows, highs) && any(abs(outer - center) > rounding) {
             return outer;
         }

@@ -20,6 +20,10 @@ impl RevisionIdentity {
         self.generation.is_some()
     }
 
+    pub(crate) fn was_modified(&self) -> bool {
+        self.revision != 0
+    }
+
     pub(crate) fn same_generation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
             && match (&self.generation, &other.generation) {

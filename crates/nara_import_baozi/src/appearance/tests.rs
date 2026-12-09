@@ -251,7 +251,8 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     assert!(
         mesh.primitives
             .iter()
-            .all(|p| refs.contains_key(&p.material.unwrap()))
+            .enumerate()
+            .all(|(index, _)| refs.contains_key(&(MeshId(0), index)))
     );
     assert_eq!(products.len(), 7);
     assert_eq!(product(selected).kind, NpakEntryKind::Material3d);

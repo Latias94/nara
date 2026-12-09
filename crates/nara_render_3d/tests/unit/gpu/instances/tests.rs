@@ -325,8 +325,8 @@ fn vertex_padding_expands_the_world_aabb_and_does_not_accumulate() {
     use crate::Material3dOptions;
 
     const HOOK: &str = r#"
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(vec3f(0.25), input.world_normal, input.world_tangent);
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(vec3f(0.25), input.world_normal, input.world_tangent);
 }
 "#;
     let mut world = World::new();
@@ -358,4 +358,16 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
         assert_eq!(expanded.max(), base.max() + Vec3::splat(amount));
         assert_eq!(table.draws[0].center, base.center());
     }
+}
+
+#[test]
+fn vertex_padding_is_conservative_at_fifty_million_meters() {
+    let center = Vec3::new(5.0e7, -5.0e7, 5.0e7);
+    let base = Aabb3d::new(center, center).unwrap();
+    let padded = pad_vertex_bounds(base, 1.0).unwrap();
+    assert_eq!(
+        padded.min().to_array(),
+        center.to_array().map(f32::next_down)
+    );
+    assert_eq!(padded.max().to_array(), center.to_array().map(f32::next_up));
 }

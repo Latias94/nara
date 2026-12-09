@@ -13,7 +13,7 @@ fn odd_box_footprints_share_a_middle_texel_and_include_the_last_row_and_column()
             ImageExtent::new(5, 3),
             pixels.as_flattened(),
             ImageColorSpace::Linear,
-            false,
+            Rgba8Filter::Color,
         ),
         [0, 17, 0, 17, 34, 17, 0, 51],
     );
@@ -27,7 +27,7 @@ fn a_single_column_remains_one_texel_wide() {
             ImageExtent::new(1, 5),
             pixels.as_flattened(),
             ImageColorSpace::Linear,
-            false,
+            Rgba8Filter::Color,
         ),
         [51; 8],
     );
@@ -38,11 +38,11 @@ fn srgb_averages_rgb_in_linear_light_and_alpha_as_linear_coverage() {
     let extent = ImageExtent::new(2, 1);
     let pixels = [0, 10, 64, 0, 255, 10, 64, 255];
     assert_eq!(
-        downsample_rgba8(extent, &pixels, ImageColorSpace::Srgb, false),
+        downsample_rgba8(extent, &pixels, ImageColorSpace::Srgb, Rgba8Filter::Color),
         [188, 10, 64, 128],
     );
     assert_eq!(
-        downsample_rgba8(extent, &pixels, ImageColorSpace::Linear, false),
+        downsample_rgba8(extent, &pixels, ImageColorSpace::Linear, Rgba8Filter::Color),
         [128, 10, 64, 128],
     );
 }
@@ -55,7 +55,7 @@ fn normal_mip_renormalizes_the_vector_without_changing_alpha_filtering() {
             ImageExtent::new(2, 1),
             &pixels,
             ImageColorSpace::Linear,
-            true,
+            Rgba8Filter::Normal,
         ),
         [218, 218, 128, 113],
     );
@@ -72,7 +72,7 @@ fn canceled_normals_use_positive_z() {
                 ImageExtent::new(2, 1),
                 &pixels,
                 ImageColorSpace::Linear,
-                true,
+                Rgba8Filter::Normal,
             ),
             [128, 128, 255, 20],
         );

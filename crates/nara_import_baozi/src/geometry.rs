@@ -7,7 +7,7 @@ use baozi::{
         ConvertSpace, GenerateNormals, NormalMode, OptimizeMeshes, PassContext, PostProcessPass,
         Triangulate,
     },
-    scene::{Material, MaterialId, MorphMode, NodeId, TopologyKind},
+    scene::{Material, MeshId, MorphMode, NodeId, TopologyKind},
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
@@ -117,7 +117,7 @@ pub(super) fn encode(
     scene: &Scene,
     format: &str,
     ctx: &ImportContext<'_>,
-    materials: &HashMap<MaterialId, AssetProductRef>,
+    materials: &HashMap<(MeshId, usize), AssetProductRef>,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedGeometry, ImportError> {
@@ -273,15 +273,15 @@ pub(super) fn encode(
                             || ctx.named_subproduct(&format!("{key}:{index}{variant}")),
                             Ok,
                         )?;
-                    let material =
-                        primitive
-                            .material
-                            .map(|id| {
-                                materials.get(&id).copied().ok_or_else(|| invalid(format!(
-                            "mesh {mesh_index}, primitive {index} has no encoded material"
-                        )))
-                            })
-                            .transpose()?;
+                    let material = if primitive.material.is_some() {
+                        Some(*materials.get(&(instance.mesh, index)).ok_or_else(|| {
+                            invalid(format!(
+                                "mesh {mesh_index}, primitive {index} has no encoded material"
+                            ))
+                        })?)
+                    } else {
+                        None
+                    };
                     staged.push(ImportedProduct::new(
                         reference,
                         NpakEntryKind::Mesh,

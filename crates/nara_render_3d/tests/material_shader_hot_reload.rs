@@ -62,9 +62,16 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     let reference =
         AssetProductRef::primary("0193a100-1111-7000-8000-000000000064".parse().unwrap());
     let source = |displacement: f32, lighting: &str| {
+        let parameters = if lighting.contains("material_parameters") {
+            "struct MaterialParameters { color: vec4f };
+             @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;"
+        } else {
+            ""
+        };
         let hooks = format!(
-            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {{
-                 return VertexDisplaceOutput(vec3f({displacement}, 0.0, 0.0), input.world_normal, input.world_tangent);
+            "{parameters}
+             fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {{
+                 return VertexDisplacement(vec3f({displacement}, 0.0, 0.0), input.world_normal, input.world_tangent);
              }}
              fn lighting_custom(input: LightingCustomInput) -> vec3f {{ {lighting} }}"
         );
@@ -81,14 +88,15 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.register_asset_loader(HookSourceLoader).unwrap();
-    app.set_asset_source(source(0.0, "return vec3f(1.0, 0.0, 0.0);"))
+    app.set_asset_source(source(0.0, "return material_parameters.color.xyz;"))
         .unwrap();
     let world = app.world_mut().unwrap();
     let handle = load_asset_product_sync::<Material3dShaderAsset>(world, reference).unwrap();
-    let live =
+    let mut live =
         Material3d::from_live_asset(handle, world.resource::<Assets<Material3dShaderAsset>>())
             .unwrap();
-    let authored_generation = live.material_gen();
+    live.set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 1.0]))
+        .unwrap();
     let mesh = Mesh3d(Arc::new(
         MeshAsset::new(
             vec![
@@ -164,6 +172,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
         .unwrap();
     let draw = |renderer: &mut Renderer, world: &World| {
+        let authored_generation = world.get::<Material3d>(mesh).unwrap().material_gen();
         let input = RenderInput::capture(world, packet.clone());
         let (output, _) = renderer.render_to_image(world, &input).unwrap();
         let pixels = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
@@ -238,18 +247,30 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         }
     }
 
+    // The resident green candidate has no uniform. While the import is failing, the red
+    // shader still owns group 3 and can use the newly authored uniform bytes.
+    world
+        .get_mut::<Material3d>(mesh)
+        .unwrap()
+        .set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 1.0, 1.0]))
+        .unwrap();
+    let updated = draw(&mut renderer, world);
+    assert_eq!(pixel(&updated, 8), [255, 0, 255, 255]);
+    assert_eq!(pixel(&updated, 24), [0, 0, 0, 255]);
+    assert_eq!(draw(&mut renderer, world), updated);
+
     assert_eq!(
         reload(world, 1.0, "return vec3f(0.0, 0.0, 1.0);").unwrap(),
         handle
     );
-    assert_eq!(draw(&mut renderer, world), red);
+    assert_eq!(draw(&mut renderer, world), updated);
     let deadline = Instant::now() + Duration::from_secs(10);
     let blue = loop {
         let pixels = draw(&mut renderer, world);
         if pixel(&pixels, 24) == [0, 0, 255, 255] {
             break pixels;
         }
-        assert_eq!(pixels, red);
+        assert_eq!(pixels, updated);
         assert!(
             Instant::now() < deadline,
             "the replacement pass group did not settle"
@@ -274,7 +295,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
         let directory = PathBuf::from(directory);
         for (name, pixels) in [
-            ("material-reload-last-good.png", red),
+            ("material-reload-last-good.png", updated),
             ("material-reload-fixed.png", blue),
         ] {
             write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();

@@ -1,7 +1,7 @@
 import nara::pbr::brdf::fresnel;
 import super::plasma_palette::plasma_ramp;
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let p = input.local_position;
     // The spinning shell supplies one phase to every camera and shadow draw.
     let rows = draws[input.instance_index].world_from_local_rows;
@@ -9,7 +9,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
     let phase = atan2(-axis.y, axis.x);
     let pulse = 0.026 * sin(phase) + 0.056 * sin(10.0 * p.y + 3.0 * p.x - phase)
         + 0.028 * sin(7.0 * p.z - 5.0 * p.x + 2.0 * phase);
-    return VertexDisplaceOutput(input.world_normal * pulse,
+    return VertexDisplacement(input.world_normal * pulse,
         input.world_normal, input.world_tangent);
 }
 

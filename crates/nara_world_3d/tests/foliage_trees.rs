@@ -1864,8 +1864,8 @@ mod gpu {
         save_capture("trees-sway-displaced", capture.extent, &moved[0]);
 
         let control = Material3d::from_wgsl_with_options(
-            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-                return VertexDisplaceOutput(vec3f(0.0), input.world_normal, input.world_tangent);
+            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+                return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);
             }",
             ProceduralTree3d::wind_sway_shader()
                 .unwrap()

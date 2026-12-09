@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     io::Cursor,
 };
@@ -33,6 +33,7 @@ const MAX_PIXELS: u64 = 16_777_216;
 pub(super) struct Images<'scene> {
     variants: BTreeMap<String, ImageVariants<'scene>>,
     slots: BTreeMap<String, AssetProductRef>,
+    legacy_overrides: BTreeSet<String>,
     names: HashMap<&'scene str, usize>,
     uris: HashMap<&'scene str, usize>,
 }
@@ -48,7 +49,7 @@ pub(super) enum ImageProfile {
     Linear,
     Normal,
     Occlusion,
-    /// Smallest RGBA8 alpha code that passes the material's alpha test.
+    /// Smallest RGBA8 alpha code that passes the primitive's alpha test.
     AlphaCoverage {
         cutoff: u8,
     },
@@ -60,18 +61,19 @@ impl ImageProfile {
         color_space: ImageColorSpace,
         format: &str,
         material: &Material3dDescriptor,
+        vertex_alpha: f32,
     ) -> Self {
         if format == "gltf"
             && role == TextureRole::BaseColor
             && color_space == ImageColorSpace::Srgb
             && let MaterialAlphaMode::Mask { cutoff } = material.alpha_mode
         {
-            // Match the shader's inclusive test, including the uniform base-color alpha factor.
+            // Match the shader's inclusive test and multiplication order for constant vertex alpha.
             // A cutoff that no texel can pass requires no coverage adjustment.
             let cutoff = cutoff.clamp(0.0, 1.0);
-            if let Some(cutoff) = (0..=u8::MAX)
-                .find(|&alpha| f32::from(alpha) / 255.0 * material.base_color.a >= cutoff)
-            {
+            if let Some(cutoff) = (0..=u8::MAX).find(|&alpha| {
+                f32::from(alpha) / 255.0 * material.base_color.a * vertex_alpha >= cutoff
+            }) {
                 return Self::AlphaCoverage { cutoff };
             }
         }
@@ -161,6 +163,7 @@ impl<'scene> Images<'scene> {
         Self {
             variants: BTreeMap::new(),
             slots: BTreeMap::new(),
+            legacy_overrides: BTreeSet::new(),
             names,
             uris,
         }
@@ -187,17 +190,29 @@ impl<'scene> Images<'scene> {
             ImportError::adapter(ConversionError("image has no source identity".into()))
         })?;
         let key = format!("image:{profile}:{identity}");
-        let fallback = match (format, source_index, identity.split_once(':')) {
+        let ordinal = match (format, source_index, identity.split_once(':')) {
             ("gltf", Some(ordinal), Some(("name" | "uri", label))) if !is_slot_label(label) => {
-                Some(format!("image:{profile}:gltf:{ordinal}"))
+                Some(format!("gltf:{ordinal}"))
             }
             _ => None,
         };
-        let slot = fallback.as_deref().unwrap_or(&key);
-        if let Some(reference) = self.slots.get(slot) {
+        let slot = ordinal.as_ref().map_or_else(
+            || key.clone(),
+            |ordinal| format!("image:{profile}:{ordinal}"),
+        );
+        if let Some(reference) = self.slots.get(&slot) {
             return Ok(*reference);
         }
-        let reference = if let Some(&target) = overrides.get(slot) {
+        let target = overrides.get(&slot).copied().or_else(|| {
+            if !matches!(profile, ImageProfile::AlphaCoverage { .. }) {
+                return None;
+            }
+            let legacy = format!("image:srgb:{}", ordinal.as_deref().unwrap_or(&identity));
+            let target = overrides.get(&legacy).copied()?;
+            self.legacy_overrides.insert(legacy);
+            Some(target)
+        });
+        let reference = if let Some(target) = target {
             target
         } else {
             let embedded = ctx.named_subproduct(&key)?;
@@ -211,8 +226,12 @@ impl<'scene> Images<'scene> {
                 .insert(profile, embedded);
             embedded
         };
-        self.slots.insert(fallback.unwrap_or(key), reference);
+        self.slots.insert(slot, reference);
         Ok(reference)
+    }
+
+    pub(super) fn uses_slot(&self, slot: &str) -> bool {
+        self.slots.contains_key(slot) || self.legacy_overrides.contains(slot)
     }
 
     fn gltf_identity(&self, image: &Image, source_index: Option<u32>) -> Option<String> {
