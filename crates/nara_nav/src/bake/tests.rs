@@ -10,6 +10,48 @@ use super::*;
 
 mod authored_scene;
 
+#[test]
+fn heightfield_geometry_keeps_the_source_diagonal_and_upward_winding() {
+    let field = Heightfield3dAsset::new(
+        2,
+        2,
+        nara_core::Vec2::new(4.0, 2.0),
+        2.0,
+        Arc::from([0.0, 2.0, 1.0, 9.0]),
+    )
+    .unwrap();
+    let mut geometry = NavBakeGeometry::default();
+    geometry
+        .extend_heightfield(&field, Transform3d::IDENTITY)
+        .unwrap();
+    assert_eq!(geometry.indices, [UVec3::new(0, 2, 1), UVec3::new(1, 2, 3)]);
+    let local = geometry.vertices.clone();
+    assert_eq!(
+        local,
+        [
+            Vec3A::new(-2.0, 0.0, -1.0),
+            Vec3A::new(2.0, 4.0, -1.0),
+            Vec3A::new(-2.0, 2.0, 1.0),
+            Vec3A::new(2.0, 18.0, 1.0)
+        ]
+    );
+    let reflected = Transform3d::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(-1.0, 1.0, 1.0));
+    geometry.extend_heightfield(&field, reflected).unwrap();
+    assert_eq!(
+        geometry.indices[2..],
+        [UVec3::new(4, 5, 6), UVec3::new(5, 7, 6)]
+    );
+    for (actual, expected) in geometry.vertices[4..].iter().zip(local) {
+        assert_eq!(*actual, reflected.transform_point(expected.into()).into());
+    }
+    for triangle in &geometry.indices {
+        let [a, b, c] = triangle
+            .to_array()
+            .map(|index| geometry.vertices[index as usize]);
+        assert!((b - a).cross(c - a).y > 0.0);
+    }
+}
+
 fn obstacle() -> NavBakeGeometry {
     let mut geometry = NavBakeGeometry::default();
     for (center, half_extents) in [

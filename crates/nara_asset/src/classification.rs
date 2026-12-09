@@ -114,6 +114,7 @@ suffix_table! {
         LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), Inherit;
         DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), Inherit;
         NAV_MESH_IMPORTER = "nara.nav-mesh", NAV_MESH_EXTENSIONS = &["nav.ron"], Imported(NavMesh), Inherit;
+        HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), Inherit;
         SHADER_IMPORTER = "nara.shader", SHADER_EXTENSIONS = &["2d.wgsl"], Direct(Shader), Inherit;
         WESL_SHADER_IMPORTER = "nara.shader-wesl", WESL_SHADER_EXTENSIONS = &["2d.wesl"], Imported(Shader), Inherit;
         SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Material3dShader), Inherit;

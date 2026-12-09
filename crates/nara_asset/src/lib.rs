@@ -9,6 +9,7 @@ pub mod cooked;
 mod database;
 pub mod dependency;
 pub mod fret;
+pub mod heightfield;
 mod identity;
 pub mod image;
 #[cfg(feature = "authoring")]
@@ -52,6 +53,11 @@ pub use database::{
 };
 pub use dependency::{
     AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetLease, AssetLeaseRegistry,
+};
+pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
+#[cfg(feature = "authoring")]
+pub use heightfield::{
+    HeightfieldSource, HeightfieldSourceData, HeightfieldSourceError, MAX_HEIGHTFIELD_SOURCE_BYTES,
 };
 pub use identity::{AssetHandleId, AssetPath, AssetPathScope, AssetRef};
 #[cfg(all(feature = "authoring", any(unix, windows)))]

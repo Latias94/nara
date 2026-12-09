@@ -65,6 +65,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
         (asset::AUDIO_MIX_IMPORTER, asset::AUDIO_MIX_EXTENSIONS),
         (asset::DATA_TABLE_IMPORTER, asset::DATA_TABLE_EXTENSIONS),
         (asset::FONT_IMPORTER, asset::FONT_EXTENSIONS),
+        (asset::HEIGHTFIELD_IMPORTER, asset::HEIGHTFIELD_EXTENSIONS),
         (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
         (asset::MATERIAL_IMPORTER, asset::MATERIAL_EXTENSIONS),
         (asset::MESH_2D_IMPORTER, asset::MESH_2D_EXTENSIONS),

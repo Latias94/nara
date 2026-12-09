@@ -472,6 +472,19 @@ fn show_inspection(
                     }
                 }
             }
+            if !json && let Some(field) = &report.heightfield {
+                writeln!(
+                    io::stdout().lock(),
+                    "NTER v1, {} rows × {} columns, XZ size {} × {}, height scale {}, height range {} to {}.",
+                    field.rows,
+                    field.columns,
+                    field.size[0],
+                    field.size[1],
+                    field.height_scale,
+                    field.height_range[0],
+                    field.height_range[1],
+                )?;
+            }
             ok
         }
         InspectTarget::SchemaExample(component) => {

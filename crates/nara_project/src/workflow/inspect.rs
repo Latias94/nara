@@ -1,5 +1,6 @@
 //! Read-only project, scene, and asset reports. Inspection never starts a build or writes state.
 
+pub(super) mod heightfield;
 #[cfg(feature = "baozi-importer")]
 pub(super) mod model;
 mod scene;
@@ -155,6 +156,8 @@ pub struct AssetInspection {
     pub settings_ron: String,
     pub products: Vec<ProductInspection>,
     pub model: Option<ModelInspection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heightfield: Option<HeightfieldInspection>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -164,6 +167,15 @@ pub struct ProductInspection {
     pub kind: NpakEntryKind,
     pub byte_size: usize,
     pub dependencies: Vec<AssetProductRef>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HeightfieldInspection {
+    pub rows: usize,
+    pub columns: usize,
+    pub size: [f32; 2],
+    pub height_scale: f32,
+    pub height_range: [f32; 2],
 }
 
 #[derive(Debug, Serialize)]
@@ -252,7 +264,7 @@ pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectE
 }
 
 /// Resolves an asset by UUID, project-relative path, or asset-root-relative path.
-/// Model products, when supported, are imported in memory.
+/// Heightfield and supported model products are imported in memory.
 pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
     let asset = index.resolve(target)?;
@@ -271,6 +283,7 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
         settings_ron: asset.meta.settings_ron().into(),
         products: Vec::new(),
         model: None,
+        heightfield: None,
         diagnostics: index.diagnostics(),
     };
     if report.importer == MODEL_IMPORTER {
@@ -290,6 +303,11 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
             diagnostic.asset_id = Some(asset.id);
             report.diagnostics.push(diagnostic);
         }
+    }
+    if report.importer == nara_asset::HEIGHTFIELD_IMPORTER
+        && let Err(error) = heightfield::inspect(&index, asset, &mut report)
+    {
+        return Err(error.with_context(report.diagnostics));
     }
     report.ok = diagnostics_ok(&report.diagnostics);
     Ok(report)
