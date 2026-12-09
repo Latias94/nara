@@ -784,7 +784,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(
         registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint())
+        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry
@@ -842,6 +842,25 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     assert_eq!((feature_edit.cache_hits, feature_edit.cache_misses), (4, 1));
     let [sprite, _] = read_shaders(fs::read(&feature_edit.archive).unwrap());
     assert!(sprite.contains("return 1.0;"));
+}
+
+#[test]
+fn cook_rejects_sprite_shader_colliding_with_the_normal_coverage_entry_point() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    shader_fixture(project);
+    fs::write(
+        project.join("assets/effect.2d.wesl"),
+        format!("{SPRITE}\nfn fs_coverage_main() {{}}\n"),
+    )
+    .unwrap();
+
+    let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::Asset { id, message, .. }
+        if *id == SHADER.parse().unwrap() && message.contains("fs_coverage_main")),
+        "{error}"
+    );
 }
 
 #[test]

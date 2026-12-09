@@ -288,7 +288,7 @@ fn batch(
             alpha_mode: AlphaMode2d::Blend,
         },
         image: None,
-        normal_map: None,
+        normal_map: NormalMapState::Absent,
         material_extension: None,
         instances: vec![SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, color)],
         tile_chunk,

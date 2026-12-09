@@ -1,12 +1,11 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::collections::HashMap;
 
 use crate::material::SamplerDescriptor;
+use crate::sprite_render::batching::NormalMapState;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
-use nara_render_core::image::{
-    ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat, PreparedImageSnapshot,
-};
+use nara_render_core::image::{ImageColorSpace, ImageContentHash, PreparedImageSnapshot};
 
 const MAX_CACHED_IMAGES: usize = 1024;
 const RETAIN_BINDING_FRAMES: u64 = 3;
@@ -14,6 +13,8 @@ const RETAIN_BINDING_FRAMES: u64 = 3;
 pub(super) struct SpriteTextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
     bindings: HashMap<Option<ImageContentHash>, ImageBindings>,
+    flat_normal_linear: wgpu::TextureView,
+    flat_normal_srgb: wgpu::TextureView,
 }
 
 struct ImageBindings {
@@ -23,7 +24,7 @@ struct ImageBindings {
 }
 
 impl SpriteTextureCache {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_scene_texture"),
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
@@ -31,6 +32,12 @@ impl SpriteTextureCache {
         Self {
             layout,
             bindings: HashMap::new(),
+            flat_normal_linear: create_flat_normal(device, queue, wgpu::TextureFormat::Rgba8Unorm),
+            flat_normal_srgb: create_flat_normal(
+                device,
+                queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            ),
         }
     }
 
@@ -51,42 +58,29 @@ impl SpriteTextureCache {
         ctx.sampled_prepared_image(snapshot.resource())
     }
 
-    /// Missing or pending normal images use the same device image cache as resident images.
-    pub(super) fn flat_normal(
-        ctx: &mut RenderPassContext<'_>,
-        color_space: ImageColorSpace,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        static LINEAR: OnceLock<ImageAsset> = OnceLock::new();
-        static SRGB: OnceLock<ImageAsset> = OnceLock::new();
-        let asset = match color_space {
-            ImageColorSpace::Linear => &LINEAR,
-            ImageColorSpace::Srgb => &SRGB,
+    pub(super) fn flat_normal(&self, color_space: ImageColorSpace) -> &wgpu::TextureView {
+        match color_space {
+            ImageColorSpace::Linear => &self.flat_normal_linear,
+            ImageColorSpace::Srgb => &self.flat_normal_srgb,
         }
-        .get_or_init(|| {
-            ImageAsset::new(
-                ImageExtent::new(1, 1),
-                ImageFormat::Rgba8,
-                color_space,
-                vec![128, 128, 255, 255],
-            )
-            .expect("a one-pixel flat normal has a valid image extent and payload")
-        });
-        ctx.sampled_image(asset)
     }
 
     pub(super) fn normal_view(
+        &self,
         ctx: &mut RenderPassContext<'_>,
-        snapshot: Option<&PreparedImageSnapshot>,
+        state: &NormalMapState,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
-        let Some(snapshot) = snapshot else {
-            return Self::flat_normal(ctx, ImageColorSpace::Linear);
+        let NormalMapState::Ready(snapshot) = state else {
+            return Ok(self.flat_normal_linear.clone());
         };
         match Self::view(ctx, snapshot) {
-            Err(WgpuRenderError::TargetsBusy) => {
-                if let Some(waker) = ctx.gpu_context().callbacks().redraw_waker() {
+            Err(error @ (WgpuRenderError::TargetsBusy | WgpuRenderError::Capacity(_))) => {
+                if matches!(error, WgpuRenderError::TargetsBusy)
+                    && let Some(waker) = ctx.gpu_context().callbacks().redraw_waker()
+                {
                     waker.wake_by_ref();
                 }
-                Self::flat_normal(ctx, snapshot.resource().color_space())
+                Ok(self.flat_normal(snapshot.resource().color_space()).clone())
             }
             result => result,
         }
@@ -137,4 +131,34 @@ impl SpriteTextureCache {
         });
         Ok(binding.clone())
     }
+}
+
+fn create_flat_normal(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nara_2d_flat_normal"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // The device fallback is available regardless of the asset upload budget.
+    queue.write_texture(
+        texture.as_image_copy(),
+        &[128, 128, 255, 255],
+        wgpu::TexelCopyBufferLayout::default(),
+        size,
+    );
+    texture.create_view(&Default::default())
 }

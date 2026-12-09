@@ -53,6 +53,7 @@ fn vs_main(
     @location(5) uv_size: vec2<f32>,
     @if(NORMAL_LIGHTING) @location(6) normal_basis: vec4<f32>,
     @if(NORMAL_LIGHTING) @location(7) normal_encoding: u32,
+    @if(NORMAL_LIGHTING) @location(8) normal_uv_bounds: vec4<f32>,
 ) -> VertexOutput {
     let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
@@ -71,6 +72,7 @@ fn vs_main(
     output.uv = uv_min + local_uv * uv_size;
     @if(NORMAL_LIGHTING) output.normal_basis = normal_basis;
     @if(NORMAL_LIGHTING) output.normal_encoding = normal_encoding;
+    @if(NORMAL_LIGHTING) output.normal_uv_bounds = normal_uv_bounds;
     return output;
 }
 
@@ -81,13 +83,48 @@ fn nara_normal_material_color(input: VertexOutput) -> vec4<f32> {
 }
 
 @if(NORMAL_LIGHTING)
-fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
-    var encoded = textureSample(nara_normal_map, sprite_sampler, input.uv).rgb;
-    if input.normal_encoding == 2u {
-        // Prefer linear-authored maps. Recover encoded normals for sRGB image products.
-        encoded = linear_to_srgb(encoded);
+fn nara_load_srgb_normal(texel: vec2<i32>) -> vec3<f32> {
+    let encoded = round(linear_to_srgb(textureLoad(nara_normal_map, texel, 0).rgb) * 255.0) / 255.0;
+    return encoded * 2.0 - 1.0;
+}
+
+@if(NORMAL_LIGHTING)
+fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
+    // Compute gradients in uniform control flow for the hardware-filtered full image path.
+    let dx = dpdx(input.uv);
+    let dy = dpdy(input.uv);
+    let bounds = input.normal_uv_bounds;
+    let atlased = any(bounds != vec4(0.0, 0.0, 1.0, 1.0));
+    if input.normal_encoding != 2u && !atlased {
+        let encoded = textureSampleGrad(nara_normal_map, sprite_sampler, input.uv, dx, dy).rgb;
+        return encoded * 2.0 - 1.0;
     }
-    var mapped = clamp(encoded, vec3(0.0), vec3(1.0)) * 2.0 - 1.0;
+
+    let extent = vec2<f32>(textureDimensions(nara_normal_map));
+    // Keep only base texel centers inside the frame. For a sub-texel region (including a
+    // 1x1 fallback view of a larger atlas), use the texel nearest the region's midpoint.
+    let midpoint = clamp(floor((bounds.xy + bounds.zw) * 0.5 * extent), vec2(0.0), extent - 1.0);
+    let first = max(min(ceil(bounds.xy * extent - 0.5), midpoint), vec2(0.0));
+    let last = min(max(floor(bounds.zw * extent - 0.5), midpoint), extent - 1.0);
+    let position = clamp(input.uv * extent - 0.5, first, last);
+    if input.normal_encoding == 2u {
+        // Decode each texel before filtering so the sampler's sRGB conversion cannot bias
+        // interpolation. Clamp the upper tap too, including when the weight is zero.
+        let low = vec2<i32>(floor(position));
+        let high = min(low + vec2(1), vec2<i32>(last));
+        let weight = fract(position);
+        let top = mix(nara_load_srgb_normal(low), nara_load_srgb_normal(vec2(high.x, low.y)), weight.x);
+        let bottom = mix(nara_load_srgb_normal(vec2(low.x, high.y)), nara_load_srgb_normal(high), weight.x);
+        return mix(top, bottom, weight.y);
+    }
+    // Atlas mip levels may already contain texels blended across frame boundaries.
+    let encoded = textureSampleLevel(nara_normal_map, sprite_sampler, (position + 0.5) / extent, 0.0).rgb;
+    return encoded * 2.0 - 1.0;
+}
+
+@if(NORMAL_LIGHTING)
+fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
+    var mapped = nara_sample_normal(input);
     // Treat the neutral texel's quantized tangent components as exactly zero.
     mapped = vec3(select(mapped.xy, vec2(0.0), abs(mapped.xy) <= vec2(0.00393)), mapped.z);
     if input.normal_encoding == 1u {

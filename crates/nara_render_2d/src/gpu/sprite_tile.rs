@@ -7,9 +7,9 @@ use nara_render_core::{
     CapturedRenderTime, Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d,
     RenderPresentationStamp, RenderTarget, ViewDimension, ViewLoadOp, ViewportRect,
     gpu::{
-        GpuEpoch, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPassRegistry,
-        RenderPipelineCache, RenderPresentationHook, RenderTargetView, RenderViewPass, ViewGraph,
-        WgpuRenderError, begin_color_pass, premultiplied_clear_color,
+        GpuContext, GpuEpoch, GraphPass, PooledTextureDescriptor, RenderPassContext,
+        RenderPassRegistry, RenderPipelineCache, RenderPresentationHook, RenderTargetView,
+        RenderViewPass, ViewGraph, WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
     graph::PassId,
     shader::builtin::MSAA_DEPTH,
@@ -20,7 +20,7 @@ use crate::{
     gpu::LightPass2d,
     lighting::{LightingSnapshot2d, LightingSources},
     material::AlphaMode2d,
-    sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteBatches},
+    sprite_render::batching::{NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches},
     sprite_render::presentation::{
         DrawPosition, PickLiveness, PresentedPick2d, PresentedSpritePicks2d, PresentedTarget2d,
     },
@@ -30,7 +30,7 @@ use super::lighting::{LightingLayers, PreparedLighting, SOURCE_FORMAT, ShadowGri
 use geometry::{BatchGeometry, FrameGeometry, TileBuffers};
 use meshes::{Indices, MeshBuffers2d, MeshQueue, QueuedMesh};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
-use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials, RejectedPipelines};
+use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials};
 pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
 use textures::SpriteTextureCache;
 use view_uniform::{VIEW_UNIFORM_BYTES, WgpuTileView, WgpuViewUniform};
@@ -105,26 +105,40 @@ impl SpriteTilePass {
         }
     }
 
-    fn stage_custom_pipelines(&self, graph: &ViewGraph<'_>, lighting: &ViewLighting) {
+    fn stage_custom_pipelines(
+        &self,
+        graph: &ViewGraph<'_>,
+        view: &ExtractedView,
+        lighting: &ViewLighting,
+    ) {
         let candidates = &self.custom_batches[graph.view_index()];
         if candidates.is_empty() {
             return;
         }
-        let device = graph.device();
         let mut scene = self.native.borrow_mut();
         let submission = self.frame.saturating_add(1);
-        let native = NativeScene::get(&mut scene, device, submission);
+        let Some(native) = scene.as_mut() else { return };
         let target = lighting.draw_target(graph.format());
         for &index in candidates {
             let batch = &self.sprites.as_slice()[index];
             if let Some(material) = &batch.material_extension {
                 let draw = native.pipeline_key(batch, target, lighting.normal_mapped(batch));
                 native.pipelines.stage_custom(
-                    device,
+                    &native.gpu,
                     &native.textures.layout,
                     draw,
                     material.binding.generation(),
                     submission,
+                    || {
+                        self.draw_owners.replaces_active(
+                            &native.materials,
+                            batch,
+                            index,
+                            view,
+                            draw,
+                            &material.binding,
+                        )
+                    },
                 );
             }
         }
@@ -145,7 +159,7 @@ impl SpriteTilePass {
             return Ok(());
         }
         let submission = self.frame;
-        let native = NativeScene::get(self.native.get_mut(), ctx.device, submission);
+        let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), submission);
         native.diagnostics = self.diagnostics.clone();
         let mut custom = HashMap::new();
         let selected;
@@ -347,6 +361,10 @@ impl SpriteTilePass {
 }
 
 impl RenderViewPass for SpriteTilePass {
+    fn prepare_device(&mut self, gpu: &GpuContext) {
+        NativeScene::get(self.native.get_mut(), gpu, self.frame);
+    }
+
     fn begin_frame_extraction(
         &mut self,
         world: &World,
@@ -429,8 +447,7 @@ impl RenderViewPass for SpriteTilePass {
                 }
             }
         }
-        if !self.planning
-            && stamp.submission_id.is_some()
+        if (self.planning || stamp.submission_id.is_some())
             && self
                 .custom_batches
                 .iter()
@@ -491,7 +508,7 @@ impl RenderViewPass for SpriteTilePass {
         };
         let color = graph.next_version(base_color);
         let lighting = &self.view_lighting[graph.view_index()];
-        self.stage_custom_pipelines(graph, lighting);
+        self.stage_custom_pipelines(graph, view, lighting);
         if lighting.snapshot.is_some() {
             let descriptor = PooledTextureDescriptor {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -589,7 +606,7 @@ impl RenderViewPass for SpriteTilePass {
             let target = pass.write(0)?.target;
             let preserve_outside = index > 0;
             let mut scene = self.native.borrow_mut();
-            let native = NativeScene::get(&mut scene, ctx.device, self.frame);
+            let native = NativeScene::get(&mut scene, ctx.gpu_context(), self.frame);
             return native.clear_viewport_color(
                 ctx,
                 target,
@@ -669,21 +686,17 @@ impl RenderViewPass for SpriteTilePass {
                 shadow_views(lighting, view, pass)?,
             )?;
             let view_draws = &mut self.prepared[index];
-            if let Some(layout) = self
-                .native
-                .get_mut()
-                .as_ref()
-                .and_then(|native| native.pipelines.normal_layout.as_ref())
+            if let Some(native) = self.native.get_mut().as_ref()
+                && let Some(layout) = native.pipelines.normal_layout.as_ref()
             {
-                let flat = SpriteTextureCache::flat_normal(
-                    ctx,
-                    nara_render_core::image::ImageColorSpace::Linear,
-                )?;
+                let flat = native
+                    .textures
+                    .flat_normal(nara_render_core::image::ImageColorSpace::Linear);
                 for draw in &mut view_draws.draws {
                     if let Some(map) = &draw.normal_map {
                         draw.normal_binding = Some(
                             self.lighting
-                                .bind_normal(ctx, &prepared, layout, map, &flat)?,
+                                .bind_normal(ctx, &prepared, layout, map, flat)?,
                         );
                     }
                 }
@@ -884,7 +897,7 @@ impl SpriteBatch {
         !self.unlit
             && self.kind == SpriteBatchKind::Sprite
             && self.tile_chunk.is_none()
-            && self.normal_map.is_some()
+            && !matches!(self.normal_map, NormalMapState::Absent)
     }
 }
 
@@ -934,12 +947,11 @@ struct PreparedView {
 }
 
 struct NativeScene {
-    device: wgpu::Device,
+    gpu: GpuContext,
     frame: u64,
     textures: SpriteTextureCache,
     pipelines: Pipelines,
     materials: LastGoodMaterials,
-    rejected: RejectedPipelines,
     diagnostics: MaterialDrawDiagnostics2d,
     tiles: TileBuffers,
     meshes: MeshBuffers2d,
@@ -950,24 +962,20 @@ struct NativeScene {
 }
 
 impl NativeScene {
-    fn get<'a>(scene: &'a mut Option<Self>, device: &wgpu::Device, frame: u64) -> &'a mut Self {
+    fn get<'a>(scene: &'a mut Option<Self>, gpu: &GpuContext, frame: u64) -> &'a mut Self {
+        let device = gpu.device();
         if scene
             .as_ref()
-            .is_some_and(|native| &native.device != device)
+            .is_some_and(|native| native.gpu.epoch() != gpu.epoch())
         {
             *scene = None;
         }
-        scene.get_or_insert_with(|| Self::new(device, frame))
-    }
-
-    fn new(device: &wgpu::Device, frame: u64) -> Self {
-        Self {
-            device: device.clone(),
+        scene.get_or_insert_with(|| Self {
+            gpu: gpu.clone(),
             frame,
-            textures: SpriteTextureCache::new(device),
+            textures: SpriteTextureCache::new(device, gpu.queue()),
             pipelines: Pipelines::default(),
             materials: LastGoodMaterials::default(),
-            rejected: RejectedPipelines::default(),
             diagnostics: MaterialDrawDiagnostics2d::default(),
             tiles: TileBuffers::default(),
             meshes: MeshBuffers2d::default(),
@@ -975,7 +983,7 @@ impl NativeScene {
             uniforms: UniformBindings::default(),
             clear_shader: None,
             clear_pipelines: RenderPipelineCache::new(device, 8),
-        }
+        })
     }
 
     fn clear_viewport_color(
@@ -1160,7 +1168,7 @@ impl NativeScene {
         let DrawPipelines { color, coverage } = pipelines;
         let normal_map = key
             .normal_mapped
-            .then(|| SpriteTextureCache::normal_view(ctx, batch.normal_map.as_ref()))
+            .then(|| self.textures.normal_view(ctx, &batch.normal_map))
             .transpose()?;
         Ok(Draw {
             source: DrawSource::Sprite(geometry.position),

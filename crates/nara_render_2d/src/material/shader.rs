@@ -18,6 +18,7 @@ use super::{
     declaration::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, Material2dDeclaration},
     hash_string,
 };
+use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 
 #[doc(hidden)]
 pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
@@ -39,6 +40,8 @@ const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
 pub struct MaterialShaderArtifact {
     user_source: Arc<str>,
     source: Arc<str>,
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    normal_source: Arc<str>,
     digest: [u8; 32],
     interface_digest: [u8; 32],
 }
@@ -105,8 +108,8 @@ impl MaterialShaderArtifact {
     /// engine-owned padding. These View values are independent
     /// of authored material parameters and do not create pipeline variants.
     ///
-    /// Both the supplied source and the complete assembled source are limited
-    /// to 1 MiB. Assembly is counted before allocating its source buffer. Layouts
+    /// The supplied source and each assembled variant are limited to 1 MiB.
+    /// Assembly is counted before allocating its source buffer. Layouts
     /// are limited to 32 fields, 65,536 uniform bytes and eight textures. Compiler
     /// diagnostics retain at most 8,192 UTF-8 bytes.
     ///
@@ -156,7 +159,7 @@ impl MaterialShaderArtifact {
     fn compile_with(
         declaration: &Material2dDeclaration,
         source: &str,
-        compile_module: impl FnOnce(&str) -> Result<(naga::Module, ModuleInfo), MaterialShaderError>,
+        compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), MaterialShaderError>,
     ) -> Result<Self, MaterialShaderError> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(MaterialShaderError::SourceLimit(format!(
@@ -166,48 +169,20 @@ impl MaterialShaderArtifact {
         if source.trim().is_empty() {
             return Err(MaterialShaderError::EmptySource);
         }
-        let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
-        write_shader(
-            &mut counter,
-            __STOCK_QUAD_SHADER_SOURCE,
-            declaration,
-            source,
-        )
-        .map_err(|_| {
-            MaterialShaderError::SourceLimit(format!(
-                "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
-            ))
-        })?;
-        let mut assembled = String::with_capacity(counter.bytes());
-        write_shader(
-            &mut assembled,
-            __STOCK_QUAD_SHADER_SOURCE,
-            declaration,
-            source,
-        )
-        .map_err(|_| {
-            MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
-        })?;
+        let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE, declaration, source)?;
+        let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL, declaration, source)?;
         let (module, info) = compile_module(&assembled)?;
         validate_interface(declaration, &module)?;
-        if declaration.alpha_mode() == AlphaMode2d::Opaque
-            && module
-                .entry_points
-                .iter()
-                .enumerate()
-                .any(|(index, entry)| {
-                    entry.name == "fs_opaque" && info.get_entry_point(index).may_kill
-                })
-        {
-            return Err(MaterialShaderError::Interface(
-                "an opaque material fragment must preserve raster coverage".to_owned(),
-            ));
-        }
+        validate_opaque_coverage(declaration, &module, &info)?;
         let interface_digest = interface_digest(declaration, &module)?;
+        let (normal_module, normal_info) = compile_module(&normal_source)?;
+        validate_opaque_coverage(declaration, &normal_module, &normal_info)?;
         let digest = *blake3::hash(assembled.as_bytes()).as_bytes();
         Ok(Self {
             user_source: Arc::from(source),
             source: Arc::from(assembled),
+            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+            normal_source: Arc::from(normal_source),
             digest,
             interface_digest,
         })
@@ -225,18 +200,9 @@ impl MaterialShaderArtifact {
         &self.user_source
     }
 
-    /// The renderer validates this engine-owned variant when a sprite requires normals.
     #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-    pub(crate) fn normal_shader_source(&self, declaration: &Material2dDeclaration) -> String {
-        let mut source = String::new();
-        write_shader(
-            &mut source,
-            crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL,
-            declaration,
-            self.user_source(),
-        )
-        .expect("writing WGSL into a String is infallible");
-        source
+    pub(crate) fn normal_shader_source(&self) -> &str {
+        &self.normal_source
     }
 
     /// Returns the BLAKE3 digest of the exact complete source bytes.
@@ -308,6 +274,46 @@ fn write_shader(
     writer.write_str("\n")?;
     writer.write_str(source)?;
     writer.write_str("\n")
+}
+
+fn assemble_shader(
+    stock: &str,
+    declaration: &Material2dDeclaration,
+    source: &str,
+) -> Result<String, MaterialShaderError> {
+    let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
+    write_shader(&mut counter, stock, declaration, source).map_err(|_| {
+        MaterialShaderError::SourceLimit(format!(
+            "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
+        ))
+    })?;
+    let mut assembled = String::with_capacity(counter.bytes());
+    write_shader(&mut assembled, stock, declaration, source).map_err(|_| {
+        MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
+    })?;
+    Ok(assembled)
+}
+
+fn validate_opaque_coverage(
+    declaration: &Material2dDeclaration,
+    module: &naga::Module,
+    info: &ModuleInfo,
+) -> Result<(), MaterialShaderError> {
+    if declaration.alpha_mode() == AlphaMode2d::Opaque
+        && module
+            .entry_points
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| {
+                matches!(entry.name.as_str(), "fs_opaque" | "fs_coverage_opaque")
+                    && info.get_entry_point(index).may_kill
+            })
+    {
+        return Err(MaterialShaderError::Interface(
+            "an opaque material fragment must preserve raster coverage".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_interface(

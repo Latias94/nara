@@ -535,7 +535,7 @@ fn extract_slices(
             let start = Vec2::new(x.uvs[column], y.uvs[row]);
             let end = Vec2::new(x.uvs[column + 1], y.uvs[row + 1]);
             let mut quad = sprite.clone();
-            if sprite.material_extension.is_some() {
+            if sprite.material_extension.is_some() || sprite.normal_map.is_some() {
                 quad.slice_uv = Some(SliceUv {
                     uv,
                     borders,
@@ -560,7 +560,7 @@ fn extract_slices(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct SliceUv {
-    uv: TextureUvRect,
+    pub(super) uv: TextureUvRect,
     borders: NineSlice,
     size: Vec2,
     column: usize,

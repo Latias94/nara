@@ -5,7 +5,7 @@ use std::sync::{
 
 use crate::AudioError;
 
-/// Estimated mixer DSP memory limit, including active chains and replacements in flight.
+/// Estimated mixer DSP memory limit, including voice sends and chains in flight.
 pub const MAX_MIXER_DSP_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,16 +63,21 @@ impl DspBudget {
     }
 
     /// Called on the control thread after checking the total cost of the operation.
-    pub(super) fn reserve(&self, bytes: usize) -> DspReservation {
+    pub(crate) fn reserve(&self, bytes: usize) -> DspReservation {
         self.0.bytes.fetch_add(bytes, Ordering::Relaxed);
         DspReservation {
             budget: self.clone(),
             bytes,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.0.bytes.load(Ordering::Relaxed)
+    }
 }
 
-pub(super) struct DspReservation {
+pub(crate) struct DspReservation {
     budget: DspBudget,
     bytes: usize,
 }

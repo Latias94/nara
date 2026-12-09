@@ -361,8 +361,8 @@ impl AudioMixer {
         self.reap_voices();
     }
 
-    fn reap_voices(&mut self) {
-        for bus in self.buses.values_mut() {
+    fn reap_voices(&self) {
+        for bus in self.buses.values() {
             bus.voices.reap();
         }
     }
@@ -424,13 +424,14 @@ impl AudioMixer {
         let index = self.buses.len();
         let parent_index = self.buses.get(parent).map(|bus| bus.index);
         let (send_tap, send_routes) = self.sends.bus_routes(index, parent_index).unzip();
-        let voice_sends = send_tap.as_ref().map(SendTap::voice_bus);
+        let budget = self.master.effects.budget();
+        let voice_sends = send_tap.as_ref().map(|tap| tap.voice_bus(budget));
         let mut builder = TrackBuilder::new();
         let mut mix = BusMix::new(
             |effect| builder.add_built_effect(effect),
             None,
             send_tap,
-            self.master.effects.budget(),
+            budget,
         );
         let mut parent_gate = None;
         let track = if *parent == AudioBusId::MASTER {
@@ -901,6 +902,70 @@ pub(super) fn tween(duration: Duration) -> Tween {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_send_taps_reserve_budget_lazily_and_release_it_after_reclaim() {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let room = AudioSendId::new("room");
+        mixer
+            .add_reverb_send(room, ReverbSendConfig::default())
+            .unwrap();
+        let (slot, revision) = mixer.spatial_send_route("room").unwrap();
+        let mut wet = SpatialSendLevels::default();
+        wet[slot] = SpatialSend {
+            revision,
+            level: 1.0,
+        };
+        let budget = mixer.master.effects.budget().clone();
+        let baseline = budget.used_bytes();
+        let clip = AudioClip(kira::sound::static_sound::StaticSoundData {
+            sample_rate: 48_000,
+            frames: [Frame::from_mono(0.5); 48].into(),
+            settings: Default::default(),
+            slice: None,
+        });
+        let settings = VoiceSettings {
+            clock_mode: Some(AudioClockMode::Gameplay),
+            looping: true,
+            ..Default::default()
+        };
+        let mut voice = mixer
+            .start_sound(&clip, &AudioBusId::SFX, settings)
+            .unwrap();
+        assert!(voice.set_spatial_sends(SpatialSendLevels::default()));
+        assert!(!voice.has_spatial_send_tap());
+        assert_eq!(budget.used_bytes(), baseline);
+
+        let limit = crate::MAX_MIXER_DSP_MEMORY_BYTES;
+        let rest = budget.reserve(limit - baseline);
+        assert!(!voice.set_spatial_sends(wet));
+        assert!(!voice.has_spatial_send_tap());
+        assert_eq!(budget.used_bytes(), limit);
+        drop(rest);
+
+        assert!(voice.set_spatial_sends(wet));
+        assert!(voice.has_spatial_send_tap());
+        let wet_bytes = budget.used_bytes();
+        assert!(wet_bytes > baseline);
+        assert!(budget.check(limit - baseline).is_err());
+        mixer.advance_mock(Duration::from_millis(1));
+        voice.release();
+        drop(voice);
+        assert_eq!(budget.used_bytes(), wet_bytes);
+        mixer.advance_mock(Duration::ZERO);
+        assert_eq!(budget.used_bytes(), baseline);
+
+        // Also reclaim a published tap when its voice is removed before the callback adopts it.
+        let mut voice = mixer
+            .start_sound(&clip, &AudioBusId::SFX, settings)
+            .unwrap();
+        assert!(voice.set_spatial_sends(wet));
+        assert_eq!(budget.used_bytes(), wet_bytes);
+        voice.release();
+        drop(voice);
+        mixer.advance_mock(Duration::from_millis(1));
+        assert_eq!(budget.used_bytes(), baseline);
+    }
 
     #[test]
     fn master_limiter_sanitizes_nonfinite_input_and_recovers() {

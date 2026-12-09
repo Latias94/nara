@@ -58,6 +58,8 @@ impl Default for SpatialAudio3d {
 /// A zone contributes according to the nearer of the active listener and spatial emitter.
 /// The highest priority with a positive contribution takes precedence. At equal priority,
 /// each return uses its strongest zone, and combined send gain is capped at one.
+/// Each voice feeds its sends before bus inserts, with gain from its bus and ancestor buses.
+/// Voices sharing a bus can therefore feed different reverb zones independently.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "schema",

@@ -65,17 +65,17 @@ fn pending_validation_waits_for_completion_and_uses_the_latest_redraw_waker() {
     let first_waker = Waker::from(Arc::clone(&first));
     let latest_waker = Waker::from(Arc::clone(&latest));
 
-    assert!(matches!(state.poll(None), Poll::Pending));
-    assert!(matches!(state.poll(Some(&first_waker)), Poll::Pending));
-    assert!(matches!(state.poll(Some(&latest_waker)), Poll::Pending));
+    assert!(matches!(state.poll(0, None), Poll::Pending));
+    assert!(matches!(state.poll(0, Some(&first_waker)), Poll::Pending));
+    assert!(matches!(state.poll(0, Some(&latest_waker)), Poll::Pending));
     Completion::settle(&signal, Ok(()));
     assert_eq!(first.0.load(Ordering::Relaxed), 0);
     assert_eq!(latest.0.load(Ordering::Relaxed), 1);
     assert!(matches!(
-        state.poll(Some(&latest_waker)),
+        state.poll(0, Some(&latest_waker)),
         Poll::Ready(Ok(&42))
     ));
-    assert!(matches!(state.poll(None), Poll::Ready(Ok(&42))));
+    assert!(matches!(state.poll(0, None), Poll::Ready(Ok(&42))));
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn rejected_async_candidate_never_becomes_draw_ready() {
     let redraws = Arc::new(Redraws::default());
     let waker = Waker::from(Arc::clone(&redraws));
 
-    assert!(matches!(state.poll(Some(&waker)), Poll::Pending));
+    assert!(matches!(state.poll(0, Some(&waker)), Poll::Pending));
     Completion::settle(
         &signal,
         Err(WgpuRenderError::Validation("invalid candidate".into())),
@@ -92,7 +92,7 @@ fn rejected_async_candidate_never_becomes_draw_ready() {
     assert_eq!(redraws.0.load(Ordering::Relaxed), 1);
     for _ in 0..3 {
         assert!(matches!(
-            state.poll(Some(&waker)),
+            state.poll(0, Some(&waker)),
             Poll::Ready(Err(WgpuRenderError::Validation(message))) if message == "invalid candidate"
         ));
     }

@@ -245,6 +245,11 @@ impl SpriteInstance {
         }
     }
 
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn normal_region(&self) -> TextureUvRect {
+        self.slice_uv.map_or(self.uv, |slice| slice.uv)
+    }
+
     pub(super) fn vertex_bits(self) -> [u32; 14] {
         [
             self.center.x,
@@ -285,6 +290,14 @@ impl SpriteInstance {
     }
 }
 
+/// The optional normal map captured for a sprite draw.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NormalMapState {
+    Absent,
+    Pending,
+    Ready(PreparedImageSnapshot),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueuedSpriteItem {
     /// Runtime entity that produced this exact queued item.
@@ -300,7 +313,7 @@ pub struct QueuedSpriteItem {
     pub world_sort_y: f32,
     pub material: SpriteMaterialKey,
     pub image: Option<PreparedImageSnapshot>,
-    pub normal_map: Option<PreparedImageSnapshot>,
+    pub normal_map: NormalMapState,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     pub source_order: u64,
     pub instance: SpriteInstance,
@@ -405,7 +418,7 @@ pub struct SpriteBatch {
     pub sort_key: i32,
     pub material: SpriteMaterialKey,
     pub image: Option<PreparedImageSnapshot>,
-    pub normal_map: Option<PreparedImageSnapshot>,
+    pub normal_map: NormalMapState,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     /// Visible clip-space quads. Resident tiles reference their world-space geometry separately.
     pub instances: Vec<SpriteInstance>,

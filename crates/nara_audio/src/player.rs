@@ -3,7 +3,7 @@ use std::time::Duration;
 use bevy_ecs::{
     lifecycle::HookContext,
     prelude::{Changed, Component, Entity, EntityEvent, Query, Res, ResMut, With, World},
-    system::{Commands, SystemParam},
+    system::{Commands, Local, SystemParam},
     world::DeferredWorld,
 };
 use kira::{
@@ -21,7 +21,10 @@ use crate::{
         MAX_PITCH, MIN_PITCH, RoutedVoice, SpatialSendLevels, VoiceSettings, decibels, loop_region,
         tween, validate_pitch, validate_volume,
     },
-    spatial::{ListenerPose2d, ListenerPose3d, SpatialMix, reverb_sends, world_position},
+    spatial::{
+        ListenerPose2d, ListenerPose3d, ResolvedReverbZone, SpatialMix, resolve_reverb_zones,
+        reverb_sends, world_position,
+    },
 };
 
 /// A clip and the controls for its ECS-owned playback.
@@ -258,7 +261,7 @@ impl AudioPlayback {
     fn update(
         &mut self,
         player: &AudioPlayer,
-        settings: Result<VoiceSettings, AudioError>,
+        settings: impl FnOnce(&AudioMixer) -> Result<VoiceSettings, AudioError>,
         clips: &Assets<AudioClip>,
         states: Option<&AssetStates>,
         mixer: &mut AudioMixer,
@@ -324,7 +327,7 @@ impl AudioPlayback {
                 Some(PlaybackCommand::Resume) => PlaybackState::Playing,
                 _ => self.state,
             };
-            let settings = match settings {
+            let settings = match settings(mixer) {
                 Ok(settings) => settings,
                 Err(error) => {
                     self.fail(error);
@@ -350,7 +353,7 @@ impl AudioPlayback {
                 return None;
             };
             let duration = clip.duration();
-            let started = settings.and_then(|mut settings| {
+            let started = settings(mixer).and_then(|mut settings| {
                 settings.fade_in = self.fade_in;
                 settings.start = seek_position(
                     self.seek.take().unwrap_or_default(),
@@ -359,13 +362,18 @@ impl AudioPlayback {
                 );
                 mixer
                     .start_sound(clip, &player.bus, settings)
-                    .map(|routed| PlayerVoice {
-                        routed,
-                        settings,
-                        duration,
-                        paused: false,
-                        stopping: false,
-                        paused_seek: None,
+                    .map(|routed| {
+                        if !routed.has_spatial_send_tap() {
+                            settings.spatial_sends = SpatialSendLevels::default();
+                        }
+                        PlayerVoice {
+                            routed,
+                            settings,
+                            duration,
+                            paused: false,
+                            stopping: false,
+                            paused_seek: None,
+                        }
                     })
             });
             match started {
@@ -418,7 +426,7 @@ impl PlayerVoice {
         self.paused_seek = (self.paused || self.routed.is_paused()).then_some(position);
     }
 
-    fn update(&mut self, settings: VoiceSettings, clock_mode: AudioClockMode, paused: bool) {
+    fn update(&mut self, mut settings: VoiceSettings, clock_mode: AudioClockMode, paused: bool) {
         let handle = &mut self.routed.handle;
         if self.paused != paused {
             if paused {
@@ -450,8 +458,10 @@ impl PlayerVoice {
         if settings.occlusion != self.settings.occlusion {
             self.routed.set_occlusion(settings.occlusion, smooth);
         }
-        if settings.spatial_sends != self.settings.spatial_sends {
-            self.routed.set_spatial_sends(settings.spatial_sends);
+        if settings.spatial_sends != self.settings.spatial_sends
+            && !self.routed.set_spatial_sends(settings.spatial_sends)
+        {
+            settings.spatial_sends = self.settings.spatial_sends;
         }
         if !self.paused && !self.routed.is_paused() {
             self.paused_seek = None;
@@ -530,6 +540,7 @@ pub struct AudioPlayerUpdate<'w, 's> {
     listeners: Query<'w, 's, ListenerQuery2d, With<AudioListener>>,
     listeners_3d: Query<'w, 's, ListenerQuery3d, With<AudioListener3d>>,
     zones: Query<'w, 's, ReverbZoneQuery>,
+    resolved_zones: Local<'s, Vec<ResolvedReverbZone>>,
     doppler: Res<'w, AudioDopplerSettings>,
     players: Query<'w, 's, PlayerQuery>,
 }
@@ -552,7 +563,8 @@ impl AudioPlayerUpdate<'_, '_> {
             })
             .min_by_key(|(entity, _)| entity.to_bits())
             .map(|(_, pose)| pose);
-        let zones_active = self.mixer.has_reverb_sends() && !self.zones.is_empty();
+        let zones_active = self.mixer.has_reverb_sends();
+        let mut zones_resolved = false;
 
         for (
             entity,
@@ -572,38 +584,45 @@ impl AudioPlayerUpdate<'_, '_> {
             if clock.is_some_and(|mode| player.clock_mode != mode) {
                 continue;
             }
-            let attenuation = attenuation.copied().unwrap_or_default();
-            let spatial = if let Some(spatial_3d) = spatial_3d {
-                SpatialMix::spatial_3d(
-                    *spatial_3d,
-                    attenuation,
-                    cone,
-                    global_3d,
-                    listener_3d,
-                    velocity,
-                    *self.doppler,
-                )
-            } else {
-                spatial.map_or(SpatialMix::CENTER, |spatial| {
-                    SpatialMix::spatial_2d(
-                        *spatial,
+            let settings = |mixer: &AudioMixer| {
+                let attenuation = attenuation.copied().unwrap_or_default();
+                let spatial = if let Some(spatial_3d) = spatial_3d {
+                    SpatialMix::spatial_3d(
+                        *spatial_3d,
                         attenuation,
-                        world_position(global, position),
-                        listener,
+                        cone,
+                        global_3d,
+                        listener_3d,
+                        velocity,
+                        *self.doppler,
                     )
-                })
+                } else {
+                    spatial.map_or(SpatialMix::CENTER, |spatial| {
+                        SpatialMix::spatial_2d(
+                            *spatial,
+                            attenuation,
+                            world_position(global, position),
+                            listener,
+                        )
+                    })
+                };
+                let sends = match (spatial_3d, global_3d, listener_3d) {
+                    (Some(_), Some(emitter), Some(listener)) if zones_active => {
+                        if !zones_resolved {
+                            resolve_reverb_zones(
+                                mixer,
+                                self.zones.iter(),
+                                listener,
+                                &mut self.resolved_zones,
+                            );
+                            zones_resolved = true;
+                        }
+                        reverb_sends(&self.resolved_zones, emitter.translation())
+                    }
+                    _ => SpatialSendLevels::default(),
+                };
+                player.voice_settings(spatial, occlusion.copied().unwrap_or_default(), sends)
             };
-            let sends = match (spatial_3d, global_3d, listener_3d) {
-                (Some(_), Some(emitter), Some(listener)) if zones_active => reverb_sends(
-                    &self.mixer,
-                    self.zones.iter(),
-                    emitter.translation(),
-                    listener,
-                ),
-                _ => SpatialSendLevels::default(),
-            };
-            let settings =
-                player.voice_settings(spatial, occlusion.copied().unwrap_or_default(), sends);
             if let Some(end) = playback.update(
                 player,
                 settings,
@@ -647,4 +666,153 @@ pub(super) fn update_gameplay_players(mut players: AudioPlayerUpdate) {
 
 pub(super) fn update_realtime_players(mut players: AudioPlayerUpdate) {
     players.run(Some(AudioClockMode::Realtime));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use bevy_ecs::system::RunSystemOnce;
+    use kira::{Frame, sound::static_sound::StaticSoundData};
+    use nara_asset::allocate_anonymous_handle;
+    use nara_core::Vec3;
+
+    use crate::{AudioSendId, ReverbSendConfig};
+
+    use super::*;
+
+    const IMPULSE_DURATION: Duration = Duration::from_millis(1);
+
+    fn impulse() -> AudioClip {
+        let mut frames = [Frame::ZERO; 48];
+        frames[0] = Frame::from_mono(0.5);
+        AudioClip(StaticSoundData {
+            sample_rate: 48_000,
+            frames: frames.into(),
+            settings: Default::default(),
+            slice: None,
+        })
+    }
+
+    fn room_mixer() -> AudioMixer {
+        let mut mixer = AudioMixer::mock().unwrap();
+        mixer
+            .add_reverb_send(
+                AudioSendId::new("room"),
+                ReverbSendConfig {
+                    feedback: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        mixer
+    }
+
+    fn room_zone() -> AudioReverbZone3d {
+        AudioReverbZone3d {
+            send_track: "room".into(),
+            wet_level: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn one_millisecond_impulse_enters_the_zone_return_at_full_wet_gain() {
+        let tail_peak = |use_zone: bool| {
+            let mut world = World::new();
+            let mut mixer = room_mixer();
+            if !use_zone {
+                mixer
+                    .set_bus_send_level(
+                        &AudioBusId::SFX,
+                        &AudioSendId::new("room"),
+                        1.0,
+                        Duration::ZERO,
+                    )
+                    .unwrap();
+            }
+            setup_audio(&mut world, mixer);
+            let clip = allocate_anonymous_handle().unwrap();
+            world
+                .resource_mut::<Assets<AudioClip>>()
+                .insert(clip, impulse());
+            let emitter = world.spawn(AudioPlayer::new(clip)).id();
+            if use_zone {
+                world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+                world.spawn((
+                    room_zone(),
+                    GlobalTransform3d::IDENTITY,
+                    InheritedVisibility::VISIBLE,
+                ));
+                world
+                    .entity_mut(emitter)
+                    .insert((SpatialAudio3d::default(), GlobalTransform3d::IDENTITY));
+            }
+            world.run_system_once(update_audio_players).unwrap();
+            let mut mixer = world.resource_mut::<AudioMixer>();
+            mixer.advance_mock(IMPULSE_DURATION);
+            assert!(mixer.meter_snapshot()[&AudioBusId::SFX].peak_left > 0.25);
+            (1..80)
+                .map(|_| {
+                    mixer.advance_mock(IMPULSE_DURATION);
+                    mixer.meter_snapshot()[&AudioBusId::MASTER].peak_left
+                })
+                .fold(0.0, f32::max)
+        };
+
+        let reference = tail_peak(false);
+        let spatial = tail_peak(true);
+        assert!(reference > 0.001);
+        assert!(
+            (spatial - reference).abs() < 1e-6,
+            "spatial {spatial}, reference {reference}"
+        );
+    }
+
+    #[test]
+    fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
+        let mut mixer = room_mixer();
+        let mut clips = Assets::default();
+        let clip = allocate_anonymous_handle().unwrap();
+        let player = AudioPlayer {
+            autoplay: false,
+            ..AudioPlayer::new(clip)
+        };
+        let mut playback = AudioPlayback::default();
+        let zone = room_zone();
+        let pose = GlobalTransform3d::IDENTITY;
+        let listener = ListenerPose3d::from_global(&pose, None).unwrap();
+        let scans = Cell::new(0);
+        let settings = |mixer: &AudioMixer| {
+            let zone = std::iter::once((&zone, &pose, &InheritedVisibility::VISIBLE))
+                .inspect(|_| scans.set(scans.get() + 1));
+            let mut zones = Vec::new();
+            resolve_reverb_zones(mixer, zone, listener, &mut zones);
+            player.voice_settings(
+                SpatialMix::CENTER,
+                AudioOcclusion::default(),
+                reverb_sends(&zones, Vec3::ZERO),
+            )
+        };
+
+        playback.update(&player, settings, &clips, None, &mut mixer);
+        assert_eq!(playback.state(), PlaybackState::Idle);
+        assert_eq!(scans.get(), 0);
+
+        playback.play();
+        playback.update(&player, settings, &clips, None, &mut mixer);
+        assert_eq!(playback.state(), PlaybackState::WaitingForClip);
+        assert_eq!(scans.get(), 0);
+        clips.insert(clip, impulse());
+        playback.update(&player, settings, &clips, None, &mut mixer);
+        assert_eq!(playback.state(), PlaybackState::Playing);
+        assert_eq!(scans.get(), 1);
+        mixer.advance_mock(Duration::from_millis(2));
+
+        let end = playback.update(&player, settings, &clips, None, &mut mixer);
+        assert!(matches!(end, Some(PlaybackEnd::Natural)));
+        assert_eq!(playback.state(), PlaybackState::Finished);
+        playback.update(&player, settings, &clips, None, &mut mixer);
+        assert_eq!(scans.get(), 1);
+    }
 }

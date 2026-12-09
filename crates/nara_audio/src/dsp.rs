@@ -6,7 +6,7 @@ mod filter;
 mod limiter;
 
 pub use budget::MAX_MIXER_DSP_MEMORY_BYTES;
-pub(crate) use budget::{DspBudget, DspFormat};
+pub(crate) use budget::{DspBudget, DspFormat, DspReservation};
 pub(crate) use chain::{ChainKind, EffectChainControl, chain_memory_bytes};
 pub(crate) use effects::EffectControl;
 pub use effects::{BusEffectConfig, DistortionKind, EqBandKind, FilterMode};

@@ -403,6 +403,10 @@ impl NativeSceneTest {
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let context =
             GpuContext::request_with_optional_immediates(instance, None, immediate_size).unwrap();
+        Self::with_context(context)
+    }
+
+    fn with_context(context: GpuContext) -> Self {
         let target = context.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("sprite_tile_readback"),
             size: wgpu::Extent3d {

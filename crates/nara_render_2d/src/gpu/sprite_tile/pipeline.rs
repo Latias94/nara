@@ -6,7 +6,11 @@ use crate::shader::builtin::{
     SPRITE_QUAD, SPRITE_QUAD_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
-use nara_render_core::gpu::{RenderPipelineCache, WgpuRenderError, texture_layout_entry};
+use nara_render_core::gpu::{
+    GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError, texture_layout_entry,
+};
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 use super::{
     TILE_VIEW_BYTES,
@@ -143,6 +147,13 @@ pub(super) struct CustomPipelines {
     pub(super) layout: wgpu::BindGroupLayout,
 }
 
+struct CustomPipelineEntry {
+    validation: ValidationState<CustomPipelines>,
+    used_at: u64,
+    // The digest-keyed cache owns rejection deduplication for the entry's residency.
+    reported_epoch: Option<GpuEpoch>,
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
@@ -153,7 +164,7 @@ pub(super) struct Pipelines {
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: Option<wgpu::ShaderModule>,
     stock: Option<RenderPipelineCache<PipelineKey>>,
-    custom: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
+    custom: HashMap<CustomPipelineKey, CustomPipelineEntry>,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) next_custom_shader: Option<&'static str>,
 }
@@ -161,88 +172,138 @@ pub(super) struct Pipelines {
 impl Pipelines {
     pub(super) fn prune(&mut self, frame: u64) {
         self.custom
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+            .retain(|_, entry| frame.saturating_sub(entry.used_at) <= 3);
     }
 
     pub(super) fn stage_custom(
         &mut self,
-        device: &wgpu::Device,
+        gpu: &GpuContext,
         texture_layout: &wgpu::BindGroupLayout,
         draw: DrawPipelineKey,
         material: &Material2dGeneration,
         frame: u64,
+        replaces_active: impl FnOnce() -> bool,
     ) {
         let key = CustomPipelineKey::new(draw, material);
-        if let Some((_, used)) = self.custom.get_mut(&key) {
-            *used = frame;
+        if let Some(entry) = self.custom.get_mut(&key) {
+            entry.used_at = frame;
             return;
         }
 
-        let validation =
-            match validate_device(material.declaration(), &device.limits(), draw.normal_mapped) {
-                Ok(()) => {
-                    let normal_source = draw.normal_mapped.then(|| {
-                        material
-                            .shader()
-                            .normal_shader_source(material.declaration())
-                    });
-                    let source = normal_source
-                        .as_deref()
-                        .unwrap_or_else(|| material.shader().source());
-                    #[cfg(all(test, not(target_family = "wasm")))]
-                    let source = self.next_custom_shader.take().unwrap_or(source);
-                    let normal = self.normal_layout(device, draw.normal_mapped);
-                    let (view, vertex) = self.stock_inputs(device, draw.projection, true);
-                    ValidationState::start(device, || {
-                        let shader = create_shader(device, "nara_material_2d", source);
-                        let layout = material_layout(device, material.declaration());
-                        let pipeline_layout = create_layout(
-                            device,
-                            draw.projection,
-                            texture_layout,
-                            Some(&layout),
-                            view,
-                            normal.as_ref(),
-                        );
-                        let create = |target| {
-                            create_pipeline(
-                                device,
-                                PipelineKey {
-                                    target,
-                                    alpha: draw.alpha,
-                                    projection: draw.projection,
-                                    normal_mapped: draw.normal_mapped,
-                                },
-                                &pipeline_layout,
-                                &shader,
-                                vertex,
-                            )
-                        };
-                        let (color, coverage) = draw.targets();
-                        CustomPipelines {
-                            draw: DrawPipelines {
-                                color: create(color),
-                                coverage: coverage.map(create),
-                            },
-                            layout,
-                        }
-                    })
+        let device = gpu.device();
+        let validation = if let Err(error) =
+            validate_device(material.declaration(), &device.limits(), draw.normal_mapped)
+        {
+            ValidationState::Ready(Err(error))
+        } else {
+            #[cfg(all(test, not(target_family = "wasm")))]
+            let test_shader = self.next_custom_shader.take();
+            let normal = self.normal_layout(device, draw.normal_mapped);
+            let (view, vertex) = self.stock_inputs(device, draw.projection, true);
+            let (view, vertex) = (view.cloned(), vertex.cloned());
+            let texture = texture_layout.clone();
+            let material = material.clone();
+            let create = move |device: &wgpu::Device| {
+                let source = if draw.normal_mapped {
+                    material.shader().normal_shader_source()
+                } else {
+                    material.shader().source()
+                };
+                #[cfg(all(test, not(target_family = "wasm")))]
+                let source = test_shader.unwrap_or(source);
+                let shader = create_shader(device, "nara_material_2d", source);
+                let layout = material_layout(device, material.declaration());
+                let pipeline_layout = create_layout(
+                    device,
+                    draw.projection,
+                    &texture,
+                    Some(&layout),
+                    view.as_ref(),
+                    normal.as_ref(),
+                );
+                let create = |target| {
+                    create_pipeline(
+                        device,
+                        PipelineKey {
+                            target,
+                            alpha: draw.alpha,
+                            projection: draw.projection,
+                            normal_mapped: draw.normal_mapped,
+                        },
+                        &pipeline_layout,
+                        &shader,
+                        vertex.as_ref(),
+                    )
+                };
+                let (color, coverage) = draw.targets();
+                CustomPipelines {
+                    draw: DrawPipelines {
+                        color: create(color),
+                        coverage: coverage.map(create),
+                    },
+                    layout,
                 }
-                Err(error) => ValidationState::Ready(Err(error)),
             };
-        self.custom.insert(key, (validation, frame));
+            #[cfg(not(target_family = "wasm"))]
+            let validation = if replaces_active() {
+                let device = device.clone();
+                match NativePipelineJob::start(move || {
+                    validate_custom_pipeline(&device, || create(&device))
+                }) {
+                    Ok(job) => {
+                        job.set_waker(gpu.callbacks().redraw_waker().as_ref());
+                        ValidationState::Compiling {
+                            job,
+                            polled_at: frame,
+                        }
+                    }
+                    Err(WgpuRenderError::TargetsBusy) => return,
+                    Err(error) => ValidationState::Ready(Err(error)),
+                }
+            } else {
+                ValidationState::start(device, || create(device))
+            };
+            #[cfg(target_family = "wasm")]
+            let validation = {
+                let _ = replaces_active;
+                ValidationState::start(device, || create(device))
+            };
+            validation
+        };
+        self.custom.insert(
+            key,
+            CustomPipelineEntry {
+                validation,
+                used_at: frame,
+                reported_epoch: None,
+            },
+        );
     }
 
     pub(super) fn custom(
         &mut self,
         draw: DrawPipelineKey,
         material: &Material2dGeneration,
+        frame: u64,
+        epoch: GpuEpoch,
         waker: Option<&Waker>,
-    ) -> Poll<Result<&CustomPipelines, &WgpuRenderError>> {
+    ) -> Result<Option<&CustomPipelines>, &WgpuRenderError> {
         let key = CustomPipelineKey::new(draw, material);
-        self.custom
-            .get_mut(&key)
-            .map_or(Poll::Pending, |(state, _)| state.poll(waker))
+        let Some(entry) = self.custom.get_mut(&key) else {
+            // A full compiler queue can be retried on the next frame.
+            if let Some(waker) = waker {
+                waker.wake_by_ref();
+            }
+            return Ok(None);
+        };
+        match entry.validation.poll(frame, waker) {
+            Poll::Ready(Ok(pipelines)) => Ok(Some(pipelines)),
+            Poll::Ready(Err(error)) if entry.reported_epoch != Some(epoch) => {
+                entry.reported_epoch = Some(epoch);
+                Err(error)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn stock(

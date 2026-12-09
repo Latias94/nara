@@ -31,9 +31,9 @@ pub use crate::sprite_render::types::SpriteRenderStats;
 #[doc(hidden)]
 pub use crate::sprite_render::types::SpriteTileChunk;
 pub(crate) use crate::sprite_render::types::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem,
-    QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
-    SpriteMaterialKey, TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, NormalMapState, PreparedMaterial2d,
+    QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+    SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
 use crate::{picking::PointerPickEvent2d, trail::record_trails};
 
@@ -42,7 +42,7 @@ use crate::{picking::PointerPickEvent2d, trail::record_trails};
 pub mod batching {
     pub use crate::sprite::SpriteMaterial as ExtractedSpriteMaterial;
     pub use crate::sprite_render::types::{
-        ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d,
+        ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, NormalMapState, PreparedMaterial2d,
         QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
         SpriteInstance, SpriteMaterialKey, TextureUvRect,
     };
