@@ -438,6 +438,10 @@ impl ViewBatches {
         &self.batches[self.scene_color_opaque..self.transparent]
     }
 
+    pub(super) fn all_opaque(&self) -> &[DrawBatch] {
+        &self.batches[..self.transparent]
+    }
+
     pub(super) fn all(&self) -> &[DrawBatch] {
         &self.batches
     }

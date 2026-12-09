@@ -61,7 +61,7 @@ impl GpuVfx {
         &'a mut self,
         context: &mut RenderPassContext<'_>,
         scene: &'a VfxScene,
-        (view, layers): (&ExtractedView, RenderLayers),
+        (view, layers, jitter): (&ExtractedView, RenderLayers, crate::ViewJitter3d),
         pass: GraphPass<'_>,
         fog: ViewFog,
         frame: u64,
@@ -72,7 +72,7 @@ impl GpuVfx {
         let color = pass.write(0)?.target;
         let depth = pass.read(0)?.target;
         let samples = validate_target(view, color, depth)?;
-        let uniform = self.view.prepare(scene, (view, layers), fog)?;
+        let uniform = self.view.prepare(scene, (view, layers, jitter), fog)?;
         if self.view.items.is_empty() {
             return Ok(None);
         }

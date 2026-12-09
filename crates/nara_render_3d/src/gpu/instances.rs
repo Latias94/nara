@@ -70,18 +70,25 @@ pub(super) struct DrawData {
     // Each affine transform stores three rows; the last row is always (0, 0, 0, 1).
     world_from_local_rows: [[f32; 4]; 3],
     local_from_world_rows: [[f32; 4]; 3],
-    skin_offset: u32,
+    pub(super) skin_offset: u32,
     pub(super) skin_count: u32,
     surface_index: u32,
     flags: u32,
     // The fourth lane stores the signed LOD dither threshold.
-    morph: [u32; 4],
+    pub(super) morph: [u32; 4],
     pub(super) lightmap_uv_rect: [f32; 4],
     pub(super) lightmap_meta: [u32; 4],
     custom: [u32; 4],
 }
 
 impl DrawData {
+    pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
+        for (row, component) in self.world_from_local_rows.iter_mut().zip(origin.to_array()) {
+            row[3] -= component;
+        }
+        self
+    }
+
     pub(super) fn lod_fade(self) -> f32 {
         f32::from_bits(self.morph[3])
     }

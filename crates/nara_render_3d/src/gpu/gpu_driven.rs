@@ -362,7 +362,11 @@ impl GpuDriven {
             .entry((context.frame.target().logical_id(), view.id))
             .or_default();
         let extent = key.viewport.extent();
-        let clip = batches.camera.mapping.world_to_clip_matrix();
+        let metadata = context.view_3d_metadata(view.id).copied();
+        let clip = metadata.map_or_else(
+            || batches.camera.mapping.world_to_clip_matrix(),
+            |metadata| metadata.view_proj,
+        );
         if entry
             .pyramid
             .as_ref()
@@ -371,8 +375,7 @@ impl GpuDriven {
             entry.history.previous = None;
             entry.pyramid = Some(Pyramid::new(context, hiz, extent));
         }
-        let previous_clip = context
-            .view_3d_metadata(view.id)
+        let previous_clip = metadata
             .filter(|metadata| metadata.temporal.history_reset)
             .map_or_else(|| entry.history.previous_clip(key), |_| None);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;

@@ -15,7 +15,11 @@ fn grid(projection: Projection3d) -> ClusterGrid {
 fn grid_with_pose(projection: Projection3d, pose: Mat4) -> ClusterGrid {
     let viewport = ViewportRect::new(13, 17, 160, 90).unwrap();
     let mapping = projection.view_mapping(pose, viewport).unwrap();
-    ClusterGrid::new(Camera::new(mapping).unwrap(), viewport)
+    ClusterGrid::new(
+        Camera::new(mapping).unwrap(),
+        viewport,
+        ViewJitter3d::default(),
+    )
 }
 
 #[test]
@@ -82,7 +86,11 @@ fn an_oblique_far_plane_keeps_spheres_visible_beyond_its_center_depth() {
     clip.x_axis.z += 0.08;
     clip.x_axis.w += 0.08;
     let mapping = ViewMapping3d::new(clip).unwrap();
-    let grid = ClusterGrid::new(Camera::new(mapping).unwrap(), viewport);
+    let grid = ClusterGrid::new(
+        Camera::new(mapping).unwrap(),
+        viewport,
+        ViewJitter3d::default(),
+    );
     let visible = Vec3::new(1.0, 0.0, -33.0);
     let hidden = Vec3::new(-1.0, 0.0, -33.0);
     assert!(mapping.project(visible).unwrap().z > 0.0);

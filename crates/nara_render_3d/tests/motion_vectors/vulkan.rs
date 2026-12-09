@@ -1,0 +1,1045 @@
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+
+use nara_app::{App, FixedTime};
+use nara_asset::{
+    AssetPlugin,
+    model::{
+        MeshAsset, MeshAttributes, MeshMorphTarget, MorphDelta3d, SkeletonAsset, SkeletonJoint,
+        VertexSkin,
+    },
+};
+use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{Entity, World};
+use nara_render_3d::{
+    Camera3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, MeshSkin3d,
+    MotionVectors3d, MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, SkinnedMesh,
+    StandardMaterial, TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, RenderFrameTarget, RenderImagePacket, RenderPlugin, RenderTarget,
+    RenderViewId, ViewMapping3d, ViewportRect,
+    gpu::{
+        GpuWorkStatus, GraphPass, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
+        OffscreenRunnerError, PostProcessPass, PostProcessStage, RenderFrameOutput,
+        RenderPassContext, RenderPassRegistry, Renderer, View3dMetadata, WgpuRenderError,
+        begin_color_pass, render_offscreen_frame, write_rgba8_png,
+    },
+    graph::PassId,
+};
+use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+
+const EXTENT: Extent2d = Extent2d {
+    width: 128,
+    height: 96,
+};
+const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
+const ORTHO: Projection3d = Projection3d::Orthographic {
+    viewport_height: 4.0,
+    near: 0.1,
+    far: 60.0,
+};
+const PERSPECTIVE: Projection3d = Projection3d::Perspective {
+    fov_y: 1.0,
+    near: 0.1,
+    far: Some(150.0),
+};
+const VELOCITY: PassId = PassId(Render3dShared::VELOCITY_LABEL);
+
+#[derive(Clone, Copy)]
+struct Observed {
+    view: ExtractedView,
+    metadata: View3dMetadata,
+    jitter: Option<ViewJitter3d>,
+}
+
+#[derive(Default)]
+struct Observations {
+    views: Vec<Observed>,
+    reject_frame: bool,
+}
+
+struct Probe {
+    buffer: wgpu::Buffer,
+    row: u32,
+    observations: Rc<RefCell<Observations>>,
+    jitters: ViewJitters3d,
+}
+
+impl PostProcessPass for Probe {
+    fn required_view_transients(&self) -> &[&'static str] {
+        &[
+            Render3dShared::VELOCITY_LABEL,
+            Render3dShared::DEPTH_LABEL,
+            Render3dShared::NORMAL_LABEL,
+        ]
+    }
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let velocity = graph.read(1)?.texture.unwrap();
+        let depth = graph.read(2)?.texture.unwrap();
+        let normal = graph.read(3)?.texture.unwrap();
+        assert_eq!(velocity.format(), wgpu::TextureFormat::Rg16Float);
+        assert_eq!(
+            velocity.usage(),
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+        );
+        assert_eq!(velocity.sample_count(), 1);
+        assert_eq!(velocity.size(), depth.size());
+        assert_eq!(velocity.size(), normal.size());
+        assert_eq!(
+            (velocity.width(), velocity.height()),
+            (EXTENT.width, EXTENT.height)
+        );
+        let mut observed = self.observations.borrow_mut();
+        observed.views = context
+            .frame
+            .views()
+            .iter()
+            .filter_map(|view| {
+                Some(Observed {
+                    view: *view,
+                    metadata: *context.view_3d_metadata(view.id)?,
+                    jitter: self.jitters.get(view.id),
+                })
+            })
+            .collect();
+        if std::mem::take(&mut observed.reject_frame) {
+            return Err(WgpuRenderError::InvalidTarget("motion test rejected frame"));
+        }
+        for (index, texture) in [velocity, depth].into_iter().enumerate() {
+            context.encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: u64::from(self.row) * u64::from(EXTENT.height) * index as u64,
+                        bytes_per_row: Some(self.row),
+                        rows_per_image: None,
+                    },
+                },
+                texture.size(),
+            );
+        }
+        drop(begin_color_pass(
+            context.encoder,
+            context.target.view,
+            "motion readback",
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        ));
+        Ok(())
+    }
+}
+
+struct Fixture {
+    builder: OffscreenRunnerBuilder,
+    image: RenderImagePacket,
+    buffer: wgpu::Buffer,
+    row: u32,
+    observations: Rc<RefCell<Observations>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+        let adapter = gpu.adapter().get_info();
+        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        eprintln!(
+            "Motion vector tests on {} ({:?})",
+            adapter.name, adapter.backend
+        );
+        let row = (EXTENT.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test motion readback"),
+            size: 2 * u64::from(row) * u64::from(EXTENT.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin,
+            SpatialPlugin,
+            Spatial3dPlugin,
+            RenderPlugin::default(),
+            Render3dPlugin,
+        ))
+        .unwrap();
+        let mut builder =
+            OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
+        let image = builder.primary_image();
+        let observations = Rc::new(RefCell::new(Observations::default()));
+        let world = builder.app_mut().world_mut().unwrap();
+        let jitters = world.resource::<ViewJitters3d>().clone();
+        world
+            .non_send_mut::<RenderPassRegistry>()
+            .register_post_process(
+                PassId("test.motion_readback"),
+                PostProcessStage::AfterToneMapping,
+                Probe {
+                    buffer: buffer.clone(),
+                    row,
+                    observations: Rc::clone(&observations),
+                    jitters,
+                },
+            )
+            .unwrap();
+        Self {
+            builder,
+            image,
+            buffer,
+            row,
+            observations,
+        }
+    }
+
+    fn world(&mut self) -> &mut World {
+        self.builder.app_mut().world_mut().unwrap()
+    }
+
+    fn start(self) -> Harness {
+        Harness {
+            runner: self.builder.start().unwrap(),
+            image: self.image,
+            buffer: self.buffer,
+            row: self.row,
+            observations: self.observations,
+        }
+    }
+
+    fn camera(
+        &mut self,
+        samples: MsaaSamples,
+        projection: Projection3d,
+        pose: Transform3d,
+    ) -> Entity {
+        let camera = Camera3d {
+            msaa: samples,
+            projection,
+            target: RenderTarget::Image(self.image.image()),
+            ..Default::default()
+        };
+        self.world()
+            .spawn((camera, pose, MotionVectors3d { enabled: true }))
+            .id()
+    }
+}
+
+struct Harness {
+    runner: OffscreenRunner,
+    image: RenderImagePacket,
+    buffer: wgpu::Buffer,
+    row: u32,
+    observations: Rc<RefCell<Observations>>,
+}
+
+impl Harness {
+    fn change(&mut self, operation: impl FnOnce(&mut World)) {
+        let outcome = self
+            .runner
+            .runtime_mut()
+            .with_driver_scope(|scope| scope.with_world_mut(operation))
+            .unwrap();
+        assert!(outcome.post_operation_fault.is_none());
+    }
+
+    fn frame(&mut self) -> RenderFrameOutput {
+        self.runner.step(STEP).unwrap()
+    }
+
+    fn observe(&self, camera: Entity) -> Observed {
+        *self
+            .observations
+            .borrow()
+            .views
+            .iter()
+            .find(|sample| sample.view.camera_entity == camera)
+            .unwrap()
+    }
+
+    fn target(&self) -> RenderFrameTarget {
+        RenderFrameTarget::Image(self.image)
+    }
+
+    fn jitter(&self, view: RenderViewId) -> Option<ViewJitter3d> {
+        self.runner
+            .runtime()
+            .world()
+            .resource::<ViewJitters3d>()
+            .get(view)
+    }
+
+    fn readback(&self) -> Pixels {
+        let slice = self.buffer.slice(..);
+        let (ready, mapped) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            ready.send(result).unwrap()
+        });
+        self.runner
+            .renderer()
+            .context()
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        mapped
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let (velocity, depth) = data.split_at((self.row * EXTENT.height) as usize);
+        let texels = |plane: &[u8]| -> Vec<[u8; 4]> {
+            plane
+                .chunks_exact(self.row as usize)
+                .flat_map(|row| {
+                    row[..EXTENT.width as usize * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        let velocity = texels(velocity)
+            .into_iter()
+            .map(|[r0, r1, g0, g1]| Vec2::new(half([r0, r1]), half([g0, g1])))
+            .collect();
+        let depth = texels(depth).into_iter().map(f32::from_le_bytes).collect();
+        drop(data);
+        self.buffer.unmap();
+        Pixels { velocity, depth }
+    }
+}
+
+fn half(bytes: [u8; 2]) -> f32 {
+    let value = u16::from_le_bytes(bytes);
+    let sign = if value & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let fraction = f32::from(value & 0x03ff);
+    let exponent = i32::from((value >> 10) & 0x1f);
+    sign * match exponent {
+        0 => fraction * 2.0_f32.powi(-24),
+        31 if fraction == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + fraction / 1024.0) * 2.0_f32.powi(exponent - 15),
+    }
+}
+
+struct Pixels {
+    velocity: Vec<Vec2>,
+    depth: Vec<f32>,
+}
+
+impl Pixels {
+    fn at(&self, x: u32, y: u32) -> (Vec2, f32) {
+        let index = (y * EXTENT.width + x) as usize;
+        (self.velocity[index], self.depth[index])
+    }
+
+    fn assert_all_zero(&self) {
+        assert!(self.velocity.iter().all(|&value| value == Vec2::ZERO));
+    }
+
+    fn capture(&self, name: &str, samples: MsaaSamples) {
+        let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") else {
+            return;
+        };
+        // Red and green encode signed UV motion magnified 4×. Blue marks opaque coverage.
+        let rgba: Vec<_> = self
+            .velocity
+            .iter()
+            .zip(&self.depth)
+            .flat_map(|(value, &depth)| {
+                let byte = |value: f32| ((0.5 + 4.0 * value).clamp(0.0, 1.0) * 255.0).round() as u8;
+                [
+                    byte(value.x),
+                    byte(value.y),
+                    if depth > 0.0 { 192 } else { 32 },
+                    255,
+                ]
+            })
+            .collect();
+        let path = std::path::PathBuf::from(directory).join(format!("{name}-{samples:?}.png"));
+        write_rgba8_png(path, EXTENT.width, EXTENT.height, &rgba).unwrap();
+    }
+}
+
+fn pixel_ndc(viewport: ViewportRect, x: u32, y: u32) -> Vec2 {
+    Vec2::new(
+        (x as f32 + 0.5 - viewport.physical_x as f32) / viewport.physical_width as f32 * 2.0 - 1.0,
+        1.0 - (y as f32 + 0.5 - viewport.physical_y as f32) / viewport.physical_height as f32 * 2.0,
+    )
+}
+
+fn uv(clip: Vec4) -> Vec2 {
+    (clip.truncate() / clip.w).truncate() * Vec2::new(0.5, -0.5) + 0.5
+}
+
+fn projected(mapping: ViewMapping3d, world: Vec3) -> Vec2 {
+    uv(mapping.world_to_clip_matrix() * world.extend(1.0))
+}
+
+fn assert_velocity(actual: Vec2, expected: Vec2, viewport: ViewportRect) {
+    let pixel_error = (actual - expected).abs()
+        * Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        );
+    assert!(
+        pixel_error.max_element() <= 0.5,
+        "got {actual:?}, expected {expected:?} ({pixel_error:?} pixel error)"
+    );
+}
+
+fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity {
+    world
+        .spawn((
+            Mesh3d(mesh),
+            Transform3d::from_translation(position),
+            StandardMaterial::default(),
+        ))
+        .id()
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        fixture
+            .world()
+            .entity_mut(camera)
+            .insert(TemporalJitter3d::default());
+        let quad = geometry::quad(Vec2::splat(2.4)).unwrap();
+        spawn_mesh(fixture.world(), quad, Vec3::NEG_Z * 4.0);
+        let mut harness = fixture.start();
+        harness.frame();
+        let previous = harness.observe(camera).view.mapping_3d().unwrap();
+        harness.readback().assert_all_zero();
+        harness.change(|world| {
+            let mut pose = world.get_mut::<Transform3d>(camera).unwrap();
+            pose.translation = Vec3::new(0.28, -0.12, 0.16);
+            pose.rotation = Quat::from_rotation_y(0.14) * Quat::from_rotation_x(0.05);
+        });
+        let frame = harness.frame();
+        assert!(
+            frame
+                .report
+                .shared_outputs(harness.target())
+                .contains(&Render3dShared::VELOCITY_LABEL)
+        );
+        let current = harness.observe(camera);
+        assert!(!current.metadata.temporal.history_reset);
+        let mapping = current.view.mapping_3d().unwrap();
+        let jitter = current.jitter.unwrap();
+        let ndc = |x, y| pixel_ndc(current.view.viewport, x, y) - jitter.current_ndc;
+        let readback = harness.readback();
+        for (x, y) in [(62, 47), (67, 42), (72, 53), (76, 47)] {
+            let (velocity, depth) = readback.at(x, y);
+            assert!(depth > 0.0, "static wall at {x}, {y}");
+            let ray = mapping.ray(ndc(x, y)).unwrap();
+            let point =
+                ray.origin() + ray.direction() * ((-4.0 - ray.origin().z) / ray.direction().z);
+            let expected = projected(mapping, point) - projected(previous, point);
+            assert_velocity(velocity, expected, current.view.viewport);
+        }
+        for (x, y) in [(5, 9), (118, 8), (106, 83), (16, 77)] {
+            let (velocity, depth) = readback.at(x, y);
+            assert_eq!(depth, 0.0);
+            let ray = mapping.ray(ndc(x, y)).unwrap();
+            let to_uv =
+                |clip: ViewMapping3d| uv(clip.world_to_clip_matrix() * ray.direction().extend(0.0));
+            let expected = to_uv(mapping) - to_uv(previous);
+            assert!(expected.length() > 0.03);
+            assert_velocity(velocity, expected, current.view.viewport);
+        }
+        readback.capture("camera-reprojection", samples);
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn empty_view_sky_ignores_camera_translation_and_tracks_rotation() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(
+        MsaaSamples::X4,
+        Projection3d::default(),
+        Transform3d::default(),
+    );
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.readback().assert_all_zero();
+    harness.change(|world| {
+        world.get_mut::<Transform3d>(camera).unwrap().translation = Vec3::new(0.5, -0.4, 1.0);
+    });
+    let translated = harness.frame();
+    assert!(
+        translated
+            .report
+            .pass_ids(harness.target())
+            .contains(&VELOCITY)
+    );
+    assert!(
+        !translated
+            .report
+            .pass_ids(harness.target())
+            .contains(&PassId("3d.velocity_samples"))
+    );
+    harness.readback().assert_all_zero();
+    let previous = harness.observe(camera).view.mapping_3d().unwrap();
+    harness.change(|world| {
+        world.get_mut::<Transform3d>(camera).unwrap().rotation = Quat::from_rotation_y(-0.25);
+    });
+    harness.frame();
+    let current = harness.observe(camera).view;
+    let mapping = current.mapping_3d().unwrap();
+    let pixels = harness.readback();
+    for (x, y) in [(0, 0), (64, 48), (126, 94)] {
+        let ray = mapping.ray(pixel_ndc(current.viewport, x, y)).unwrap();
+        let to_uv =
+            |view: ViewMapping3d| uv(view.world_to_clip_matrix() * ray.direction().extend(0.0));
+        let expected = to_uv(mapping) - to_uv(previous);
+        let (actual, depth) = pixels.at(x, y);
+        assert_eq!(depth, 0.0);
+        assert!(expected.length() > 0.05);
+        assert_velocity(actual, expected, current.viewport);
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn moving_cube_leaves_static_floor_stationary_including_msaa_edges() {
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        let camera = fixture.camera(
+            samples,
+            ORTHO,
+            Transform3d {
+                translation: Vec3::Y * 1.1,
+                rotation: Quat::from_rotation_x(-0.2),
+                ..Default::default()
+            },
+        );
+        let start = Vec3::new(-0.45, 0.1, -4.0);
+        let cube = spawn_mesh(
+            fixture.world(),
+            geometry::cuboid(Vec3::splat(0.95)).unwrap(),
+            start,
+        );
+        spawn_mesh(
+            fixture.world(),
+            geometry::plane(Vec2::splat(16.0)).unwrap(),
+            Vec3::new(0.0, -0.55, -5.0),
+        );
+        let mut harness = fixture.start();
+        harness.frame();
+        let end = start + Vec3::new(0.57, 0.09, 0.0);
+        harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation = end);
+        harness.frame();
+        let readback = harness.readback();
+        let current = harness.observe(camera).view;
+        let mapping = current.mapping_3d().unwrap();
+        let expected = projected(mapping, end) - projected(mapping, start);
+        for x in 60..75 {
+            let (velocity, depth) = readback.at(x, 51);
+            assert!(depth > 0.0);
+            assert_velocity(velocity, expected, current.viewport);
+        }
+        for (x, y) in [(16, 72), (89, 83), (106, 70)] {
+            let (velocity, depth) = readback.at(x, y);
+            assert!(depth > 0.0, "static floor at {x}, {y}");
+            assert_eq!(velocity, Vec2::ZERO);
+        }
+        // A partially covered left edge under 4× MSAA still carries the full object motion.
+        let edge = (((end.x - 0.475) / (4.0 * EXTENT.width as f32 / EXTENT.height as f32) + 0.5)
+            * EXTENT.width as f32)
+            .floor() as u32;
+        if samples == MsaaSamples::X4 {
+            assert_velocity(readback.at(edge, 51).0, expected, current.viewport);
+        }
+        readback.capture("rigid-motion", samples);
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        let camera = fixture.camera(samples, ORTHO, Transform3d::default());
+        let mesh = Arc::new(
+            MeshAsset::new(
+                vec![
+                    Vec3::new(-0.45, -0.22, 0.0),
+                    Vec3::new(0.65, -0.22, 0.0),
+                    Vec3::new(0.65, 0.22, 0.0),
+                    Vec3::new(-0.45, 0.22, 0.0),
+                ],
+                vec![0, 1, 2, 0, 2, 3],
+                MeshAttributes {
+                    skin: Some(vec![
+                        VertexSkin {
+                            joints: [0; 4],
+                            weights: [1.0, 0.0, 0.0, 0.0]
+                        };
+                        4
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let pivots = [Vec3::new(-1.05, 0.0, -4.0), Vec3::new(0.95, 0.0, -4.0)];
+        let direct = spawn_mesh(fixture.world(), Arc::clone(&mesh), pivots[0]);
+        fixture
+            .world()
+            .entity_mut(direct)
+            .insert(SkinnedMesh::new(vec![Mat4::IDENTITY]).unwrap());
+        let bound = spawn_mesh(fixture.world(), mesh, pivots[1]);
+        let joint = fixture
+            .world()
+            .spawn(Transform3d::from_translation(pivots[1]))
+            .id();
+        let skeleton = Arc::new(
+            SkeletonAsset::new(vec![SkeletonJoint {
+                name: "limb".to_owned(),
+                parent: None,
+                local_transform: Affine3A::IDENTITY,
+                inverse_bind: Affine3A::IDENTITY,
+            }])
+            .unwrap(),
+        );
+        fixture
+            .world()
+            .entity_mut(bound)
+            .insert(MeshSkin3d::new(skeleton, vec![joint]).unwrap());
+        let mut harness = fixture.start();
+        harness.frame();
+        let rotations = [Quat::from_rotation_z(0.51), Quat::from_rotation_z(-0.74)];
+        harness.change(|world| {
+            world
+                .get_mut::<SkinnedMesh>(direct)
+                .unwrap()
+                .set_joint_matrices(vec![Mat4::from_quat(rotations[0])])
+                .unwrap();
+            world.get_mut::<Transform3d>(joint).unwrap().rotation = rotations[1];
+        });
+        harness.frame();
+        let readback = harness.readback();
+        let current = harness.observe(camera).view;
+        let mapping = current.mapping_3d().unwrap();
+        for (pivot, rotation) in pivots.into_iter().zip(rotations) {
+            for tip in [0.34, 0.47, 0.57] {
+                let screen = projected(mapping, pivot + rotation * (Vec3::X * tip));
+                let (x, y) = (
+                    (screen.x * EXTENT.width as f32) as u32,
+                    (screen.y * EXTENT.height as f32) as u32,
+                );
+                let (actual, depth) = readback.at(x, y);
+                assert!(depth > 0.0, "rotated limb at {x}, {y}");
+                let ray = mapping.ray(pixel_ndc(current.viewport, x, y)).unwrap();
+                let point = ray.origin().with_z(pivot.z);
+                let previous = pivot + rotation.inverse() * (point - pivot);
+                let expected = projected(mapping, point) - projected(mapping, previous);
+                assert!(expected.length() > 0.03);
+                assert_velocity(actual, expected, current.viewport);
+            }
+        }
+        readback.capture("skinned-motion", samples);
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn abi_v3_displacement_uses_the_previous_submitted_time() {
+    const SHADER: &str = r"
+fn nara_motion_authored_offset(seconds: f32) -> vec3f {
+    return vec3f(12.0 * seconds, 0.0, 0.0);
+}
+
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(nara_motion_authored_offset(input.time_seconds), input.world_normal, input.world_tangent);
+}
+";
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let mut fixture = Fixture::new();
+        let camera = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
+        let wall = spawn_mesh(
+            fixture.world(),
+            geometry::quad(Vec2::splat(1.6)).unwrap(),
+            Vec3::NEG_Z * 4.0,
+        );
+        let material = Material3d::from_wgsl_with_options(
+            SHADER,
+            Material3dOptions {
+                tier,
+                vertex_bounds_padding: 2.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fixture.world().entity_mut(wall).insert(material);
+        let mut harness = fixture.start();
+        harness.frame();
+        harness.frame();
+        let current = harness.observe(camera);
+        let (velocity, depth) = harness.readback().at(72, 48);
+        assert!(depth > 0.0);
+        let mapping = current.view.mapping_3d().unwrap();
+        let delta = Vec3::X * (12.0 * current.metadata.temporal.delta_seconds);
+        let expected = projected(mapping, delta) - projected(mapping, Vec3::ZERO);
+        assert!(expected.x > 0.03);
+        assert_velocity(velocity, expected, current.view.viewport);
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::X4, PERSPECTIVE, Transform3d::default());
+    fixture
+        .world()
+        .entity_mut(camera)
+        .insert(TemporalJitter3d::default());
+    let wall = spawn_mesh(
+        fixture.world(),
+        geometry::quad(Vec2::splat(2.0)).unwrap(),
+        Vec3::NEG_Z * 4.0,
+    );
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.readback().assert_all_zero();
+    harness.change(|world| {
+        world.get_mut::<Transform3d>(camera).unwrap().translation.x = 64.0;
+        world.get_mut::<Transform3d>(wall).unwrap().translation.x = 64.0;
+    });
+    harness.frame();
+    let cut = harness.observe(camera);
+    assert!(cut.metadata.temporal.history_reset);
+    assert_eq!(
+        cut.jitter.unwrap().current_ndc,
+        cut.jitter.unwrap().previous_ndc
+    );
+    let pixels = harness.readback();
+    assert!(pixels.at(63, 47).1 > 0.0);
+    pixels.assert_all_zero();
+    harness.change(|world| world.get_mut::<Transform3d>(camera).unwrap().translation.x += 0.24);
+    harness.frame();
+    let next = harness.observe(camera);
+    assert!(!next.metadata.temporal.history_reset);
+    let point = Vec3::new(64.0, 0.0, -4.0);
+    let expected = projected(next.view.mapping_3d().unwrap(), point)
+        - projected(cut.view.mapping_3d().unwrap(), point);
+    assert!(expected.x < -0.03);
+    assert_velocity(
+        harness.readback().at(63, 47).0,
+        expected,
+        next.view.viewport,
+    );
+    harness.change(|world| world.get_mut::<Camera3d>(camera).unwrap().projection = ORTHO);
+    harness.frame();
+    assert!(harness.observe(camera).metadata.temporal.history_reset);
+    harness.readback().assert_all_zero();
+
+    harness.change(|world| {
+        world.get_mut::<Camera3d>(camera).unwrap().viewport = ViewportRect::new(16, 12, 96, 72);
+    });
+    harness.frame();
+    let resized = harness.observe(camera);
+    assert!(resized.metadata.temporal.history_reset);
+    assert_eq!(resized.view.viewport.physical_width, 96);
+    harness.readback().assert_all_zero();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn jitter_changes_raster_projection_without_resetting_history_or_allocating() {
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        fixture.world().entity_mut(camera).insert(TemporalJitter3d {
+            sample_count: 3,
+            ..Default::default()
+        });
+        spawn_mesh(
+            fixture.world(),
+            geometry::cuboid(Vec3::splat(1.7)).unwrap(),
+            Vec3::NEG_Z * 4.0,
+        );
+        let mut harness = fixture.start();
+        let mut previous = None::<ViewJitter3d>;
+        let mut coverage = Vec::new();
+        for index in 0..11 {
+            let frame = harness.frame();
+            let observed = harness.observe(camera);
+            assert_eq!(observed.metadata.temporal.history_reset, index == 0);
+            assert_eq!(observed.metadata.temporal.frame_index, index);
+            let mapping = observed.view.mapping_3d().unwrap();
+            assert_eq!(
+                observed.metadata.temporal.prev_world_to_clip,
+                mapping.world_to_clip_matrix()
+            );
+            assert_eq!(
+                observed.metadata.temporal.prev_relative_world_to_clip,
+                mapping.relative_world_to_clip_matrix().unwrap()
+            );
+            let jitter = observed.jitter.unwrap();
+            assert_eq!(jitter.sample_index, index % 3);
+            assert_eq!(jitter.current_pixels, halton_2_3(index, 3));
+            let ndc_per_pixel = Vec2::new(2.0 / EXTENT.width as f32, -2.0 / EXTENT.height as f32);
+            assert_eq!(jitter.current_ndc, jitter.current_pixels * ndc_per_pixel);
+            assert_eq!(
+                jitter.previous_pixels,
+                previous.unwrap_or(jitter).current_pixels
+            );
+            assert_eq!(jitter.previous_ndc, previous.unwrap_or(jitter).current_ndc);
+            assert_eq!(harness.jitter(observed.view.id), Some(jitter));
+            let expected = Mat4::from_translation(jitter.current_ndc.extend(0.0))
+                * mapping.world_to_clip_matrix();
+            assert_eq!(observed.metadata.view_proj, expected);
+            assert!(
+                observed
+                    .metadata
+                    .inv_view_proj
+                    .abs_diff_eq(expected.inverse(), 1e-5)
+            );
+            let pixels = harness.readback();
+            assert!(
+                pixels
+                    .velocity
+                    .iter()
+                    .all(|v| v.abs().max_element() <= 1e-6)
+            );
+            if index < 3 {
+                coverage.push(pixels.depth.iter().filter(|&&depth| depth > 0.0).count());
+            }
+            if index >= 3 {
+                assert_eq!(frame.report.work.created_buffer_calls, 0, "frame {index}");
+                assert_eq!(frame.report.work.created_texture_calls, 0, "frame {index}");
+            }
+            previous = Some(jitter);
+        }
+        assert!(
+            coverage.iter().any(|&covered| covered != coverage[0]),
+            "raster coverage must change across jitter samples: {coverage:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn split_screen_only_writes_velocity_for_enabled_views() {
+    let mut fixture = Fixture::new();
+    let a = fixture.camera(MsaaSamples::X4, ORTHO, Transform3d::default());
+    let b = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    let width = EXTENT.width / 2;
+    let [left, right] = [0, width].map(|x| ViewportRect::new(x, 0, width, EXTENT.height).unwrap());
+    let world = fixture.world();
+    world.get_mut::<Camera3d>(a).unwrap().viewport = Some(left);
+    let mut camera_b = world.get_mut::<Camera3d>(b).unwrap();
+    camera_b.viewport = Some(right);
+    camera_b.order = 1;
+    world.entity_mut(a).insert(TemporalJitter3d::default());
+    world.entity_mut(b).remove::<MotionVectors3d>();
+    let cube = spawn_mesh(
+        world,
+        geometry::cuboid(Vec3::ONE).unwrap(),
+        Vec3::NEG_Z * 4.0,
+    );
+    let mut harness = fixture.start();
+    harness.frame();
+    let previous_a = harness.observe(a);
+    let previous_b = harness.observe(b);
+    assert!(previous_b.jitter.is_none());
+    harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation.x = 0.25);
+    let frame = harness.frame();
+    assert_eq!(
+        frame
+            .report
+            .pass_ids(harness.target())
+            .iter()
+            .filter(|&&id| id == VELOCITY)
+            .count(),
+        1
+    );
+    let readback = harness.readback();
+    let (moving, depth) = readback.at(36, 48);
+    let mapping = previous_a.view.mapping_3d().unwrap();
+    let expected = projected(mapping, Vec3::X * 0.25) - projected(mapping, Vec3::ZERO);
+    assert!(depth > 0.0);
+    assert_velocity(moving, expected, left);
+    assert!(readback.at(100, 48).1 > 0.0);
+    assert!(
+        (0..EXTENT.height)
+            .all(|y| (width..EXTENT.width).all(|x| readback.at(x, y).0 == Vec2::ZERO))
+    );
+    assert!(harness.jitter(previous_b.view.id).is_none());
+    readback.capture("split-screen", MsaaSamples::X4);
+
+    harness.change(|world| {
+        world.entity_mut(a).remove::<MotionVectors3d>();
+        world.entity_mut(b).insert(MotionVectors3d::default());
+    });
+    let jitter_only = harness.frame();
+    let last_jitter = harness.jitter(previous_a.view.id).unwrap();
+    assert_ne!(last_jitter.current_ndc, Vec2::ZERO);
+    harness.change(|world| {
+        world.entity_mut(a).remove::<TemporalJitter3d>();
+    });
+    let off = harness.frame();
+    assert_eq!(
+        jitter_only.report.pass_ids(harness.target()),
+        off.report.pass_ids(harness.target())
+    );
+    assert!(
+        !off.report
+            .shared_outputs(harness.target())
+            .contains(&Render3dShared::VELOCITY_LABEL)
+    );
+    assert!(
+        !off.report
+            .pass_ids(harness.target())
+            .iter()
+            .any(|id| id.0.starts_with("3d.velocity"))
+    );
+    let stopped_jitter = harness.jitter(previous_a.view.id).unwrap();
+    assert_eq!(stopped_jitter.current_ndc, Vec2::ZERO);
+    assert_eq!(stopped_jitter.previous_ndc, last_jitter.current_ndc);
+    harness.frame();
+    assert!(harness.jitter(previous_a.view.id).is_none());
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_motion() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    fixture
+        .world()
+        .entity_mut(camera)
+        .insert(TemporalJitter3d::default());
+    let cube = spawn_mesh(
+        fixture.world(),
+        geometry::cuboid(Vec3::ONE).unwrap(),
+        Vec3::NEG_Z * 5.0,
+    );
+    let mut harness = fixture.start();
+    harness.frame();
+    let baseline = harness.observe(camera);
+    harness.change(|world| world.get_mut::<Transform3d>(cube).unwrap().translation.x = 1.0);
+    harness.observations.borrow_mut().reject_frame = true;
+    assert!(matches!(
+        harness.runner.step(STEP),
+        Err(OffscreenRunnerError::Gpu(WgpuRenderError::InvalidTarget(
+            "motion test rejected frame"
+        )))
+    ));
+    assert_eq!(harness.jitter(baseline.view.id), baseline.jitter);
+    harness.change(|world| {
+        world.get_mut::<Transform3d>(cube).unwrap().translation.x = 0.42;
+        world.get_mut::<Transform3d>(camera).unwrap().translation.x = 0.13;
+        spawn_mesh(
+            world,
+            geometry::cuboid(Vec3::splat(0.65)).unwrap(),
+            Vec3::new(-1.15, 0.0, -4.0),
+        );
+    });
+    harness.frame();
+    let current = harness.observe(camera);
+    assert_eq!(current.metadata.temporal.frame_index, 1);
+    let mapping = current.view.mapping_3d().unwrap();
+    let previous = baseline.view.mapping_3d().unwrap();
+    let readback = harness.readback();
+    for (current_x, previous_x) in [(0.42, 0.0), (-1.15, -1.15)] {
+        let point = Vec3::new(current_x, 0.0, -4.0);
+        let screen = projected(mapping, point);
+        let (velocity, depth) = readback.at((screen.x * EXTENT.width as f32) as u32, 48);
+        assert!(depth > 0.0);
+        let expected = screen - projected(previous, point.with_x(previous_x));
+        assert_velocity(velocity, expected, current.view.viewport);
+    }
+    harness.change(|world| {
+        assert!(world.despawn(camera));
+    });
+    let frame = harness.frame();
+    assert!(
+        !frame
+            .report
+            .shared_outputs(harness.target())
+            .contains(&Render3dShared::VELOCITY_LABEL)
+    );
+    assert!(harness.jitter(baseline.view.id).is_none());
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::default());
+    fixture
+        .world()
+        .entity_mut(camera)
+        .insert(TemporalJitter3d::default());
+    let positions = vec![
+        Vec3::new(-0.8, -0.7, 0.0),
+        Vec3::new(0.8, -0.7, 0.0),
+        Vec3::new(0.8, 0.7, 0.0),
+        Vec3::new(-0.8, 0.7, 0.0),
+    ];
+    let mesh = MeshAsset::new(positions, vec![0, 1, 2, 0, 2, 3], MeshAttributes::default())
+        .unwrap()
+        .with_morph_targets(
+            vec![MeshMorphTarget {
+                positions: Some(MorphDelta3d::Dense(vec![Vec3::X; 4])),
+                ..Default::default()
+            }],
+            vec![0.0],
+        )
+        .unwrap();
+    let wall = spawn_mesh(fixture.world(), Arc::new(mesh), Vec3::NEG_Z * 4.0);
+    fixture
+        .world()
+        .entity_mut(wall)
+        .insert(MorphWeights3d { weights: vec![0.9] });
+    let mut harness = fixture.start();
+    harness.frame();
+    let gpu = harness.runner.renderer().context().clone();
+    // Drive the same OffscreenRunner extraction and renderer without its implicit wait.
+    let mut renderer = std::mem::replace(harness.runner.renderer_mut(), Renderer::new(gpu));
+    let mut submit = |index, weight| {
+        harness.change(|world| world.get_mut::<MorphWeights3d>(wall).unwrap().weights[0] = weight);
+        harness.runner.runtime_mut().drive(STEP).unwrap();
+        let runtime = harness.runner.runtime();
+        render_offscreen_frame(
+            &mut renderer,
+            runtime.world(),
+            index,
+            runtime.generation().into(),
+        )
+        .unwrap()
+    };
+    let second = submit(2, 0.36);
+    assert_eq!(second.report.ticket.status(), GpuWorkStatus::Pending);
+    let third = submit(3, 0.0);
+    assert!(third.report.ticket.ticket().serial > second.report.ticket.ticket().serial);
+    *harness.runner.renderer_mut() = renderer;
+
+    let third_view = harness.observe(camera);
+    assert_eq!(third_view.metadata.temporal.frame_index, 2);
+    assert!(!third_view.metadata.temporal.history_reset);
+    assert_eq!(third_view.jitter.unwrap().previous_pixels, halton_2_3(1, 8));
+    let (actual, depth) = harness.readback().at(64, 48);
+    assert!(depth > 0.0);
+    let mapping = third_view.view.mapping_3d().unwrap();
+    let expected = projected(mapping, Vec3::ZERO) - projected(mapping, Vec3::X * 0.36);
+    assert!(expected.x < -0.05);
+    assert_velocity(actual, expected, third_view.view.viewport);
+}

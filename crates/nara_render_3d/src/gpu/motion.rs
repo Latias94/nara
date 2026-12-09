@@ -1,0 +1,565 @@
+use std::{collections::HashMap, ops::Range};
+
+use bytemuck::{Pod, Zeroable};
+use nara_core::{Mat4, Vec2, Vec3, Vec4};
+use nara_ecs::Entity;
+use nara_render_core::{
+    ExtractedView, RenderViewId,
+    gpu::{GraphPass, RenderPassContext, WgpuRenderError},
+};
+
+use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext, WorldWind3d};
+
+use super::{
+    DeviceData, DrawBatch, DrawPass, MeshKey, ViewDraws, ViewRecord,
+    frame::{Binding, append, append_storage, nonempty},
+    instances::{DrawData, InstanceTable},
+    pipeline::DEPTH_FORMAT,
+    scene::{Camera, Matrix, ViewSettings},
+    set_viewport,
+};
+
+pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+pub(super) const VIEW_BINDING: u32 = 18;
+pub(super) const POSE_BINDING: u32 = 19;
+pub(super) const JOINT_BINDING: u32 = 20;
+const HISTORY_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D motion history");
+
+#[derive(Default)]
+pub(super) struct MotionFrame {
+    pub(super) history: crate::motion::ViewHistory<Snapshot>,
+    previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
+    previous_poses: Vec<DrawData>,
+    bytes: Vec<u8>,
+}
+
+pub(super) struct Snapshot {
+    poses: HashMap<(Entity, MeshKey), DrawData>,
+    joints: Vec<Matrix>,
+    morph_weights: Vec<u32>,
+    wind: (WorldWind3d, f32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MotionInputs {
+    camera: Camera,
+    origin: Vec3,
+    jitter: ViewJitter3d,
+    temporal: ViewTemporalContext,
+    wind: (WorldWind3d, f32),
+}
+
+impl MotionInputs {
+    pub(super) fn new(
+        camera: Camera,
+        settings: Option<&ViewSettings>,
+        jitter: ViewJitter3d,
+        temporal: ViewTemporalContext,
+        wind: (WorldWind3d, f32),
+    ) -> Self {
+        Self {
+            camera,
+            origin: camera.relative_origin(settings),
+            jitter,
+            temporal,
+            wind,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct MotionUniform {
+    current_clip: Matrix,
+    previous_clip: Matrix,
+    sky_from_clip: Matrix,
+    previous_origin: [f32; 4],
+    previous_wind: [f32; 4],
+    previous_wind_motion: [f32; 4],
+    previous_wind_uv: [f32; 4],
+    jitter: [f32; 4],
+    first_instance_and_reset: [u32; 4],
+}
+
+impl MotionUniform {
+    fn new(inputs: MotionInputs, previous: Option<&Snapshot>, first_instance: u32) -> Self {
+        let temporal = inputs.temporal;
+        let clip = inputs.camera.relative_clip(inputs.origin);
+        let previous_clip = temporal.prev_relative_world_to_clip;
+        let mut sky = previous_clip;
+        if inputs.camera.eye.w != 0.0 {
+            // Reverse-Z far clip reconstructs an eye-relative ray. Project it as a
+            // direction (w=0) so movement of the camera origin never moves the sky.
+            sky.w_axis = Vec4::ZERO;
+        }
+        let sky = if previous_clip == clip {
+            Mat4::IDENTITY
+        } else {
+            sky * clip.inverse()
+        };
+        let (wind, time) = previous.map_or(
+            (
+                inputs.wind.0,
+                (temporal.time_seconds - temporal.delta_seconds).max(0.0),
+            ),
+            |previous| previous.wind,
+        );
+        let phase = (Vec2::new(temporal.prev_origin.x, temporal.prev_origin.z).as_dvec2()
+            - wind.direction.as_dvec2() * (f64::from(wind.speed) * f64::from(time)))
+            / f64::from(wind.noise_scale);
+        Self {
+            current_clip: clip.to_cols_array_2d(),
+            previous_clip: previous_clip.to_cols_array_2d(),
+            sky_from_clip: sky.to_cols_array_2d(),
+            previous_origin: temporal.prev_origin.extend(0.0).to_array(),
+            previous_wind: [
+                wind.direction.x,
+                wind.direction.y,
+                wind.speed,
+                wind.gust_strength,
+            ],
+            previous_wind_motion: [wind.gust_frequency, wind.noise_scale, time, wind.turbulence],
+            previous_wind_uv: [
+                phase.x.rem_euclid(1.0) as f32,
+                phase.y.rem_euclid(1.0) as f32,
+                0.0,
+                0.0,
+            ],
+            jitter: inputs.jitter.current_ndc.extend(0.0).extend(0.0).to_array(),
+            first_instance_and_reset: [first_instance, u32::from(temporal.history_reset), 0, 0],
+        }
+    }
+}
+
+struct MotionUpload {
+    buffer: wgpu::Buffer,
+    uniform: Binding,
+    geometry: Option<(Binding, Binding)>,
+}
+
+impl MotionFrame {
+    /// Packs previous weights into the same stream as the current mesh before the frame upload.
+    pub(super) fn prepare_morphs(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        views: &HashMap<RenderViewId, ViewSettings>,
+        table: &mut InstanceTable,
+        draws: &ViewDraws,
+    ) -> Result<(), WgpuRenderError> {
+        self.previous_morphs.clear();
+        for view in context.frame.views() {
+            let Some(settings) = views
+                .get(&view.id)
+                .filter(|settings| settings.motion_vectors)
+            else {
+                continue;
+            };
+            let batches = draws.view(view.id)?;
+            let temporal = batches.camera.prepare_temporal(
+                context,
+                view,
+                context.target.extent,
+                Some(settings),
+            );
+            let Some(previous) = self
+                .history
+                .previous(context.frame, view, temporal)
+                .filter(|history| !history.morph_weights.is_empty())
+            else {
+                continue;
+            };
+            let Some(range) = instance_range(batches.all_opaque()) else {
+                continue;
+            };
+            for &index in &draws.instances[range.start as usize..range.end as usize] {
+                let draw = &table.draws[index as usize];
+                let key = (draw.entity, draw.mesh.clone());
+                let Some(old) = previous.poses.get(&key).filter(|pose| pose.morph[2] != 0) else {
+                    continue;
+                };
+                let first = old.morph[1] as usize;
+                let weights = &previous.morph_weights[first..first + old.morph[2] as usize];
+                let packed = table
+                    .morph
+                    .append_previous(&draw.mesh, weights)
+                    .ok_or(HISTORY_CAPACITY)?;
+                self.previous_morphs
+                    .try_reserve(1)
+                    .map_err(|_| HISTORY_CAPACITY)?;
+                self.previous_morphs.insert((view.id, index), packed);
+            }
+        }
+        Ok(())
+    }
+
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        inputs: MotionInputs,
+        draws: Option<(&InstanceTable, &[u32], u32)>,
+    ) -> Result<MotionUpload, WgpuRenderError> {
+        let previous = self.history.previous(context.frame, view, inputs.temporal);
+        let mut next = Snapshot {
+            poses: HashMap::new(),
+            joints: Vec::new(),
+            morph_weights: Vec::new(),
+            wind: inputs.wind,
+        };
+        self.previous_poses.clear();
+        self.bytes.clear();
+        let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
+        let uniform = append(&mut self.bytes, bytemuck::bytes_of(&uniform), 1)?;
+        let geometry = if let Some((table, indices, _)) = draws {
+            next.poses
+                .try_reserve(indices.len())
+                .map_err(|_| HISTORY_CAPACITY)?;
+            self.previous_poses
+                .try_reserve(indices.len())
+                .map_err(|_| HISTORY_CAPACITY)?;
+            for &index in indices {
+                let draw = &table.draws[index as usize];
+                let key = (draw.entity, draw.mesh.clone());
+                let mut data = table.data[index as usize].relative_to(inputs.origin);
+                let first = data.skin_offset as usize;
+                let joints = &table.joints[first..first + data.skin_count as usize];
+                data.skin_offset =
+                    u32::try_from(next.joints.len()).map_err(|_| HISTORY_CAPACITY)?;
+                next.joints
+                    .try_reserve(joints.len())
+                    .map_err(|_| HISTORY_CAPACITY)?;
+                next.joints.extend_from_slice(joints);
+                let mut old = previous
+                    .and_then(|sample| sample.poses.get(&key))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        // A new mesh uses the current pose and gets camera-only motion.
+                        let mut fresh = data;
+                        fresh.skin_offset = u32::MAX;
+                        fresh
+                    });
+                old.morph = self
+                    .previous_morphs
+                    .get(&(view.id, index))
+                    .copied()
+                    .unwrap_or_default();
+                self.previous_poses.push(old);
+                if data.morph[2] != 0 {
+                    let first = data.morph[1] as usize;
+                    let weights = &table.morph.words[first..first + data.morph[2] as usize];
+                    data.morph[1] =
+                        u32::try_from(next.morph_weights.len()).map_err(|_| HISTORY_CAPACITY)?;
+                    next.morph_weights
+                        .try_reserve(weights.len())
+                        .map_err(|_| HISTORY_CAPACITY)?;
+                    next.morph_weights.extend_from_slice(weights);
+                }
+                next.poses.insert(key, data);
+            }
+            if inputs.temporal.history_reset {
+                None
+            } else {
+                let limits = context.device.limits();
+                Some((
+                    append_storage(
+                        &mut self.bytes,
+                        bytemuck::cast_slice(&self.previous_poses),
+                        &limits,
+                    )?,
+                    append_storage(
+                        &mut self.bytes,
+                        nonempty(
+                            previous.map_or(&[], |frame| frame.joints.as_slice()),
+                            &Matrix::zeroed(),
+                        ),
+                        &limits,
+                    )?,
+                ))
+            }
+        } else {
+            None
+        };
+        let usage = wgpu::BufferUsages::UNIFORM
+            | if geometry.is_some() {
+                wgpu::BufferUsages::STORAGE
+            } else {
+                wgpu::BufferUsages::empty()
+            };
+        let buffer = context.upload_buffer("3D motion frame", usage, &self.bytes)?;
+        self.history
+            .stage(context.frame, view, inputs.temporal.frame_index, next);
+        Ok(MotionUpload {
+            buffer,
+            uniform,
+            geometry,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MotionPipelines {
+    shader: Option<wgpu::ShaderModule>,
+    background: HashMap<Option<MsaaSamples>, wgpu::RenderPipeline>,
+    resolve: Option<wgpu::RenderPipeline>,
+}
+
+impl MotionPipelines {
+    fn shader<'a>(
+        device: &wgpu::Device,
+        shader: &'a mut Option<wgpu::ShaderModule>,
+    ) -> &'a wgpu::ShaderModule {
+        shader.get_or_insert_with(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_3d_motion_fullscreen"),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::MOTION_FULLSCREEN.into()),
+            })
+        })
+    }
+
+    fn background(
+        &mut self,
+        device: &wgpu::Device,
+        samples: Option<MsaaSamples>,
+    ) -> &wgpu::RenderPipeline {
+        self.background.entry(samples).or_insert_with(|| {
+            let shader = Self::shader(device, &mut self.shader);
+            fullscreen_pipeline(device, shader, "fs_background", samples)
+        })
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let device = context.device;
+        let pipeline = self.resolve.get_or_insert_with(|| {
+            let shader = Self::shader(device, &mut self.shader);
+            fullscreen_pipeline(device, shader, "fs_resolve", None)
+        });
+        let (velocity, depth) = (graph.read(0)?.target.view, graph.read(1)?.target.view);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_3d_motion_resolve"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(velocity),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+            ],
+        });
+        let mut pass = begin_motion(
+            context,
+            graph.write(0)?.target.view,
+            None,
+            graph.read(2).is_ok(),
+        );
+        set_viewport(&mut pass, view.viewport);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+        Ok(())
+    }
+}
+
+impl DeviceData {
+    pub(super) fn record_motion_background(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        graph: GraphPass<'_>,
+        inputs: MotionInputs,
+        motion: &mut MotionFrame,
+    ) -> Result<(), WgpuRenderError> {
+        let upload = motion.upload(context, view, inputs, None)?;
+        let device = context.device;
+        let mut pass = begin_motion(
+            context,
+            graph.write(0)?.target.view,
+            None,
+            graph.read(0).is_ok(),
+        );
+        set_viewport(&mut pass, view.viewport);
+        draw_background(&mut pass, &mut self.motion, device, None, &upload);
+        drop(pass);
+        context.record_draw_calls(1);
+        Ok(())
+    }
+
+    pub(super) fn record_motion(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: GraphPass<'_>,
+        inputs: MotionInputs,
+        motion: &mut MotionFrame,
+        preserve: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let batches = record.batches.all_opaque();
+        let instances = instance_range(batches).map(|range| {
+            (
+                &record.scene.instances,
+                &record.draw_indices[range.start as usize..range.end as usize],
+                range.start,
+            )
+        });
+        let upload = motion.upload(context, record.view, inputs, instances)?;
+        let geometry = if let Some((poses, joints)) = upload.geometry {
+            let scene_color = (!record.batches.scene_color_opaque().is_empty())
+                .then(|| graph.read(1).map(|read| read.target.view))
+                .transpose()?;
+            self.prepare_commands(
+                context,
+                record,
+                batches,
+                DrawPass::Motion(
+                    record.samples,
+                    record.batches.shading == CameraShading3d::Wireframe,
+                ),
+                scene_color,
+                false,
+            )?;
+            Some(
+                context
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nara_3d_motion_geometry"),
+                        layout: self.pipelines.motion_view_layout(),
+                        entries: &[
+                            record.data.view_uniform_entry(record.view.id)?,
+                            upload.uniform.entry(VIEW_BINDING, &upload.buffer),
+                            poses.entry(POSE_BINDING, &upload.buffer),
+                            joints.entry(JOINT_BINDING, &upload.buffer),
+                        ],
+                    }),
+            )
+        } else {
+            None
+        };
+        let depth = graph.read(0)?.target.view;
+        let device = context.device;
+        let mut pass = begin_motion(context, graph.write(0)?.target.view, Some(depth), preserve);
+        set_viewport(&mut pass, record.view.viewport);
+        draw_background(
+            &mut pass,
+            &mut self.motion,
+            device,
+            Some(record.samples),
+            &upload,
+        );
+        let mut draws = 1;
+        if let Some(geometry) = &geometry {
+            pass.set_bind_group(0, geometry, &[]);
+            pass.set_bind_group(1, &record.data.geometry, &[]);
+            for (command, batch) in self.commands.iter().zip(batches) {
+                // Indirect draws have already populated depth. Replaying the original
+                // instance ranges lets the equal-depth test select the visible surface.
+                draws += command.draw(&mut pass, record.scene, batch.instances.clone());
+            }
+        }
+        drop(pass);
+        self.commands.clear();
+        context.record_draw_calls(draws);
+        Ok(())
+    }
+}
+
+fn instance_range(batches: &[DrawBatch]) -> Option<Range<u32>> {
+    Some(batches.first()?.instances.start..batches.last()?.instances.end)
+}
+
+fn begin_motion<'a>(
+    context: &'a mut RenderPassContext<'_>,
+    velocity: &wgpu::TextureView,
+    depth: Option<&wgpu::TextureView>,
+    preserve: bool,
+) -> wgpu::RenderPass<'a> {
+    let load = if preserve {
+        wgpu::LoadOp::Load
+    } else {
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    };
+    context
+        .encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nara_3d_motion_vectors"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: velocity,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+}
+
+fn draw_background(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipelines: &mut MotionPipelines,
+    device: &wgpu::Device,
+    samples: Option<MsaaSamples>,
+    upload: &MotionUpload,
+) {
+    let pipeline = pipelines.background(device, samples);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nara_3d_motion_background"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[upload.uniform.entry(VIEW_BINDING, &upload.buffer)],
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    fragment: &str,
+    samples: Option<MsaaSamples>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("nara_3d_motion_fullscreen"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(FORMAT.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: samples.map(|_| wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: samples.unwrap_or(MsaaSamples::Off).count(),
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}

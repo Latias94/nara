@@ -9,7 +9,7 @@ use nara_render_core::{
     },
 };
 
-use crate::GtaoSettings;
+use crate::{GtaoSettings, ViewJitter3d};
 
 use super::{pipeline::DEPTH_FORMAT, scene::Camera, set_viewport, validate_viewport};
 
@@ -55,16 +55,16 @@ impl GtaoPipelines {
     pub(super) fn evaluate(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        view: &ExtractedView,
+        (view, jitter): (&ExtractedView, ViewJitter3d),
         settings: GtaoSettings,
         depth: RenderTargetView<'_>,
         raw: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.clear_pending();
         validate_attachments(view.viewport, depth, None, raw)?;
-        let uniform = GtaoView::new(view, settings).ok_or(WgpuRenderError::InvalidTarget(
-            "3D GTAO requires a valid camera and active settings",
-        ))?;
+        let uniform = GtaoView::new(view, settings, jitter).ok_or(
+            WgpuRenderError::InvalidTarget("3D GTAO requires a valid camera and active settings"),
+        )?;
         let uniform = context.upload_buffer(
             "nara_3d_gtao_view",
             wgpu::BufferUsages::UNIFORM,
@@ -117,12 +117,12 @@ impl GtaoPipelines {
 pub(super) fn record_normals(
     context: &mut RenderPassContext<'_>,
     pipeline: &mut Option<wgpu::RenderPipeline>,
-    view: &ExtractedView,
+    (view, jitter): (&ExtractedView, ViewJitter3d),
     depth: RenderTargetView<'_>,
     output: RenderTargetView<'_>,
     preserve: bool,
 ) -> Result<(), WgpuRenderError> {
-    let uniform = GtaoView::for_reconstruction(view, 0.0, 0.0).ok_or(
+    let uniform = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
         WgpuRenderError::InvalidTarget("3D normal reconstruction requires a valid camera"),
     )?;
     let uniform = context.upload_buffer(
@@ -174,22 +174,28 @@ struct GtaoView {
 }
 
 impl GtaoView {
-    fn new(view: &ExtractedView, settings: GtaoSettings) -> Option<Self> {
+    fn new(view: &ExtractedView, settings: GtaoSettings, jitter: ViewJitter3d) -> Option<Self> {
         if !settings.is_active() {
             return None;
         }
-        Self::for_reconstruction(view, settings.radius, settings.intensity)
+        Self::for_reconstruction(view, settings.radius, settings.intensity, jitter)
     }
 
-    fn for_reconstruction(view: &ExtractedView, radius: f32, intensity: f32) -> Option<Self> {
+    fn for_reconstruction(
+        view: &ExtractedView,
+        radius: f32,
+        intensity: f32,
+        jitter: ViewJitter3d,
+    ) -> Option<Self> {
         let camera = Camera::new(view.mapping_3d()?)?;
         let (origin, orthographic_view) = if camera.eye.w == 0.0 {
             (camera.near_center, -camera.forward)
         } else {
             (camera.eye.truncate(), Vec3::ZERO)
         };
-        let clip_to_relative =
-            Mat4::from_translation(-origin) * camera.mapping.clip_to_world_matrix();
+        let clip_to_relative = jitter.raster_clip_inverse(
+            Mat4::from_translation(-origin) * camera.mapping.clip_to_world_matrix(),
+        );
         if !clip_to_relative.is_finite() {
             return None;
         }

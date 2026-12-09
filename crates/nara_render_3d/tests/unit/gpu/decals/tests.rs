@@ -148,7 +148,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
     let layout = gpu
         .prepare(
             &scene,
-            (&view, RenderLayers::DEFAULT),
+            (&view, RenderLayers::DEFAULT, crate::ViewJitter3d::default()),
             ViewFog::default(),
             false,
             &wgpu::Limits::default(),
@@ -201,7 +201,13 @@ fn each_view_uploads_its_own_decal_budget() {
     for (layers, count) in [(layer_a, Decal3d::MAX_PER_FRAME), (layer_b, 1)] {
         let view = orthographic_view_at(0.0);
         let layout = gpu
-            .prepare(&scene, (&view, layers), ViewFog::default(), false, &limits)
+            .prepare(
+                &scene,
+                (&view, layers, crate::ViewJitter3d::default()),
+                ViewFog::default(),
+                false,
+                &limits,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(layout.decals.len(), count * size_of::<DecalData>());
@@ -347,7 +353,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
         let layout = gpu
             .prepare(
                 &scene,
-                (&view, RenderLayers::DEFAULT),
+                (&view, RenderLayers::DEFAULT, crate::ViewJitter3d::default()),
                 ViewFog::default(),
                 has_excluded_depth,
                 &limits,
@@ -446,7 +452,7 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
     assert!(
         gpu.prepare(
             &scene,
-            (&view, RenderLayers::DEFAULT),
+            (&view, RenderLayers::DEFAULT, crate::ViewJitter3d::default()),
             ViewFog::default(),
             false,
             &wgpu::Limits::default(),

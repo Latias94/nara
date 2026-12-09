@@ -1,8 +1,8 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc, task::Waker};
 
 use crate::{
-    BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, RenderFeature3d,
-    RenderFeature3dStage, RenderFeature3dView,
+    BaseColorRenderImage, LodGroup3d, MaterialLayoutTier, Mesh3d, MsaaSamples, Render3dShared,
+    RenderFeature3d, RenderFeature3dStage, RenderFeature3dView, ViewJitter3d, ViewJitters3d,
     material::MATERIAL_BIND_GROUP,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
@@ -51,6 +51,7 @@ mod material;
 mod mesh;
 mod mesh_pool;
 mod morph;
+mod motion;
 mod msaa;
 mod pipeline;
 
@@ -129,30 +130,6 @@ pub(crate) struct VfxQueries {
     pub(crate) trails: CachedQuery<(EntityRef<'static>, &'static Trail3d)>,
 }
 
-/// Screen-aligned 3D attachments for `PostProcessPass::required_view_transients`.
-///
-/// Texels use physical scene raster coordinates. On a target with several 3D views,
-/// each view replaces the data inside its viewport. A 3D view that clears color also
-/// clears data outside its viewport.
-pub struct Render3dShared;
-
-impl Render3dShared {
-    /// 1× `Depth32Float`, readable as `texture_depth_2d`. Reverse-Z maps near to one
-    /// and far/background to zero. A 4× view resolves to its closest covered sample.
-    /// Includes opaque and alpha-masked coverage and depth written by stage hooks.
-    pub const DEPTH_LABEL: &'static str = "3d.depth";
-
-    /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
-    /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
-    /// Alpha is one for a reconstructed surface and zero for background (RGBA all zero).
-    /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
-    pub const NORMAL_LABEL: &'static str = "3d.normal";
-
-    /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
-    /// Produced when a shadow-casting directional light and shadow casters are active.
-    pub const CSM_LABEL: &'static str = "3d.cascades";
-}
-
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
 pub struct Gpu3dPass {
@@ -164,6 +141,8 @@ pub struct Gpu3dPass {
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     lightmap_views: LightmapViews,
+    view_jitters: ViewJitters3d,
+    motion: motion::MotionFrame,
 
     mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
@@ -270,6 +249,19 @@ impl TargetCaptures {
 }
 
 impl Gpu3dPass {
+    pub(crate) fn with_view_jitters(view_jitters: ViewJitters3d) -> Self {
+        Self {
+            view_jitters,
+            ..Self::default()
+        }
+    }
+
+    /// Accesses this renderer's per-view jitter samples during and after submission.
+    #[must_use]
+    pub const fn view_jitters(&self) -> &ViewJitters3d {
+        &self.view_jitters
+    }
+
     /// Supplies the persistent driver cache used by subsequent pipeline creation on its device.
     pub fn set_pipeline_cache(&mut self, cache: Option<PersistentPipelineCache>) {
         if let Some(gpu) = &mut self.gpu {
@@ -383,6 +375,8 @@ impl Gpu3dPass {
     }
 
     fn publish_submitted_target(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.view_jitters.lock().finish(frame, true);
+        self.motion.history.finish(frame, true);
         // A 2D-only submission skips view preparation. Let features see an actual submitted
         // packet once so idle resources can age even when the same packet is submitted again.
         if !self.features_extracted_for_submission
@@ -589,6 +583,10 @@ impl RenderViewPass for Gpu3dPass {
         complete: bool,
     ) {
         self.mesh_presentation.set_enabled(world);
+        self.view_jitters
+            .lock()
+            .retain_views(world, frames, complete);
+        self.motion.history.retain_views(world, frames, complete);
         self.driven.requested = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
@@ -667,6 +665,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn abort_frame(&mut self) {
+        self.view_jitters.lock().abort();
+        self.motion.history.abort();
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
@@ -687,6 +687,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.view_jitters.lock().finish(frame, false);
+        self.motion.history.finish(frame, false);
         if let Some(gpu) = &mut self.gpu {
             gpu.images.finish_target(frame, submitted);
             if submitted {
@@ -771,7 +773,7 @@ impl RenderViewPass for Gpu3dPass {
         {
             graph.read_final_color(
                 nara_render_core::graph::PassId("nara.3d.auto_exposure"),
-                auto_exposure::STEP,
+                schedule::AUTO_EXPOSURE,
             );
         }
         Ok(())
@@ -784,7 +786,15 @@ impl RenderViewPass for Gpu3dPass {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if step == auto_exposure::STEP {
+        let settings = self.scene.target.views.get(&view.id);
+        let jitter = settings.and_then(|settings| settings.jitter);
+        if self.view_jitters.needs_sample(view.id, jitter.is_some()) {
+            let camera = self.draws.view(view.id)?.camera;
+            let temporal = camera.prepare_temporal(context, view, context.target.extent, settings);
+            self.view_jitters
+                .record(context.frame, view, temporal, jitter);
+        }
+        if step == schedule::AUTO_EXPOSURE {
             let batches = self.draws.view(view.id)?;
             let settings = self.scene.views.get(&view.id);
             let color = pass.read(0)?.target;
@@ -897,30 +907,6 @@ impl RenderViewPass for Gpu3dPass {
             || before_transparent
             || transparent
             || after_transparent;
-        if step == schedule::DECALS {
-            let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
-                .then(|| pass.write(1))
-                .transpose()?
-                .map(|output| output.target);
-            return self.decals.record(
-                context,
-                &self.decal_scene,
-                (view, batches.layers),
-                self.scene.view_fog(view.id, batches.camera),
-                DecalTargets {
-                    depth: pass.read(0)?.target,
-                    color: pass.write(0)?.target,
-                    resolve,
-                    preserve_color: continues_color,
-                    excluded: batches
-                        .has_decal_exclusions
-                        .then(|| pass.read(2))
-                        .transpose()?
-                        .map(|read| read.target),
-                },
-                self.frame,
-            );
-        }
         if step == schedule::DEPTH && batches.opaque().is_empty() && !feature_depth {
             begin_depth_pass(
                 context.encoder,
@@ -955,14 +941,22 @@ impl RenderViewPass for Gpu3dPass {
         let temporal = batches
             .camera
             .prepare_temporal(context, view, attachment_extent, settings);
+        let jitter = ViewJitter3d::sample(
+            settings.and_then(|settings| settings.jitter),
+            temporal.frame_index,
+            view.viewport,
+        );
+        let mapping = batches.camera.mapping;
+        let view_proj = jitter.raster_clip(mapping.world_to_clip_matrix());
+        let inv_view_proj = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
         if context.view_3d_metadata(view.id).is_none() {
             let view_fog = self.scene.view_fog(view.id, batches.camera);
             let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
             context.publish_view_3d_metadata(
                 view.id,
                 View3dMetadata {
-                    view_proj: batches.camera.mapping.world_to_clip_matrix(),
-                    inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
+                    view_proj,
+                    inv_view_proj,
                     camera_position: batches.camera.position(settings),
                     viewport: view.viewport,
                     attachment_extent,
@@ -977,6 +971,45 @@ impl RenderViewPass for Gpu3dPass {
                     fog_mode,
                     temporal,
                 },
+            );
+        }
+        if step == schedule::MOTION_BACKGROUND {
+            let inputs = motion::MotionInputs::new(
+                batches.camera,
+                settings,
+                jitter,
+                temporal,
+                (self.wind, self.wind_time),
+            );
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            return gpu.record_motion_background(context, view, pass, inputs, &mut self.motion);
+        }
+        if step == schedule::MOTION_RESOLVE {
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            return gpu.motion.resolve(context, view, pass);
+        }
+        if step == schedule::DECALS {
+            let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
+                .then(|| pass.write(1))
+                .transpose()?
+                .map(|output| output.target);
+            return self.decals.record(
+                context,
+                &self.decal_scene,
+                (view, batches.layers, jitter),
+                self.scene.view_fog(view.id, batches.camera),
+                DecalTargets {
+                    depth: pass.read(0)?.target,
+                    color: pass.write(0)?.target,
+                    resolve,
+                    preserve_color: continues_color,
+                    excluded: batches
+                        .has_decal_exclusions
+                        .then(|| pass.read(2))
+                        .transpose()?
+                        .map(|read| read.target),
+                },
+                self.frame,
             );
         }
         let background = settings.and_then(|view| view.background.as_ref());
@@ -1034,8 +1067,8 @@ impl RenderViewPass for Gpu3dPass {
             cloud_shadow,
             shared: &shared_textures,
             view,
-            view_proj: batches.camera.mapping.world_to_clip_matrix(),
-            inv_view_proj: batches.camera.mapping.clip_to_world_matrix(),
+            view_proj,
+            inv_view_proj,
             camera_position: batches.camera.position(settings),
             camera: batches.camera,
             temporal,
@@ -1151,7 +1184,7 @@ impl RenderViewPass for Gpu3dPass {
                 let depth = pass.read(0)?.target;
                 let output = pass.write(0)?.target;
                 return if step == schedule::GTAO {
-                    pipelines.evaluate(context, view, ao, depth, output)
+                    pipelines.evaluate(context, (view, jitter), ao, depth, output)
                 } else {
                     pipelines.blur(context, view, depth, pass.read(1)?.target, output)
                 };
@@ -1196,7 +1229,7 @@ impl RenderViewPass for Gpu3dPass {
                 return gtao::record_normals(
                     context,
                     &mut gpu.normal,
-                    view,
+                    (view, jitter),
                     pass.read(0)?.target,
                     pass.write(0)?.target,
                     step == schedule::NORMAL_LOAD,
@@ -1236,6 +1269,12 @@ impl RenderViewPass for Gpu3dPass {
         }
 
         if self.uploaded.is_none() {
+            self.motion.prepare_morphs(
+                context,
+                &self.scene.target.views,
+                &mut self.scene.instances,
+                &self.draws,
+            )?;
             gpu.lightmaps
                 .prepare(context, &mut self.scene.instances, &self.lightmap_views);
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
@@ -1323,6 +1362,23 @@ impl RenderViewPass for Gpu3dPass {
             &mut self.after_transparent[..],
         ];
         match step {
+            schedule::MOTION | schedule::MOTION_LOAD => {
+                let inputs = motion::MotionInputs::new(
+                    batches.camera,
+                    settings,
+                    jitter,
+                    temporal,
+                    (self.wind, self.wind_time),
+                );
+                gpu.record_motion(
+                    context,
+                    record,
+                    pass,
+                    inputs,
+                    &mut self.motion,
+                    step == schedule::MOTION_LOAD,
+                )
+            }
             schedule::CSM => gpu.record_cascades(context, record, pass, feature_base, &mut phases),
             schedule::ATLAS => gpu.record_atlas(context, record, pass),
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
@@ -1357,7 +1413,7 @@ impl RenderViewPass for Gpu3dPass {
                 let vfx = self.vfx.prepare(
                     context,
                     &self.vfx_scene,
-                    (view, batches.layers),
+                    (view, batches.layers, jitter),
                     pass,
                     self.scene.view_fog(view.id, batches.camera),
                     self.frame,
@@ -1375,6 +1431,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        *self.view_jitters.lock() = Default::default();
+        self.motion = motion::MotionFrame::default();
         self.wind_noise = None;
         {
             self.mesh_presentation = presentation::MeshPresentation::default();
@@ -1434,6 +1492,8 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
         stamp: Option<RenderPresentationStamp>,
     ) {
         let target = RenderTarget::Image(image);
+        self.view_jitters.lock().retire_target(target, stamp);
+        self.motion.history.retire_target(target, stamp);
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, stamp);
         }
@@ -1446,6 +1506,8 @@ impl nara_render_core::gpu::RenderPresentationHook for Gpu3dPass {
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
         let target = RenderTarget::Window(window);
+        self.view_jitters.lock().retire_target(target, None);
+        self.motion.history.retire_target(target, None);
         self.driven.retire_target(target, None);
         self.scene.instances.lods.retire_target(target);
 
@@ -1495,6 +1557,7 @@ struct DeviceData {
     gtao: Option<GtaoPipelines>,
     normal: Option<wgpu::RenderPipeline>,
     msaa: Option<MsaaPipelines>,
+    motion: motion::MotionPipelines,
 }
 
 impl DeviceData {
@@ -1522,6 +1585,7 @@ impl DeviceData {
             gtao: None,
             normal: None,
             msaa: None,
+            motion: motion::MotionPipelines::default(),
         }
     }
 
@@ -1806,6 +1870,7 @@ enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples),
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),
+    Motion(MsaaSamples, bool),
     Outline(MsaaSamples),
     Shadow,
 }
@@ -1815,7 +1880,7 @@ impl DrawPass {
         match self {
             Self::Scene(..) => true,
             Self::Wireframe(..) => false,
-            Self::Depth(..) | Self::Shadow => alpha == Alpha::Mask,
+            Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == Alpha::Mask,
             Self::Outline(..) => alpha != Alpha::Opaque,
         }
     }

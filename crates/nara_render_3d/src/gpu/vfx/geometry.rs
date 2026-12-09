@@ -95,7 +95,7 @@ impl ViewInstances {
     pub(super) fn prepare(
         &mut self,
         scene: &VfxScene,
-        (view, layers): (&ExtractedView, RenderLayers),
+        (view, layers, jitter): (&ExtractedView, RenderLayers, crate::ViewJitter3d),
         fog: ViewFog,
     ) -> Result<ViewUniform, WgpuRenderError> {
         const INVALID: WgpuRenderError =
@@ -103,8 +103,8 @@ impl ViewInstances {
         self.items.clear();
         let mapping = view.mapping_3d().ok_or(INVALID)?;
         let camera = Camera::new(mapping).ok_or(INVALID)?;
-        let from_world = mapping.world_to_clip_matrix();
-        let to_world = mapping.clip_to_world_matrix();
+        let from_world = jitter.raster_clip(mapping.world_to_clip_matrix());
+        let to_world = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
         let frustum = Frustum::from_clip_matrix(from_world).ok_or(INVALID)?;
         let right = to_world.x_axis.truncate().try_normalize().ok_or(INVALID)?;
         let up = to_world.y_axis.truncate().try_normalize().ok_or(INVALID)?;

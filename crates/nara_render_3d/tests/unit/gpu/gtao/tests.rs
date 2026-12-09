@@ -66,7 +66,8 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             radius: 1.8,
             intensity: 1.2,
         };
-        let uniform = GtaoView::new(&view, settings).unwrap();
+        let jitter = ViewJitter3d::sample(Some(crate::TemporalJitter3d::default()), 1, viewport);
+        let uniform = GtaoView::new(&view, settings, jitter).unwrap();
         assert_eq!(uniform.viewport, [36, 21, 156, 104]);
         assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
         assert_eq!(uniform.radius, settings.radius);
@@ -75,7 +76,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             .world_to_viewport_3d(world_from_camera.transform_point3(camera_point))
             .unwrap();
         let ndc = viewport_physical_to_clip(viewport, Vec2::new(raster.x, raster.y)).unwrap();
-        let clip = ndc.extend(raster.z).extend(1.0);
+        let clip = (ndc + jitter.current_ndc).extend(raster.z).extend(1.0);
         let relative = Mat4::from_cols_array_2d(&uniform.clip_to_relative) * clip;
         let orthographic_view = Vec3::from_slice(&uniform.orthographic_view_intensity);
         let from_anchor = match projection {
