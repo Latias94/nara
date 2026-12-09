@@ -2,6 +2,10 @@
 
 > **Write with Rust and AI. Polish visually. Ship lean 2D and 3D games to desktop and WebGPU.**
 
+![Nara Painterly World — 50/50 Split Compare: PBR Left vs Multi-Pass Structure-Tensor Anisotropic Kuwahara Impasto Oil Right](docs/images/showcase/painterly-split-compare.webp)
+
+*Zero-asset procedural Ghibli countryside world rendered in Nara (`examples/painterly_world/`): scene-linear AgX PBR on the left vs. a 3-subpass pure-WGSL Structure-Tensor Anisotropic Kuwahara `PostProcessPass` on the right, with wind-swaying procedural trees, GPU-instanced grass, volumetric clouds, and a `Spline3d` cyclist trampling foliage.*
+
 Nara is an open-source 2D and 3D game engine written in Rust for developers, small teams, and
 human-plus-AI workflows. Scenes, prefabs, sidecars, and typed schemas stay deterministic and
 machine-readable so AI coding agents can inspect, edit, and verify games cleanly, while humans
@@ -11,11 +15,32 @@ free of editor and authoring dependencies.
 
 Rust is the first-party game-authoring language on `bevy_ecs` 0.20, with modular compile-time
 plugin and runtime schema seams designed to grow cleanly without bloating core builds. Its runtime
-is exercised by the Night Relay 2D reference game and the Relay Vault 3D reference game. APIs and
-project formats are still evolving ahead of `v0.1.0`.
+is exercised by the Night Relay 2D reference game, the Relay Vault 3D reference game, and four
+zero-asset 3D rendering and open-world showcases. APIs and project formats are still evolving ahead
+of `v0.1.0`.
 
 See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), and
 [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
+
+## Visual Showcase
+
+All renders below are real-time captures from Nara's built-in examples on **WGPU (`wgpu 30.0.2`)**
+with zero external 3D models or texture files and **0 steady-state GPU buffer/texture allocations**:
+
+| | |
+| --- | --- |
+| ![Archipelago Stress — Noon FFT Ocean](docs/images/showcase/archipelago-noon.webp)<br>**`archipelago_stress` (Noon FFT Ocean)** — 3-cascade JONSWAP IFFT infinite Ocean Clipmap, shallow caustics, `WaterFloater3d` sailboat carving Kelvin V-wakes, `262k`-blade wind-swept grass, 5 procedural PBR tree species, and moving cloud shadows. | ![Archipelago Stress — Sunset Godrays](docs/images/showcase/archipelago-sunset-godrays.webp)<br>**`archipelago_stress` (Sunset & Godrays)** — Volumetric CSM light shafts streaming past the coastal lighthouse, emerald wave-crest subsurface scattering, and curved planetary clouds. |
+| ![Archipelago Stress — Starry Night](docs/images/showcase/archipelago-starry-night.webp)<br>**`archipelago_stress` (24h Starry Night)** — Sidereal starfield, procedural Milky Way with dark dust rifts, high-altitude cirrus, `AutoExposure3d` luminance histogram adaptation, and warm beacon/boat lanterns. | ![Painterly World — Night Cafe](docs/images/showcase/painterly-night-cafe.webp)<br>**`painterly_world` (Night Cafe Mode)** — Lantern-swirled Anisotropic Kuwahara oil brushstrokes, Prussian-blue twilight grading, starry sky shimmer, and glowing shoji pavilion lights (plus Ghibli Toon & Watercolor modes). |
+| ![Render Foundry — 128-Light PBR & 3D UI](docs/images/showcase/render-foundry-pbr.webp)<br>**`render_foundry` (Production PBR & WESL)** — 128 Clustered Forward local lights, Clearcoat/Sheen/custom WESL materials, 4× MSAA + GTAO, live RTT monitor, and depth-tested `WorldUi3d` Fret panels. | ![Toon Shrine — Custom L4 Cel Pipeline](docs/images/showcase/toon-shrine-noon.webp)<br>**`toon_shrine` (Custom L4 Toon Pipeline)** — Multi-pass `RenderViewPass` anime cel shading, welded-normal inverted-hull outlines, shared depth/normal ink creases, comic halftone mode, and Fret HUD. |
+
+Run any showcase interactively (add `-- --verify --out-dir ./shots` for headless verification & PNG capture):
+
+```text
+cargo run --release --locked --example archipelago_stress --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
+cargo run --release --locked --example painterly_world --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
+cargo run --release --locked --example render_foundry --features "desktop-winit,render-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"
+cargo run --release --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"
+```
 
 ## Why Nara
 
@@ -40,11 +65,16 @@ See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), 
   synchronize with the native window during play.
 - Cooked 3D navigation supports agents with RVO avoidance, dynamic obstacles, and off-mesh links.
   Kira supplies 3D spatial attenuation, Vorbis and Opus streaming, playback control, and crossfade.
-- Both renderers use `CompiledRenderGraph` and support `RenderLayers`. The 2D renderer includes
-  sprites, tilemaps, point and spot lights, particles, and trails. The 3D renderer includes
-  metallic-roughness PBR, HDR image-based lighting, cascaded and local atlas shadows, 4× MSAA,
-  skinning, custom `Material3d`, multiscale bloom, ACES tone mapping, trails, textured decals,
-  and level-of-detail groups.
+- Both renderers use `CompiledRenderGraph` (with cross-frame persistent ping-pong textures and
+  temporal reprojection) and support `RenderLayers`. The 2D renderer includes sprites, tilemaps,
+  tiled 2D lighting with JFA SDF soft shadows, particles, and trails. The 3D renderer includes
+  metallic-roughness PBR, clustered forward local lighting, dynamic 24h atmospheric sky + HDR IBL,
+  compute histogram `AutoExposure3d`, cascaded and local atlas shadows, GTAO, 4× MSAA, GPU-driven
+  Hi-Z culling, skinning, custom ABI v2 `Material3d` (with `vertex_displace`), GPU compute
+  particles, multiscale bloom, ACES/AgX tone mapping, trails, textured decals, and level-of-detail
+  groups. `nara_world_3d` adds camera-centered clipmap terrain, GPU-instanced wind/trampling grass,
+  procedural PBR trees with `.glb` export, 3-cascade JONSWAP IFFT infinite ocean + buoyancy,
+  curved planetary volumetric clouds with cloud shadows, and CSM volumetric godrays.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
   `new`, `check`, `schema`, `play`, `cook`, and `export`.
@@ -80,7 +110,7 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | `2d` | 2D runtime, input, Rapier 2D, sprites, tiles, and WGPU rendering |
 | `3d` | 3D runtime, input, Rapier 3D, cameras, cooked scenes, and WGPU PBR rendering |
 | `full-2d` | 2D profile, Winit, game HUD, cooked scenes, saves, replay, `audio-pipewire`, and gamepads |
-| `full-3d` | 3D profile, Winit, game HUD, cooked navigation, saves, replay, `audio-pipewire`, and gamepads |
+| `full-3d` | 3D profile, `world-3d` (terrain, foliage, trees, ocean, clouds, godrays), Winit, game HUD, cooked navigation, saves, replay, `audio-pipewire`, and gamepads |
 | `audio-device` | Device audio through CPAL on desktop and Web Audio in browsers |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
 | `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
