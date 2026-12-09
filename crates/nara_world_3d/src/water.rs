@@ -3,6 +3,9 @@ use std::{
     sync::Weak,
 };
 
+mod lights;
+
+use self::lights::{LocalLights, LocalLightsUniform};
 use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
@@ -21,7 +24,9 @@ use crate::gpu::{
     immutable_buffer, padded_mat3, rgb, sampler_entry, sampler_layout, shader_module,
     texture_entry, texture_layout, uniform_buffer, uniform_entry, water_elapsed,
 };
-use crate::interactors::{GpuWorldInteractor3d, WorldInteractorGpuBuffer, WorldInteractorState3d};
+use crate::interactors::{
+    GpuWorldInteractor3d, WorldInteractorState3d, interactor_buffer, select_view_interactors,
+};
 
 use nara_render_data::world3d::{CASCADE_COUNT, Gerstner, horizontal, ocean_time, wave_speed};
 pub use nara_render_data::{OceanSpectrumConfig, Water3d, WaterSurfaceSample, WaterWaveModel};
@@ -106,6 +111,7 @@ struct WaterUniform {
     clipmap: [f32; 4],
     foam_region: [f32; 4],
     control: [u32; 4],
+    ssr_strength: [f32; 4],
 }
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -113,6 +119,8 @@ const CLIPMAP_DIAMETER: f32 = 16.0;
 const FOAM_LABEL: &str = "nara.world3d.water.foam";
 const FOAM_SIZE: u32 = 256;
 const FOAM_REACH: f32 = 128.0;
+// `kelvin_wake` discards samples beyond sqrt(14500) metres from the hull.
+const WAKE_MARGIN: f32 = 121.0;
 const OCEAN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const ARRAY_VIEW: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2Array;
 const FILTERED: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
@@ -250,7 +258,8 @@ struct WaterGpu {
     recycled_ocean: Option<RecycledOcean>,
     foam: FoamCompute,
     foam_frames: Vec<FoamFrame>,
-    interactors: WorldInteractorGpuBuffer,
+    interactors: wgpu::Buffer,
+    local_lights: wgpu::Buffer,
 }
 
 impl WaterGpu {
@@ -287,6 +296,10 @@ impl WaterGpu {
                 sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
                 texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
                 storage_layout(9, both),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: fragment,
+                    ..buffer_layout(10, wgpu::BufferBindingType::Uniform)
+                },
             ],
             &lighting.layout,
         );
@@ -331,7 +344,8 @@ impl WaterGpu {
             recycled_ocean: None,
             foam: FoamCompute::new(gpu),
             foam_frames: Vec::new(),
-            interactors: WorldInteractorGpuBuffer::new(gpu.gpu_context()),
+            interactors: interactor_buffer(gpu, "nara_water3d_interactors"),
+            local_lights: uniform_buffer::<LocalLightsUniform>(gpu, "nara_water3d_local_lights"),
         }
     }
 
@@ -828,7 +842,11 @@ impl WaterBindings {
             texture_entry(6, normal),
             sampler_entry(7, &state.ocean_sampler),
             texture_entry(8, foam),
-            storage_entry(9, state.interactors.buffer()),
+            storage_entry(9, &state.interactors),
+            wgpu::BindGroupEntry {
+                binding: 10,
+                ..uniform_entry::<LocalLightsUniform>(&state.local_lights, 0)
+            },
         ];
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nara_water3d"),
@@ -848,7 +866,7 @@ impl WaterBindings {
                 texture_entry(8, displacement),
                 texture_entry(9, normal),
                 sampler_entry(10, &state.ocean_sampler),
-                storage_entry(11, state.interactors.buffer()),
+                storage_entry(11, &state.interactors),
             ],
         });
         Self {
@@ -905,8 +923,8 @@ pub struct WaterFeature3d {
     extraction: SurfaceExtraction<Water3d>,
     reflections: HashMap<Entity, PlanarReflection>,
     elapsed: f64,
-    interactors: Vec<GpuWorldInteractor3d>,
-    interactors_uploaded: bool,
+    local_lights: LocalLights,
+    interactors: Vec<(Entity, GpuWorldInteractor3d)>,
     gpu: Option<WaterGpu>,
     world_id: Option<WorldId>,
     pipeline: Option<wgpu::RenderPipeline>,
@@ -966,13 +984,15 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
+        if !self.extraction.surfaces.is_empty() {
+            self.local_lights.extract(world);
+        }
         self.elapsed = water_elapsed(world, frame);
         self.draws.clear();
         self.interactors.clear();
         if let Some(interactors) = world.get_resource::<WorldInteractorState3d>() {
-            self.interactors.extend_from_slice(interactors.rows());
+            self.interactors.extend(interactors.samples());
         }
-        self.interactors_uploaded = false;
         if let Some(gpu) = &mut self.gpu {
             if self.world_id == Some(world.id()) {
                 gpu.retain_oceans(world, frame);
@@ -1027,7 +1047,12 @@ impl RenderFeature3d for WaterFeature3d {
         let height = view.attachment_extent.height as f32;
         let seconds = (f64::from(view.temporal.time_seconds) % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
-        let interactor_count = self.interactors.len() as u32;
+        let interactors =
+            select_view_interactors(view.view, &self.interactors, None, WAKE_MARGIN, |row| {
+                row.params[1] > 0.0
+                    && Vec3::from_slice(&row.velocity_strength).length_squared() > 0.04
+            });
+        let interactor_count = interactors.rows().len() as u32;
         for surface in &self.extraction.surfaces {
             let water = surface.component;
             if !mask.intersects(water.render_layers) || !water.has_surface() {
@@ -1108,14 +1133,18 @@ impl RenderFeature3d for WaterFeature3d {
                     waves.phase[2],
                     waves.frequency,
                 ],
-                shallow: rgb(water.shallow_color).extend(0.0).to_array(),
-                deep: rgb(water.deep_color).extend(0.0).to_array(),
+                shallow: rgb(water.shallow_color)
+                    .min(Vec3::ONE)
+                    .extend(0.0)
+                    .to_array(),
+                deep: rgb(water.deep_color).min(Vec3::ONE).extend(0.0).to_array(),
                 absorption: water
                     .absorption
                     .map(|value| finite(value, 0.0).max(0.0))
                     .extend(0.0)
                     .to_array(),
                 foam: rgb(water.foam_color)
+                    .min(Vec3::ONE)
                     .extend(finite(water.foam_depth, 0.35).max(0.0))
                     .to_array(),
                 optical: [
@@ -1141,6 +1170,12 @@ impl RenderFeature3d for WaterFeature3d {
                     layer,
                     interactor_count,
                     if grid.clipmap { CLIPMAP_RINGS } else { 0 },
+                ],
+                ssr_strength: [
+                    finite(water.ssr_strength, Water3d::default().ssr_strength).clamp(0.0, 1.0),
+                    0.0,
+                    0.0,
+                    0.0,
                 ],
             };
             let foam = FoamUniform {
@@ -1177,18 +1212,24 @@ impl RenderFeature3d for WaterFeature3d {
             ));
         };
         let state = self.gpu.get_or_insert_with(|| WaterGpu::new(gpu));
-        if !self.interactors_uploaded && !self.interactors.is_empty() {
-            let rows = bytemuck::cast_slice(&self.interactors);
+        copy_uniform(
+            gpu,
+            "nara_water3d_local_lights",
+            &state.local_lights,
+            &self.local_lights.for_view(view, mask),
+        )?;
+        if interactor_count != 0 {
+            let rows = bytemuck::cast_slice(interactors.rows());
             let upload =
                 gpu.upload_buffer("nara_water_interactors", wgpu::BufferUsages::COPY_SRC, rows)?;
+            // The copy precedes this view's foam compute and water draw in the encoder.
             gpu.encoder().copy_buffer_to_buffer(
                 &upload,
                 0,
-                state.interactors.buffer(),
+                &state.interactors,
                 0,
                 rows.len() as u64,
             );
-            self.interactors_uploaded = true;
         }
         let targets = state.foam_targets(
             gpu,

@@ -9,7 +9,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
-use nara_core::{Affine3A, Color, Mat3, Vec3};
+use nara_core::{Affine3A, Color, Mat3, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
@@ -22,7 +22,9 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{
+    AtmosphericSky3d, DayNightSample, RenderLayers, atmosphere3d::AtmosphereParams,
+};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
@@ -466,31 +468,6 @@ pub(crate) fn immutable_buffer(
     Ok(buffer)
 }
 
-/// Packs a view's draw uniforms into one frame-ring upload with device-aligned binding ranges.
-#[derive(Default)]
-pub(crate) struct UniformBytes(Vec<u8>);
-
-impl UniformBytes {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub(crate) fn push<T: Pod>(&mut self, data: &T, alignment: usize) -> u64 {
-        let offset = self.0.len().next_multiple_of(alignment);
-        self.0.resize(offset, 0);
-        self.0.extend_from_slice(bytemuck::bytes_of(data));
-        offset as u64
-    }
-
-    pub(crate) fn upload(
-        &self,
-        gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        label: &'static str,
-    ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        gpu.upload_buffer(label, wgpu::BufferUsages::UNIFORM, &self.0)
-    }
-}
-
 pub(crate) fn uniform_entry<T>(buffer: &wgpu::Buffer, offset: u64) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding: 0,
@@ -746,6 +723,18 @@ pub(crate) fn sampler_layout(
     }
 }
 
+pub(crate) fn repeat_linear_sampler(device: &wgpu::Device, label: &str) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    })
+}
+
 pub(crate) fn storage_image_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -847,6 +836,31 @@ impl GpuInitialization {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct VolumeAtmospheres(HashMap<nara_render_core::RenderViewId, DayNightSample>);
+
+impl VolumeAtmospheres {
+    pub(crate) fn capture(&mut self, world: &World, frame: &RenderFramePacket, enabled: bool) {
+        self.0.clear();
+        if enabled {
+            self.0.extend(
+                frame
+                    .views()
+                    .iter()
+                    .filter(|view| view.dimension() == ViewDimension::ThreeD)
+                    .filter_map(|view| {
+                        let sky = world.get::<AtmosphericSky3d>(view.camera_entity)?;
+                        Some((view.id, AtmosphereParams::from(sky).day_night_sample(1.0)))
+                    }),
+            );
+        }
+    }
+
+    pub(crate) fn get(&self, view: &RenderFeature3dView<'_>) -> Option<&DayNightSample> {
+        self.0.get(&view.view.id)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct VolumeView {
@@ -940,22 +954,57 @@ impl VolumeView {
     /// Phase at the camera origin in a periodic density field under horizontal world wind.
     pub(crate) fn advected_phase(
         view: &RenderFeature3dView<'_>,
-        local_wind: nara_core::Vec2,
+        local_wind: Vec2,
         local_elapsed: f64,
-        frequency: f32,
+        frequency: f64,
         period: f64,
-    ) -> nara_core::Vec2 {
+    ) -> Vec2 {
         let wind = view.wind.params;
         let position = Self::origin(view);
-        let offset = nara_core::Vec2::new(position.x, position.z).as_dvec2()
+        let offset = Vec2::new(position.x, position.z).as_dvec2()
             - local_wind.as_dvec2() * local_elapsed
             - wind.direction.as_dvec2()
                 * (f64::from(wind.speed) * f64::from(view.wind.time_seconds));
-        let phase = offset * f64::from(frequency);
-        nara_core::Vec2::new(
+        let phase = offset * frequency;
+        Vec2::new(
             phase.x.rem_euclid(period) as f32,
             phase.y.rem_euclid(period) as f32,
         )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct VolumeWind {
+    tile: [f32; 4],
+    flow: [f32; 4],
+}
+
+impl VolumeWind {
+    pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
+        let wind = view.wind.params;
+        let time = f64::from(view.wind.time_seconds);
+        let tile_size = f64::from(wind.noise_scale);
+        let uv = VolumeView::advected_phase(view, Vec2::ZERO, 0.0, tile_size.recip(), 1.0);
+        let phase =
+            (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * std::f32::consts::TAU;
+        // The mean flow already advances the density phase. Bound the local backtrace to a
+        // fraction of the wind tile so the gust and curl warp stays stable over long runtimes.
+        let distance = (f64::from(wind.speed) * time).clamp(0.0, tile_size * 0.25) as f32;
+        Self {
+            tile: [
+                uv.x,
+                uv.y,
+                wind.noise_scale.recip(),
+                wind.gust_strength * phase.cos(),
+            ],
+            flow: [
+                wind.direction.x,
+                wind.direction.y,
+                distance,
+                wind.turbulence,
+            ],
+        }
     }
 }
 
@@ -987,11 +1036,13 @@ pub(crate) struct VolumeInputs<'a> {
     pub(crate) source: &'a wgpu::TextureView,
     pub(crate) sampler: &'a wgpu::Sampler,
     pub(crate) weather: Option<&'a wgpu::TextureView>,
+    /// A repeat sampler for passes whose source sampler is a comparison sampler.
+    pub(crate) wind_sampler: Option<&'a wgpu::Sampler>,
 }
 
 struct VolumeBindings {
-    textures: [wgpu::TextureView; 7],
-    residency: [Option<Weak<()>>; 7],
+    textures: [wgpu::TextureView; 8],
+    residency: [Option<Weak<()>>; 8],
     raymarch: wgpu::BindGroup,
     resolve: Option<wgpu::BindGroup>,
     composite: wgpu::BindGroup,
@@ -1064,6 +1115,12 @@ impl VolumePass {
             depth(compute),
             storage_image_layout(3),
             storage_image_layout(6),
+            texture_layout(
+                12,
+                compute,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
         ];
         raymarch_entries.extend_from_slice(raymarch_inputs);
         let (raymarch, raymarch_layout) = pipeline("raymarch", &raymarch_entries);
@@ -1219,6 +1276,7 @@ impl VolumePass {
             previous.as_ref().unwrap_or(raw),
             &geometry,
             prev_geometry.as_ref().unwrap_or(&geometry),
+            view.wind.noise,
         ];
         let residency = [
             view.opaque_depth_residency.clone(),
@@ -1228,6 +1286,7 @@ impl VolumePass {
             previous_token,
             geometry_token,
             prev_geometry_token,
+            Some(view.wind.noise_residency.clone()),
         ];
         self.prune_bindings(true);
         let bindings = self
@@ -1262,9 +1321,13 @@ impl VolumePass {
                     texture_entry(4, input.source),
                     sampler_entry(5, input.sampler),
                     texture_entry(6, &geometry),
+                    texture_entry(12, view.wind.noise),
                 ];
                 if let Some(weather) = input.weather {
                     raymarch.push(texture_entry(11, weather));
+                }
+                if let Some(sampler) = input.wind_sampler {
+                    raymarch.push(sampler_entry(13, sampler));
                 }
                 VolumeBindings {
                     textures: textures.map(Clone::clone),

@@ -1,11 +1,15 @@
 use nara_app::App;
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, AssetStates, Assets, LoadState, NpakEntryKind,
-    RuntimeAssetMode, RuntimeAssetSource, load_asset_product_sync, source::asset_id_path,
+    RuntimeAssetMode, RuntimeAssetSource,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin},
+    load_asset_product_sync,
+    source::asset_id_path,
 };
 use nara_core::{Vec2, vfs::MemoryAssetSource};
 use nara_ecs::bevy_ecs::change_detection::DetectChanges;
 use nara_render_3d::Render3dPlugin;
+use nara_render_data::resolve_image_product;
 use nara_scene::spatial::Spatial3dPlugin;
 use nara_world_3d::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
@@ -117,6 +121,82 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
     app.update().unwrap();
     assert!(app.world().get::<Terrain3d>(entity).is_none());
     assert!(app.world().get::<FoliageField3d>(entity).is_none());
+}
+
+#[test]
+fn authored_terrain_requests_and_publishes_layer_images() {
+    let mut app = app();
+    app.add_plugins(ImagePlugin).unwrap();
+    let heightfield = product();
+    let image = AssetProductRef::primary("0193f990-1111-7000-8000-000000000002".parse().unwrap());
+    let pixels = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![126, 174, 205, 255],
+    )
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(heightfield.source_id()),
+            Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.0)
+                .unwrap()
+                .encode_cooked()
+                .unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(image.source_id()),
+            pixels.encode_cooked().unwrap(),
+        )
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    nara_asset::set_runtime_asset_source(
+        world,
+        RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [
+                (heightfield.source_id(), NpakEntryKind::Heightfield),
+                (image.source_id(), NpakEntryKind::Image),
+            ],
+        ),
+    )
+    .unwrap();
+    load_asset_product_sync::<Heightfield3dAsset>(world, heightfield).unwrap();
+    let mut source = Terrain3dSource {
+        heightfield: Some(heightfield),
+        ..Default::default()
+    };
+    source.layers[3].base_color_texture = Some(image);
+    let terrain = world.spawn(source).id();
+    assert!(resolve_image_product(world, image).is_none());
+    app.update().unwrap();
+    let runtime = app.world().entity(terrain).get_ref::<Terrain3d>().unwrap();
+    assert_eq!(runtime.layers[3].base_color_texture, Some(image));
+    let hydration_tick = runtime.last_changed();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while resolve_image_product(app.world(), image).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terrain image did not publish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        app.update().unwrap();
+    }
+    let world = app.world();
+    assert_eq!(resolve_image_product(world, image), Some(&pixels));
+    assert_eq!(
+        world
+            .entity(terrain)
+            .get_ref::<Terrain3d>()
+            .unwrap()
+            .last_changed(),
+        hydration_tick,
+    );
 }
 
 #[test]

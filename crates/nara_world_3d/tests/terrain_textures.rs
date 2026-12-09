@@ -1,0 +1,337 @@
+#![cfg(not(target_family = "wasm"))]
+
+use nara_asset::{
+    AssetProductRef, AssetServer, Assets, Handle,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+};
+use nara_core::{Color, Vec2, Vec3, ViewMapping3d};
+use nara_ecs::{Entity, World};
+use nara_render_3d::{AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Projection3d};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
+};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainLayer3d, install_world_3d_features};
+
+const SIZE: usize = 96;
+const SAMPLES: usize = 33;
+
+struct Probe {
+    gpu: GpuContext,
+    renderer: Renderer,
+    image: RenderImagePacket,
+    generation: RenderFrameSourceGeneration,
+    view_id: RenderViewId,
+    mapping: ViewMapping3d,
+    camera: Entity,
+    frame: u64,
+}
+
+impl Probe {
+    fn new(camera: Entity, projection: Projection3d) -> Self {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .expect("native WGPU adapter");
+        let info = gpu.adapter().get_info();
+        eprintln!("Terrain probe adapter: {} ({:?})", info.name, info.backend);
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut pass = Gpu3dPass::default();
+        install_world_3d_features(&mut pass);
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewDimension::ThreeD, pass)
+            .unwrap();
+        let extent = Extent2d::new(SIZE as u32, SIZE as u32).unwrap();
+        let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
+        let mapping = projection
+            .view_mapping(
+                pose.affine().into(),
+                ViewportRect::from_extent(extent).unwrap(),
+            )
+            .unwrap();
+        Self {
+            gpu,
+            renderer,
+            image: RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+                .unwrap(),
+            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+            view_id: RenderViewId::try_acquire().unwrap(),
+            mapping,
+            camera,
+            frame: 0,
+        }
+    }
+
+    fn render(&mut self, world: &World) -> (Vec<u8>, WgpuNativeWorkStats) {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: self.view_id,
+            camera_entity: self.camera,
+            target: RenderTarget::Image(self.image.image()),
+            order: 0,
+            viewport: ViewportRect::from_extent(self.image.extent()).unwrap(),
+            mapping: self.mapping.into(),
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet =
+            build_image_render_frame_packet(self.generation, self.frame, &views, self.image)
+                .unwrap()
+                .unwrap();
+        self.frame += 1;
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = self.renderer.render_to_image(world, &input).unwrap();
+        let pixels = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
+        self.renderer.check_errors().unwrap();
+        (pixels, report.work)
+    }
+
+    fn pixel(&self, pixels: &[u8], height: f32, z: f32) -> [u8; 4] {
+        let ndc = self
+            .mapping
+            .project(Vec3::new(height / 6.0, height, z))
+            .unwrap();
+        let x = ((ndc.x * 0.5 + 0.5) * SIZE as f32) as usize;
+        let y = ((0.5 - ndc.y * 0.5) * SIZE as f32) as usize;
+        let i = (y * SIZE + x) * 4;
+        pixels[i..i + 4].try_into().unwrap()
+    }
+}
+
+fn install_image(world: &mut World, id: u8) -> (AssetProductRef, Handle<ImageAsset>) {
+    let reference = AssetProductRef::primary(
+        format!("0193f990-1111-7000-8000-0000000000{id:02}")
+            .parse()
+            .unwrap(),
+    );
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product(reference)
+        .unwrap();
+    (reference, handle)
+}
+
+fn set_texel(world: &mut World, handle: Handle<ImageAsset>, rgba: [u8; 4]) {
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgba.to_vec(),
+        )
+        .unwrap(),
+    );
+}
+
+fn cliff() -> Terrain3d {
+    let splats: Vec<_> = (0..SAMPLES)
+        .flat_map(|row| {
+            let weights = if row < SAMPLES / 2 {
+                [255, 0, 0, 0]
+            } else {
+                [0, 0, 0, 255]
+            };
+            std::iter::repeat_n(weights, SAMPLES)
+        })
+        .collect();
+    let field =
+        Heightfield3dAsset::from_fn(SAMPLES, SAMPLES, Vec2::new(2.0, 8.0), 1.0, |x, _| 6.0 * x)
+            .unwrap()
+            .with_splat_weights(splats)
+            .unwrap();
+    let mut terrain = Terrain3d::new(field);
+    terrain.skirt_depth = 0.0;
+    terrain.layers[0] = TerrainLayer3d {
+        base_color: Color::rgb(0.2, 0.3, 0.15),
+        uv_scale: 0.0,
+        ..Default::default()
+    };
+    terrain.layers[3].base_color = Color::WHITE;
+    terrain
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<Assets<ImageAsset>>();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 7.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let camera = world
+        .spawn(Camera3d::default().with_projection(projection))
+        .id();
+    let ambient = world
+        .spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.6,
+        })
+        .id();
+    let (albedo, albedo_handle) = install_image(&mut world, 1);
+    let (normal, normal_handle) = install_image(&mut world, 2);
+    let (roughness_ao, roughness_ao_handle) = install_image(&mut world, 3);
+    let mut terrain = cliff();
+    terrain.layers[3].base_color_texture = Some(albedo);
+    terrain.layers[3].normal_texture = Some(normal);
+    terrain.layers[3].roughness_ao_texture = Some(roughness_ao);
+    let terrain = world
+        .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
+        .id();
+    let mut probe = Probe::new(camera, projection);
+    let (fallback, _) = probe.render(&world);
+    let fallback_pixel = probe.pixel(&fallback, 1.0, 1.0);
+    assert!(
+        fallback_pixel[0] > 120,
+        "missing albedo should retain the white layer tint: {fallback_pixel:?}"
+    );
+
+    for (handle, format, color_space, mode) in [
+        (albedo_handle, ImageFormat::Bc7, ImageColorSpace::Srgb, 0x40),
+        (normal_handle, ImageFormat::Bc5, ImageColorSpace::Linear, 0),
+        (
+            roughness_ao_handle,
+            ImageFormat::Bc7,
+            ImageColorSpace::Linear,
+            0x40,
+        ),
+    ] {
+        let mut block = vec![0; format.bytes_per_block() as usize];
+        block[0] = mode;
+        let cooked = ImageAsset::new(ImageExtent::new(4, 4), format, color_space, block)
+            .unwrap()
+            .encode_cooked()
+            .unwrap();
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(handle, ImageAsset::from_cooked(&cooked).unwrap());
+    }
+    let (compressed, _) = probe.render(&world);
+    assert_eq!(
+        probe.pixel(&compressed, 1.0, 1.0),
+        fallback_pixel,
+        "BC5 and BC7 products use the neutral terrain slots"
+    );
+
+    let pixels = (0..16).flat_map(|row| {
+        if row < 8 {
+            [220, 40, 24, 255]
+        } else {
+            [25, 46, 225, 255]
+        }
+    });
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        albedo_handle,
+        ImageAsset::new(
+            ImageExtent::new(1, 16),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            pixels.collect(),
+        )
+        .unwrap(),
+    );
+    let (triplanar, _) = probe.render(&world);
+    let upper = probe.pixel(&triplanar, 1.0, 1.0);
+    let lower = probe.pixel(&triplanar, -1.0, 1.0);
+    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].triplanar_slope_threshold = 1.0;
+    let (top_down, _) = probe.render(&world);
+    let top_upper = probe.pixel(&top_down, 1.0, 1.0);
+    let top_lower = probe.pixel(&top_down, -1.0, 1.0);
+    assert!(
+        upper[0] > upper[2].saturating_add(70),
+        "upper cliff: {upper:?}"
+    );
+    assert!(
+        lower[2] > lower[0].saturating_add(70),
+        "lower cliff: {lower:?}"
+    );
+    assert_eq!(
+        top_upper, top_lower,
+        "XZ coordinates must give the same stripe on both rows"
+    );
+    assert!(
+        top_upper[2] > top_upper[0].saturating_add(70),
+        "top-down control: {top_upper:?}"
+    );
+    assert_eq!(
+        probe.pixel(&fallback, 1.0, -1.0),
+        probe.pixel(&triplanar, 1.0, -1.0),
+        "untextured splat slice should retain its tint"
+    );
+    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].triplanar_slope_threshold = 0.35;
+
+    set_texel(&mut world, roughness_ao_handle, [255, 38, 255, 255]);
+    let (occluded, _) = probe.render(&world);
+    let ao = probe.pixel(&occluded, 1.0, 1.0);
+    assert!(
+        upper[0] > ao[0].saturating_add(45),
+        "AO must attenuate ambient: {upper:?} to {ao:?}"
+    );
+    set_texel(&mut world, roughness_ao_handle, [255; 4]);
+    world.get_mut::<AmbientLight>(ambient).unwrap().intensity = 0.0;
+
+    let light_pose = Transform3d::looking_at(Vec3::Y, Vec3::ZERO, Vec3::NEG_Z).unwrap();
+    let light = world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 1.7,
+                shadows_enabled: false,
+            },
+            GlobalTransform3d::from_transform(light_pose),
+        ))
+        .id();
+    let (flat_normal, _) = probe.render(&world);
+    let geometric = probe.pixel(&flat_normal, 1.0, 1.0);
+    set_texel(&mut world, normal_handle, [128, 128, 255, 255]);
+    let (neutral_normal, _) = probe.render(&world);
+    assert_eq!(probe.pixel(&neutral_normal, 1.0, 1.0), geometric);
+    set_texel(&mut world, normal_handle, [128, 218, 218, 255]);
+    let (tilted_normal, _) = probe.render(&world);
+    let tilted = probe.pixel(&tilted_normal, 1.0, 1.0);
+    assert!(
+        tilted[0] > geometric[0].saturating_add(35),
+        "cliff normal should tilt toward the light: {geometric:?} to {tilted:?}"
+    );
+
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .remove(normal_handle);
+    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].metallic = 1.0;
+    let n = Vec3::new(-6.0, 1.0, 0.0).normalize();
+    let light_position = 2.0 * n.dot(Vec3::NEG_X) * n - Vec3::NEG_X;
+    let specular_pose = Transform3d::looking_at(light_position, Vec3::ZERO, Vec3::Y).unwrap();
+    *world.get_mut::<GlobalTransform3d>(light).unwrap() =
+        GlobalTransform3d::from_transform(specular_pose);
+    world.get_mut::<DirectionalLight>(light).unwrap().intensity = 0.75;
+    let (rough, _) = probe.render(&world);
+    let rough = probe.pixel(&rough, 1.0, 1.0);
+    set_texel(&mut world, roughness_ao_handle, [89, 255, 255, 255]);
+    let (smooth, revision_work) = probe.render(&world);
+    let smooth_pixel = probe.pixel(&smooth, 1.0, 1.0);
+    assert!(
+        smooth_pixel[0] > rough[0].saturating_add(35),
+        "roughness revision should sharpen the reflection: {rough:?} to {smooth_pixel:?}"
+    );
+    assert_eq!(
+        revision_work.created_texture_calls, 1,
+        "only the changed roughness-AO array should upload: {revision_work:?}"
+    );
+    for _ in 0..3 {
+        let (steady_pixels, steady) = probe.render(&world);
+        assert_eq!(probe.pixel(&steady_pixels, 1.0, 1.0), smooth_pixel);
+        assert_eq!(steady.created_buffer_calls, 0, "{steady:?}");
+        assert_eq!(steady.created_texture_calls, 0, "{steady:?}");
+        assert_eq!(steady.created_geometry_bind_group_calls, 0, "{steady:?}");
+    }
+    eprintln!(
+        "Terrain triplanar above/below {upper:?}/{lower:?}, XZ {top_upper:?}/{top_lower:?}, AO {ao:?}, normal {geometric:?} => {tilted:?}, roughness {rough:?} => {smooth_pixel:?}. One revised texture and three allocation-free frames."
+    );
+}

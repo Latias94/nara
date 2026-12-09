@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
+use nara_asset::AssetProductRef;
 use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
 use nara_ecs::{Component, World};
 use nara_render_3d::{
@@ -15,13 +16,27 @@ use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
-        PipelineKey, SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, WorldLighting,
-        buffer_layout, finite, immutable_buffer, padded_mat3, rgb, shadow_view, uniform_entry,
+        PipelineKey, SurfaceExtraction, SurfacePipeline, ViewUniform, WorldLighting, buffer_layout,
+        finite, immutable_buffer, padded_mat3, rgb, sampler_entry, shadow_view, texture_entry,
+        uniform_entry,
     },
     heightfield::SharedHeightfieldBuffers,
 };
 
 pub use nara_render_data::TerrainLayer3d;
+
+mod textures;
+use textures::{TerrainTextureCache, TerrainTextures};
+
+const TERRAIN_LABEL: &str = "nara_terrain3d";
+
+pub(crate) fn layer_texture_refs(layer: &TerrainLayer3d) -> [Option<AssetProductRef>; 3] {
+    [
+        layer.base_color_texture,
+        layer.normal_texture,
+        layer.roughness_ao_texture,
+    ]
+}
 
 /// A finite heightfield rendered with camera-centered, nested levels of detail.
 #[derive(Clone, Debug, Component)]
@@ -75,6 +90,7 @@ struct TerrainUniform {
     slope: [f32; 4],
     rings: [[f32; 4]; MAX_RINGS],
     layers: [LayerUniform; 4],
+    texture_masks: [u32; 4],
 }
 
 #[repr(C)]
@@ -84,17 +100,17 @@ struct LayerUniform {
     params: [f32; 4],
 }
 
-impl From<TerrainLayer3d> for LayerUniform {
-    fn from(layer: TerrainLayer3d) -> Self {
+impl LayerUniform {
+    fn new(layer: TerrainLayer3d) -> Self {
         Self {
             color_roughness: rgb(layer.base_color)
                 .extend(finite(layer.roughness, 0.85).clamp(0.045, 1.0))
                 .to_array(),
             params: [
                 finite(layer.metallic, 0.0).clamp(0.0, 1.0),
-                finite(layer.uv_scale, 1.0).max(0.0),
-                0.0,
-                0.0,
+                finite(layer.uv_scale, 0.25).clamp(0.0, 16_384.0),
+                finite(layer.triplanar_blend_sharpness, 4.0).clamp(1.0, 16.0),
+                finite(layer.triplanar_slope_threshold, 0.35).clamp(0.0, 1.0),
             ],
         }
     }
@@ -110,20 +126,47 @@ struct TerrainGpu {
     pipeline: SurfacePipeline,
     lighting: WorldLighting,
     grids: HashMap<u32, Grid>,
+    textures: TerrainTextureCache,
+    uniforms: Option<wgpu::Buffer>,
+    bindings: HashMap<TerrainBindingKey, TerrainBinding>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TerrainBindingKey {
+    heights: wgpu::Buffer,
+    splats: wgpu::Buffer,
+    textures: [wgpu::TextureView; 3],
+}
+
+struct TerrainBinding {
+    group: wgpu::BindGroup,
+    used: bool,
 }
 
 impl TerrainGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let lighting = WorldLighting::new(gpu.device());
+        let [albedo, normal, roughness_ao, sampler] = TerrainTextureCache::layout();
         let pipeline = SurfacePipeline::new(
             gpu.device(),
-            "nara_terrain3d",
+            TERRAIN_LABEL,
             TERRAIN_3D,
             &[
-                buffer_layout(0, wgpu::BufferBindingType::Uniform),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<TerrainUniform>() as u64),
+                    },
+                    ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+                },
                 buffer_layout(1, storage),
                 buffer_layout(2, storage),
+                albedo,
+                normal,
+                roughness_ao,
+                sampler,
             ],
             &lighting.layout,
         );
@@ -131,7 +174,75 @@ impl TerrainGpu {
             pipeline,
             lighting,
             grids: HashMap::new(),
+            textures: TerrainTextureCache::new(gpu),
+            uniforms: None,
+            bindings: HashMap::new(),
         }
+    }
+
+    fn upload_uniforms(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        bytes: &[u8],
+    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+        let size = bytes.len() as u64;
+        let limit = gpu.device().limits().max_buffer_size;
+        if size > limit.min(u64::from(u32::MAX)) {
+            return Err(WgpuRenderError::Capacity("terrain uniforms"));
+        }
+        let source =
+            gpu.upload_buffer("nara_terrain3d_upload", wgpu::BufferUsages::COPY_SRC, bytes)?;
+        let uniforms = match &self.uniforms {
+            Some(buffer) if buffer.size() >= size => buffer.clone(),
+            _ => {
+                let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_terrain3d_uniforms"),
+                    size: size.next_power_of_two().min(limit),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.uniforms = Some(buffer.clone());
+                self.bindings.clear();
+                buffer
+            }
+        };
+        // Keep view and cascade writes ordered with their draws while sharing the bind groups.
+        gpu.encoder()
+            .copy_buffer_to_buffer(&source, 0, &uniforms, 0, size);
+        Ok(uniforms)
+    }
+
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        uniforms: &wgpu::Buffer,
+        resources: TerrainBindingKey,
+    ) -> wgpu::BindGroup {
+        let group = self.bindings.entry(resources).or_insert_with_key(|key| {
+            let [albedo, normal, roughness_ao] = &key.textures;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(TERRAIN_LABEL),
+                layout: &self.pipeline.bindings,
+                entries: &[
+                    uniform_entry::<TerrainUniform>(uniforms, 0),
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: key.heights.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: key.splats.as_entire_binding(),
+                    },
+                    texture_entry(3, albedo),
+                    texture_entry(4, normal),
+                    texture_entry(5, roughness_ao),
+                    sampler_entry(6, &self.textures.sampler),
+                ],
+            });
+            TerrainBinding { group, used: true }
+        });
+        group.used = true;
+        group.group.clone()
     }
 
     fn grid(
@@ -163,6 +274,7 @@ impl TerrainGpu {
 
 struct TerrainDraw {
     bindings: wgpu::BindGroup,
+    uniform_offset: u32,
     index: wgpu::Buffer,
     total_indices: u32,
     center_indices: u32,
@@ -173,12 +285,13 @@ struct TerrainDraw {
 #[derive(Default)]
 pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d>,
+    textures: Vec<TerrainTextures>,
     heightfield_buffers: SharedHeightfieldBuffers,
     gpu: Option<TerrainGpu>,
     pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
-    bytes: UniformBytes,
-    pending: Vec<(usize, u64, u32)>,
+    bytes: Vec<u8>,
+    pending: Vec<(usize, usize, u32)>,
     draws: Vec<TerrainDraw>,
 }
 
@@ -198,6 +311,18 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
+        self.textures.clear();
+        self.textures.extend(
+            self.extraction
+                .surfaces
+                .iter()
+                .map(|surface| TerrainTextures::capture(world, &surface.component.layers)),
+        );
+        if let Some(gpu) = &mut self.gpu {
+            gpu.textures.retain(&self.textures);
+            gpu.bindings
+                .retain(|_, binding| std::mem::take(&mut binding.used));
+        }
         self.heightfield_buffers.prune();
     }
 
@@ -304,7 +429,7 @@ impl RenderFeature3d for TerrainFeature3d {
                 pass.set_bind_group(1, lighting, &[]);
             }
             for draw in &self.draws {
-                pass.set_bind_group(0, &draw.bindings, &[]);
+                pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
                 pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..draw.total_indices, 0, 0..1);
                 if draw.rings > 1 {
@@ -317,6 +442,7 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn clear_caches(&mut self) {
         self.draws.clear();
+        self.textures.clear();
         self.pipeline = None;
         self.gpu = None;
         self.lighting = None;
@@ -386,51 +512,50 @@ impl TerrainFeature3d {
                     f32::from(field.splat_weights().is_some()),
                 ],
                 rings: ring_transforms(field, local_eye, resolution, count),
-                layers: terrain.layers.map(LayerUniform::from),
+                layers: terrain.layers.map(LayerUniform::new),
+                texture_masks: std::array::from_fn(|layer| self.textures[index].mask(layer)),
             };
-            self.pending
-                .push((index, self.bytes.push(&uniform, alignment), count as u32));
+            let offset = self.bytes.len().next_multiple_of(alignment);
+            self.bytes.resize(offset, 0);
+            self.bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
+            self.pending.push((index, offset, count as u32));
         }
         if self.pending.is_empty() {
             return Ok(());
         }
         let state = self.gpu.get_or_insert_with(|| TerrainGpu::new(gpu));
-        let uniforms = self.bytes.upload(gpu, "nara_terrain3d_uniforms")?;
+        let uniforms = state.upload_uniforms(gpu, &self.bytes)?;
         if shade {
             self.lighting = Some(state.lighting.prepare(gpu, view)?);
         }
-        self.pipeline = Some(state.pipeline.pipeline(gpu.device(), "nara_terrain3d", key));
+        self.pipeline = Some(state.pipeline.pipeline(gpu.device(), TERRAIN_LABEL, key));
         for &(index, offset, rings) in &self.pending {
             let terrain = &self.extraction.surfaces[index].component;
             let grid = state.grid(gpu, ring_resolution(terrain.ring_grid_resolution))?;
             let (heights, splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
-            let index = grid.indices.clone();
+            let index_buffer = grid.indices.clone();
             let total_indices = if terrain.skirt_depth > 0.0 {
                 grid.total_indices
             } else {
                 grid.total_indices - ring_resolution(terrain.ring_grid_resolution) * 24
             };
             let center_indices = grid.center_indices;
-            let height_binding = heights.clone();
-            let splat_binding = splats.clone();
-            let bindings = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_terrain3d"),
-                layout: &state.pipeline.bindings,
-                entries: &[
-                    uniform_entry::<TerrainUniform>(&uniforms, offset),
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: height_binding.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: splat_binding.as_entire_binding(),
-                    },
-                ],
-            });
+            let textures = state
+                .textures
+                .views(gpu, shade.then_some(&self.textures[index]));
+            let bindings = state.bind(
+                gpu.device(),
+                &uniforms,
+                TerrainBindingKey {
+                    heights,
+                    splats,
+                    textures,
+                },
+            );
             self.draws.push(TerrainDraw {
                 bindings,
-                index,
+                uniform_offset: offset as u32,
+                index: index_buffer,
                 total_indices,
                 center_indices,
                 rings,

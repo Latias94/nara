@@ -1,17 +1,25 @@
-//! Resolves stable heightfield products into resident terrain and foliage components.
-use crate::{FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource};
+//! Resolves heightfield products and requests images referenced by terrain layers.
+use crate::{
+    FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
+    terrain::layer_texture_refs,
+};
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
-    AssetLoadSet, AssetProductRef, AssetServer, AssetStates, AssetVersion, Assets, LoadState,
-    NpakEntryKind, RuntimeAssetSource,
+    Asset, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, AssetVersion, Assets,
+    LoadState, NpakEntryKind, RuntimeAssetSource, image::ImageAsset,
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Local, Ref, With, Without, World,
     bevy_ecs::change_detection::DetectChanges,
 };
+use nara_render_data::resolve_image_product;
 use nara_scene::{SceneUpdateSet, register_scene_dependency_validator};
-use std::{collections::HashMap, marker::PhantomData, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 #[derive(Component)]
 struct Hydrated<S: Component, T: Component> {
@@ -23,11 +31,11 @@ struct Hydrated<S: Component, T: Component> {
 struct HeightfieldEntry {
     used: bool,
     asset: Option<Arc<Heightfield3dAsset>>,
-    requested: Option<HeightfieldRequest>,
+    requested: Option<ProductRequest>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct HeightfieldRequest {
+struct ProductRequest {
     mount: u64,
     version: AssetVersion,
     resuming: bool,
@@ -35,21 +43,48 @@ struct HeightfieldRequest {
 
 type Heightfields = HashMap<AssetProductRef, HeightfieldEntry>;
 
+#[derive(Default)]
+struct TerrainImageRequests {
+    used: HashSet<AssetProductRef>,
+    missing: HashMap<AssetProductRef, Option<ProductRequest>>,
+}
+
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     register_scene_dependency_validator(app, |world, entity, source: &Terrain3dSource| {
-        validate_link(
+        validate_link::<Heightfield3dAsset>(
             world,
             entity,
             "nara.Terrain3dSource.heightfield",
             source.heightfield,
-        )
+            NpakEntryKind::Heightfield,
+        )?;
+        for (index, layer) in source.layers.iter().enumerate() {
+            let fields = [
+                "base_color_texture",
+                "normal_texture",
+                "roughness_ao_texture",
+            ];
+            for (field, reference) in fields.into_iter().zip(layer_texture_refs(layer)) {
+                if let Some(reference) = reference {
+                    validate_link::<ImageAsset>(
+                        world,
+                        entity,
+                        &format!("nara.Terrain3dSource.layers[{index}].{field}"),
+                        Some(reference),
+                        NpakEntryKind::Image,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     })?;
     register_scene_dependency_validator(app, |world, entity, source: &FoliageField3dSource| {
-        validate_link(
+        validate_link::<Heightfield3dAsset>(
             world,
             entity,
             "nara.FoliageField3dSource.heightfield",
             source.heightfield,
+            NpakEntryKind::Heightfield,
         )
     })?;
     app.add_systems(
@@ -59,22 +94,27 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn validate_link(
+fn validate_link<T: Asset>(
     world: &World,
     entity: EntityUuid,
     field: &str,
     reference: Option<AssetProductRef>,
+    kind: NpakEntryKind,
 ) -> Result<(), String> {
     if let Some(reference) = reference {
         world
             .resource::<AssetServer>()
-            .validate_linked_product::<Heightfield3dAsset>(reference, NpakEntryKind::Heightfield)
+            .validate_linked_product::<T>(reference, kind)
             .map_err(|error| format!("entity {entity} field {field}: {error}"))?;
     }
     Ok(())
 }
 
-fn hydrate(world: &mut World, mut heightfields: Local<Heightfields>) {
+fn hydrate(
+    world: &mut World,
+    mut heightfields: Local<Heightfields>,
+    mut images: Local<TerrainImageRequests>,
+) {
     for entry in heightfields.values_mut() {
         entry.used = false;
     }
@@ -91,6 +131,7 @@ fn hydrate(world: &mut World, mut heightfields: Local<Heightfields>) {
         FoliageField3d::from_source,
     );
     heightfields.retain(|_, entry| entry.used);
+    images.request_missing(world);
 }
 
 fn hydrate_source<S: Component, T: Component>(
@@ -155,9 +196,9 @@ impl HeightfieldEntry {
         if std::mem::replace(&mut self.used, true) {
             return self.asset.clone();
         }
-        let server = world.resource::<AssetServer>();
-        let mount = server.runtime_source_generation();
-        let handle = server.get_product_handle::<Heightfield3dAsset>(reference);
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<Heightfield3dAsset>(reference);
         let assets = world.resource::<Assets<Heightfield3dAsset>>();
         if let Some(asset) = handle.and_then(|handle| assets.get(handle)) {
             if self
@@ -172,37 +213,86 @@ impl HeightfieldEntry {
         }
 
         self.asset = None;
-        let states = world.resource::<AssetStates>();
-        let version = match handle {
-            Some(handle) => states.missing_asset_load_version(handle.id())?,
-            None => AssetVersion::ZERO,
-        };
-        let resuming = if let Some(LoadState::NotResident { reference }) = handle
-            .and_then(|handle| states.state(handle.id()))
-            .map(|state| state.load_state())
-        {
-            // A prefetched segment can become readable without a new mount or asset version.
-            if !world
-                .get_resource::<RuntimeAssetSource>()
-                .is_some_and(|source| source.is_resident(*reference, None))
-            {
-                self.requested = None;
-                return None;
-            }
-            true
-        } else {
-            false
-        };
-        let request = HeightfieldRequest {
-            mount,
-            version,
-            resuming,
-        };
-        if self.requested.replace(request) != Some(request) {
-            let _ = world
-                .resource_mut::<AssetServer>()
-                .load_product::<Heightfield3dAsset>(reference);
-        }
+        request_product::<Heightfield3dAsset>(world, reference, &mut self.requested);
         None
+    }
+}
+
+impl TerrainImageRequests {
+    fn request_missing(&mut self, world: &mut World) {
+        if !world
+            .resource::<AssetServer>()
+            .loader_registry()
+            .contains::<ImageAsset>()
+        {
+            return;
+        }
+        self.used.clear();
+        self.used.extend(
+            world
+                .query::<&Terrain3d>()
+                .iter(world)
+                .flat_map(|terrain| terrain.layers.iter())
+                .flat_map(layer_texture_refs)
+                .flatten(),
+        );
+        self.missing
+            .retain(|reference, _| self.used.contains(reference));
+        for &reference in &self.used {
+            if resolve_image_product(world, reference).is_some() {
+                self.missing.remove(&reference);
+            } else {
+                request_product::<ImageAsset>(
+                    world,
+                    reference,
+                    self.missing.entry(reference).or_default(),
+                );
+            }
+        }
+    }
+}
+
+fn request_product<T: Asset>(
+    world: &mut World,
+    reference: AssetProductRef,
+    requested: &mut Option<ProductRequest>,
+) {
+    let server = world.resource::<AssetServer>();
+    let mount = server.runtime_source_generation();
+    let handle = server.get_product_handle::<T>(reference);
+    let states = world.resource::<AssetStates>();
+    let version = if let Some(handle) = handle {
+        let Some(version) = states.missing_asset_load_version(handle.id()) else {
+            return;
+        };
+        version
+    } else {
+        AssetVersion::ZERO
+    };
+    let resuming = if let Some(LoadState::NotResident { reference }) = handle
+        .and_then(|handle| states.state(handle.id()))
+        .map(|state| state.load_state())
+    {
+        // A prefetched segment can become readable without a new mount or asset version.
+        if !world
+            .get_resource::<RuntimeAssetSource>()
+            .is_some_and(|source| source.is_resident(*reference, None))
+        {
+            *requested = None;
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    let request = ProductRequest {
+        mount,
+        version,
+        resuming,
+    };
+    if requested.replace(request) != Some(request) {
+        let _ = world
+            .resource_mut::<AssetServer>()
+            .load_product::<T>(reference);
     }
 }

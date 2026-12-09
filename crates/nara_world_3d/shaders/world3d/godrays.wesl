@@ -1,7 +1,7 @@
 import package::pbr::view_lighting::{DirectionalCascades, directional_visibility};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::clouds::{
-    VolumeView, volume_texel, volume_ray, volume_end, volume_jitter, volume_geometry,
+    VolumeView, VolumeWind, volume_wind_offset, volume_texel, volume_ray, volume_end, volume_jitter, volume_geometry,
     henyey_greenstein, upsample_volume, volume_fog_transmission, reproject_volume,
 };
 import package::world3d::clouds_noise::value_noise_3d;
@@ -13,6 +13,7 @@ struct GodrayUniform {
     radiance: vec4f,
     scattering: vec4f, // Density, anisotropy, dust strength, dust frequency.
     dust: vec4f, // Camera-relative dust phase (XYZ).
+    wind: VolumeWind,
     steps: vec4u,
 }
 
@@ -26,18 +27,22 @@ struct GodrayUniform {
 @group(0) @binding(7) var geometry: texture_2d<f32>;
 @group(0) @binding(8) var history_color: texture_2d<f32>;
 @group(0) @binding(9) var history_geometry: texture_2d<f32>;
+@group(0) @binding(12) var wind_noise: texture_2d<f32>;
+@group(0) @binding(13) var wind_sampler: sampler;
 
 fn sun_visibility(point: vec3f) -> f32 {
     return directional_visibility(shadow_map, shadow_sampler, rays.csm, point + rays.view.origin.xyz, vec3f(0.0),
         rays.sun_direction.xyz, 0.0, vec3f(0.0), vec3f(0.0), 1u);
 }
 
-fn shaft_density(point: vec3f, footprint: f32) -> f32 {
+fn shaft_density(point: vec3f, stride: f32) -> f32 {
     let strength = rays.scattering.z;
+    let footprint = stride * rays.scattering.w;
     if strength <= 0.0 || footprint >= 1.0 {
         return rays.scattering.x;
     }
-    let uvw = point * rays.scattering.w + rays.dust.xyz;
+    let wind = volume_wind_offset(rays.wind, point.xz, stride, wind_noise, wind_sampler);
+    let uvw = (point - vec3f(wind.x, 0.0, wind.y)) * rays.scattering.w + rays.dust.xyz;
     let base = value_noise_3d(uvw) - 0.5;
     let fine = value_noise_3d(uvw * 2.0 + vec3f(12.5, 31.75, 5.0)) - 0.5;
     let detail = fine * (1.0 - smoothstep(0.18, 0.5, footprint));
@@ -57,7 +62,6 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let depth = textureLoad(opaque_depth, texel, 0);
     let end = volume_end(ray, depth, rays.view.reprojection.x);
     let step_length = end / f32(rays.steps.x);
-    let footprint = step_length * rays.scattering.w;
     let jitter = volume_jitter(rays.view, texel);
     var transmittance = 1.0;
     var scattering = 0.0;
@@ -65,7 +69,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     for (var i = 0u; i < rays.steps.x; i += 1u) {
         let t = (f32(i) + jitter) * step_length;
         let point = ray.origin + ray.direction * t;
-        let step_transmittance = exp(-step_length * shaft_density(point, footprint));
+        let step_transmittance = exp(-step_length * shaft_density(point, step_length));
         let weight = sun_visibility(point) * volume_fog_transmission(rays.view, point) * transmittance * (1.0 - step_transmittance);
         scattering += weight;
         weighted_distance += t * weight;

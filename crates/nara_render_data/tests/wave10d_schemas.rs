@@ -125,6 +125,29 @@ fn terrain_source_requires_four_splat_layers() {
     }
 }
 
+#[test]
+fn water_reflection_strength_schema_limits_authored_values() {
+    assert_eq!(Water3d::default().ssr_strength, 0.65);
+    let schema = Water3d::type_schema().unwrap();
+    for strength in [0.0, 1.0] {
+        let water = Water3d {
+            ssr_strength: strength,
+            ..Water3d::default()
+        };
+        validate_component_value(&schema, &water.encode_component().unwrap()).unwrap();
+    }
+    for strength in [-0.01, 1.01] {
+        let water = Water3d {
+            ssr_strength: strength,
+            ..Water3d::default()
+        };
+        let error = water
+            .encode_component()
+            .and_then(|value| validate_component_value(&schema, &value));
+        assert!(error.is_err(), "out-of-range SSR strength {strength}");
+    }
+}
+
 fn assert_invalid_baked_lighting<T: Schema>(value: ComponentValue, field: &str, reason: &str) {
     let schema = T::type_schema().unwrap();
     assert!(schema.has_value_validator());
@@ -405,6 +428,7 @@ schema_test!(
         }),
         render_layers: RenderLayers::layer(4),
         infinite_ocean: true,
+        ssr_strength: 0.9,
         ..Default::default()
     }
 );
@@ -449,6 +473,15 @@ schema_test!(
         layers: vec![
             TerrainLayer3d {
                 roughness: 0.3,
+                base_color_texture: Some(
+                    AssetProductRef::named(heightfield(), "base-color").unwrap()
+                ),
+                normal_texture: Some(AssetProductRef::named(heightfield(), "normal").unwrap()),
+                roughness_ao_texture: Some(
+                    AssetProductRef::named(heightfield(), "roughness-ao").unwrap()
+                ),
+                uv_scale: 0.4,
+                triplanar_blend_sharpness: 6.0,
                 ..Default::default()
             };
             4

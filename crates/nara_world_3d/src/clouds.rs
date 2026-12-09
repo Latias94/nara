@@ -6,17 +6,19 @@ use nara_core::{Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
     CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dView,
+    RenderFeature3dView, WorldWind3dView,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewMapping,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
+use nara_render_data::DayNightSample;
 
 use crate::gpu::{
-    ComponentQuery, GpuInitialization, VolumeInputs, VolumePass, VolumeView, compute_pipeline,
-    copy_uniform, rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
-    uniform_entry, virtual_elapsed, volume_extent, volume_texture,
+    ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
+    VolumeWind, compute_pipeline, copy_uniform, repeat_linear_sampler, rgb, sampler_entry,
+    sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry, virtual_elapsed,
+    volume_extent, volume_texture,
 };
 
 /// A world-wide cloud layer. The renderer uses the first enabled layer in ECS query order.
@@ -28,7 +30,10 @@ struct CloudUniform {
     view: VolumeView,
     sun_direction: [f32; 4],
     sun_radiance: [f32; 4],
+    moon_direction: [f32; 4],
+    moon_radiance: [f32; 4],
     ambient: [f32; 4],
+    wind: VolumeWind,
     layer: [f32; 4],
     noise: [f32; 4],
     weather: [f32; 4],
@@ -48,16 +53,46 @@ const SHADOW_EXTENT: Extent2d = Extent2d {
 };
 
 impl CloudUniform {
-    fn new(clouds: VolumetricClouds3d, elapsed: f64, view: &RenderFeature3dView<'_>) -> Self {
+    fn new(
+        clouds: VolumetricClouds3d,
+        elapsed: f64,
+        view: &RenderFeature3dView<'_>,
+        atmosphere: Option<&DayNightSample>,
+    ) -> Self {
         let origin = VolumeView::origin(view);
         let lighting = view.lighting;
-        let ambient = rgb(clouds.ambient_tint)
-            * (Vec3::splat(0.15) + lighting.ambient_color * 0.45 + lighting.sky_zenith * 0.20);
+        let sky_irradiance =
+            lighting.ambient_color * 0.45 + lighting.sky_zenith.lerp(lighting.sky_horizon, 0.20);
+        let direction = -lighting.sun_direction;
+        let (sun_direction, sun_radiance, moon_direction, moon_radiance) = atmosphere.map_or(
+            (direction, lighting.sun_radiance, Vec3::ZERO, Vec3::ZERO),
+            |sky| {
+                let mut sun = rgb(sky.sun_color) * sky.sun_intensity;
+                let mut moon = rgb(sky.moon_color) * sky.moon_intensity;
+                if lighting.sun_radiance.max_element() > 0.0 {
+                    // Respect the active light's radiance up to the sky's local illumination.
+                    if direction.dot(sky.sun_direction) >= direction.dot(sky.moon_direction) {
+                        sun = sun.min(lighting.sun_radiance);
+                    } else {
+                        moon = moon.min(lighting.sun_radiance);
+                    }
+                }
+                (sky.sun_direction, sun, sky.moon_direction, moon)
+            },
+        );
         let tangent = |height: f32| (height * (2.0 * clouds.planet_radius + height)).sqrt();
         let top = (clouds.base_altitude + clouds.layer_thickness).max(0.0);
         let distance = (1.25 * (tangent(origin.y.max(0.0)) + tangent(top))).max(20_000.0);
+        // A small isotropic term approximates light scattered back into the layer.
+        let ambient = sky_irradiance + 0.05 * (sun_radiance + moon_radiance);
         let phase = |frequency| {
-            VolumeView::advected_phase(view, clouds.wind_velocity, elapsed, frequency, 1.0)
+            VolumeView::advected_phase(
+                view,
+                clouds.wind_velocity,
+                elapsed,
+                f64::from(frequency),
+                1.0,
+            )
         };
         let noise = phase(clouds.cloud_scale);
         let weather = phase(clouds.weather_scale);
@@ -73,9 +108,12 @@ impl CloudUniform {
                 distance,
                 clouds.temporal_blend,
             ),
-            sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
-            sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
-            ambient: ambient.extend(0.0).to_array(),
+            sun_direction: sun_direction.extend(0.0).to_array(),
+            sun_radiance: sun_radiance.extend(0.0).to_array(),
+            moon_direction: moon_direction.extend(0.0).to_array(),
+            moon_radiance: moon_radiance.extend(0.0).to_array(),
+            ambient: (rgb(clouds.ambient_tint) * ambient).extend(0.0).to_array(),
+            wind: VolumeWind::new(view),
             layer: [
                 clouds.base_altitude,
                 clouds.layer_thickness,
@@ -104,6 +142,8 @@ impl CloudUniform {
 struct ShadowBindings {
     image: wgpu::TextureView,
     residency: Weak<()>,
+    wind_noise: wgpu::TextureView,
+    wind_residency: Weak<()>,
     group: wgpu::BindGroup,
 }
 
@@ -161,15 +201,7 @@ impl CloudGpu {
             layout: &generate.get_bind_group_layout(0),
             entries: &[texture_entry(0, &noise), texture_entry(1, &weather)],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some(NOISE_LABEL),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = repeat_linear_sampler(device, NOISE_LABEL);
         let compute = wgpu::ShaderStages::COMPUTE;
         let shader = shader_module(device, CLOUD_LABEL, CLOUDS_3D);
         let shadow = compute_pipeline(device, &shader, None, "project_shadow");
@@ -229,15 +261,19 @@ impl CloudGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         image: &wgpu::TextureView,
         residency: Weak<()>,
+        wind: &WorldWind3dView<'_>,
         uniform: &CloudUniform,
     ) -> Result<(), WgpuRenderError> {
         self.generate_noise(gpu);
-        self.shadow_bindings
-            .retain(|entry| entry.residency.strong_count() > 0);
-        let cached = self
-            .shadow_bindings
-            .iter()
-            .position(|entry| entry.image == *image && entry.residency.ptr_eq(&residency));
+        self.shadow_bindings.retain(|entry| {
+            entry.residency.strong_count() > 0 && entry.wind_residency.strong_count() > 0
+        });
+        let cached = self.shadow_bindings.iter().position(|entry| {
+            entry.image == *image
+                && entry.residency.ptr_eq(&residency)
+                && entry.wind_noise == *wind.noise
+                && entry.wind_residency.ptr_eq(&wind.noise_residency)
+        });
         let bindings = if let Some(index) = cached {
             self.shadow_bindings.remove(index)
         } else {
@@ -250,11 +286,14 @@ impl CloudGpu {
                     sampler_entry(5, &self.sampler),
                     texture_entry(10, image),
                     texture_entry(11, &self.weather),
+                    texture_entry(12, wind.noise),
                 ],
             });
             ShadowBindings {
                 image: image.clone(),
                 residency,
+                wind_noise: wind.noise.clone(),
+                wind_residency: wind.noise_residency.clone(),
                 group,
             }
         };
@@ -279,6 +318,7 @@ impl CloudGpu {
 pub struct VolumetricCloudsFeature3d {
     query: ComponentQuery<VolumetricClouds3d>,
     config: Option<VolumetricClouds3d>,
+    atmospheres: VolumeAtmospheres,
     elapsed: f64,
     gpu: Option<CloudGpu>,
 }
@@ -352,9 +392,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         if let (Some(clouds), Some((image, residency))) =
             (self.config, gpu.shared_texture(CLOUD_SHADOW_LABEL))
         {
-            let uniform = CloudUniform::new(clouds, self.elapsed, view);
+            // Receivers apply this projection to the view's dominant directional light.
+            let uniform = CloudUniform::new(clouds, self.elapsed, view, None);
             let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
-            state.project_shadow(gpu, image, residency, &uniform)?;
+            state.project_shadow(gpu, image, residency, &view.wind, &uniform)?;
         }
         Ok(())
     }
@@ -369,6 +410,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .first_enabled(world, |clouds| clouds.enabled)
             .map(VolumetricClouds3d::sanitized)
             .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
+        self.atmospheres
+            .capture(world, frame, self.config.is_some());
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frame);
         }
@@ -395,7 +438,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             return Ok(());
         };
         let extent = volume_extent(view.view, clouds.resolution_scale);
-        let mut uniform = CloudUniform::new(clouds, self.elapsed, view);
+        let mut uniform = CloudUniform::new(clouds, self.elapsed, view, self.atmospheres.get(view));
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.generate_noise(gpu);
         state.pass.prepare(
@@ -407,6 +450,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 source: &state.noise,
                 sampler: &state.sampler,
                 weather: Some(&state.weather),
+                wind_sampler: None,
             },
             |valid| {
                 uniform.view = uniform.view.with_history(valid);
