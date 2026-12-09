@@ -1,6 +1,6 @@
 use std::sync::Weak;
 
-use nara_render_3d::WorldWind3d;
+use nara_render_3d::{WorldWind3d, WorldWindState3d};
 
 use super::*;
 
@@ -18,10 +18,10 @@ fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
     let mut renderer = renderer(&gpu, pass);
     let mut samples = Vec::new();
     for speed in [0.0, 4.0] {
-        world.insert_resource(WorldWind3d {
+        world.insert_resource(WorldWindState3d(WorldWind3d {
             speed,
             ..Default::default()
-        });
+        }));
         let input = RenderInput::capture(&world, packet.clone());
         let (output, _) = renderer.render_to_image(&world, &input).unwrap();
         let pixels = readback.read(&gpu, &output);

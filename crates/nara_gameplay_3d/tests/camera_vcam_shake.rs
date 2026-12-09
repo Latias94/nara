@@ -10,10 +10,10 @@ use nara_gameplay_3d::camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
 use nara_input::InputPlugin;
-use nara_render_3d::{Camera3d, Projection3d, Render3dPlugin};
 use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };
+use nara_render_data::{Camera3d, Projection3d};
 use nara_scene::{
     Name,
     animation::{AnimationPlugin, Easing},
@@ -38,7 +38,6 @@ fn app() -> App {
         InputPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
         CameraRig3dPlugin,
     ))
     .unwrap();

@@ -94,7 +94,6 @@ pub(super) struct LightmapCache {
     page_draws: HashMap<Page, usize>,
     ordered: Vec<Page>,
     layers: HashMap<Page, u32>,
-    scratch: Vec<[u16; 4]>,
     idle_frames: u32,
     underused_frames: u32,
 }
@@ -169,7 +168,6 @@ impl LightmapCache {
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_EVICT_FRAMES {
                 self.resident = None;
-                self.scratch = Vec::new();
             }
         } else {
             self.idle_frames = 0;
@@ -209,9 +207,7 @@ impl LightmapCache {
                     prior.resize(size.depth_or_array_layers as usize, None);
                     prior
                 };
-                if should_shrink {
-                    self.scratch = Vec::new();
-                } else {
+                if !should_shrink {
                     pages.truncate(size.depth_or_array_layers as usize);
                 }
                 self.resident = Some(LightmapArray {
@@ -246,14 +242,7 @@ impl LightmapCache {
                     }
                 };
                 if upload {
-                    upload_page(
-                        context,
-                        &array.texture,
-                        atlas,
-                        page.layer,
-                        slice,
-                        &mut self.scratch,
-                    );
+                    upload_page(context, &array.texture, atlas, page.layer, slice);
                 }
             }
         }
@@ -292,8 +281,6 @@ impl LightmapCache {
                 instances.dirty.insert(slot);
             }
         }
-        // Oversized conversion scratch is needed only while queuing new pages.
-        self.scratch.clear();
     }
 
     pub(super) fn view(
@@ -355,7 +342,6 @@ fn upload_page(
     atlas: &LightmapAtlas3d,
     layer: u32,
     slice: u32,
-    scratch: &mut Vec<[u16; 4]>,
 ) {
     let extent = atlas.extent();
     context.write_texture(
@@ -368,7 +354,7 @@ fn upload_page(
             },
             ..texture.as_image_copy()
         },
-        bytemuck::cast_slice(atlas.half_pixels(layer, scratch)),
+        bytemuck::cast_slice(atlas.half_pixels(layer)),
         wgpu::TexelCopyBufferLayout {
             bytes_per_row: Some(extent.width * 8),
             ..Default::default()

@@ -1,21 +1,69 @@
-//! Headless, GPU- and window-free rendering authoring components and schema registrars.
+//! GPU-free rendering components, authoring schemas and shared CPU runtime data.
 //!
-//! `nara_render_data` sits strictly above `nara_core`, `nara_ecs`, `nara_asset`, `nara_reflect`,
-//! and `nara_scene` (one-way `nara_render_data -> nara_scene`) and strictly free of `wgpu`,
-//! `winit`, and native audio/input device crates. Both GPU renderers (`nara_render_2d`,
-//! `nara_render_3d`, `nara_ui`) and headless tooling (`nara_project`) share exact Rust component
-//! identities from this crate.
+//! Both GPU renderers and headless tooling share the component identities and codecs here.
+//! The runtime feature uses the logical render targets, view mappings and window state from
+//! `nara_render_core` and `nara_window` with their CPU runtime features. Authoring builds remain
+//! independent of those runtime crates.
 
 pub mod animation;
+pub mod atmosphere3d;
+mod auto_exposure3d;
+#[cfg(feature = "runtime")]
+pub mod camera3d;
+mod camera_blend;
 mod components2d;
 mod components3d;
+pub mod gpu_particles3d;
+mod heightfield_sources;
 mod layers;
 mod lighting2d;
+mod lightmap3d;
 mod material;
 pub mod mesh2d;
+mod mesh3d;
+mod model_instance;
 mod particles;
+mod pose3d;
+#[cfg(feature = "runtime")]
+pub mod presented_meshes;
+mod projection3d;
+mod skin3d;
 mod sprite;
+pub mod virtual_camera3d;
+pub mod wind3d;
+pub mod world3d;
 mod world_ui;
+
+pub use atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
+pub use auto_exposure3d::AutoExposure3d;
+pub use camera_blend::CameraBlendState;
+#[cfg(feature = "runtime")]
+pub use camera3d::{
+    Camera3d, Camera3dExtractSet, CameraCut3d, CameraShading3d, CameraShotOverride3d,
+    CameraShotOverrides3d, MsaaSamples,
+};
+pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
+pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
+pub use lightmap3d::{
+    IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapAtlasError,
+    LightmapUvRect, LightmapUvSet,
+};
+#[cfg(feature = "runtime")]
+pub use mesh3d::{BaseColorRenderImage, resolve_image_product};
+pub use mesh3d::{
+    Mesh3d, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError, Skybox,
+    StandardMaterial, set_weight_by_name,
+};
+pub use model_instance::ModelInstance3d;
+pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
+#[cfg(feature = "runtime")]
+pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d};
+pub use projection3d::Projection3d;
+pub use skin3d::{MeshSkin3d, MeshSkinError};
+#[cfg(feature = "runtime")]
+pub const RENDER_3D_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.3d");
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub struct VfxSimulationSet;
 
 pub use components2d::{
     CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d, ParallaxLayer2d, Pickable2d,
@@ -37,7 +85,13 @@ pub use particles::{
     ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
 };
 pub use sprite::{AlphaMode2d, SpriteAnchor, TextureRegion};
+pub use virtual_camera3d::{CameraBrain3d, VirtualCamera3d};
+pub use wind3d::{WorldWind3d, WorldWindState3d};
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
+pub use world3d::{
+    InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
+    WaterFloater3d, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
+};
 
 macro_rules! render_components {
     ($visit:ident) => {
@@ -70,6 +124,25 @@ macro_rules! render_components {
             OrbitCamera3d,
             SpringArm3d,
             WorldUi3d,
+            AtmosphericSky3d,
+            DayNightCycle3d,
+            AutoExposure3d,
+            WorldWind3d,
+            GpuParticleEmitter3d,
+            Water3d,
+            VolumetricClouds3d,
+            VolumetricGodrays3d,
+            WorldInteractor3d,
+            WaterFloater3d,
+            Terrain3dSource,
+            FoliageField3dSource,
+            VirtualCamera3d,
+            CameraBrain3d,
+            TwoBoneIk3d,
+            LookAtIk3d,
+            BoneSocket,
+            LightmapAtlas3d,
+            IrradianceProbe3d,
         )
     };
 }
@@ -139,122 +212,10 @@ pub mod camera_effects {
     };
     use nara_scene::{
         Name, SceneMember,
-        animation::Easing,
         timeline::{TimelineCameraCutEvent, TimelineTarget},
     };
 
-    /// A transition starts from an owned snapshot, independent of the outgoing entity's lifetime.
-    #[derive(Debug)]
-    pub struct CameraBlendState<T> {
-        active: Option<Entity>,
-        current: Option<T>,
-        blend: Option<Blend<T>>,
-        timeline: Option<(Entity, Option<f32>)>,
-    }
-
-    #[derive(Debug)]
-    struct Blend<T> {
-        from: T,
-        duration: f64,
-        elapsed: f64,
-        easing: Easing,
-    }
-
-    impl<T> Default for CameraBlendState<T> {
-        fn default() -> Self {
-            Self {
-                active: None,
-                current: None,
-                blend: None,
-                timeline: None,
-            }
-        }
-    }
-
-    impl<T: Copy> CameraBlendState<T> {
-        pub const fn active(&self) -> Option<Entity> {
-            self.active
-        }
-
-        pub const fn current(&self) -> Option<T> {
-            self.current
-        }
-
-        pub fn progress(&self) -> f32 {
-            self.blend
-                .as_ref()
-                .map_or(1.0, |blend| (blend.elapsed / blend.duration) as f32)
-        }
-
-        pub fn queue_cut(&mut self, entity: Entity, seconds: f32) {
-            self.timeline = Some((entity, Some(seconds)));
-        }
-
-        pub fn clear_timeline_override(&mut self) {
-            self.timeline = None;
-        }
-
-        pub fn timeline_shot<C>(
-            &mut self,
-            read: impl FnOnce(Entity) -> Option<C>,
-        ) -> Option<(C, Option<f32>)> {
-            let (entity, duration) = self.timeline?;
-            let shot = read(entity);
-            self.timeline = shot.as_ref().map(|_| (entity, None));
-            shot.map(|shot| (shot, duration))
-        }
-
-        /// Begins a transition and reports whether this frame presents its origin.
-        pub fn retarget(
-            &mut self,
-            target: Option<Entity>,
-            fallback: T,
-            duration: f32,
-            easing: Easing,
-            cut: bool,
-        ) -> bool {
-            if self.active == target && !cut {
-                return false;
-            }
-            self.active = target;
-            self.blend = self
-                .current
-                .or(cut.then_some(fallback))
-                .filter(|_| duration.is_finite() && duration > 0.0)
-                .map(|from| Blend {
-                    from,
-                    duration: f64::from(duration),
-                    elapsed: 0.0,
-                    easing,
-                });
-            true
-        }
-
-        pub fn advance(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
-            let current = if let Some(blend) = &mut self.blend {
-                blend.elapsed += delta;
-                if blend.elapsed >= blend.duration {
-                    self.blend = None;
-                    to
-                } else {
-                    // Bound easing so lens parameters stay inside their authored range.
-                    let weight = blend
-                        .easing
-                        .sample((blend.elapsed / blend.duration) as f32)
-                        .clamp(0.0, 1.0);
-                    if weight == 0.0 {
-                        blend.from
-                    } else {
-                        mix(blend.from, to, weight)
-                    }
-                }
-            } else {
-                to
-            };
-            self.current = Some(current);
-            current
-        }
-    }
+    pub use crate::camera_blend::CameraBlendState;
 
     /// Reads timeline cuts when the application has installed their message resource.
     #[derive(SystemParam)]

@@ -1,7 +1,18 @@
 use nara_asset::{
+    AssetProductRef, AssetServer, Assets,
+    image::ImageAsset,
+    model::{
+        Material3dAssetError, Material3dDescriptor, MaterialAlphaMode, MaterialTexture,
+        ShadingModel3d,
+    },
+};
+use nara_asset::{
     image::{ImageColorSpace, ImageExtent, ImageFormat},
     model::{TextureUvSet, UvTransform2d},
 };
+use nara_core::{Color, Mat4, Vec3};
+use nara_ecs::World;
+use nara_scene::spatial::MorphWeights3d;
 
 use super::*;
 

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
@@ -121,36 +121,7 @@ pub struct ModelNode3d(pub EntityUuid);
 #[derive(Clone, Copy, Component)]
 pub(crate) struct ModelMorphWeights(pub(crate) Entity);
 
-/// The live instances of the authored nodes, in source order.
-#[derive(Debug, Component)]
-pub struct ModelInstance3d {
-    roots: Vec<Entity>,
-    nodes: Vec<Entity>,
-    primitives: Vec<Entity>,
-    by_id: BTreeMap<EntityUuid, Entity>,
-    animation_root: Entity,
-}
-
-impl ModelInstance3d {
-    #[must_use]
-    pub fn nodes(&self) -> &[Entity] {
-        &self.nodes
-    }
-
-    pub fn skin_entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.nodes.iter().chain(&self.primitives).copied()
-    }
-
-    #[must_use]
-    pub fn node(&self, id: EntityUuid) -> Option<Entity> {
-        self.by_id.get(&id).copied()
-    }
-
-    #[must_use]
-    pub const fn animation_root(&self) -> Entity {
-        self.animation_root
-    }
-}
+pub use nara_render_data::ModelInstance3d;
 
 /// Cooked property animation handles for this model in their authored order.
 #[derive(Debug, Clone, Component)]
@@ -307,8 +278,8 @@ fn refresh(world: &mut World) {
 fn publish(world: &mut World, root: Entity, model: PreparedModel, attempt: Attempt) {
     retire(world, root);
     let (instance, animations) = model.spawn(world, root);
-    let binding = AnimationTargetEntities::new(instance.by_id.clone());
-    world.entity_mut(instance.animation_root).insert(binding);
+    let binding = AnimationTargetEntities::new(instance.bindings().clone());
+    world.entity_mut(instance.animation_root()).insert(binding);
     world
         .entity_mut(root)
         .insert((instance, animations, attempt))
@@ -319,10 +290,10 @@ fn retire(world: &mut World, root: Entity) {
     let mut entity = world.entity_mut(root);
     if let Some(instance) = entity.take::<ModelInstance3d>() {
         entity.remove::<ModelAnimations>();
-        if instance.animation_root == root {
+        if instance.animation_root() == root {
             entity.remove::<AnimationTargetEntities>();
         }
-        for child in instance.roots {
+        for &child in instance.roots() {
             world.despawn(child);
         }
     }

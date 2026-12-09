@@ -85,7 +85,7 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             )
                 .chain()
                 .after(SpatialSet::PostUpdate)
-                .before(nara_render_3d::vfx::VfxSimulationSet),
+                .before(nara_render_data::VfxSimulationSet),
         )?
         .add_systems(
             CoreStage::PostUpdate,

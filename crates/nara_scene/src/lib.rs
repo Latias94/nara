@@ -39,12 +39,16 @@ pub mod authoring {
     }
 }
 #[cfg(any(feature = "authoring", feature = "cooked"))]
+pub use components::{
+    Spline2d, Spline3d, SplineCurve2d, SplineCurve3d, SplineKind, SplineKnot2d, SplineKnot3d,
+};
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use nara_scene_data::components;
 pub use nara_scene_data::spatial;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod timeline;
 
-pub use nara_scene_data::{DespawnAfter, Tags};
+pub use nara_scene_data::{DespawnAfter, Easing, Tags};
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,

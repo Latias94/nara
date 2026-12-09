@@ -6,6 +6,7 @@ mod animation_targets;
 pub mod authoring;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod components;
+mod easing;
 mod lifecycle;
 #[cfg(any(feature = "authoring", feature = "runtime"))]
 #[path = "components/links3d.rs"]
@@ -16,5 +17,6 @@ pub mod spatial;
 
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use animation_targets::AnimationTargetBindings;
+pub use easing::Easing;
 pub use lifecycle::{DespawnAfter, Tags};
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};

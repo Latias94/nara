@@ -3,7 +3,7 @@
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
-use nara_ecs::{Component, IntoScheduleConfigs, Query, Res, SystemSet};
+use nara_ecs::{Component, IntoScheduleConfigs, Query, Res};
 use nara_scene::spatial::{GlobalTransform3d, SpatialSet, Transform3d};
 
 mod curve;
@@ -33,14 +33,7 @@ pub(crate) const FULL_UV_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 pub const MAX_VFX_INSTANCES_PER_FRAME: usize = 65_536;
 
 /// How an effect composites its linear color into the scene.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum VfxBlendMode {
-    /// Premultiplied alpha compositing.
-    #[default]
-    Alpha,
-    /// Adds alpha-weighted RGB and composites alpha coverage.
-    Additive,
-}
+pub use nara_render_data::VfxBlendMode;
 
 /// Blend override for particles, billboards, and trails on this entity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
@@ -84,8 +77,7 @@ impl Default for Billboard3d {
 }
 
 /// World-space effects sample completed presentation transforms in this set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-pub struct VfxSimulationSet;
+pub use nara_render_data::VfxSimulationSet;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(

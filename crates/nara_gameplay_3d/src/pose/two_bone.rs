@@ -1,78 +1,47 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
-use nara_ecs::{Component, Entity, World, bevy_ecs::error::BevyError};
+use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{
     PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose, reach, set_rotation,
 };
 
-/// A preferred bend direction for a two-link joint chain.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IkPole3d {
-    WorldPosition(Vec3),
-    Entity(Entity),
-    /// Direction in the root joint's pre-IK local space.
-    LocalHint(Vec3),
-}
+pub use nara_render_data::{IkPole3d, TwoBoneIk3d};
 
-/// Solves two segments by rotating `root` and `mid`. Fixed intermediary nodes, including
-/// transformless hierarchy relays, are supported. Authored translations and scales are preserved.
-/// The solver operates in the root's parent affine space, where the ancestor scale does not
-/// change the link lengths. Each frame uses the unprocessed animation/base rotations.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub struct TwoBoneIk3d {
+pub(super) struct ResolvedTwoBone {
+    settings: TwoBoneIk3d,
     pub root: Entity,
     pub mid: Entity,
     pub tip: Entity,
-    /// Target in world space when `target_entity` is absent.
-    pub target: Vec3,
     pub target_entity: Option<Entity>,
-    /// Point in the target entity's local space.
-    pub target_offset: Vec3,
-    pub pole: Option<IkPole3d>,
-    pub weight: f32,
-    /// Maximum reach as a fraction of the farthest reachable distance.
-    pub max_stretch: f32,
-    /// Minimum reach as a fraction of the farthest reachable distance, bounded by chain geometry.
-    pub min_stretch: f32,
-    /// An optional world-space tip orientation, blended with its pre-IK world orientation.
-    pub align_tip_rotation: Option<Quat>,
-    pub enabled: bool,
 }
 
-impl TwoBoneIk3d {
-    #[must_use]
-    pub fn new(root: Entity, mid: Entity, tip: Entity, target: Vec3) -> Self {
-        Self {
-            root,
-            mid,
-            tip,
-            target,
-            ..Self::default()
-        }
+impl std::ops::Deref for ResolvedTwoBone {
+    type Target = TwoBoneIk3d;
+    fn deref(&self) -> &Self::Target {
+        &self.settings
     }
 }
 
-impl Default for TwoBoneIk3d {
-    fn default() -> Self {
-        Self {
-            root: Entity::PLACEHOLDER,
-            mid: Entity::PLACEHOLDER,
-            tip: Entity::PLACEHOLDER,
-            target: Vec3::ZERO,
-            target_entity: None,
-            target_offset: Vec3::ZERO,
-            pole: None,
-            weight: 1.0,
-            max_stretch: 0.999,
-            min_stretch: 0.001,
-            align_tip_rotation: None,
-            enabled: true,
-        }
+impl ResolvedTwoBone {
+    pub(super) fn resolve(world: &World, owner: Entity, settings: TwoBoneIk3d) -> Option<Self> {
+        Some(Self {
+            root: settings.root.resolve(world, owner)?,
+            mid: settings.mid.resolve(world, owner)?,
+            tip: settings.tip.resolve(world, owner)?,
+            target_entity: match settings.target_entity {
+                Some(target) => Some(target.resolve(world, owner)?),
+                None => None,
+            },
+            settings,
+        })
     }
 }
 
-pub(super) fn validate_chain(world: &World, solver: &TwoBoneIk3d) -> Option<(usize, Vec<Entity>)> {
+pub(super) fn validate_chain(
+    world: &World,
+    solver: &ResolvedTwoBone,
+) -> Option<(usize, Vec<Entity>)> {
     let [root, mid, tip] = [solver.root, solver.mid, solver.tip];
     let mut path = hierarchy_path(world, tip)?;
     let mid_index = path.iter().position(|&entity| entity == mid)?;
@@ -137,7 +106,7 @@ fn solved_rotations(
     world: &World,
     state: &PoseState,
     owner: Entity,
-    solver: &TwoBoneIk3d,
+    solver: &ResolvedTwoBone,
 ) -> Option<(Quat, Quat, BendFrame)> {
     if !solver.min_stretch.is_finite() || !solver.max_stretch.is_finite() {
         return None;
@@ -221,9 +190,10 @@ fn solved_rotations(
         Some(IkPole3d::WorldPosition(position)) => {
             Some(into_solve * (position.as_dvec3() - origin))
         }
-        Some(IkPole3d::Entity(entity)) => {
-            entity_position(entity, Vec3::ZERO).map(|position| into_solve * (position - origin))
-        }
+        Some(IkPole3d::Entity(entity)) => entity
+            .resolve(world, owner)
+            .and_then(|entity| entity_position(entity, Vec3::ZERO))
+            .map(|position| into_solve * (position - origin)),
         Some(IkPole3d::LocalHint(hint)) => {
             Some(double_trs(root).transform_vector3(hint.as_dvec3()))
         }
@@ -357,7 +327,7 @@ pub(super) fn solve(
     world: &mut World,
     state: &mut PoseState,
     owner: Entity,
-    solver: &TwoBoneIk3d,
+    solver: &ResolvedTwoBone,
 ) -> Result<(), BevyError> {
     let Some((root_rotation, mid_rotation, bend)) = solved_rotations(world, state, owner, solver)
     else {

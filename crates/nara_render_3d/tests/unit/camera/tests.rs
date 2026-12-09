@@ -1,8 +1,18 @@
+use nara_app::{App, CoreStage};
 use nara_core::Vec3;
+use nara_core::{Color, Mat4, Vec2};
 use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+use nara_ecs::{IntoScheduleConfigs, Query};
 use nara_render_core::{Extent2d, RenderImage2d, RenderImagePacket, ViewLoadOp};
+use nara_render_core::{
+    ExtractedView, NormalizedViewport, RenderImageTargets, RenderTarget, ViewDimension,
+    ViewportRect, WorldCanvas, view::AdditionalViews,
+};
+use nara_scene::spatial::Transform3d;
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialSet, Visibility};
+use nara_window::{PrimaryWindowId, Window};
 use nara_window::{WindowId, WindowResolution};
+use std::f32::consts::PI;
 
 use super::*;
 
@@ -266,7 +276,7 @@ fn fixture() -> App {
         },
     )
     .unwrap();
-    install(&mut app).unwrap();
+    nara_render_data::camera3d::install_camera3d_extraction(&mut app).unwrap();
     app
 }
 

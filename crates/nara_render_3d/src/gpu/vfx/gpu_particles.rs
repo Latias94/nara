@@ -534,6 +534,7 @@ impl Params {
         let vp = view.viewport;
         let [a, b] = settings
             .lifetime_range
+            .to_array()
             .map(|value| nonnegative(value).clamp(0.001, 3600.0));
         let capacity = settings.capacity();
         let (shape, size) = match settings.spawn_shape {
@@ -695,7 +696,7 @@ mod tests {
                 max_particles: 16_384,
                 spawn_rate: 0.0,
                 burst_queue: 1,
-                lifetime_range: [3.0, 3.0],
+                lifetime_range: nara_core::Vec2::splat(3.0),
                 initial_velocity: -Vec3::Z * 3.0,
                 velocity_spread: Vec3::ZERO,
                 gravity: Vec3::ZERO,

@@ -148,7 +148,7 @@ mod native {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, WorldWind3d, geometry,
+        Projection3d, ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -938,11 +938,11 @@ mod native {
         let mut test = RenderTest::new(129, 97);
         let mut world = World::new();
         world.insert_resource(VirtualTime::default());
-        world.insert_resource(WorldWind3d {
+        world.insert_resource(WorldWindState3d(WorldWind3d {
             direction: Vec2::new(1.0, 0.3),
             speed: 9.0,
             ..Default::default()
-        });
+        }));
         world.insert_resource(ShadowConfig3d {
             cascade_resolution: 256,
             shadow_distance: 65.0,

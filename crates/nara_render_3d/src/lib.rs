@@ -23,7 +23,7 @@ pub mod vfx;
 pub use vfx::{GpuParticleEmitter3d, GpuParticleSpawnShape3d};
 mod wind;
 
-pub use wind::{WorldWind3d, WorldWind3dView};
+pub use wind::{WorldWind3d, WorldWind3dView, WorldWindState3d};
 
 mod auto_exposure;
 pub use auto_exposure::AutoExposure3d;
@@ -69,7 +69,7 @@ pub use sky::{
     AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
 };
 
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
 use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
 use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
@@ -83,7 +83,7 @@ use nara_scene::spatial::propagate_spatial_3d;
 #[derive(Debug, Default)]
 pub struct Render3dPlugin;
 
-pub const RENDER_3D_PLUGIN_ID: PluginId = PluginId::new("nara.render.3d");
+pub use nara_render_data::RENDER_3D_PLUGIN_ID;
 
 impl Plugin for Render3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
@@ -106,7 +106,7 @@ impl Plugin for Render3dPlugin {
         })?;
         register_model_asset_loaders(app)?;
         model_scene::install(app)?;
-        camera::install(app)?;
+        nara_render_data::camera3d::install_camera3d_extraction(app)?;
         lod::install(app)?;
         vfx::install(app)?;
         app.add_systems(CoreStage::Update, sky::advance_day_night)?;
@@ -119,7 +119,7 @@ impl Plugin for Render3dPlugin {
                 .run_if(any_match_filter::<(With<Camera3d>, With<DayNightCycle3d>)>),
         )?;
         app.init_resource::<ShadowConfig3d>()?;
-        app.init_resource::<WorldWind3d>()?;
+        app.init_resource::<WorldWindState3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         let world = app.world_mut()?;
         world.init_non_send::<RenderPassRegistry>();

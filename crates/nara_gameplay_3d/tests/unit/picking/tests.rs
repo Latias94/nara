@@ -13,7 +13,8 @@ use nara_render_core::{
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 use nara_window::WindowResolution;
 
-use nara_render_3d::{Mesh3d, Render3dPlugin, geometry::cuboid};
+use super::mesh::tests::test_cuboid;
+use nara_render_data::Mesh3d;
 
 use super::*;
 
@@ -35,14 +36,8 @@ impl Fixture {
         let generation = runtime.generation();
         runtime.finish().unwrap();
         let mut app = App::new();
-        app.add_plugins((
-            AssetPlugin,
-            Spatial3dPlugin,
-            InputPlugin,
-            Render3dPlugin,
-            RayPick3dPlugin,
-        ))
-        .unwrap();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, InputPlugin, RayPick3dPlugin))
+            .unwrap();
         #[cfg(feature = "physics")]
         app.add_plugin(nara_physics3d::Physics3dPlugin).unwrap();
         app.add_systems(
@@ -59,7 +54,7 @@ impl Fixture {
         world.spawn(window.clone());
         let mesh = world
             .spawn((
-                Mesh3d(cuboid(Vec3::splat(0.5)).unwrap()),
+                Mesh3d(test_cuboid(Vec3::splat(0.5))),
                 Pickable3d::Triangles,
                 Transform3d::from_translation(Vec3::Z * 0.5),
             ))
@@ -535,8 +530,8 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
     let world = fixture.app.world_mut().unwrap();
     world
         .entity_mut(fixture.mesh)
-        .insert(nara_render_3d::LodGroup3d {
-            levels: vec![nara_render_3d::LodLevel3d {
+        .insert(nara_render_data::LodGroup3d {
+            levels: vec![nara_render_data::LodLevel3d {
                 max_distance: Some(0.1),
                 mesh: nara_asset::AssetProductRef::primary(
                     "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),

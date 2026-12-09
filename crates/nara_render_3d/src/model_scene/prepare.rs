@@ -203,7 +203,7 @@ impl PreparedModel {
                     .into_iter()
                     .map(|index| objects[index as usize])
                     .collect();
-                MeshSkin3d::from_validated(skeleton, joints.into())
+                MeshSkin3d::new(skeleton, joints).expect("prepared skin matches the skeleton")
             });
             for (mesh, material) in node.primitives {
                 let has_morphs = !mesh.morph_targets().is_empty();
@@ -238,13 +238,7 @@ impl PreparedModel {
             .copied()
             .unwrap_or(root);
         (
-            ModelInstance3d {
-                roots,
-                nodes: objects,
-                primitives,
-                by_id,
-                animation_root,
-            },
+            ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
             self.animations,
         )
     }

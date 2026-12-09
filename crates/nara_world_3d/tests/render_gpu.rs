@@ -349,7 +349,6 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
                 refraction_strength: 0.02,
                 fresnel_f0: 0.04,
                 roughness: 0.12,
-                planar_reflection: None,
                 ..Default::default()
             },
             Transform3d::IDENTITY,
@@ -453,9 +452,8 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         .publish(refl_image.image(), refl_output, &gpu)
         .unwrap();
     world
-        .get_mut::<Water3d>(water_entity)
-        .unwrap()
-        .planar_reflection = Some(refl_image.image());
+        .entity_mut(water_entity)
+        .insert(nara_world_3d::WaterPlanarReflection(refl_image.image()));
     world.get_mut::<Water3d>(water_entity).unwrap().fresnel_f0 = 0.45;
 
     let (refl_pixels, _) = render_readback(

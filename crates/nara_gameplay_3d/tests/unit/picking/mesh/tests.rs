@@ -13,7 +13,7 @@ use nara_scene::spatial::{
 };
 
 use super::{MeshPicker, Pickable3d, RayPickHit3d};
-use nara_render_3d::{Mesh3d, StandardMaterial, geometry::cuboid};
+use nara_render_data::{Mesh3d, StandardMaterial};
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
     Mesh3d(Arc::new(
@@ -308,7 +308,7 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
 #[test]
 fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     let mut world = World::new();
-    let cube = Mesh3d(cuboid(Vec3::splat(2.0)).unwrap());
+    let cube = Mesh3d(test_cuboid(Vec3::splat(2.0)));
     world.spawn((cube.clone(), Transform3d::from_translation(Vec3::NEG_Z)));
     let bounds = place(&mut world, &plane(), Pickable3d::Bounds, 1.0);
     for alpha_mode in [
@@ -409,4 +409,25 @@ fn sorted_bounds_keep_equal_reported_hit_distances_at_the_inclusive_limit() {
     let limit = 16_777_216.0;
     let hit = cast(&mut world, forward(Vec3::NEG_Z * limit), limit).unwrap();
     assert_eq!((hit.entity, hit.distance), (expected, limit));
+}
+
+/// A consistently outward-facing triangle-list cube for mesh picking.
+pub(in crate::picking) fn test_cuboid(size: Vec3) -> Arc<MeshAsset> {
+    let positions = [
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+    ]
+    .map(|position| position * size * 0.5)
+    .to_vec();
+    let indices = vec![
+        0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5, 0, 1, 5, 0, 5, 4,
+        3, 7, 6, 3, 6, 2,
+    ];
+    Arc::new(MeshAsset::new(positions, indices, MeshAttributes::default()).unwrap())
 }
