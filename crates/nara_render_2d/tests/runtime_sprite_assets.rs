@@ -155,17 +155,23 @@ mod hydration {
     use std::time::{Duration, Instant};
 
     use nara_asset::{
-        Asset, AssetProductRef, AssetServer, AssetStates, ImportedProductId, LoadState, add_asset,
+        Asset, AssetProductRef, AssetServer, AssetStates, LoadState, RuntimeAssetMode, add_asset,
         load_asset_sync,
+        source::{MemoryAssetSource, asset_product_path},
     };
-    use nara_core::{Color, Vec2};
+    use nara_core::{Color, Vec2, vfs::AssetPath};
     use nara_ecs::{Entity, World};
+    use nara_reflect::{ComponentCapability, ComponentSchemaCatalog, Schema};
     use nara_render_2d::{
         material::{MaterialParameterValue, SamplerDescriptor},
         sprite::{Sprite, SpriteSourceHydrationPlugin, TextureRegion},
     };
     use nara_render_core::image::ImagePlugin;
-    use nara_scene::components::{SpriteSource, Transform2d};
+    use nara_scene::{
+        authoring::{SceneAsset, SceneDocument, SceneEntity},
+        components::{SpriteSource, Transform2d, builtin_component_schemas},
+        cook::cook_scene,
+    };
 
     use super::*;
 
@@ -215,8 +221,7 @@ mod hydration {
         world.get::<Material2dBinding>(entity).map(material_red)
     }
 
-    fn load_failed<T: Asset>(world: &World, id: AssetId) -> bool {
-        let reference = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).unwrap();
+    fn load_failed<T: Asset>(world: &World, reference: AssetProductRef) -> bool {
         world
             .resource::<AssetServer>()
             .get_product_handle::<T>(reference)
@@ -333,8 +338,8 @@ mod hydration {
             source.material = Some(id(7));
         }
         drive_until(&mut app, |world| {
-            load_failed::<ImageAsset>(world, id(6))
-                && load_failed::<SpriteMaterialBindingAsset>(world, id(7))
+            load_failed::<ImageAsset>(world, AssetProductRef::primary(id(6)))
+                && load_failed::<SpriteMaterialBindingAsset>(world, AssetProductRef::primary(id(7)))
         });
         assert_eq!(image_red(app.world(), entity), Some(42));
         assert_eq!(bound_red(app.world(), entity), Some(0.75));
@@ -403,5 +408,198 @@ mod hydration {
             app.world().get::<Material2dBinding>(overridden),
             Some(&override_binding)
         );
+    }
+
+    #[test]
+    fn sprite_normal_map_hydrates_exact_products_and_recovers_failed_replacements() {
+        let first = AssetProductRef::named(id(1), "first-normal").unwrap();
+        let replacement = AssetProductRef::named(id(1), "replacement-normal").unwrap();
+        let mount = |replacement_bytes: Vec<u8>| {
+            let mut files = MemoryAssetSource::new();
+            files
+                .insert(
+                    &asset_product_path(first),
+                    image(17).encode_cooked().unwrap(),
+                )
+                .unwrap();
+            files
+                .insert(&asset_product_path(replacement), replacement_bytes)
+                .unwrap();
+            RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, files)
+        };
+
+        let mut app = headless_app();
+        app.set_asset_source(mount(b"invalid image".to_vec()))
+            .unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn(SpriteSource {
+                normal_map: Some(first),
+                normal_scale: 0.75,
+                ..Default::default()
+            })
+            .id();
+        drive_until(&mut app, |world| {
+            world
+                .get::<Sprite>(entity)
+                .is_some_and(|sprite| sprite.normal_map.is_some())
+        });
+        let first_handle = app
+            .world()
+            .get::<Sprite>(entity)
+            .unwrap()
+            .normal_map
+            .unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .get_product_handle(first),
+            Some(first_handle)
+        );
+        assert_eq!(
+            app.world().get::<Sprite>(entity).unwrap().normal_scale,
+            0.75
+        );
+
+        {
+            let mut source = app
+                .world_mut()
+                .unwrap()
+                .get_mut::<SpriteSource>(entity)
+                .unwrap();
+            source.normal_map = Some(replacement);
+            source.normal_scale = -2.0;
+        }
+        drive_until(&mut app, |world| {
+            load_failed::<ImageAsset>(world, replacement)
+        });
+        let sprite = app.world().get::<Sprite>(entity).unwrap();
+        assert_eq!(sprite.normal_map, Some(first_handle));
+        assert_eq!(sprite.normal_scale, 0.0);
+
+        app.set_asset_source(mount(image(42).encode_cooked().unwrap()))
+            .unwrap();
+        drive_until(&mut app, |world| {
+            let sprite = world.get::<Sprite>(entity).unwrap();
+            sprite
+                .normal_map
+                .is_some_and(|handle| handle != first_handle)
+        });
+        let sprite = app.world().get::<Sprite>(entity).unwrap();
+        assert_eq!(
+            sprite.normal_map,
+            app.world()
+                .resource::<AssetServer>()
+                .get_product_handle(replacement)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<Assets<ImageAsset>>()
+                .get(sprite.normal_map.unwrap()),
+            Some(&image(42))
+        );
+
+        app.world_mut()
+            .unwrap()
+            .get_mut::<SpriteSource>(entity)
+            .unwrap()
+            .normal_map = None;
+        tick(&mut app);
+        assert_eq!(app.world().get::<Sprite>(entity).unwrap().normal_map, None);
+    }
+
+    #[test]
+    fn sprite_normal_map_detaches_managed_textures_and_preserves_runtime_overrides() {
+        let mut app = headless_app();
+        let world = app.world_mut().unwrap();
+        let authored_map = load_asset_sync::<ImageAsset>(world, id(1)).unwrap();
+        let runtime_map = add_asset(world, image(80)).unwrap();
+        let source = SpriteSource {
+            normal_map: Some(AssetProductRef::primary(id(1))),
+            normal_scale: f32::INFINITY,
+            ..Default::default()
+        };
+        let generated = world.spawn(source.clone()).id();
+        let retained = world.spawn(source.clone()).id();
+        let overridden = world.spawn(source).id();
+        tick(&mut app);
+
+        let world = app.world_mut().unwrap();
+        let mut sprite = world.get_mut::<Sprite>(retained).unwrap();
+        assert_eq!(sprite.normal_map, Some(authored_map));
+        assert_eq!(sprite.normal_scale, 1.0);
+        sprite.normal_scale = 3.0;
+        let sprite = world
+            .get::<Sprite>(overridden)
+            .unwrap()
+            .clone()
+            .with_normal_map(runtime_map)
+            .with_normal_scale(2.0);
+        world.entity_mut(overridden).insert(sprite);
+        *world.get_mut::<SpriteSource>(overridden).unwrap() = SpriteSource::default();
+        tick(&mut app);
+
+        let world = app.world_mut().unwrap();
+        for entity in [generated, retained, overridden] {
+            world.entity_mut(entity).remove::<SpriteSource>();
+        }
+        tick(&mut app);
+
+        assert!(app.world().get::<Sprite>(generated).is_none());
+        let sprite = app.world().get::<Sprite>(retained).unwrap();
+        assert_eq!(sprite.normal_map, None);
+        assert_eq!(sprite.normal_scale, 3.0);
+        let sprite = app.world().get::<Sprite>(overridden).unwrap();
+        assert_eq!(sprite.normal_map, Some(runtime_map));
+        assert_eq!(sprite.normal_scale, 2.0);
+    }
+
+    #[test]
+    fn sprite_normal_map_round_trips_builtin_scene_schema_and_cook_dependencies() {
+        let schemas = builtin_component_schemas().unwrap();
+        let schema = schemas
+            .iter()
+            .find(|schema| schema.id.as_str() == SpriteSource::COMPONENT_ID)
+            .unwrap();
+        let initial = SpriteSource::default().encode_component().unwrap();
+        assert_eq!(schema.authoring_initial_value(), Some(&initial));
+        let field = schema
+            .field_at_path(&"normal_map".parse().unwrap())
+            .unwrap();
+        assert!(field.capabilities.contains(&ComponentCapability::AssetRef));
+
+        let reference = AssetProductRef::named(id(1), "normal").unwrap();
+        let source = SpriteSource {
+            normal_map: Some(reference),
+            normal_scale: 0.5,
+            ..Default::default()
+        };
+        let mut scene = SceneDocument::new("4f99b200-2a5e-4872-8d3d-000000000001".parse().unwrap());
+        scene.assets.insert(
+            "sprite_texture".into(),
+            SceneAsset {
+                id: reference.source_id(),
+                hint: AssetPath::new("sprite.png").unwrap(),
+            },
+        );
+        let mut row = SceneEntity::new(
+            "4f99b200-2a5e-4872-8d3d-000000000002".parse().unwrap(),
+            "Sprite",
+        );
+        row.set(&source).unwrap();
+        scene.entities.push(row);
+        let parsed = SceneDocument::parse(&scene.to_ron().unwrap()).unwrap();
+        assert_eq!(
+            parsed.entities[0].typed::<SpriteSource>().unwrap(),
+            Some(source)
+        );
+
+        let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+        let cooked = cook_scene(&parsed, &catalog, |_| {
+            Err::<SceneDocument, _>("unexpected prefab")
+        })
+        .unwrap();
+        assert_eq!(cooked.asset_dependencies, [reference]);
     }
 }

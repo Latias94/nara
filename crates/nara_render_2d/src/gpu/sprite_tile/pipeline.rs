@@ -3,14 +3,14 @@ use std::task::{Poll, Waker};
 
 use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
-    SPRITE_QUAD, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
+    SPRITE_QUAD, SPRITE_QUAD_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{RenderPipelineCache, WgpuRenderError, texture_layout_entry};
 
 use super::{
     TILE_VIEW_BYTES,
-    geometry::{trail_vertex_layout, vertex_layout},
+    geometry::{normal_vertex_layout, trail_vertex_layout, vertex_layout},
     promotion::ValidationState,
     view_uniform::VIEW_UNIFORM_BYTES,
 };
@@ -69,6 +69,7 @@ pub(super) struct DrawPipelineKey {
     pub(super) preserve_additive_alpha: Option<bool>,
     pub(super) alpha: AlphaMode2d,
     pub(super) projection: Projection,
+    pub(super) normal_mapped: bool,
 }
 
 impl DrawPipelineKey {
@@ -85,6 +86,7 @@ impl DrawPipelineKey {
                 .then_some(unlit),
             alpha,
             projection,
+            normal_mapped: false,
         }
     }
 
@@ -109,6 +111,7 @@ struct PipelineKey {
     target: DrawTarget,
     alpha: AlphaMode2d,
     projection: Projection,
+    normal_mapped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,10 +146,12 @@ pub(super) struct CustomPipelines {
 #[derive(Default)]
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
+    pub(super) normal_layout: Option<wgpu::BindGroupLayout>,
     tile_vertex: Option<wgpu::ShaderModule>,
     trail_vertex: Option<wgpu::ShaderModule>,
     mesh_vertex: Option<wgpu::ShaderModule>,
     stock_shader: Option<wgpu::ShaderModule>,
+    normal_shader: Option<wgpu::ShaderModule>,
     stock: Option<RenderPipelineCache<PipelineKey>>,
     custom: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -173,42 +178,58 @@ impl Pipelines {
             return;
         }
 
-        let validation = match validate_device(material.declaration(), &device.limits()) {
-            Ok(()) => {
-                let source = material.shader().source();
-                #[cfg(all(test, not(target_family = "wasm")))]
-                let source = self.next_custom_shader.take().unwrap_or(source);
-                let (view, vertex) = self.stock_inputs(device, draw.projection, true);
-                ValidationState::start(device, || {
-                    let shader = create_shader(device, "nara_material_2d", source);
-                    let layout = material_layout(device, material.declaration());
-                    let pipeline_layout =
-                        create_layout(device, draw.projection, texture_layout, Some(&layout), view);
-                    let create = |target| {
-                        create_pipeline(
+        let validation =
+            match validate_device(material.declaration(), &device.limits(), draw.normal_mapped) {
+                Ok(()) => {
+                    let normal_source = draw.normal_mapped.then(|| {
+                        material
+                            .shader()
+                            .normal_shader_source(material.declaration())
+                    });
+                    let source = normal_source
+                        .as_deref()
+                        .unwrap_or_else(|| material.shader().source());
+                    #[cfg(all(test, not(target_family = "wasm")))]
+                    let source = self.next_custom_shader.take().unwrap_or(source);
+                    let normal = self.normal_layout(device, draw.normal_mapped);
+                    let (view, vertex) = self.stock_inputs(device, draw.projection, true);
+                    ValidationState::start(device, || {
+                        let shader = create_shader(device, "nara_material_2d", source);
+                        let layout = material_layout(device, material.declaration());
+                        let pipeline_layout = create_layout(
                             device,
-                            PipelineKey {
-                                target,
-                                alpha: draw.alpha,
-                                projection: draw.projection,
+                            draw.projection,
+                            texture_layout,
+                            Some(&layout),
+                            view,
+                            normal.as_ref(),
+                        );
+                        let create = |target| {
+                            create_pipeline(
+                                device,
+                                PipelineKey {
+                                    target,
+                                    alpha: draw.alpha,
+                                    projection: draw.projection,
+                                    normal_mapped: draw.normal_mapped,
+                                },
+                                &pipeline_layout,
+                                &shader,
+                                vertex,
+                            )
+                        };
+                        let (color, coverage) = draw.targets();
+                        CustomPipelines {
+                            draw: DrawPipelines {
+                                color: create(color),
+                                coverage: coverage.map(create),
                             },
-                            &pipeline_layout,
-                            &shader,
-                            vertex,
-                        )
-                    };
-                    let (color, coverage) = draw.targets();
-                    CustomPipelines {
-                        draw: DrawPipelines {
-                            color: create(color),
-                            coverage: coverage.map(create),
-                        },
-                        layout,
-                    }
-                })
-            }
-            Err(error) => ValidationState::Ready(Err(error)),
-        };
+                            layout,
+                        }
+                    })
+                }
+                Err(error) => ValidationState::Ready(Err(error)),
+            };
         self.custom.insert(key, (validation, frame));
     }
 
@@ -232,10 +253,16 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipelines, WgpuRenderError> {
         let (color, coverage) = draw.targets();
-        let shader = self
-            .stock_shader
-            .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD))
-            .clone();
+        let shader = if draw.normal_mapped {
+            self.normal_shader.get_or_insert_with(|| {
+                create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL)
+            })
+        } else {
+            self.stock_shader
+                .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD))
+        }
+        .clone();
+        let normal = self.normal_layout(device, draw.normal_mapped);
         let (view, vertex) = self.stock_inputs(device, draw.projection, false);
         let (view, vertex) = (view.cloned(), vertex.cloned());
         let entries = self
@@ -246,11 +273,18 @@ impl Pipelines {
                 target,
                 alpha: draw.alpha,
                 projection: draw.projection,
+                normal_mapped: draw.normal_mapped,
             };
             entries
                 .get_or_try_create(key, frame, |device| {
-                    let layout =
-                        create_layout(device, draw.projection, texture_layout, None, view.as_ref());
+                    let layout = create_layout(
+                        device,
+                        draw.projection,
+                        texture_layout,
+                        None,
+                        view.as_ref(),
+                        normal.as_ref(),
+                    );
                     Ok((
                         create_pipeline(device, key, &layout, &shader, vertex.as_ref()),
                         (),
@@ -261,6 +295,18 @@ impl Pipelines {
         Ok(DrawPipelines {
             color: get(color)?,
             coverage: coverage.map(get).transpose()?,
+        })
+    }
+
+    fn normal_layout(
+        &mut self,
+        device: &wgpu::Device,
+        enabled: bool,
+    ) -> Option<wgpu::BindGroupLayout> {
+        enabled.then(|| {
+            self.normal_layout
+                .get_or_insert_with(|| super::super::lighting::normal_lighting_layout(device))
+                .clone()
         })
     }
 
@@ -313,11 +359,24 @@ fn create_layout(
     texture_layout: &wgpu::BindGroupLayout,
     material_layout: Option<&wgpu::BindGroupLayout>,
     view_layout: Option<&wgpu::BindGroupLayout>,
+    normal_layout: Option<&wgpu::BindGroupLayout>,
 ) -> wgpu::PipelineLayout {
-    let layouts = [Some(texture_layout), material_layout, view_layout];
+    let layouts = [
+        Some(texture_layout),
+        material_layout,
+        view_layout,
+        normal_layout,
+    ];
+    let groups = if normal_layout.is_some() {
+        4
+    } else if view_layout.is_some() {
+        3
+    } else {
+        1
+    };
     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("nara_sprite_tile"),
-        bind_group_layouts: &layouts[..if view_layout.is_some() { 3 } else { 1 }],
+        bind_group_layouts: &layouts[..groups],
         immediate_size: if projection == Projection::TileImmediate {
             TILE_VIEW_BYTES
         } else {
@@ -333,7 +392,11 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     vertex: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
-    let quad_buffer = [Some(vertex_layout())];
+    let quad_buffer = [Some(if key.normal_mapped {
+        normal_vertex_layout()
+    } else {
+        vertex_layout()
+    })];
     let trail_buffer = [Some(trail_vertex_layout())];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("nara_sprite_tile"),
@@ -356,10 +419,14 @@ fn create_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(match key.alpha {
-                AlphaMode2d::Opaque => "fs_opaque",
-                AlphaMode2d::Blend | AlphaMode2d::Additive => "fs_main",
-            }),
+            entry_point: Some(
+                match (key.normal_mapped && key.target.coverage_only, key.alpha) {
+                    (true, AlphaMode2d::Opaque) => "fs_coverage_opaque",
+                    (true, _) => "fs_coverage_main",
+                    (false, AlphaMode2d::Opaque) => "fs_opaque",
+                    (false, _) => "fs_main",
+                },
+            ),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: key.target.format,
@@ -546,6 +613,7 @@ pub(super) fn validate_capture(material: &PreparedMaterial2d) -> Result<(), Wgpu
 fn validate_device(
     declaration: &Material2dDeclaration,
     limits: &wgpu::Limits,
+    normal_mapped: bool,
 ) -> Result<(), WgpuRenderError> {
     let uniform = u64::from(declaration.parameters().byte_size()).max(VIEW_UNIFORM_BYTES);
     let max_binding = declaration
@@ -554,7 +622,8 @@ fn validate_device(
         .map(|texture| texture.binding())
         .max()
         .unwrap_or(0)
-        .max(1);
+        .max(if normal_mapped { 6 } else { 1 });
+    let extra = u64::from(normal_mapped);
     for (limit, required, available) in [
         (
             "max_uniform_buffer_binding_size",
@@ -564,7 +633,7 @@ fn validate_device(
         ("max_buffer_size", uniform, limits.max_buffer_size),
         (
             "max_sampled_textures_per_shader_stage",
-            declaration.textures().len() as u64 + 1,
+            declaration.textures().len() as u64 + 1 + 2 * extra,
             u64::from(limits.max_sampled_textures_per_shader_stage),
         ),
         (
@@ -572,21 +641,30 @@ fn validate_device(
             u64::from(max_binding) + 1,
             u64::from(limits.max_bindings_per_bind_group),
         ),
-        ("max_bind_groups", 3, u64::from(limits.max_bind_groups)),
+        (
+            "max_bind_groups",
+            3 + extra,
+            u64::from(limits.max_bind_groups),
+        ),
         (
             "max_bind_groups_plus_vertex_buffers",
-            4,
+            4 + extra,
             u64::from(limits.max_bind_groups_plus_vertex_buffers),
         ),
         (
             "max_uniform_buffers_per_shader_stage",
-            2,
+            2 + extra,
             u64::from(limits.max_uniform_buffers_per_shader_stage),
         ),
         (
             "max_samplers_per_shader_stage",
             1,
             u64::from(limits.max_samplers_per_shader_stage),
+        ),
+        (
+            "max_storage_buffers_per_shader_stage",
+            2 * extra,
+            u64::from(limits.max_storage_buffers_per_shader_stage),
         ),
     ] {
         if required > available {

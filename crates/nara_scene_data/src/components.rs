@@ -1,6 +1,7 @@
 //! Authored scene components with typed runtime codecs.
 
 use bevy_ecs::component::Component;
+use nara_asset::AssetProductRef;
 use nara_core::{AssetId, Color, Vec2, Vec4};
 use nara_reflect::{
     ComponentCapability, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
@@ -10,7 +11,10 @@ use nara_reflect::{
 use thiserror::Error;
 
 use crate::spatial::MorphWeights3d;
-pub use crate::spatial::{AudioListener3d, SpatialAudio3d, Transform2d, Transform3d, Visibility};
+pub use crate::spatial::{
+    AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d, Transform2d, Transform3d,
+    Visibility,
+};
 mod camera;
 mod physics3d;
 mod render3d;
@@ -22,7 +26,7 @@ pub use physics3d::*;
 pub use render3d::*;
 pub use vfx3d::*;
 
-/// A source quad with linear tint and optional stable image and material IDs.
+/// A source quad with linear tint and optional stable texture and material references.
 #[derive(Component, Schema, Debug, Clone, PartialEq)]
 #[schema(
     crate = "nara_reflect",
@@ -44,6 +48,11 @@ pub struct SpriteSource {
     pub image: Option<AssetId>,
     #[schema(alias = "Material")]
     pub material: Option<AssetId>,
+    /// Linear tangent-space normal texture using the sprite's UVs, with green pointing up.
+    #[schema(alias = "Normal Map")]
+    pub normal_map: Option<AssetProductRef>,
+    #[schema(alias = "Normal Scale")]
+    pub normal_scale: f32,
     #[schema(alias = "Flip X")]
     pub flip_x: bool,
     #[schema(alias = "Flip Y")]
@@ -70,6 +79,8 @@ impl Default for SpriteSource {
             layer: 0,
             image: None,
             material: None,
+            normal_map: None,
+            normal_scale: 1.0,
             flip_x: false,
             flip_y: false,
             slice: None,
@@ -350,6 +361,8 @@ pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
         schema_with_initial::<Collider3dSource>()?,
         schema_with_initial::<Sensor3d>()?,
         schema_with_initial::<AudioListener3d>()?,
+        schema_with_initial::<AudioReverbZone3d>()?,
+        schema_with_initial::<AudioVelocity3d>()?,
         schema_with_initial::<SpatialAudio3d>()?,
     ])
 }

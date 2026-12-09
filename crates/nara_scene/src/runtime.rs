@@ -25,6 +25,7 @@ use thiserror::Error;
 use crate::{
     components::{AnimationSource, SpriteAnimatorSource},
     cooked::{CookedRegistry, CookedScene, CookedSceneError, PreparedScene},
+    spatial::{AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d},
 };
 
 use crate::cooked::UnknownComponentPolicy;
@@ -346,6 +347,23 @@ fn validate_asset_references(
                 });
             }
         }
+        if let Some(reference) = sprite.normal_map {
+            let actual = source
+                .ok_or(AssetError::MissingRuntimeSource)?
+                .backend()
+                .product_kind(reference)?
+                .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+            if actual != NpakEntryKind::Image {
+                return Err(SceneError::SpriteAssetKindMismatch {
+                    scene_id,
+                    entity,
+                    field: "normal_map",
+                    id: reference.source_id(),
+                    expected: NpakEntryKind::Image,
+                    actual,
+                });
+            }
+        }
     }
     for clip in prepared.audio_clips() {
         let (entity, id) = clip?;
@@ -546,6 +564,9 @@ impl Plugin for ScenePlugin {
         app.ensure_schema::<crate::Tags>()
             .and_then(|app| app.ensure_schema::<crate::Spline2d>())
             .and_then(|app| app.ensure_schema::<crate::Spline3d>())
+            .and_then(|app| app.ensure_schema::<AudioReverbZone3d>())
+            .and_then(|app| app.ensure_schema::<AudioVelocity3d>())
+            .and_then(|app| app.ensure_schema::<SpatialAudio3d>())
             .and_then(|app| app.register_schema::<PrefabOrigin>())
             .and_then(|app| app.register_schema::<PrefabMember>())
             .map_err(|error| PluginError::SetupFailed {

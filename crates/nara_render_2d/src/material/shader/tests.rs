@@ -871,7 +871,13 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
         Err(MaterialShaderError::SourceLimit(_))
     ));
     let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
-    write_shader(&mut counter, &declaration, PASS_THROUGH).unwrap();
+    write_shader(
+        &mut counter,
+        __STOCK_QUAD_SHADER_SOURCE,
+        &declaration,
+        PASS_THROUGH,
+    )
+    .unwrap();
     let padding = MAX_SOURCE_BYTES - counter.bytes();
     let mut source = format!("{PASS_THROUGH}{}", " ".repeat(padding));
     let artifact = MaterialShaderArtifact::compile(&declaration, &source).unwrap();

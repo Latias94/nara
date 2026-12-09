@@ -32,6 +32,10 @@ pub use nara_render_data::{SpriteAnchor, TextureRegion};
 #[require(Transform2d)]
 pub struct Sprite {
     pub material: SpriteMaterial,
+    /// Linear tangent-space normal texture using the sprite's UVs, with green pointing up.
+    pub normal_map: Option<Handle<ImageAsset>>,
+    /// Strength of tangent-space X and Y relief. Defaults to 1.0.
+    pub normal_scale: f32,
     pub texture_region: Option<TextureRegion>,
     pub size: Vec2,
     pub anchor: SpriteAnchor,
@@ -53,6 +57,8 @@ impl Sprite {
     pub fn from_color(size: Vec2, color: Color) -> Self {
         Self {
             material: SpriteMaterial::from_color(color),
+            normal_map: None,
+            normal_scale: 1.0,
             texture_region: None,
             size,
             anchor: SpriteAnchor::CENTER,
@@ -69,6 +75,8 @@ impl Sprite {
     pub fn from_texture(texture: Handle<ImageAsset>, size: Vec2) -> Self {
         Self {
             material: SpriteMaterial::from_image(texture),
+            normal_map: None,
+            normal_scale: 1.0,
             texture_region: None,
             size,
             anchor: SpriteAnchor::CENTER,
@@ -79,6 +87,18 @@ impl Sprite {
             sort_key: 0,
             y_sort_anchor: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_normal_map(mut self, normal_map: Handle<ImageAsset>) -> Self {
+        self.normal_map = Some(normal_map);
+        self
+    }
+
+    #[must_use]
+    pub fn with_normal_scale(mut self, normal_scale: f32) -> Self {
+        self.normal_scale = sanitize_normal_scale(normal_scale);
+        self
     }
 
     #[must_use]
@@ -143,6 +163,14 @@ impl Sprite {
     pub(crate) fn world_sort_y(&self, global: &GlobalTransform2d) -> f32 {
         self.y_sort_anchor
             .map_or(0.0, |anchor| global.transform_point(anchor).y)
+    }
+}
+
+pub(crate) fn sanitize_normal_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.max(0.0)
+    } else {
+        1.0
     }
 }
 

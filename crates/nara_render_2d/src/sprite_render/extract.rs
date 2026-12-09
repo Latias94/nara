@@ -3,7 +3,7 @@ use std::{cmp::Reverse, sync::Arc};
 use crate::lighting::Unlit2d;
 use crate::material::Material2dBinding;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
-use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode};
+use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale};
 use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dState};
 use nara_asset::{AssetStates, Assets, Handle};
@@ -24,8 +24,8 @@ use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibil
 
 use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
 use crate::sprite_render::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, SpriteRenderStats,
-    TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, SpriteInstance,
+    SpriteRenderStats, TextureUvRect,
 };
 
 #[derive(Debug, Default, Resource)]
@@ -213,6 +213,9 @@ pub(crate) fn extract_sprites(
             let mut extracted = extract_sprite(entity, sprite, global, style, source_order);
             extracted.pickable = pickable;
             extracted.material_extension = material.clone();
+            if let Some(handle) = extracted.normal_map {
+                scratch.sprites.pin_image(handle, capture_image);
+            }
             let extent = sprite.material.image.and_then(|handle| {
                 scratch
                     .sprites
@@ -355,6 +358,7 @@ fn extract_particles(
                 alpha_mode: particle.alpha_mode,
                 ..SpriteMaterial::from_color(particle.color)
             },
+            normal_map: None,
             material_extension: None,
             texture_region: particle
                 .texture_region
@@ -373,6 +377,7 @@ fn extract_particles(
             sort_y_from_entity: None,
             pickable: false,
             trail: None,
+            normal: SpriteInstance::DEFAULT_NORMAL,
             slice_uv: None,
         });
     }
@@ -397,6 +402,7 @@ fn extract_trail(
                 alpha_mode: trail.alpha_mode,
                 ..SpriteMaterial::from_color(start.color)
             },
+            normal_map: None,
             material_extension: None,
             texture_region: TextureUvRect::FULL,
             world_center: start.center,
@@ -413,6 +419,7 @@ fn extract_trail(
             sort_y_from_entity: None,
             pickable: false,
             trail: Some([start, end]),
+            normal: SpriteInstance::DEFAULT_NORMAL,
             slice_uv: None,
         });
         scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
@@ -431,6 +438,24 @@ fn extract_sprite(
     let local_center = sprite.local_center();
     let local_x_axis = Vec2::new(sprite.size.x * 0.5, 0.0);
     let local_y_axis = Vec2::new(0.0, sprite.size.y * 0.5);
+    let world_x_axis = affine.transform_vector2(local_x_axis);
+    let world_y_axis = affine.transform_vector2(local_y_axis);
+    let normal_map = sprite.normal_map.filter(|_| !style.unlit);
+    let normal = normal_map.map_or(SpriteInstance::DEFAULT_NORMAL, |_| {
+        // Use the whole quad's axes so collapsed UV spans in nine-slices keep the same basis.
+        let x = world_x_axis.as_dvec2();
+        let y = world_y_axis.as_dvec2();
+        let tangent = x.try_normalize().map_or(Vec2::X, |axis| axis.as_vec2());
+        let tangent = if sprite.flip_x { -tangent } else { tangent };
+        let reflected = (x.perp_dot(y) < 0.0) ^ sprite.flip_x ^ sprite.flip_y;
+        let handedness = if reflected { -1.0 } else { 1.0 };
+        [
+            tangent.x,
+            tangent.y,
+            handedness,
+            sanitize_normal_scale(sprite.normal_scale),
+        ]
+    });
 
     ExtractedSprite {
         entity,
@@ -439,14 +464,15 @@ fn extract_sprite(
         source_order,
         kind: ExtractedSpriteKind::Sprite,
         material: sprite.material,
+        normal_map,
         material_extension: None,
         texture_region: sprite
             .texture_region
             .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region)
             .flipped(sprite.flip_x, sprite.flip_y),
         world_center: affine.transform_point2(local_center),
-        world_x_axis: affine.transform_vector2(local_x_axis),
-        world_y_axis: affine.transform_vector2(local_y_axis),
+        world_x_axis,
+        world_y_axis,
         color: sprite.material.tint,
         layer: sprite.layer,
         world_z: global.z(),
@@ -460,6 +486,7 @@ fn extract_sprite(
             .map(|anchor| affine.transform_vector2(anchor).y),
         pickable: false,
         trail: None,
+        normal,
         slice_uv: None,
     }
 }

@@ -8,11 +8,12 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
-use super::DrawPosition;
+use super::{DrawPosition, ViewLighting};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind, SpriteInstance};
 use crate::tilemap::TileChunkCoord;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::image::{ImageColorSpace, ImageFormat, PreparedImageSnapshot};
 use nara_render_core::{ExtractedView, RenderFrameSourceGeneration};
 
 const MAX_CACHED_CHUNKS: usize = 1024;
@@ -50,6 +51,46 @@ pub(super) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     ];
     wgpu::VertexBufferLayout {
         array_stride: size_of::<QuadInstance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRIBUTES,
+    }
+}
+
+// Normal-mapped sprites use their own stream so ordinary sprites and resident tile
+// chunks keep the original instance stride and upload cost.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct NormalQuadInstance {
+    quad: QuadInstance,
+    normal: [f32; 4],
+    encoding: u32,
+}
+
+impl NormalQuadInstance {
+    fn capture(instance: &SpriteInstance, map: &PreparedImageSnapshot) -> Self {
+        let resource = map.resource();
+        let encoding = if resource.format() == ImageFormat::Bc5 {
+            1
+        } else if resource.color_space() == ImageColorSpace::Srgb {
+            2
+        } else {
+            0
+        };
+        Self {
+            quad: QuadInstance::from(instance),
+            normal: instance.normal,
+            encoding,
+        }
+    }
+}
+
+pub(super) fn normal_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4,
+        4 => Float32x2, 5 => Float32x2, 6 => Float32x4, 7 => Uint32
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<NormalQuadInstance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &ATTRIBUTES,
     }
@@ -98,6 +139,7 @@ pub(super) fn trail_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 pub(super) struct FrameGeometry<'a> {
     pub(super) views: Vec<ViewGeometry<'a>>,
     pub(super) dynamic: Vec<QuadInstance>,
+    pub(super) normals: Vec<NormalQuadInstance>,
     pub(super) trails: Vec<TrailInstance>,
 }
 
@@ -119,10 +161,12 @@ impl<'a> FrameGeometry<'a> {
     pub(super) fn collect(
         views: &[ExtractedView],
         batches: impl IntoIterator<Item = (usize, DrawPosition, &'a SpriteBatch)>,
+        lighting: &[ViewLighting],
     ) -> Result<Self, WgpuRenderError> {
         let mut frame = Self {
             views: (0..views.len()).map(|_| ViewGeometry::default()).collect(),
             dynamic: Vec::new(),
+            normals: Vec::new(),
             trails: Vec::new(),
         };
         for (view_index, position, batch) in batches {
@@ -144,10 +188,16 @@ impl<'a> FrameGeometry<'a> {
             if batch.instances.is_empty() {
                 continue;
             }
+            let normal_map = batch.normal_map.as_ref().filter(|_| {
+                lighting
+                    .get(view_index)
+                    .is_some_and(|view| view.normal_mapped(batch))
+            });
             let capacity = || WgpuRenderError::Capacity("scene instances are too large");
             let start = u32::try_from(match &batch.tile_chunk {
                 Some(chunk) => chunk.first_instance,
                 None if trail => frame.trails.len(),
+                None if normal_map.is_some() => frame.normals.len(),
                 None => frame.dynamic.len(),
             })
             .map_err(|_| capacity())?;
@@ -167,6 +217,17 @@ impl<'a> FrameGeometry<'a> {
                 for instance in &batch.instances {
                     frame.trails.push(TrailInstance::capture(instance)?);
                 }
+            } else if let Some(map) = normal_map {
+                frame
+                    .normals
+                    .try_reserve(batch.instances.len())
+                    .map_err(|_| capacity())?;
+                frame.normals.extend(
+                    batch
+                        .instances
+                        .iter()
+                        .map(|instance| NormalQuadInstance::capture(instance, map)),
+                );
             } else {
                 frame
                     .dynamic

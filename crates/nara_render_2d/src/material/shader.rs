@@ -167,13 +167,25 @@ impl MaterialShaderArtifact {
             return Err(MaterialShaderError::EmptySource);
         }
         let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
-        write_shader(&mut counter, declaration, source).map_err(|_| {
+        write_shader(
+            &mut counter,
+            __STOCK_QUAD_SHADER_SOURCE,
+            declaration,
+            source,
+        )
+        .map_err(|_| {
             MaterialShaderError::SourceLimit(format!(
                 "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
             ))
         })?;
         let mut assembled = String::with_capacity(counter.bytes());
-        write_shader(&mut assembled, declaration, source).map_err(|_| {
+        write_shader(
+            &mut assembled,
+            __STOCK_QUAD_SHADER_SOURCE,
+            declaration,
+            source,
+        )
+        .map_err(|_| {
             MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
         })?;
         let (module, info) = compile_module(&assembled)?;
@@ -211,6 +223,20 @@ impl MaterialShaderArtifact {
     #[must_use]
     pub fn user_source(&self) -> &str {
         &self.user_source
+    }
+
+    /// The renderer validates this engine-owned variant when a sprite requires normals.
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub(crate) fn normal_shader_source(&self, declaration: &Material2dDeclaration) -> String {
+        let mut source = String::new();
+        write_shader(
+            &mut source,
+            crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL,
+            declaration,
+            self.user_source(),
+        )
+        .expect("writing WGSL into a String is infallible");
+        source
     }
 
     /// Returns the BLAKE3 digest of the exact complete source bytes.
@@ -260,10 +286,11 @@ pub enum MaterialShaderError {
 
 fn write_shader(
     writer: &mut impl fmt::Write,
+    stock: &str,
     declaration: &Material2dDeclaration,
     source: &str,
 ) -> fmt::Result {
-    writer.write_str(__STOCK_QUAD_SHADER_SOURCE)?;
+    writer.write_str(stock)?;
     write_parameter_uniform(
         writer,
         declaration.parameters(),

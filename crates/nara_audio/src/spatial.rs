@@ -1,7 +1,12 @@
 use bevy_ecs::prelude::Component;
 use nara_core::{Vec2, Vec3};
 use nara_reflect::Schema;
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, SpatialAudio3d};
+use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
+
+use crate::{
+    AudioDopplerSettings, AudioMixer, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
+    mixer::{SpatialSend, SpatialSendLevels},
+};
 
 /// The world position of a spatial emitter or listener, in scene units.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
@@ -187,13 +192,21 @@ impl ListenerPose2d {
 pub(super) struct ListenerPose3d {
     position: Vec3,
     right: Vec3,
+    velocity: Vec3,
 }
 
 impl ListenerPose3d {
-    pub(super) fn from_global(global: &GlobalTransform3d) -> Option<Self> {
+    pub(super) fn from_global(
+        global: &GlobalTransform3d,
+        velocity: Option<&AudioVelocity3d>,
+    ) -> Option<Self> {
         let position = global.translation();
         let right = Vec3::from(global.affine().matrix3.x_axis).try_normalize()?;
-        position.is_finite().then_some(Self { position, right })
+        position.is_finite().then_some(Self {
+            position,
+            right,
+            velocity: velocity.copied().unwrap_or_default().0,
+        })
     }
 }
 
@@ -201,16 +214,18 @@ impl ListenerPose3d {
 pub(super) struct SpatialMix {
     pub(super) gain: f32,
     pub(super) pan: f32,
+    pub(super) pitch_ratio: f32,
 }
 
 impl SpatialMix {
     pub(super) const CENTER: Self = Self {
         gain: 1.0,
         pan: 0.0,
+        pitch_ratio: 1.0,
     };
     const SILENT: Self = Self {
         gain: 0.0,
-        pan: 0.0,
+        ..Self::CENTER
     };
 
     pub(super) fn spatial_2d(
@@ -237,6 +252,7 @@ impl SpatialMix {
             } else {
                 0.0
             },
+            ..Self::CENTER
         }
     }
 
@@ -246,6 +262,8 @@ impl SpatialMix {
         cone: Option<&AudioCone3d>,
         emitter: Option<&GlobalTransform3d>,
         listener: Option<ListenerPose3d>,
+        emitter_velocity: Option<&AudioVelocity3d>,
+        doppler: AudioDopplerSettings,
     ) -> Self {
         let (Some(emitter), Some(listener)) = (emitter, listener) else {
             return Self::SILENT;
@@ -255,19 +273,143 @@ impl SpatialMix {
         if !distance.is_finite() {
             return Self::SILENT;
         }
-        let mut gain = attenuation
-            .model
-            .gain(distance, spatial.min_distance, spatial.max_distance);
-        let mut pan = 0.0;
+        let mut mix = Self {
+            gain: attenuation
+                .model
+                .gain(distance, spatial.min_distance, spatial.max_distance),
+            ..Self::CENTER
+        };
         if distance > 0.0 {
             let direction = offset / distance;
-            pan = listener.right.dot(direction).clamp(-1.0, 1.0);
+            mix.pan = listener.right.dot(direction).clamp(-1.0, 1.0);
             if let Some(cone) = cone {
-                gain *= cone.gain(emitter, -direction);
+                mix.gain *= cone.gain(emitter, -direction);
             }
+            mix.pitch_ratio = doppler_ratio(
+                doppler,
+                spatial.doppler_factor,
+                direction,
+                listener.velocity,
+                emitter_velocity.copied().unwrap_or_default().0,
+            );
         }
-        Self { gain, pan }
+        mix
     }
+}
+
+fn doppler_ratio(
+    settings: AudioDopplerSettings,
+    factor: f32,
+    toward_emitter: Vec3,
+    listener_velocity: Vec3,
+    emitter_velocity: Vec3,
+) -> f32 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return 1.0;
+    }
+    let defaults = AudioDopplerSettings::default();
+    let positive_or = |value: f32, fallback| {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            fallback
+        }
+    };
+    let speed = f64::from(positive_or(
+        settings.speed_of_sound,
+        defaults.speed_of_sound,
+    ));
+    let min = positive_or(settings.min_pitch_ratio, defaults.min_pitch_ratio);
+    let max = positive_or(settings.max_pitch_ratio, defaults.max_pitch_ratio);
+    let (min, max) = if min <= max {
+        (min, max)
+    } else {
+        (defaults.min_pitch_ratio, defaults.max_pitch_ratio)
+    };
+    let toward_emitter = toward_emitter.as_dvec3();
+    let radial = |velocity: Vec3| {
+        if velocity.is_finite() {
+            velocity.as_dvec3().dot(toward_emitter) * f64::from(factor)
+        } else {
+            0.0
+        }
+    };
+    // Keep both sides positive at extreme speeds. Wide arithmetic covers finite f32 inputs
+    // even when projecting and scaling very large velocities.
+    let sonic_limit = speed * 0.99;
+    let listener_toward = radial(listener_velocity).max(-sonic_limit);
+    let emitter_toward = (-radial(emitter_velocity)).min(sonic_limit);
+    ((speed + listener_toward) / (speed - emitter_toward)).clamp(f64::from(min), f64::from(max))
+        as f32
+}
+
+pub(super) fn reverb_sends<'a>(
+    mixer: &AudioMixer,
+    zones: impl Iterator<
+        Item = (
+            &'a AudioReverbZone3d,
+            &'a GlobalTransform3d,
+            &'a InheritedVisibility,
+        ),
+    >,
+    emitter: Vec3,
+    listener: ListenerPose3d,
+) -> SpatialSendLevels {
+    let mut levels = SpatialSendLevels::default();
+    if !emitter.is_finite() {
+        return levels;
+    }
+    let emitter = emitter.as_dvec3();
+    let listener = listener.position.as_dvec3();
+    let mut priority = i32::MIN;
+    for (zone, pose, visibility) in zones {
+        if !zone.enabled || !visibility.get() || zone.priority < priority {
+            continue;
+        }
+        let inner = f64::from(zone.inner_radius);
+        let outer = f64::from(zone.outer_radius);
+        let wet = unit_or(zone.wet_level, 0.0);
+        let center = pose.translation();
+        if wet == 0.0
+            || !center.is_finite()
+            || !inner.is_finite()
+            || !outer.is_finite()
+            || inner < 0.0
+            || outer <= inner
+        {
+            continue;
+        }
+        let center = center.as_dvec3();
+        let distance = emitter
+            .distance_squared(center)
+            .min(listener.distance_squared(center))
+            .sqrt();
+        if distance >= outer {
+            continue;
+        }
+        let Some((slot, revision)) = mixer.spatial_send_route(&zone.send_track) else {
+            continue;
+        };
+        let t = ((outer - distance) / (outer - inner)).min(1.0) as f32;
+        let level = wet * t * t * (3.0 - 2.0 * t);
+        if level == 0.0 {
+            continue;
+        }
+        if zone.priority > priority {
+            levels.fill(SpatialSend::default());
+            priority = zone.priority;
+        }
+        if level > levels[slot].level {
+            levels[slot] = SpatialSend { revision, level };
+        }
+    }
+    let total: f32 = levels.iter().map(|send| send.level).sum();
+    if total > 1.0 {
+        for send in &mut levels {
+            send.level /= total;
+        }
+    }
+    levels
 }
 
 pub(super) fn world_position(

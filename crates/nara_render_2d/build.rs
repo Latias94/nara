@@ -6,19 +6,40 @@ use nara_shader_build::build::{
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
+const FLAT: &[(&str, bool)] = &[("NORMAL_LIGHTING", false)];
+const NORMAL: &[(&str, bool)] = &[("NORMAL_LIGHTING", true)];
+
+const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
+    BuiltinShader {
+        features: FLAT,
+        ..BuiltinShader::stock(name, entry)
+    }
+}
 
 const SHADERS: &[BuiltinShader] = &[
-    BuiltinShader::stock("LIGHTING_2D", "render2d::lighting"),
-    BuiltinShader::stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
-    BuiltinShader::stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
-    BuiltinShader::stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
-    BuiltinShader::stock("SPRITE_QUAD", "render2d::quad"),
+    stock("LIGHTING_2D", "render2d::lighting"),
+    stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
+    stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
+    stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
+    stock("SPRITE_QUAD", "render2d::quad"),
     BuiltinShader {
         name: "SPRITE_QUAD_MATERIAL",
         entry: "render2d::quad",
         hooks: SPRITE_HOOKS,
         hook_metadata: HookMetadata::None,
-        features: &[],
+        features: FLAT,
+        capabilities: BuiltinCapabilities::Default,
+    },
+    BuiltinShader {
+        features: NORMAL,
+        ..BuiltinShader::stock("SPRITE_QUAD_NORMAL", "render2d::quad")
+    },
+    BuiltinShader {
+        name: "SPRITE_QUAD_NORMAL_MATERIAL",
+        entry: "render2d::quad",
+        hooks: SPRITE_HOOKS,
+        hook_metadata: HookMetadata::None,
+        features: NORMAL,
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader {
@@ -26,7 +47,7 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::tile_vertex",
         hooks: &[],
         hook_metadata: HookMetadata::None,
-        features: &[("TILE_IMMEDIATE", false)],
+        features: &[("TILE_IMMEDIATE", false), ("NORMAL_LIGHTING", false)],
         capabilities: BuiltinCapabilities::Empty,
     },
     BuiltinShader {
@@ -34,7 +55,7 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::tile_vertex",
         hooks: &[],
         hook_metadata: HookMetadata::None,
-        features: &[("TILE_IMMEDIATE", true)],
+        features: &[("TILE_IMMEDIATE", true), ("NORMAL_LIGHTING", false)],
         capabilities: BuiltinCapabilities::Immediates,
     },
 ];

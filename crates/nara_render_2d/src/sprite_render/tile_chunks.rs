@@ -225,6 +225,7 @@ impl ExtractedTilemap {
                 tile: cell.tile,
             },
             material: self.material,
+            normal_map: None,
             material_extension: self.material_extension.clone(),
             texture_region: instance.uv,
             world_center: instance.center,
@@ -241,6 +242,7 @@ impl ExtractedTilemap {
             sort_y_from_entity: cell.sort_y_from_entity,
             pickable: false,
             trail: None,
+            normal: instance.normal,
             slice_uv: None,
         }
     }
@@ -337,6 +339,7 @@ impl TileChunkGeometry {
                     y_axis,
                     color: multiply_color(material.tint, cell.color),
                     uv,
+                    normal: SpriteInstance::DEFAULT_NORMAL,
                     trail_end: None,
                     slice_uv: None,
                 },

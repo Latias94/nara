@@ -11,15 +11,17 @@ use kira::{
     sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle},
 };
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
-use nara_scene::spatial::{AudioListener3d, GlobalTransform2d, GlobalTransform3d, SpatialAudio3d};
+use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
 
 use crate::{
-    AudioAttenuation, AudioBusId, AudioClip, AudioClockMode, AudioCone3d, AudioError,
-    AudioListener, AudioMixer, AudioOcclusion, AudioPosition2d, SpatialAudio,
+    AudioAttenuation, AudioBusId, AudioClip, AudioClockMode, AudioCone3d, AudioDopplerSettings,
+    AudioError, AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioPosition2d,
+    AudioReverbZone3d, AudioVelocity3d, SpatialAudio, SpatialAudio3d,
     mixer::{
-        RoutedVoice, VoiceSettings, decibels, loop_region, tween, validate_pitch, validate_volume,
+        MAX_PITCH, MIN_PITCH, RoutedVoice, SpatialSendLevels, VoiceSettings, decibels, loop_region,
+        tween, validate_pitch, validate_volume,
     },
-    spatial::{ListenerPose2d, ListenerPose3d, SpatialMix, world_position},
+    spatial::{ListenerPose2d, ListenerPose3d, SpatialMix, reverb_sends, world_position},
 };
 
 /// A clip and the controls for its ECS-owned playback.
@@ -34,6 +36,7 @@ pub struct AudioPlayer {
     pub clip: Handle<AudioClip>,
     pub bus: AudioBusId,
     pub volume: f32,
+    /// Base playback rate. Spatial Doppler multiplies this within the supported rate range.
     pub pitch: f32,
     pub looping: bool,
     pub autoplay: bool,
@@ -86,18 +89,20 @@ impl AudioPlayer {
         &self,
         spatial: SpatialMix,
         occlusion: AudioOcclusion,
+        spatial_sends: SpatialSendLevels,
     ) -> Result<VoiceSettings, AudioError> {
         validate_volume(self.volume)?;
         validate_pitch(self.pitch)?;
         let (occlusion_gain, factor) = occlusion.mix();
         Ok(VoiceSettings {
             gain: self.volume * spatial.gain * occlusion_gain,
-            pitch: self.pitch,
+            pitch: (self.pitch * spatial.pitch_ratio).clamp(MIN_PITCH, MAX_PITCH),
             pan: spatial.pan,
             looping: self.looping,
             priority: self.priority,
             clock_mode: Some(self.clock_mode),
             occlusion: factor,
+            spatial_sends,
             ..VoiceSettings::default()
         })
     }
@@ -445,6 +450,9 @@ impl PlayerVoice {
         if settings.occlusion != self.settings.occlusion {
             self.routed.set_occlusion(settings.occlusion, smooth);
         }
+        if settings.spatial_sends != self.settings.spatial_sends {
+            self.routed.set_spatial_sends(settings.spatial_sends);
+        }
         if !self.paused && !self.routed.is_paused() {
             self.paused_seek = None;
         }
@@ -476,6 +484,7 @@ pub struct AudioFinished {
 /// Installs audio resources during world setup. An existing clip store is retained.
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
+    world.init_resource::<AudioDopplerSettings>();
     world.insert_resource(mixer);
 }
 
@@ -488,6 +497,7 @@ type PlayerQuery = (
     Option<&'static AudioPosition2d>,
     Option<&'static SpatialAudio3d>,
     Option<&'static GlobalTransform3d>,
+    Option<&'static AudioVelocity3d>,
     Option<&'static AudioAttenuation>,
     Option<&'static AudioCone3d>,
     Option<&'static AudioOcclusion>,
@@ -499,6 +509,18 @@ type ListenerQuery2d = (
     Option<&'static AudioPosition2d>,
 );
 
+type ListenerQuery3d = (
+    Entity,
+    &'static GlobalTransform3d,
+    Option<&'static AudioVelocity3d>,
+);
+
+type ReverbZoneQuery = (
+    &'static AudioReverbZone3d,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
+
 #[derive(SystemParam)]
 pub struct AudioPlayerUpdate<'w, 's> {
     commands: Commands<'w, 's>,
@@ -506,7 +528,9 @@ pub struct AudioPlayerUpdate<'w, 's> {
     clips: Res<'w, Assets<AudioClip>>,
     states: Option<Res<'w, AssetStates>>,
     listeners: Query<'w, 's, ListenerQuery2d, With<AudioListener>>,
-    listeners_3d: Query<'w, 's, (Entity, &'static GlobalTransform3d), With<AudioListener3d>>,
+    listeners_3d: Query<'w, 's, ListenerQuery3d, With<AudioListener3d>>,
+    zones: Query<'w, 's, ReverbZoneQuery>,
+    doppler: Res<'w, AudioDopplerSettings>,
     players: Query<'w, 's, PlayerQuery>,
 }
 
@@ -523,11 +547,12 @@ impl AudioPlayerUpdate<'_, '_> {
         let listener_3d = self
             .listeners_3d
             .iter()
-            .filter_map(|(entity, global)| {
-                ListenerPose3d::from_global(global).map(|pose| (entity, pose))
+            .filter_map(|(entity, global, velocity)| {
+                ListenerPose3d::from_global(global, velocity).map(|pose| (entity, pose))
             })
             .min_by_key(|(entity, _)| entity.to_bits())
             .map(|(_, pose)| pose);
+        let zones_active = self.mixer.has_reverb_sends() && !self.zones.is_empty();
 
         for (
             entity,
@@ -538,6 +563,7 @@ impl AudioPlayerUpdate<'_, '_> {
             position,
             spatial_3d,
             global_3d,
+            velocity,
             attenuation,
             cone,
             occlusion,
@@ -548,7 +574,15 @@ impl AudioPlayerUpdate<'_, '_> {
             }
             let attenuation = attenuation.copied().unwrap_or_default();
             let spatial = if let Some(spatial_3d) = spatial_3d {
-                SpatialMix::spatial_3d(*spatial_3d, attenuation, cone, global_3d, listener_3d)
+                SpatialMix::spatial_3d(
+                    *spatial_3d,
+                    attenuation,
+                    cone,
+                    global_3d,
+                    listener_3d,
+                    velocity,
+                    *self.doppler,
+                )
             } else {
                 spatial.map_or(SpatialMix::CENTER, |spatial| {
                     SpatialMix::spatial_2d(
@@ -559,7 +593,17 @@ impl AudioPlayerUpdate<'_, '_> {
                     )
                 })
             };
-            let settings = player.voice_settings(spatial, occlusion.copied().unwrap_or_default());
+            let sends = match (spatial_3d, global_3d, listener_3d) {
+                (Some(_), Some(emitter), Some(listener)) if zones_active => reverb_sends(
+                    &self.mixer,
+                    self.zones.iter(),
+                    emitter.translation(),
+                    listener,
+                ),
+                _ => SpatialSendLevels::default(),
+            };
+            let settings =
+                player.voice_settings(spatial, occlusion.copied().unwrap_or_default(), sends);
             if let Some(end) = playback.update(
                 player,
                 settings,

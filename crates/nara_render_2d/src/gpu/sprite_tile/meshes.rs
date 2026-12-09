@@ -571,6 +571,8 @@ impl NativeScene {
             }),
             texture,
             material: None,
+            normal_map: None,
+            normal_binding: None,
             view_binding: None,
             immediates: None,
         })

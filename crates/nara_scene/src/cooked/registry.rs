@@ -28,7 +28,7 @@ use crate::{
         Transform2d, Transform3d, Visibility,
     },
     prefab_identity::visit_entity_references_mut,
-    spatial::MorphWeights3d,
+    spatial::{AudioReverbZone3d, AudioVelocity3d, MorphWeights3d},
 };
 
 use super::{
@@ -138,6 +138,8 @@ impl CookedRegistry {
             .register::<Collider3dSource>()?
             .register::<Sensor3d>()?
             .register::<AudioListener3d>()?
+            .register::<AudioReverbZone3d>()?
+            .register::<AudioVelocity3d>()?
             .register::<SpatialAudio3d>()?;
         for (&type_hash, entry) in &builtins.entries {
             self.check_available(type_hash, entry.component)?;

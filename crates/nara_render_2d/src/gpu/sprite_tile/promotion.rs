@@ -266,8 +266,12 @@ impl NativeScene {
                 });
                 continue;
             };
-            let raster =
-                self.pipeline_key(batch, lighting[view_index].draw_target(ctx.target.format));
+            let view_lighting = &lighting[view_index];
+            let raster = self.pipeline_key(
+                batch,
+                view_lighting.draw_target(ctx.target.format),
+                view_lighting.normal_mapped(batch),
+            );
             let waker = redraw_waker
                 .get_or_insert_with(|| ctx.gpu_context().callbacks().redraw_waker())
                 .as_ref();
@@ -474,6 +478,7 @@ fn fallback_batch(
         sort_key: batch.sort_key,
         material: batch.material,
         image: batch.image.clone(),
+        normal_map: batch.normal_map.clone(),
         tile_chunk: batch.tile_chunk.clone(),
     };
     if let Some(extent) = active.as_ref().and_then(|active| active.image_extent) {
@@ -517,6 +522,7 @@ mod tests {
                 alpha_mode: AlphaMode2d::Blend,
             },
             image: None,
+            normal_map: None,
             material_extension: None,
             tile_chunk: None,
             instances: (0..COUNT)
