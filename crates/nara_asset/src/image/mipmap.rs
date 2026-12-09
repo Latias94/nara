@@ -5,9 +5,7 @@ use block_compression::{BC7Settings, CompressionVariant, encode::compress_rgba8}
 
 #[cfg(feature = "mip-bake")]
 use super::ImageFormat;
-use super::{
-    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageMipFilter,
-};
+use super::{ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags};
 
 #[cfg(test)]
 mod tests;
@@ -15,12 +13,18 @@ mod tests;
 impl ImageAsset {
     /// Generates color mips and scales each level's alpha to approximate the base level's
     /// fraction of texels at or above `cutoff`. A level keeps its original alpha when it already
-    /// has a closest achievable coverage. Straight RGB retains the color-filtered values.
+    /// has a closest achievable coverage. Straight RGB is averaged in linear light, weighted
+    /// by each texel's unscaled alpha. A footprint with zero total alpha produces black RGB.
     /// Premultiplied RGB follows the adjusted alpha in linear light.
     ///
     /// Finite cutoffs are clamped to `[0, 1]`. Nonfinite cutoffs use `0.5`.
     pub fn generate_alpha_coverage_mips(self, cutoff: f32) -> Result<Self, ImageAssetCreateError> {
-        let image = self.generate_mips(ImageMipFilter::Color)?;
+        let filter = if self.flags.contains(ImageFlags::PREMULTIPLIED_ALPHA) {
+            Rgba8Filter::Color
+        } else {
+            Rgba8Filter::AlphaWeightedColor
+        };
+        let image = self.generate_rgba8_mips(filter)?;
         let cutoff = if cutoff.is_finite() {
             cutoff.clamp(0.0, 1.0)
         } else {
@@ -52,19 +56,28 @@ impl ImageAsset {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rgba8Filter {
+    Color,
+    Normal,
+    AlphaWeightedColor,
+}
+
 /// Resamples a validated RGBA8 level to its floor-halved successor with a box filter.
 pub(super) fn downsample_rgba8(
     extent: ImageExtent,
     pixels: &[u8],
     color_space: ImageColorSpace,
-    normal_map: bool,
+    filter: Rgba8Filter,
 ) -> Vec<u8> {
     let width = (extent.width / 2).max(1);
     let height = (extent.height / 2).max(1);
     let source_width = extent.width as usize;
     let (pixels, _) = pixels.as_chunks::<4>();
-    let srgb_table: Option<[f64; 256]> = (color_space == ImageColorSpace::Srgb && !normal_map)
+    let srgb_table: Option<[f64; 256]> = (color_space == ImageColorSpace::Srgb
+        && filter != Rgba8Filter::Normal)
         .then(|| std::array::from_fn(|code| srgb_to_linear(code as f64 / 255.0)));
+    let alpha_weighted = filter == Rgba8Filter::AlphaWeightedColor;
     let area = f64::from(extent.width) * f64::from(extent.height);
     let mut result = Vec::with_capacity(width as usize * height as usize * 4);
 
@@ -75,26 +88,33 @@ pub(super) fn downsample_rgba8(
                 for (src_x, weight_x) in box_taps(dst_x, extent.width, width) {
                     let pixel = pixels[src_y * source_width + src_x];
                     let weight = (weight_x * weight_y) as f64;
+                    let alpha_weight = f64::from(pixel[3]) * weight;
+                    let rgb_weight = if alpha_weighted { alpha_weight } else { weight };
                     for channel in 0..3 {
                         let value = srgb_table.as_ref().map_or_else(
                             || f64::from(pixel[channel]),
                             |table| table[usize::from(pixel[channel])],
                         );
-                        sum[channel] += value * weight;
+                        sum[channel] += value * rgb_weight;
                     }
-                    sum[3] += f64::from(pixel[3]) * weight;
+                    sum[3] += alpha_weight;
                 }
             }
-            let [red, green, blue, alpha] = sum.map(|value| value / area);
-            let rgb = [red, green, blue];
-            let [red, green, blue] = if normal_map {
+            let [red, green, blue, alpha] = sum;
+            let rgb_area = if alpha_weighted && alpha > 0.0 {
+                alpha
+            } else {
+                area
+            };
+            let rgb = [red, green, blue].map(|value| value / rgb_area);
+            let [red, green, blue] = if filter == Rgba8Filter::Normal {
                 normalize_normal(rgb)
             } else if srgb_table.is_some() {
                 rgb.map(|value| (linear_to_srgb(value) * 255.0).round() as u8)
             } else {
                 rgb.map(|value| value.round() as u8)
             };
-            result.extend_from_slice(&[red, green, blue, alpha.round() as u8]);
+            result.extend_from_slice(&[red, green, blue, (alpha / area).round() as u8]);
         }
     }
     result

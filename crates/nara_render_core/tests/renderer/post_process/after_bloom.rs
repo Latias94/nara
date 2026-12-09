@@ -4,6 +4,7 @@ use super::{chain::test_pipeline, *};
 
 struct ProbeBloom {
     view: RenderViewId,
+    inspect: bool,
     pipeline: Option<wgpu::RenderPipeline>,
 }
 
@@ -21,6 +22,9 @@ impl PostProcessPass for ProbeBloom {
         assert_eq!(source.format, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(source.extent, context.target.extent);
         assert_eq!(context.active_view_id(), Some(self.view));
+        if !self.inspect {
+            return Ok(());
+        }
         let pipeline = self.pipeline.get_or_insert_with(|| {
             test_pipeline(
                 context.device,
@@ -103,20 +107,28 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         });
         RenderInput::capture(&world, packet.clone())
     });
+    let probe = PassId("test.probe_bloom");
+    renderer
+        .passes_mut()
+        .register_post_process(
+            probe,
+            PostProcessStage::AfterBloom,
+            ProbeBloom {
+                view: packet.views()[0].id,
+                inspect: false,
+                pipeline: None,
+            },
+        )
+        .unwrap();
+    // Compare the seeded output and the probe using the same materialized HDR raster.
     let baseline = inputs
         .each_ref()
         .map(|input| target.draw(&mut renderer, input).0);
     renderer
         .passes_mut()
-        .register_post_process(
-            PassId("test.probe_bloom"),
-            PostProcessStage::AfterBloom,
-            ProbeBloom {
-                view: packet.views()[0].id,
-                pipeline: None,
-            },
-        )
-        .unwrap();
+        .post_process_mut::<ProbeBloom>(probe)
+        .unwrap()
+        .inspect = true;
     let [disabled, classic, mip_chain] = inputs
         .each_ref()
         .map(|input| target.draw(&mut renderer, input).0);
@@ -140,5 +152,116 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         extent,
         &[&disabled, &classic, &mip_chain],
     );
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan WGPU adapter"]
+fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
+
+    struct FixedExposure(wgpu::TextureView);
+
+    impl RenderPass for FixedExposure {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            context.publish_view_exposure(context.active_view_id().unwrap(), self.0.clone());
+            Ok(())
+        }
+    }
+
+    let mut renderer = vulkan_renderer();
+    let gpu = renderer.context();
+    let exposure = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test fixed exposure"),
+        size: size(Extent2d::new(1, 1).unwrap()),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    gpu.queue().write_texture(
+        exposure.as_image_copy(),
+        bytemuck::bytes_of(&(1.0f32 / 524_288.0)),
+        Default::default(),
+        exposure.size(),
+    );
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.fixed_exposure"),
+            FixedExposure(exposure.create_view(&Default::default())),
+        )
+        .unwrap();
+
+    let mut world = World::new();
+    world.insert_resource(HdrSettings {
+        tone_mapping: ToneMapping::None,
+        bloom: BloomMode::MipChain,
+    });
+    world.insert_resource(PostProcess2d {
+        bloom: Some(Bloom2d {
+            threshold: 0.0,
+            intensity: 14.0,
+            radius: 0.0,
+        }),
+        ..Default::default()
+    });
+    let extent = Extent2d::new(2, 2).unwrap();
+    let packet = window_packet(extent, None, Color::rgba(32_768.0, 8_192.0, 0.0, 0.5));
+    let input = RenderInput::capture(&world, packet);
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let handle = allocate_anonymous_handle().unwrap();
+    world.init_resource::<Assets<PostProcessShaderAsset>>();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(
+            handle,
+            PostProcessShaderAsset::from_wgsl(
+                r"
+            @group(0) @binding(0) var source: texture_2d<f32>;
+            @group(0) @binding(1) var linear_sampler: sampler;
+            @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                let color = textureLoad(source, vec2i(p.xy), 0);
+                if bitcast<u32>(color.r) >= 0x7f800000u {
+                    return vec4f(1.0, 0.0, 1.0, 1.0);
+                }
+                return color;
+            }",
+            )
+            .unwrap(),
+        );
+
+    // The sum is 131072 in red. The fused path exposes that to 0.25, while a finite
+    // Rgba16Float store bounds the sum to 65504 and exposes that to about 0.125.
+    let pass = PassId("test.finite_bloom_radiance");
+    for (stage, red) in [
+        (None, 64),
+        (Some(PostProcessStage::AfterToneMapping), 64),
+        (Some(PostProcessStage::AfterBloom), 32),
+    ] {
+        if let Some(stage) = stage {
+            renderer
+                .passes_mut()
+                .register_post_process(pass, stage, CustomPostProcess::new(handle))
+                .unwrap();
+        }
+        let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
+        for pixel in pixels {
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip([red, 16, 0, 128])
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
+                "{stage:?}: {pixel:?}"
+            );
+        }
+        if stage.is_some() {
+            assert!(renderer.passes_mut().remove_post_process(pass).is_some());
+        }
+    }
     renderer.check_errors().unwrap();
 }

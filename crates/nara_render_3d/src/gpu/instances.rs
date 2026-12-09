@@ -158,6 +158,32 @@ impl MaterialRoute {
     }
 }
 
+fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
+    if padding == 0.0 {
+        return Some(bounds);
+    }
+    let padding = f64::from(padding);
+    let min = bounds.min().to_array().map(|value| {
+        let expanded = f64::from(value) - padding;
+        let rounded = expanded as f32;
+        if f64::from(rounded) > expanded || rounded == value {
+            rounded.next_down()
+        } else {
+            rounded
+        }
+    });
+    let max = bounds.max().to_array().map(|value| {
+        let expanded = f64::from(value) + padding;
+        let rounded = expanded as f32;
+        if f64::from(rounded) < expanded || rounded == value {
+            rounded.next_up()
+        } else {
+            rounded
+        }
+    });
+    Aabb3d::new(Vec3::from_array(min), Vec3::from_array(max))
+}
+
 struct DrawSource<'a> {
     entity: EntityRef<'a>,
     mesh: &'a Arc<MeshAsset>,
@@ -439,10 +465,7 @@ impl InstanceTable {
             (mesh.0.bounds().transformed(transform.affine()), false)
         };
         let center = bounds.map_or_else(|| transform.translation(), Aabb3d::center);
-        let bounds = bounds.and_then(|bounds| {
-            let padding = Vec3::splat(route.padding);
-            Aabb3d::new(bounds.min() - padding, bounds.max() + padding)
-        });
+        let bounds = bounds.and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
         let (material, double_sided) = if material_changed {
             if let Some(slot) = slot {
                 self.materials.release(self.draws[slot].material);

@@ -789,6 +789,15 @@ fn watcher_epoch_discards_stale_workers_for_async_publication_and_sync_join() {
         }
 
         fn load(&self, bytes: &[u8], ctx: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
+            let dependency;
+            let bytes = if bytes == b"snapshot" {
+                dependency = ctx
+                    .read_dependency(ENTRY.parse().unwrap(), None)
+                    .map_err(io::Error::other)?;
+                dependency.as_slice()
+            } else {
+                bytes
+            };
             if bytes == b"v1" {
                 assert_eq!(ctx.mode(), RuntimeAssetMode::Cooked);
                 self.started.send(()).unwrap();
@@ -802,8 +811,22 @@ fn watcher_epoch_discards_stale_workers_for_async_publication_and_sync_join() {
         }
     }
 
-    for sync in [false, true] {
+    for (sync, use_override) in [(false, false), (false, true), (true, true)] {
         let (_directory, entry, source) = project(compound_registry(), b"v1");
+        let (id, source) = if use_override {
+            let id = "0193a100-1111-7000-8000-000000000003".parse().unwrap();
+            let source = source.with_product_overrides(
+                [(
+                    AssetProductRef::primary(id),
+                    NpakEntryKind::Raw,
+                    b"snapshot".to_vec(),
+                )],
+                None,
+            );
+            (id, source)
+        } else {
+            (ENTRY.parse().unwrap(), source)
+        };
         let (started, worker_started) = mpsc::channel();
         let (release_worker, release) = mpsc::channel();
         let mut app = app(
@@ -813,7 +836,6 @@ fn watcher_epoch_discards_stale_workers_for_async_publication_and_sync_join() {
                 release: Mutex::new(release),
             },
         );
-        let id = ENTRY.parse().unwrap();
         let handle = app
             .world_mut()
             .unwrap()
@@ -865,6 +887,161 @@ fn watcher_epoch_discards_stale_workers_for_async_publication_and_sync_join() {
                 AssetEventKind::Added,
                 AssetVersion::from_raw(1)
             )
+        );
+    }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct BlockingReload {
+        owner: thread::ThreadId,
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        fail: bool,
+    }
+
+    impl AssetLoader for BlockingReload {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
+            if bytes == b"stale" {
+                assert_ne!(thread::current().id(), self.owner);
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(io::Error::other)?;
+                if self.fail {
+                    return Err(io::Error::other("outdated candidate failed"));
+                }
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+
+    for remount in [false, true] {
+        let owner = thread::current().id();
+        let mut registry = ImporterRegistry::new();
+        registry
+            .register_adapter(IMPORTER, "1", move |bytes, ctx| {
+                if bytes == b"stale" {
+                    assert_ne!(thread::current().id(), owner);
+                }
+                ImportedBundle::new(
+                    crate::ImportedProduct::new(
+                        AssetProductRef::primary(ctx.source_id()),
+                        NpakEntryKind::Raw,
+                        bytes.to_vec(),
+                        Vec::new(),
+                    ),
+                    Vec::new(),
+                )
+            })
+            .unwrap();
+        let (directory, entry, source) = project(registry, b"last good");
+        let (started, worker_started) = mpsc::channel();
+        let (release_worker, release) = mpsc::channel();
+        let mut app = app(
+            &source,
+            BlockingReload {
+                owner,
+                started,
+                release: Mutex::new(release),
+                fail: remount,
+            },
+        );
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_sync::<Vec<u8>>(world, ENTRY.parse().unwrap()).unwrap();
+        world.resource_mut::<AssetEvents>().drain();
+
+        fs::write(&entry, b"stale").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker_started.try_recv().is_err() {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(app.world().resource::<AssetEvents>().iter().len(), 0);
+            assert!(Instant::now() < deadline, "the reload worker did not start");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            app.world()
+                .resource::<Assets<Vec<u8>>>()
+                .get(handle)
+                .unwrap(),
+            b"last good"
+        );
+
+        if remount {
+            let source = RuntimeAssetSource::from_project_dir_with_importers(
+                directory.path(),
+                "assets",
+                compound_registry(),
+                "test",
+            )
+            .unwrap();
+            app.set_asset_source(source).unwrap();
+        }
+        fs::write(&entry, b"latest").unwrap();
+        if !remount {
+            // A sidecar notification makes the next batch wait for its catalogue worker.
+            fs::write(
+                entry.with_extension("fixture.meta"),
+                format!(r#"(id: "{ENTRY}", importer: "{IMPORTER}", settings: ())"#),
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !crate::watch::project_import_catalogue_pending(app.world()) {
+                app.update_with_delta(Duration::ZERO).unwrap();
+                assert!(
+                    Instant::now() < deadline,
+                    "the next watcher batch was not accepted"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        release_worker.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            if app
+                .world()
+                .resource::<Assets<Vec<u8>>>()
+                .get(handle)
+                .unwrap()
+                == b"latest"
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the latest revision did not publish"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let events = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetEvents>()
+            .drain();
+        assert_eq!(
+            events,
+            [AssetEvent::new(
+                handle.id(),
+                AssetVersion::from_raw(2),
+                AssetEventKind::Modified
+            )]
         );
     }
 }

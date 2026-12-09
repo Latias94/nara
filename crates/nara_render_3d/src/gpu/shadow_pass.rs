@@ -47,6 +47,7 @@ impl DeviceData {
                 context,
                 scratch: None,
                 shared: &[],
+                scene_lighting_layout: None,
             };
             for feature in features
                 .iter_mut()

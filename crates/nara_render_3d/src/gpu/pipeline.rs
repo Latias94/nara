@@ -181,7 +181,6 @@ pub(super) struct Pipelines {
     promotions: HashMap<Entity, MaterialState>,
     material_selection: HashMap<Entity, ValidatedMaterial>,
     groups: HashMap<GroupKey, TrackedGroup>,
-    #[cfg(any(target_family = "wasm", test))]
     pending_groups: Vec<GroupKey>,
     pub(super) redraw_waker: Option<Waker>,
     #[cfg(test)]
@@ -353,7 +352,6 @@ impl Pipelines {
             promotions: HashMap::new(),
             material_selection: HashMap::new(),
             groups: HashMap::new(),
-            #[cfg(any(target_family = "wasm", test))]
             pending_groups: Vec::new(),
             redraw_waker: None,
             #[cfg(test)]

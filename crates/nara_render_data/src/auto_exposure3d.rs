@@ -24,6 +24,7 @@ pub struct AutoExposure3d {
     pub exposure_compensation_ev: f32,
     /// Metered EV below which the low-light bias ramps in toward `min_ev`.
     /// A threshold at or below `min_ev` disables the curve.
+    #[schema(range(min_inclusive = -20.0, max_inclusive = 20.0))]
     pub low_light_threshold_ev: f32,
     /// Additional darkening compensation in stops, applied in full at and below `min_ev`.
     /// Runtime values are clamped to `[-20, 0]`, with zero disabling the bias.
@@ -94,5 +95,13 @@ mod tests {
         let positive_bias =
             ComponentValue::map([("low_light_bias_ev", ComponentValue::f64(0.5).unwrap())]);
         assert!(AutoExposure3d::decode_component((&positive_bias).into()).is_err());
+
+        for threshold in [-20.01, 20.01] {
+            let value = ComponentValue::map([(
+                "low_light_threshold_ev",
+                ComponentValue::f64(threshold).unwrap(),
+            )]);
+            assert!(AutoExposure3d::decode_component((&value).into()).is_err());
+        }
     }
 }

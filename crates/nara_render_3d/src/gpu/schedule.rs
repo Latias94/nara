@@ -192,14 +192,6 @@ pub(super) fn cloud_projection(
         .and_then(|feature| feature.cloud_shadow_projection(view))
 }
 
-pub(super) fn cloud_bounds(
-    stages: [&[Box<dyn RenderFeature3d>]; 3],
-    view: &ExtractedView,
-    has_csm: bool,
-) -> [f32; 4] {
-    cloud_projection(stages, view, has_csm).map_or([0.0; 4], crate::CloudShadowProjection::uniform)
-}
-
 pub(super) fn scratch_count(
     features: &[Box<dyn RenderFeature3d>],
     view: &ExtractedView,
@@ -647,31 +639,13 @@ pub(super) fn plan(
             if resolves { scene_color } else { next_depth },
             next_depth,
         ];
-        let mut stage_reads = [
-            raster_depth,
-            mesh_color,
-            raster_depth,
-            raster_depth,
-            raster_depth,
-        ];
-        let mut stage_read_count = 2;
-        if before.scene_color
-            && let Some(copy) = feature_scene_color
-        {
-            stage_reads[stage_read_count] = copy;
-            stage_read_count += 1;
+        let mut stage_inputs = vec![raster_depth, mesh_color];
+        stage_inputs.extend(feature_scene_color.filter(|_| before.scene_color));
+        stage_inputs.extend(feature_depth);
+        stage_inputs.extend(csm.filter(|_| before.cascades || before.scene_lighting));
+        if before.scene_lighting {
+            stage_inputs.extend([atlas, ao].into_iter().flatten());
         }
-        if let Some(depth_copy) = feature_depth {
-            stage_reads[stage_read_count] = depth_copy;
-            stage_read_count += 1;
-        }
-        if before.cascades
-            && let Some(shadow_map) = csm
-        {
-            stage_reads[stage_read_count] = shadow_map;
-            stage_read_count += 1;
-        }
-        let mut stage_inputs = stage_reads[..stage_read_count].to_vec();
         stage_inputs.extend_from_slice(&shared);
         let stage_reads = with_feature_scratch(
             graph,
@@ -756,31 +730,13 @@ pub(super) fn plan(
             },
             next_depth,
         ];
-        let mut after_reads = [
-            raster_depth,
-            mesh_color,
-            raster_depth,
-            raster_depth,
-            raster_depth,
-        ];
-        let mut after_read_count = 2;
-        if after.scene_color
-            && let Some(copy) = feature_scene_color
-        {
-            after_reads[after_read_count] = copy;
-            after_read_count += 1;
+        let mut after_inputs = vec![raster_depth, mesh_color];
+        after_inputs.extend(feature_scene_color.filter(|_| after.scene_color));
+        after_inputs.extend(feature_depth);
+        after_inputs.extend(csm.filter(|_| after.cascades || after.scene_lighting));
+        if after.scene_lighting {
+            after_inputs.extend([atlas, ao].into_iter().flatten());
         }
-        if let Some(depth_copy) = feature_depth {
-            after_reads[after_read_count] = depth_copy;
-            after_read_count += 1;
-        }
-        if after.cascades
-            && let Some(shadow_map) = csm
-        {
-            after_reads[after_read_count] = shadow_map;
-            after_read_count += 1;
-        }
-        let mut after_inputs = after_reads[..after_read_count].to_vec();
         after_inputs.extend_from_slice(&shared);
         let after_reads = with_feature_scratch(
             graph,
@@ -844,6 +800,7 @@ pub(super) struct StageNeeds {
     pub active: bool,
     pub scene_color: bool,
     pub opaque_depth: bool,
+    pub scene_lighting: bool,
     pub cascades: bool,
     pub depth_prepass: bool,
 }
@@ -862,6 +819,7 @@ impl StageNeeds {
             needs.active = true;
             needs.scene_color |= feature.needs_scene_color();
             needs.opaque_depth |= feature.needs_opaque_depth();
+            needs.scene_lighting |= feature.needs_scene_lighting();
             needs.cascades |=
                 has_csm && (feature.needs_shadow_cascades() || feature.requires_shadow_cascades());
             needs.depth_prepass |= feature.participates_in_depth_prepass();

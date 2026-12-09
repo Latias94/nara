@@ -3,13 +3,14 @@ use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
 use nara_asset::Handle;
 use nara_ecs::Entity;
 use nara_render_core::{
-    RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId, gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId,
+    gpu::WgpuRenderError,
 };
 
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::{CameraShading3d, Material3d};
+use crate::{CameraShading3d, Material3d, RenderFeature3d};
 
 use super::{
     gpu_driven::CullLimits,
@@ -19,6 +20,7 @@ use super::{
     mesh_pool::MeshPool,
     pipeline::FrameMaterial,
     scene::{Camera, Scene},
+    schedule::StageNeeds,
     shadows::{Cascades, casts_shadow},
 };
 
@@ -111,6 +113,7 @@ impl ViewDraws {
                     local_shadows: OnceCell::new(),
                     shadow_casters: false,
                     feature_casters: false,
+                    feature_lighting: false,
                     feature_caster_bounds: Vec::new(),
                     has_decal_exclusions: false,
                 });
@@ -122,6 +125,7 @@ impl ViewDraws {
             batches.layers = layers;
             batches.cascades.take();
             batches.feature_casters = false;
+            batches.feature_lighting = false;
             batches.feature_caster_bounds.clear();
             batches.local_shadows.take();
             (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
@@ -168,21 +172,28 @@ impl ViewDraws {
         Ok(())
     }
 
-    pub(super) fn capture_feature_casters<'a>(
+    pub(super) fn capture_features(
         &mut self,
-        views: &[nara_render_core::ExtractedView],
-        features: impl Iterator<Item = &'a Box<dyn crate::RenderFeature3d>> + Clone,
-    ) {
+        scene: &Scene,
+        views: &[ExtractedView],
+        stages: [&[Box<dyn RenderFeature3d>]; 3],
+        (resolution, publish_csm): (u32, bool),
+    ) -> bool {
+        let mut active = false;
+        self.shared_atlas.take();
         for view in views {
             let Some(&slot) = self.views.get(&view.id) else {
                 continue;
             };
             let batches = &mut self.batches[slot];
             batches.cascades.take();
+            batches.local_shadows.take();
             batches.feature_casters = false;
+            batches.feature_lighting = false;
             batches.feature_caster_bounds.clear();
-            for feature in features
-                .clone()
+            for feature in stages
+                .into_iter()
+                .flatten()
                 .filter(|f| f.casts_shadows() && f.is_active_for_view(view))
             {
                 batches.feature_casters = true;
@@ -190,7 +201,16 @@ impl ViewDraws {
                     batches.feature_caster_bounds.push(bounds)
                 });
             }
+            let csm_consumer = publish_csm || super::feature_csm_requested(stages, view);
+            let has_csm = batches
+                .cascades_for(scene, resolution, csm_consumer)
+                .is_some();
+            let [opaque, before, after] =
+                stages.map(|features| StageNeeds::new(features, view, has_csm));
+            batches.feature_lighting = before.scene_lighting || after.scene_lighting;
+            active |= opaque.active || before.active || after.active;
         }
+        active
     }
 
     /// Regroups the captured visible draws. Their layers and graph inputs come from planning.
@@ -341,6 +361,7 @@ pub(super) struct ViewBatches {
     local_shadows: OnceCell<Option<LocalShadows>>,
     shadow_casters: bool,
     pub(super) feature_casters: bool,
+    pub(super) feature_lighting: bool,
     feature_caster_bounds: Vec<nara_core::Aabb3d>,
 }
 
@@ -391,7 +412,7 @@ impl ViewBatches {
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.shading == CameraShading3d::Lit && self.has_visible_pbr
+        self.feature_lighting || (self.shading == CameraShading3d::Lit && self.has_visible_pbr)
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {

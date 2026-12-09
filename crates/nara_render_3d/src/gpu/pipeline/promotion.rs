@@ -66,21 +66,22 @@ impl<T> ValidationState<T> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn complete_native(&mut self, frame: u64, waker: Option<&Waker>) -> Option<T>
-    where
-        T: Clone,
-    {
-        if let Self::Compiling { job, last_poll } = self
-            && *last_poll != frame
-        {
-            *last_poll = frame;
-            if let Poll::Ready(result) = job.poll(waker) {
-                let published = result.as_ref().ok().cloned();
-                *self = Self::Ready(result);
-                return published;
-            }
+    pub(super) fn poll_frame(self, frame: u64, waker: Option<&Waker>) -> Self {
+        match self {
+            compiling @ Self::Compiling { last_poll, .. } if last_poll == frame => compiling,
+            Self::Compiling { job, .. } => match job.poll(waker) {
+                Poll::Ready(result) => Self::Ready(result),
+                Poll::Pending => Self::Compiling {
+                    job,
+                    last_poll: frame,
+                },
+            },
+            validation => validation.poll(waker),
         }
-        None
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        !matches!(self, Self::Ready(_))
     }
 
     pub(super) fn result(&self) -> Poll<Result<T, WgpuRenderError>>

@@ -1,4 +1,9 @@
 use super::*;
+use crate::{ModelImportReport, import_with_report};
+use nara_asset::model::{
+    GlbExportMaterial, GlbExportTexture, Indices, MeshAttributes, MeshTopology, SubMeshRange,
+    export_mesh_to_glb,
+};
 
 const MATERIALS: [&str; 7] = [
     r#"{"name":"Default","alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"emissiveTexture":{"index":1},"emissiveFactor":[1,1,1]}"#,
@@ -236,5 +241,151 @@ fn gltf_mask_override_slots_use_canonical_quantized_keys() {
     ] {
         let meta = override_meta(slot);
         assert!(BaoziImportSettings::read(&ImportContext::new(&meta, "pc")).is_err());
+    }
+}
+
+fn import_mask_primitives(ctx: &ImportContext<'_>, alphas: &[[f32; 3]]) -> ModelImportReport {
+    let mesh = MeshAsset::from_streams(
+        [Vec3::ZERO, Vec3::X, Vec3::Y].repeat(alphas.len()),
+        Indices::U16((0..(3 * alphas.len()) as u16).collect()),
+        MeshAttributes {
+            normals: Some(vec![Vec3::Z; 3 * alphas.len()]),
+            tex_coords_0: Some([Vec2::ZERO, Vec2::X, Vec2::Y].repeat(alphas.len())),
+            colors: Some(
+                alphas
+                    .iter()
+                    .flatten()
+                    .map(|&alpha| Vec4::new(1.0, 1.0, 1.0, alpha))
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+        MeshTopology::TriangleList,
+        (0..alphas.len())
+            .map(|index| SubMeshRange {
+                first_index: index as u32 * 3,
+                index_count: 3,
+            })
+            .collect(),
+    )
+    .unwrap();
+    let bytes = export_mesh_to_glb(
+        &mesh,
+        &GlbExportMaterial {
+            name: "Leaves",
+            base_color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+            alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.25 },
+            base_color_texture: Some(GlbExportTexture::Rgba8 {
+                width: 2,
+                height: 2,
+                pixels: &[
+                    0, 255, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 0, 255,
+                ],
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    import_with_report(&bytes, ctx).unwrap()
+}
+
+#[test]
+fn indexed_primitives_share_material_variants_by_quantized_effective_vertex_alpha() {
+    let meta = meta();
+    let path = AssetSourcePath::new("leaves.glb").unwrap();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let report = import_mask_primitives(
+        &ctx,
+        &[[1.0; 3], [2.0 / 3.0; 3], [0.6667; 3], [0.5, 1.0, 1.0]],
+    );
+    let model = ModelAsset::from_cooked(&report.bundle.primary().bytes).unwrap();
+    let refs: Vec<_> = model
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.primitives)
+        .map(|primitive| primitive.material.unwrap())
+        .collect();
+    assert_eq!(refs.len(), 4);
+    assert_eq!(
+        refs[0],
+        ctx.named_subproduct("material:name:Leaves").unwrap()
+    );
+    assert_eq!(report.material_slots["material:name:Leaves"], refs[0]);
+    assert_eq!(refs[1], refs[2]);
+    assert_ne!(refs[0], refs[1]);
+    assert_eq!(refs[0], refs[3]);
+    assert_eq!(report.texture_slots.len(), 2);
+    for (reference, slot) in refs.into_iter().zip([
+        "image:srgb-mask-128:gltf:0",
+        "image:srgb-mask-192:gltf:0",
+        "image:srgb-mask-192:gltf:0",
+        "image:srgb-mask-128:gltf:0",
+    ]) {
+        let product = report.bundle.get(reference).unwrap();
+        let image = report.texture_slots[slot];
+        assert_eq!(product.dependencies, [image]);
+        let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
+        assert_eq!(
+            material.descriptor().base_color_texture.unwrap().image,
+            image
+        );
+        assert_eq!(material.descriptor().base_color.a, 0.5);
+        assert_eq!(
+            material.descriptor().alpha_mode,
+            MaterialAlphaMode::Mask { cutoff: 0.25 }
+        );
+    }
+}
+
+#[test]
+fn varying_vertex_alpha_keeps_mask_override_precedence_and_legacy_fallback() {
+    const LEGACY: &str = "image:srgb:gltf:0";
+    const PROFILE: &str = "image:srgb-mask-128:gltf:0";
+    const LEGACY_TARGET: &str = "0193a100-1111-7000-8000-000000000022";
+    const PROFILE_TARGET: &str = "0193a100-1111-7000-8000-000000000023";
+    let path = AssetSourcePath::new("leaves.glb").unwrap();
+    for explicit in [false, true] {
+        let profile_override = if explicit {
+            format!(r#""{PROFILE}":(source:"{PROFILE_TARGET}",product:(kind:"primary")),"#)
+        } else {
+            String::new()
+        };
+        let meta = AssetMeta::from_ron(format!(
+            r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000001",importer:"nara.baozi",settings:(texture_overrides:{{
+                "{LEGACY}":(source:"{LEGACY_TARGET}",product:(kind:"primary")),{profile_override}
+            }}))"#,
+        )).unwrap();
+        let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+        let report = import_mask_primitives(&ctx, &[[0.5, 1.0, 1.0]]);
+        let target = if explicit {
+            PROFILE_TARGET
+        } else {
+            LEGACY_TARGET
+        };
+        let target = AssetProductRef::primary(target.parse().unwrap());
+        assert_eq!(
+            report.texture_slots,
+            BTreeMap::from([(PROFILE.to_owned(), target)])
+        );
+        let material = report
+            .bundle
+            .get(report.material_slots["material:name:Leaves"])
+            .unwrap();
+        assert_eq!(material.dependencies, [target]);
+        assert!(
+            report
+                .bundle
+                .subproducts()
+                .iter()
+                .all(|product| product.kind != NpakEntryKind::Image)
+        );
+        assert_eq!(
+            report
+                .warnings
+                .contains(&ModelImportWarning::UnusedTextureOverride {
+                    slot: LEGACY.into()
+                }),
+            explicit
+        );
     }
 }

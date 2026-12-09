@@ -66,6 +66,7 @@ impl DeviceData {
                 context,
                 scratch: None,
                 shared: view.shared,
+                scene_lighting_layout: None,
             };
             for feature in features
                 .iter_mut()
@@ -239,7 +240,10 @@ impl DeviceData {
             lean: None,
             unlit: None,
         };
-        if (!wireframe && record.batches.has_pbr)
+        let mesh_lighting = !wireframe && record.batches.has_pbr;
+        let feature_lighting = record.batches.feature_lighting;
+        if mesh_lighting
+            || feature_lighting
             || matches!(record.background, Some(Background::Skybox { .. }))
         {
             let probes = self
@@ -248,7 +252,7 @@ impl DeviceData {
             let ibl = self
                 .ibl
                 .bindings(context, record.background.and_then(Background::ibl_source))?;
-            if !wireframe && record.batches.has_pbr {
+            if mesh_lighting {
                 let cloud_shadow = feature_base
                     .shared
                     .iter()
@@ -268,6 +272,8 @@ impl DeviceData {
                     &ibl,
                     (&probes, Some(cloud_shadow)),
                 )?);
+            }
+            if mesh_lighting || feature_lighting {
                 bindings.lean =
                     Some(self.mesh_view(context, record, graph, &ibl, (&probes, None))?);
             }
@@ -353,7 +359,8 @@ impl DeviceData {
             },
             feature_view.map(|view| (features, view, graph)),
         )?;
-        self.color_bindings = (post_snapshot || record.transparent).then_some(bindings);
+        self.color_bindings =
+            (post_snapshot || record.transparent || feature_lighting).then_some(bindings);
         Ok(())
     }
 
@@ -433,7 +440,8 @@ impl DeviceData {
             ColorLayer::SceneColorOpaque(graph.read(1)?.target.view),
             None,
         )?;
-        self.color_bindings = record.transparent.then_some(bindings);
+        self.color_bindings =
+            (record.transparent || record.batches.feature_lighting).then_some(bindings);
         Ok(())
     }
 
@@ -469,7 +477,9 @@ impl DeviceData {
             &bindings,
             ColorLayer::Transparent(vfx, scene_color),
             None,
-        )
+        )?;
+        self.color_bindings = record.batches.feature_lighting.then_some(bindings);
+        Ok(())
     }
 
     fn record_color(
@@ -502,7 +512,7 @@ impl DeviceData {
         };
         self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
         if let Some((features, view, graph)) = &mut features {
-            prepare_features(context, view, features, *graph)?;
+            prepare_features(context, view, features, *graph, None)?;
         }
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
@@ -579,18 +589,17 @@ impl DeviceData {
     }
 }
 
-pub(super) struct FeatureStageRecord {
+pub(super) struct FeatureStageRecord<'a> {
     pub(super) label: &'static str,
     pub(super) resolves: bool,
-    pub(super) needs_scene_color: bool,
-    pub(super) needs_opaque_depth: bool,
-    pub(super) needs_shadow_cascades: bool,
+    pub(super) needs: schedule::StageNeeds,
+    pub(super) scene_lighting: Option<(&'a wgpu::BindGroupLayout, &'a wgpu::BindGroup)>,
 }
 
 pub(super) fn record_feature_stage(
     context: &mut RenderPassContext<'_>,
     graph: GraphPass<'_>,
-    stage: FeatureStageRecord,
+    stage: FeatureStageRecord<'_>,
     feature_base: FeatureViewBase<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
 ) -> Result<(), WgpuRenderError> {
@@ -605,9 +614,9 @@ pub(super) fn record_feature_stage(
         index += 1;
         Ok((Some(view), residency))
     };
-    let (opaque_scene_color, color_residency) = read(stage.needs_scene_color)?;
-    let (opaque_depth, depth_residency) = read(stage.needs_opaque_depth)?;
-    let (shadow_map, shadow_residency) = read(stage.needs_shadow_cascades)?;
+    let (opaque_scene_color, color_residency) = read(stage.needs.scene_color)?;
+    let (opaque_depth, depth_residency) = read(stage.needs.opaque_depth)?;
+    let (shadow_map, shadow_residency) = read(stage.needs.cascades)?;
     let mut view = feature_base.build(
         attachments.color.format,
         opaque_scene_color,
@@ -617,7 +626,14 @@ pub(super) fn record_feature_stage(
     view.opaque_scene_color_residency = color_residency;
     view.opaque_depth_residency = depth_residency;
     view.shadow_cascades_residency = shadow_residency;
-    prepare_features(context, &view, features, graph)?;
+    view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
+    prepare_features(
+        context,
+        &view,
+        features,
+        graph,
+        stage.scene_lighting.map(|(layout, _)| layout),
+    )?;
     let mut pass = attachments.begin(context.encoder, stage.label);
     record_features(&mut pass, &view, features)
 }
@@ -627,6 +643,7 @@ fn prepare_features(
     view: &RenderFeature3dView<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
     graph: GraphPass<'_>,
+    scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
 ) -> Result<(), WgpuRenderError> {
     let scratch_count = features
         .iter()
@@ -663,6 +680,7 @@ fn prepare_features(
                 context,
                 scratch,
                 shared: view.shared,
+                scene_lighting_layout,
             },
         )?;
     }
@@ -695,7 +713,7 @@ enum ColorLayer<'a> {
 
 pub(super) struct ColorBindings {
     mesh: Option<wgpu::BindGroup>,
-    lean: Option<wgpu::BindGroup>,
+    pub(super) lean: Option<wgpu::BindGroup>,
     unlit: Option<wgpu::BindGroup>,
 }
 

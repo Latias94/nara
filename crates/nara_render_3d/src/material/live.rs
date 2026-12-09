@@ -121,6 +121,8 @@ pub(crate) struct LiveMaterialSnapshots {
 struct ObservedShader {
     seen: bool,
     failed: bool,
+    #[cfg(not(target_family = "wasm"))]
+    reloaded: bool,
     resident: Option<(AssetSlotRevision, Arc<CompiledMaterial3d>)>,
 }
 
@@ -149,6 +151,14 @@ impl LiveMaterialSnapshots {
             let resident = world.get_resource::<ShaderAssets>().and_then(|assets| {
                 let shader = assets.get(live.handle)?;
                 let revision = assets.slot_revision(live.handle);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    asset.reloaded = revision.was_modified()
+                        || asset
+                            .resident
+                            .as_ref()
+                            .is_some_and(|(previous, _)| asset.reloaded || previous != &revision);
+                }
                 let shader = if revision == live.revision {
                     Arc::clone(&material.shader)
                 } else if let Some((previous, shader)) = &asset.resident
@@ -163,6 +173,10 @@ impl LiveMaterialSnapshots {
             asset.resident = resident;
         }
         let (revision, shader) = asset.resident.as_ref()?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            asset.reloaded |= *revision != live.revision;
+        }
         if *revision == live.revision {
             return Some(material);
         }
@@ -192,6 +206,14 @@ impl LiveMaterialSnapshots {
             .shader_asset()
             .and_then(|handle| self.assets.get(&handle))
             .is_some_and(|asset| asset.failed)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn shader_reloaded(&self, material: &Material3d) -> bool {
+        material
+            .shader_asset()
+            .and_then(|handle| self.assets.get(&handle))
+            .is_some_and(|asset| asset.reloaded)
     }
 
     pub(crate) fn finish(&mut self) {

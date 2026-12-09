@@ -1,3 +1,11 @@
+#[cfg(all(
+    feature = "tasks",
+    feature = "authoring",
+    feature = "hot-reload",
+    any(unix, windows),
+    not(target_arch = "wasm32")
+))]
+use std::sync::atomic::AtomicBool;
 use std::{
     any::{TypeId, type_name},
     collections::{BTreeMap, HashMap},
@@ -44,12 +52,19 @@ pub use loader::{prepare_asset, prepare_asset_product};
 ))]
 pub(crate) use pending::invalidate_pending_project_imports;
 use pending::{already_settled, load_sync};
-#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-use project_reload::{ProjectImportObservations, record_project_import_observations};
+#[cfg(all(
+    test,
+    feature = "authoring",
+    feature = "hot-reload",
+    any(unix, windows)
+))]
+use project_reload::refresh_project_import;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project_reload::{
-    prune_project_imports, refresh_project_import, resident_project_import_sources,
+    PreparedProjectReload, ProjectReload, prune_project_imports, resident_project_import_sources,
 };
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use project_reload::{ProjectImportObservations, record_project_import_observations};
 
 const MAX_DEPENDENCY_DECODE_DEPTH: usize = 64;
 
@@ -138,6 +153,14 @@ pub struct AssetLoadContext<'a> {
     project_imports: BTreeMap<AssetId, Arc<ProjectImport>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     raw_products: BTreeMap<AssetProductRef, blake3::Hash>,
+    #[cfg(all(
+        feature = "tasks",
+        feature = "authoring",
+        feature = "hot-reload",
+        any(unix, windows),
+        not(target_arch = "wasm32")
+    ))]
+    used_project_catalogue: &'a AtomicBool,
 }
 
 /// Decodes one type of runtime asset on the asset server's worker or synchronous path.
@@ -591,14 +614,47 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 fn update_loads(world: &mut World) {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::publish_ready(world);
+    #[cfg(all(
+        feature = "tasks",
+        feature = "authoring",
+        feature = "hot-reload",
+        any(unix, windows),
+        not(target_arch = "wasm32")
+    ))]
+    let catalogue_pending = crate::watch::project_import_catalogue_pending(world);
     let (source, requests) = {
         let mut server = world.resource_mut::<AssetServer>();
-        (
-            server.runtime.source.clone(),
-            std::mem::take(&mut server.runtime.requests),
-        )
+        let Some(source) = server.runtime.source.clone() else {
+            return;
+        };
+        let requests = &mut server.runtime.requests;
+        #[cfg(all(
+            feature = "tasks",
+            feature = "authoring",
+            feature = "hot-reload",
+            any(unix, windows),
+            not(target_arch = "wasm32")
+        ))]
+        let requests = if catalogue_pending && source.project_import_watch_root().is_some() {
+            // Even a fallback read depends on the project catalogue to establish absence.
+            requests
+                .extract_if(.., |_, request| {
+                    source.has_product_override(request.reference)
+                })
+                .collect()
+        } else {
+            std::mem::take(requests)
+        };
+        #[cfg(not(all(
+            feature = "tasks",
+            feature = "authoring",
+            feature = "hot-reload",
+            any(unix, windows),
+            not(target_arch = "wasm32")
+        )))]
+        let requests = std::mem::take(requests);
+        (source, requests)
     };
-    let Some(source) = source else { return };
     for request in requests.into_values() {
         if !world
             .resource::<AssetStates>()
@@ -630,7 +686,11 @@ fn update_loads(world: &mut World) {
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         pending::spawn(world, request, source.clone(), loader);
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-        let _ = finish(world, request.handle, loader.0.read(request, &source));
+        let _ = finish(
+            world,
+            request.handle,
+            loader.0.read(request, &source).result,
+        );
     }
 }
 

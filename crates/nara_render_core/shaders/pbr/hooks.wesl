@@ -22,9 +22,9 @@ struct VertexDisplaceInput {
     wind_uv: vec2f,
 };
 
-struct VertexDisplaceOutput {
+struct VertexDisplacement {
     // World-axis offset in meters, added to the rebased vertex before projection.
-    displacement: vec3f,
+    world_offset: vec3f,
     world_normal: vec3f,
     world_tangent: vec4f,
 };
@@ -71,8 +71,8 @@ struct LightingCustomInput {
     screen_uv: vec2f,
 };
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(vec3f(0.0), input.world_normal, input.world_tangent);
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

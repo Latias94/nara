@@ -14,7 +14,7 @@ fn covered(bytes: &[u8], cutoff: f32) -> u64 {
 }
 
 #[test]
-fn sparse_cutouts_preserve_base_coverage_and_straight_rgb_across_mips() {
+fn sparse_cutouts_preserve_base_coverage_across_mips() {
     let pixels: Vec<_> = (0..64_usize)
         .flat_map(|index| {
             let (x, y) = (index % 8, index / 8);
@@ -48,19 +48,46 @@ fn sparse_cutouts_preserve_base_coverage_and_straight_rgb_across_mips() {
         };
         assert_eq!(coverage(&color), [16, 0, 0, 0]);
         assert_eq!(coverage(&masked), [16, 4, 1, 0]);
-        for (original, corrected) in color.mips().zip(masked.mips()) {
-            assert_eq!(original.extent, corrected.extent);
-            for (a, b) in original
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(corrected.bytes.as_chunks::<4>().0)
-            {
-                assert_eq!(a[..3], b[..3]);
-            }
-        }
     }
+}
+
+#[test]
+fn straight_alpha_coverage_ignores_transparent_magenta_at_every_mip() {
+    let green = [0, 255, 0, 255];
+    let magenta = [255, 0, 255, 0];
+    let pixels = [
+        green, green, green, magenta, green, magenta, magenta, magenta,
+    ];
+    for color_space in [ImageColorSpace::Linear, ImageColorSpace::Srgb] {
+        let base = ImageAsset::new(
+            ImageExtent::new(4, 2),
+            ImageFormat::Rgba8,
+            color_space,
+            pixels.as_flattened().to_vec(),
+        )
+        .unwrap();
+        let image = base
+            .generate_mips(ImageMipFilter::AlphaCoverage { cutoff: 0.75 })
+            .unwrap();
+        let mut mips = image.mips();
+        assert_eq!(mips.next().unwrap().bytes, pixels.as_flattened());
+        assert_eq!(mips.next().unwrap().bytes, [0, 255, 0, 192, 0, 255, 0, 64]);
+        assert_eq!(mips.next().unwrap().bytes, [0, 255, 0, 128]);
+    }
+}
+
+#[test]
+fn straight_alpha_coverage_weights_translucent_colors_in_linear_light() {
+    let image = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255, 0, 0, 255, 0, 255, 0, 85],
+    )
+    .unwrap()
+    .generate_alpha_coverage_mips(0.5)
+    .unwrap();
+    assert_eq!(image.mips().last().unwrap().bytes, [225, 137, 0, 170]);
 }
 
 #[test]

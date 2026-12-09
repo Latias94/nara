@@ -1,7 +1,7 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError,
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     task::{Poll, Waker},
@@ -13,22 +13,23 @@ type Work = Box<dyn FnOnce() + Send>;
 
 // Serialize native driver compilation and bound the number of queued candidates. Only the
 // worker waits for jobs. A discarded receiver lets the worker skip any queued work for it.
-fn queue() -> Result<&'static SyncSender<Work>, WgpuRenderError> {
-    static QUEUE: OnceLock<Result<SyncSender<Work>, std::io::Error>> = OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
-            let (send, receive) = sync_channel::<Work>(32);
-            std::thread::Builder::new()
-                .name("nara-pipeline-compiler".into())
-                .spawn(move || {
-                    for work in receive {
-                        work();
-                    }
-                })?;
-            Ok(send)
+fn queue() -> Result<SyncSender<Work>, WgpuRenderError> {
+    static QUEUE: Mutex<Option<SyncSender<Work>>> = Mutex::new(None);
+    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(sender) = queue.as_ref() {
+        return Ok(sender.clone());
+    }
+    let (sender, receiver) = sync_channel::<Work>(32);
+    std::thread::Builder::new()
+        .name("nara-pipeline-compiler".into())
+        .spawn(move || {
+            for work in receiver {
+                work();
+            }
         })
-        .as_ref()
-        .map_err(|error| WgpuRenderError::Device(format!("start shader compiler: {error}")))
+        .map_err(|error| WgpuRenderError::Device(format!("start shader compiler: {error}")))?;
+    *queue = Some(sender.clone());
+    Ok(sender)
 }
 
 struct JobState<T> {

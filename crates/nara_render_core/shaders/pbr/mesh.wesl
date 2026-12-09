@@ -176,7 +176,8 @@ fn shade_lit(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput
             } else if light.shadow_base != 0u {
                 visibility = local_shadow(light, input.relative, geometric, l.xyz, rotation, g);
             }
-            @if(PBR_FULL) if light.kind == DIRECTIONAL {
+            @if(PBR_FULL) if light.kind == DIRECTIONAL
+                && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {
                 visibility *= cloud_visibility;
             }
         }

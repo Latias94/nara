@@ -344,6 +344,19 @@ impl Material3d {
         self.resources.digest()
     }
 
+    pub(crate) fn with_resources_from(&self, source: &Self) -> Self {
+        if Arc::ptr_eq(&self.shader, &source.shader) {
+            return source.clone();
+        }
+        Self {
+            shader: Arc::clone(&self.shader),
+            live_shader: self.live_shader.clone(),
+            uniform: source.uniform.clone(),
+            resources: Arc::clone(&source.resources),
+            material_gen: next_material_gen(),
+        }
+    }
+
     fn uniform(&self) -> Result<&MaterialUniform, Material3dShaderError> {
         self.uniform
             .as_deref()

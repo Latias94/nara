@@ -500,26 +500,48 @@ fn upload_image_layer(
     let (block_width, block_height) = format.block_dimensions();
     for (level, mip) in image.mips().enumerate() {
         let size = copy_extent(mip.extent, format);
-        let _staging = reserve_upload(source, mip.bytes.len())?;
-        context.queue().write_texture(
-            wgpu::TexelCopyTextureInfo {
-                mip_level: level as u32,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: layer,
+        let pitch = size.width / block_width * block_bytes;
+        let rows = size.height / block_height;
+        let mut row = 0;
+        let mut stripe_rows = rows;
+        while row < rows {
+            let count = stripe_rows.min(rows - row);
+            let start = row as usize * pitch as usize;
+            let bytes = &mip.bytes[start..start + count as usize * pitch as usize];
+            let _staging = match reserve_upload(source, bytes.len()) {
+                Err(WgpuRenderError::Capacity(_))
+                    if image.format() == ImageFormat::Rgba8 && count > 1 =>
+                {
+                    // Each queue write copies its source bytes before returning.
+                    stripe_rows = count / 2;
+                    continue;
+                }
+                result => result?,
+            };
+            context.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: row * block_height,
+                        z: layer,
+                    },
+                    ..texture.as_image_copy()
                 },
-                ..texture.as_image_copy()
-            },
-            mip.bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size.width / block_width * block_bytes),
-                rows_per_image: Some(size.height / block_height),
-            },
-            size,
-        );
-        work.issued_texture_write_calls += 1;
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(count),
+                },
+                wgpu::Extent3d {
+                    height: count * block_height,
+                    ..size
+                },
+            );
+            work.issued_texture_write_calls += 1;
+            row += count;
+        }
     }
     Ok(())
 }

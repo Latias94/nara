@@ -74,6 +74,12 @@ impl<T> Hash for Handle<T> {
 pub struct AssetSlotRevision(RevisionIdentity);
 
 impl AssetSlotRevision {
+    /// Whether the value has been replaced or mutably accessed in this slot generation.
+    #[must_use]
+    pub fn was_modified(&self) -> bool {
+        self.0.was_modified()
+    }
+
     /// Checks whether both revisions came from the same resident slot generation.
     /// Replacing a value in place keeps its generation until the `u64` revision counter wraps.
     /// Removing and re-inserting the value starts a new generation even if no caller read the
@@ -268,14 +274,17 @@ mod tests {
         let other = Handle::new(AssetHandleId::from_raw(2));
         let missing = assets.slot_revision(handle);
         assert!(!missing.same_generation(&assets.slot_revision(handle)));
+        assert!(!missing.was_modified());
 
         assets.insert(handle, 10);
         let first = assets.slot_revision(handle);
+        assert!(!first.was_modified());
         assets.insert(handle, 20);
         let replacement = assets.slot_revision(handle);
         assert_ne!(first, replacement);
         assert!(first.same_generation(&replacement));
         assert!(replacement.same_generation(&first));
+        assert!(replacement.was_modified());
 
         assets.insert(other, 20);
         assert!(!first.same_generation(&assets.slot_revision(other)));
@@ -288,5 +297,6 @@ mod tests {
         assert!(!missing.same_generation(&assets.slot_revision(handle)));
         assets.insert(handle, 30);
         assert!(!first.same_generation(&assets.slot_revision(handle)));
+        assert!(!assets.slot_revision(handle).was_modified());
     }
 }

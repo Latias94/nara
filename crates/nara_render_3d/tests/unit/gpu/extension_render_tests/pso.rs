@@ -669,8 +669,8 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     };
     let bad = Material3d::from_wgsl(
         "@group(3) @binding(4) var extra_image: texture_2d<f32>;\n\
-         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {\n\
-             return VertexDisplaceOutput(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
+         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {\n\
+             return VertexDisplacement(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
          }\n\
          fn lighting_custom(input: LightingCustomInput) -> vec3f { return textureLoad(extra_image, vec2i(0), 0).xyz; }",
     ).unwrap();
@@ -874,6 +874,179 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
             render(&mut renderer, &world, frame, expected),
             initial_count + 1
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn new_live_material_entities_wait_for_reloaded_pass_variants() {
+    use std::time::{Duration, Instant};
+
+    let gpu = request_gpu();
+    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let handle = allocate_anonymous_handle().unwrap();
+    let shader = |color| {
+        Material3dShaderAsset::from_compiled(
+            compile_material_3d(
+                &format!(
+                    "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return {color}; }}"
+                ),
+                None,
+                Material3dOptions {
+                    tier: MaterialLayoutTier::UnlitCustom,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    };
+    let mut assets = Assets::default();
+    for color in ["vec3f(1.0, 0.0, 0.0)", "vec3f(0.0, 0.0, 1.0)"] {
+        assets.insert(handle, shader(color));
+    }
+    let after = Material3d::from_live_asset(handle, &assets).unwrap();
+    world.insert_resource(assets);
+    for (translation, scale) in [(-0.5, 1.0), (0.5, -1.0)] {
+        let entity = spawn_quad(
+            &mut world,
+            Vec2::splat(0.3),
+            Vec3::new(translation, 0.0, -3.0),
+            unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        );
+        world.entity_mut(entity).insert(after.clone());
+        world.get_mut::<Transform3d>(entity).unwrap().scale.x = scale;
+    }
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let draw = |renderer: &mut Renderer| {
+        let (output, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+            .unwrap();
+        let pixels = readback.read(&gpu, &output);
+        renderer.check_errors().unwrap();
+        [8, 24].map(|x| raster_pixel(&pixels, image.extent(), x, 16))
+    };
+    let fallback = draw(&mut renderer);
+    for pixel in fallback {
+        assert_srgb(pixel, Vec3::ONE, 2);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pixels = draw(&mut renderer);
+        if pixels.iter().all(|pixel| pixel[2] > 250 && pixel[0] < 3) {
+            for pixel in pixels {
+                assert_srgb(pixel, Vec3::Z, 2);
+            }
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reloaded pass variants did not promote"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work() {
+    use std::time::{Duration, Instant};
+
+    let gpu = request_gpu();
+    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let entity = spawn_quad(
+        &mut world,
+        Vec2::splat(0.6),
+        Vec3::NEG_Z * 3.0,
+        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+    );
+    let handle = allocate_anonymous_handle().unwrap();
+    let options = Material3dOptions {
+        tier: MaterialLayoutTier::UnlitCustom,
+        ..Default::default()
+    };
+    let shader = |channels| {
+        Material3dShaderAsset::from_compiled(
+            compile_material_3d(
+                &format!(
+                    "struct MaterialParameters {{ color: vec4f }};
+                     @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+                     fn lighting_custom(input: LightingCustomInput) -> vec3f {{
+                         return material_parameters.color.{channels};
+                     }}"
+                ),
+                None,
+                options,
+            )
+            .unwrap(),
+        )
+    };
+    let mut assets = Assets::default();
+    assets.insert(handle, shader("xyz"));
+    let mut material = Material3d::from_live_asset(handle, &assets).unwrap();
+    material
+        .set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 1.0]))
+        .unwrap();
+    world.insert_resource(assets);
+    world.entity_mut(entity).insert(material);
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let draw = |renderer: &mut Renderer, world: &World| {
+        let (output, report) = renderer
+            .render_to_image(world, &RenderInput::capture(world, packet.clone()))
+            .unwrap();
+        let pixels = readback.read(&gpu, &output);
+        renderer.check_errors().unwrap();
+        let pipelines = &renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .unwrap()
+            .gpu
+            .as_ref()
+            .unwrap()
+            .pipelines;
+        let resources = std::ptr::from_ref(pipelines.selected_resources(entity).unwrap());
+        (
+            raster_pixel(&pixels, image.extent(), 16, 16),
+            resources,
+            report.work,
+        )
+    };
+
+    let (red, original, _) = draw(&mut renderer, &world);
+    assert_srgb(red, Vec3::X, 2);
+    world
+        .resource_mut::<Assets<Material3dShaderAsset>>()
+        .insert(handle, shader("zyx"));
+    let (pending_pixel, pending_resources, pending_work) = draw(&mut renderer, &world);
+    assert_eq!(pending_pixel, red);
+    assert_eq!(pending_resources, original);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (pixel, resources, work) = draw(&mut renderer, &world);
+        if pixel != red {
+            assert_srgb(pixel, Vec3::Z, 2);
+            assert_eq!(resources, original);
+            assert_eq!(work.created_buffer_calls, pending_work.created_buffer_calls);
+            assert_eq!(
+                work.issued_buffer_write_calls,
+                pending_work.issued_buffer_write_calls
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shader math replacement did not promote"
+        );
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

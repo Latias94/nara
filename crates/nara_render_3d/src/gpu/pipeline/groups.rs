@@ -24,7 +24,10 @@ use super::{
     promotion::{Promotion, ValidationState, resource_readiness},
 };
 use crate::gpu::{
-    batch::ViewBatches, custom_bindings::PreparedResources, material::ImageBindings, scene::Scene,
+    batch::ViewBatches,
+    custom_bindings::{PreparedResourceKey, PreparedResources},
+    material::ImageBindings,
+    scene::Scene,
     shadows,
 };
 
@@ -37,6 +40,8 @@ struct MaterialRequest {
     candidate: HashSet<PassPipeline>,
     scene_color: bool,
     reload_failed: bool,
+    #[cfg(not(target_family = "wasm"))]
+    shader_reloaded: bool,
 }
 
 impl MaterialRequests {
@@ -96,6 +101,8 @@ impl MaterialRequests {
                     candidate: HashSet::new(),
                     scene_color: draw.route.scene_color,
                     reload_failed: scene.instances.live_materials.reload_failed(custom),
+                    #[cfg(not(target_family = "wasm"))]
+                    shader_reloaded: scene.instances.live_materials.shader_reloaded(custom),
                 });
             let mesh = MeshPipeline::for_draw(draw, material.alpha);
             let occluded =
@@ -129,7 +136,7 @@ pub(super) struct ValidatedMaterial {
 #[derive(Default)]
 pub(super) struct MaterialState {
     promotion: Promotion<ValidatedMaterial>,
-    resource_error: Option<(u64, WgpuRenderError)>,
+    resource_error: Option<((u64, bool), WgpuRenderError)>,
 }
 
 /// The owning `Pipelines` belongs to exactly one `GpuEpoch`.
@@ -159,6 +166,8 @@ impl Hash for PassSet {
 
 pub(super) struct TrackedGroup {
     validation: ValidationState<Arc<PipelineGroup>>,
+    #[cfg(not(target_family = "wasm"))]
+    native_replacement: bool,
     used: u64,
     prewarm: bool,
     draw_requested: bool,
@@ -197,7 +206,8 @@ pub(in crate::gpu) struct DrawPipeline {
     pub tier: MaterialLayoutTier,
 }
 
-type ResourceResults = HashMap<u64, Result<Arc<PreparedResources>, WgpuRenderError>>;
+type ResourceResults =
+    HashMap<Arc<PreparedResourceKey>, Result<Arc<PreparedResources>, WgpuRenderError>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum GroupShader<'a> {
@@ -258,10 +268,12 @@ impl Pipelines {
         for (entity, request) in requests.0 {
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             let mut prepared = |material: &Material3d| {
+                let key = Arc::new(PreparedResourceKey::new(material));
                 resources
-                    .entry(material.material_gen())
+                    .entry(Arc::clone(&key))
                     .or_insert_with(|| {
-                        PreparedResources::prepare(context, images, material, frame).map(Arc::new)
+                        PreparedResources::prepare(context, images, material, key, frame)
+                            .map(Arc::new)
                     })
                     .clone()
             };
@@ -316,18 +328,29 @@ impl Pipelines {
         prepare: &mut impl FnMut(&Material3d) -> Result<Arc<PreparedResources>, WgpuRenderError>,
         frame: u64,
     ) -> Poll<Result<ValidatedMaterial, WgpuRenderError>> {
-        let material = &request.material;
-        let generation = material.material_gen();
+        let requested = &request.material;
         let active = state.promotion.active.as_ref();
-        if request.reload_failed && active.is_some() {
-            return Poll::Pending;
-        }
+        let last_good = active.filter(|_| request.reload_failed);
+        let generation = (requested.material_gen(), last_good.is_some());
         if let Some((rejected, error)) = &state.resource_error
             && *rejected == generation
         {
             return Poll::Ready(Err(error.clone()));
         }
         state.resource_error = None;
+        let rebound;
+        let material = if let Some(last_good) = last_good {
+            if last_good
+                .resources
+                .matches(last_good.material.resource_layout(), requested)
+            {
+                return Poll::Pending;
+            }
+            rebound = last_good.material.with_resources_from(requested);
+            &rebound
+        } else {
+            requested
+        };
         if let Err(error) = material.validate_live_parameters() {
             let error = WgpuRenderError::Validation(error.to_string());
             state.resource_error = Some((generation, error.clone()));
@@ -335,16 +358,23 @@ impl Pipelines {
         }
         let shader = GroupShader::Custom(material.shader());
         #[cfg(not(target_family = "wasm"))]
-        let shader = if material.shader_asset().is_some()
-            && active.is_some_and(|active| active.material.digest() != material.digest())
+        let shader = if last_good.is_none()
+            && (request.shader_reloaded
+                || material.shader_asset().is_some()
+                    && active.is_some_and(|active| active.material.digest() != material.digest()))
         {
             GroupShader::NativeReplacement(material.shared_shader())
         } else {
             shader
         };
+        let passes = if last_good.is_some() {
+            &request.recorded
+        } else {
+            &request.candidate
+        };
         let pipelines = match self.material_group(
             shader,
-            &request.candidate,
+            passes,
             active.map(|active| &active.pipelines),
             frame,
         ) {
@@ -352,7 +382,11 @@ impl Pipelines {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         };
-        let resources = match active.filter(|active| active.material.material_gen() == generation) {
+        let resources = match active.filter(|active| {
+            active
+                .resources
+                .matches(material.resource_layout(), material)
+        }) {
             Some(active) => Arc::clone(&active.resources),
             None => match resource_readiness(prepare(material)) {
                 Poll::Ready(Ok(resources)) => resources,
@@ -466,19 +500,18 @@ impl Pipelines {
                 remaining.retain(|pass| !key.passes.0.contains(pass));
                 if remaining.len() != unclaimed {
                     group.used = frame;
-                    group.prewarm = true;
+                    group.prewarm |= group.validation.is_pending();
                 }
             }
             before - remaining.len()
         };
         let failed = remove_passes(|group| {
-            group.prewarm && matches!(group.validation, ValidationState::Ready(Err(_)))
+            let prewarm_failure = group.prewarm;
+            #[cfg(not(target_family = "wasm"))]
+            let prewarm_failure = prewarm_failure || group.native_replacement;
+            prewarm_failure && matches!(group.validation, ValidationState::Ready(Err(_)))
         });
-        #[cfg(any(target_family = "wasm", test))]
-        let pending =
-            remove_passes(|group| matches!(group.validation, ValidationState::Pending(..)));
-        #[cfg(not(any(target_family = "wasm", test)))]
-        let pending = 0;
+        let pending = remove_passes(|group| group.validation.is_pending());
         (failed, pending)
     }
 
@@ -499,29 +532,10 @@ impl Pipelines {
             group.draw_requested |= !prewarm;
             group.prewarm |= prewarm && !matches!(group.validation, ValidationState::Ready(Ok(_)));
             #[cfg(not(target_family = "wasm"))]
-            let completed = group
-                .validation
-                .complete_native(frame, self.redraw_waker.as_ref());
-            let result = group.validation.result();
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(compiled) = completed {
+            if group.native_replacement && !group.validation.is_pending() {
                 group.prewarm = false;
-                self.publish_group(&compiled, frame);
             }
-            return result;
-        }
-        #[cfg(any(target_family = "wasm", test))]
-        if !prewarm {
-            for (other, group) in &mut self.groups {
-                if other.material == key.material
-                    && matches!(group.validation, ValidationState::Pending(..))
-                    && !other.passes.0.is_disjoint(&key.passes.0)
-                {
-                    group.used = frame;
-                    group.draw_requested = true;
-                    return Poll::Pending;
-                }
-            }
+            return group.validation.result();
         }
         let mut group = PipelineGroup {
             material: key.material.clone(),
@@ -546,7 +560,35 @@ impl Pipelines {
             return Poll::Ready(Ok(Arc::new(group)));
         }
         #[cfg(not(target_family = "wasm"))]
-        if let GroupShader::NativeReplacement(shader) = shader {
+        let mut native_replacement = false;
+        let mut waiting = false;
+        for (other, group) in &mut self.groups {
+            if other.material != key.material {
+                continue;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                // Additional passes can still need a job after shared passes finish.
+                native_replacement |= group.native_replacement;
+            }
+            if !prewarm
+                && group.validation.is_pending()
+                && missing.iter().any(|pass| other.passes.0.contains(pass))
+            {
+                group.used = frame;
+                group.draw_requested = true;
+                waiting = true;
+            }
+        }
+        if waiting {
+            return Poll::Pending;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(shader) = match shader {
+            GroupShader::NativeReplacement(shader) => Some(Arc::clone(shader)),
+            GroupShader::Custom(shader) if native_replacement => Some(Arc::new(shader.clone())),
+            _ => None,
+        } {
             let job = match self.compile_replacement(group, shader, missing, frame) {
                 Ok(job) => job,
                 Err(WgpuRenderError::TargetsBusy) => {
@@ -562,9 +604,10 @@ impl Pipelines {
                         job,
                         last_poll: frame,
                     },
+                    native_replacement: true,
                     used: frame,
-                    prewarm: false,
-                    draw_requested: true,
+                    prewarm,
+                    draw_requested: !prewarm,
                 },
             );
             return Poll::Pending;
@@ -596,6 +639,8 @@ impl Pipelines {
                 key,
                 TrackedGroup {
                     validation,
+                    #[cfg(not(target_family = "wasm"))]
+                    native_replacement: false,
                     used: frame,
                     prewarm,
                     draw_requested: !prewarm,
@@ -608,29 +653,37 @@ impl Pipelines {
     pub(in crate::gpu) fn poll_groups(&mut self, frame: u64) {
         self.groups
             .retain(|_, group| group.prewarm || frame.saturating_sub(group.used) <= 3);
-        #[cfg(any(target_family = "wasm", test))]
-        {
-            self.pending_groups.clear();
-            self.pending_groups.extend(
-                self.groups
-                    .iter()
-                    .filter(|(_, group)| matches!(group.validation, ValidationState::Pending(..)))
-                    .map(|(key, _)| key.clone()),
-            );
-            while let Some(key) = self.pending_groups.pop() {
-                let Some(mut group) = self.groups.remove(&key) else {
-                    continue;
-                };
-                group.validation = group.validation.poll(self.redraw_waker.as_ref());
-                if let ValidationState::Ready(Ok(ready)) = &group.validation {
-                    self.publish_group(ready, frame);
-                    if !group.draw_requested {
-                        continue;
-                    }
-                    group.prewarm = false;
-                }
-                self.groups.insert(key, group);
+        self.pending_groups.extend(
+            self.groups
+                .iter()
+                .filter(|(_, group)| group.validation.is_pending())
+                .map(|(key, _)| key.clone()),
+        );
+        while let Some(key) = self.pending_groups.pop() {
+            let Some(mut group) = self.groups.remove(&key) else {
+                continue;
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let validation = group
+                .validation
+                .poll_frame(frame, self.redraw_waker.as_ref());
+            #[cfg(target_family = "wasm")]
+            let validation = group.validation.poll(self.redraw_waker.as_ref());
+            group.validation = validation;
+            #[cfg(not(target_family = "wasm"))]
+            if group.native_replacement && !group.validation.is_pending() {
+                group.prewarm = false;
+                // Keep the result available for draw requests and prewarm reports.
+                group.used = frame;
             }
+            if let ValidationState::Ready(Ok(ready)) = &group.validation {
+                self.publish_group(ready, frame);
+                if !group.draw_requested {
+                    continue;
+                }
+                group.prewarm = false;
+            }
+            self.groups.insert(key, group);
         }
     }
 
@@ -669,11 +722,10 @@ impl Pipelines {
     fn compile_replacement(
         &mut self,
         mut group: PipelineGroup,
-        shader: &Arc<CompiledMaterial3d>,
+        shader: Arc<CompiledMaterial3d>,
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<NativePipelineJob<Arc<PipelineGroup>>, WgpuRenderError> {
-        let shader = Arc::clone(shader);
         let compiler = self.pipeline_compiler(group.material.tier);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         let job = NativePipelineJob::start(move || {
@@ -724,3 +776,7 @@ fn create_shader(device: &wgpu::Device, shader: &CompiledMaterial3d) -> wgpu::Sh
         source: wgpu::ShaderSource::Wgsl(shader.source().into()),
     })
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/extension_render_tests/pso/native_groups.rs"]
+mod tests;

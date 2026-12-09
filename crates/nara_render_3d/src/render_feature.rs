@@ -1,5 +1,6 @@
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
+use nara_asset::image::ImageAsset;
 use nara_core::{Aabb3d, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
@@ -17,9 +18,20 @@ pub struct CloudShadowProjection {
     pub origin_xz: Vec2,
     pub inv_extent: f32,
     pub strength: f32,
+    /// World-space direction of light travel used to project the texture.
+    /// `Vec3::ZERO` selects the view's dominant directional light.
+    pub light_direction: Vec3,
 }
 
 impl CloudShadowProjection {
+    pub(crate) fn with_default_direction(mut self, sun_direction: Vec3) -> Self {
+        self.light_direction = self
+            .light_direction
+            .try_normalize()
+            .unwrap_or(sun_direction);
+        self
+    }
+
     pub fn uniform(self) -> [f32; 4] {
         if self.origin_xz.is_finite()
             && self.inv_extent.is_finite()
@@ -160,6 +172,8 @@ pub struct RenderFeature3dView<'a> {
     /// Active directional CSM shadow map and projection data when a feature requests
     /// [`RenderFeature3d::needs_shadow_cascades`] and a shadow-casting directional light exists.
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
+    /// Stock PBR view bindings for a late stage that requests [`RenderFeature3d::needs_scene_lighting`].
+    pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
     /// Global wind field captured for this submission.
@@ -197,6 +211,7 @@ pub struct RenderFeature3dPrepare<'a, 'frame> {
     pub(crate) context: &'a mut RenderPassContext<'frame>,
     pub(crate) scratch: Option<(&'a wgpu::TextureView, Weak<()>)>,
     pub(crate) shared: &'a [SharedTexture<'a>],
+    pub(crate) scene_lighting_layout: Option<&'a wgpu::BindGroupLayout>,
 }
 
 impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
@@ -270,6 +285,19 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
     /// Returns the shared 1×1 white fallback texture view.
     pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.context.white_image()
+    }
+
+    /// Returns a sampled 2D array view of matching image layers through the shared image cache.
+    pub fn sampled_image_array(
+        &mut self,
+        layers: &Arc<[ImageAsset]>,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.context.sampled_image_array(layers)
+    }
+
+    /// Returns the stock group 0 PBR layout matching the active view's scene lighting group.
+    pub fn scene_lighting_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        self.scene_lighting_layout
     }
 
     /// Uploads nonempty, four-byte-aligned data using the renderer's frame ring.
@@ -395,6 +423,11 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Requests a single-sample reverse-Z opaque depth snapshot for `BeforeTransparent` or
     /// `AfterTransparent` features.
     fn needs_opaque_depth(&self) -> bool {
+        false
+    }
+
+    /// Requests the stock PBR view bindings for `BeforeTransparent` or `AfterTransparent`.
+    fn needs_scene_lighting(&self) -> bool {
         false
     }
 

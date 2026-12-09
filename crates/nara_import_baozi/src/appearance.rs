@@ -7,9 +7,9 @@ use baozi::{
     Scene,
     formats::gltf::material_source_index,
     scene::{
-        AlphaMode, BlendMode, ColorInterpretation, Material, MaterialId, MipmapFilter, Sampler,
-        ShadingModel, TexelFilter, TextureAddressMode, TextureBinding, TextureBlendOp,
-        TextureChannelSwizzle as Swizzle, TextureRole,
+        AlphaMode, AttributeDomain, BlendMode, ColorInterpretation, Material, MaterialId, MeshId,
+        MipmapFilter, Primitive, Sampler, ShadingModel, TexelFilter, TextureAddressMode,
+        TextureBinding, TextureBlendOp, TextureChannelSwizzle as Swizzle, TextureRole,
     },
 };
 use nara_asset::{
@@ -32,7 +32,7 @@ use images::ImageProfile;
 
 #[derive(Debug)]
 pub(super) struct EncodedAppearance {
-    pub materials: HashMap<MaterialId, AssetProductRef>,
+    pub materials: HashMap<(MeshId, usize), AssetProductRef>,
     pub material_slots: BTreeMap<String, AssetProductRef>,
     pub texture_slots: BTreeMap<String, AssetProductRef>,
 }
@@ -45,15 +45,28 @@ pub(super) fn encode(
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<EncodedAppearance, ImportError> {
-    let mut materials = HashMap::with_capacity(scene.materials.len());
+    let mut materials = HashMap::new();
     let mut staged = Vec::with_capacity(scene.materials.len());
     let mut images = images::Images::new(scene, format);
-    let used_materials: HashSet<_> = scene
+    let mut used_primitives = HashMap::<MaterialId, Vec<_>>::new();
+    let used_meshes: HashSet<_> = scene
         .mesh_instances
         .iter()
-        .flat_map(|instance| &scene[instance.mesh].primitives)
-        .filter_map(|primitive| primitive.material)
+        .map(|instance| instance.mesh)
         .collect();
+    for (mesh, source) in scene
+        .meshes_iter()
+        .filter(|(mesh, _)| used_meshes.contains(mesh))
+    {
+        for (index, primitive) in source.primitives.iter().enumerate() {
+            if let Some(material) = primitive.material {
+                used_primitives
+                    .entry(material)
+                    .or_default()
+                    .push((mesh, index));
+            }
+        }
+    }
     let mut material_slots = BTreeMap::new();
     let mut replaced = HashSet::new();
     let name_counts = if format == "gltf" {
@@ -97,9 +110,10 @@ pub(super) fn encode(
             (Some(ordinal), Some(name)) if !is_slot_label(name) => {
                 format!("material:gltf:{ordinal}")
             }
-            _ => key,
+            _ => key.clone(),
         };
-        let is_slot = used_materials.contains(&id);
+        let primitives = used_primitives.get(&id).map_or(&[][..], Vec::as_slice);
+        let is_slot = !primitives.is_empty();
         let target = if is_slot {
             settings.material_overrides.get(&slot).copied()
         } else {
@@ -119,7 +133,7 @@ pub(super) fn encode(
         if is_slot {
             material_slots.insert(slot, reference);
         }
-        materials.insert(id, reference);
+        materials.extend(primitives.iter().map(|&primitive| (primitive, reference)));
         if target.is_some() {
             replaced.insert(id);
             continue;
@@ -127,6 +141,7 @@ pub(super) fn encode(
         let mut descriptor = material_descriptor(material, format)
             .map_err(|reason| material_error(material, index, reason))?;
         let mut emission_strength = 1.0;
+        let mut variants = Vec::new();
         for binding in &material.bindings {
             use TextureRole::*;
             let role = binding.role;
@@ -134,7 +149,31 @@ pub(super) fn encode(
                 |reason| material_error(material, index, format!("{role:?} texture: {reason}"));
             let (color_space, uv_set, uv_transform) =
                 texture_options(binding).map_err(texture_error)?;
-            let profile = ImageProfile::for_binding(role, color_space, format, &descriptor);
+            let default_profile =
+                ImageProfile::for_binding(role, color_space, format, &descriptor, 1.0);
+            let mut mask_profiles = BTreeMap::<_, Vec<_>>::new();
+            if matches!(default_profile, ImageProfile::AlphaCoverage { cutoff: 1.. }) {
+                for &(mesh, index) in primitives {
+                    let profile = constant_vertex_alpha(&scene[mesh].primitives[index])
+                        .filter(|&alpha| alpha < 1.0)
+                        .map_or(default_profile, |alpha| {
+                            ImageProfile::for_binding(role, color_space, format, &descriptor, alpha)
+                        });
+                    mask_profiles
+                        .entry(profile)
+                        .or_default()
+                        .push((mesh, index));
+                }
+            }
+            // Keep the material's existing product key for the unmodulated profile when used.
+            // Otherwise the first used profile keeps that key, independent of primitive order.
+            let profile = if mask_profiles.contains_key(&default_profile) {
+                default_profile
+            } else {
+                mask_profiles
+                    .first_key_value()
+                    .map_or(default_profile, |(&profile, _)| profile)
+            };
             let slot = match role {
                 BaseColor | Diffuse => &mut descriptor.base_color_texture,
                 MetallicRoughness => &mut descriptor.metallic_roughness_texture,
@@ -192,26 +231,59 @@ pub(super) fn encode(
                 uv_set,
                 uv_transform,
             });
+            mask_profiles.remove(&profile);
+            if !mask_profiles.is_empty() {
+                let mut by_image = HashMap::from([(image, reference)]);
+                for (profile, primitives) in mask_profiles {
+                    let image = images.request(
+                        scene,
+                        format,
+                        ctx,
+                        texture.image,
+                        profile,
+                        &settings.texture_overrides,
+                    )?;
+                    let variant = match by_image.entry(image) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let variant =
+                                ctx.named_subproduct(&format!("material:variant:{profile}:{key}"))?;
+                            variants.push((variant, image));
+                            *entry.insert(variant)
+                        }
+                    };
+                    materials.extend(primitives.into_iter().map(|primitive| (primitive, variant)));
+                }
+            }
         }
         descriptor.emissive = emissive(material, emission_strength)
             .map_err(|reason| material_error(material, index, reason))?;
-        let asset = Material3dAsset::new(descriptor)
-            .map_err(|error| material_error(material, index, error))?;
-        let mut dependencies: Vec<_> = asset
-            .dependencies()
-            .map(|(reference, _)| reference)
-            .collect();
-        dependencies.sort_unstable();
-        dependencies.dedup();
-        staged.push(ImportedProduct::new(
-            reference,
-            NpakEntryKind::Material3d,
-            asset.encode_cooked().map_err(ImportError::adapter)?,
-            dependencies,
-        ));
+        let encode_product = |reference, descriptor| {
+            let asset = Material3dAsset::new(descriptor)
+                .map_err(|error| material_error(material, index, error))?;
+            let mut dependencies: Vec<_> = asset
+                .dependencies()
+                .map(|(reference, _)| reference)
+                .collect();
+            dependencies.sort_unstable();
+            dependencies.dedup();
+            Ok::<_, ImportError>(ImportedProduct::new(
+                reference,
+                NpakEntryKind::Material3d,
+                asset.encode_cooked().map_err(ImportError::adapter)?,
+                dependencies,
+            ))
+        };
+        for (reference, image) in variants {
+            let mut variant = descriptor.clone();
+            if let Some(texture) = &mut variant.base_color_texture {
+                texture.image = image;
+            }
+            staged.push(encode_product(reference, variant)?);
+        }
+        staged.push(encode_product(reference, descriptor)?);
     }
     validate_uv_sets(scene, &replaced)?;
-    let texture_slots = images.encode(format, &mut staged)?;
     warnings.extend(
         settings
             .material_overrides
@@ -223,15 +295,32 @@ pub(super) fn encode(
         settings
             .texture_overrides
             .keys()
-            .filter(|slot| !texture_slots.contains_key(*slot))
+            .filter(|slot| !images.uses_slot(slot))
             .map(|slot| ModelImportWarning::UnusedTextureOverride { slot: slot.clone() }),
     );
+    let texture_slots = images.encode(format, &mut staged)?;
     products.extend(staged);
     Ok(EncodedAppearance {
         materials,
         material_slots,
         texture_slots,
     })
+}
+
+fn constant_vertex_alpha(primitive: &Primitive) -> Option<f32> {
+    let color = primitive.primary_color()?;
+    // Indexed primitives can share one accessor while drawing different subsets of vertices.
+    let corners = 0..primitive.corner_count();
+    let mut alphas = corners.map(|corner| {
+        let row = match color.domain {
+            AttributeDomain::Vertex => primitive.vertex_index(corner),
+            AttributeDomain::Corner => corner,
+            _ => return None,
+        };
+        color.values.get(row).map(|rgba| rgba[3])
+    });
+    let alpha = alphas.next()??;
+    alphas.all(|value| value == Some(alpha)).then_some(alpha)
 }
 
 fn material_descriptor(

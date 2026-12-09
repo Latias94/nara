@@ -21,10 +21,10 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
     let camera = world.spawn(Camera3d::default()).id();
     let shader = Material3d::from_wgsl_with_options(
         r"
-        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let gust = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
             let offset = vec3f(0.0, gust - 0.5, 0.0);
-            return VertexDisplaceOutput(offset, input.world_normal, input.world_tangent);
+            return VertexDisplacement(offset, input.world_normal, input.world_tangent);
         }
         ",
         Material3dOptions {

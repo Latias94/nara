@@ -31,7 +31,7 @@ pub use cooked::Material3dShaderLoader;
 pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
 /// Version of the hook signatures, inputs, outputs, and binding conventions.
-pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 2;
+pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 3;
 
 pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
 const SCENE_COLOR_BINDINGS: &str = "\
@@ -242,8 +242,8 @@ pub enum Material3dShaderError {
 ///
 /// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
 /// shadow passes. Its `instance_index` identifies the same draw across those passes.
-/// Its output contains a world-axis displacement in meters (zero for identity), applied before
-/// the camera-relative projection, and the displaced world normal and tangent. It can read shared
+/// It returns `VertexDisplacement(world_offset, world_normal, world_tangent)`. The offset uses
+/// world axes in meters and is applied before the camera-relative projection. It can read shared
 /// vertex geometry, `world_wind_noise` with `world_wind_sampler` at `input.wind_uv`, and custom
 /// group 3 bindings with vertex visibility. The periodic wind UV includes advection and preserves
 /// local vertex detail at large world coordinates.
@@ -322,6 +322,15 @@ fn compile(
             });
         }
         if declaration == "fn" {
+            if name == "vertex_displace"
+                && tokens::return_type(&authored[offset + name.len()..])
+                    == Some("VertexDisplaceOutput")
+            {
+                return Err(Material3dShaderError::Invalid(format!(
+                    "vertex_displace at {} must return VertexDisplacement(world_offset, world_normal, world_tangent), with a world-space offset in meters",
+                    authored_location(offset),
+                )));
+            }
             hooks.record(name);
         }
     }
@@ -515,7 +524,7 @@ impl Hook {
 
     fn check_signature(self, module: &Module) -> Result<Handle<Function>, Material3dShaderError> {
         let (input_name, output_name) = match self {
-            Self::Vertex => ("VertexDisplaceInput", "VertexDisplaceOutput"),
+            Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
             Self::Lighting => ("LightingCustomInput", "vec3f"),
         };

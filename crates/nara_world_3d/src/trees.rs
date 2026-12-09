@@ -586,13 +586,13 @@ fn tree_direction(v: vec3f) -> vec3f {
     return v * inverseSqrt(max(dot(v, v), 1.0e-8));
 }
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let wind = input.wind_direction_speed;
     let custom = input.instance_custom;
     let valid_custom = custom.x == custom.x && custom.y == custom.y
         && custom.z == custom.z && custom.w == custom.w;
     if wind.z <= 1.0e-5 || !valid_custom {
-        return VertexDisplaceOutput(vec3f(0.0), input.world_normal, input.world_tangent);
+        return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);
     }
     let height = max(custom.w, 0.5);
     let y = input.local_position.y;
@@ -623,7 +623,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
     let normal = tree_direction(input.world_normal
         - vec3f(0.0, dot(slope, input.world_normal) / (1.0 + slope.y), 0.0));
     let tangent = tree_direction(input.world_tangent.xyz + slope * input.world_tangent.y);
-    return VertexDisplaceOutput(offset, normal,
+    return VertexDisplacement(offset, normal,
         vec4f(tangent, input.world_tangent.w));
 }
 ";

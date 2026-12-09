@@ -502,8 +502,8 @@ struct MaterialParameters { base_scale: vec4f }
 @group(3) @binding(4) var test_layers: texture_2d_array<f32>;
 @group(3) @binding(5) var test_layer_sampler: sampler;
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(material_storage[0].xyz,
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(material_storage[0].xyz,
         input.world_normal, input.world_tangent);
 }
 
@@ -520,8 +520,8 @@ struct MaterialParameters { base_scale: vec4f }
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 @group(3) @binding(5) var test_layer_sampler: sampler;
 
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(material_storage[0].xyz,
+fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+    return VertexDisplacement(material_storage[0].xyz,
         input.world_normal, input.world_tangent);
 }
 
