@@ -12,17 +12,38 @@ use nara::{
 };
 use wasm_bindgen::JsCast;
 
-use super::web::CAMERA_CUT_FRAME;
+use super::web::{AMBER_PASS, CAMERA_CUT_FRAME};
 
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function next_animation_frame() {
     return new Promise(resolve => requestAnimationFrame(resolve));
+}
+export function frame_requested(frame) { return frame <= (globalThis.__nara_e2e?.lastFrame ?? Infinity); }
+export function simulation_frozen() { return globalThis.__nara_e2e?.freeze ?? false; }
+export function begin_frame(frame, pending) { globalThis.__nara_e2e?.beginFrame(frame, pending); }
+export function report_presented(frame, tick, virtual_frame, stamp, serial, graded) {
+    globalThis.__nara_e2e?.presented(frame, tick, virtual_frame, stamp, serial, graded);
+}
+export function report_gpu_submission(frame, serial, status) {
+    globalThis.__nara_e2e?.submission(frame, serial, status);
 }
 export function notify_ready() { globalThis.__nara_on_ready?.(); }
 export function notify_error(message) { globalThis.__nara_on_error?.(new Error(message)); }
 "#)]
 extern "C" {
     fn next_animation_frame() -> js_sys::Promise;
+    fn frame_requested(frame: u32) -> bool;
+    fn simulation_frozen() -> bool;
+    fn begin_frame(frame: u32, pending: u32);
+    fn report_presented(
+        frame: u32,
+        tick: u64,
+        virtual_frame: u64,
+        stamp: u64,
+        serial: u64,
+        graded: bool,
+    );
+    fn report_gpu_submission(frame: u32, serial: u64, status: &str);
     fn notify_ready();
     fn notify_error(message: &str);
 }
@@ -94,7 +115,7 @@ struct CanvasHost {
 impl CanvasHost {
     async fn run(mut self) -> Result<(), Box<dyn Error>> {
         const IN_FLIGHT_LIMIT: usize = 2;
-        let mut pending: Vec<GpuSubmission> = Vec::with_capacity(IN_FLIGHT_LIMIT);
+        let mut pending: Vec<(u32, GpuSubmission)> = Vec::with_capacity(IN_FLIGHT_LIMIT);
         let mut frame = 0;
         loop {
             next_animation_frame()
@@ -107,13 +128,29 @@ impl CanvasHost {
             } else {
                 1
             };
-            self.renderer.check_errors()?;
-            pending.retain(|ticket| ticket.status() == GpuWorkStatus::Pending);
-            if pending.len() + count > IN_FLIGHT_LIMIT {
+            let gpu_result = self.renderer.check_errors();
+            for (frame, ticket) in &pending {
+                let status = ticket.status();
+                let label = match status {
+                    GpuWorkStatus::Pending => continue,
+                    GpuWorkStatus::Complete => "complete",
+                    GpuWorkStatus::Failed => "failed",
+                    GpuWorkStatus::Cancelled => "cancelled",
+                };
+                report_gpu_submission(*frame, ticket.ticket().serial, label);
+                if status != GpuWorkStatus::Complete {
+                    return Err(format!("GPU submission for frame {frame} {label}").into());
+                }
+            }
+            pending.retain(|(_, ticket)| ticket.status() == GpuWorkStatus::Pending);
+            gpu_result?;
+            if pending.len() + count > IN_FLIGHT_LIMIT || !frame_requested(frame + count as u32 - 1)
+            {
                 continue;
             }
             for _ in 0..count {
-                pending.push(self.render(frame)?);
+                begin_frame(frame, pending.len() as u32);
+                pending.push((frame, self.render(frame)?));
                 if frame == 0 {
                     notify_ready();
                 }
@@ -123,14 +160,24 @@ impl CanvasHost {
     }
 
     fn render(&mut self, frame: u32) -> Result<GpuSubmission, Box<dyn Error>> {
-        self.runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
+        // Reuse the exact extraction and simulation clocks for the grade comparison.
+        if !simulation_frozen() {
+            self.runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
+        }
         let world = self.runtime.world();
+        let tick = world.resource::<FixedTime>().tick();
+        let virtual_frame = world.resource::<VirtualTime>().frame;
         let views = world.resource::<ExtractedViews>();
         let mut builder =
             RenderFrameBuilder::new(self.runtime.generation().into(), u64::from(frame), views);
         builder.primary_window(Some(self.window.id));
         builder.add_window(&self.window, false);
-        let frame = builder.build()?;
+        let batch = builder.build()?;
+        let target = batch
+            .packets()
+            .first()
+            .ok_or("missing canvas packet")?
+            .target();
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -142,7 +189,7 @@ impl CanvasHost {
         });
         let output = self.renderer.render_frame(
             world,
-            &frame,
+            &batch,
             &[(
                 self.window.id,
                 RenderTargetView {
@@ -152,7 +199,31 @@ impl CanvasHost {
                 },
             )],
         )?;
+        let packet = output
+            .report
+            .presented_packet(target)
+            .ok_or("canvas was not rendered")?;
+        let stamp = packet
+            .presentation_stamp()
+            .submission_id
+            .ok_or("missing presentation stamp")?;
         self.renderer.context().queue().present(texture);
+        let passes = self.renderer.passes_mut();
+        let presented = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| passes.on_presented(world, packet))
+        })?;
+        presented.output?;
+        if let Some(fault) = presented.post_operation_fault {
+            return Err(AppRunError::managed_runtime_fault(&fault).into());
+        }
+        report_presented(
+            frame,
+            tick,
+            virtual_frame,
+            stamp.get(),
+            output.report.ticket.ticket().serial,
+            output.report.pass_ids(target).contains(&AMBER_PASS),
+        );
         Ok(output.report.ticket)
     }
 }

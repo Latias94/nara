@@ -3,12 +3,13 @@ use nara::{
         add_asset,
         web::{wasm_bindgen, wasm_bindgen_futures},
     },
-    core::Mat4,
     ecs::{Local, Single, With, Without},
     prelude::*,
     render_core::{
-        ViewDimension, graph::PassId, shader::PostProcessShaderAsset, view::CameraViewIdentity,
+        RenderFramePacket, ViewDimension, graph::PassId, shader::PostProcessShaderAsset,
+        view::CameraViewIdentity,
     },
+    render_data::gpu_particles3d::GpuParticleSpawnClock,
     render_wgpu::{
         CustomPostProcess, PostProcessStage, PostProcessViewScope, RenderPassRegistry,
         WgpuRenderError,
@@ -22,6 +23,10 @@ use nara::{
 };
 
 pub(super) const CAMERA_CUT_FRAME: u32 = 30;
+pub(super) const AMBER_PASS: PassId = PassId("coast.amber");
+pub(super) const SUNLIT_HOURS: f32 = 16.1;
+const LIGHT_STEP_TICK: u32 = 65;
+const NIGHT_HOURS: f32 = 22.0;
 
 #[derive(Component)]
 pub(super) struct Boat;
@@ -31,13 +36,29 @@ pub(super) struct Walker;
 
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function grade_enabled() { return globalThis.__nara_e2e?.grade ?? true; }
-export function view_sample(side, frame, reset, follows, shadow, wind) {
-    globalThis.__nara_e2e?.view(side, frame, reset, follows, shadow, wind);
+export function view_sample(side, frame, reset, current, previous, shadow, wind) {
+    globalThis.__nara_e2e?.view(side, frame, reset, current, previous, shadow, wind);
+}
+export function particle_sample(enabled, rate, capacity, current, total) {
+    globalThis.__nara_e2e?.particles(enabled, rate, capacity, current, total);
+}
+export function light_sample(hours, sun_elevation) {
+    globalThis.__nara_e2e?.light(hours, sun_elevation);
 }
 "#)]
 extern "C" {
     fn grade_enabled() -> bool;
-    fn view_sample(side: u32, frame: u32, reset: bool, follows: bool, shadow: bool, wind: bool);
+    fn view_sample(
+        side: u32,
+        frame: u32,
+        reset: bool,
+        current: &[f32],
+        previous: &[f32],
+        shadow: bool,
+        wind: bool,
+    );
+    fn particle_sample(enabled: bool, rate: f32, capacity: u32, current: u32, total: u32);
+    fn light_sample(hours: f32, sun_elevation: f32);
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -51,7 +72,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         let source = app.world().resource::<RuntimeAssetSource>().clone();
         let world = app.world_mut()?;
         nara::render3d::configure_pso_prewarm(world, manifest, &source)?;
-        let left = crate::coast::populate(world)?;
+        let (left, emitter) = crate::coast::populate(world)?;
         let identity = world
             .get_mut::<CameraViewIdentity<Camera3d>>(left)
             .ok_or("missing camera identity")?;
@@ -62,18 +83,19 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         )?;
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
         registry.register_post_process(
-            PassId("coast.amber"),
+            AMBER_PASS,
             PostProcessStage::AfterBloom,
             CustomPostProcess::new(shader)
                 .with_view_scope(PostProcessViewScope::Views(vec![view]))
-                .with_target_filter(|_| grade_enabled()),
+                // Admit the async browser pipeline before the baseline/grade comparison.
+                .with_target_filter(|packet| packet.frame_index() < 8 || grade_enabled()),
         )?;
         registry
             .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
             .ok_or("missing 3D renderer")?
             .register_feature(
                 RenderFeature3dStage::AfterTransparent,
-                HistoryWitness::default(),
+                HistoryWitness { left, emitter },
             );
         app.insert_resource(HdrSettings {
             tone_mapping: ToneMapping::AgX,
@@ -96,27 +118,36 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
-pub(super) fn camera_pose(frame: u32) -> Transform3d {
+pub(super) fn camera_pose(frame: u32, left: bool) -> Transform3d {
     let t = frame as f32 * 0.027;
-    let offset = if frame >= CAMERA_CUT_FRAME {
-        Vec3::new(-6.0, 1.1, -2.0)
+    let eye = if left {
+        let offset = if frame >= CAMERA_CUT_FRAME {
+            Vec3::new(-6.0, 1.1, -2.0)
+        } else {
+            Vec3::ZERO
+        };
+        Vec3::new(12.0 + 3.0 * t.sin(), 8.0 + 0.6 * t.cos(), 30.0) + offset
     } else {
-        Vec3::ZERO
+        let phase = t + 1.0;
+        Vec3::new(16.5 + 2.2 * phase.sin(), 9.4 + 0.55 * phase.cos(), 31.0)
     };
-    let eye = Vec3::new(12.0 + 3.0 * t.sin(), 8.0 + 0.6 * t.cos(), 30.0) + offset;
     Transform3d::looking_at(eye, Vec3::new(-3.0, 1.8, -7.0), Vec3::Y).unwrap()
 }
 
 fn animate(
     mut frame: Local<u32>,
     time: Res<VirtualTime>,
-    mut cameras: Query<(&mut Camera3d, &mut Transform3d)>,
+    mut cameras: Query<(&mut Camera3d, &mut Transform3d, &mut DayNightCycle3d)>,
     mut boat: Single<&mut Transform3d, (With<Boat>, Without<Camera3d>)>,
 ) {
-    for (mut camera, mut pose) in &mut cameras {
-        *pose = camera_pose(*frame);
-        if *frame == CAMERA_CUT_FRAME {
+    for (mut camera, mut pose, mut cycle) in &mut cameras {
+        let left = camera.order == 0;
+        *pose = camera_pose((*frame).min(LIGHT_STEP_TICK - 1), left);
+        if left && *frame == CAMERA_CUT_FRAME {
             camera.reset_history();
+        }
+        if *frame == LIGHT_STEP_TICK {
+            cycle.time_of_day_hours = NIGHT_HOURS;
         }
     }
     *frame += 1;
@@ -140,10 +171,30 @@ fn walk(
     }
 }
 
-#[derive(Default)]
-struct HistoryWitness([Option<Mat4>; 2]);
+struct HistoryWitness {
+    left: Entity,
+    emitter: Entity,
+}
 
 impl RenderFeature3d for HistoryWitness {
+    fn extract(&mut self, world: &World, _: &RenderFramePacket) {
+        if let (Some(emitter), Some(clock)) = (
+            world.get::<GpuParticleEmitter3d>(self.emitter),
+            world.get::<GpuParticleSpawnClock>(self.emitter),
+        ) {
+            particle_sample(
+                emitter.enabled,
+                emitter.spawn_rate,
+                emitter.capacity(),
+                clock.current,
+                clock.total,
+            );
+        }
+        if let Some(cycle) = world.get::<DayNightCycle3d>(self.left) {
+            light_sample(cycle.time_of_day_hours, cycle.evaluate().sun_elevation_rad);
+        }
+    }
+
     fn shared_texture_inputs(&self) -> &'static [&'static str] {
         &[CLOUD_SHADOW_LABEL]
     }
@@ -153,19 +204,13 @@ impl RenderFeature3d for HistoryWitness {
         view: &RenderFeature3dView<'_>,
         _: &mut wgpu::RenderPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let side = usize::from(view.view.viewport.physical_x > 0);
         let temporal = view.temporal;
-        let follows = self.0[side]
-            .replace(view.view_proj)
-            .is_some_and(|previous| {
-                temporal.prev_world_to_clip.abs_diff_eq(previous, 1e-5)
-                    && !view.view_proj.abs_diff_eq(previous, 1e-6)
-            });
         view_sample(
-            side as u32,
+            u32::from(view.view.viewport.physical_x > 0),
             temporal.frame_index,
             temporal.history_reset,
-            follows,
+            &view.view_proj.to_cols_array(),
+            &temporal.prev_world_to_clip.to_cols_array(),
             view.shared_texture(CLOUD_SHADOW_LABEL).is_some() && view.cloud_shadow.is_some(),
             view.wind.noise_residency.strong_count() > 0 && view.wind.params.speed == 11.0,
         );

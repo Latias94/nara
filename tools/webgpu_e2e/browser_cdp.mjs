@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { constants, createReadStream } from "node:fs";
+import { constants, createReadStream, createWriteStream } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
+import { finished } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import {
+  BASELINE_FRAME, EXPOSURE_END_FRAME, GRADED_FRAME, adapterEvidence, frameComplete, isExternalRequest,
+  launchOverrides, measureExposure, redactDiagnostics, verifyCameraHistory, verifyCloudHistory, verifySteadyEffects,
+} from "./checks.mjs";
 import { installTelemetry } from "./telemetry.mjs";
 import { compare, decodePng, firstGamePixels, richness } from "./pixels.mjs";
 
@@ -109,25 +114,42 @@ async function serve(directory, requests) {
   return server;
 }
 
+async function deadline(promise, milliseconds, label) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), milliseconds);
+  });
+  try { return await Promise.race([promise, expired]); }
+  finally { clearTimeout(timer); }
+}
+
 async function connect(url, onEvent = () => {}) {
   const socket = new WebSocket(url);
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true });
-    socket.addEventListener("error", () => reject(new Error("Could not open the CDP WebSocket")), { once: true });
-    abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
-  });
+  try {
+    await deadline(new Promise((resolve, reject) => {
+      socket.addEventListener("open", resolve, { once: true });
+      socket.addEventListener("error", () => reject(new Error("Could not open the CDP WebSocket")), { once: true });
+    }), 5000, "CDP WebSocket");
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
   const pending = new Map();
   let id = 0;
+  const disconnected = () => {
+    for (const finish of pending.values()) finish({ error: { message: "CDP disconnected" } });
+  };
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) pending.get(message.id)?.(message);
     else onEvent(message);
   });
-  socket.addEventListener("close", () => {
-    for (const finish of pending.values()) finish({ error: { message: "CDP disconnected" } });
-  });
+  socket.addEventListener("close", disconnected);
   return {
-    close: () => socket.close(),
+    close() {
+      disconnected();
+      socket.close();
+    },
     call(method, params = {}) {
       return new Promise((resolve, reject) => {
         const request = ++id;
@@ -156,42 +178,87 @@ async function until(read, accept, label, seconds = 90) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function launch(executable, profile) {
-  const flags = ["--headless=new", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
-    "--ignore-gpu-blocklist", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-    "--disable-extensions", `--window-size=${WIDTH},${HEIGHT}`, `--user-data-dir=${profile}`,
-    "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"];
-  if (process.env.NARA_WEBGPU_NO_SANDBOX === "1") flags.push("--no-sandbox");
+function launch(executable, profile, overrides, stderrFile) {
+  const windows = process.platform === "win32";
+  const flags = ["--headless=new", "--no-first-run", "--no-default-browser-check",
+    `--window-size=${WIDTH},${HEIGHT}`, `--user-data-dir=${profile}`, "--remote-debugging-port=0"];
+  if (!overrides.browserSandbox) flags.push("--no-sandbox");
+  if (overrides.gpuSandboxDisabled) flags.push("--disable-gpu-sandbox");
+  if (overrides.ignoreGpuBlocklist) flags.push("--ignore-gpu-blocklist");
+  if (overrides.enableUnsafeWebGpu) flags.push("--enable-unsafe-webgpu");
   const child = spawn(executable, [...flags, "about:blank"],
-    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
-  let stderr = "", spawnError;
-  child.stderr.on("data", (bytes) => { stderr = (stderr + bytes).slice(-12_000); });
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, detached: !windows });
+  let stderr = "", stderrTruncated = false, spawnError;
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+    if (stderr.length > 12_000) {
+      stderr = stderr.slice(-12_000);
+      stderrTruncated = true;
+    }
+  });
   child.on("error", (error) => { spawnError = error; });
   const exited = new Promise((resolve) => child.once("close", resolve));
+  const exitedWithinGracePeriod = () => deadline(exited, 1500, "graceful browser exit").then(() => true, () => false);
+  const raw = stderrFile && createWriteStream(stderrFile, { flags: "wx" });
+  const rawFinished = raw && finished(raw).then(() => null, (error) => error);
+  if (raw) child.stderr.pipe(raw);
   return {
     async cdp() {
       const port = await until(async () => {
         if (spawnError) throw spawnError;
-        if (child.exitCode !== null) throw new Error(`Browser exited (${child.exitCode})\n${stderr}`);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`Browser exited (${child.exitCode ?? child.signalCode})`);
+        }
         try {
           return (await readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0];
         } catch (error) { if (error.code !== "ENOENT") throw error; }
       }, (value) => /^\d+$/.test(value), "browser DevTools", 15);
       return `http://127.0.0.1:${port}`;
     },
-    stderr: () => stderr,
+    stderr: () => {
+      if (!stderrTruncated) return stderr;
+      const firstLineEnd = stderr.indexOf("\n");
+      return firstLineEnd < 0 ? "" : stderr.slice(firstLineEnd + 1);
+    },
     async stop(browser) {
-      if (browser) {
-        await Promise.race([browser.call("Browser.close").catch(() => {}), sleep(1500)]);
-        browser.close();
-      }
-      const stopped = await Promise.race([exited.then(() => true), sleep(1500, false)]);
-      if (!stopped) {
-        if (process.platform === "win32" && child.pid) {
+      try {
+        if (browser) {
+          await deadline(browser.call("Browser.close"), 1500, "Browser.close").catch(() => {});
+          browser.close();
+        }
+        if (await exitedWithinGracePeriod()) return;
+        let killError;
+        if (child.pid && windows) {
           const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-          await once(killer, "close").catch(() => child.kill());
-        } else child.kill("SIGKILL");
-        await exited;
+          try {
+            const [code, signal] = await deadline(once(killer, "close"), 5000, "taskkill");
+            if (code !== 0) throw new Error(`taskkill exited with ${code ?? signal}`);
+          } catch (error) {
+            killError = error;
+            killer.kill();
+            child.kill();
+          } finally {
+            killer.unref();
+          }
+        } else if (child.pid) {
+          try { process.kill(-child.pid, "SIGKILL"); }
+          catch (error) { if (error.code !== "ESRCH") killError = error; }
+        }
+        await deadline(exited, 5000, "browser process tree exit");
+        if (killError) throw killError;
+      } finally {
+        child.stderr.destroy();
+        child.unref();
+        if (raw) {
+          raw.end();
+          try {
+            const error = await deadline(rawFinished, 5000, "browser stderr log");
+            if (error) throw error;
+          } finally {
+            raw.destroy();
+          }
+        }
       }
     },
   };
@@ -203,8 +270,13 @@ async function json(url) {
   return response.json();
 }
 
-function handleEvent(errors, { method, params }) {
-  if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
+function handleEvent(report, origin, { method, params }) {
+  const { errors, networkRequestUrls, externalRequests } = report;
+  if (method === "Network.requestWillBeSent") {
+    const { url } = params.request;
+    networkRequestUrls.push(url);
+    if (isExternalRequest(url, origin)) externalRequests.push(url);
+  } else if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
     errors.push({ source: "console", type: params.type,
       message: params.args.map((arg) => arg.description ?? arg.value ?? arg.type).join(" ") });
   } else if (method === "Runtime.exceptionThrown") {
@@ -229,34 +301,8 @@ function assertFirstGame(metrics) {
   assert.ok(even.length === 1 && odd.length === 1 && even[0] !== odd[0], "Expected a checkered tilemap");
 }
 
-function verifyCloudHistory(frames) {
-  assert.equal(frames.length, 65);
-  for (const [frame, { views }] of frames.entries()) {
-    assert.equal(views.length, 2, `Expected two cloud reprojection dispatches on frame ${frame}`);
-    assert.notEqual(views[0].current, views[1].current, "Split views shared a writable cloud history");
-    for (const [side, history] of views.entries()) {
-      const last = frames[frame - 1]?.views[side];
-      assert.notEqual(history.current, history.previous, `Cloud history aliases on frame ${frame}, view ${side}`);
-      if (frame === 0 || frame === 30) {
-        assert.equal(history.previous, history.raw, `Expected cloud color reset on frame ${frame}`);
-        assert.equal(history.previousGeometry, history.geometry, `Expected cloud geometry reset on frame ${frame}`);
-      } else {
-        assert.equal(history.previous, last.current, `Cloud color did not follow frame ${frame - 1}, view ${side}`);
-        assert.equal(history.previousGeometry, last.geometry, `Cloud geometry did not follow frame ${frame - 1}, view ${side}`);
-      }
-    }
-  }
-  const overlappingFrames = frames.filter(({ pendingBefore }) => pendingBefore > 0).length;
-  const pairedFrames = [30, 50];
-  for (const frame of pairedFrames) {
-    assert.equal(frames[frame].raf, frames[frame - 1].raf, `Expected back-to-back frames ${frame - 1} and ${frame}`);
-    assert.ok(frames[frame].pendingBefore > 0, `Expected pending GPU work at frame ${frame}`);
-  }
-  return { frames: frames.length, overlappingFrames, pairedFrames };
-}
-
 const BOOT_TRACE = ["beforeInit:start", "companion_wasm:42:1312903745", "beforeInit:done",
-  "nara_segmented_start", "afterInit"];
+  "nara_segmented_start:enter", "nara_segmented_start:done", "afterInit"];
 
 async function qualify(page, args, report) {
   const call = page.call;
@@ -269,6 +315,7 @@ async function qualify(page, args, report) {
   const sample = async () => {
     const state = await evaluate(`globalThis.__nara_e2e?.state`);
     if (state) report.state = state;
+    assert.deepEqual(report.externalRequests, [], "Browser requested URLs outside the fixture origin");
     const errors = [...report.errors, ...(state?.errors ?? [])];
     if (errors.length) throw new Error(JSON.stringify(errors.slice(0, 8), null, 2));
     return state;
@@ -284,12 +331,16 @@ async function qualify(page, args, report) {
     return image;
   };
   const beforeFile = args.screenshot.replace(/\.png$/i, "_before.png");
-  const initial = await wait((state) => state.ready && state.gpu.completed >= (wave ? 10 : 6),
-    "Nara ready and completed canvas frames");
+  const initial = await wait((state) => state.ready && (wave ? state.gpu.engineCompleted >= 10 : state.gpu.completed >= 6),
+    "Nara ready and verified canvas frames");
   assert.deepEqual(initial.gpu.surface, [WIDTH, HEIGHT], "Unexpected WebGPU surface extent");
   assert.equal(await evaluate("crossOriginIsolated"), false);
-  assert.ok(initial.gpu.adapters.length, "No WebGPU device request observed");
-  for (const adapter of initial.gpu.adapters) assert.equal(adapter.isFallbackAdapter, false, "Expected hardware WebGPU");
+  report.canvasAdapter = initial.gpu.canvasAdapter;
+  assert.ok(report.canvasAdapter, "No adapter was associated with the Nara canvas");
+  Object.assign(report, adapterEvidence(report.canvasAdapter, process.env.NARA_WEBGPU_EXPECT_ADAPTER));
+  assert.equal(report.canvasAdapter.isFallbackAdapter, false, "Expected hardware WebGPU on the Nara canvas");
+  assert.notEqual(report.adapterExpectation.status, "mismatch",
+    `Expected canvas adapter ${report.adapterExpectation.expected}, got ${JSON.stringify(report.canvasAdapter)}`);
 
   if (args.scenario === "first_game") {
     const before = await screenshot(beforeFile);
@@ -338,41 +389,55 @@ async function qualify(page, args, report) {
     assert.ok(report.requests.some((request) => request.path.endsWith(".npak") && request.status === 206),
       "Expected a boot pack loaded through HTTP Range");
   } else {
-    const before = await screenshot(beforeFile);
-    await evaluate("globalThis.__nara_e2e.grade = true");
-    const rendered = await wait((state) => state.gpu.completed >= 65 && state.raf >= 60, "65 completed 3D frames");
-    const image = await screenshot(args.screenshot);
+    const capture = async (frame, graded, filename) => {
+      const { gpu } = await wait(({ gpu }) => gpu.lastPresented === frame && gpu.engineCompleted >= frame + 1 &&
+        frameComplete(gpu.frames[frame]), `presented and engine-verified frame ${frame}`);
+      const { presentation, views } = gpu.frames[frame];
+      assert.equal(presentation.graded, graded, `Unexpected AfterBloom state on frame ${frame}`);
+      const image = await screenshot(filename);
+      assert.equal((await sample()).gpu.lastPresented, frame, "Canvas advanced during the screenshot");
+      return { image, presentation, views };
+    };
+    const baseline = await capture(BASELINE_FRAME, false, beforeFile);
+    await evaluate(`Object.assign(globalThis.__nara_e2e, {grade: true, freeze: true, lastFrame: ${GRADED_FRAME}}); void 0`);
+    const graded = await capture(GRADED_FRAME, true, args.screenshot);
+    assert.equal(graded.presentation.tick, baseline.presentation.tick, "Grade comparison changed fixed tick");
+    assert.equal(graded.presentation.virtualFrame, baseline.presentation.virtualFrame, "Grade comparison advanced simulation");
+    assert.notEqual(graded.presentation.stamp, baseline.presentation.stamp, "Grade comparison reused a presentation");
+    assert.notEqual(graded.presentation.serial, baseline.presentation.serial, "Grade comparison reused a GPU submission");
+    assert.deepEqual(graded.views.map(({ worldToClip }) => worldToClip), baseline.views.map(({ worldToClip }) => worldToClip),
+      "Grade comparison moved a camera");
+    const image = graded.image;
     const half = image.width / 2;
-    const ungraded = compare(before, before, 0, half, half);
-    const graded = compare(image, image, 0, half, half);
-    report.split = { ungraded, graded, left: richness(image, 0, half), right: richness(image, half) };
+    const left = compare(image, baseline.image, 0, 0, half);
+    const right = compare(image, baseline.image, half, half, half);
+    report.split = { baseline: baseline.presentation, graded: graded.presentation,
+      leftBaselineDelta: left.meanAbsoluteRgb, rightBaselineDelta: right.meanAbsoluteRgb,
+      left: { ...richness(image, 0, half), difference: left }, right: { ...richness(image, half), difference: right } };
     assertRich(report.split.left, 1000, 50, "graded left view");
     assertRich(report.split.right, 1000, 50, "ungraded right view");
-    const warmth = ({ signedRgb }) => signedRgb[0] - signedRgb[2];
-    assert.ok(Math.abs(warmth(ungraded)) < 6 && warmth(graded) > 15 && graded.warmerPixelRatio > 0.5,
-      `AfterBloom did not warm only the left view: ${JSON.stringify(report.split)}`);
-    assert.ok(rendered.gpu.peakInFlight >= 2, "Expected overlapping, uncompleted browser GPU submissions");
-    for (const label of ["build_histogram", "adapt_exposure", "project_atmospheric_sky", "generate_noise",
-      "project_shadow", "raymarch", "update_foam", "nara_gpu_particles_3d"]) {
-      assert.ok(rendered.gpu.compute[label]?.dispatches > 0, `No compute dispatch for ${label}`);
+    assert.ok(left.meanAbsoluteRgb >= 8 && left.signedRgb[0] - left.signedRgb[2] > 15,
+      `AfterBloom did not warm the left view: ${JSON.stringify(left)}`);
+    assert.ok(right.meanAbsoluteRgb <= 1.5, `AfterBloom changed the right view: ${JSON.stringify(right)}`);
+
+    await evaluate(`Object.assign(globalThis.__nara_e2e, {grade: false, freeze: false, lastFrame: ${EXPOSURE_END_FRAME}}); void 0`);
+    const targetFrames = EXPOSURE_END_FRAME + 1;
+    const { gpu } = await wait(({ gpu }) => gpu.engineCompleted >= targetFrames && frameComplete(gpu.frames[EXPOSURE_END_FRAME]),
+      "engine-verified coastal frames through the exposure step");
+    assert.equal(gpu.frames.length, targetFrames);
+    assert.equal(gpu.engineFailed, 0);
+    assert.ok(gpu.frames.every(frameComplete), "Missing a verified coastal frame or its output readback");
+    assert.ok(gpu.peakInFlight >= 2, "Expected overlapping, uncompleted browser GPU submissions");
+    report.exposure = measureExposure(gpu.frames);
+    for (const [side, reading] of report.exposure.views.entries()) {
+      assert.ok(reading.deltaEv <= -0.35 && reading.adaptationDeltaEv <= -0.2 && reading.night.multiplier > reading.day.multiplier,
+        `Auto exposure did not adapt to lower luminance in view ${side}: ${JSON.stringify(reading)}`);
     }
-    for (const label of ["init_h0", "evolve_spectrum", "ifft_rows", "ifft_cols", "pack_ocean_maps"]) {
-      assert.equal(rendered.gpu.compute[label]?.maxZ, 3, `Expected three cascades for ${label}`);
-    }
-    assert.ok(rendered.gpu.indirect.nara_gpu_particles_3d > 0, "No GPU particle indirect draw");
-    assert.ok(rendered.gpu.indirect.nara_foliage3d > 0, "No foliage indirect draw");
-    report.history = rendered.views.map((frames) => {
-      const observed = frames.slice(0, 65);
-      assert.equal(observed.length, 65);
-      const resets = observed.filter(({ reset }) => reset).map(({ frame }) => frame);
-      assert.deepEqual(resets, [0, 30], "Expected initial and scripted cut resets only");
-      assert.ok(observed.every(({ frame, follows, shadow, wind }, index) =>
-        frame === index && (resets.includes(frame) || follows) && shadow && wind),
-      "Expected FIFO previous camera pose, cloud shadow bus, and wind field for both views");
-      return { frames: observed.length, rafTicks: new Set(observed.map(({ raf }) => raf)).size, resets };
-    });
-    assert.ok(report.history.every(({ rafTicks }) => rafTicks >= 60), "Expected 60 separate live RAF ticks");
-    report.cloudHistory = verifyCloudHistory(rendered.gpu.cloudFrames.slice(0, 65));
+    report.particles = verifySteadyEffects(gpu);
+    report.history = verifyCameraHistory(gpu.frames);
+    const movingTicks = new Set(gpu.frames.slice(0, BASELINE_FRAME + 1).map(({ raf }) => raf)).size;
+    assert.ok(movingTicks >= 60, "Expected 60 separate live RAF ticks before the grade comparison");
+    report.cloudHistory = verifyCloudHistory(gpu.frames, half);
   }
 
   for (const filename of ["index.html", "assets.manifest", "game.js", "game_bg.wasm", "boot.js"]) {
@@ -386,57 +451,84 @@ async function qualify(page, args, report) {
 
 async function run(args) {
   const waves = args.scenario === "waves_10b_10e";
-  const report = { scenario: args.scenario, browserSandbox: process.env.NARA_WEBGPU_NO_SANDBOX !== "1",
-    errors: [], requests: [] };
-  const executable = await findBrowser(args.browser);
-  const scratch = await realpath(args["scratch-dir"] ?? path.dirname(path.resolve(args.dir)));
-  const profile = await mkdtemp(path.join(scratch, "nara-browser-"));
-  let server, child, browser, page;
+  const report = { scenario: args.scenario, launchOverrides: launchOverrides(process.env),
+    errors: [], requests: [], networkRequestUrls: [], externalRequests: [] };
+  const reportFile = path.resolve(args.report ?? args.screenshot.replace(/\.png$/i, ".json"));
+  let scratch, profile, server, child, browser, page, failure;
+  const cleanupErrors = [];
+  const cleanup = async (step, operation) => {
+    try { await operation(); }
+    catch (error) { cleanupErrors.push(`${step}: ${error.message}`); }
+  };
   try {
     await mkdir(path.dirname(path.resolve(args.screenshot)), { recursive: true });
+    const executable = await findBrowser(args.browser);
+    if (args["scratch-dir"]) await mkdir(args["scratch-dir"], { recursive: true });
+    scratch = await realpath(args["scratch-dir"] ?? path.dirname(path.resolve(args.dir)));
+    profile = await mkdtemp(path.join(scratch, "nara-browser-"));
+    const stderrFile = args["scratch-dir"] && `${profile}.stderr.log`;
     server = await serve(args.dir, report.requests);
-    child = launch(executable, profile);
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    child = launch(executable, profile, report.launchOverrides, stderrFile);
     const cdpUrl = await child.cdp();
     const version = await json(`${cdpUrl}/json/version`);
     report.browser = version.Browser;
     browser = await connect(version.webSocketDebuggerUrl);
     const { gpu } = await browser.call("SystemInfo.getInfo");
     report.browserGpu = gpu.devices;
-    report.renderer = gpu.auxAttributes?.glRenderer;
-    const expected = process.env.NARA_WEBGPU_EXPECT_ADAPTER;
-    if (expected) assert.ok(report.renderer?.includes(expected), `Expected ${expected} but got ${report.renderer}`);
+    report.compositorRenderer = gpu.auxAttributes?.glRenderer;
     const tabs = await json(`${cdpUrl}/json/list`);
     page = await connect(tabs.find(({ type }) => type === "page").webSocketDebuggerUrl,
-      (event) => handleEvent(report.errors, event));
-    await Promise.all([page.call("Page.enable"), page.call("Runtime.enable"), page.call("Log.enable")]);
+      (event) => handleEvent(report, origin, event));
+    await Promise.all([page.call("Page.enable"), page.call("Runtime.enable"), page.call("Log.enable"), page.call("Network.enable")]);
     await page.call("Emulation.setDeviceMetricsOverride", {
       width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false,
     });
-    await page.call("Page.addScriptToEvaluateOnNewDocument", { source: `(${installTelemetry.toString()})(${waves});` });
-    const navigation = await page.call("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/index.html` });
+    await page.call("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(${installTelemetry.toString()})(${waves}, ${BASELINE_FRAME});`,
+    });
+    const navigation = await page.call("Page.navigate", { url: `${origin}/index.html` });
     if (navigation.errorText) throw new Error(navigation.errorText);
     await qualify(page, args, report);
-    report.passed = true;
   } catch (error) {
-    report.passed = false;
-    report.failure = error.message;
-    if (child) report.browserStderr = child.stderr();
-    throw error;
+    failure = error;
   } finally {
-    page?.close();
-    try { if (child) await child.stop(browser); }
-    finally {
-      if (server) { server.close(); server.closeAllConnections(); }
-      if (path.dirname(await realpath(profile)) === scratch) {
-        await rm(profile, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    try {
+      await cleanup("Close page CDP", () => page?.close());
+      await cleanup("Stop browser", () => child?.stop(browser));
+      if (server) {
+        server.close();
+        server.closeAllConnections();
       }
-      if (args.report) await writeFile(args.report, `${JSON.stringify(report, null, 2)}\n`);
+      if (profile) await cleanup("Remove browser profile", async () => {
+        const resolved = await realpath(profile);
+        if (path.dirname(resolved) !== scratch) throw new Error("Browser profile escaped scratch directory");
+        await deadline(rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
+          5000, "browser profile removal");
+      });
+    } finally {
+      report.networkRequests = report.networkRequestUrls.length;
+      if (report.externalRequests.length) failure ??= new Error("Browser requested URLs outside the fixture origin");
+      if (report.errors.length) failure ??= new Error(report.errors[0].message);
+      if (cleanupErrors.length) {
+        report.cleanupErrors = cleanupErrors;
+        failure ??= new Error(cleanupErrors.join("\n"));
+      }
+      report.passed = !failure;
+      if (failure) report.failure = failure.message;
+      if (child) report.browserStderr = child.stderr();
+      await mkdir(path.dirname(reportFile), { recursive: true });
+      const sanitize = (_, value) => typeof value === "string" ? redactDiagnostics(value) : value;
+      await writeFile(reportFile, `${JSON.stringify(report, sanitize, 2)}\n`);
     }
   }
-  const { state, pixels, split, bootTrace, history, cloudHistory } = report;
-  console.log(JSON.stringify({ scenario: args.scenario, browser: report.browser, adapter: state.gpu.adapters,
-    renderer: report.renderer, raf: state.raf, submitted: state.gpu.submitted, completed: state.gpu.completed,
-    peakInFlight: state.gpu.peakInFlight, pixels, split, bootTrace, history, cloudHistory, errors: 0 }));
+  if (failure) throw failure;
+  const { state, pixels, split, bootTrace, history, cloudHistory, particles, exposure } = report;
+  console.log(JSON.stringify({ scenario: args.scenario, browser: report.browser, adapter: report.canvasAdapter,
+    adapterModelVerified: report.adapterModelVerified, compositorRenderer: report.compositorRenderer,
+    raf: state.raf, submitted: state.gpu.submitted, completed: state.gpu.completed, engineCompleted: state.gpu.engineCompleted,
+    peakInFlight: state.gpu.peakInFlight, networkRequests: report.networkRequests,
+    pixels, split, bootTrace, history, cloudHistory, particles, exposure, errors: 0 }));
 }
 
 try {
@@ -448,6 +540,8 @@ try {
   }
   await run(values);
 } catch (error) {
-  console.error(error.message);
+  console.error(redactDiagnostics(error.message));
   process.exitCode = 1;
+  // A disconnected browser may leave a CDP socket closing after the report is written.
+  setTimeout(() => process.exit(1), 5000).unref();
 }

@@ -13,9 +13,14 @@ struct Player(Clip, TopDownCharacter, Handle<AudioClip>);
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new("Nara First Game"))?;
+    configure(&mut app)?;
+    app.run()?;
+    Ok(())
+}
+
+pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.add_systems(Startup, setup)?
         .add_systems(FixedUpdate, play.before(Physics2dSet::Step))?;
-    app.run()?;
     Ok(())
 }
 
@@ -26,17 +31,12 @@ fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
         ("move.x", KeyCode::KeyD, Positive),
         ("move.y", KeyCode::KeyS, Negative),
         ("move.y", KeyCode::KeyW, Positive),
-    ];
-    let bindings = bindings
-        .map(|(id, key, sign)| ActionBinding::key_axis(ActionId::new(id).unwrap(), key, sign));
+    ]
+    .map(|(id, key, sign)| ActionBinding::key_axis(ActionId::new(id).unwrap(), key, sign));
     world.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?));
     let pixels = vec![50, 220, 255, 255, 232, 250, 125, 255];
-    let image = ImageAsset::new(
-        ImageExtent::new(2, 1),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Srgb,
-        pixels,
-    )?;
+    let extent = ImageExtent::new(2, 1);
+    let image = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Srgb, pixels)?;
     let texture = add_asset(world, image)?;
     let sound = AudioClip::from_bytes(include_bytes!("assets/pickup.wav"))?;
     let sound = add_asset(world, sound)?;

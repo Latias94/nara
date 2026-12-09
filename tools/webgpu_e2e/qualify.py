@@ -4,10 +4,12 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 HERE = Path(__file__).resolve().parent
@@ -75,14 +77,11 @@ def generate_project(project: Path, scenario: str):
         companion.write_bytes(companion_wasm())
 
 
-def qualify(scenario, workspace, args, cli, env):
+def qualify(scenario, workspace, artifacts, cli, env, browser):
     project = workspace / scenario
     exported = workspace / f"{scenario}-export"
-    screenshot = args.artifacts_dir / f"webgpu_{scenario}.png"
+    screenshot = artifacts / f"webgpu_{scenario}.png"
     report = screenshot.with_suffix(".json")
-    for output in (screenshot, report, screenshot.with_stem(screenshot.stem + "_before")):
-        if output.exists():
-            output.unlink()
     generate_project(project, scenario)
     # Replace the workspace's root package set with the standalone fixture, retaining its pins.
     tree = [*CARGO, "tree", "--target", "wasm32-unknown-unknown", "--prefix", "none"]
@@ -96,9 +95,27 @@ def qualify(scenario, workspace, args, cli, env):
 
     command = ["node", HERE / "browser_cdp.mjs", "--dir", exported, "--scenario", scenario,
                "--screenshot", screenshot, "--report", report, "--scratch-dir", workspace]
-    if args.browser:
-        command.extend(["--browser", args.browser])
+    if browser:
+        command.extend(["--browser", browser])
     run(command, REPO, env)
+
+
+def remove_tree(path: Path):
+    for attempt in range(12):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as error:
+            if attempt == 11:
+                print(
+                    f"Warning: could not remove scratch directory {path}: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            time.sleep(0.25)
 
 
 def main():
@@ -108,15 +125,24 @@ def main():
     parser.add_argument("--scratch-dir", type=Path, required=True)
     parser.add_argument("--keep-scratch", action="store_true")
     parser.add_argument("--browser", help="browser executable path or name on PATH")
+    parser.add_argument("--run-label", help="prefix for this run's artifact directory")
     args = parser.parse_args()
     scenarios = SCENARIOS if args.scenarios == "all" else tuple(dict.fromkeys(args.scenarios.split(",")))
     if any(scenario not in SCENARIOS for scenario in scenarios):
         parser.error("unknown scenario in --scenarios")
 
+    if args.run_label is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", args.run_label):
+        parser.error("--run-label must be 1–48 letters, digits, hyphens, or underscores and start with a letter or digit")
+    browser = args.browser or os.environ.get("NARA_WEBGPU_BROWSER")
+    browser_name = Path(browser).stem if browser else "auto"
+    slug = re.sub(r"[^a-z0-9_-]+", "-", browser_name.lower()).strip("-_")[:48]
+    run_label = args.run_label or slug or "auto"
     args.artifacts_dir = args.artifacts_dir.resolve()
     args.scratch_dir = args.scratch_dir.resolve()
     args.artifacts_dir.mkdir(parents=True, exist_ok=True)
     args.scratch_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = Path(tempfile.mkdtemp(prefix=f"{run_label}-", dir=args.artifacts_dir))
+    print(f"WebGPU artifacts in {artifacts}", flush=True)
     workspace = Path(tempfile.mkdtemp(prefix="webgpu-", dir=args.scratch_dir))
     env = os.environ.copy()
     env.update(RUSTUP_TOOLCHAIN=TOOLCHAIN, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
@@ -134,7 +160,7 @@ def main():
         for scenario in scenarios:
             print(f"\n=== {scenario} ===", flush=True)
             try:
-                qualify(scenario, workspace, args, cli, env)
+                qualify(scenario, workspace, artifacts, cli, env, browser)
             except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
                 failures.append(scenario)
                 print(f"FAIL {scenario}: {error}", file=sys.stderr, flush=True)
@@ -142,8 +168,10 @@ def main():
     finally:
         if args.keep_scratch:
             print(f"Projects and exports: {workspace}", flush=True)
-        elif workspace.resolve().parent == args.scratch_dir:
-            shutil.rmtree(workspace)
+        else:
+            resolved = workspace.resolve()
+            if resolved.parent == args.scratch_dir:
+                remove_tree(resolved)
     return bool(failures)
 
 

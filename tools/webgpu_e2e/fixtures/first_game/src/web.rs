@@ -9,12 +9,10 @@ use nara::{
 mod game {
     include!("first_game.rs");
 
-    pub(super) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
-        // Keep the original example's startup and fixed-tick systems verbatim.
+    pub(super) fn add_observers(app: &mut App) -> Result<(), Box<dyn Error>> {
         let _ = main;
-        app.add_systems(Startup, setup)?
-            .add_systems(FixedUpdate, play.before(Physics2dSet::Step))?
-            .add_systems(Update, report_player)?;
+        app.add_systems(Update, report_player)?
+            .add_systems(Last, super::observe_audio)?;
         Ok(())
     }
 
@@ -26,12 +24,12 @@ mod game {
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function report_player_x(x) { globalThis.__nara_e2e?.player(x); }
 export function report_collision() { globalThis.__nara_e2e?.collision(); }
-export function report_start() { globalThis.__nara_boot_trace?.push("nara_segmented_start"); }
+export function report_start(phase) { globalThis.__nara_boot_trace?.push(`nara_segmented_start:${phase}`); }
 "#)]
 extern "C" {
     fn report_player_x(x: f32);
     fn report_collision();
-    fn report_start();
+    fn report_start(phase: &str);
 }
 
 fn observe_audio(shots: Query<(), Added<AudioPlayer>>) {
@@ -42,12 +40,13 @@ fn observe_audio(shots: Query<(), Added<AudioPlayer>>) {
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
-    report_start();
+    report_start("enter");
     async {
         let mut app = crate::boot::app(DefaultPlugins::new("Nara First Game")).await?;
         game::configure(&mut app)?;
-        app.add_systems(Last, observe_audio)?;
+        game::add_observers(&mut app)?;
         app.run()?;
+        report_start("done");
         Ok::<(), Box<dyn Error>>(())
     }
     .await

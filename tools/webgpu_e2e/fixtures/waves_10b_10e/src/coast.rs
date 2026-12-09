@@ -10,9 +10,9 @@ use nara::{
     },
 };
 
-use super::web::{Boat, Walker, camera_pose};
+use super::web::{Boat, SUNLIT_HOURS, Walker, camera_pose};
 
-pub fn populate(world: &mut World) -> Result<Entity, Box<dyn Error>> {
+pub(super) fn populate(world: &mut World) -> Result<(Entity, Entity), Box<dyn Error>> {
     let left = cameras(world);
     world.insert_resource(ShadowConfig3d {
         shadow_distance: 90.0,
@@ -47,8 +47,8 @@ pub fn populate(world: &mut World) -> Result<Entity, Box<dyn Error>> {
         ssr_strength: 0.7,
         ..Default::default()
     });
-    props(world)?;
-    Ok(left)
+    let emitter = props(world)?;
+    Ok((left, emitter))
 }
 
 fn cameras(world: &mut World) -> Entity {
@@ -74,30 +74,31 @@ fn cameras(world: &mut World) -> Entity {
         light_steps: 12,
         ..Default::default()
     });
-    let [left, _] = [0.0, 0.5].map(|x| {
+    let [left, _] = [true, false].map(|left| {
+        let x = if left { 0.0 } else { 0.5 };
         let viewport = NormalizedViewport::from_edges(x, 0.0, x + 0.5, 1.0).unwrap();
         world
             .spawn((
                 Camera3d::default()
-                    .with_order(i32::from(x > 0.0))
+                    .with_order(i32::from(!left))
                     .with_normalized_viewport(viewport)
                     .with_projection(Projection3d::Perspective {
                         fov_y: 50.0_f32.to_radians(),
                         near: 0.1,
                         far: None,
                     }),
-                camera_pose(0),
+                camera_pose(0, left),
                 AtmosphericSky3d {
                     ibl_update_interval_frames: 20,
                     ..AtmosphericSky3d::CLEAR
                 },
                 DayNightCycle3d {
-                    time_of_day_hours: 16.1,
-                    day_length_seconds: 180.0,
+                    time_of_day_hours: SUNLIT_HOURS,
+                    paused: true,
                     latitude_deg: 24.0,
                     ..Default::default()
                 },
-                // The elevated threshold exercises the toe on shaded terrain and the water at dusk.
+                // The elevated threshold exercises the low-light toe in shaded areas.
                 AutoExposure3d {
                     low_light_threshold_ev: 4.0,
                     ..Default::default()
@@ -212,7 +213,7 @@ fn prop(
     ));
 }
 
-fn props(world: &mut World) -> Result<(), Box<dyn Error>> {
+fn props(world: &mut World) -> Result<Entity, Box<dyn Error>> {
     let block = geometry::cuboid(Vec3::ONE)?;
     let sphere = geometry::sphere(0.5, 24, 16)?;
     let plaster = material(Color::rgb(0.76, 0.79, 0.75), 0.84, Vec3::ZERO)?;
@@ -299,27 +300,29 @@ fn props(world: &mut World) -> Result<(), Box<dyn Error>> {
             ..Default::default()
         },
     ));
-    world.spawn((
-        GpuParticleEmitter3d {
-            max_particles: 4096,
-            spawn_rate: 360.0,
-            burst_queue: 300,
-            lifetime_range: Vec2::new(0.7, 1.8),
-            spawn_shape: GpuParticleSpawnShape3d::Sphere { radius: 0.68 },
-            initial_velocity: Vec3::new(0.25, 2.2, 0.6),
-            velocity_spread: Vec3::splat(1.15),
-            gravity: -Vec3::Y * 4.4,
-            start_size: 0.18,
-            end_size: 0.06,
-            start_color: Color::rgba(0.56, 1.2, 1.6, 0.65),
-            end_color: Color::rgba(0.35, 0.59, 0.74, 0.0),
-            blend: VfxBlendMode::Alpha,
-            depth_collision: true,
-            soft_depth: 0.4,
-            wind_influence: 0.12,
-            ..Default::default()
-        },
-        Transform3d::from_xyz(1.2, 0.34, 9.0),
-    ));
-    Ok(())
+    let emitter = world
+        .spawn((
+            GpuParticleEmitter3d {
+                max_particles: 4096,
+                spawn_rate: 360.0,
+                burst_queue: 300,
+                lifetime_range: Vec2::new(0.7, 1.8),
+                spawn_shape: GpuParticleSpawnShape3d::Sphere { radius: 0.68 },
+                initial_velocity: Vec3::new(0.25, 2.2, 0.6),
+                velocity_spread: Vec3::splat(1.15),
+                gravity: -Vec3::Y * 4.4,
+                start_size: 0.18,
+                end_size: 0.06,
+                start_color: Color::rgba(0.56, 1.2, 1.6, 0.65),
+                end_color: Color::rgba(0.35, 0.59, 0.74, 0.0),
+                blend: VfxBlendMode::Alpha,
+                depth_collision: true,
+                soft_depth: 0.4,
+                wind_influence: 0.12,
+                ..Default::default()
+            },
+            Transform3d::from_xyz(1.2, 0.34, 9.0),
+        ))
+        .id();
+    Ok(emitter)
 }
