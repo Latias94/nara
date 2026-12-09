@@ -490,7 +490,7 @@ mod gpu {
         AmbientLight, CLOUD_SHADOW_LABEL, Camera3d, CloudShadowProjection, DirectionalLight,
         Gpu3dPass, Material3d, Mesh3d, MsaaSamples, NotShadowCaster, Projection3d, Render3dPlugin,
         RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-        ShadowConfig3d, StandardMaterial, WorldWind3d,
+        ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
@@ -1296,7 +1296,7 @@ mod gpu {
             noise_scale: 8.0,
             turbulence: 0.7,
         };
-        world.insert_resource(WorldWind3d { speed: 0.0, ..wind });
+        world.insert_resource(WorldWindState3d(WorldWind3d { speed: 0.0, ..wind }));
         let (still, _) = capture.draw(&world, &[image], &[view]);
         save_capture("grass-world-wind-rest", capture.extent, &still[0]);
         let centerline = |pixels: &[[u8; 4]], center: f32, height: f32| {
@@ -1327,7 +1327,7 @@ mod gpu {
         let height = 2.0_f32 / 3.0;
         let roots = patches.map(|x| centerline(&still[0], x, 0.03));
         let rest = patches.map(|x| centerline(&still[0], x, height));
-        world.insert_resource(wind);
+        world.insert_resource(WorldWindState3d(wind));
         let mut snapshots = Vec::new();
         for time in [0.0, 0.41, 2.0] {
             world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs_f32(time);
@@ -1672,7 +1672,7 @@ mod gpu {
             turbulence: 0.45,
             ..Default::default()
         };
-        world.insert_resource(wind);
+        world.insert_resource(WorldWindState3d(wind));
         let tree = ProceduralTree3d::generate(&TreeParams {
             height: 6.4,
             branch_levels: 2,

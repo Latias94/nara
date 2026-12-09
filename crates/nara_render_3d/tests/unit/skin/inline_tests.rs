@@ -1,7 +1,12 @@
 use nara_app::App;
+use nara_asset::model::SkeletonAsset;
 use nara_asset::model::SkeletonJoint;
+use nara_core::Mat4;
 use nara_core::{Affine3A, Vec3};
+use nara_ecs::World;
+use nara_scene::spatial::GlobalTransform3d;
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, Transform3d};
+use std::sync::Arc;
 
 use super::*;
 
@@ -72,7 +77,7 @@ fn extraction_palette_and_socket_share_the_completed_ik_pose() {
     let target = Vec3::new(10.8, 2.0, -1.7);
     world.spawn(TwoBoneIk3d::new(root, mid, tip, target));
     let socket = world
-        .spawn(BoneSocket::new(BoneSocketTarget::Entity(tip)))
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(tip.into())))
         .id();
     let skeleton = SkeletonAsset::new(vec![
         SkeletonJoint {

@@ -23,9 +23,9 @@ use crate::{
         Camera3dSource, Collider3dSource, ColliderSource, Decal3dSource, DirectionalLight,
         EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource,
         ParticleEmitter3dSource, PointLight, Projection3dSource, ReflectionProbe3dSource,
-        RigidBody3dSource, Sensor3d, SkyboxSource, SpatialAudio3d, SpotLight, SpriteAnimatorSource,
-        SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource, Transform2d,
-        Transform3d, Visibility,
+        RigidBody3dSource, Sensor3d, SkyboxSource, SpatialAudio3d, Spline2d, Spline3d, SpotLight,
+        SpriteAnimatorSource, SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource,
+        Transform2d, Transform3d, Visibility,
     },
     prefab_identity::visit_entity_references_mut,
     spatial::MorphWeights3d,
@@ -105,6 +105,8 @@ impl CookedRegistry {
         builtins
             .register::<Name>()?
             .register::<Tags>()?
+            .register::<Spline2d>()?
+            .register::<Spline3d>()?
             .register::<Transform2d>()?
             .register::<Transform3d>()?
             .register::<MorphWeights3d>()?

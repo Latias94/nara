@@ -1,66 +1,20 @@
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{
-    Component, Entity, bevy_ecs,
+    Entity, bevy_ecs,
     prelude::{Commands, IntoScheduleConfigs, Query, Res},
 };
 use nara_physics3d::{MassProperties3d, Physics3dSet, RigidBody3d, StepForce3d, Velocity3d};
-use nara_render_3d::WorldWind3d;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d, propagate_spatial_3d};
+use nara_render_data::{WorldWind3d, WorldWindState3d};
+use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
 
 use crate::{Water3d, WaterSurfaceSample};
 
-/// Samples water under a dynamic hull and applies hydrostatic buoyancy and drag through
-/// [`StepForce3d`] so Rapier integrates buoyancy alongside gravity and user [`ExternalForce3d`](nara_physics3d::ExternalForce3d)
-/// in the same substep accumulator, then clears the fluid contribution after the step.
-#[derive(Clone, Debug, Component)]
-#[require(Transform3d, Velocity3d)]
-pub struct WaterFloater3d {
-    pub sample_points: Vec<Vec3>,
-    /// Total buoyancy at the maximum draft, per unit fluid density.
-    pub buoyancy_force: f32,
-    /// Fluid density multiplier (1.0 for fresh water).
-    pub fluid_density: f32,
-    /// Point drag coefficient. It scales a combination of linear and quadratic drag.
-    pub linear_drag: f32,
-    pub angular_drag: f32,
-    pub max_submersion_depth: f32,
-    pub enabled: bool,
-}
-
-impl Default for WaterFloater3d {
-    fn default() -> Self {
-        Self {
-            sample_points: vec![Vec3::ZERO],
-            buoyancy_force: 30.0,
-            fluid_density: 1.0,
-            linear_drag: 5.0,
-            angular_drag: 2.0,
-            max_submersion_depth: 1.0,
-            enabled: true,
-        }
-    }
-}
-
-impl WaterFloater3d {
-    /// Four probes on a rectangle at local Y = `draft_offset_y`.
-    pub fn hull_box(half_extents: Vec3, draft_offset_y: f32) -> Self {
-        Self {
-            sample_points: [-1.0, 1.0]
-                .into_iter()
-                .flat_map(|x| {
-                    [-1.0, 1.0].into_iter().map(move |z| {
-                        Vec3::new(x * half_extents.x, draft_offset_y, z * half_extents.z)
-                    })
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-}
+pub use nara_render_data::WaterFloater3d;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     nara_scene::spatial::register_spatial_3d(app.world_mut()?);
+    app.register_required_components::<WaterFloater3d, Velocity3d>(crate::WORLD_3D_PLUGIN_ID)?;
     app.add_systems(
         CoreStage::FixedUpdate,
         (propagate_spatial_3d, apply_water_forces)
@@ -86,12 +40,14 @@ struct FloaterBody {
 fn apply_water_forces(
     mut commands: Commands,
     time: Res<FixedTime>,
-    wind: Option<Res<WorldWind3d>>,
+    wind: Option<Res<WorldWindState3d>>,
+    authored_wind: Query<(Entity, &WorldWind3d)>,
     waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
     mut hulls: Query<FloaterBody>,
 ) {
     let seconds = time.elapsed().as_secs_f64();
-    let world_wind = wind.as_deref().copied();
+    let world_wind =
+        WorldWind3d::select(authored_wind.iter()).or_else(|| wind.map(|state| state.0));
     for hull in &mut hulls {
         let floater = hull.floater;
         let mut force = Vec3::ZERO;
@@ -196,6 +152,7 @@ mod tests {
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsWorld3d};
 
     use super::*;
+    use nara_scene::spatial::Transform3d;
 
     fn run_hull(
         water: Water3d,

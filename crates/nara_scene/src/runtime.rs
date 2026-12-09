@@ -544,6 +544,8 @@ impl Plugin for ScenePlugin {
             })?;
         let loader = SceneAssetLoader::default();
         app.ensure_schema::<crate::Tags>()
+            .and_then(|app| app.ensure_schema::<crate::Spline2d>())
+            .and_then(|app| app.ensure_schema::<crate::Spline3d>())
             .and_then(|app| app.register_schema::<PrefabOrigin>())
             .and_then(|app| app.register_schema::<PrefabMember>())
             .map_err(|error| PluginError::SetupFailed {

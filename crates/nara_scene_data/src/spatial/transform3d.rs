@@ -3,10 +3,14 @@ use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec4, try_decompose_affine_trs
 
 use super::InheritedVisibility;
 
+#[cfg(feature = "schema")]
+#[path = "transform3d_value.rs"]
+mod schema_value;
+
 /// A local 3D transform relative to its parent, or to world space on a root.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(
-    any(feature = "authoring", feature = "cooked"),
+    feature = "schema",
     derive(nara_reflect::Schema),
     schema(
         crate = "nara_reflect",

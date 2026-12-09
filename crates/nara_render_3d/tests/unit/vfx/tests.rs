@@ -397,7 +397,7 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
     let socket = world
         .spawn(BoneSocket {
             local_offset: Transform3d::from_translation(Vec3::NEG_Z),
-            ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
     let mut particles = emitter();

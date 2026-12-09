@@ -8,7 +8,7 @@ use super::{
 
 pub(super) enum Operation {
     LookAt(LookAtIk3d),
-    TwoBone(TwoBoneIk3d),
+    TwoBone(two_bone::ResolvedTwoBone),
     Socket(Option<Entity>),
 }
 
@@ -44,7 +44,7 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
         let path = hierarchy_path(world, entity);
         let joint = path
             .as_ref()
-            .and_then(|_| socket::resolve_target(world, socket));
+            .and_then(|_| socket::resolve_target(world, entity, socket));
         let depth = path.as_ref().map_or(usize::MAX, Vec::len);
         let mut inputs = path.unwrap_or_default();
         let joint = joint.filter(|&joint| {
@@ -74,7 +74,12 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
             && let Some(mut inputs) = hierarchy_path(world, entity)
         {
             let depth = inputs.len();
-            add_input(world, &mut inputs, solver.target_entity);
+            if let Some(target) = solver.target_entity {
+                let Some(target) = target.resolve(world, entity) else {
+                    continue;
+                };
+                add_input(world, &mut inputs, Some(target));
+            }
             candidates.push(Candidate {
                 entity,
                 depth,
@@ -88,21 +93,22 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
         if solver.enabled
             && solver.weight.is_finite()
             && solver.weight > 0.0
+            && let Some(solver) = two_bone::ResolvedTwoBone::resolve(world, entity, solver)
             && let Some((depth, mut inputs)) = two_bone::validate_chain(world, &solver)
         {
             add_input(world, &mut inputs, solver.target_entity);
             if let Some(IkPole3d::Entity(pole)) = solver.pole {
-                add_input(world, &mut inputs, Some(pole));
+                add_input(world, &mut inputs, pole.resolve(world, entity));
             }
             candidates.push(Candidate {
                 entity,
                 depth,
-                operation: Operation::TwoBone(solver),
                 writes: [
                     Some(solver.root),
                     Some(solver.mid),
                     solver.align_tip_rotation.map(|_| solver.tip),
                 ],
+                operation: Operation::TwoBone(solver),
                 inputs,
             });
         }

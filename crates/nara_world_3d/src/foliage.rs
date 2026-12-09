@@ -21,7 +21,7 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{FoliageField3dSource, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 
 use crate::{
@@ -74,34 +74,40 @@ pub struct FoliageField3d {
 
 impl FoliageField3d {
     pub fn new(heightfield: Arc<Heightfield3dAsset>) -> Self {
+        Self::from_source(heightfield, &FoliageField3dSource::default())
+    }
+
+    pub(crate) fn from_source(
+        heightfield: Arc<Heightfield3dAsset>,
+        source: &FoliageField3dSource,
+    ) -> Self {
         Self {
             heightfield,
-            max_blades: 262_144,
-            view_distance: 85.0,
-            lod_distance: 35.0,
-            spacing: 0.30,
-            blade_width: 0.07,
-            blade_height_min: 0.38,
-            blade_height_max: 0.85,
-            min_elevation: 0.35,
-            max_slope_cos: 0.78,
-            splat_channel: None,
-            splat_threshold: 0.25,
-            root_color: Color::rgb(0.037, 0.105, 0.022),
-            tip_color: Color::rgb(0.15, 0.38, 0.062),
-            dry_tip_color: Color::rgb(0.47, 0.40, 0.115),
-            subsurface_color: Color::rgb(0.34, 0.45, 0.085),
-            use_world_wind: true,
-            wind_direction: Vec2::new(0.85, 0.52).normalize(),
-            wind_strength: 0.30,
-            wind_speed: 1.8,
-            wind_gust_scale: 0.42,
-            seed: 0,
-            enabled: true,
+            max_blades: source.max_blades,
+            view_distance: source.view_distance,
+            lod_distance: source.lod_distance,
+            spacing: source.spacing,
+            blade_width: source.blade_width,
+            blade_height_min: source.blade_height_min,
+            blade_height_max: source.blade_height_max,
+            min_elevation: source.min_elevation,
+            max_slope_cos: source.max_slope_cos,
+            splat_channel: source.splat_channel,
+            splat_threshold: source.splat_threshold,
+            root_color: source.root_color,
+            tip_color: source.tip_color,
+            dry_tip_color: source.dry_tip_color,
+            subsurface_color: source.subsurface_color,
+            use_world_wind: source.use_world_wind,
+            wind_direction: source.wind_direction,
+            wind_strength: source.wind_strength,
+            wind_speed: source.wind_speed,
+            wind_gust_scale: source.wind_gust_scale,
+            seed: source.seed,
+            enabled: source.enabled,
         }
     }
 }
-
 impl PartialEq for FoliageField3d {
     fn eq(&self, other: &Self) -> bool {
         // Each immutable heightfield revision identifies its sample data.

@@ -1,4 +1,3 @@
-#![cfg(all(feature = "physics", feature = "interaction"))]
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
@@ -183,7 +182,6 @@ fn model_app(source: RuntimeAssetSource) -> App {
     app
 }
 
-#[cfg(all(feature = "physics", feature = "interaction"))]
 #[test]
 fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scene_wall() {
     use nara_app::FixedTime;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_ecs::{
-    Component, DetectChanges, DetectChangesMut, Entity, World,
+    DetectChanges, DetectChangesMut, Entity, World,
     bevy_ecs::{change_detection::Tick, error::BevyError},
 };
 use nara_scene::spatial::{
@@ -9,60 +9,19 @@ use nara_scene::spatial::{
     register_spatial_3d,
 };
 
-use nara_render_3d::{MeshSkin3d, ModelInstance3d};
+use nara_render_data::{MeshSkin3d, ModelInstance3d};
 
 use super::{PoseState, hierarchy_path, math, parent_affine, propagate};
 
-/// A direct joint handle, or a name scoped to a live skin or model instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BoneSocketTarget {
-    Entity(Entity),
-    Named {
-        skeleton_entity: Entity,
-        bone_name: String,
-    },
-}
+pub use nara_render_data::{BoneSocket, BoneSocketTarget};
 
-/// Attaches this entity and its hierarchy to a solved joint. Named bindings are resolved against
-/// the current skin hierarchy every frame, including after model replacement. The local TRS may
-/// approximate a sheared parent-space matrix. The published world pose keeps the exact affine.
-#[derive(Component, Clone, Debug, PartialEq)]
-#[require(Transform3d)]
-pub struct BoneSocket {
-    pub target: BoneSocketTarget,
-    pub local_offset: Transform3d,
-    /// Include the bone's affine scale and shear. When false, use an orthonormal bone basis.
-    pub inherit_scale: bool,
-    /// Temporarily override local visibility while the binding is invalid. The previous policy
-    /// is restored on resolution, disabling this option, or removing the socket.
-    pub hide_when_unresolved: bool,
-}
-
-impl BoneSocket {
-    #[must_use]
-    pub fn new(target: BoneSocketTarget) -> Self {
-        Self {
-            target,
-            local_offset: Transform3d::IDENTITY,
-            inherit_scale: false,
-            hide_when_unresolved: true,
-        }
-    }
-}
-
-impl Default for BoneSocket {
-    fn default() -> Self {
-        Self::new(BoneSocketTarget::Entity(Entity::PLACEHOLDER))
-    }
-}
-
-pub(super) fn resolve_target(world: &World, socket: &BoneSocket) -> Option<Entity> {
+pub(super) fn resolve_target(world: &World, owner: Entity, socket: &BoneSocket) -> Option<Entity> {
     let joint = match &socket.target {
-        BoneSocketTarget::Entity(entity) => Some(*entity),
+        BoneSocketTarget::Entity(entity) => entity.resolve(world, owner),
         BoneSocketTarget::Named {
             skeleton_entity,
             bone_name,
-        } => named_joint(world, *skeleton_entity, bone_name),
+        } => named_joint(world, skeleton_entity.resolve(world, owner)?, bone_name),
     }?;
     valid_joint(world, joint).then_some(joint)
 }

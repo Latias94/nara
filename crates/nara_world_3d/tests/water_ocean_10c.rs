@@ -55,7 +55,7 @@ mod native {
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
         GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dPlugin,
         RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-        StandardMaterial, WorldWind3d, geometry,
+        StandardMaterial, WorldWind3d, WorldWindState3d, geometry,
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
@@ -451,7 +451,7 @@ mod native {
             speed: 0.0,
             ..Default::default()
         };
-        world.insert_resource(wind);
+        world.insert_resource(WorldWindState3d(wind));
         let water = world
             .spawn((
                 Water3d {
@@ -481,7 +481,7 @@ mod native {
                 .all(|texel| texel[1] == 0.0)
         );
 
-        world.resource_mut::<WorldWind3d>().speed = 14.0;
+        world.resource_mut::<WorldWindState3d>().0.speed = 14.0;
         test.measure(water);
         let windy = test.draw(&mut world, camera, shot, 0.0);
         let [displacement, normal] = test.take_capture().ocean.unwrap();

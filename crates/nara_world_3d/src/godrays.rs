@@ -1,72 +1,18 @@
 use crate::shader::builtin::GODRAYS_3D;
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Color, Vec2};
-use nara_ecs::{Component, World};
+use nara_core::Vec2;
+use nara_ecs::World;
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 
 use crate::gpu::{
-    CascadeUniform, ComponentQuery, VolumeInputs, VolumePass, VolumeView, finite, rgb,
-    sampler_layout, sanitized_tint, shader_module, texture_layout, volume_extent, volume_texture,
+    CascadeUniform, ComponentQuery, VolumeInputs, VolumePass, VolumeView, rgb, sampler_layout,
+    shader_module, texture_layout, volume_extent, volume_texture,
 };
 
 /// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
 /// query order supplies the settings for all views with a directional shadow map.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
-pub struct VolumetricGodrays3d {
-    pub enabled: bool,
-    pub intensity: f32,
-    pub density: f32,
-    pub anisotropy: f32,
-    pub temporal_blend: f32,
-    pub dust_strength: f32,
-    /// Base dust noise frequency in inverse metres.
-    pub dust_scale: f32,
-    pub max_distance: f32,
-    pub ray_steps: u32,
-    pub tint: Color,
-    pub resolution_scale: f32,
-}
-
-impl Default for VolumetricGodrays3d {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            intensity: 0.42,
-            density: 0.022,
-            anisotropy: 0.78,
-            temporal_blend: 0.78,
-            dust_strength: 0.52,
-            dust_scale: 0.11,
-            max_distance: 110.0,
-            ray_steps: 24,
-            tint: Color::WHITE,
-            resolution_scale: 0.5,
-        }
-    }
-}
-
-impl VolumetricGodrays3d {
-    /// Replaces nonfinite settings and clamps scattering, range, and the sampling budget.
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        let defaults = Self::default();
-        Self {
-            enabled: self.enabled,
-            intensity: finite(self.intensity, defaults.intensity).clamp(0.0, 64.0),
-            density: finite(self.density, defaults.density).clamp(0.0, 2.0),
-            anisotropy: finite(self.anisotropy, defaults.anisotropy).clamp(-0.95, 0.95),
-            temporal_blend: finite(self.temporal_blend, defaults.temporal_blend).clamp(0.0, 0.97),
-            dust_strength: finite(self.dust_strength, defaults.dust_strength).clamp(0.0, 1.0),
-            dust_scale: finite(self.dust_scale, defaults.dust_scale).clamp(1e-4, 4.0),
-            max_distance: finite(self.max_distance, defaults.max_distance).clamp(0.0, 20_000.0),
-            ray_steps: self.ray_steps.clamp(8, 48),
-            tint: sanitized_tint(self.tint),
-            resolution_scale: finite(self.resolution_scale, defaults.resolution_scale)
-                .clamp(0.25, 1.0),
-        }
-    }
-}
+pub use nara_render_data::VolumetricGodrays3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

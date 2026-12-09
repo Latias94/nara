@@ -488,9 +488,7 @@ impl Gpu3dPass {
         self.uploaded = None;
         self.selected_for_target = false;
         self.shared_plans.get_mut().clear();
-        self.wind = world
-            .get_resource::<crate::WorldWind3d>()
-            .copied()
+        self.wind = crate::WorldWind3d::from_world(world)
             .unwrap_or_default()
             .sanitized();
         self.wind_time = frame

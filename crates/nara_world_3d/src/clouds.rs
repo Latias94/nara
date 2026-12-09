@@ -2,8 +2,8 @@ use std::sync::Weak;
 
 use crate::shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D};
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Component, World};
+use nara_core::{Vec2, Vec3};
+use nara_ecs::World;
 use nara_render_3d::{
     CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3d, RenderFeature3dPrepare,
     RenderFeature3dView,
@@ -15,110 +15,12 @@ use nara_render_core::{
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeInputs, VolumePass, VolumeView, compute_pipeline,
-    copy_uniform, finite, rgb, sampler_entry, sampler_layout, sanitized_tint, shader_module,
-    texture_entry, texture_layout, uniform_entry, virtual_elapsed, volume_extent, volume_texture,
+    copy_uniform, rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
+    uniform_entry, virtual_elapsed, volume_extent, volume_texture,
 };
 
 /// A world-wide cloud layer. The renderer uses the first enabled layer in ECS query order.
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
-pub struct VolumetricClouds3d {
-    pub enabled: bool,
-    /// Radius in metres of the planet beneath the view.
-    pub planet_radius: f32,
-    pub base_altitude: f32,
-    pub layer_thickness: f32,
-    pub coverage: f32,
-    pub density: f32,
-    pub detail_erosion: f32,
-    pub wind_velocity: Vec2,
-    pub cloud_scale: f32,
-    /// Reciprocal of the weather tile's world-space width in metres.
-    pub weather_scale: f32,
-    pub weather_contrast: f32,
-    /// Favors broad tops on vertically developed clouds.
-    pub anvil_bias: f32,
-    pub temporal_blend: f32,
-    pub shadow_strength: f32,
-    /// Width in metres of the square ground shadow projection around each view.
-    pub shadow_extent: f32,
-    pub ray_steps: u32,
-    pub light_steps: u32,
-    pub forward_scattering: f32,
-    pub silver_lining: f32,
-    pub ambient_tint: Color,
-    pub resolution_scale: f32,
-}
-
-impl Default for VolumetricClouds3d {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            planet_radius: 500_000.0,
-            base_altitude: 140.0,
-            layer_thickness: 130.0,
-            coverage: 0.48,
-            density: 0.045,
-            detail_erosion: 0.35,
-            wind_velocity: Vec2::new(4.5, 1.8),
-            cloud_scale: 0.0022,
-            weather_scale: 1.0 / 12_000.0,
-            weather_contrast: 0.92,
-            anvil_bias: 0.25,
-            temporal_blend: 0.88,
-            shadow_strength: 0.72,
-            shadow_extent: 4096.0,
-            ray_steps: 32,
-            light_steps: 6,
-            forward_scattering: 0.68,
-            silver_lining: 0.45,
-            ambient_tint: Color::WHITE,
-            resolution_scale: 0.5,
-        }
-    }
-}
-
-impl VolumetricClouds3d {
-    /// Replaces nonfinite settings and clamps the layer, scattering, and sampling budget.
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        let defaults = Self::default();
-        let wind = |value, fallback| finite(value, fallback).clamp(-1000.0, 1000.0);
-        let planet_radius =
-            finite(self.planet_radius, defaults.planet_radius).clamp(10_000.0, 100_000_000.0);
-        Self {
-            enabled: self.enabled,
-            planet_radius,
-            base_altitude: finite(self.base_altitude, defaults.base_altitude)
-                .clamp((-planet_radius + 1.0).max(-16_000.0), 16_000.0),
-            layer_thickness: finite(self.layer_thickness, defaults.layer_thickness)
-                .clamp(0.01, 8192.0),
-            coverage: finite(self.coverage, defaults.coverage).clamp(0.0, 1.0),
-            density: finite(self.density, defaults.density).clamp(0.0, 2.0),
-            detail_erosion: finite(self.detail_erosion, defaults.detail_erosion).clamp(0.0, 1.0),
-            wind_velocity: Vec2::new(
-                wind(self.wind_velocity.x, defaults.wind_velocity.x),
-                wind(self.wind_velocity.y, defaults.wind_velocity.y),
-            ),
-            cloud_scale: finite(self.cloud_scale, defaults.cloud_scale).clamp(1e-5, 1.0),
-            weather_scale: finite(self.weather_scale, defaults.weather_scale).clamp(1e-7, 0.02),
-            weather_contrast: finite(self.weather_contrast, defaults.weather_contrast)
-                .clamp(0.0, 2.0),
-            anvil_bias: finite(self.anvil_bias, defaults.anvil_bias).clamp(0.0, 1.0),
-            temporal_blend: finite(self.temporal_blend, defaults.temporal_blend).clamp(0.0, 0.97),
-            shadow_strength: finite(self.shadow_strength, defaults.shadow_strength).clamp(0.0, 1.0),
-            shadow_extent: finite(self.shadow_extent, defaults.shadow_extent)
-                .clamp(64.0, 100_000.0),
-            ray_steps: self.ray_steps.clamp(8, 64),
-            light_steps: self.light_steps.clamp(2, 12),
-            forward_scattering: finite(self.forward_scattering, defaults.forward_scattering)
-                .clamp(0.0, 0.95),
-            silver_lining: finite(self.silver_lining, defaults.silver_lining).clamp(0.0, 1.0),
-            ambient_tint: sanitized_tint(self.ambient_tint),
-            resolution_scale: finite(self.resolution_scale, defaults.resolution_scale)
-                .clamp(0.25, 1.0),
-        }
-    }
-}
+pub use nara_render_data::VolumetricClouds3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -5,13 +5,13 @@ use std::{
 
 use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Aabb3d, Color, Mat3, Mat4, Vec3};
+use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
 use nara_ecs::{Component, World};
 use nara_render_3d::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
 };
 use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
-use nara_render_data::RenderLayers;
+use nara_render_data::{RenderLayers, Terrain3dSource};
 use nara_scene::spatial::Transform3d;
 
 use crate::{
@@ -23,25 +23,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TerrainLayer3d {
-    pub base_color: Color,
-    pub roughness: f32,
-    pub metallic: f32,
-    /// Repeats of the procedural detail per local unit.
-    pub uv_scale: f32,
-}
-
-impl Default for TerrainLayer3d {
-    fn default() -> Self {
-        Self {
-            base_color: Color::rgb(0.21, 0.33, 0.13),
-            roughness: 0.85,
-            metallic: 0.0,
-            uv_scale: 1.0,
-        }
-    }
-}
+pub use nara_render_data::TerrainLayer3d;
 
 /// A finite heightfield rendered with camera-centered, nested levels of detail.
 #[derive(Clone, Debug, Component)]
@@ -64,20 +46,26 @@ pub struct Terrain3d {
 
 impl Terrain3d {
     pub fn new(heightfield: impl Into<Arc<Heightfield3dAsset>>) -> Self {
+        Self::from_source(heightfield.into(), &Terrain3dSource::default())
+    }
+
+    pub(crate) fn from_source(
+        heightfield: Arc<Heightfield3dAsset>,
+        source: &Terrain3dSource,
+    ) -> Self {
         Self {
-            heightfield: heightfield.into(),
-            layers: [TerrainLayer3d::default(); 4],
-            slope_layer: None,
-            slope_start: 0.15,
-            slope_end: 0.45,
-            lod_rings: 4,
-            ring_grid_resolution: 32,
-            skirt_depth: 1.0,
-            render_layers: RenderLayers::DEFAULT,
+            heightfield,
+            layers: std::array::from_fn(|i| source.layers.get(i).copied().unwrap_or_default()),
+            slope_layer: source.slope_layer,
+            slope_start: source.slope_start,
+            slope_end: source.slope_end,
+            lod_rings: source.lod_rings,
+            ring_grid_resolution: source.ring_grid_resolution,
+            skirt_depth: source.skirt_depth,
+            render_layers: source.render_layers,
         }
     }
 }
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TerrainUniform {

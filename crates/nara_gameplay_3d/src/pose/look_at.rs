@@ -5,59 +5,12 @@ use std::{
 
 use nara_app::VirtualTime;
 use nara_core::{Quat, Vec3};
-use nara_ecs::{Component, Entity, World, bevy_ecs::error::BevyError};
+use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
 use nara_scene::spatial::{ChildOf, Transform3d};
 
 use super::{PoseState, joint, math, parent_affine, propagate_pose, set_rotation, target_position};
 
-/// A look-at constraint on the entity's own bone. The first unprocessed local orientation is
-/// its reference pose, captured before animation when possible. It stays fixed until the
-/// component is removed or the bone is reparented. Yaw and pitch are relative to that pose.
-/// Each frame blends the clamped orientation with the current animation/base pose.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
-#[require(Transform3d)]
-pub struct LookAtIk3d {
-    /// Target in world space when `target_entity` is absent.
-    pub target: Vec3,
-    pub target_entity: Option<Entity>,
-    /// Point in the target entity's local space.
-    pub target_offset: Vec3,
-    pub forward_axis: Vec3,
-    pub up_axis: Vec3,
-    pub max_yaw_rad: f32,
-    pub max_pitch_rad: f32,
-    pub weight: f32,
-    /// Maximum local angular displacement per second of virtual time.
-    pub max_angular_speed_rad_per_sec: Option<f32>,
-    pub enabled: bool,
-}
-
-impl LookAtIk3d {
-    #[must_use]
-    pub fn new(target: Vec3) -> Self {
-        Self {
-            target,
-            ..Self::default()
-        }
-    }
-}
-
-impl Default for LookAtIk3d {
-    fn default() -> Self {
-        Self {
-            target: Vec3::ZERO,
-            target_entity: None,
-            target_offset: Vec3::ZERO,
-            forward_axis: Vec3::NEG_Z,
-            up_axis: Vec3::Y,
-            max_yaw_rad: PI,
-            max_pitch_rad: FRAC_PI_2,
-            weight: 1.0,
-            max_angular_speed_rad_per_sec: None,
-            enabled: true,
-        }
-    }
-}
+pub use nara_render_data::LookAtIk3d;
 
 pub(super) struct ReferencePose {
     parent: Option<Entity>,
@@ -237,7 +190,10 @@ fn orientation(
     let target = target_position(
         world,
         solver.target,
-        solver.target_entity,
+        match solver.target_entity {
+            Some(target) => Some(target.resolve(world, entity)?),
+            None => None,
+        },
         solver.target_offset,
     )?;
     let direction = target.as_dvec3() - global.translation.as_dvec3();

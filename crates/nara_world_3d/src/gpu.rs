@@ -424,11 +424,6 @@ pub(crate) fn rgb(color: Color) -> Vec3 {
     Vec3::new(color.r, color.g, color.b).map(|value| finite(value, 0.0).clamp(0.0, 65_504.0))
 }
 
-pub(crate) fn sanitized_tint(color: Color) -> Color {
-    let [r, g, b] = rgb(color).to_array();
-    Color::rgba(r, g, b, finite(color.a, 1.0).clamp(0.0, 1.0))
-}
-
 pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }

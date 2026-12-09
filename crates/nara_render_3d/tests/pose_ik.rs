@@ -164,9 +164,9 @@ fn analytical_ik_reaches_in_rotated_uniform_and_nonuniform_parent_spaces() {
         let target_entity = spawn(world, target_pose, None);
         let pole_entity = spawn(world, Transform3d::from_translation(pole), None);
         let mut constraint = world.get_mut::<TwoBoneIk3d>(solver).unwrap();
-        constraint.target_entity = Some(target_entity);
+        constraint.target_entity = Some(target_entity.into());
         constraint.target_offset = Vec3::X * 0.1;
-        constraint.pole = Some(IkPole3d::Entity(pole_entity));
+        constraint.pole = Some(IkPole3d::Entity(pole_entity.into()));
         tick(&mut app);
         assert_position(position(app.world(), tip), target);
         let world = app.world_mut().unwrap();
@@ -368,11 +368,11 @@ fn invalid_missing_and_cyclic_ik_chains_leave_transforms_untouched() {
     tick(&mut app);
     assert_eq!(bones.map(|entity| local(app.world(), entity)), original);
     let world = app.world_mut().unwrap();
-    world.get_mut::<TwoBoneIk3d>(solver).unwrap().mid = root;
+    world.get_mut::<TwoBoneIk3d>(solver).unwrap().mid = root.into();
     tick(&mut app);
     assert_eq!(bones.map(|entity| local(app.world(), entity)), original);
     let world = app.world_mut().unwrap();
-    world.get_mut::<TwoBoneIk3d>(solver).unwrap().mid = mid;
+    world.get_mut::<TwoBoneIk3d>(solver).unwrap().mid = mid.into();
     world.entity_mut(root).insert(ChildOf(tip));
     tick(&mut app);
     assert_eq!(bones.map(|entity| local(app.world(), entity)), original);
@@ -410,7 +410,7 @@ fn look_at_exact_aim_with_custom_axes_and_a_nonuniform_parent() {
     let offset = Vec3::new(0.1, 0.2, -0.3);
     world.entity_mut(bone).insert(LookAtIk3d {
         forward_axis: axis,
-        target_entity: Some(target),
+        target_entity: Some(target.into()),
         target_offset: offset,
         ..Default::default()
     });
@@ -628,7 +628,7 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
     let scaled = world
         .spawn(BoneSocket {
             inherit_scale: true,
-            ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
     let parent = world
@@ -643,7 +643,7 @@ fn sockets_follow_post_ik_affines_and_propagate_parented_grandchildren_before_ex
         .spawn((
             BoneSocket {
                 local_offset: offset,
-                ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+                ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
             },
             ChildOf(parent),
         ))
@@ -697,7 +697,7 @@ fn sockets_restore_visibility_and_rebind_names_and_reject_singular_parents() {
         .spawn((
             Visibility::Visible,
             BoneSocket::new(BoneSocketTarget::Named {
-                skeleton_entity: skeleton,
+                skeleton_entity: skeleton.into(),
                 bone_name: "Hand".into(),
             }),
         ))
@@ -780,18 +780,18 @@ fn socket_dependencies_are_solved_target_and_parent_first() {
     let socket = world
         .spawn(BoneSocket {
             local_offset: Transform3d::from_translation(Vec3::X),
-            ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
     let relay = spawn(world, Transform3d::from_translation(Vec3::Z), Some(socket));
     world.entity_mut(end).insert((
-        BoneSocket::new(BoneSocketTarget::Entity(relay)),
+        BoneSocket::new(BoneSocketTarget::Entity(relay.into())),
         ChildOf(socket),
     ));
     tick(&mut app);
     assert_position(position(app.world(), end), Vec3::new(2.0, 2.0, 4.0));
     let world = app.world_mut().unwrap();
-    world.get_mut::<BoneSocket>(socket).unwrap().target = BoneSocketTarget::Entity(end);
+    world.get_mut::<BoneSocket>(socket).unwrap().target = BoneSocketTarget::Entity(end.into());
     let previous = local(world, socket);
     tick(&mut app);
     assert_eq!(local(app.world(), socket), previous);
@@ -903,7 +903,7 @@ fn named_socket_resolves_hydrated_model_primitives_and_replaced_joints() {
     let root = world.spawn(Transform3d::from_xyz(2.0, 0.0, 0.0)).id();
     let socket = world
         .spawn(BoneSocket::new(BoneSocketTarget::Named {
-            skeleton_entity: root,
+            skeleton_entity: root.into(),
             bone_name: "Grip".into(),
         }))
         .id();
@@ -1040,7 +1040,7 @@ fn two_bone_preserves_sub_ulp_link_lengths_and_target_offsets_far_from_origin() 
     world.get_mut::<Transform3d>(root).unwrap().translation = origin;
     let target_entity = spawn(world, Transform3d::from_translation(origin), None);
     world.spawn(TwoBoneIk3d {
-        target_entity: Some(target_entity),
+        target_entity: Some(target_entity.into()),
         target_offset,
         ..TwoBoneIk3d::new(root, mid, tip, Vec3::ZERO)
     });
@@ -1212,7 +1212,7 @@ fn look_at_samples_the_post_solve_offset_of_a_deeper_target_branch() {
         .spawn((ChildOf(branch), LookAtIk3d::new(Vec3::new(1.0, 0.0, 2.0))))
         .id();
     world.entity_mut(shallow).insert(LookAtIk3d {
-        target_entity: Some(deep),
+        target_entity: Some(deep.into()),
         target_offset: Vec3::NEG_Z,
         ..Default::default()
     });
@@ -1237,7 +1237,7 @@ fn two_bone_reads_the_solved_socket_target_and_pole_ancestor_in_the_same_frame()
         ))
         .id();
     let socket = world
-        .spawn(BoneSocket::new(BoneSocketTarget::Entity(driver)))
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(driver.into())))
         .id();
     let pole = spawn(
         world,
@@ -1246,9 +1246,9 @@ fn two_bone_reads_the_solved_socket_target_and_pole_ancestor_in_the_same_frame()
     );
     let target_offset = 0.5 * Vec3::Y;
     world.spawn(TwoBoneIk3d {
-        target_entity: Some(socket),
+        target_entity: Some(socket.into()),
         target_offset,
-        pole: Some(IkPole3d::Entity(pole)),
+        pole: Some(IkPole3d::Entity(pole.into())),
         ..TwoBoneIk3d::new(root, mid, tip, Vec3::ZERO)
     });
     tick(&mut app);
@@ -1286,7 +1286,7 @@ fn sockets_publish_full_world_matrices_under_a_parent_that_would_shear_local_trs
                 BoneSocket {
                     inherit_scale,
                     local_offset: offset,
-                    ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+                    ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
                 },
             ))
             .id();
@@ -1353,7 +1353,7 @@ fn named_socket_falls_back_to_model_skin_when_the_explicit_joint_is_dead() {
     world.despawn(removed);
     let socket = world
         .spawn(BoneSocket::new(BoneSocketTarget::Named {
-            skeleton_entity: root,
+            skeleton_entity: root.into(),
             bone_name: "Grip".into(),
         }))
         .id();
@@ -1393,7 +1393,7 @@ fn named_socket_scopes_duplicate_bone_names_to_the_requested_model_instance() {
     let sockets = [root, nested].map(|skeleton_entity| {
         world
             .spawn(BoneSocket::new(BoneSocketTarget::Named {
-                skeleton_entity,
+                skeleton_entity: skeleton_entity.into(),
                 bone_name: "Grip".into(),
             }))
             .id()
@@ -1418,15 +1418,15 @@ fn unresolved_sockets_invalidate_chained_targets_even_when_the_upstream_socket_i
     let a = world
         .spawn(BoneSocket {
             hide_when_unresolved: false,
-            ..BoneSocket::new(BoneSocketTarget::Entity(bone))
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
         })
         .id();
     let a_child = spawn(world, Transform3d::from_translation(Vec3::Y), Some(a));
     let b = world
-        .spawn(BoneSocket::new(BoneSocketTarget::Entity(a_child)))
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(a_child.into())))
         .id();
     let c = world
-        .spawn(BoneSocket::new(BoneSocketTarget::Entity(b)))
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(b.into())))
         .id();
     tick(&mut app);
     assert_position(position(app.world(), c), Vec3::new(3.0, 2.0, 2.0));
@@ -1442,7 +1442,7 @@ fn unresolved_sockets_invalidate_chained_targets_even_when_the_upstream_socket_i
     }
     let world = app.world_mut().unwrap();
     let replacement = spawn(world, Transform3d::from_xyz(1.0, 2.0, 3.0), None);
-    world.get_mut::<BoneSocket>(a).unwrap().target = BoneSocketTarget::Entity(replacement);
+    world.get_mut::<BoneSocket>(a).unwrap().target = BoneSocketTarget::Entity(replacement.into());
     tick(&mut app);
     assert!(visible(app.world(), b));
     assert!(visible(app.world(), c));
@@ -1467,7 +1467,8 @@ fn resolving_or_removing_a_socket_preserves_a_gameplay_hidden_write() {
             world.entity_mut(socket).remove::<BoneSocket>();
         } else {
             let bone = spawn(world, Transform3d::from_xyz(1.0, 2.0, 3.0), None);
-            world.get_mut::<BoneSocket>(socket).unwrap().target = BoneSocketTarget::Entity(bone);
+            world.get_mut::<BoneSocket>(socket).unwrap().target =
+                BoneSocketTarget::Entity(bone.into());
         }
         tick(&mut app);
         assert_eq!(
@@ -1489,11 +1490,11 @@ fn mixed_socket_ik_dependency_cycles_leave_independent_constraints_runnable() {
     let world = app.world_mut().unwrap();
     let aimed = spawn(world, Transform3d::IDENTITY, None);
     let socket = world
-        .spawn(BoneSocket::new(BoneSocketTarget::Entity(aimed)))
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(aimed.into())))
         .id();
     let descendant = spawn(world, Transform3d::from_xyz(1.0, 1.0, 0.0), Some(socket));
     world.entity_mut(aimed).insert(LookAtIk3d {
-        target_entity: Some(descendant),
+        target_entity: Some(descendant.into()),
         ..Default::default()
     });
     let independent = world.spawn(LookAtIk3d::new(Vec3::X)).id();

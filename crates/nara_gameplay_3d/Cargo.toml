@@ -12,12 +12,15 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_render_core = { workspace = true, features = ["runtime"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
-nara_render_3d.workspace = true
 nara_scene = { workspace = true, features = ["runtime"] }
 nara_window = { workspace = true, features = ["runtime"] }
 nara_input = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[dev-dependencies]
+nara_reflect.workspace = true
+nara_scene = { workspace = true, features = ["cook"] }
 
 [features]
 interaction = ["dep:nara_input"]

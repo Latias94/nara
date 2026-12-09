@@ -1,0 +1,145 @@
+use crate::RenderLayers;
+use nara_asset::model::{MaterialAlphaMode, MeshAsset};
+use nara_core::{Affine3A, Vec2};
+use nara_ecs::{Entity, Resource};
+use nara_render_core::{PresentedRay3d, RenderPresentationStamp, RenderTarget, RenderViewId};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
+/// Geometry and material state captured for one submitted view.
+pub struct PresentedMeshDraw {
+    entity: Entity,
+    mesh: Arc<MeshAsset>,
+    transform: Affine3A,
+    layers: RenderLayers,
+    alpha: MaterialAlphaMode,
+    double_sided: bool,
+    fade: f32,
+}
+
+impl PresentedMeshDraw {
+    pub fn new(
+        entity: Entity,
+        mesh: Arc<MeshAsset>,
+        transform: Affine3A,
+        layers: RenderLayers,
+        alpha: MaterialAlphaMode,
+        double_sided: bool,
+        fade: f32,
+    ) -> Self {
+        Self {
+            entity,
+            mesh,
+            transform,
+            layers,
+            alpha,
+            double_sided,
+            fade,
+        }
+    }
+
+    pub fn entity(&self) -> Entity {
+        self.entity
+    }
+    pub fn mesh(&self) -> &MeshAsset {
+        &self.mesh
+    }
+    pub fn transform(&self) -> Affine3A {
+        self.transform
+    }
+    pub fn layers(&self) -> RenderLayers {
+        self.layers
+    }
+    pub fn alpha(&self) -> MaterialAlphaMode {
+        self.alpha
+    }
+    pub fn double_sided(&self) -> bool {
+        self.double_sided
+    }
+
+    pub fn covers_pixel(&self, position: Vec2) -> bool {
+        if self.fade == 0.0 {
+            return true;
+        }
+        // Match clip_lod in the mesh shader, including its whole-pixel coordinates.
+        let position = position.floor();
+        let fract = |value: f32| value - value.floor();
+        let noise = fract(52.982_918 * fract(position.dot(Vec2::new(0.067_110_56, 0.005_837_15))));
+        (noise < self.fade.abs()) != (self.fade > 0.0)
+    }
+}
+
+pub type ViewDraws = HashMap<RenderViewId, Vec<PresentedMeshDraw>>;
+
+pub struct TargetMeshes {
+    stamp: RenderPresentationStamp,
+    views: ViewDraws,
+    is_live: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl TargetMeshes {
+    /// Captures view geometry with the producer's nonblocking presentation lease check.
+    pub fn new(
+        stamp: RenderPresentationStamp,
+        views: ViewDraws,
+        is_live: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            stamp,
+            views,
+            is_live: Box::new(is_live),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        (self.is_live)()
+    }
+}
+
+/// Opt-in snapshot of the meshes actually submitted and presented for each live view.
+#[derive(Default, Resource)]
+pub struct PresentedMeshes3d(RwLock<HashMap<RenderTarget, TargetMeshes>>);
+
+impl PresentedMeshes3d {
+    /// Reads the submitted geometry only when the view and presentation stamp are current.
+    pub fn with_view<T>(
+        &self,
+        ray: PresentedRay3d,
+        query: impl FnOnce(&[PresentedMeshDraw]) -> T,
+    ) -> Option<T> {
+        let targets = self.0.read().ok()?;
+        let target = targets.get(&ray.target)?;
+        if target.stamp != ray.presentation || !target.is_live() {
+            return None;
+        }
+        Some(query(target.views.get(&ray.view)?))
+    }
+
+    pub fn publish(&self, target: RenderTarget, capture: TargetMeshes) {
+        let Ok(mut targets) = self.0.write() else {
+            return;
+        };
+        targets.retain(|_, entry| entry.is_live());
+        targets.insert(target, capture);
+    }
+
+    pub fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
+        if let Ok(mut targets) = self.0.write()
+            && stamp.is_none_or(|stamp| {
+                targets
+                    .get(&target)
+                    .is_some_and(|entry| entry.stamp == stamp)
+            })
+        {
+            targets.remove(&target);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut targets) = self.0.write() {
+            targets.clear();
+        }
+    }
+}

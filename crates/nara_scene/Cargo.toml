@@ -28,6 +28,7 @@ serde_json.workspace = true
 tempfile = "3.27"
 
 [features]
+schema = ["nara_scene_data/schema"]
 authoring = ["nara_content/authoring", "nara_scene_data/authoring", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid", "uuid/v5"]
 cooked = ["nara_content/cooked", "nara_scene_data/cooked", "dep:blake3", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror", "dep:uuid", "uuid/v5"]
 cook = ["nara_content/cook", "nara_scene_data/cook", "authoring", "cooked", "nara_asset/authoring", "dep:spade"]

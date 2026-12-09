@@ -13,7 +13,7 @@ use nara_render_core::RenderTarget;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
-use nara_render_3d::{Camera3d, Render3dPlugin};
+use nara_render_data::Camera3d;
 
 use super::{
     CameraRig3dPlugin, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, OrbitCamera3d, SpringArm3d,
@@ -33,7 +33,6 @@ fn app() -> App {
     app.add_plugin(AssetPlugin).unwrap();
     app.add_plugin(InputPlugin).unwrap();
     app.add_plugin(Spatial3dPlugin).unwrap();
-    app.add_plugin(Render3dPlugin).unwrap();
     app.add_plugin(CameraRig3dPlugin).unwrap();
     app.insert_resource(PrimaryWindowId(WindowId::new(WINDOW.get())))
         .unwrap();

@@ -1,0 +1,154 @@
+//! Stable heightfield product references and authored terrain/foliage settings.
+use crate::RenderLayers;
+use nara_asset::AssetProductRef;
+use nara_core::{Color, Vec2};
+use nara_ecs::Component;
+use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
+use nara_scene::spatial::Transform3d;
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct TerrainLayer3d {
+    pub base_color: Color,
+    pub roughness: f32,
+    pub metallic: f32,
+    /// Repeats of the procedural detail per local unit.
+    pub uv_scale: f32,
+}
+
+impl Default for TerrainLayer3d {
+    fn default() -> Self {
+        Self {
+            base_color: Color::rgb(0.21, 0.33, 0.13),
+            roughness: 0.85,
+            metallic: 0.0,
+            uv_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.Terrain3dSource",
+    version = 1,
+    group = "World",
+    default,
+    authoring_initial,
+    validate = Self::validate
+)]
+#[require(Transform3d)]
+pub struct Terrain3dSource {
+    pub heightfield: Option<AssetProductRef>,
+    /// Exactly four material layers, in heightfield splat channel order.
+    pub layers: Vec<TerrainLayer3d>,
+    pub slope_layer: Option<u8>,
+    /// Start of the cliff blend, measured as `1 - dot(normal, terrain_up)`.
+    pub slope_start: f32,
+    pub slope_end: f32,
+    /// Clamped to 1 through 6. The center grid is the first level.
+    pub lod_rings: u32,
+    /// Quads per ring edge, rounded up to a multiple of four in 16 through 128.
+    pub ring_grid_resolution: u32,
+    /// Depth of each rim's vertical skirt in local units.
+    pub skirt_depth: f32,
+    pub render_layers: RenderLayers,
+}
+
+impl Terrain3dSource {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        if self.layers.len() != 4 {
+            return Err(ComponentCodecError::invalid_field(
+                "layers",
+                "four terrain layers",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for Terrain3dSource {
+    fn default() -> Self {
+        Self {
+            heightfield: None,
+            layers: vec![TerrainLayer3d::default(); 4],
+            slope_layer: None,
+            slope_start: 0.15,
+            slope_end: 0.45,
+            lod_rings: 4,
+            ring_grid_resolution: 32,
+            skirt_depth: 1.0,
+            render_layers: RenderLayers::DEFAULT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.FoliageField3dSource",
+    version = 1,
+    group = "World",
+    default,
+    authoring_initial
+)]
+#[require(Transform3d)]
+pub struct FoliageField3dSource {
+    pub heightfield: Option<AssetProductRef>,
+    /// Maximum visible blades per view, clamped to `1..=524_288`.
+    pub max_blades: u32,
+    pub view_distance: f32,
+    pub lod_distance: f32,
+    pub spacing: f32,
+    pub blade_width: f32,
+    pub blade_height_min: f32,
+    pub blade_height_max: f32,
+    /// Minimum world-space Y of a blade's root.
+    pub min_elevation: f32,
+    /// Minimum cosine between the sampled normal and world up.
+    pub max_slope_cos: f32,
+    /// Optional normalized heightfield weight channel in `0..=3`.
+    pub splat_channel: Option<u8>,
+    pub splat_threshold: f32,
+    pub root_color: Color,
+    pub tip_color: Color,
+    pub dry_tip_color: Color,
+    pub subsurface_color: Color,
+    /// Use the global wind velocity field. Set to `false` to author a local breeze.
+    pub use_world_wind: bool,
+    /// Local breeze direction when `use_world_wind` is `false`.
+    pub wind_direction: Vec2,
+    /// Relative blade bend under either wind source. Zero disables wind displacement.
+    pub wind_strength: f32,
+    /// Local breeze angular speed and spatial frequency.
+    pub wind_speed: f32,
+    pub wind_gust_scale: f32,
+    pub seed: u32,
+    pub enabled: bool,
+}
+
+impl Default for FoliageField3dSource {
+    fn default() -> Self {
+        Self {
+            heightfield: None,
+            max_blades: 262_144,
+            view_distance: 85.0,
+            lod_distance: 35.0,
+            spacing: 0.30,
+            blade_width: 0.07,
+            blade_height_min: 0.38,
+            blade_height_max: 0.85,
+            min_elevation: 0.35,
+            max_slope_cos: 0.78,
+            splat_channel: None,
+            splat_threshold: 0.25,
+            root_color: Color::rgb(0.037, 0.105, 0.022),
+            tip_color: Color::rgb(0.15, 0.38, 0.062),
+            dry_tip_color: Color::rgb(0.47, 0.40, 0.115),
+            subsurface_color: Color::rgb(0.34, 0.45, 0.085),
+            use_world_wind: true,
+            wind_direction: Vec2::new(0.85, 0.52).normalize(),
+            wind_strength: 0.30,
+            wind_speed: 1.8,
+            wind_gust_scale: 0.42,
+            seed: 0,
+            enabled: true,
+        }
+    }
+}

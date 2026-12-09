@@ -14,6 +14,8 @@ pub use crate::spatial::{AudioListener3d, SpatialAudio3d, Transform2d, Transform
 mod camera;
 mod physics3d;
 mod render3d;
+mod spline;
+pub use spline::*;
 mod vfx3d;
 pub use camera::Camera2dSource;
 pub use physics3d::*;
@@ -315,6 +317,8 @@ impl Visibility {
 pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     Ok(vec![
         crate::Tags::type_schema()?,
+        Spline2d::type_schema()?,
+        Spline3d::type_schema()?,
         schema_with_initial::<Transform2d>()?,
         schema_with_initial::<Transform3d>()?,
         schema_with_initial::<MorphWeights3d>()?,

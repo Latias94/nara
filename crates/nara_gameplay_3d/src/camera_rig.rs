@@ -36,9 +36,9 @@ use nara_scene::spatial::{
 use nara_scene::{SceneManager, SceneMember};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
-use nara_render_3d::{
-    Camera3d, RENDER_3D_PLUGIN_ID,
-    camera::{Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d},
+use nara_render_data::{
+    Camera3d,
+    camera3d::{Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d},
 };
 
 /// Installs the stock camera controller systems. Add a single rig alongside [`Camera3d`] on
@@ -61,11 +61,12 @@ impl Plugin for CameraRig3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(CAMERA_RIG_3D_PLUGIN_ID, PluginCategory::Render)
-                .requires_plugins(&[INPUT_PLUGIN_ID, RENDER_3D_PLUGIN_ID]);
+                .requires_plugins(&[INPUT_PLUGIN_ID, nara_scene::spatial::SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        nara_render_data::camera3d::install_camera3d_extraction(app)?;
         app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
