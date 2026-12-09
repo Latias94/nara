@@ -13,13 +13,16 @@ use kira::{
 use crate::{
     MAX_AUDIO_BUSES,
     backend::BLOCK_FRAMES,
-    dsp::{sanitize_frame, set_parameter},
-    mixer::{SpatialSend, SpatialSendLevels},
+    dsp::{DspBudget, DspReservation, sanitize_frame, set_parameter},
+    mixer::SpatialSendLevels,
 };
 
 use super::MAX_SEND_TRACKS;
 
 const NO_PARENT: usize = usize::MAX;
+const VOICE_SEND_FADE_SECONDS: f64 = 0.010;
+// Budget Kira's cache-padded triple buffer and the shared reservation for its lifetime.
+const VOICE_SEND_COMMAND_BYTES: usize = 1536;
 
 /// Kira renders child buses before their parents and renders send returns after all buses.
 /// Bus faders record their gains and post-fader audio here so returns can apply the complete
@@ -244,10 +247,11 @@ pub(in crate::mixer) struct SendTap {
 }
 
 impl SendTap {
-    pub(in crate::mixer) fn voice_bus(&self) -> VoiceSendBus {
+    pub(in crate::mixer) fn voice_bus(&self, budget: &DspBudget) -> VoiceSendBus {
         VoiceSendBus {
             routing: self.routing.clone(),
             index: self.index,
+            budget: budget.clone(),
         }
     }
 
@@ -295,107 +299,173 @@ impl SendTap {
 pub(in crate::mixer) struct VoiceSendBus {
     routing: Arc<SendRouting>,
     index: usize,
+    budget: DspBudget,
 }
 
-pub(in crate::mixer) type VoiceSendControl = CommandWriter<SpatialSendLevels>;
+pub(in crate::mixer) struct VoiceSendControl {
+    writer: CommandWriter<SpatialSendLevels>,
+    _memory: Arc<DspReservation>,
+}
+
+impl VoiceSendControl {
+    pub(in crate::mixer) fn write(&mut self, levels: SpatialSendLevels) {
+        self.writer.write(levels);
+    }
+}
 
 impl VoiceSendBus {
     pub(in crate::mixer) fn voice(
         &self,
-        levels: SpatialSendLevels,
-    ) -> (VoiceSendControl, Box<VoiceSendTap>) {
-        let (mut control, reader) = command_writer_and_reader();
-        control.write(levels);
-        let tap = VoiceSendTap {
-            bus: self.clone(),
-            reader,
-            routes: std::array::from_fn(|_| VoiceRoute::default()),
-            active: false,
-        };
-        (control, Box::new(tap))
-    }
-
-    fn accumulate(&self, slot: usize, route: &VoiceRoute, input: &[Frame]) {
-        let revision = route.target.revision;
-        if self.routing.revisions[slot].load(Ordering::Acquire) != revision {
-            return;
-        }
-        let bus = &self.routing.buses[self.index];
-        let output = &bus.spatial[slot];
-        let mask = bus.pending_spatial.load(Ordering::Relaxed);
-        let bit = 1 << slot;
-        let populated = mask & bit != 0 && output.revision.load(Ordering::Relaxed) == revision;
-        let len = input.len() as f64;
-        for (i, (&sample, output)) in input.iter().zip(&output.frames).enumerate() {
-            let gain = route.gain.interpolated_value((i + 1) as f64 / len);
-            let mut mixed = sanitize_frame(sample * gain);
-            if populated {
-                mixed += read_frame(output);
-            }
-            write_frame(output, mixed);
-        }
-        output.revision.store(revision, Ordering::Relaxed);
-        bus.pending_spatial.store(mask | bit, Ordering::Relaxed);
+        initial: SpatialSendLevels,
+    ) -> Option<(VoiceSendControl, Box<VoiceSendTap>)> {
+        // A full DSP budget leaves the voice dry. The control thread retries on later updates.
+        let tap_bytes = size_of::<VoiceSendTap>();
+        self.budget
+            .check(tap_bytes + VOICE_SEND_COMMAND_BYTES)
+            .ok()?;
+        let memory = Arc::new(self.budget.reserve(VOICE_SEND_COMMAND_BYTES));
+        let (writer, reader) = command_writer_and_reader();
+        Some((
+            VoiceSendControl {
+                writer,
+                _memory: memory.clone(),
+            },
+            Box::new(VoiceSendTap {
+                bus: self.clone(),
+                reader,
+                from: [0.0; MAX_SEND_TRACKS],
+                target: capped_levels(initial),
+                progress: 1.0,
+                _tap_memory: self.budget.reserve(tap_bytes),
+                _command_memory: memory,
+            }),
+        ))
     }
 }
 
 pub(in crate::mixer) struct VoiceSendTap {
     bus: VoiceSendBus,
     reader: CommandReader<SpatialSendLevels>,
-    routes: [VoiceRoute; MAX_SEND_TRACKS],
-    active: bool,
+    from: [f32; MAX_SEND_TRACKS],
+    target: SpatialSendLevels,
+    progress: f64,
+    _tap_memory: DspReservation,
+    _command_memory: Arc<DspReservation>,
 }
 
-struct VoiceRoute {
-    target: SpatialSend,
-    gain: Parameter<f32>,
-}
-
-impl Default for VoiceRoute {
-    fn default() -> Self {
-        Self {
-            target: SpatialSend::default(),
-            gain: Parameter::new(0.0.into(), 0.0),
-        }
+fn capped_levels(mut levels: SpatialSendLevels) -> SpatialSendLevels {
+    let total = levels.iter().map(|send| f64::from(send.level)).sum::<f64>();
+    let gains = capped_gains(|slot| f64::from(levels[slot].level) / total.max(1.0));
+    for (send, gain) in levels.iter_mut().zip(gains) {
+        send.level = gain;
     }
+    levels
+}
+
+fn capped_gains(gain: impl Fn(usize) -> f64) -> [f32; MAX_SEND_TRACKS] {
+    let mut remaining = 1.0;
+    std::array::from_fn(|slot| {
+        let level = gain(slot).min(remaining) as f32;
+        // Rounding back to f32 can move a gain above the remaining wet budget.
+        let level = if f64::from(level) > remaining {
+            level.next_down()
+        } else {
+            level
+        };
+        remaining -= f64::from(level);
+        level
+    })
 }
 
 impl VoiceSendTap {
     pub(in crate::mixer) fn read_commands(&mut self) {
-        if let Some(levels) = self.reader.read() {
-            for (route, mut target) in self.routes.iter_mut().zip(levels) {
-                if target.level == 0.0 {
-                    // Leaving a zone fades its current route. Assigning a new return to the
-                    // slot instead discards the old gain and starts the new return dry.
-                    target.revision = route.target.revision;
-                }
-                if route.target != target {
-                    if route.target.revision != target.revision {
-                        *route = VoiceRoute::default();
-                    }
-                    route.target = target;
-                    route.gain.set(target.level.into(), Tween::default());
-                    self.active = true;
-                }
+        let Some(levels) = self.reader.read() else {
+            return;
+        };
+        let mut target = capped_levels(levels);
+        for (target, previous) in target.iter_mut().zip(self.target) {
+            if target.level == 0.0 {
+                // Leaving a zone fades out its return using the same slot revision.
+                target.revision = previous.revision;
             }
         }
-    }
-
-    pub(in crate::mixer) fn process(&mut self, input: &[Frame], dt: f64, info: &Info) {
-        if !self.active || input.is_empty() {
+        if target == self.target {
             return;
         }
-        self.active = false;
-        for (slot, route) in self.routes[..self.bus.routing.revisions.len()]
-            .iter_mut()
-            .enumerate()
-        {
-            if route.target.level != 0.0 || route.gain.value() != 0.0 {
-                route.gain.update(dt * input.len() as f64, info);
-                self.bus.accumulate(slot, route, input);
-                self.active |= route.target.level != 0.0 || route.gain.value() != 0.0;
+        // Restart every route from the same audible vector, even for unchanged target levels.
+        self.from = self.gains(self.progress);
+        for ((gain, previous), target) in self.from.iter_mut().zip(self.target).zip(target) {
+            if target.revision != previous.revision {
+                // A reused slot starts dry for its new return.
+                *gain = 0.0;
             }
         }
+        self.target = target;
+        self.progress = 0.0;
+    }
+
+    fn gains(&self, progress: f64) -> [f32; MAX_SEND_TRACKS] {
+        if progress >= 1.0 {
+            return self.target.map(|send| send.level);
+        }
+        capped_gains(|slot| {
+            f64::from(self.from[slot]) * (1.0 - progress)
+                + f64::from(self.target[slot].level) * progress
+        })
+    }
+
+    pub(in crate::mixer) fn process(&mut self, input: &[Frame], dt: f64) {
+        if input.is_empty()
+            || (self.progress == 1.0 && self.target.iter().all(|send| send.level == 0.0))
+        {
+            return;
+        }
+        let step = dt / VOICE_SEND_FADE_SECONDS;
+        let end = (self.progress + input.len() as f64 * step).min(1.0);
+        let start_gains = self.gains(self.progress);
+        let bus = &self.bus.routing.buses[self.bus.index];
+        let pending = bus.pending_spatial.load(Ordering::Relaxed);
+        let mut active = 0_usize;
+        let mut populated = 0_usize;
+        for (slot, revision) in self.bus.routing.revisions.iter().enumerate() {
+            let target = self.target[slot];
+            if (start_gains[slot] == 0.0 && target.level == 0.0)
+                || revision.load(Ordering::Acquire) != target.revision
+            {
+                continue;
+            }
+            let bit = 1 << slot;
+            let output = &bus.spatial[slot];
+            active |= bit;
+            if pending & bit != 0 && output.revision.load(Ordering::Relaxed) == target.revision {
+                populated |= bit;
+            }
+            output.revision.store(target.revision, Ordering::Relaxed);
+        }
+        if active != 0 {
+            for (i, &sample) in input.iter().enumerate() {
+                let gains = if self.progress == 1.0 {
+                    start_gains
+                } else {
+                    self.gains(self.progress + (i + 1) as f64 * step)
+                };
+                let mut routes = active;
+                while routes != 0 {
+                    let slot = routes.trailing_zeros() as usize;
+                    let bit = 1 << slot;
+                    routes &= !bit;
+                    let output = &bus.spatial[slot].frames[i];
+                    let mut mixed = sanitize_frame(sample * gains[slot]);
+                    if populated & bit != 0 {
+                        mixed += read_frame(output);
+                    }
+                    write_frame(output, mixed);
+                }
+            }
+            bus.pending_spatial
+                .store(pending | active, Ordering::Relaxed);
+        }
+        self.progress = end;
     }
 }
 
@@ -408,5 +478,62 @@ pub(super) struct SendInput {
 impl Effect for SendInput {
     fn process(&mut self, frames: &mut [Frame], _: f64, _: &Info) {
         self.routing.mix(self.slot, self.revision, frames);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mixer::SpatialSend;
+
+    use super::*;
+
+    fn send_levels(gains: [f32; 3]) -> SpatialSendLevels {
+        let mut levels = SpatialSendLevels::default();
+        for (send, level) in levels.iter_mut().zip(gains) {
+            *send = SpatialSend { revision: 0, level };
+        }
+        levels
+    }
+
+    #[test]
+    fn rapid_zone_switches_keep_the_wet_sum_capped_on_every_sample() {
+        let routing = Arc::new(SendRouting::new((0..3).map(|_| Arc::default()).collect()));
+        let (bus_tap, _) = routing.routes(0, None, 3);
+        let (mut control, mut tap) = bus_tap
+            .voice_bus(&DspBudget::new(0))
+            .voice(send_levels([1.0, 0.0, 0.0]))
+            .unwrap();
+        let bus = &routing.buses[0];
+        let render_five_ms = |tap: &mut VoiceSendTap| {
+            bus.pending_spatial.store(0, Ordering::Relaxed);
+            tap.process(&[Frame::from_mono(1.0); 5], 0.001);
+            let written = bus.pending_spatial.load(Ordering::Relaxed);
+            let gains: [[f32; 3]; 5] = std::array::from_fn(|sample| {
+                std::array::from_fn(|slot| {
+                    if written & (1 << slot) != 0 {
+                        read_frame(&bus.spatial[slot].frames[sample]).left
+                    } else {
+                        0.0
+                    }
+                })
+            });
+            for gains in gains {
+                assert!(
+                    gains.into_iter().map(f64::from).sum::<f64>() <= 1.0,
+                    "{gains:?}"
+                );
+            }
+            gains
+        };
+        assert_eq!(render_five_ms(&mut tap)[0], [1.0, 0.0, 0.0]);
+
+        control.write(send_levels([0.5, 0.5, 0.0]));
+        tap.read_commands();
+        assert_eq!(render_five_ms(&mut tap)[4], [0.75, 0.25, 0.0]);
+
+        control.write(send_levels([0.0, 0.5, 0.5]));
+        tap.read_commands();
+        assert_eq!(render_five_ms(&mut tap)[4], [0.375, 0.375, 0.25]);
+        assert_eq!(render_five_ms(&mut tap)[4], [0.0, 0.5, 0.5]);
     }
 }

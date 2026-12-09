@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
     task::{Poll, Waker},
@@ -9,12 +9,12 @@ use std::{
 use std::{future::Future, pin::Pin, task::Context};
 
 use nara_ecs::{Entity, World};
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::{
-    RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
+    ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
     gpu::{GpuEpoch, RenderPassContext, WgpuRenderError},
 };
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 use crate::{
     material::{Material2dBinding, Material2dGeneration},
@@ -34,6 +34,11 @@ pub(super) enum ValidationState<T> {
     Ready(Result<T, WgpuRenderError>),
     #[cfg(any(target_family = "wasm", test))]
     Pending(T, Validation),
+    #[cfg(not(target_family = "wasm"))]
+    Compiling {
+        job: NativePipelineJob<T>,
+        polled_at: u64,
+    },
 }
 
 impl<T: Clone> ValidationState<T> {
@@ -58,7 +63,11 @@ impl<T: Clone> ValidationState<T> {
         }
     }
 
-    pub(super) fn poll(&mut self, waker: Option<&Waker>) -> Poll<Result<&T, &WgpuRenderError>> {
+    pub(super) fn poll(
+        &mut self,
+        frame: u64,
+        waker: Option<&Waker>,
+    ) -> Poll<Result<&T, &WgpuRenderError>> {
         #[cfg(any(target_family = "wasm", test))]
         if let Self::Pending(candidate, validation) = self {
             let mut context = Context::from_waker(waker.unwrap_or_else(|| Waker::noop()));
@@ -66,11 +75,26 @@ impl<T: Clone> ValidationState<T> {
                 *self = Self::Ready(result.map(|()| candidate.clone()));
             }
         }
-        let _ = waker;
+        #[cfg(not(target_family = "wasm"))]
+        if let Self::Compiling { job, polled_at } = self {
+            // A native job first yields to its staging frame, then polls once per submission.
+            if *polled_at == frame {
+                job.set_waker(waker);
+            } else {
+                *polled_at = frame;
+                if let Poll::Ready(result) = job.poll(waker) {
+                    *self = Self::Ready(result);
+                }
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = frame;
         match self {
             Self::Ready(result) => Poll::Ready(result.as_ref()),
             #[cfg(any(target_family = "wasm", test))]
             Self::Pending(..) => Poll::Pending,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Compiling { .. } => Poll::Pending,
         }
     }
 }
@@ -125,12 +149,6 @@ impl MaterialDrawDiagnostics2d {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(entry);
     }
-}
-
-#[derive(Default)]
-pub(super) struct RejectedPipelines {
-    epoch: Option<GpuEpoch>,
-    keys: HashSet<(Material2dGeneration, DrawPipelineKey)>,
 }
 
 use super::DrawPosition;
@@ -198,19 +216,21 @@ impl LastGoodMaterials {
 /// Explicit batches use caller-supplied draw order. Retained chunks carry their own entity.
 #[derive(Default)]
 pub(super) struct DrawOwners {
+    source: Option<RenderFrameSourceGeneration>,
     entities: HashMap<usize, Vec<Entity>>,
     explicit: bool,
 }
 
 impl DrawOwners {
     pub(super) fn capture(batches: &SpriteBatches, packet: &RenderFramePacket) -> Self {
-        let Some(mut remaining) = batches.owners.as_deref() else {
-            return Self {
-                explicit: true,
-                ..Self::default()
-            };
+        let mut owners = Self {
+            source: Some(packet.source_generation()),
+            ..Self::default()
         };
-        let mut owners = Self::default();
+        let Some(mut remaining) = batches.owners.as_deref() else {
+            owners.explicit = true;
+            return owners;
+        };
         for (index, batch) in batches.as_slice().iter().enumerate() {
             let (entities, tail) = remaining.split_at(batch.instances.len());
             remaining = tail;
@@ -236,6 +256,41 @@ impl DrawOwners {
                 sort_key: batch.sort_key,
             })
         }
+    }
+
+    fn slot(
+        &self,
+        batch: &SpriteBatch,
+        index: usize,
+        instance: usize,
+        view: &ExtractedView,
+        raster: DrawPipelineKey,
+    ) -> Option<DrawSlot> {
+        Some(DrawSlot {
+            source: self.source?,
+            target: view.target,
+            view: view.id,
+            kind: batch.kind,
+            raster,
+            owner: self.owner(batch, index, instance)?,
+        })
+    }
+
+    pub(super) fn replaces_active(
+        &self,
+        materials: &LastGoodMaterials,
+        batch: &SpriteBatch,
+        index: usize,
+        view: &ExtractedView,
+        raster: DrawPipelineKey,
+        binding: &Material2dBinding,
+    ) -> bool {
+        let count = self.entities.get(&index).map_or(1, Vec::len);
+        (0..count).any(|instance| {
+            self.slot(batch, index, instance, view, raster)
+                .and_then(|slot| materials.0.get(&slot))
+                .is_some_and(|(active, _)| family(&active.capture.binding) == family(binding))
+        })
     }
 }
 
@@ -276,16 +331,8 @@ impl NativeScene {
                 .get_or_insert_with(|| ctx.gpu_context().callbacks().redraw_waker())
                 .as_ref();
             let (ready, skip_stock) = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
-            let slot = |instance| {
-                Some(DrawSlot {
-                    source: packet.source_generation(),
-                    target: packet.target().logical_id(),
-                    view: packet.views()[view_index].id,
-                    kind: batch.kind,
-                    raster,
-                    owner: owners.owner(batch, index, instance)?,
-                })
-            };
+            let view = &packet.views()[view_index];
+            let slot = |instance| owners.slot(batch, index, instance, view, raster);
             if let Some(ready) = ready {
                 if owners.entities.contains_key(&index) {
                     for instance in 0..batch.instances.len() {
@@ -367,22 +414,16 @@ impl NativeScene {
             alpha: raster.alpha,
             mixed: raster.mixed,
         };
-        let pipelines = match self.pipelines.custom(raster, generation, waker) {
-            Poll::Ready(Ok(pipelines)) => Some(pipelines.clone()),
-            Poll::Ready(Err(error)) => {
-                if self.rejected.epoch != Some(epoch) {
-                    self.rejected = RejectedPipelines {
-                        epoch: Some(epoch),
-                        keys: HashSet::new(),
-                    };
-                }
-                if self.rejected.keys.insert((generation.clone(), raster)) {
-                    self.diagnostics
-                        .push(diagnostic(MaterialDrawStage2d::Pipeline, error.clone()));
-                }
+        let pipelines = match self
+            .pipelines
+            .custom(raster, generation, self.frame, epoch, waker)
+        {
+            Ok(pipelines) => pipelines.cloned(),
+            Err(error) => {
+                self.diagnostics
+                    .push(diagnostic(MaterialDrawStage2d::Pipeline, error.clone()));
                 None
             }
-            Poll::Pending => None,
         };
         let texture = match self.textures.bind(
             ctx,
@@ -502,7 +543,7 @@ mod tests {
     use super::*;
     use crate::{
         material::{AlphaMode2d, SamplerDescriptor},
-        sprite_render::batching::{SpriteInstance, SpriteMaterialKey},
+        sprite_render::batching::{NormalMapState, SpriteInstance, SpriteMaterialKey},
     };
     use nara_core::{Color, Vec2};
 
@@ -522,7 +563,7 @@ mod tests {
                 alpha_mode: AlphaMode2d::Blend,
             },
             image: None,
-            normal_map: None,
+            normal_map: NormalMapState::Absent,
             material_extension: None,
             tile_chunk: None,
             instances: (0..COUNT)

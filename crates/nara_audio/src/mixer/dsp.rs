@@ -19,7 +19,7 @@ pub(super) fn validate_chain(effects: &[BusEffectConfig]) -> Result<(), AudioErr
 }
 
 impl AudioMixer {
-    /// Reclaims retired chains and prepares inserts for the current output format. AudioPlugin
+    /// Reclaims retired DSP state and prepares inserts for the current output format. AudioPlugin
     /// calls this during its mixer updates. Custom control loops can call it after device changes.
     /// While waiting for preparation, buses pass dry audio and reverb returns stay silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
@@ -52,6 +52,7 @@ impl AudioMixer {
         for bus in self.buses.values() {
             bus.mix.effects.reap();
             bus.mix.fader.reap();
+            bus.voices.reap();
         }
         self.sends.reap();
     }

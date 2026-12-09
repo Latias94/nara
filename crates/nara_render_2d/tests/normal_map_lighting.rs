@@ -7,9 +7,14 @@
 use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::{App, RuntimeInstance};
-use nara_asset::{AssetPlugin, Handle, add_asset};
+use nara_asset::{
+    AssetEvents, AssetPlugin, AssetStates, Assets, Handle, RuntimeAssetSource, SegmentBudgetConfig,
+    SegmentError, SegmentGet, SegmentSink, SegmentTransport, SegmentedAssetBackend, add_asset,
+    allocate_anonymous_handle,
+    cooked::{AssetBuildManifest, AssetSegmentDescriptor, encode_npak},
+};
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::World;
+use nara_ecs::{Mut, World};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     gpu::{MaterialDrawDiagnostics2d, SpriteTilePass},
@@ -20,7 +25,7 @@ use nara_render_2d::{
         AlphaMode2d, Material2dDeclaration, Material2dGeneration, MaterialParameters,
         MaterialTextureDeclaration, Vec4,
     },
-    sprite::Sprite,
+    sprite::{Sprite, TextureRegion},
     sprite_render::SpriteRenderPlugin,
 };
 use nara_render_core::{
@@ -37,6 +42,236 @@ const WIDTH: u32 = 192;
 const HEIGHT: u32 = 160;
 const VIEW_HEIGHT: f32 = 8.0;
 const PIXELS_PER_UNIT: f32 = HEIGHT as f32 / VIEW_HEIGHT;
+const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn srgb_normal_interpolates_in_tangent_space() {
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let flat = image_asset(world, 1, 1, [FLAT_NORMAL]);
+    let srgb = add_asset(
+        world,
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![26, 128, 255, 255, 229, 128, 255, 255],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // The center of the sprite lands exactly on a pixel center, so its UV is (0.5, 0.5).
+    let center = 0.5 / PIXELS_PER_UNIT;
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(5.0), Color::rgb(0.65, 0.65, 0.65))
+                .with_normal_map(flat),
+            Transform2d::from_xy(center, -center),
+        ))
+        .id();
+    spawn_side_light(world);
+
+    let mut probe = Probe::new(app, image);
+    let expected = red(&probe.frame().0, center, -center);
+    probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = Some(srgb));
+    let pixels = probe.frame().0;
+    let midpoint = red(&pixels, center, -center);
+    assert!(
+        midpoint.abs_diff(expected) <= 1,
+        "midpoint={midpoint}, flat={expected}"
+    );
+    assert!(red(&pixels, 1.0, -center).saturating_sub(red(&pixels, -1.0, -center)) > 30);
+    probe.runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn adjacent_normal_atlas_frames_do_not_bleed_under_flips() {
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let toward = normal_pixel(Vec3::new(0.64, 0.64, 0.42));
+    let away = normal_pixel(Vec3::new(-0.64, -0.64, 0.42));
+    let isolated = image_asset(world, 1, 1, [toward]);
+    let horizontal = image_asset(world, 2, 1, [toward, away]);
+    let vertical = image_asset(world, 1, 2, [toward, away]);
+    let sprite = world
+        .spawn(Sprite::from_color(Vec2::splat(5.0), Color::WHITE).with_normal_map(isolated))
+        .id();
+    spawn_side_light(world);
+
+    let mut probe = Probe::new(app, image);
+    for (atlas, size) in [
+        (horizontal, Vec2::new(0.5, 1.0)),
+        (vertical, Vec2::new(1.0, 0.5)),
+    ] {
+        for flip in [false, true] {
+            probe.edit(|world| {
+                let mut sprite = world.get_mut::<Sprite>(sprite).unwrap();
+                sprite.flip_x = flip;
+                sprite.flip_y = !flip;
+                sprite.normal_map = Some(isolated);
+                sprite.texture_region = None;
+            });
+            let isolated = probe.frame().0;
+            probe.edit(|world| {
+                let mut sprite = world.get_mut::<Sprite>(sprite).unwrap();
+                sprite.normal_map = Some(atlas);
+                sprite.texture_region = Some(TextureRegion::new(Vec2::ZERO, size));
+            });
+            let atlased = probe.frame().0;
+            let changed = isolated
+                .chunks_exact(4)
+                .zip(atlased.chunks_exact(4))
+                .filter(|(expected, actual)| expected != actual)
+                .count();
+            assert_eq!(changed, 0, "atlas frame size={size:?}, flip_x={flip}");
+        }
+    }
+    probe.runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn pending_normal_image_matches_the_first_resident_flat_frame() {
+    let (mut app, image) = fixture();
+    let map = allocate_anonymous_handle().unwrap();
+    let world = app.world_mut().unwrap();
+    let sprite = world
+        .spawn(Sprite::from_color(Vec2::splat(5.0), Color::WHITE).with_normal_map(map))
+        .id();
+    spawn_side_light(world);
+    let mut probe = Probe::new(app, image);
+    let pending = probe.frame().0;
+    probe.edit(|world| {
+        let image = ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            FLAT_NORMAL.to_vec(),
+        )
+        .unwrap();
+        world.resource_scope(|world, mut images: Mut<Assets<ImageAsset>>| {
+            world.resource_scope(|world, mut states: Mut<AssetStates>| {
+                images
+                    .commit_loaded(
+                        map,
+                        image,
+                        &mut states,
+                        &mut world.resource_mut::<AssetEvents>(),
+                    )
+                    .unwrap();
+            });
+        });
+    });
+    let (resident, work) = probe.frame();
+    assert_eq!(
+        work.issued_texture_write_calls, 1,
+        "the flat map must now be resident"
+    );
+    assert_eq!(pending, resident);
+    probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = None);
+    let absent = red(&probe.frame().0, 0.0, 0.0);
+    let pending_center = red(&pending, 0.0, 0.0);
+    assert!(
+        absent.saturating_sub(pending_center) > 25,
+        "absent={absent}, pending={pending_center}"
+    );
+    probe.runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn optional_normal_map_survives_oversized_and_busy_staging() {
+    const BUDGET: usize = 128 * 1024;
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let backend = staging_backend(BUDGET);
+    world.insert_resource(RuntimeAssetSource::new(backend.clone()));
+    let tilted = normal_pixel(Vec3::new(0.96, 0.0, 0.28));
+    let oversized = add_asset(
+        world,
+        ImageAsset::new(
+            ImageExtent::new(256, 256),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            tilted.repeat(256 * 256),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let uploadable = image_asset(world, 128, 128, std::iter::repeat_n(tilted, 128 * 128));
+    let flat = image_asset(world, 1, 1, [FLAT_NORMAL]);
+    let sprite = world
+        .spawn(Sprite::from_color(Vec2::splat(5.0), Color::WHITE))
+        .id();
+    spawn_side_light(world);
+
+    let mut probe = Probe::new(app, image);
+    probe
+        .renderer
+        .context()
+        .callbacks()
+        .set_wake_hook(Some(std::sync::Arc::new(|| {})));
+    probe.frame(); // Warm the albedo binding before testing the optional normal upload alone.
+    let occupied = backend.reserve_gpu_staging(BUDGET).unwrap();
+    probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = Some(oversized));
+    let oversized = probe.frame().0;
+    let _ = probe.renderer.context().callbacks().take_redraw_request();
+    probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = Some(uploadable));
+    let busy = probe.frame().0;
+    assert!(probe.renderer.context().callbacks().take_redraw_request());
+    drop(occupied);
+    let uploaded = probe.frame().0;
+    probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = Some(flat));
+    let flat = probe.frame().0;
+    assert_eq!(oversized, flat);
+    assert_eq!(busy, flat);
+    assert!(red(&uploaded, 0.0, 0.0).saturating_sub(red(&flat, 0.0, 0.0)) > 25);
+    probe.renderer.check_errors().unwrap();
+    probe.runtime.finish().unwrap();
+}
+
+fn spawn_side_light(world: &mut World) {
+    world.spawn((
+        PointLight2d {
+            radius: 10.0,
+            intensity: 2.1,
+            ..Default::default()
+        },
+        Transform2d::from_xy(3.8, 0.0),
+    ));
+}
+
+fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
+    struct NoTransfers;
+
+    impl SegmentTransport for NoTransfers {
+        fn get(&self, _: SegmentGet, _: SegmentSink) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            panic!("resident test images do not require segment transfers");
+        }
+    }
+
+    let pack = encode_npak(&[]).unwrap();
+    SegmentedAssetBackend::new(
+        AssetBuildManifest::new(
+            AssetSegmentDescriptor {
+                byte_len: pack.len() as u64,
+                digest: blake3::hash(&pack),
+                product_count: 0,
+                dependencies: Vec::new(),
+            },
+            Vec::new(),
+            Default::default(),
+        )
+        .unwrap(),
+        NoTransfers,
+        SegmentBudgetConfig {
+            gpu_staging_bytes,
+            ..Default::default()
+        },
+    )
+}
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]

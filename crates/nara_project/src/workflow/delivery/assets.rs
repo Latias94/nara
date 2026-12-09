@@ -901,9 +901,9 @@ fn record_component_links(
         for (_, reference, expected) in row.asset_links_3d() {
             links.product_kinds.push((owner, reference, expected, true));
         }
+        let terrain = row.get::<Terrain3dSource>();
         for heightfield in [
-            row.get::<Terrain3dSource>()
-                .and_then(|source| source.heightfield),
+            terrain.and_then(|source| source.heightfield),
             row.get::<FoliageField3dSource>()
                 .and_then(|source| source.heightfield),
         ]
@@ -913,6 +913,22 @@ fn record_component_links(
             links
                 .product_kinds
                 .push((owner, heightfield, NpakEntryKind::Heightfield, true));
+        }
+        if let Some(terrain) = terrain {
+            for layer in &terrain.layers {
+                for texture in [
+                    layer.base_color_texture,
+                    layer.normal_texture,
+                    layer.roughness_ao_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    links
+                        .product_kinds
+                        .push((owner, texture, NpakEntryKind::Image, true));
+                }
+            }
         }
         let material = row
             .get::<StandardMaterialSource>()
@@ -928,6 +944,11 @@ fn record_component_links(
         if let Some(sprite) = row.get::<SpriteSource>() {
             if let Some(image) = sprite.image {
                 links.require_primary(owner, image, NpakEntryKind::Image);
+            }
+            if let Some(normal_map) = sprite.normal_map {
+                links
+                    .product_kinds
+                    .push((owner, normal_map, NpakEntryKind::Image, true));
             }
             if let Some(material) = sprite.material {
                 links.require_primary(owner, material, NpakEntryKind::Material);

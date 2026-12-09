@@ -1,7 +1,9 @@
+use std::{sync::mpsc, thread, time::Instant};
+
 use nara_app::App;
 use nara_render_core::{
     RenderFrameBuilder, RenderFrameTarget, RenderImageTargets, RenderPlugin,
-    image::ImagePreparePlugin,
+    image::ImagePreparePlugin, shader::NativePipelineJob,
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
@@ -14,9 +16,13 @@ use crate::{
 use super::*;
 
 #[test]
-#[ignore = "requires a native WGPU adapter"]
+#[ignore = "requires a native Vulkan adapter"]
 fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_sibling() {
-    let mut harness = NativeSceneTest::new();
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    gpu.callbacks().set_wake_hook(Some(Arc::new(|| {})));
+    let mut harness = NativeSceneTest::with_context(gpu);
     let sibling = RenderImagePacket::new(
         RenderImage2d::allocate_handle().unwrap(),
         harness.packet_target.extent(),
@@ -204,13 +210,38 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         .pipelines
         .next_custom_shader =
         Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
-    // The two sprites now share one candidate batch. Its missing fragment entry point is a
-    // backend PSO error. Fallback must split the batch back into its two validated materials.
+    let hold_compiler = || {
+        let (release, wait) = mpsc::channel::<()>();
+        let job = NativePipelineJob::start(move || {
+            let _ = wait.recv();
+            Ok(())
+        })
+        .unwrap();
+        (release, job)
+    };
+    let wait_for_redraw = |harness: &NativeSceneTest| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !harness.renderer.context().callbacks().take_redraw_request() {
+            assert!(
+                Instant::now() < deadline,
+                "pipeline compilation did not wake redraw"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let (release, _blocker) = hold_compiler();
+    // One replacement batch must keep both previous bindings while compilation is queued.
     assert_eq!(render(&mut harness, &mut app, 2, &[2]), [RED, GREEN]);
     let diagnostics = app
         .world()
         .resource::<crate::gpu::MaterialDrawDiagnostics2d>()
         .clone();
+    assert!(diagnostics.take().is_empty());
+    let _ = harness.renderer.context().callbacks().take_redraw_request();
+    drop(release);
+    wait_for_redraw(&harness);
+    // The backend rejects the missing fragment entry point. The last-good draws still submit.
+    assert_eq!(render(&mut harness, &mut app, 3, &[2]), [RED, GREEN]);
     let [failure] = diagnostics
         .take()
         .try_into()
@@ -219,9 +250,18 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     assert_eq!(failure.stage, crate::gpu::MaterialDrawStage2d::Pipeline);
     assert!(matches!(failure.error, WgpuRenderError::Validation(_)));
     assert_eq!(failure.generation, rejected);
+    let identical = Material2dGeneration::from_shader_source(
+        rejected.declaration().clone(),
+        rejected.shader().user_source(),
+    )
+    .unwrap();
+    assert_ne!(rejected, identical);
     let world = app.world_mut().unwrap();
+    world
+        .entity_mut(left)
+        .insert(binding(&identical, new_values));
     world.entity_mut(right).remove::<Material2dBinding>();
-    assert_eq!(render(&mut harness, &mut app, 3, &[1, 1]), [RED, BLUE]);
+    assert_eq!(render(&mut harness, &mut app, 4, &[1, 1]), [RED, BLUE]);
     assert!(diagnostics.take().is_empty());
 
     let recovered = publish_material(
@@ -233,7 +273,12 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         .unwrap()
         .entity_mut(left)
         .insert(binding(&recovered, new_values));
-    assert_eq!(render(&mut harness, &mut app, 4, &[1, 1]), [GREEN, BLUE]);
+    let (release, _blocker) = hold_compiler();
+    assert_eq!(render(&mut harness, &mut app, 5, &[1, 1]), [RED, BLUE]);
+    let _ = harness.renderer.context().callbacks().take_redraw_request();
+    drop(release);
+    wait_for_redraw(&harness);
+    assert_eq!(render(&mut harness, &mut app, 6, &[1, 1]), [GREEN, BLUE]);
 
     // A first-use candidate with an invalid base image cannot bind the stock fallback either.
     let world = app.world_mut().unwrap();
@@ -264,7 +309,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         Transform2d::from_xy(2.0, 0.0),
         binding(&recovered, Vec4::ONE),
     ));
-    assert_eq!(render(&mut harness, &mut app, 5, &[1, 1, 1]), [GREEN, BLUE]);
+    assert_eq!(render(&mut harness, &mut app, 7, &[1, 1, 1]), [GREEN, BLUE]);
     let [failure]: [_; 1] = diagnostics
         .take()
         .try_into()

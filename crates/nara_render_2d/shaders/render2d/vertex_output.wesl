@@ -4,4 +4,5 @@ struct VertexOutput {
     @location(1) uv: vec2<f32>,
     @if(NORMAL_LIGHTING) @location(2) @interpolate(flat) normal_basis: vec4<f32>,
     @if(NORMAL_LIGHTING) @location(3) @interpolate(flat) normal_encoding: u32,
+    @if(NORMAL_LIGHTING) @location(4) @interpolate(flat) normal_uv_bounds: vec4<f32>,
 };

@@ -204,7 +204,12 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
             created_buffers += work.created_buffer_calls;
             created_textures += work.created_texture_calls;
             if ready(&pixels) {
-                return (pixels, created_buffers, created_textures);
+                return (
+                    pixels,
+                    created_buffers,
+                    created_textures,
+                    work.issued_buffer_write_calls,
+                );
             }
             assert_eq!(pixels, previous);
             assert!(
@@ -220,7 +225,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
     let revised_hash = shader(&runtime).content_hash();
     assert_ne!(revised_hash, first_hash);
-    let (green, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &red, &|pixels| {
+    let (green, _, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &red, &|pixels| {
         pixels[center] == [0, red[center][0], 0, red[center][3]]
     });
 
@@ -257,7 +262,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
             .is_some_and(|message| message.contains("binding 2"))
     );
     effect.clear_parameters();
-    let (quarter, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &green, &|pixels| {
+    let (quarter, _, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &green, &|pixels| {
         (48..=52).contains(&pixels[center][1])
     });
     assert_eq!(quarter[center][3], green[center][3]);
@@ -272,7 +277,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     assert!(shader(&runtime).has_custom_vertex());
     assert_eq!(draw(&mut renderer, &runtime).0, quarter);
     set_gain(&mut renderer, 1.0);
-    let (recovered, created_buffers, created_textures) =
+    let (recovered, created_buffers, created_textures, promoted_writes) =
         wait_for_pso_swap(&mut renderer, &runtime, &quarter, &|pixels| pixels == green);
     assert_eq!(recovered, green);
     assert_eq!(created_buffers, 1);
@@ -283,6 +288,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     assert!(dimmed[center][1].abs_diff(71) <= 1, "{:?}", dimmed[center]);
     assert_eq!(dimmed[center][3], green[center][3]);
     assert_eq!(updated_work.created_buffer_calls, 0);
+    assert_eq!(promoted_writes, updated_work.issued_buffer_write_calls);
     set_gain(&mut renderer, 0.5);
     for _ in 0..8 {
         let (steady, work) = draw(&mut renderer, &runtime);

@@ -17,9 +17,9 @@ use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 use super::tile_chunks::TileChunkGeometry;
 
 use crate::sprite_render::{
-    ExtractedSprite, ExtractedSprites, PreparedMaterial2d, QueuedSpriteItem, QueuedSpriteItems,
-    SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance, SpriteMaterialKey,
-    SpriteRenderStats, SpriteTileChunk, TextureUvRect,
+    ExtractedSprite, ExtractedSprites, NormalMapState, PreparedMaterial2d, QueuedSpriteItem,
+    QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
+    SpriteMaterialKey, SpriteRenderStats, SpriteTileChunk, TextureUvRect,
 };
 
 #[derive(SystemParam)]
@@ -242,7 +242,7 @@ fn queue_item(
         },
         material: material.key,
         image: material.image.cloned(),
-        normal_map: material.normal_map.cloned(),
+        normal_map: material.normal_map.clone(),
         material_extension: material.extension.cloned(),
         source_order: sprite.source_order,
         instance,
@@ -567,7 +567,7 @@ fn saturating_u32(value: usize) -> u32 {
 struct ResolvedMaterial<'a> {
     key: SpriteMaterialKey,
     image: Option<&'a PreparedImageSnapshot>,
-    normal_map: Option<&'a PreparedImageSnapshot>,
+    normal_map: NormalMapState,
     extension: Option<&'a Arc<PreparedMaterial2d>>,
 }
 
@@ -601,7 +601,14 @@ fn resolve_sprite_material<'a>(
     Some(ResolvedMaterial {
         key,
         image,
-        normal_map: normal_map.and_then(|handle| extracted.image(handle)),
+        normal_map: match normal_map {
+            None => NormalMapState::Absent,
+            Some(handle) => extracted
+                .image(handle)
+                .map_or(NormalMapState::Pending, |snapshot| {
+                    NormalMapState::Ready(snapshot.clone())
+                }),
+        },
         extension,
     })
 }

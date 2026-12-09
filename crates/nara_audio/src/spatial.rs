@@ -268,7 +268,8 @@ impl SpatialMix {
         let (Some(emitter), Some(listener)) = (emitter, listener) else {
             return Self::SILENT;
         };
-        let offset = emitter.translation() - listener.position;
+        let emitter_position = emitter.translation();
+        let offset = emitter_position - listener.position;
         let distance = offset.x.hypot(offset.y).hypot(offset.z);
         if !distance.is_finite() {
             return Self::SILENT;
@@ -288,8 +289,8 @@ impl SpatialMix {
             mix.pitch_ratio = doppler_ratio(
                 doppler,
                 spatial.doppler_factor,
-                direction,
-                listener.velocity,
+                emitter_position,
+                listener,
                 emitter_velocity.copied().unwrap_or_default().0,
             );
         }
@@ -300,8 +301,8 @@ impl SpatialMix {
 fn doppler_ratio(
     settings: AudioDopplerSettings,
     factor: f32,
-    toward_emitter: Vec3,
-    listener_velocity: Vec3,
+    emitter_position: Vec3,
+    listener: ListenerPose3d,
     emitter_velocity: Vec3,
 ) -> f32 {
     if !factor.is_finite() || factor <= 0.0 {
@@ -326,10 +327,12 @@ fn doppler_ratio(
     } else {
         (defaults.min_pitch_ratio, defaults.max_pitch_ratio)
     };
-    let toward_emitter = toward_emitter.as_dvec3();
+    let offset = emitter_position.as_dvec3() - listener.position.as_dvec3();
+    let distance = offset.length();
     let radial = |velocity: Vec3| {
         if velocity.is_finite() {
-            velocity.as_dvec3().dot(toward_emitter) * f64::from(factor)
+            // Project before dividing by distance so a tangential dot product can cancel exactly.
+            (velocity.as_dvec3().dot(offset) / distance) * f64::from(factor)
         } else {
             0.0
         }
@@ -337,13 +340,35 @@ fn doppler_ratio(
     // Keep both sides positive at extreme speeds. Wide arithmetic covers finite f32 inputs
     // even when projecting and scaling very large velocities.
     let sonic_limit = speed * 0.99;
-    let listener_toward = radial(listener_velocity).max(-sonic_limit);
+    let listener_toward = radial(listener.velocity).max(-sonic_limit);
     let emitter_toward = (-radial(emitter_velocity)).min(sonic_limit);
     ((speed + listener_toward) / (speed - emitter_toward)).clamp(f64::from(min), f64::from(max))
         as f32
 }
 
-pub(super) fn reverb_sends<'a>(
+pub(super) struct ResolvedReverbZone {
+    center: Vec3,
+    inner: f64,
+    outer: f64,
+    wet: f32,
+    listener_level: f32,
+    priority: i32,
+    slot: usize,
+    revision: u64,
+}
+
+impl ResolvedReverbZone {
+    fn level_at(&self, position: Vec3) -> f32 {
+        let distance = self.center.as_dvec3().distance(position.as_dvec3());
+        if distance >= self.outer {
+            return 0.0;
+        }
+        let t = ((self.outer - distance) / (self.outer - self.inner)).min(1.0) as f32;
+        self.wet * t * t * (3.0 - 2.0 * t)
+    }
+}
+
+pub(super) fn resolve_reverb_zones<'a>(
     mixer: &AudioMixer,
     zones: impl Iterator<
         Item = (
@@ -352,19 +377,13 @@ pub(super) fn reverb_sends<'a>(
             &'a InheritedVisibility,
         ),
     >,
-    emitter: Vec3,
     listener: ListenerPose3d,
-) -> SpatialSendLevels {
-    let mut levels = SpatialSendLevels::default();
-    if !emitter.is_finite() {
-        return levels;
-    }
-    let emitter = emitter.as_dvec3();
-    let listener = listener.position.as_dvec3();
-    let mut priority = i32::MIN;
-    for (zone, pose, visibility) in zones {
-        if !zone.enabled || !visibility.get() || zone.priority < priority {
-            continue;
+    output: &mut Vec<ResolvedReverbZone>,
+) {
+    output.clear();
+    output.extend(zones.filter_map(|(zone, pose, visibility)| {
+        if !zone.enabled || !visibility.get() {
+            return None;
         }
         let inner = f64::from(zone.inner_radius);
         let outer = f64::from(zone.outer_radius);
@@ -377,21 +396,39 @@ pub(super) fn reverb_sends<'a>(
             || inner < 0.0
             || outer <= inner
         {
-            continue;
+            return None;
         }
-        let center = center.as_dvec3();
-        let distance = emitter
-            .distance_squared(center)
-            .min(listener.distance_squared(center))
-            .sqrt();
-        if distance >= outer {
-            continue;
-        }
-        let Some((slot, revision)) = mixer.spatial_send_route(&zone.send_track) else {
-            continue;
+        let (slot, revision) = mixer.spatial_send_route(&zone.send_track)?;
+        let mut resolved = ResolvedReverbZone {
+            center,
+            inner,
+            outer,
+            wet,
+            listener_level: 0.0,
+            priority: zone.priority,
+            slot,
+            revision,
         };
-        let t = ((outer - distance) / (outer - inner)).min(1.0) as f32;
-        let level = wet * t * t * (3.0 - 2.0 * t);
+        resolved.listener_level = resolved.level_at(listener.position);
+        Some(resolved)
+    }));
+}
+
+pub(super) fn reverb_sends(zones: &[ResolvedReverbZone], emitter: Vec3) -> SpatialSendLevels {
+    let mut levels = SpatialSendLevels::default();
+    if !emitter.is_finite() {
+        return levels;
+    }
+    let mut priority = i32::MIN;
+    for zone in zones {
+        if zone.priority < priority {
+            continue;
+        }
+        let level = if zone.listener_level == zone.wet {
+            zone.wet
+        } else {
+            zone.listener_level.max(zone.level_at(emitter))
+        };
         if level == 0.0 {
             continue;
         }
@@ -399,8 +436,11 @@ pub(super) fn reverb_sends<'a>(
             levels.fill(SpatialSend::default());
             priority = zone.priority;
         }
-        if level > levels[slot].level {
-            levels[slot] = SpatialSend { revision, level };
+        if level > levels[zone.slot].level {
+            levels[zone.slot] = SpatialSend {
+                revision: zone.revision,
+                level,
+            };
         }
     }
     let total: f32 = levels.iter().map(|send| send.level).sum();
@@ -420,4 +460,36 @@ pub(super) fn world_position(
         .map(GlobalTransform2d::translation)
         .or_else(|| position.map(|position| position.0))
         .filter(|position| position.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_scene::spatial::Transform3d;
+
+    use super::*;
+
+    #[test]
+    fn extreme_tangential_velocity_preserves_exact_unity_doppler_pitch() {
+        let emitter = GlobalTransform3d::from_transform(Transform3d::from_xyz(13.0, 24.0, 0.0));
+        let listener = GlobalTransform3d::from_transform(Transform3d::from_xyz(10.0, 20.0, 0.0));
+        let tangential = AudioVelocity3d(Vec3::new(4.0, -3.0, 0.0) * 2_147_483_648.0);
+        let spatial = SpatialAudio3d {
+            doppler_factor: 1.0,
+            ..Default::default()
+        };
+        for (listener_velocity, emitter_velocity) in
+            [(None, Some(&tangential)), (Some(&tangential), None)]
+        {
+            let mix = SpatialMix::spatial_3d(
+                spatial,
+                AudioAttenuation::default(),
+                None,
+                Some(&emitter),
+                ListenerPose3d::from_global(&listener, listener_velocity),
+                emitter_velocity,
+                AudioDopplerSettings::default(),
+            );
+            assert_eq!(mix.pitch_ratio, 1.0);
+        }
+    }
 }
