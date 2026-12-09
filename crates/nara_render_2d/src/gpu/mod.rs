@@ -10,11 +10,13 @@ pub use lighting::LightPass2d;
 pub(crate) use sprite_tile::TILE_VIEW_BYTES;
 #[cfg(feature = "sprite-render")]
 pub use sprite_tile::{
-    MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d, SpriteTilePass,
+    MAX_CANVAS_GROUP_DEPTH, MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d,
+    MaterialDrawStage2d, SpriteTilePass,
 };
 
 #[cfg(feature = "sprite-render")]
 use nara_render_core::gpu::{RenderPassContext, RenderTargetView, WgpuRenderError};
 
 #[cfg(all(test, feature = "sprite-render", not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/tests.rs"]
 pub(crate) mod tests;

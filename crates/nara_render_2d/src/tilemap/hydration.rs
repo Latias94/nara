@@ -317,4 +317,5 @@ fn sync_grid(map: &mut Tilemap, source: &TilemapSource) {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/tilemap/hydration/tests.rs"]
 mod tests;

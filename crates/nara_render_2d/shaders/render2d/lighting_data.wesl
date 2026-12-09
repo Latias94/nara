@@ -23,9 +23,9 @@ struct Lighting {
     _padding: vec2<u32>,
 };
 
-@if(NORMAL_LIGHTING) @group(3) @binding(1) var<uniform> lighting: Lighting;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(1) var<uniform> lighting: Lighting;
 @else @group(0) @binding(1) var<uniform> lighting: Lighting;
-@if(NORMAL_LIGHTING) @group(3) @binding(3) var<storage, read> lights: array<LocalLight>;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(3) var<storage, read> lights: array<LocalLight>;
 @else @group(0) @binding(3) var<storage, read> lights: array<LocalLight>;
 
 fn tile_columns() -> u32 {

@@ -1,9 +1,9 @@
 import package::render2d::lighting_data::{lighting, lights, tile_columns, TILE_WIDTH, WORDS_PER_TILE};
 import package::render2d::soft_shadow::soft_shadow;
 
-@if(NORMAL_LIGHTING) @group(3) @binding(4) var<storage, read> tile_masks: array<u32>;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(4) var<storage, read> tile_masks: array<u32>;
 @else @group(0) @binding(4) var<storage, read> tile_masks: array<u32>;
-@if(NORMAL_LIGHTING) @group(3) @binding(5) var shadow_field: texture_2d<f32>;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(5) var shadow_field: texture_2d<f32>;
 @else @group(0) @binding(5) var shadow_field: texture_2d<f32>;
 
 fn cone_factor(cone: vec4<f32>, normalized_delta: vec2<f32>, distance: f32) -> f32 {

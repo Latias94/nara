@@ -71,24 +71,25 @@ pub(super) struct NormalQuadInstance {
 
 impl NormalQuadInstance {
     fn capture(instance: &SpriteInstance, map: &NormalMapState) -> Self {
-        let encoding = match map {
-            NormalMapState::Ready(image) if image.resource().format() == ImageFormat::Bc5 => 1,
-            NormalMapState::Ready(image)
-                if image.resource().color_space() == ImageColorSpace::Srgb =>
-            {
-                2
-            }
-            _ => 0,
-        };
         let region = instance.normal_region();
         let min = region.min.min(region.min + region.size);
         let max = region.max();
         Self {
             quad: QuadInstance::from(instance),
             normal: instance.normal,
-            encoding,
+            encoding: normal_encoding(map),
             normal_uv_bounds: [min.x, min.y, max.x, max.y],
         }
+    }
+}
+
+pub(super) fn normal_encoding(map: &NormalMapState) -> u32 {
+    match map {
+        NormalMapState::Ready(image) if image.resource().format() == ImageFormat::Bc5 => 1,
+        NormalMapState::Ready(image) if image.resource().color_space() == ImageColorSpace::Srgb => {
+            2
+        }
+        _ => 0,
     }
 }
 

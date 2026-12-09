@@ -145,4 +145,5 @@ fn period_time(elapsed: Duration) -> (f32, [u32; 2]) {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/gpu/sprite_tile/view_uniform/tests.rs"]
 mod tests;

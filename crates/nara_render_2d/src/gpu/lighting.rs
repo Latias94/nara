@@ -342,4 +342,5 @@ fn validate_layers(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/gpu/lighting/tests.rs"]
 mod tests;

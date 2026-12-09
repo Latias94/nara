@@ -10,6 +10,7 @@ pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
 mod camera_blend;
+mod canvas_group_2d;
 mod components2d;
 mod components3d;
 pub mod gpu_particles3d;
@@ -21,6 +22,7 @@ mod material;
 pub mod mesh2d;
 mod mesh3d;
 mod model_instance;
+mod multi_mesh_2d;
 mod particles;
 mod pose3d;
 mod projection3d;
@@ -34,6 +36,7 @@ mod world_ui;
 pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNightSample};
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
+pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
 pub use lightmap3d::{
@@ -47,6 +50,9 @@ pub use mesh3d::{
     set_weight_by_name,
 };
 pub use model_instance::ModelInstance3d;
+pub use multi_mesh_2d::{
+    Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
+};
 pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
 pub use projection3d::Projection3d;
 pub use skin3d::{MeshSkin3d, MeshSkinError};
@@ -85,6 +91,9 @@ macro_rules! render_components {
     ($visit:ident) => {
         $visit!(
             RenderLayers,
+            CanvasGroup2d,
+            ClipMask2d,
+            MultiMesh2d,
             MaterialInstanceData3d,
             NotShadowCaster,
             NotShadowReceiver,
