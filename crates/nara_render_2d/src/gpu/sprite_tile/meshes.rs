@@ -19,17 +19,22 @@ use crate::{
     },
     picking::hierarchy_root,
     sprite::{PainterOrder, Sprite},
-    sprite_render::batching::{
-        QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+    sprite_render::{
+        NormalMapState,
+        batching::{
+            QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+        },
+        presentation::PickMesh2d,
+        subtrees::{ExtractedMultiMesh2d, ExtractedSubtrees},
     },
-    sprite_render::presentation::PickMesh2d,
     tilemap::Tilemap,
 };
 
-use nara_render_data::RenderLayers;
+use nara_render_data::{AlphaMode2d, RenderLayers};
 
 use super::{
     Draw, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource, NativeScene, Projection,
+    ViewLighting, append_uniform, multi_mesh::MultiMeshUniform,
 };
 
 // Adapts indexed mesh attributes to the stock sprite fragment interface.
@@ -55,34 +60,32 @@ fn vs_main(
 }
 ";
 
-#[derive(Clone)]
-pub(super) struct QueuedMesh {
-    source: ExtractedMesh2d,
-    transform: MeshInstance,
-    pub(super) before: DrawPosition,
+#[derive(Clone, Copy)]
+enum Geometry {
+    Mesh {
+        source: usize,
+        transform: MeshInstance,
+    },
+    MultiMesh {
+        source: usize,
+        uniform: MultiMeshUniform,
+    },
 }
 
-impl QueuedMesh {
-    pub(super) fn unlit(&self) -> bool {
-        self.source.unlit
-    }
-    pub(super) fn alpha_mode(&self) -> crate::material::AlphaMode2d {
-        self.source.instance.alpha_mode
-    }
-
-    pub(super) fn pick(&self) -> Option<PickMesh2d> {
-        self.source.pickable.then(|| PickMesh2d {
-            entity: self.source.entity,
-            geometry: self.source.geometry.clone(),
-            affine: self.source.affine,
-            layers: self.source.layers,
-        })
-    }
+pub(super) struct QueuedGeometry {
+    geometry: Geometry,
+    order: PainterOrder,
+    pub(super) entity: Entity,
+    pub(super) unlit: bool,
+    pub(super) alpha_mode: AlphaMode2d,
+    pub(super) normal_candidate: bool,
+    pub(super) before: DrawPosition,
+    uniform_offset: Option<u64>,
 }
 
 #[derive(Default)]
 struct MeshView {
-    draws: Vec<QueuedMesh>,
+    draws: Vec<QueuedGeometry>,
     layers: RenderLayers,
     placed: usize,
 }
@@ -91,6 +94,8 @@ struct MeshView {
 #[derive(Default)]
 pub(super) struct MeshQueue {
     views: Vec<MeshView>,
+    mesh_sources: Vec<ExtractedMesh2d>,
+    multi_mesh_sources: Vec<ExtractedMultiMesh2d>,
     hierarchy: HierarchyOrders,
     parallax: ParallaxScratch,
     transforms: Vec<MeshInstance>,
@@ -102,6 +107,8 @@ impl MeshQueue {
             view.draws.clear();
             view.placed = 0;
         }
+        self.mesh_sources.clear();
+        self.multi_mesh_sources.clear();
         self.hierarchy.indices.clear();
         self.transforms.clear();
     }
@@ -110,7 +117,7 @@ impl MeshQueue {
         self.views.iter().all(|view| view.draws.is_empty())
     }
 
-    pub(super) fn for_view(&self, index: usize) -> &[QueuedMesh] {
+    pub(super) fn for_view(&self, index: usize) -> &[QueuedGeometry] {
         self.views.get(index).map_or(&[], |view| &view.draws)
     }
 
@@ -120,6 +127,19 @@ impl MeshQueue {
             .map_or(RenderLayers::default(), |view| view.layers)
     }
 
+    pub(super) fn pick(&self, view: usize, draw: usize) -> Option<PickMesh2d> {
+        let Geometry::Mesh { source, .. } = self.for_view(view).get(draw)?.geometry else {
+            return None;
+        };
+        let mesh = &self.mesh_sources[source];
+        mesh.pickable.then(|| PickMesh2d {
+            entity: mesh.entity,
+            geometry: mesh.geometry.clone(),
+            affine: mesh.affine,
+            layers: mesh.layers,
+        })
+    }
+
     pub(super) fn capture(
         &mut self,
         world: &World,
@@ -127,25 +147,30 @@ impl MeshQueue {
         sprites: &SpriteBatches,
     ) {
         self.clear();
-        let Some(meshes) = world
+        let meshes = world
             .get_resource::<ExtractedMeshes2d>()
-            .filter(|meshes| !meshes.0.is_empty())
-        else {
+            .map_or(&[][..], |meshes| meshes.0.as_slice());
+        let multi_meshes = world
+            .get_resource::<ExtractedSubtrees>()
+            .map_or(&[][..], |extracted| extracted.multi_meshes.as_slice());
+        if meshes.is_empty() && multi_meshes.is_empty() {
             return;
-        };
+        }
         let camera_layers = world.get_resource::<CameraLayers2d>();
         let hierarchy = &mut self.hierarchy;
+        if self.views.len() < frame.views().len() {
+            self.views
+                .resize_with(frame.views().len(), MeshView::default);
+        }
         for (index, view) in frame.views().iter().enumerate() {
             let Some(mapping) = view.mapping_2d() else {
                 continue;
             };
             let layers =
                 CameraLayers2d::for_view(camera_layers, view, |entity| world.get(entity).copied());
-            for mesh in meshes
-                .0
-                .iter()
-                .filter(|mesh| layers.intersects(mesh.layers))
-            {
+            let queued = &mut self.views[index];
+            queued.layers = layers;
+            for mesh in meshes.iter().filter(|mesh| layers.intersects(mesh.layers)) {
                 let mut affine = mesh.affine;
                 if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
                     affine.translation = pose.presented;
@@ -154,30 +179,59 @@ impl MeshQueue {
                     continue;
                 };
                 hierarchy.capture(world, mesh.entity);
-                let mut source = mesh.clone();
-                source.affine = affine;
-                if self.views.len() <= index {
-                    self.views.resize_with(index + 1, MeshView::default);
-                }
-                let queued = &mut self.views[index];
-                queued.layers = layers;
-                queued.draws.push(QueuedMesh {
-                    source,
-                    transform,
+                let source = self.mesh_sources.len();
+                self.mesh_sources.push(ExtractedMesh2d {
+                    affine,
+                    ..mesh.clone()
+                });
+                queued.draws.push(QueuedGeometry {
+                    geometry: Geometry::Mesh { source, transform },
+                    entity: mesh.entity,
+                    order: mesh_order(mesh),
+                    unlit: mesh.unlit,
+                    alpha_mode: mesh.instance.alpha_mode,
+                    normal_candidate: false,
                     before: DrawPosition(usize::MAX, 0),
+                    uniform_offset: None,
                 });
             }
-            if let Some(queued) = self.views.get_mut(index) {
-                queued.draws.sort_unstable_by(|left, right| {
-                    mesh_order(&left.source)
-                        .cmp(&mesh_order(&right.source))
-                        .then_with(|| {
-                            hierarchy
-                                .order(left.source.entity)
-                                .cmp(hierarchy.order(right.source.entity))
-                        })
+            for mesh in multi_meshes
+                .iter()
+                .filter(|mesh| layers.intersects(mesh.layers))
+            {
+                let mut affine = mesh.global.affine();
+                if let Some(pose) = self.parallax.world_placement(world, mesh.entity, mapping) {
+                    affine.translation = pose.presented;
+                }
+                let Some(uniform) = MultiMeshUniform::project(mesh, affine, mapping) else {
+                    continue;
+                };
+                hierarchy.capture(world, mesh.entity);
+                let source = self.multi_mesh_sources.len();
+                self.multi_mesh_sources.push(mesh.clone());
+                queued.draws.push(QueuedGeometry {
+                    geometry: Geometry::MultiMesh { source, uniform },
+                    entity: mesh.entity,
+                    order: PainterOrder {
+                        layer: mesh.mesh.layer,
+                        z: mesh.global.z() + mesh.mesh.z_order,
+                        sort_key: 0,
+                        sort_y: 0.0,
+                    },
+                    unlit: mesh.unlit,
+                    alpha_mode: mesh.mesh.blend_mode,
+                    normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
+                    before: DrawPosition(usize::MAX, 0),
+                    uniform_offset: None,
                 });
             }
+            queued.draws.sort_by(|left, right| {
+                left.order.cmp(&right.order).then_with(|| {
+                    hierarchy
+                        .order(left.entity)
+                        .cmp(hierarchy.order(right.entity))
+                })
+            });
         }
         if self.is_empty() {
             return;
@@ -233,14 +287,12 @@ impl MeshQueue {
                     |items| queued_order(&items[instance]),
                 );
                 while let Some(mesh) = meshes.get_mut(*cursor) {
-                    let mut compare = mesh_order(&mesh.source).cmp(&order);
+                    let mut compare = mesh.order.cmp(&order);
                     if compare.is_eq()
                         && let Some(entity) = entity
                     {
                         hierarchy.capture(world, entity);
-                        compare = hierarchy
-                            .order(mesh.source.entity)
-                            .cmp(hierarchy.order(entity));
+                        compare = hierarchy.order(mesh.entity).cmp(hierarchy.order(entity));
                     }
                     // Existing sprites on the same entity paint before its mesh at equal depth.
                     if !compare.is_lt() {
@@ -256,6 +308,23 @@ impl MeshQueue {
         }
     }
 
+    pub(super) fn pack_uniforms(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        alignment: usize,
+    ) -> Result<(), WgpuRenderError> {
+        for draw in self.views.iter_mut().flat_map(|view| &mut view.draws) {
+            if let Geometry::MultiMesh { uniform, .. } = &draw.geometry {
+                draw.uniform_offset = Some(append_uniform(
+                    bytes,
+                    alignment,
+                    bytemuck::bytes_of(uniform),
+                )?);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_transforms(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
@@ -264,7 +333,11 @@ impl MeshQueue {
         self.transforms.extend(
             self.views
                 .iter()
-                .flat_map(|view| view.draws.iter().map(|mesh| mesh.transform)),
+                .flat_map(|view| &view.draws)
+                .filter_map(|draw| match draw.geometry {
+                    Geometry::Mesh { transform, .. } => Some(transform),
+                    Geometry::MultiMesh { .. } => None,
+                }),
         );
         (!self.transforms.is_empty())
             .then(|| {
@@ -275,6 +348,48 @@ impl MeshQueue {
                 )
             })
             .transpose()
+    }
+
+    pub(super) fn prepare_draw(
+        &self,
+        native: &mut NativeScene,
+        ctx: &mut RenderPassContext<'_>,
+        (index, draw): (usize, &QueuedGeometry),
+        (transforms, uniforms): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
+        mesh_instance: &mut u32,
+        lighting: &ViewLighting,
+    ) -> Result<Draw, WgpuRenderError> {
+        match draw.geometry {
+            Geometry::Mesh { source, .. } => {
+                let transforms =
+                    transforms.ok_or(WgpuRenderError::Capacity("missing mesh transforms"))?;
+                let draw = native.prepare_mesh(
+                    ctx,
+                    &self.mesh_sources[source],
+                    transforms,
+                    *mesh_instance,
+                    index,
+                    lighting,
+                )?;
+                *mesh_instance += 1;
+                Ok(draw)
+            }
+            Geometry::MultiMesh { source, .. } => {
+                let uniform =
+                    uniforms
+                        .zip(draw.uniform_offset)
+                        .ok_or(WgpuRenderError::Capacity(
+                            "missing MultiMesh2d view uniforms",
+                        ))?;
+                native.prepare_multi_mesh(
+                    ctx,
+                    &self.multi_mesh_sources[source],
+                    lighting,
+                    uniform,
+                    index,
+                )
+            }
+        }
     }
 }
 
@@ -539,39 +654,50 @@ impl NativeScene {
     pub(super) fn prepare_mesh(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        mesh: &QueuedMesh,
+        mesh: &ExtractedMesh2d,
         transforms: &wgpu::Buffer,
         instance_index: u32,
         mesh_index: usize,
-        target: (wgpu::TextureFormat, bool, bool),
+        lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
-        let buffers = self.meshes.prepare(ctx, &mesh.source, self.frame)?;
-        let key = DrawPipelineKey::new(target, mesh.alpha_mode(), Projection::Mesh, mesh.unlit());
+        let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
+        let mut key = DrawPipelineKey::new(
+            lighting.draw_target(ctx.target.format),
+            mesh.instance.alpha_mode,
+            Projection::Mesh,
+            mesh.unlit,
+        );
+        key.flat_lit = lighting.forward() && !mesh.unlit;
+        key.stencil = lighting.stencil;
         let DrawPipelines { color, coverage } =
             self.pipelines
                 .stock(ctx.device, &self.textures.layout, key, self.frame)?;
         let texture = self.textures.bind(
             ctx,
-            mesh.source.image.as_ref(),
+            mesh.image.as_ref(),
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
         Ok(Draw {
-            source: DrawSource::Mesh(mesh_index),
+            source: DrawSource::Aux(mesh_index),
             pipeline: color,
             coverage_pipeline: coverage,
-            unlit: mesh.unlit(),
+            unlit: mesh.unlit,
             projection: Projection::Mesh,
             buffer: buffers.vertices,
             instances: instance_index..instance_index + 1,
             indexed: Some(Indices {
                 buffer: buffers.indices,
-                count: mesh.source.geometry.indices().len() as u32,
+                count: mesh.geometry.indices().len() as u32,
                 transforms: transforms.clone(),
             }),
             texture,
             material: None,
-            normal_map: None,
+            normal_map: key.flat_lit.then(|| {
+                self.textures
+                    .flat_normal(nara_render_core::image::ImageColorSpace::Linear)
+                    .clone()
+            }),
             normal_binding: None,
             view_binding: None,
             immediates: None,

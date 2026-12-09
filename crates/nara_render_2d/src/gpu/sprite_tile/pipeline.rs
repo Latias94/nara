@@ -3,7 +3,8 @@ use std::task::{Poll, Waker};
 
 use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
-    SPRITE_QUAD, SPRITE_QUAD_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
+    MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX, SPRITE_QUAD, SPRITE_QUAD_FORWARD,
+    SPRITE_QUAD_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{
@@ -15,6 +16,7 @@ use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob}
 use super::{
     TILE_VIEW_BYTES,
     geometry::{normal_vertex_layout, trail_vertex_layout, vertex_layout},
+    multi_mesh::{MULTI_MESH_UNIFORM_BYTES, MULTI_MESH_VERTEX_BUFFERS},
     promotion::ValidationState,
     view_uniform::VIEW_UNIFORM_BYTES,
 };
@@ -27,6 +29,7 @@ pub(super) enum Projection {
     Clip,
     Trail,
     Mesh,
+    MultiMesh,
     TileUniform,
     TileImmediate,
 }
@@ -53,7 +56,7 @@ impl Projection {
     }
 
     pub(super) fn needs_view_uniform(self, custom_material: bool) -> bool {
-        custom_material || self == Self::TileUniform
+        custom_material || matches!(self, Self::TileUniform | Self::MultiMesh)
     }
 }
 
@@ -74,6 +77,8 @@ pub(super) struct DrawPipelineKey {
     pub(super) alpha: AlphaMode2d,
     pub(super) projection: Projection,
     pub(super) normal_mapped: bool,
+    pub(super) flat_lit: bool,
+    pub(super) stencil: bool,
 }
 
 impl DrawPipelineKey {
@@ -91,6 +96,8 @@ impl DrawPipelineKey {
             alpha,
             projection,
             normal_mapped: false,
+            flat_lit: false,
+            stencil: false,
         }
     }
 
@@ -116,6 +123,7 @@ struct PipelineKey {
     alpha: AlphaMode2d,
     projection: Projection,
     normal_mapped: bool,
+    stencil: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,13 +165,16 @@ struct CustomPipelineEntry {
 #[derive(Default)]
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
+    pub(super) multi_mesh_layout: Option<wgpu::BindGroupLayout>,
     pub(super) normal_layout: Option<wgpu::BindGroupLayout>,
     tile_vertex: Option<wgpu::ShaderModule>,
     trail_vertex: Option<wgpu::ShaderModule>,
     mesh_vertex: Option<wgpu::ShaderModule>,
+    multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: Option<wgpu::ShaderModule>,
-    stock: Option<RenderPipelineCache<PipelineKey>>,
+    forward_shader: Option<wgpu::ShaderModule>,
+    stock: Option<RenderPipelineCache<(PipelineKey, bool)>>,
     custom: HashMap<CustomPipelineKey, CustomPipelineEntry>,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) next_custom_shader: Option<&'static str>,
@@ -191,21 +202,25 @@ impl Pipelines {
         }
 
         let device = gpu.device();
-        let validation = if let Err(error) =
-            validate_device(material.declaration(), &device.limits(), draw.normal_mapped)
-        {
+        let validation = if let Err(error) = validate_device(
+            material.declaration(),
+            &device.limits(),
+            draw.normal_mapped || draw.flat_lit,
+        ) {
             ValidationState::Ready(Err(error))
         } else {
             #[cfg(all(test, not(target_family = "wasm")))]
             let test_shader = self.next_custom_shader.take();
-            let normal = self.normal_layout(device, draw.normal_mapped);
-            let (view, vertex) = self.stock_inputs(device, draw.projection, true);
+            let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
+            let (view, vertex) = self.stock_inputs(device, draw, true);
             let (view, vertex) = (view.cloned(), vertex.cloned());
             let texture = texture_layout.clone();
             let material = material.clone();
             let create = move |device: &wgpu::Device| {
                 let source = if draw.normal_mapped {
                     material.shader().normal_shader_source()
+                } else if draw.flat_lit {
+                    material.shader().forward_shader_source()
                 } else {
                     material.shader().source()
                 };
@@ -229,6 +244,7 @@ impl Pipelines {
                             alpha: draw.alpha,
                             projection: draw.projection,
                             normal_mapped: draw.normal_mapped,
+                            stencil: draw.stencil,
                         },
                         &pipeline_layout,
                         &shader,
@@ -318,13 +334,17 @@ impl Pipelines {
             self.normal_shader.get_or_insert_with(|| {
                 create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL)
             })
+        } else if draw.flat_lit {
+            self.forward_shader.get_or_insert_with(|| {
+                create_shader(device, "nara_sprite_forward", SPRITE_QUAD_FORWARD)
+            })
         } else {
             self.stock_shader
                 .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD))
         }
         .clone();
-        let normal = self.normal_layout(device, draw.normal_mapped);
-        let (view, vertex) = self.stock_inputs(device, draw.projection, false);
+        let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
+        let (view, vertex) = self.stock_inputs(device, draw, false);
         let (view, vertex) = (view.cloned(), vertex.cloned());
         let entries = self
             .stock
@@ -335,9 +355,10 @@ impl Pipelines {
                 alpha: draw.alpha,
                 projection: draw.projection,
                 normal_mapped: draw.normal_mapped,
+                stencil: draw.stencil,
             };
             entries
-                .get_or_try_create(key, frame, |device| {
+                .get_or_try_create((key, draw.flat_lit), frame, |device| {
                     let layout = create_layout(
                         device,
                         draw.projection,
@@ -374,20 +395,33 @@ impl Pipelines {
     fn stock_inputs(
         &mut self,
         device: &wgpu::Device,
-        projection: Projection,
+        draw: DrawPipelineKey,
         custom: bool,
     ) -> (Option<&wgpu::BindGroupLayout>, Option<&wgpu::ShaderModule>) {
-        let view_layout = projection.needs_view_uniform(custom).then(|| {
-            &*self.view_layout.get_or_insert_with(|| {
+        let projection = draw.projection;
+        let view_layout = if projection == Projection::MultiMesh {
+            Some(&*self.multi_mesh_layout.get_or_insert_with(|| {
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_scene_view"),
+                    label: Some("nara_multi_mesh_2d_view"),
                     entries: &[uniform_layout_entry(
-                        VIEW_UNIFORM_BYTES,
-                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        MULTI_MESH_UNIFORM_BYTES,
+                        wgpu::ShaderStages::VERTEX,
                     )],
                 })
+            }))
+        } else {
+            projection.needs_view_uniform(custom).then(|| {
+                &*self.view_layout.get_or_insert_with(|| {
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("nara_scene_view"),
+                        entries: &[uniform_layout_entry(
+                            VIEW_UNIFORM_BYTES,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        )],
+                    })
+                })
             })
-        });
+        };
         // Each native scene selects one tile vertex module for its device.
         let vertex = match projection {
             Projection::Clip => None,
@@ -397,6 +431,18 @@ impl Pipelines {
             Projection::Mesh => Some(&*self.mesh_vertex.get_or_insert_with(|| {
                 create_shader(device, "nara_mesh2d_vertex", super::meshes::VERTEX_SHADER)
             })),
+            Projection::MultiMesh => Some(
+                &*self.multi_mesh_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(
+                    || {
+                        let source = if draw.normal_mapped {
+                            MULTI_MESH_NORMAL_VERTEX
+                        } else {
+                            MULTI_MESH_VERTEX
+                        };
+                        create_shader(device, "nara_multi_mesh_2d_vertex", source)
+                    },
+                ),
+            ),
             Projection::TileImmediate | Projection::TileUniform => Some(
                 &*self
                     .tile_vertex
@@ -467,16 +513,18 @@ fn create_pipeline(
             entry_point: Some(match key.projection {
                 Projection::Clip | Projection::Trail | Projection::Mesh => "vs_main",
                 Projection::TileImmediate | Projection::TileUniform => "vs_tile",
+                Projection::MultiMesh => "vs_multi_mesh",
             }),
             compilation_options: Default::default(),
             buffers: match key.projection {
                 Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
+                Projection::MultiMesh => &MULTI_MESH_VERTEX_BUFFERS,
                 Projection::Trail => &trail_buffer,
                 _ => &quad_buffer,
             },
         },
         primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
+        depth_stencil: key.stencil.then(|| super::canvas::stencil_state(false)),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,

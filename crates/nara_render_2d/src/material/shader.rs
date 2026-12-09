@@ -18,6 +18,7 @@ use super::{
     declaration::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, Material2dDeclaration},
     hash_string,
 };
+use crate::shader::builtin::SPRITE_QUAD_FORWARD_MATERIAL;
 use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 
 #[doc(hidden)]
@@ -42,6 +43,8 @@ pub struct MaterialShaderArtifact {
     source: Arc<str>,
     #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
     normal_source: Arc<str>,
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    forward_source: Arc<str>,
     digest: [u8; 32],
     interface_digest: [u8; 32],
 }
@@ -171,18 +174,23 @@ impl MaterialShaderArtifact {
         }
         let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE, declaration, source)?;
         let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL, declaration, source)?;
+        let forward_source = assemble_shader(SPRITE_QUAD_FORWARD_MATERIAL, declaration, source)?;
         let (module, info) = compile_module(&assembled)?;
         validate_interface(declaration, &module)?;
         validate_opaque_coverage(declaration, &module, &info)?;
         let interface_digest = interface_digest(declaration, &module)?;
         let (normal_module, normal_info) = compile_module(&normal_source)?;
         validate_opaque_coverage(declaration, &normal_module, &normal_info)?;
+        let (forward_module, forward_info) = compile_module(&forward_source)?;
+        validate_opaque_coverage(declaration, &forward_module, &forward_info)?;
         let digest = *blake3::hash(assembled.as_bytes()).as_bytes();
         Ok(Self {
             user_source: Arc::from(source),
             source: Arc::from(assembled),
             #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
             normal_source: Arc::from(normal_source),
+            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+            forward_source: Arc::from(forward_source),
             digest,
             interface_digest,
         })
@@ -203,6 +211,11 @@ impl MaterialShaderArtifact {
     #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
     pub(crate) fn normal_shader_source(&self) -> &str {
         &self.normal_source
+    }
+
+    #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+    pub(crate) fn forward_shader_source(&self) -> &str {
+        &self.forward_source
     }
 
     /// Returns the BLAKE3 digest of the exact complete source bytes.
@@ -788,4 +801,5 @@ fn hash_binding(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/material/shader/tests.rs"]
 mod tests;

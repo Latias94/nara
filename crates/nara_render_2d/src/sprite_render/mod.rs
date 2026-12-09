@@ -8,10 +8,13 @@ mod extract;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;
+#[cfg(feature = "wgpu")]
+pub(crate) mod subtrees;
 mod tile_chunks;
 mod types;
 
 #[cfg(test)]
+#[path = "../../tests/unit/sprite_render/tests/mod.rs"]
 mod tests;
 
 use nara_app::{App, CoreStage, Plugin, PluginError};
@@ -89,6 +92,11 @@ impl Plugin for SpriteRenderPlugin {
         #[cfg(feature = "wgpu")]
         {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
+            app.init_resource::<subtrees::ExtractedSubtrees>()?;
+            app.add_systems(
+                CoreStage::Extract,
+                subtrees::extract_subtrees.after(RenderExtractSet::Views),
+            )?;
             app.init_resource::<crate::sprite_render::presentation::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;
             app.init_resource::<crate::gpu::MaterialDrawDiagnostics2d>()?;

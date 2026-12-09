@@ -526,4 +526,5 @@ fn constrain(center: Vec2, limits: Option<(Vec2, Vec2)>, pixel_snap: Option<f32>
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/camera/rig/tests.rs"]
 mod tests;

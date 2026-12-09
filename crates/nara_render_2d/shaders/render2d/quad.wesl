@@ -1,5 +1,5 @@
 import package::render2d::vertex_output::VertexOutput;
-@if(NORMAL_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
+@if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
 
 @group(0) @binding(0)
@@ -150,7 +150,9 @@ fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
     @if(NORMAL_LIGHTING) return nara_normal_lit_color(input, true);
     @if(!NORMAL_LIGHTING) {
         let sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
-        return vec4(material_fragment(sampled, input.color, input.uv).rgb, 1.0);
+        let color = material_fragment(sampled, input.color, input.uv);
+        @if(FORWARD_LIGHTING) return vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), 1.0);
+        @else return vec4(color.rgb, 1.0);
     }
 }
 
@@ -159,7 +161,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     @if(NORMAL_LIGHTING) return nara_normal_lit_color(input, false);
     @if(!NORMAL_LIGHTING) {
         let sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
-        return material_fragment(sampled, input.color, input.uv);
+        let color = material_fragment(sampled, input.color, input.uv);
+        @if(FORWARD_LIGHTING) return vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), color.a);
+        @else return color;
     }
 }
 

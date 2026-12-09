@@ -12,6 +12,7 @@ use nara_scene::{
 use super::Sprite;
 
 #[cfg(test)]
+#[path = "../../tests/unit/sprite/property_animation/tests.rs"]
 mod tests;
 
 const ID: PluginId = PluginId::new("nara.sprite-property-animation");

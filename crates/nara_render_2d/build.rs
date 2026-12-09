@@ -6,8 +6,9 @@ use nara_shader_build::build::{
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-const FLAT: &[(&str, bool)] = &[("NORMAL_LIGHTING", false)];
-const NORMAL: &[(&str, bool)] = &[("NORMAL_LIGHTING", true)];
+const FLAT: &[(&str, bool)] = &[("NORMAL_LIGHTING", false), ("FORWARD_LIGHTING", false)];
+const NORMAL: &[(&str, bool)] = &[("NORMAL_LIGHTING", true), ("FORWARD_LIGHTING", false)];
+const FORWARD: &[(&str, bool)] = &[("NORMAL_LIGHTING", false), ("FORWARD_LIGHTING", true)];
 
 const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     BuiltinShader {
@@ -21,7 +22,26 @@ const SHADERS: &[BuiltinShader] = &[
     stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
     stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
     stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
+    stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
+    stock("CLIP_MASK_2D", "render2d::clip_mask"),
     stock("SPRITE_QUAD", "render2d::quad"),
+    BuiltinShader {
+        features: FORWARD,
+        ..BuiltinShader::stock("SPRITE_QUAD_FORWARD", "render2d::quad")
+    },
+    BuiltinShader {
+        name: "SPRITE_QUAD_FORWARD_MATERIAL",
+        entry: "render2d::quad",
+        hooks: SPRITE_HOOKS,
+        hook_metadata: HookMetadata::None,
+        features: FORWARD,
+        capabilities: BuiltinCapabilities::Default,
+    },
+    stock("MULTI_MESH_VERTEX", "render2d::multi_mesh_vertex"),
+    BuiltinShader {
+        features: NORMAL,
+        ..BuiltinShader::stock("MULTI_MESH_NORMAL_VERTEX", "render2d::multi_mesh_vertex")
+    },
     BuiltinShader {
         name: "SPRITE_QUAD_MATERIAL",
         entry: "render2d::quad",
