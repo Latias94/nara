@@ -33,8 +33,9 @@ use nara::{
         set_runtime_asset_source,
         source::asset_product_path,
     },
-    core::visual_verification::{Aov, Backend, VisualProbe, open_regular},
+    core::visual_verification::{Aov, Backend, CaptureSettings, VisualProbe, open_regular},
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
+    gameplay3d::{CameraRig3dPlugin, PosePostProcessPlugin},
     render_core::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFramePacketError,
         RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
@@ -56,7 +57,7 @@ use nara::{
         tilemap::TilemapSourceHydrationPlugin,
     },
     render3d::{
-        ModelScene3d, ModelSceneError, Render3dPlugin,
+        GpuParticleEmitter3d, ModelScene3d, ModelSceneError, Render3dPlugin,
         vfx::{ParticleEmitter3d, Trail3d},
     },
     scene::{
@@ -195,15 +196,7 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
     .map_err(Box::new)?;
     validate_scene_budget(world)?;
     prepare_models_and_textures(world)?;
-    let bindings =
-        Arc::new(camera::bind(world, &images, options).map_err(CaptureError::InvalidCamera)?);
-    let camera_routes = Arc::clone(&bindings);
-    app.add_systems(
-        CoreStage::Extract,
-        (move |world: &mut World| camera::route(world, &camera_routes))
-            .after(propagate_spatial_3d)
-            .before(RenderExtractSet::AdditionalViews),
-    )?;
+    let bindings = bind_preview_cameras(&mut app, &images, options)?;
 
     for _ in 0..options.steps {
         app.update_with_delta(fixed_dt)?;
@@ -459,6 +452,15 @@ fn render_frames(
 }
 
 fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
+    let add_particle_capacity = |total: u64, capacity| {
+        let total = total.saturating_add(capacity);
+        if total > MAX_SCENE_PARTICLES {
+            return Err(CaptureError::SceneBudget(format!(
+                "Scene particle capacity exceeds {MAX_SCENE_PARTICLES}"
+            )));
+        }
+        Ok(total)
+    };
     let mut particles = 0_u64;
     let mut emitters = world.query_filtered::<
         (Option<&ParticleEmitter3dSource>, Option<&ParticleEmitter3d>),
@@ -489,13 +491,14 @@ fn validate_scene_budget(world: &mut World) -> Result<(), CaptureError> {
                 "Particle emission rate and lifetime must be finite and non-negative".into(),
             ));
         }
-        particles = particles.saturating_add(limit);
-        if particles > MAX_SCENE_PARTICLES {
-            return Err(CaptureError::SceneBudget(format!(
-                "Scene particle capacity exceeds {MAX_SCENE_PARTICLES}"
-            )));
-        }
+        particles = add_particle_capacity(particles, limit)?;
     }
+    world
+        .query::<&GpuParticleEmitter3d>()
+        .iter(world)
+        .map(|emitter| u64::from(emitter.capacity()))
+        .try_fold(particles, add_particle_capacity)?;
+
     let mut points = 0_u64;
     let mut trails = world.query_filtered::<
         (Option<&Trail3dSource>, Option<&Trail3d>),
@@ -537,6 +540,7 @@ fn prepare_models_and_textures(world: &mut World) -> Result<(), CaptureError> {
 
 fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, CaptureError> {
     let mut app = App::new();
+    // MinimalPlugins supplies the input and spatial plugins required by CameraRig3dPlugin.
     app.add_plugins(MinimalPlugins)?
         .add_plugins((
             ImagePlugin,
@@ -555,6 +559,8 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
             ImagePreparePlugin,
             SpriteRenderPlugin,
             Render3dPlugin,
+            CameraRig3dPlugin,
+            PosePostProcessPlugin,
             World3dPlugin,
             UiPlugin,
         ))?;
@@ -565,6 +571,25 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
         targets.insert(image);
     }
     Ok(app)
+}
+
+fn bind_preview_cameras(
+    app: &mut App,
+    images: &[RenderImagePacket],
+    settings: &CaptureSettings,
+) -> Result<Arc<[camera::CameraBinding]>, CaptureError> {
+    let bindings: Arc<[_]> = camera::bind(app.world_mut()?, images, settings)
+        .map_err(CaptureError::InvalidCamera)?
+        .into();
+    let camera_routes = Arc::clone(&bindings);
+    // Enable selected cameras before the camera brains prepare their shot overrides.
+    app.add_systems(
+        CoreStage::Extract,
+        (move |world: &mut World| camera::route(world, &camera_routes))
+            .after(propagate_spatial_3d)
+            .before(RenderExtractSet::AdditionalViews),
+    )?;
+    Ok(bindings)
 }
 
 fn select_scene(
@@ -616,6 +641,16 @@ fn select_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::CaptureCameraPose;
+    use nara::{
+        core::{Quat, Vec3, visual_verification::CameraTarget},
+        gameplay3d::{BoneSocket, BoneSocketTarget, CameraBrain3d, VirtualCamera3d},
+        scene::{
+            Name,
+            components::Camera3dSource,
+            spatial::{GlobalTransform3d, Transform3d},
+        },
+    };
 
     #[test]
     fn preview_app_installs_world_3d_without_plugin_conflicts() {
@@ -628,6 +663,75 @@ mod tests {
                 .contains::<nara::asset::Heightfield3dAsset>()
         );
         app.update_with_delta(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn preview_extracts_virtual_camera_pose_from_bone_socket() {
+        let mut settings = CaptureSettings::default();
+        settings.cameras.push(CameraTarget::Name("Capture".into()));
+        let extent = Extent2d::new(settings.width, settings.height).unwrap();
+        let images =
+            [RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()];
+        let mut app = preview_app(&images, Duration::from_millis(16)).unwrap();
+        let world = app.world_mut().unwrap();
+        let physical_eye = Vec3::new(0.0, 0.0, 10.0);
+        let physical_camera = world
+            .spawn((
+                Name("Capture".into()),
+                Camera3dSource {
+                    enabled: false,
+                    ..Default::default()
+                },
+                CameraBrain3d::default(),
+                Transform3d::from_translation(physical_eye),
+            ))
+            .id();
+        let bone = world
+            .spawn(
+                Transform3d::from_translation(Vec3::new(3.0, 2.0, 1.0))
+                    .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+            )
+            .id();
+        let shot = world
+            .spawn((
+                VirtualCamera3d::default(),
+                BoneSocket {
+                    local_offset: Transform3d::from_translation(2.0 * Vec3::X),
+                    ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
+                },
+            ))
+            .id();
+
+        let bindings = bind_preview_cameras(&mut app, &images, &settings).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let world = app.world();
+        let expected_eye = Vec3::new(3.0, 2.0, -1.0);
+        let socket_pose = world.get::<GlobalTransform3d>(shot).unwrap();
+        assert!(socket_pose.translation().abs_diff_eq(expected_eye, 1e-5));
+        assert_eq!(
+            world
+                .get::<GlobalTransform3d>(physical_camera)
+                .unwrap()
+                .translation(),
+            physical_eye
+        );
+        let view = world
+            .resource::<ExtractedViews>()
+            .as_slice()
+            .iter()
+            .find(|view| view.target == bindings[0].target)
+            .unwrap();
+        assert_eq!(view.camera_entity, physical_camera);
+        let CaptureCameraPose::ThreeD { eye, forward, .. } =
+            camera::describe(world, view, bindings[0].override_pose)
+                .unwrap()
+                .pose
+        else {
+            panic!("expected a 3D capture view");
+        };
+        assert!(Vec3::from_array(eye).abs_diff_eq(expected_eye, 1e-5));
+        assert!(Vec3::from_array(forward).abs_diff_eq(Vec3::NEG_X, 1e-5));
     }
 
     #[test]
@@ -662,6 +766,48 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("trail capacity")
+        );
+    }
+
+    #[test]
+    fn scene_budget_rejects_gpu_emitters_above_particle_limit() {
+        let mut world = World::new();
+        let emitter = GpuParticleEmitter3d {
+            max_particles: u32::MAX,
+            ..Default::default()
+        };
+        world.spawn(emitter);
+        assert!(validate_scene_budget(&mut world).is_ok());
+        world.spawn(emitter);
+        assert_eq!(
+            validate_scene_budget(&mut world).unwrap_err().code(),
+            "nara.shot.scene_budget_exceeded"
+        );
+    }
+
+    #[test]
+    fn scene_budget_shares_particle_limit_between_cpu_and_gpu_emitters() {
+        let mut world = World::new();
+        for max_particles in [125_000, 124_000] {
+            world.spawn(GpuParticleEmitter3d {
+                max_particles,
+                ..Default::default()
+            });
+        }
+        let cpu = world
+            .spawn(ParticleEmitter3dSource {
+                max_particles: 1_000,
+                ..Default::default()
+            })
+            .id();
+        assert!(validate_scene_budget(&mut world).is_ok());
+        world
+            .get_mut::<ParticleEmitter3dSource>(cpu)
+            .unwrap()
+            .max_particles += 1;
+        assert_eq!(
+            validate_scene_budget(&mut world).unwrap_err().code(),
+            "nara.shot.scene_budget_exceeded"
         );
     }
 

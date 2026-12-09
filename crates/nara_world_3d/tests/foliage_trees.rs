@@ -478,7 +478,7 @@ mod gpu {
 
     use nara_app::{App, VirtualTime};
     use nara_asset::{
-        AssetPlugin, AssetServer, Assets,
+        AssetPlugin, AssetProductRef, AssetServer, Assets,
         image::ImageAsset,
         model::{
             Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
@@ -504,9 +504,9 @@ mod gpu {
     use nara_render_data::{MaterialInstanceData3d, RenderLayers};
     use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
     use nara_world_3d::{
-        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, InteractorShape3d, ProceduralTree3d,
-        Terrain3d, TreeParams, TreePreset, World3dPlugin, WorldInteractor3d,
-        WorldInteractorState3d, install_world_3d_features,
+        FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
+        InteractorShape3d, ProceduralTree3d, Terrain3d, Terrain3dSource, TreeParams, TreePreset,
+        World3dPlugin, WorldInteractor3d, WorldInteractorState3d, install_world_3d_features,
     };
 
     struct Capture {
@@ -1384,6 +1384,91 @@ mod gpu {
             report.work.created_geometry_bind_group_calls, 0,
             "{:?}",
             report.work
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn authored_terrain_and_foliage_share_heightfield_gpu_uploads() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        populate_scene(world);
+        let camera = world.spawn(Camera3d::default()).id();
+        let product =
+            AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap());
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<Heightfield3dAsset>(product)
+            .unwrap();
+        let field = |height| Heightfield3dAsset::flat(9, 9, Vec2::splat(10.0), height).unwrap();
+        world
+            .resource_mut::<Assets<Heightfield3dAsset>>()
+            .insert(handle, field(1.0));
+        world.spawn(Terrain3dSource {
+            heightfield: Some(product),
+            ring_grid_resolution: 16,
+            ..Default::default()
+        });
+        let foliage = [0, 1].map(|seed| {
+            world
+                .spawn(FoliageField3dSource {
+                    heightfield: Some(product),
+                    max_blades: 1024,
+                    seed,
+                    ..Default::default()
+                })
+                .id()
+        });
+        app.update().unwrap();
+
+        let mut capture = Capture::new(64, 64);
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(image.extent()).unwrap(),
+            Vec3::new(4.0, 7.0, 4.0),
+            Vec3::Y,
+            orthographic(9.0),
+        );
+        for _ in 0..4 {
+            let (frames, _) = capture.draw(app.world(), &[image], &[view]);
+            assert!(
+                frames[0].iter().copied().any(green),
+                "expected visible foliage"
+            );
+        }
+        let mut source = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<FoliageField3dSource>(foliage[0])
+            .unwrap();
+        source.seed = 42;
+        source.tip_color = Color::rgb(0.15, 0.42, 0.07);
+        app.update().unwrap();
+        let (_, appearance) = capture.draw(app.world(), &[image], &[view]);
+        assert_eq!(
+            appearance.work.created_buffer_calls, 0,
+            "{:?}",
+            appearance.work
+        );
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<Heightfield3dAsset>>()
+            .insert(handle, field(1.2));
+        app.update().unwrap();
+        let (frames, replacement) = capture.draw(app.world(), &[image], &[view]);
+        assert!(
+            frames[0].iter().copied().any(green),
+            "expected foliage on the revised terrain"
+        );
+        assert_eq!(
+            replacement.work.created_buffer_calls, 1,
+            "{:?}",
+            replacement.work
         );
     }
 

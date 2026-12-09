@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
@@ -21,6 +18,7 @@ use crate::{
         PipelineKey, SurfaceExtraction, SurfacePipeline, UniformBytes, ViewUniform, WorldLighting,
         buffer_layout, finite, immutable_buffer, padded_mat3, rgb, shadow_view, uniform_entry,
     },
+    heightfield::SharedHeightfieldBuffers,
 };
 
 pub use nara_render_data::TerrainLayer3d;
@@ -108,24 +106,14 @@ struct Grid {
     total_indices: u32,
 }
 
-type SampleKey = (usize, usize);
-
-struct Samples<T> {
-    source: Weak<[T]>,
-    buffer: wgpu::Buffer,
-}
-
 struct TerrainGpu {
     pipeline: SurfacePipeline,
     lighting: WorldLighting,
     grids: HashMap<u32, Grid>,
-    heights: HashMap<SampleKey, Samples<f32>>,
-    splats: HashMap<SampleKey, Samples<[u8; 4]>>,
-    default_splat: wgpu::Buffer,
 }
 
 impl TerrainGpu {
-    fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Result<Self, WgpuRenderError> {
+    fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let lighting = WorldLighting::new(gpu.device());
         let pipeline = SurfacePipeline::new(
@@ -139,31 +127,21 @@ impl TerrainGpu {
             ],
             &lighting.layout,
         );
-        let default_splat = immutable_buffer(
-            gpu,
-            "nara_terrain3d_default_splat",
-            wgpu::BufferUsages::STORAGE,
-            &[255, 0, 0, 0],
-        )?;
-        Ok(Self {
+        Self {
             pipeline,
             lighting,
             grids: HashMap::new(),
-            heights: HashMap::new(),
-            splats: HashMap::new(),
-            default_splat,
-        })
+        }
     }
 
-    fn buffers(
+    fn grid(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        field: &Heightfield3dAsset,
         resolution: u32,
-    ) -> Result<(&Grid, &wgpu::Buffer, &wgpu::Buffer), WgpuRenderError> {
+    ) -> Result<&Grid, WgpuRenderError> {
         use std::collections::hash_map::Entry;
 
-        let grid = match self.grids.entry(resolution) {
+        Ok(match self.grids.entry(resolution) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mesh = RingIndices::new(resolution);
@@ -179,49 +157,8 @@ impl TerrainGpu {
                     total_indices: mesh.indices.len() as u32,
                 })
             }
-        };
-        let heights = resident_samples(
-            &mut self.heights,
-            field.heights(),
-            gpu,
-            "nara_terrain3d_heights",
-        )?;
-        let splats = match field.splat_weights() {
-            Some(source) => {
-                resident_samples(&mut self.splats, source, gpu, "nara_terrain3d_splats")?
-            }
-            None => &self.default_splat,
-        };
-        Ok((grid, heights, splats))
+        })
     }
-}
-
-fn resident_samples<'a, T: Pod>(
-    cache: &'a mut HashMap<SampleKey, Samples<T>>,
-    source: &Arc<[T]>,
-    gpu: &mut RenderFeature3dPrepare<'_, '_>,
-    label: &'static str,
-) -> Result<&'a wgpu::Buffer, WgpuRenderError> {
-    let key = (Arc::as_ptr(source) as *const T as usize, source.len());
-    let weak = Arc::downgrade(source);
-    let reuse = cache
-        .get(&key)
-        .is_some_and(|entry| entry.source.strong_count() > 0 && Weak::ptr_eq(&entry.source, &weak));
-    if !reuse {
-        cache.insert(
-            key,
-            Samples {
-                source: weak,
-                buffer: immutable_buffer(
-                    gpu,
-                    label,
-                    wgpu::BufferUsages::STORAGE,
-                    bytemuck::cast_slice(source),
-                )?,
-            },
-        );
-    }
-    Ok(&cache[&key].buffer)
 }
 
 struct TerrainDraw {
@@ -236,12 +173,22 @@ struct TerrainDraw {
 #[derive(Default)]
 pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d>,
+    heightfield_buffers: SharedHeightfieldBuffers,
     gpu: Option<TerrainGpu>,
     pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
     bytes: UniformBytes,
     pending: Vec<(usize, u64, u32)>,
     draws: Vec<TerrainDraw>,
+}
+
+impl TerrainFeature3d {
+    pub(crate) fn with_heightfield_buffers(heightfield_buffers: SharedHeightfieldBuffers) -> Self {
+        Self {
+            heightfield_buffers,
+            ..Self::default()
+        }
+    }
 }
 
 impl RenderFeature3d for TerrainFeature3d {
@@ -251,12 +198,7 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
-        if let Some(gpu) = &mut self.gpu {
-            gpu.heights
-                .retain(|_, samples| samples.source.strong_count() > 0);
-            gpu.splats
-                .retain(|_, samples| samples.source.strong_count() > 0);
-        }
+        self.heightfield_buffers.prune();
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -452,12 +394,7 @@ impl TerrainFeature3d {
         if self.pending.is_empty() {
             return Ok(());
         }
-        if self.gpu.is_none() {
-            self.gpu = Some(TerrainGpu::new(gpu)?);
-        }
-        let Some(state) = &mut self.gpu else {
-            return Ok(());
-        };
+        let state = self.gpu.get_or_insert_with(|| TerrainGpu::new(gpu));
         let uniforms = self.bytes.upload(gpu, "nara_terrain3d_uniforms")?;
         if shade {
             self.lighting = Some(state.lighting.prepare(gpu, view)?);
@@ -465,11 +402,8 @@ impl TerrainFeature3d {
         self.pipeline = Some(state.pipeline.pipeline(gpu.device(), "nara_terrain3d", key));
         for &(index, offset, rings) in &self.pending {
             let terrain = &self.extraction.surfaces[index].component;
-            let (grid, heights, splats) = state.buffers(
-                gpu,
-                &terrain.heightfield,
-                ring_resolution(terrain.ring_grid_resolution),
-            )?;
+            let grid = state.grid(gpu, ring_resolution(terrain.ring_grid_resolution))?;
+            let (heights, splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             let index = grid.indices.clone();
             let total_indices = if terrain.skirt_depth > 0.0 {
                 grid.total_indices

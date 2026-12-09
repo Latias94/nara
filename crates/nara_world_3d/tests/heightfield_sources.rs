@@ -1,21 +1,33 @@
 use nara_app::App;
-use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, Assets};
-use nara_core::Vec2;
+use nara_asset::{
+    AssetPlugin, AssetProductRef, AssetServer, AssetStates, Assets, LoadState, NpakEntryKind,
+    RuntimeAssetMode, RuntimeAssetSource, load_asset_product_sync, source::asset_id_path,
+};
+use nara_core::{Vec2, vfs::MemoryAssetSource};
+use nara_ecs::bevy_ecs::change_detection::DetectChanges;
 use nara_render_3d::Render3dPlugin;
 use nara_scene::spatial::Spatial3dPlugin;
 use nara_world_3d::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
     World3dPlugin,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-#[test]
-fn source_hydration_tracks_residency_settings_revision_and_removal() {
+fn app() -> App {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
         .unwrap();
-    let reference =
-        AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap());
+    app
+}
+
+fn product() -> AssetProductRef {
+    AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap())
+}
+
+#[test]
+fn source_hydration_tracks_residency_settings_revision_and_removal() {
+    let mut app = app();
+    let reference = product();
     let world = app.world_mut().unwrap();
     let handle = world
         .resource_mut::<AssetServer>()
@@ -105,4 +117,200 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
     app.update().unwrap();
     assert!(app.world().get::<Terrain3d>(entity).is_none());
     assert!(app.world().get::<FoliageField3d>(entity).is_none());
+}
+
+#[test]
+fn evicted_published_heightfield_rehydrates_terrain_and_foliage() {
+    let mut app = app();
+    let product = product();
+    let asset = Heightfield3dAsset::flat(3, 4, Vec2::splat(12.0), 2.0).unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(product.source_id()),
+            asset.encode_cooked().unwrap(),
+        )
+        .unwrap();
+    nara_asset::set_runtime_asset_source(
+        app.world_mut().unwrap(),
+        RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [(product.source_id(), NpakEntryKind::Heightfield)],
+        ),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_product_sync::<Heightfield3dAsset>(world, product).unwrap();
+    let entity = world
+        .spawn((
+            Terrain3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+            FoliageField3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.update().unwrap();
+    let generation = app
+        .world()
+        .get::<Terrain3d>(entity)
+        .unwrap()
+        .heightfield
+        .generation();
+    assert_eq!(
+        app.world()
+            .get::<FoliageField3d>(entity)
+            .unwrap()
+            .heightfield
+            .generation(),
+        generation
+    );
+
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<Heightfield3dAsset>>()
+        .remove(handle)
+        .unwrap();
+    let state = world.resource::<AssetStates>().state(handle.id()).unwrap();
+    assert_eq!(state.load_state(), &LoadState::Loaded);
+    let version = state.version();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        app.update().unwrap();
+        let world = app.world();
+        if let (Some(terrain), Some(foliage)) = (
+            world.get::<Terrain3d>(entity),
+            world.get::<FoliageField3d>(entity),
+        ) && terrain.heightfield.generation() != generation
+        {
+            assert_eq!(
+                terrain.heightfield.generation(),
+                foliage.heightfield.generation()
+            );
+            assert_eq!(terrain.heightfield.sample_height(0.0, 0.0), Some(2.0));
+            assert!(
+                world
+                    .resource::<AssetStates>()
+                    .version(handle.id())
+                    .unwrap()
+                    > version
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "evicted heightfield did not republish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn authored_fields_share_the_gpu_heightfield_key_across_appearance_edits() {
+    let mut app = app();
+    let product = product();
+    let world = app.world_mut().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<Heightfield3dAsset>(product)
+        .unwrap();
+    world.resource_mut::<Assets<Heightfield3dAsset>>().insert(
+        handle,
+        Heightfield3dAsset::flat(2, 2, Vec2::ONE, 2.0).unwrap(),
+    );
+    let terrain = world
+        .spawn(Terrain3dSource {
+            heightfield: Some(product),
+            ..Default::default()
+        })
+        .id();
+    let [first, second] = std::array::from_fn(|_| {
+        world
+            .spawn(FoliageField3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            })
+            .id()
+    });
+    app.update().unwrap();
+    let resident = Arc::clone(&app.world().get::<Terrain3d>(terrain).unwrap().heightfield);
+    for field in [first, second] {
+        assert!(Arc::ptr_eq(
+            &resident,
+            &app.world()
+                .get::<FoliageField3d>(field)
+                .unwrap()
+                .heightfield
+        ));
+    }
+
+    let mut source = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<FoliageField3dSource>(first)
+        .unwrap();
+    source.seed = 23;
+    source.tip_color = nara_core::Color::WHITE;
+    app.update().unwrap();
+    let foliage = app.world().get::<FoliageField3d>(first).unwrap();
+    assert_eq!(foliage.seed, 23);
+    assert_eq!(foliage.tip_color, nara_core::Color::WHITE);
+    assert!(Arc::ptr_eq(&resident, &foliage.heightfield));
+}
+
+#[test]
+fn unchanged_nan_fields_do_not_reinsert_runtime_components() {
+    let mut app = app();
+    let product = product();
+    let world = app.world_mut().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<Heightfield3dAsset>(product)
+        .unwrap();
+    world.resource_mut::<Assets<Heightfield3dAsset>>().insert(
+        handle,
+        Heightfield3dAsset::flat(2, 2, Vec2::ONE, 2.0).unwrap(),
+    );
+    let entity = world
+        .spawn((
+            Terrain3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+            FoliageField3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.update().unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<Terrain3dSource>(entity)
+        .unwrap()
+        .skirt_depth = f32::NAN;
+    world
+        .get_mut::<FoliageField3dSource>(entity)
+        .unwrap()
+        .spacing = f32::NAN;
+    app.update().unwrap();
+    let row = app.world().entity(entity);
+    let terrain = row.get_ref::<Terrain3d>().unwrap();
+    let foliage = row.get_ref::<FoliageField3d>().unwrap();
+    assert!(terrain.skirt_depth.is_nan());
+    assert!(foliage.spacing.is_nan());
+    let ticks = (terrain.last_changed(), foliage.last_changed());
+    for _ in 0..2 {
+        app.update().unwrap();
+        let row = app.world().entity(entity);
+        assert_eq!(row.get_ref::<Terrain3d>().unwrap().last_changed(), ticks.0);
+        assert_eq!(
+            row.get_ref::<FoliageField3d>().unwrap().last_changed(),
+            ticks.1
+        );
+    }
 }

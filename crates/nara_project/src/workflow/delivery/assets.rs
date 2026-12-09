@@ -31,7 +31,8 @@ use nara_render_core::{
     shader::validate_post_process_wgsl,
 };
 use nara_render_data::{
-    LodGroup3d, Mesh2dSource, ParticleEmitter2d, SpriteMaterialData, WorldUi3d, WorldUiSource,
+    FoliageField3dSource, LodGroup3d, Mesh2dSource, ParticleEmitter2d, SpriteMaterialData,
+    Terrain3dSource, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -884,6 +885,8 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
         .and_then(|registry| registry.register::<Mesh2dSource>())
         .and_then(|registry| registry.register::<WorldUi3d>())
         .and_then(|registry| registry.register::<ParticleEmitter2d>())
+        .and_then(|registry| registry.register::<Terrain3dSource>())
+        .and_then(|registry| registry.register::<FoliageField3dSource>())
         .map_err(|error| asset.error(error))?;
     Ok(registry)
 }
@@ -897,6 +900,19 @@ fn record_component_links(
     for row in prepared.rows() {
         for (_, reference, expected) in row.asset_links_3d() {
             links.product_kinds.push((owner, reference, expected, true));
+        }
+        for heightfield in [
+            row.get::<Terrain3dSource>()
+                .and_then(|source| source.heightfield),
+            row.get::<FoliageField3dSource>()
+                .and_then(|source| source.heightfield),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            links
+                .product_kinds
+                .push((owner, heightfield, NpakEntryKind::Heightfield, true));
         }
         let material = row
             .get::<StandardMaterialSource>()

@@ -29,6 +29,7 @@ use crate::{
     WorldInteractorState3d,
     clipmap::{effective_ring_count, ring_resolution},
     gpu::{Surface, shadow_view},
+    heightfield::SharedHeightfieldBuffers,
 };
 use gpu::{FoliageGpu, FoliageUniform};
 
@@ -274,6 +275,7 @@ impl FootprintTrail {
 #[derive(Default)]
 pub struct FoliageFeature3d {
     query: Option<(WorldId, QueryState<FieldQuery>)>,
+    heightfield_buffers: SharedHeightfieldBuffers,
     fields: Vec<ExtractedField>,
     uniforms: Vec<FoliageUniform>,
     pending: Vec<usize>,
@@ -309,6 +311,7 @@ impl RenderFeature3d for FoliageFeature3d {
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .map_or(0.0, |time| time.elapsed_seconds());
         self.fields.clear();
+        self.heightfield_buffers.prune();
         if let Some(state) = &mut self.gpu {
             state.prune_bindings();
         }
@@ -495,6 +498,13 @@ impl RenderFeature3d for FoliageFeature3d {
 }
 
 impl FoliageFeature3d {
+    pub(crate) fn with_heightfield_buffers(heightfield_buffers: SharedHeightfieldBuffers) -> Self {
+        Self {
+            heightfield_buffers,
+            ..Self::default()
+        }
+    }
+
     // Recording ages the slots once for the whole submission, including when all fields
     // are disabled. Planning snapshots do not have a submission ID.
     fn begin_recording_submission(&mut self) {
@@ -552,9 +562,9 @@ impl FoliageFeature3d {
             wgpu::BufferUsages::COPY_SRC,
             bytemuck::cast_slice(&self.uniforms),
         )?;
-        let state = self
-            .gpu
-            .get_or_insert_with(|| FoliageGpu::new(gpu.gpu_context()));
+        let state = self.gpu.get_or_insert_with(|| {
+            FoliageGpu::new(gpu.gpu_context(), self.heightfield_buffers.clone())
+        });
         if std::mem::take(&mut self.upload_interactors) {
             state.upload_interactors(gpu, &self.footprints.rows)?;
         }

@@ -6,9 +6,9 @@ use nara_render_core::{RenderFramePacket, gpu::RenderPassContext};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::{Camera3d, CameraShading3d, Lightmap3d, LightmapAtlas3d, LightmapUvSet};
+use crate::{Camera3d, CameraShading3d, LightmapAtlas3d, LightmapUvSet};
 
-use super::instances::{Draw, InstanceTable};
+use super::instances::{Draw, InstanceTable, has_lightmaps};
 
 // Match pbr/gi.wesl. The fourth lane of lightmap_meta is reserved.
 const HAS_LIGHTMAP: u32 = 1;
@@ -32,7 +32,7 @@ impl LightmapViews {
     pub(super) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.known = true;
         self.cameras.clear();
-        if world.component_id::<Lightmap3d>().is_none() {
+        if !has_lightmaps(world) {
             return;
         }
         self.cameras.extend(
@@ -131,12 +131,11 @@ impl LightmapCache {
             }
         }
         let atlas_at = |draw: usize| {
-            instances.draws[draw]
+            &instances.draws[draw]
                 .lightmap
                 .as_ref()
                 .expect("active lightmap draw")
                 .atlas
-                .as_ref()
         };
         let limits = context.device.limits();
         let mut size = array_size(1, 1, 0);

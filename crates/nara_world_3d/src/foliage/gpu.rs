@@ -17,6 +17,7 @@ use crate::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
         sampler_entry, sampler_layout, texture_entry, texture_layout,
     },
+    heightfield::SharedHeightfieldBuffers,
 };
 
 use super::{FoliageField3d, TerrainClipmap};
@@ -431,13 +432,14 @@ pub(super) struct FoliageGpu {
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
     pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool), wgpu::RenderPipeline>,
+    heightfield_buffers: SharedHeightfieldBuffers,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
     slots: Vec<Slot>,
     submission: u64,
 }
 
 impl FoliageGpu {
-    pub(super) fn new(gpu: &GpuContext) -> Self {
+    pub(super) fn new(gpu: &GpuContext, heightfield_buffers: SharedHeightfieldBuffers) -> Self {
         use wgpu::BufferBindingType::{Storage, Uniform};
 
         let device = gpu.device();
@@ -541,6 +543,7 @@ impl FoliageGpu {
             interactors: WorldInteractorGpuBuffer::new(gpu),
             motion: None,
             pipelines: HashMap::new(),
+            heightfield_buffers,
             fields: HashMap::new(),
             slots: Vec::new(),
             submission: 0,
@@ -659,21 +662,7 @@ impl FoliageGpu {
             .get(&key)
             .is_some_and(|cached| Weak::ptr_eq(&cached.source, &source))
         {
-            let heights = immutable_buffer(
-                gpu,
-                "nara_foliage3d_heights",
-                wgpu::BufferUsages::STORAGE,
-                bytemuck::cast_slice(asset.heights()),
-            )?;
-            let splats = asset
-                .splat_weights()
-                .map_or(&[255, 0, 0, 0][..], |weights| bytemuck::cast_slice(weights));
-            let splats = immutable_buffer(
-                gpu,
-                "nara_foliage3d_splats",
-                wgpu::BufferUsages::STORAGE,
-                splats,
-            )?;
+            let (heights, splats) = self.heightfield_buffers.get(gpu, asset)?;
             self.fields.insert(
                 key,
                 HeightfieldBuffers {

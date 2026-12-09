@@ -4,12 +4,17 @@ use nara::{
     asset::{
         AssetProductRef, NpakEntryKind,
         cooked::{NpakCompression, NpakInput, encode_npak},
-        model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+        model::{
+            Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ModelAsset, ModelNode,
+            ModelPrimitive,
+        },
     },
-    core::{AssetId, Vec2, Vec3},
+    core::{Affine3A, AssetId, Vec2, Vec3},
     reflect::{ComponentSchemaCatalog, Schema},
     render3d::{RenderLayers, geometry},
     scene::{
+        SceneError,
         authoring::{SceneDocument, SceneEntity},
         components::{Camera3dSource, Mesh3dSource, StandardMaterialSource},
         cook::cook_flattened_scene,
@@ -32,6 +37,197 @@ const SECOND_QUAD: &str = "0193f300-657f-7000-8000-000000000006";
 const DETAIL_QUAD: &str = "0193f300-657f-7000-8000-000000000007";
 const MASKED_QUAD: &str = "0193f300-657f-7000-8000-000000000008";
 const MASKED_MATERIAL: &str = "0193f300-657f-7000-8000-000000000009";
+
+fn cook_authoring(source: &str) -> Vec<u8> {
+    let schemas = nara::render_data::builtin_render_data_schemas().unwrap();
+    let scene = SceneDocument::parse_with(source, &schemas).unwrap();
+    let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+    cook_flattened_scene(&scene, &catalog).unwrap().bytes
+}
+
+fn capture_archive(
+    archive: &Path,
+    out: &Path,
+    settings: &[&str],
+) -> Result<CaptureReport, capture::CaptureError> {
+    let arguments = [
+        "--archive".into(),
+        archive.as_os_str().to_owned(),
+        "--out".into(),
+        out.as_os_str().to_owned(),
+    ]
+    .into_iter()
+    .chain(settings.iter().map(OsString::from))
+    .collect();
+    let Command::Capture(options) = args::parse(arguments).unwrap() else {
+        panic!("expected capture options");
+    };
+    capture::run(&options)
+}
+
+#[test]
+fn preview_rejects_image_products_on_heightfield_sources_before_scene_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("scene.npak");
+    let out = dir.path().join("shot.png");
+    let asset = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    for component in ["nara.Terrain3dSource", "nara.FoliageField3dSource"] {
+        let scene = cook_authoring(&format!(
+            r#"Scene(version: 1, id: "{SCENE_ID}", entities: [(
+            id: "{FIRST_QUAD}", name: "World", components: {{ "{component}": (heightfield: "{MESH_ID}") }},
+        )])"#
+        ));
+        let bytes = encode_npak(&[
+            NpakInput::new(
+                SCENE_ID.parse().unwrap(),
+                NpakEntryKind::Scene,
+                &scene,
+                NpakCompression::None,
+            ),
+            NpakInput::new(
+                MESH_ID.parse().unwrap(),
+                NpakEntryKind::Image,
+                &asset,
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap();
+        fs::write(&archive, bytes).unwrap();
+        let error = capture_archive(&archive, &out, &[]).unwrap_err();
+        let capture::CaptureError::Scene(error) = error else {
+            panic!("{error}")
+        };
+        let SceneError::DependencyValidationFailed { scene_id, message } = *error else {
+            panic!("{error}")
+        };
+        assert_eq!(scene_id, SCENE_ID.parse().unwrap());
+        for text in [
+            FIRST_QUAD,
+            MESH_ID,
+            &format!("{component}.heightfield"),
+            "Image",
+            "Heightfield",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
+    const MODEL: &str = "0193f300-657f-7000-8000-000000000010";
+    const ATLAS: &str = "0193f300-657f-7000-8000-000000000011";
+    let scene = cook_authoring(&format!(
+        r#"Scene(version: 1, id: "{SCENE_ID}", entities: [
+        (id: "{MAIN_CAMERA}", name: "Main", components: {{
+            "nara.Transform3d": (translation: (0.0, 0.0, 4.0)),
+            "nara.Camera3dSource": (),
+            "nara.Projection3dSource": (orthographic_height: 2.0),
+        }}),
+        (id: "{ATLAS}", name: "Baked pages", components: {{
+            "nara.LightmapAtlas3d": (data: (width: 1, height: 1, pages: [[16384, 0, 0, 15360], [0, 0, 16384, 15360]])),
+        }}),
+        (id: "{FIRST_QUAD}", name: "Direct", components: {{
+            "nara.Transform3d": (translation: (-1.0, 0.0, 0.0)),
+            "nara.Mesh3dSource": (mesh: "{MESH_ID}"),
+            "nara.Lightmap3dSource": (atlas: "{ATLAS}", uv_set: {{ "Uv0": () }}),
+        }}),
+        (id: "{SECOND_QUAD}", name: "Inherited", components: {{
+            "nara.Transform3d": (translation: (1.0, 0.0, 0.0)),
+            "nara.ModelScene3dSource": (model: "{MODEL}"),
+            "nara.Lightmap3dSource": (atlas: "{ATLAS}", layer: 1, uv_set: {{ "Uv0": () }}, intensity: 0.75),
+        }}),
+    ])"#
+    ));
+    let mesh_id = MESH_ID.parse().unwrap();
+    let mesh = geometry::quad(Vec2::ONE).unwrap().encode_cooked().unwrap();
+    let model = ModelAsset::new(vec![ModelNode {
+        id: DETAIL_QUAD.parse().unwrap(),
+        name: "Child quad".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: AssetProductRef::primary(mesh_id),
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let export = env::var_os("NARA_SHOT_SMOKE_OUT");
+    let dir = match export.as_deref() {
+        Some(root) => tempfile::Builder::new()
+            .prefix("nara-baked-lightmaps-")
+            .tempdir_in(root),
+        None => tempfile::tempdir(),
+    }
+    .unwrap();
+    let folder = dir.path().to_path_buf();
+    let _cleanup = if export.is_some() {
+        eprintln!("Capture evidence: {}", dir.keep().display());
+        None
+    } else {
+        Some(dir)
+    };
+    let archive = folder.join("scene.npak");
+    fs::write(
+        &archive,
+        encode_npak(&[
+            NpakInput::new(
+                SCENE_ID.parse().unwrap(),
+                NpakEntryKind::Scene,
+                &scene,
+                NpakCompression::None,
+            ),
+            NpakInput::new(mesh_id, NpakEntryKind::Mesh, &mesh, NpakCompression::None),
+            NpakInput::new(
+                MODEL.parse().unwrap(),
+                NpakEntryKind::Model,
+                &model,
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let out = folder.join("shot.png");
+    let report = capture_archive(
+        &archive,
+        &out,
+        &["--width", "96", "--height", "48", "--steps", "0"],
+    )
+    .unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let image = image::open(out).unwrap().into_rgba8();
+    let direct = image.get_pixel(24, 24);
+    let inherited = image.get_pixel(72, 24);
+    assert!(
+        direct[0] >= 200
+            && direct[0].saturating_sub(direct[1].max(direct[2])) >= 150
+            && direct[3] == 255,
+        "{direct:?}"
+    );
+    assert!(
+        inherited[2] >= 200
+            && inherited[2].saturating_sub(inherited[0].max(inherited[1])) >= 150
+            && inherited[3] == 255,
+        "{inherited:?}"
+    );
+}
 
 fn write_archive(path: &Path) {
     let mesh_id: AssetId = MESH_ID.parse().unwrap();

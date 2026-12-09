@@ -5,13 +5,13 @@ use nara_asset::{AssetPlugin, AssetProductRef, image::ImageExtent};
 use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_reflect::{
-    ComponentRegistryPlugin, ComponentSchemaCatalog, Schema, component_registry,
+    ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentValue, Schema, component_registry,
     validate_component_value,
 };
 use nara_render_data::*;
 use nara_scene::{
     Easing, ScenePlugin,
-    authoring::{SceneAsset, SceneDocument, SceneEntity},
+    authoring::{SceneAsset, SceneComponent, SceneDocument, SceneEntity},
     cook::cook_scene,
     cooked::{CookedRegistry, CookedScene},
     spatial::Transform3d,
@@ -122,6 +122,85 @@ fn terrain_source_requires_four_splat_layers() {
         };
         assert!(source.encode_component().is_err());
         assert!(source.encode_postcard().is_err());
+    }
+}
+
+fn assert_invalid_baked_lighting<T: Schema>(value: ComponentValue, field: &str, reason: &str) {
+    let schema = T::type_schema().unwrap();
+    assert!(schema.has_value_validator());
+    let error = validate_component_value(&schema, &value)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(field) && error.contains(reason), "{error}");
+
+    let mut document = SceneDocument::new("0193f990-1111-7000-8002-000000000003".parse().unwrap());
+    let mut row = SceneEntity::new(entity(1), "Baked lighting");
+    row.components.insert(
+        schema.id().clone(),
+        SceneComponent::known(schema.version(), value),
+    );
+    document.entities.push(row);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let error = cook_scene(&document, &catalog, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(T::COMPONENT_ID) && error.contains(field) && error.contains(reason),
+        "{error}"
+    );
+}
+
+#[test]
+fn cook_rejects_malformed_lightmap_atlas_data_with_field_context() {
+    let atlas = |width, height, pages: Vec<Vec<u16>>| {
+        ComponentValue::map([(
+            "data",
+            ComponentValue::map([
+                ("width", ComponentValue::U64(width)),
+                ("height", ComponentValue::U64(height)),
+                (
+                    "pages",
+                    ComponentValue::List(
+                        pages.into_iter().map(ComponentValue::PackedU16).collect(),
+                    ),
+                ),
+            ]),
+        )])
+    };
+    let white = vec![0x3c00; 4];
+    for (value, field, reason) in [
+        (atlas(0, 1, vec![white.clone()]), "data.width", "extent"),
+        (atlas(1, 0, vec![white.clone()]), "data.height", "extent"),
+        (atlas(1, 1, vec![]), "data.pages", "1 to 256"),
+        (atlas(1, 1, vec![white; 257]), "data.pages", "1 to 256"),
+        (
+            atlas(1, 1, vec![vec![0x3c00; 5]]),
+            "data.pages[0]",
+            "channels",
+        ),
+        (
+            atlas(1, 1, vec![vec![0x7c00, 0, 0, 0x3c00]]),
+            "data.pages[0]",
+            "finite",
+        ),
+    ] {
+        assert_invalid_baked_lighting::<LightmapAtlas3d>(value, field, reason);
+    }
+}
+
+#[test]
+fn cook_rejects_wrong_length_and_nonfinite_irradiance_coefficients() {
+    for (coefficients, reason) in [
+        (vec![0.0; 26], "27 finite"),
+        (vec![f32::NAN; 27], "NonFinitePackedFloat"),
+    ] {
+        assert_invalid_baked_lighting::<IrradianceProbe3d>(
+            ComponentValue::map([("sh", ComponentValue::PackedF32(coefficients))]),
+            "sh",
+            reason,
+        );
     }
 }
 

@@ -2,7 +2,10 @@ use std::{error::Error, sync::Arc};
 
 use game_components::Turntable;
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor},
+    asset::{
+        AssetServer, Heightfield3dAsset, Heightfield3dLoader,
+        model::{Material3dAsset, Material3dDescriptor},
+    },
     prelude::{
         App, AssetAppExt, Camera3d, Color, DefaultPlugins, Mesh3d, Quat, Query,
         RegisterSceneComponent, Res, RuntimeAssetSource, StandardMaterial, Transform3d, Update,
@@ -74,6 +77,14 @@ fn build_app(
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
+    if !app
+        .world()
+        .resource::<AssetServer>()
+        .loader_registry()
+        .contains::<Heightfield3dAsset>()
+    {
+        app.register_asset_loader(Heightfield3dLoader)?;
+    }
     configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
     app.set_asset_source(source)?;
     app.register_scene_component::<Turntable>()?;

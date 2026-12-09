@@ -8,7 +8,8 @@ use game_components::Turntable;
 use nara::{
     asset::{
         AssetProductRef, ImporterRegistry, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource,
-        SCENE_IMPORTER, cook::register_png_importer, register_raw_importer,
+        SCENE_IMPORTER, cook::register_png_importer, heightfield::register_heightfield_importer,
+        register_raw_importer,
     },
     core::AssetId,
     ecs::World,
@@ -83,6 +84,7 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
     let entry: AssetId = ENTRY_SCENE.parse()?;
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
+    register_heightfield_importer(&mut importers)?;
     nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
     nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
     register_raw_importer(&mut importers)?;
@@ -130,8 +132,13 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use nara::asset::{
+        AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, RuntimeAssetMode,
+    };
+
     use super::*;
-    use nara::asset::RuntimeAssetMode;
 
     #[test]
     fn parses_optional_snapshot_path() {
@@ -160,6 +167,68 @@ mod tests {
         let world = app.world_mut()?;
         let turntable = world.query::<&Turntable>().single(world)?;
         assert_eq!(turntable.radians_per_second, 0.75);
+        Ok(())
+    }
+
+    #[test]
+    fn mounts_an_authored_heightfield_for_snapshot_play() -> Result<(), Box<dyn Error>> {
+        let starter = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture = tempfile::tempdir()?;
+        let project = fixture.path();
+        let assets = project.join("assets");
+        fs::create_dir(&assets)?;
+        for file in [
+            "nara.toml",
+            "assets/main.scene.ron",
+            "assets/main.scene.ron.meta",
+            "assets/beacon.prefab.ron",
+            "assets/beacon.prefab.ron.meta",
+        ] {
+            fs::copy(starter.join(file), project.join(file))?;
+        }
+        let id: AssetId = "0193f990-1111-7000-8000-000000000001".parse()?;
+        fs::write(
+            assets.join("hill.heightfield.ron"),
+            r#"(
+                version: 1,
+                size: (4.0, 2.0),
+                height_scale: 2.0,
+                data: Grid(rows: 2, columns: 2, heights: [0.0, 2.0, 1.0, 9.0]),
+            )"#,
+        )?;
+        fs::write(
+            assets.join("hill.heightfield.ron.meta"),
+            format!(r#"AssetMeta(id: "{id}", importer: "{HEIGHTFIELD_IMPORTER}", settings: ())"#),
+        )?;
+
+        let snapshot = project.join("snapshot.scene.ron");
+        let scene = fs::read_to_string(assets.join("main.scene.ron"))?;
+        fs::write(
+            &snapshot,
+            scene.replacen(
+                "entities: [",
+                &format!(
+                    r#"entities: [(
+                        id: "0193f990-1111-7000-8000-000000000002", name: "Hill",
+                        components: {{"nara.Terrain3dSource": (heightfield: "{id}")}},
+                    ),"#
+                ),
+                1,
+            ),
+        )?;
+        let source = mount_snapshot(project, &snapshot)?;
+        let app = build_app(source, None)?;
+        let world = app.world();
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle(AssetProductRef::primary(id))
+            .ok_or("heightfield dependency did not get a handle")?;
+        let heightfield = world
+            .resource::<Assets<Heightfield3dAsset>>()
+            .get(handle)
+            .ok_or("heightfield dependency was not published")?;
+        assert_eq!((heightfield.rows(), heightfield.columns()), (2, 2));
+        assert_eq!(heightfield.sample_height(0.0, 0.0), Some(3.0));
         Ok(())
     }
 }

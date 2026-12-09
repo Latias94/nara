@@ -37,8 +37,8 @@ pub use camera_blend::CameraBlendState;
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
 pub use lightmap3d::{
-    IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapAtlasError,
-    LightmapUvRect, LightmapUvSet,
+    IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
+    LightmapAtlasError, LightmapUvRect, LightmapUvSet,
 };
 #[cfg(feature = "runtime")]
 pub use mesh3d::resolve_image_product;
@@ -129,6 +129,7 @@ macro_rules! render_components {
             TwoBoneIk3d,
             LookAtIk3d,
             BoneSocket,
+            Lightmap3dSource,
             LightmapAtlas3d,
             IrradianceProbe3d,
         )
