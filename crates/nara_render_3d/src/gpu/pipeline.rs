@@ -64,6 +64,20 @@ impl MeshPipeline {
         }
     }
 
+    fn wireframe(self) -> Self {
+        Self {
+            topology: match self.topology {
+                wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
+                other => other,
+            },
+            alpha: Alpha::Opaque,
+            double_sided: true,
+            reflected: false,
+            indirect: false,
+            ..self
+        }
+    }
+
     fn primitive(self) -> wgpu::PrimitiveState {
         wgpu::PrimitiveState {
             topology: self.topology,
@@ -111,23 +125,15 @@ impl PassPipeline {
     pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
         match pass {
             DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer),
-            DrawPass::Wireframe(format, samples) => Self::Wireframe(
-                MeshPipeline {
-                    topology: match key.topology {
-                        wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
-                        other => other,
-                    },
-                    alpha: Alpha::Opaque,
-                    dithered: key.dithered,
-                    double_sided: true,
-                    reflected: false,
-                    indirect: false,
-                },
-                format,
-                samples,
-            ),
+            DrawPass::Wireframe(format, samples) => {
+                Self::Wireframe(key.wireframe(), format, samples)
+            }
             DrawPass::Depth(samples, biased) => Self::Depth(key, samples, biased),
-            DrawPass::Motion(samples, biased) => Self::Motion(key, samples, biased),
+            DrawPass::Motion(samples, wireframe) => Self::Motion(
+                if wireframe { key.wireframe() } else { key },
+                samples,
+                wireframe,
+            ),
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
             DrawPass::Shadow => Self::Shadow(MeshPipeline {
                 dithered: false,
@@ -451,13 +457,13 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let motion = matches!(kind, PassPipeline::Motion(..)).then(|| {
-            MotionShader::new(
-                &self.device,
-                (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier)),
-            )
-        });
-        let shader = if let Some(motion) = &motion {
+        let mut motion_shaders = MotionShaders::default();
+        let motion = motion_shaders.for_pass(
+            &self.device,
+            kind,
+            (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier)),
+        );
+        let shader = if let Some(motion) = motion {
             motion.module.clone()
         } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
             self.atmospheric_shader
@@ -472,7 +478,7 @@ impl Pipelines {
         } else {
             self.stock_shader(tier, fallback)
         };
-        let pipeline = self.create_pipeline(kind, tier, &shader, None, motion.as_ref());
+        let pipeline = self.create_pipeline(kind, tier, &shader, None, motion);
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
     }
@@ -517,7 +523,7 @@ impl Pipelines {
                         ),
                         buffer_entry::<MotionUniform>(
                             motion::VIEW_BINDING,
-                            wgpu::ShaderStages::VERTEX,
+                            wgpu::ShaderStages::VERTEX_FRAGMENT,
                             wgpu::BufferBindingType::Uniform,
                         ),
                         storage_entry::<DrawData>(motion::POSE_BINDING, wgpu::ShaderStages::VERTEX),
@@ -639,7 +645,7 @@ impl PipelineCompiler {
                 wgpu::CompareFunction::GreaterEqual,
                 None,
             ),
-            PassPipeline::Motion(key, _, _) => (
+            PassPipeline::Motion(key, _, wireframe) => (
                 self.motion.as_ref().expect("motion view layout"),
                 key.alpha == Alpha::Mask,
                 "vs",
@@ -651,7 +657,11 @@ impl PipelineCompiler {
                 }),
                 key.primitive(),
                 false,
-                wgpu::CompareFunction::Equal,
+                if wireframe {
+                    wgpu::CompareFunction::GreaterEqual
+                } else {
+                    wgpu::CompareFunction::Equal
+                },
                 Some(color_target(motion::FORMAT, false)),
             ),
             PassPipeline::Outline(key, _, occluded) => (
@@ -779,7 +789,7 @@ impl PipelineCompiler {
                     // Push wireframe prepass triangles slightly away in reverse-Z so
                     // exact-vertex wireframe lines win GreaterEqual even on sloped planes.
                     // WebGPU forbids non-zero depth bias on non-triangle topologies.
-                    PassPipeline::Depth(key, _, true) | PassPipeline::Motion(key, _, true)
+                    PassPipeline::Depth(key, _, true)
                         if key.topology == wgpu::PrimitiveTopology::TriangleList =>
                     {
                         wgpu::DepthBiasState {
@@ -812,9 +822,31 @@ struct MotionShader {
     prefix: String,
 }
 
+#[derive(Default)]
+struct MotionShaders([Option<MotionShader>; 2]);
+
+impl MotionShaders {
+    fn for_pass(
+        &mut self,
+        device: &wgpu::Device,
+        pass: PassPipeline,
+        material: Option<&str>,
+    ) -> Option<&MotionShader> {
+        let PassPipeline::Motion(_, samples, _) = pass else {
+            return None;
+        };
+        let per_sample = samples == MsaaSamples::X4;
+        Some(
+            self.0[usize::from(per_sample)]
+                .get_or_insert_with(|| MotionShader::new(device, material, per_sample)),
+        )
+    }
+}
+
 impl MotionShader {
-    fn new(device: &wgpu::Device, material: Option<&str>) -> Self {
+    fn new(device: &wgpu::Device, material: Option<&str>, per_sample: bool) -> Self {
         const PREFIX: &str = "nara_motion_";
+        const SAMPLE_INTERPOLATION: &str = "@interpolate(perspective, sample)";
         const EXTENSION: &str = include_str!(concat!(env!("OUT_DIR"), "/motion_material.txt"));
         let mut prefix = PREFIX.to_owned();
         let source = if let Some(material) = material {
@@ -822,12 +854,20 @@ impl MotionShader {
             while material.contains(&prefix) {
                 prefix.push('_');
             }
-            Cow::Owned(format!(
-                "{material}\n\n{}",
-                EXTENSION.replace(PREFIX, &prefix)
-            ))
+            let extension = EXTENSION.replace(PREFIX, &prefix);
+            let extension = if per_sample {
+                extension
+            } else {
+                extension.replace(SAMPLE_INTERPOLATION, "")
+            };
+            Cow::Owned(format!("{material}\n\n{extension}"))
         } else {
-            Cow::Borrowed(crate::shader::builtin::MOTION_MESH)
+            let stock = crate::shader::builtin::MOTION_MESH;
+            if per_sample {
+                Cow::Borrowed(stock)
+            } else {
+                Cow::Owned(stock.replace(SAMPLE_INTERPOLATION, ""))
+            }
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_motion_mesh"),

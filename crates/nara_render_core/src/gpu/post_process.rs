@@ -4,7 +4,7 @@ mod bloom;
 mod custom;
 mod effects;
 mod effects_2d;
-mod pipeline;
+pub(super) mod pipeline;
 
 use std::{any::Any, collections::HashMap};
 
@@ -306,7 +306,12 @@ impl SceneComposite {
         let native = self
             .native
             .get_or_insert_with(|| NativePostProcess::new(device));
-        if native.target.is_none() && !matches!(step, PostProcessStep::Passthrough(_)) {
+        if let PostProcessStep::Passthrough(view) = step {
+            let viewport = view.map(|index| context.frame.views()[index].viewport);
+            record_passthrough(context, native, source.target, output.target, viewport);
+            return Ok(());
+        }
+        if native.target.is_none() {
             native.target = Some(TargetSettings::upload(
                 context,
                 &mut native.bindings,
@@ -315,67 +320,42 @@ impl SceneComposite {
                 hdr,
             )?);
         }
-        match step {
-            PostProcessStep::Passthrough(view) => {
-                let viewport = view.map(|index| context.frame.views()[index].viewport);
-                record_passthrough(context, native, source.target, output.target, viewport);
-                Ok(())
-            }
+        let (kind, mode) = match step {
             PostProcessStep::Bloom(step) => {
-                let settings = native
-                    .target
-                    .as_ref()
-                    .ok_or(WgpuRenderError::InvalidTarget(
-                        "missing post-process target settings",
-                    ))?;
-                native.bloom.record(
+                return native.bloom.record(
                     context,
                     &native.shader,
                     &mut native.bindings,
                     step,
                     [source, output],
-                    settings,
-                )
+                    native
+                        .target
+                        .as_ref()
+                        .expect("initialized post-process target"),
+                );
             }
-            PostProcessStep::MergeBloom(mode) => {
-                let bloom = bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode)?;
-                record_composite(
-                    context,
-                    native,
-                    source.target,
-                    output.target,
-                    CompositeKind::Bloom,
-                    Some(&bloom),
-                )
-            }
-            PostProcessStep::Composite(mode, destination) => {
-                let bloom = mode
-                    .map(|mode| {
-                        bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode)
-                    })
-                    .transpose()?;
-                let kind = CompositeKind::Scene {
-                    bloom: bloom.is_some(),
+            PostProcessStep::MergeBloom(mode) => (CompositeKind::Bloom, Some(mode)),
+            PostProcessStep::Composite(mode, destination) => (
+                CompositeKind::Scene {
+                    bloom: mode.is_some(),
                     destination,
-                };
-                record_composite(
-                    context,
-                    native,
-                    source.target,
-                    output.target,
-                    kind,
-                    bloom.as_ref(),
-                )
-            }
-            PostProcessStep::Output => record_composite(
-                context,
-                native,
-                source.target,
-                output.target,
-                CompositeKind::Output,
-                None,
+                },
+                mode,
             ),
-        }
+            PostProcessStep::Output => (CompositeKind::Output, None),
+            PostProcessStep::Passthrough(_) => unreachable!(),
+        };
+        let bloom = mode
+            .map(|mode| bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode))
+            .transpose()?;
+        record_composite(
+            context,
+            native,
+            source.target,
+            output.target,
+            kind,
+            bloom.as_ref(),
+        )
     }
 }
 
@@ -454,15 +434,7 @@ fn record_composite(
     } else {
         (settings.viewport, settings.clear)
     };
-    let rect = viewport.map_or(
-        [
-            0.0,
-            0.0,
-            target.extent.width as f32,
-            target.extent.height as f32,
-        ],
-        CanvasViewport::edges,
-    );
+    let rect = CanvasViewport::target_edges(viewport, target.extent);
     let mut regions = Vec::new();
     if matches!(kind, CompositeKind::Scene { .. })
         && context
@@ -501,19 +473,15 @@ fn record_composite(
             }
         }
     }
-    let key = (target.format, kind, false);
-    if !native.composites.contains_key(&key) {
-        let pipeline = composite_pipeline(native, target.format, kind, false);
-        native.composites.insert(key, pipeline);
+    let exposed = regions.iter().any(|(_, texture)| texture.is_some());
+    for exposure in [Some(false), exposed.then_some(true)].into_iter().flatten() {
+        let key = (target.format, kind, exposure);
+        if !native.composites.contains_key(&key) {
+            let pipeline = composite_pipeline(native, target.format, kind, exposure);
+            native.composites.insert(key, pipeline);
+        }
     }
-    let exposed_key = (target.format, kind, true);
-    if regions.iter().any(|(_, texture)| texture.is_some())
-        && !native.composites.contains_key(&exposed_key)
-    {
-        let pipeline = composite_pipeline(native, target.format, kind, true);
-        native.composites.insert(exposed_key, pipeline);
-    }
-    let composite = &native.composites[&key];
+    let composite = &native.composites[&(target.format, kind, false)];
     let mut pass = composite.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
     if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
         let groups = [&scene, &settings.uniform, bloom.unwrap_or(&scene)];
@@ -522,7 +490,7 @@ fn record_composite(
         for ([x, y, width, height], exposure) in &regions {
             pass.set_scissor_rect(*x, *y, *width, *height);
             if let Some(exposure) = exposure {
-                native.composites[&exposed_key]
+                native.composites[&(target.format, kind, true)]
                     .draw(&mut pass, &[groups[0], groups[1], groups[2], exposure]);
             } else {
                 composite.draw(&mut pass, base);
@@ -541,45 +509,17 @@ fn composite_pipeline(
     exposure: bool,
 ) -> FullscreenPipeline {
     let device = &native.device;
-    let entry_point = match kind {
-        CompositeKind::Bloom => "fs_bloom_hdr",
-        CompositeKind::Scene {
-            bloom: false,
-            destination: CompositeDestination::Output,
-        } => "fs_composite",
-        CompositeKind::Scene {
-            bloom: true,
-            destination: CompositeDestination::Output,
-        } => "fs_composite_bloom",
-        CompositeKind::Scene {
-            bloom: false,
-            destination: CompositeDestination::Raster,
-        } => "fs_composite_world",
-        CompositeKind::Scene {
-            bloom: true,
-            destination: CompositeDestination::Raster,
-        } => "fs_composite_bloom_world",
-        CompositeKind::Output => "fs_output",
-    };
-    let exposed_entry = match kind {
-        CompositeKind::Bloom => "fs_bloom_hdr",
-        CompositeKind::Scene {
-            bloom: false,
-            destination: CompositeDestination::Output,
-        } => "fs_exposure",
-        CompositeKind::Scene {
-            bloom: true,
-            destination: CompositeDestination::Output,
-        } => "fs_exposure_bloom",
-        CompositeKind::Scene {
-            bloom: false,
-            destination: CompositeDestination::Raster,
-        } => "fs_exposure_world",
-        CompositeKind::Scene {
-            bloom: true,
-            destination: CompositeDestination::Raster,
-        } => "fs_exposure_bloom_world",
-        CompositeKind::Output => "fs_output",
+    let (standard, exposed) = match kind {
+        CompositeKind::Bloom => ("fs_bloom_hdr", "fs_bloom_hdr"),
+        CompositeKind::Scene { bloom, destination } => match (destination, bloom) {
+            (CompositeDestination::Output, false) => ("fs_composite", "fs_exposure"),
+            (CompositeDestination::Output, true) => ("fs_composite_bloom", "fs_exposure_bloom"),
+            (CompositeDestination::Raster, false) => ("fs_composite_world", "fs_exposure_world"),
+            (CompositeDestination::Raster, true) => {
+                ("fs_composite_bloom_world", "fs_exposure_bloom_world")
+            }
+        },
+        CompositeKind::Output => ("fs_output", "fs_output"),
     };
     let layout = match kind {
         CompositeKind::Bloom | CompositeKind::Scene { bloom: true, .. } => {
@@ -597,10 +537,7 @@ fn composite_pipeline(
         },
         format,
         "nara_post_composite",
-        [
-            "vs_main",
-            if exposure { exposed_entry } else { entry_point },
-        ],
+        ["vs_main", if exposure { exposed } else { standard }],
         None,
     )
 }
@@ -691,15 +628,7 @@ impl TargetSettings {
         }
         let canvas = context.frame.world_canvas();
         let viewport = canvas.map(CanvasViewport::new);
-        let rect = viewport.map_or(
-            [
-                0.0,
-                0.0,
-                target.extent.width as f32,
-                target.extent.height as f32,
-            ],
-            CanvasViewport::edges,
-        );
+        let rect = CanvasViewport::target_edges(viewport, target.extent);
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
             premultiplied_clear_color(canvas.bar_color())
         });
@@ -772,6 +701,13 @@ impl CanvasViewport {
     #[must_use]
     pub const fn edges(self) -> [f32; 4] {
         self.edges
+    }
+
+    pub(super) fn target_edges(viewport: Option<Self>, extent: Extent2d) -> [f32; 4] {
+        viewport.map_or(
+            [0.0, 0.0, extent.width as f32, extent.height as f32],
+            Self::edges,
+        )
     }
 
     /// Sets the viewport and scissor when the fitted canvas covers at least one pixel.

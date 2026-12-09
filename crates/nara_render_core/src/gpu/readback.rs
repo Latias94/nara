@@ -1,38 +1,18 @@
-use std::{fmt, io};
+use std::io;
 #[cfg(not(target_family = "wasm"))]
 use std::{fs, path::Path};
 
 /// Failure to encode or write an RGBA8 PNG.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReadbackError {
+    #[error("invalid PNG dimensions {width}x{height}")]
     InvalidPngDimensions { width: u32, height: u32 },
+    #[error("expected {expected} RGBA8 bytes, received {actual}")]
     InvalidRgbaLength { expected: usize, actual: usize },
+    #[error("RGBA8 image exceeds PNG encoder capacity")]
     ImageTooLarge,
-    Io(io::Error),
-}
-
-impl fmt::Display for ReadbackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::InvalidPngDimensions { width, height } => {
-                write!(f, "invalid PNG dimensions {width}x{height}")
-            }
-            Self::InvalidRgbaLength { expected, actual } => {
-                write!(f, "expected {expected} RGBA8 bytes, received {actual}")
-            }
-            Self::ImageTooLarge => f.write_str("RGBA8 image exceeds PNG encoder capacity"),
-            Self::Io(ref error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ReadbackError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            _ => None,
-        }
-    }
+    #[error("{0}")]
+    Io(#[source] io::Error),
 }
 
 /// Encodes tightly packed RGBA8 rows, top to bottom, using stored DEFLATE blocks.
@@ -369,13 +349,13 @@ mod native {
         Ok(pixels)
     }
 
-    enum ChannelOrder {
+    pub(super) enum ChannelOrder {
         Rgba,
         Bgra,
     }
 
     impl ChannelOrder {
-        fn from_format(format: wgpu::TextureFormat) -> Result<Self, WgpuRenderError> {
+        pub(super) fn from_format(format: wgpu::TextureFormat) -> Result<Self, WgpuRenderError> {
             match format {
                 wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
                     Ok(Self::Rgba)
@@ -389,7 +369,7 @@ mod native {
             }
         }
 
-        fn into_rgba(self, pixels: &mut [u8]) {
+        pub(super) fn into_rgba(self, pixels: &mut [u8]) {
             if matches!(self, Self::Bgra) {
                 for pixel in pixels.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
@@ -397,29 +377,11 @@ mod native {
             }
         }
     }
-
-    #[cfg(test)]
-    #[test]
-    fn readback_channel_order_preserves_green_and_alpha() {
-        use wgpu::TextureFormat::*;
-        let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
-        for format in [Rgba8Unorm, Rgba8UnormSrgb] {
-            let mut pixels = bytes;
-            ChannelOrder::from_format(format)
-                .unwrap()
-                .into_rgba(&mut pixels);
-            assert_eq!(pixels, bytes);
-        }
-        for format in [Bgra8Unorm, Bgra8UnormSrgb] {
-            let mut pixels = bytes;
-            ChannelOrder::from_format(format)
-                .unwrap()
-                .into_rgba(&mut pixels);
-            assert_eq!(pixels, [3, 2, 1, 4, 7, 6, 5, 8]);
-        }
-        assert!(ChannelOrder::from_format(R32Uint).is_err());
-    }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/readback_native.rs"]
+mod native_tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/readback.rs"]

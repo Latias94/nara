@@ -10,7 +10,8 @@ use super::{
 /// A pooled offscreen image in sRGB with premultiplied alpha.
 ///
 /// The producer retains its lease through verified completion. Pass the output to
-/// [`super::GpuContext::submit`] when submitting a consumer on the same device.
+/// [`super::GpuContext::submit`] or bind it via [`super::ComputeBinding::ImageOutput`]
+/// when submitting a consumer on the same device.
 #[derive(Clone, Debug)]
 pub struct WgpuImageOutput(pub(super) Arc<TextureLease>, Arc<OnceLock<ImageProduction>>);
 
@@ -29,6 +30,7 @@ impl WgpuImageOutput {
         if descriptor.format != Self::FORMAT
             || descriptor.dimension != wgpu::TextureDimension::D2
             || descriptor.view_dimension != Some(wgpu::TextureViewDimension::D2)
+            || descriptor.view_aspect != wgpu::TextureAspect::All
             || descriptor.sample_count != 1
             || descriptor.mip_level_count != 1
             || descriptor.size.depth_or_array_layers != 1

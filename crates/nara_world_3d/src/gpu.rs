@@ -9,7 +9,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
-use nara_core::{Affine3A, Color, Mat3, Vec2, Vec3};
+use nara_core::{Affine3A, Color, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
@@ -893,16 +893,27 @@ pub(crate) struct VolumeView {
     temporal: [u32; 4],
 }
 
-impl VolumeView {
-    fn camera_mapping(view: &RenderFeature3dView<'_>) -> Option<nara_render_core::ViewMapping3d> {
-        match view.view.mapping {
-            nara_render_core::ViewMapping::ThreeD(mapping) => Some(mapping),
-            _ => None,
-        }
-    }
+fn rebase_previous_raster_clip(
+    previous_relative: Mat4,
+    current_origin: Vec3,
+    previous_origin: Vec3,
+) -> Mat4 {
+    // Move the previous projection into the current relative space without forming an
+    // absolute world-space matrix or rounding the origin delta before projection.
+    let delta = current_origin.as_dvec3() - previous_origin.as_dvec3();
+    let translation = previous_relative.as_dmat4() * delta.extend(1.0);
+    Mat4::from_cols(
+        previous_relative.x_axis,
+        previous_relative.y_axis,
+        previous_relative.z_axis,
+        translation.as_vec4(),
+    )
+}
 
+impl VolumeView {
     pub(crate) fn origin(view: &RenderFeature3dView<'_>) -> Vec3 {
-        Self::camera_mapping(view)
+        view.view
+            .mapping_3d()
             .and_then(nara_render_core::ViewMapping3d::camera_world_position)
             .unwrap_or(view.camera_position)
     }
@@ -913,24 +924,15 @@ impl VolumeView {
         distance_cap: f32,
         temporal_blend: f32,
     ) -> Self {
-        use nara_core::Mat4;
-
         let vp = view.viewport;
         let temporal = view.temporal;
         let origin = Self::origin(view);
-        let rebase = |matrix: Mat4| {
-            (matrix.as_dmat4() * Mat4::from_translation(origin).as_dmat4()).as_mat4()
-        };
-        let (relative_to_clip, relative_to_prev_clip) = Self::camera_mapping(view)
-            .and_then(nara_render_core::ViewMapping3d::relative_world_to_clip_matrix)
-            .map_or_else(
-                || (rebase(view.view_proj), rebase(temporal.prev_world_to_clip)),
-                |relative| {
-                    // Equivalent to prev_world_to_clip * translation(origin) without cancellation.
-                    let delta = Mat4::from_translation(origin - temporal.prev_origin);
-                    (relative, temporal.prev_relative_world_to_clip * delta)
-                },
-            );
+        let relative_to_clip = view.raster_relative_world_to_clip;
+        let relative_to_prev_clip = rebase_previous_raster_clip(
+            view.prev_raster_relative_world_to_clip,
+            origin,
+            temporal.prev_origin,
+        );
         let near_normal = |clip: Mat4| (clip.row(3) - clip.row(2)).truncate();
         Self {
             clip_to_relative: relative_to_clip.inverse().to_cols_array_2d(),
@@ -1432,5 +1434,47 @@ mod celestial_radiance_tests {
             bounded_celestial_radiance(Vec3::ZERO, Vec3::ONE),
             Vec3::ZERO
         );
+    }
+}
+
+#[cfg(test)]
+mod volume_view_tests {
+    use super::*;
+    use nara_render_3d::Projection3d;
+    use nara_render_core::ViewportRect;
+
+    #[test]
+    fn previous_raster_clip_preserves_jitter_across_large_world_origins() {
+        let viewport = ViewportRect::new(0, 0, 128, 128).unwrap();
+        let current_origin = Vec3::new(67_108_864.0, 2_048.0, -67_108_864.0);
+        let previous_origin = current_origin - Vec3::splat(8.0);
+        let point = Vec3::new(2.0, -3.0, -32.0);
+        let jitter = Vec3::new(0.003, -0.004, 0.0);
+        for projection in [
+            Projection3d::default(),
+            Projection3d::Orthographic {
+                viewport_height: 64.0,
+                near: 0.1,
+                far: 100.0,
+            },
+        ] {
+            let stable = projection.projection_matrix(viewport).unwrap();
+            let previous_raster = Mat4::from_translation(jitter) * stable;
+            let rebased =
+                rebase_previous_raster_clip(previous_raster, current_origin, previous_origin);
+            let previous_point =
+                point.as_dvec3() + current_origin.as_dvec3() - previous_origin.as_dvec3();
+            let expected = previous_raster.as_dmat4() * previous_point.extend(1.0);
+            let actual = rebased * point.extend(1.0);
+            assert!(
+                actual.abs_diff_eq(expected.as_vec4(), 1.0e-5),
+                "{projection:?}: {actual:?} != {expected:?}"
+            );
+            let stable_clip = stable * previous_point.as_vec3().extend(1.0);
+            assert!(
+                (actual.truncate() / actual.w - stable_clip.truncate() / stable_clip.w)
+                    .abs_diff_eq(jitter, 1.0e-6)
+            );
+        }
     }
 }

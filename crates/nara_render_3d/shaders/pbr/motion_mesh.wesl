@@ -3,9 +3,10 @@ import package::pbr::bindings::{DrawData, REFLECTED_SKIN, REFLECTED_TRANSFORM, V
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
 import package::pbr::morph::morph_vertex;
-import package::pbr::motion_view::{nara_motion_delta, nara_motion_view};
+import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
 import package::pbr::vertex::{Varyings, mesh_varyings};
 
+// Material replay declarations.
 @group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
 @group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
 
@@ -18,8 +19,8 @@ struct nara_motion_varyings {
     @location(4) color: vec4f,
     @location(5) @interpolate(flat) draw_index: u32,
     @location(6) relative: vec3f,
-    @location(7) current_clip: vec4f,
-    @location(8) previous_clip: vec4f,
+    @location(7) @interpolate(perspective, sample) current_clip: vec4f,
+    @location(8) @interpolate(perspective, sample) previous_clip: vec4f,
 };
 
 fn nara_motion_skin(vertex: Vertex, draw: DrawData) -> mat4x4f {
@@ -47,6 +48,9 @@ fn nara_motion_skin(vertex: Vertex, draw: DrawData) -> mat4x4f {
 }
 
 fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw: DrawData) -> vec4f {
+    if draw.skin_offset == 0xfffffffeu {
+        return vec4f(0.0);
+    }
     if draw.skin_offset == 0xffffffffu {
         // Newly visible meshes use their current deformed pose with the previous camera.
         return view.prev_world_to_clip * vec4f(current.relative, 1.0);
@@ -71,7 +75,7 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
         relative + nara_motion_view.previous_origin.xyz,
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
-        vertex.uv0, vertex.uv1, vertex.color, vertex_index, current.draw_index,
+        vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw.morph.w,
         draw.custom, wind_motion.z, nara_motion_view.previous_wind, wind_motion,
         nara_motion_view.previous_wind_uv.xy + relative.xz / max(wind_motion.y, 0.001),
     ));
@@ -96,7 +100,7 @@ fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
 }
 
 fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {
-    return nara_motion_delta(input.current_clip.xy / input.current_clip.w, input.previous_clip);
+    return nara_motion_surface_delta(input.current_clip.xy / input.current_clip.w, input.previous_clip);
 }
 
 @fragment

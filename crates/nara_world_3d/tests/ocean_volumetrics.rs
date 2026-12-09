@@ -144,11 +144,12 @@ mod native {
 
     use nara_app::VirtualTime;
     use nara_asset::model::{Material3dAsset, Material3dDescriptor, ShadingModel3d};
-    use nara_core::{Color, Mat4};
+    use nara_core::{Color, Mat4, ViewMapping3d};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d, geometry,
+        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, WorldWind3d,
+        WorldWindState3d, geometry, halton_2_3,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -927,6 +928,74 @@ mod native {
                 after[0].abs_diff(before[0]) <= 3 && after[2].saturating_add(50) < before[2],
                 "cloud shadow at {x}: {before:?} -> {after:?}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn cloud_history_matches_explicitly_jittered_projection() {
+        let mut test = RenderTest::new(128, 64);
+        let mut world = World::new();
+        sun(&mut world, Vec3::new(4.0, 7.0, -6.0), 3.0, false);
+        let clouds = world
+            .spawn(VolumetricClouds3d {
+                enabled: false,
+                coverage: 0.72,
+                ray_steps: 8,
+                light_steps: 3,
+                shadow_strength: 0.0,
+                resolution_scale: 1.0,
+                ..Default::default()
+            })
+            .id();
+        let jitter = TemporalJitter3d {
+            scale: 8.0,
+            ..Default::default()
+        };
+        let jittered = world.spawn((Camera3d::default(), jitter)).id();
+        let explicit = world.spawn(Camera3d::default()).id();
+        let projection = Projection3d::default();
+        let pose = Mat4::from_translation(Vec3::Y * 2.0);
+        let make_view = |x, camera| {
+            test.view(
+                camera,
+                ViewportRect::new(x, 0, 64, 64).unwrap(),
+                pose,
+                projection,
+                ViewLoadOp::ClearViewport(twilight()),
+            )
+        };
+        let left = make_view(0, jittered);
+        let right = make_view(64, explicit);
+        let stable = projection.projection_matrix(right.viewport).unwrap();
+        let views = |index| {
+            let pixels = halton_2_3(index, jitter.sample_count) * jitter.scale;
+            let ndc = pixels * Vec2::new(2.0 / 64.0, -2.0 / 64.0);
+            let raster = Mat4::from_translation(ndc.extend(0.0)) * stable;
+            // Insert the same jitter into the reference view's projection and keep its
+            // stable projection for the temporal camera-cut check.
+            let mapping = ViewMapping3d::from_camera(pose, raster)
+                .unwrap()
+                .with_projection(stable)
+                .unwrap();
+            [
+                left,
+                ExtractedView {
+                    mapping: mapping.into(),
+                    ..right
+                },
+            ]
+        };
+        let clear = test.draw(&world, &views(0));
+        world.get_mut::<VolumetricClouds3d>(clouds).unwrap().enabled = true;
+        for index in 1..=jitter.sample_count {
+            let frame = test.draw(&world, &views(index));
+            let delta = split_rgb_delta(&frame);
+            assert!(delta < 0.08, "sample {index}: cloud RGB delta {delta}");
+            assert!(brighter_pixels(&frame, &clear, 12) > 100);
+            if index == jitter.sample_count {
+                frame.capture("cloud-raster-jitter-pair");
+            }
         }
     }
 

@@ -13,6 +13,7 @@ const MAX_CACHED_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_CACHED_BYTES: u64 = 384 * 1024 * 1024;
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/frame_buffer.rs"]
 mod tests;
 
 struct Upload {

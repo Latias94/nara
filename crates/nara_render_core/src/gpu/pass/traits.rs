@@ -67,6 +67,12 @@ pub trait RenderViewPass: Any {
     ) {
     }
 
+    /// Applies or discards extraction changes after the whole submission is accepted or rejected.
+    fn finish_frame_extraction(&mut self, _submitted: bool) {}
+
+    /// Withdraws observations shared with consumers when this pass leaves the registry.
+    fn on_removed(&mut self) {}
+
     /// Advances frame-local state after the renderer accepts the batch for recording.
     fn begin_frame(&mut self) {}
 

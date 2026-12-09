@@ -22,6 +22,17 @@ use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPas
 
 const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
 
+macro_rules! frame_hook {
+    ($registry:ident, $hook:ident) => {
+        $registry.views.values_mut().for_each(|pass| pass.$hook());
+        $registry.overlays_mut().for_each(|pass| pass.$hook());
+        $registry
+            .post_process
+            .iter_mut()
+            .for_each(|(_, _, pass)| pass.$hook());
+    };
+}
+
 struct ImagePresentation {
     image: Handle<RenderImage2d>,
     stamp: RenderPresentationStamp,
@@ -69,7 +80,9 @@ impl RenderPassRegistry {
         &mut self,
         dimension: ViewDimension,
     ) -> Option<Box<dyn RenderViewPass>> {
-        self.views.remove(&dimension)
+        let mut pass = self.views.remove(&dimension)?;
+        pass.on_removed();
+        Some(pass)
     }
 
     pub(in crate::gpu) fn view_renderer(
@@ -307,18 +320,7 @@ impl RenderPassRegistry {
     }
 
     pub fn begin_frame(&mut self) {
-        for pass in self.views.values_mut() {
-            pass.begin_frame();
-        }
-        for (_, pass) in &mut self.overlays {
-            pass.begin_frame();
-        }
-        for (_, _, pass) in &mut self.view_overlays {
-            pass.begin_frame();
-        }
-        for (_, _, pass) in &mut self.post_process {
-            pass.begin_frame();
-        }
+        frame_hook!(self, begin_frame);
     }
 
     pub(in crate::gpu) fn begin_frame_extraction(
@@ -334,6 +336,12 @@ impl RenderPassRegistry {
         }
     }
 
+    pub(in crate::gpu) fn finish_frame_extraction(&mut self, submitted: bool) {
+        for pass in self.views.values_mut() {
+            pass.finish_frame_extraction(submitted);
+        }
+    }
+
     pub(in crate::gpu) fn finish_unpresented_target(
         &mut self,
         frame: &RenderFramePacket,
@@ -345,18 +353,7 @@ impl RenderPassRegistry {
     }
 
     pub(crate) fn abort_frame(&mut self) {
-        for pass in self.views.values_mut() {
-            pass.abort_frame();
-        }
-        for (_, pass) in &mut self.overlays {
-            pass.abort_frame();
-        }
-        for (_, _, pass) in &mut self.view_overlays {
-            pass.abort_frame();
-        }
-        for (_, _, pass) in &mut self.post_process {
-            pass.abort_frame();
-        }
+        frame_hook!(self, abort_frame);
     }
 
     pub(crate) fn adopt(&mut self, pending: &mut Self) -> Result<(), WgpuRenderError> {
@@ -416,18 +413,7 @@ impl RenderPassRegistry {
     pub fn clear_caches(&mut self) {
         self.windows.clear();
         // Published images remain tracked until the owner can withdraw their snapshots from World.
-        for pass in self.views.values_mut() {
-            pass.clear_caches();
-        }
-        for (_, pass) in &mut self.overlays {
-            pass.clear_caches();
-        }
-        for (_, _, pass) in &mut self.view_overlays {
-            pass.clear_caches();
-        }
-        for (_, _, pass) in &mut self.post_process {
-            pass.clear_caches();
-        }
+        frame_hook!(self, clear_caches);
     }
 
     /// Publishes a successfully displayed window using its packet from the render report.
@@ -596,7 +582,15 @@ impl RenderPassRegistry {
         }
     }
 
+    fn overlays_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderPass>> {
+        self.overlays
+            .iter_mut()
+            .map(|(_, pass)| pass)
+            .chain(self.view_overlays.iter_mut().map(|(_, _, pass)| pass))
+    }
+
     fn hooks(&mut self) -> impl Iterator<Item = &mut dyn RenderPresentationHook> {
+        // Split the borrows so overlay and view hooks share one iterator.
         self.overlays
             .iter_mut()
             .map(|(_, pass)| pass)

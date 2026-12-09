@@ -66,6 +66,27 @@ pub use time::{
     VirtualTime,
 };
 
+/// Monotonic per-entity generation for an accepted spatial discontinuity.
+///
+/// Systems that retain spatial history can compare this generation with the value from the
+/// previous frame and discard history when it changes. A missing component is equivalent to
+/// the default generation of zero.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpatialDiscontinuity(u64);
+
+impl SpatialDiscontinuity {
+    /// Returns the current discontinuity generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.0
+    }
+
+    /// Advances the generation for one accepted discontinuity.
+    pub fn bump(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
 /// Applies platform state and invalidates stale presentation in [`CoreStage::First`]
 /// before native input is projected or routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]

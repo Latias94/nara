@@ -15,8 +15,8 @@ use crate::{
 
 use super::{
     PostProcessPass, PostProcessViewScope, SceneComposite,
-    effects::{TargetFilter, accepts_target},
-    pipeline::BindingCache,
+    effects::{TargetFilter, accepts_target, target_filter_method, view_scope_methods},
+    pipeline::{BindingCache, bind_group, binding, buffer_layout, create_fullscreen_pipeline},
 };
 
 #[cfg(target_family = "wasm")]
@@ -57,28 +57,9 @@ impl CustomPostProcess {
         }
     }
 
-    /// Chooses destinations using their logical target and captured views.
-    /// By default the effect runs only on targets with world views.
-    #[must_use]
-    pub fn with_target_filter(
-        mut self,
-        filter: impl Fn(&RenderFramePacket) -> bool + 'static,
-    ) -> Self {
-        self.filter = Some(Box::new(filter));
-        self
-    }
+    target_filter_method!();
 
-    /// Restricts the output to selected world viewports.
-    #[must_use]
-    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
-        self.set_view_scope(scope);
-        self
-    }
-
-    /// Selects the target or viewports to process on subsequent frames.
-    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
-        self.scope = scope;
-    }
+    view_scope_methods!("Restricts the output to selected world viewports.");
 
     /// Supplies a value whose encase layout must match the shader's binding 2 struct.
     pub fn with_parameters(
@@ -497,16 +478,11 @@ impl CustomGpu {
     fn new(device: &wgpu::Device, parameter_size: Option<u32>) -> Self {
         let mut entries = vec![texture_layout_entry(0), sampler_layout_entry(1)];
         if let Some(size) = parameter_size {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(u64::from(size)),
-                },
-                count: None,
-            });
+            entries.push(buffer_layout(
+                2,
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferSize::new(u64::from(size)),
+            ));
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
@@ -531,9 +507,19 @@ impl CustomGpu {
 
     fn reuse_pipeline(&mut self, active: &ActiveEffect, frame: u64) -> Result<(), WgpuRenderError> {
         // The active effect still owns its pipeline after the cache prunes an idle entry.
+        self.admit_pipeline(active.key, frame, active.pipeline.clone())
+            .map(drop)
+    }
+
+    fn admit_pipeline(
+        &mut self,
+        key: PipelineKey,
+        frame: u64,
+        pipeline: wgpu::RenderPipeline,
+    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         self.pipelines
-            .get_or_try_create(active.key, frame, |_| Ok((active.pipeline.clone(), ())))
-            .map(|_| ())
+            .get_or_try_create(key, frame, |_| Ok((pipeline, ())))
+            .map(|(pipeline, ())| Some(pipeline))
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -566,41 +552,40 @@ impl CustomGpu {
             return Ok(Some(pipeline));
         }
         let redraw = callbacks.and_then(GpuCallbackHub::redraw_waker);
-        let mut validation = match self
+        let mut validation = if let Some(validation) = self
             .validation
             .take()
             .filter(|validation| validation.key == key)
         {
-            Some(validation) => validation,
-            None => {
-                let device = device.clone();
-                let shader = shader.clone();
-                let layout = self.pipeline_layout.clone();
-                let mut stock_vertex = self.stock_vertex.clone();
-                let job = NativePipelineJob::start(move || {
-                    let pipeline = validate_custom_pipeline(&device, || {
-                        create_pipeline(&device, &shader, &layout, &mut stock_vertex)
-                    })?;
-                    Ok((pipeline, stock_vertex))
-                });
-                match job {
-                    Ok(job) => {
-                        job.set_waker(redraw.as_ref());
-                        self.validation = Some(PipelineValidation {
-                            key,
-                            job,
-                            last_poll: frame,
-                        });
-                        return Ok(None);
-                    }
-                    Err(WgpuRenderError::TargetsBusy) => {
-                        if let Some(redraw) = redraw {
-                            redraw.wake();
-                        }
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
+            validation
+        } else {
+            let device = device.clone();
+            let shader = shader.clone();
+            let layout = self.pipeline_layout.clone();
+            let mut stock_vertex = self.stock_vertex.clone();
+            let job = NativePipelineJob::start(move || {
+                let pipeline = validate_custom_pipeline(&device, || {
+                    create_pipeline(&device, &shader, &layout, &mut stock_vertex)
+                })?;
+                Ok((pipeline, stock_vertex))
+            });
+            match job {
+                Ok(job) => {
+                    job.set_waker(redraw.as_ref());
+                    self.validation = Some(PipelineValidation {
+                        key,
+                        job,
+                        last_poll: frame,
+                    });
+                    return Ok(None);
                 }
+                Err(WgpuRenderError::TargetsBusy) => {
+                    if let Some(redraw) = redraw {
+                        redraw.wake();
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
         };
         if validation.last_poll == frame {
@@ -616,10 +601,7 @@ impl CustomGpu {
             Poll::Ready(result) => {
                 let (pipeline, stock_vertex) = result?;
                 self.stock_vertex = stock_vertex;
-                let (pipeline, ()) = self
-                    .pipelines
-                    .get_or_try_create(key, frame, |_| Ok((pipeline, ())))?;
-                Ok(Some(pipeline))
+                self.admit_pipeline(key, frame, pipeline)
             }
         }
     }
@@ -678,12 +660,7 @@ impl CustomGpu {
                 Ok(None)
             }
             Poll::Ready(Some(error)) => Err(WgpuRenderError::Validation(error.to_string())),
-            Poll::Ready(None) => {
-                let (pipeline, ()) = self
-                    .pipelines
-                    .get_or_try_create(key, frame, |_| Ok((validation.pipeline, ())))?;
-                Ok(Some(pipeline))
-            }
+            Poll::Ready(None) => self.admit_pipeline(key, frame, validation.pipeline),
         }
     }
 
@@ -714,26 +691,13 @@ impl CustomGpu {
     ) -> &wgpu::BindGroup {
         self.bindings.get_or_create(source, frame, || {
             let mut entries = vec![
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
+                binding(0, wgpu::BindingResource::TextureView(source)),
+                binding(1, wgpu::BindingResource::Sampler(sampler)),
             ];
             if let Some((uniform, _)) = &self.uniform {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.as_entire_binding(),
-                });
+                entries.push(binding(2, uniform.as_entire_binding()));
             }
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(LABEL),
-                layout: &self.layout,
-                entries: &entries,
-            })
+            bind_group(device, LABEL, &self.layout, &entries)
         })
     }
 }
@@ -774,27 +738,14 @@ fn create_pipeline(
             })
         })
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(LABEL),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: vertex,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &fragment,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(SceneComposite::FORMAT.into())],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    create_fullscreen_pipeline(
+        device,
+        LABEL,
+        Some(layout),
+        (vertex, "vs_main"),
+        (&fragment, "fs_main"),
+        SceneComposite::FORMAT.into(),
+    )
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

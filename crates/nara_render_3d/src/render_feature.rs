@@ -182,6 +182,10 @@ pub struct RenderFeature3dView<'a> {
     pub view: &'a ExtractedView,
     pub view_proj: Mat4,
     pub inv_view_proj: Mat4,
+    /// Current jittered projection from the current camera-relative origin.
+    pub raster_relative_world_to_clip: Mat4,
+    /// Last committed jittered projection from `temporal.prev_origin`.
+    pub prev_raster_relative_world_to_clip: Mat4,
     /// World-space eye. A manually supplied orthographic view without a camera transform
     /// uses its near-plane center.
     pub camera_position: Vec3,

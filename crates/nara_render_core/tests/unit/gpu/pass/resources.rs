@@ -8,6 +8,8 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     let proj_b = Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
     let previous = TemporalSample {
         source,
+        target: RenderTarget::PrimaryWindow,
+        submission_sequence: 1,
         camera: ViewTemporalCamera {
             world_to_clip: Mat4::IDENTITY,
             relative_world_to_clip: proj_a,
@@ -25,6 +27,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     };
     let mut current = TemporalSample {
         time_seconds: 2.0,
+        submission_sequence: 2,
         camera: ViewTemporalCamera {
             world_to_clip: Mat4::from_translation(Vec3::X),
             position: Vec3::X,
@@ -56,6 +59,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     current.cut = Some(1);
     let cut = current.context(Some(&previous), 1);
     assert!(cut.history_reset);
+    assert_eq!(cut.frame_index, 1);
     assert_eq!(cut.prev_world_to_clip, current.camera.world_to_clip);
     assert!(!current.context(Some(&current), 2).history_reset);
     current.cut = None;
@@ -68,6 +72,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     // Manual ViewMapping3d::new (projection = None) must reset history if the clip matrix
     // changes while the camera pose stays fixed (e.g., an FOV jump).
     let manual_prev = TemporalSample {
+        submission_sequence: 1,
         camera: ViewTemporalCamera {
             projection: None,
             ..previous.camera
@@ -75,6 +80,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         ..previous
     };
     let manual_fov_jump = TemporalSample {
+        submission_sequence: 2,
         time_seconds: 2.0,
         camera: ViewTemporalCamera {
             projection: None,
@@ -117,6 +123,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
     let key = PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
         slot: "test.history",
+        target: RenderTarget::PrimaryWindow,
     };
     let descriptor = PooledTextureDescriptor::target(
         Extent2d::new(4, 4).unwrap(),
@@ -192,6 +199,13 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         .unwrap();
     assert!(!recreated.history_valid);
     finish(&mut resources, true);
+    finish(&mut resources, true);
+    let skipped_write = resources
+        .acquire_persistent_texture(&gpu, &mut work, key, descriptor, false)
+        .unwrap();
+    assert!(!skipped_write.history_valid);
+    assert!(skipped_write.prev.is_none());
+    finish(&mut resources, false);
     // Saturating the dedicated persistent pool (without starving the transient pool)
     // and then replacing a view after GPU completion must reclaim inactive history cleanly.
     resources.persistent_textures = TextureCache::with_max_active(8);
@@ -200,6 +214,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         let vkey = PersistentTextureKey {
             view: RenderViewId::try_acquire().unwrap(),
             slot: "test.pool_pressure",
+            target: RenderTarget::PrimaryWindow,
         };
         let _ = resources
             .acquire_persistent_texture(&gpu, &mut work, vkey, descriptor, false)
@@ -213,6 +228,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
     let replacement = PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
         slot: "test.pool_pressure",
+        target: RenderTarget::PrimaryWindow,
     };
     let _ = resources
         .acquire_persistent_texture(&gpu, &mut work, replacement, descriptor, false)
@@ -235,6 +251,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
     let key = PersistentTextureKey {
         view,
         slot: "test.overlapping",
+        target: RenderTarget::PrimaryWindow,
     };
     let extent = Extent2d::new(8, 8).unwrap();
     let descriptor = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
@@ -262,6 +279,8 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
             view,
             TemporalSample {
                 source,
+                target: RenderTarget::PrimaryWindow,
+                submission_sequence: resources.next_submission_sequence(),
                 camera,
                 cut: None,
                 time_seconds: step as f32 * 0.016,
@@ -300,4 +319,104 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
     gpu.collect(&owner).unwrap();
     resources.begin_frame(gpu.epoch());
     assert!(resources.in_flight_history.is_empty());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
+    use crate::RenderImage2d;
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let view = RenderViewId::try_acquire().unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let descriptor = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let first = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let second = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let owner = gpu.owner().unwrap();
+    let mut work = WgpuNativeWorkStats::default();
+    let mut written = None;
+
+    for (target, present, write, reset) in [
+        (first, true, true, true),
+        (first, true, true, false),
+        (second, true, true, true),
+        (first, true, true, true),
+        (first, false, false, false),
+        (first, true, true, true),
+        (first, true, false, false),
+        (first, true, true, true),
+        (first, true, true, false),
+    ] {
+        gpu.collect(&owner).unwrap();
+        resources.begin_frame(gpu.epoch());
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        if present {
+            let temporal = resources.prepare_temporal(
+                view,
+                TemporalSample {
+                    source,
+                    target,
+                    submission_sequence: resources.next_submission_sequence(),
+                    camera: ViewTemporalCamera {
+                        world_to_clip: Mat4::IDENTITY,
+                        relative_world_to_clip: Mat4::IDENTITY,
+                        projection: Some(Mat4::IDENTITY),
+                        position: Vec3::ZERO,
+                        forward: Vec3::NEG_Z,
+                        right: Vec3::X,
+                        extent,
+                        viewport,
+                    },
+                    cut: None,
+                    time_seconds: 1.0,
+                    delta_seconds: 0.016,
+                    has_clock: true,
+                },
+            );
+            assert_eq!(temporal.target, target);
+            assert_eq!(temporal.history_reset, reset);
+            assert_eq!(temporal.frame_index == 0, reset);
+            if write {
+                let pair = resources
+                    .acquire_persistent_texture(
+                        &gpu,
+                        &mut work,
+                        PersistentTextureKey {
+                            view,
+                            slot: "test.temporal",
+                            target,
+                        },
+                        descriptor,
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(pair.history_valid, !reset);
+                assert_eq!(pair.prev, if reset { None } else { written.as_ref() });
+                drop(crate::gpu::begin_color_pass(
+                    &mut encoder,
+                    pair.current,
+                    "test temporal write",
+                    wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                ));
+                written = Some(pair.current.clone());
+            }
+        }
+        let mut retained = Vec::new();
+        resources.retain_transients(&mut retained);
+        let (ticket, _) = gpu
+            .submit_owned(&owner, [encoder.finish()], retained)
+            .unwrap();
+        resources.end_frame(&gpu, &owner, Some(&ticket), None);
+    }
+    gpu.device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    gpu.collect(&owner).unwrap();
 }

@@ -121,6 +121,7 @@ struct InstanceKey(Entity, Variant);
 
 pub(super) struct Draw {
     pub(super) entity: Entity,
+    pub(super) teleport_generation: u64,
     variant: Variant,
     pub(super) lod_group: bool,
     pub(super) dithered: bool,
@@ -383,6 +384,9 @@ impl InstanceTable {
             lod_group,
             override_material,
         } = source;
+        let teleport_generation = entity
+            .get::<nara_app::SpatialDiscontinuity>()
+            .map_or(0, nara_app::SpatialDiscontinuity::generation);
         let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
         let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
@@ -423,6 +427,7 @@ impl InstanceTable {
             && !material_changed
         {
             let draw = &mut self.draws[slot];
+            draw.teleport_generation = teleport_generation;
             draw.order = order;
             draw.lod_group = lod_group;
             draw.dithered = request.fade != 0.0;
@@ -493,6 +498,7 @@ impl InstanceTable {
             | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
             entity: entity.id(),
+            teleport_generation,
             variant: request.variant,
             lod_group,
             dithered: request.fade != 0.0,

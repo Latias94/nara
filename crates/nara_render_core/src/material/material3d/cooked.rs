@@ -350,4 +350,5 @@ fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dS
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/material/material3d/cooked.rs"]
 mod tests;

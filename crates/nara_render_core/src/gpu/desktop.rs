@@ -775,7 +775,7 @@ impl DesktopPresentationDriver {
             diagnostics.clear();
         }
         if let Some(renderer) = &mut self.renderer {
-            renderer.passes_mut().on_surface_invalidated(world, window);
+            renderer.on_surface_invalidated(world, window);
         }
     }
 
@@ -796,7 +796,7 @@ impl DesktopPresentationDriver {
         }
         clear_presented_world_frame(world);
         if let Some(renderer) = &mut self.renderer {
-            renderer.passes_mut().on_surface_detached(world);
+            renderer.on_surface_detached(world);
         }
     }
 

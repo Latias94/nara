@@ -185,4 +185,5 @@ fn validate_layers<'a>(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/gpu/cache/array.rs"]
 mod tests;

@@ -95,19 +95,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let resolver = MultiRootResolver::new([shaders, core_shaders]);
     let out = write_builtins(&resolver, SHADERS)?;
     // Material bases already contain the imported PBR declarations and their authored hooks.
-    // Reuse only the motion declarations from the validated, lowered module. The shader
-    // builder emits individual global declarations separated by a blank line.
-    let motion = fs::read_to_string(out.join("MOTION_MESH.wgsl"))?;
-    let extension = motion
-        .split("\n\n")
-        .filter(|declaration| {
-            declaration.split('{').next().is_some_and(|head| {
-                head.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|word| word.starts_with("nara_motion_"))
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    fs::write(out.join("motion_material.txt"), extension)?;
+    let view = include_str!("shaders/pbr/motion_view.wesl");
+    let (_, replay) = include_str!("shaders/pbr/motion_mesh.wesl")
+        .split_once("// Material replay declarations.")
+        .ok_or("missing material replay declarations")?;
+    fs::write(out.join("motion_material.txt"), format!("{view}\n{replay}"))?;
     Ok(())
 }

@@ -1,12 +1,31 @@
 #![cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 
-use std::{fmt::Write, time::Duration};
-
-use nara_render_core::gpu::{
-    ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
-    ComputePipelineSpec, GpuComputeGraph, GpuContext, GpuWorkStatus, OffscreenRunner,
-    WgpuRenderError, readback_compute_buffer, wgpu,
+use std::{
+    fmt::Write,
+    future::Future,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+    time::Duration,
 };
+
+use nara_ecs::{Entity, World};
+use nara_render_core::{
+    Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{
+        ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
+        ComputePipelineSpec, GpuComputeGraph, GpuContext, GpuWorkStatus, OffscreenRunner,
+        PooledTextureDescriptor, RenderInput, Renderer, TextureCache, WgpuImageOutput,
+        WgpuRenderError, poll_gpu, readback_compute_buffer, readback_compute_buffer_async, wgpu,
+    },
+};
+
+const GPU_TIMEOUT: Duration = Duration::from_secs(10);
 
 const DOUBLE: &str = r"
     @group(0) @binding(0) var<storage, read_write> values: array<u32>;
@@ -135,6 +154,11 @@ fn validates_upload_buffer_and_dispatch_limits_without_a_device() {
     );
     let max = limits.max_compute_workgroups_per_dimension;
     assert!(ComputePassSpec::validate_dispatch([1, max, 1], &limits).is_ok());
+    let extended = wgpu::Limits {
+        max_compute_workgroups_per_dimension: max + 1,
+        ..limits.clone()
+    };
+    assert!(ComputePassSpec::validate_dispatch([max + 1, 1, 1], &extended).is_err());
     for workgroups in [
         [0, 1, 1],
         [1, 0, 1],
@@ -146,6 +170,34 @@ fn validates_upload_buffer_and_dispatch_limits_without_a_device() {
             ComputePassSpec::validate_dispatch(workgroups, &limits),
             Err(WgpuRenderError::Validation(_))
         ));
+    }
+}
+
+#[test]
+fn rejects_reflected_buffers_that_cannot_fit_a_binding() {
+    let limits = wgpu::Limits {
+        max_uniform_buffer_binding_size: 32,
+        max_storage_buffer_binding_size: 32,
+        ..Default::default()
+    };
+    for space in ["uniform", "storage, read"] {
+        let source = format!(
+            "@group(0) @binding(0) var<{space}> data: mat2x4<f32>;\n\
+             @compute @workgroup_size(1) fn main() {{ _ = data; }}"
+        );
+        for limits in [
+            limits.clone(),
+            wgpu::Limits {
+                max_buffer_size: 32,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(pipeline(&source).validate(&limits).unwrap(), [1; 3]);
+            assert!(matches!(
+                pipeline(&source.replace("mat2x4", "mat3x4")).validate(&limits),
+                Err(WgpuRenderError::Capacity(_))
+            ));
+        }
     }
 }
 
@@ -190,9 +242,263 @@ fn vulkan_doubles_storage_in_a_standalone_submission() {
         .unwrap();
     let ticket = graph.submit(&gpu).unwrap();
     drop((graph, shader, multiplier));
-    assert_words(&gpu, &data, &[2, 4, 8, 16, 18]);
+    let mut readback = pin!(readback_compute_buffer_async(&gpu, &data));
+    #[derive(Default)]
+    struct Signal(AtomicBool);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut context = Context::from_waker(&waker);
+    // Native callbacks require a poll. The first future poll submits and yields to its caller.
+    assert!(readback.as_mut().poll(&mut context).is_pending());
+    poll_gpu(&gpu, None, GPU_TIMEOUT).unwrap();
+    assert!(signal.0.load(Ordering::Acquire));
+    let Poll::Ready(Ok(bytes)) = readback.as_mut().poll(&mut context) else {
+        panic!("readback must resolve after its completion callback");
+    };
+    assert_eq!(bytes, bytemuck::cast_slice::<u32, u8>(&[2, 4, 8, 16, 18]));
     assert_eq!(ticket.status(), GpuWorkStatus::Complete);
     assert!(!gpu.callbacks().has_pending_work());
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
+    let gpu = vulkan_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    let target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let world = World::new();
+    let render = |renderer: &mut Renderer, frame, clear| {
+        let mut views = ExtractedViews::default();
+        let viewport = ViewportRect::from_extent(target.extent()).unwrap();
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Image(target.image()),
+            order: 0,
+            viewport,
+            mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(clear),
+        });
+        let packet = build_image_render_frame_packet(source, frame, &views, target)
+            .unwrap()
+            .unwrap();
+        renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap()
+    };
+    let (image, producer) = render(&mut renderer, 1, Color::rgb(1.0, 0.0, 0.0));
+    poll_gpu(&gpu, Some(producer.submission), GPU_TIMEOUT).unwrap();
+    assert_eq!(image.producer().unwrap().status(), GpuWorkStatus::Complete);
+    let original = image.native_texture().unwrap().clone();
+
+    let code = r"
+        @group(0) @binding(0) var image: texture_2d<f32>;
+        @group(0) @binding(1) var<storage, read_write> sampled: vec4<f32>;
+        @compute @workgroup_size(1) fn main() {
+            sampled = textureLoad(image, vec2i(0), 0);
+        }
+    ";
+    let shader = pipeline(code).compile(&gpu).unwrap();
+    let sampled = storage(&gpu, 16);
+    let mut graph = GpuComputeGraph::new();
+    let mut append = |image| {
+        graph.add_pass(
+            &gpu,
+            ComputePassSpec {
+                label: "sample rendered image",
+                pipeline: &shader,
+                workgroups: [1; 3],
+                bind_groups: &[ComputeBindGroup {
+                    group: 0,
+                    bindings: &[
+                        ComputeBinding::ImageOutput { binding: 0, image },
+                        storage_binding(1, &sampled, false),
+                    ],
+                }],
+            },
+        )
+    };
+    let unproduced = WgpuImageOutput::new(
+        TextureCache::default()
+            .acquire(
+                &gpu,
+                PooledTextureDescriptor::target(target.extent(), WgpuImageOutput::FORMAT),
+                &mut Default::default(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        append(&unproduced),
+        Err(WgpuRenderError::StaleSubmission)
+    ));
+    let foreign = vulkan_gpu();
+    let mut foreign_renderer = Renderer::new(foreign.clone());
+    let (foreign_image, _) = render(&mut foreign_renderer, 1, Color::WHITE);
+    assert!(matches!(
+        append(&foreign_image),
+        Err(WgpuRenderError::StaleSubmission)
+    ));
+    append(&image).unwrap();
+    drop(image);
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    assert!(matches!(
+        graph.record_into(&gpu, &mut encoder),
+        Err(WgpuRenderError::Validation(_))
+    ));
+    assert!(matches!(
+        graph.submit(&foreign),
+        Err(WgpuRenderError::StaleSubmission)
+    ));
+    let first_consumer = graph.submit(&gpu).unwrap();
+    poll_gpu(&gpu, None, GPU_TIMEOUT).unwrap();
+    assert_eq!(first_consumer.status(), GpuWorkStatus::Complete);
+    let (intervening, _) = render(&mut renderer, 2, Color::BLACK);
+    assert_ne!(intervening.native_texture(), Some(&original));
+    sampled.write_pod(&gpu, 0, &[0.0_f32; 4]).unwrap();
+
+    let consumer = graph.submit(&gpu).unwrap();
+    drop((graph, shader));
+    assert_eq!(consumer.status(), GpuWorkStatus::Pending);
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    assert_eq!(
+        readback_compute_buffer(&gpu, &sampled, GPU_TIMEOUT).unwrap(),
+        bytemuck::cast_slice::<f32, u8>(&[1.0, 0.0, 0.0, 1.0]),
+    );
+    assert_eq!(consumer.status(), GpuWorkStatus::Complete);
+    assert_eq!(renderer.texture_cache_stats().idle, 1);
+    let (reused, _) = render(&mut renderer, 3, Color::BLACK);
+    assert_eq!(reused.native_texture(), Some(&original));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_compute_checks_texture_aliases_per_subresource() {
+    let gpu = vulkan_gpu();
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("compute texture aliases"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    let source = r"
+        @group(0) @binding(0) var src: texture_2d<f32>;
+        @group(1) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+        @compute @workgroup_size(1) fn main() {
+            textureStore(dst, vec2i(0), textureLoad(src, vec2i(0), 0));
+        }
+    ";
+    let write = pipeline(source).compile(&gpu).unwrap();
+    let read = pipeline(
+        r"
+        @group(0) @binding(0) var sampled: texture_2d<f32>;
+        @group(1) @binding(0) var stored: texture_storage_2d<rgba8unorm, read>;
+        @compute @workgroup_size(1) fn main() {
+            _ = textureLoad(sampled, vec2i(0), 0) + textureLoad(stored, vec2i(0));
+        }
+    ",
+    )
+    .compile(&gpu)
+    .unwrap();
+    let first = wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        mip_level_count: Some(1),
+        ..Default::default()
+    };
+    let mut graph = GpuComputeGraph::new();
+    let mut append = |shader: &_, src, dst| {
+        graph.add_pass(
+            &gpu,
+            ComputePassSpec {
+                label: "texture aliases",
+                pipeline: shader,
+                workgroups: [1; 3],
+                bind_groups: &[
+                    ComputeBindGroup {
+                        group: 0,
+                        bindings: &[src],
+                    },
+                    ComputeBindGroup {
+                        group: 1,
+                        bindings: &[dst],
+                    },
+                ],
+            },
+        )
+    };
+    let described = |view| ComputeBinding::Texture {
+        binding: 0,
+        texture: &texture,
+        view,
+    };
+    let mip_one = wgpu::TextureViewDescriptor {
+        base_mip_level: 1,
+        ..first.clone()
+    };
+    let layer_one = wgpu::TextureViewDescriptor {
+        base_array_layer: 1,
+        ..first.clone()
+    };
+    let all_mips = wgpu::TextureViewDescriptor {
+        mip_level_count: None,
+        ..first.clone()
+    };
+    let bad_layer = wgpu::TextureViewDescriptor {
+        base_array_layer: 2,
+        ..first.clone()
+    };
+    assert!(matches!(
+        append(&write, described(&first), described(&bad_layer)),
+        Err(WgpuRenderError::Validation(message)) if message.contains("range is out of bounds")
+    ));
+    let bad_aspect = wgpu::TextureViewDescriptor {
+        aspect: wgpu::TextureAspect::DepthOnly,
+        ..first.clone()
+    };
+    assert!(matches!(
+        append(&write, described(&first), described(&bad_aspect)),
+        Err(WgpuRenderError::Validation(message)) if message.contains("aspect is invalid")
+    ));
+    for (src, dst) in [(&first, &first), (&all_mips, &mip_one)] {
+        assert!(matches!(
+            append(&write, described(src), described(dst)),
+            Err(WgpuRenderError::Validation(message)) if message.contains("aliases a writable texture")
+        ));
+    }
+    let raw = texture.create_view(&first);
+    assert!(matches!(
+        append(&write, ComputeBinding::TextureView { binding: 0, view: &raw, storage: false },
+            ComputeBinding::TextureView { binding: 0, view: &raw, storage: true }),
+        Err(WgpuRenderError::Validation(message)) if message.contains("aliases a writable texture")
+    ));
+    append(&write, described(&first), described(&mip_one)).unwrap();
+    append(&write, described(&first), described(&layer_one)).unwrap();
+    append(&read, described(&first), described(&first)).unwrap();
+    let ticket = graph.submit(&gpu).unwrap();
+    poll_gpu(&gpu, None, GPU_TIMEOUT).unwrap();
+    assert_eq!(ticket.status(), GpuWorkStatus::Complete);
 }
 
 #[test]

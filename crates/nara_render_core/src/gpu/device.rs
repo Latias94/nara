@@ -211,6 +211,12 @@ impl GpuContext {
         let supported_features = adapter.features();
         requirements.required_features |=
             supported_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        #[cfg(feature = "gpu-timestamps")]
+        {
+            requirements.required_features |= supported_features
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             requirements.required_features |= supported_features
@@ -224,12 +230,6 @@ impl GpuContext {
                     .required_features
                     .insert(wgpu::Features::IMMEDIATES);
                 requirements.required_limits.max_immediate_size = optional_immediate_size;
-            }
-            #[cfg(feature = "gpu-timestamps")]
-            if supported_features.contains(super::timing::FEATURES) {
-                requirements
-                    .required_features
-                    .insert(super::timing::FEATURES);
             }
         }
         #[cfg(target_family = "wasm")]
@@ -524,6 +524,29 @@ impl GpuContext {
     }
 }
 
+pub(super) fn capture_gpu_errors<T>(
+    device: &wgpu::Device,
+    operation: impl FnOnce() -> T,
+) -> (
+    T,
+    [impl std::future::Future<Output = Option<wgpu::Error>>; 3],
+) {
+    use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
+    let [oom, internal, validation] =
+        [OutOfMemory, Internal, Validation].map(|filter| device.push_error_scope(filter));
+    (
+        operation(),
+        [validation, internal, oom].map(wgpu::ErrorScopeGuard::pop),
+    )
+}
+
+pub(super) fn scoped_gpu_error(error: wgpu::Error) -> WgpuRenderError {
+    match error {
+        wgpu::Error::Validation { description, .. } => WgpuRenderError::Validation(description),
+        error => WgpuRenderError::Device(error.to_string()),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn submit_in_error_scopes<T>(
     device: &wgpu::Device,
@@ -535,19 +558,12 @@ fn submit_in_error_scopes<T>(
         task::{Context, Poll, Waker},
     };
 
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = submit();
+    let (result, scopes) = capture_gpu_errors(device, submit);
     let mut context = Context::from_waker(Waker::noop());
     let mut error = None;
-    for scope in [validation, internal, oom] {
-        let outcome = match pin!(scope.pop()).poll(&mut context) {
-            Poll::Ready(Some(wgpu::Error::Validation { description, .. })) => {
-                Some(WgpuRenderError::Validation(description))
-            }
-            Poll::Ready(Some(error)) => Some(WgpuRenderError::Device(error.to_string())),
-            Poll::Ready(None) => None,
+    for scope in scopes {
+        let outcome = match pin!(scope).poll(&mut context) {
+            Poll::Ready(error) => error.map(scoped_gpu_error),
             Poll::Pending => Some(WgpuRenderError::Device(
                 "native submission error scope pending".into(),
             )),

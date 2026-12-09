@@ -6,6 +6,43 @@ use super::Settings;
 
 const SETTINGS_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<Settings>() as u64);
 
+pub(super) fn buffer_layout(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    min_binding_size: Option<wgpu::BufferSize>,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size,
+        },
+        count: None,
+    }
+}
+
+pub(in crate::gpu) fn binding(
+    binding: u32,
+    resource: wgpu::BindingResource<'_>,
+) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource }
+}
+
+pub(in crate::gpu) fn bind_group(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindGroupEntry<'_>],
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries,
+    })
+}
+
 pub(super) struct Layouts {
     textures: wgpu::BindGroupLayout,
     unfiltered_textures: wgpu::BindGroupLayout,
@@ -39,16 +76,11 @@ impl Layouts {
             });
         let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_post_settings_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: SETTINGS_SIZE,
-                },
-                count: None,
-            }],
+            entries: &[buffer_layout(
+                0,
+                wgpu::BufferBindingType::Uniform,
+                SETTINGS_SIZE,
+            )],
         });
         let pipeline_layout = |label, bindings: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -98,46 +130,38 @@ impl Layouts {
         device: &wgpu::Device,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_post_unfiltered_texture"),
-            layout: &self.unfiltered_textures,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            }],
-        })
+        bind_group(
+            device,
+            "nara_post_unfiltered_texture",
+            &self.unfiltered_textures,
+            &[binding(0, wgpu::BindingResource::TextureView(view))],
+        )
     }
 
     fn bind_texture(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_post_texture"),
-            layout: &self.textures,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
+        bind_group(
+            device,
+            "nara_post_texture",
+            &self.textures,
+            &[
+                binding(0, wgpu::BindingResource::TextureView(view)),
+                binding(1, wgpu::BindingResource::Sampler(&self.linear_sampler)),
             ],
-        })
+        )
     }
 
     fn bind_uniform(&self, device: &wgpu::Device, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_post_settings"),
-            layout: &self.uniforms,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer,
-                    offset: 0,
-                    size: SETTINGS_SIZE,
-                }),
-            }],
-        })
+        let resource = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: 0,
+            size: SETTINGS_SIZE,
+        });
+        bind_group(
+            device,
+            "nara_post_settings",
+            &self.uniforms,
+            &[binding(0, resource)],
+        )
     }
 }
 
@@ -262,6 +286,37 @@ pub(super) struct FullscreenPipeline {
     pipeline: wgpu::RenderPipeline,
 }
 
+pub(in crate::gpu) fn create_fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: Option<&wgpu::PipelineLayout>,
+    (vertex, vertex_entry): (&wgpu::ShaderModule, &str),
+    (fragment, fragment_entry): (&wgpu::ShaderModule, &str),
+    target: wgpu::ColorTargetState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout,
+        vertex: wgpu::VertexState {
+            module: vertex,
+            entry_point: Some(vertex_entry),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: fragment,
+            entry_point: Some(fragment_entry),
+            compilation_options: Default::default(),
+            targets: &[Some(target)],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl FullscreenPipeline {
     pub(super) fn new(
         device: &wgpu::Device,
@@ -272,31 +327,19 @@ impl FullscreenPipeline {
         [vertex, fragment]: [&'static str; 2],
         blend: Option<wgpu::BlendState>,
     ) -> Self {
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some(vertex),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(fragment),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let target = wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let pipeline = create_fullscreen_pipeline(
+            device,
+            label,
+            Some(layout),
+            (shader, vertex),
+            (shader, fragment),
+            target,
+        );
         Self { label, pipeline }
     }
 

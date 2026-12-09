@@ -205,6 +205,12 @@ impl RenderFramePacket {
         self.logical_target
     }
 
+    /// Destination for temporal history, using the resolved source window after adaptation.
+    #[must_use]
+    pub fn temporal_target(&self) -> RenderTarget {
+        self.logical_target.canonical(self.source_window())
+    }
+
     /// The resolved source window, including after adapting its frame to an image.
     #[must_use]
     pub const fn source_window(&self) -> Option<WindowId> {

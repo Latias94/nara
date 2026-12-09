@@ -4,7 +4,7 @@ use nara_ecs::Resource;
 
 use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
-use super::{GpuPassTimings, RenderReport, Renderer};
+use super::{GpuPassTimings, RenderReport, Renderer, SubmissionTicket};
 
 /// Measurements from a submitted and presented render target.
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub struct RenderFrameDiagnostics {
 pub struct RenderDiagnostics {
     enabled: bool,
     frames: Vec<RenderFrameDiagnostics>,
+    presented_ticket: Option<SubmissionTicket>,
     gpu: Option<GpuPassTimings>,
 }
 
@@ -83,6 +84,7 @@ impl RenderDiagnostics {
                 world_instances: report.world_instances(packet.target()),
                 idle_texture_bytes: renderer.estimated_idle_texture_bytes(),
             });
+            self.presented_ticket = Some(report.ticket.ticket());
             self.collect_timings(renderer);
         }
     }
@@ -90,11 +92,13 @@ impl RenderDiagnostics {
     /// Publishes timing readbacks after the host polls the renderer.
     pub fn collect_timings(&mut self, renderer: &Renderer) {
         self.gpu = self.latest_frame().and_then(|frame| {
-            renderer
-                .latest_gpu_pass_timings()
-                .filter(|timings| {
-                    timings.frame.source == frame.source
-                        && timings.frame.frame_index <= frame.frame_index
+            self.presented_ticket
+                .and_then(|ticket| renderer.gpu_timings_for_submission(ticket)?.1)
+                .or_else(|| {
+                    renderer.latest_gpu_pass_timings().filter(|timings| {
+                        timings.frame.source == frame.source
+                            && timings.frame.frame_index < frame.frame_index
+                    })
                 })
                 .cloned()
         });
@@ -103,6 +107,7 @@ impl RenderDiagnostics {
     /// Withdraws observations when the associated surface becomes invalid.
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.presented_ticket = None;
         self.gpu = None;
     }
 }

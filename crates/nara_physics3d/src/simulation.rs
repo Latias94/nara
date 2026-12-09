@@ -4,10 +4,12 @@ use bevy_ecs::{
     change_detection::{DetectChanges, Ref, Tick},
     entity::{EntityHashMap, EntityHashSet},
     entity_disabling::Disabled,
+    error::warn,
     prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
     query::{Allow, QueryData},
+    world::EntityWorldMut,
 };
-use nara_app::FixedTime;
+use nara_app::{FixedTime, SpatialDiscontinuity};
 use nara_core::{Mat3, Vec3};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::{
@@ -677,7 +679,19 @@ pub(super) fn step_physics(
                     physics.writeback.push(entity);
                 }
                 if teleport {
-                    commands.entity(entity).remove::<Teleport3d>();
+                    commands.entity(entity).queue_handled(
+                        |mut body: EntityWorldMut| {
+                            body.entry::<SpatialDiscontinuity>()
+                                .and_modify(|mut discontinuity| discontinuity.bump())
+                                .or_insert_with(|| {
+                                    let mut discontinuity = SpatialDiscontinuity::default();
+                                    discontinuity.bump();
+                                    discontinuity
+                                });
+                            body.remove::<Teleport3d>();
+                        },
+                        warn,
+                    );
                 }
                 if consumed.center {
                     commands.entity(entity).insert(ExternalImpulse3d::default());

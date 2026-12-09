@@ -317,7 +317,10 @@ pub(super) fn plan(
                 graph.set_view_depth(depth);
             }
         }
-        if motion {
+        if motion
+            && !(matches!(view.load, ViewLoadOp::Load)
+                && graph.has_shared_transient_producer(Render3dShared::VELOCITY_LABEL))
+        {
             plan_motion(graph, None, None, preserves_outside)?;
         }
         return Ok(());
@@ -381,7 +384,7 @@ pub(super) fn plan(
             || feature_needs_opaque_depth
             || publish_depth
             || publish_normal
-            || motion && multisampled,
+            || motion,
         !multisampled && publish_depth,
         preserves_outside,
     )?;
@@ -786,6 +789,7 @@ pub(super) fn plan(
     }
     let mut materials = renderer.material_requests.borrow_mut();
     if motion {
+        // Features and scene-color opaque draws can advance the raster depth after the prepass.
         plan_motion(
             graph,
             Some((raster_depth, samples)),

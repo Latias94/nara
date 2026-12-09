@@ -94,4 +94,5 @@ pub(super) fn aligned_pitch(width: usize, channels: usize) -> Result<usize, Wgpu
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/gpu/cache/bc.rs"]
 mod tests;
