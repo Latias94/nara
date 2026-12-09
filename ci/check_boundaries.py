@@ -16,6 +16,14 @@ LOCKFILES = (
 )
 FRET_REVISION = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
 FRET_SOURCE = f"git+https://github.com/Latias94/fret?rev={FRET_REVISION}#{FRET_REVISION}"
+SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
+EDITOR_PACKAGE_PATTERN = (
+    r"(?:open[-_]gpui|gpui)(?:[-_]|$)|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
+)
+SHIPPING_BANS = re.compile(
+    rf"{EDITOR_PACKAGE_PATTERN}|nara_project$|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
+    r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
+)
 
 
 def packages(*arguments, edges="normal,build"):
@@ -32,6 +40,32 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
     unexpected = sorted(name for name in graph if forbidden.match(name))
     if unexpected:
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
+
+
+def check_shipping_profile_features(features):
+    for profile in SHIPPING_PROFILES:
+        pending = [profile]
+        visited = set()
+        while pending:
+            feature = pending.pop()
+            if feature == "dev-3d":
+                raise SystemExit(f"Shipping profile {profile} enables dev-3d")
+            if feature not in visited:
+                visited.add(feature)
+                pending.extend(features.get(feature, ()))
+
+
+def check_dev_3d():
+    with Path("Cargo.toml").open("rb") as manifest:
+        check_shipping_profile_features(tomllib.load(manifest)["features"])
+
+    options = ("--no-default-features", "--features", "dev-3d")
+    check_dependencies("nara", SHIPPING_BANS, *options, "--target", "all")
+    # Stock shaders already pull in WESL through build dependencies.
+    runtime = packages("-p", "nara", *options, edges="normal")
+    missing = sorted({"nara_world_3d", "nara_physics3d", "nara_ui", "wesl"} - runtime)
+    if missing:
+        raise SystemExit(f"nara dev-3d is missing runtime packages: {', '.join(missing)}")
 
 
 def check_game_ui(package, *features):
@@ -268,20 +302,16 @@ def check_linux_audio():
 
 
 if __name__ == "__main__":
-    ui = r"(?:open[-_]gpui|gpui)(?:[-_]|$)"
-    editor = rf"{ui}|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
-    model_parser = r"baozi(?:[-_]|$)|nara_import_baozi$"
+    check_dev_3d()
     fret = r"fret(?:[-_]|$)"
-    fret_host = r"fret[-_]host(?:[-_]|$)"
-    shipping = re.compile(rf"{editor}|nara_project$|bevy_reflect$|{model_parser}|{fret_host}|dockspace(?:[-_]|$)")
-    export_assets = re.compile(rf"{shipping.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")
+    export_assets = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     profile_bans = {
         "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
-        "nav-2d": shipping.pattern,
-        "nav-3d": shipping.pattern,
+        "nav-2d": SHIPPING_BANS.pattern,
+        "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
         extra_opposite = "|nara_world_3d" if other == "3d" else ""
@@ -336,10 +366,10 @@ if __name__ == "__main__":
         "--all-features", edges="normal",
     )
     check_dependencies(
-        "nara", re.compile(rf"{shipping.pattern}|{shader_compiler.pattern}"),
+        "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{shader_compiler.pattern}"),
         "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",
     )
-    check_dependencies("nara", re.compile(rf"{shipping.pattern}|ctrlc$"), "--all-features", "--target", "all")
+    check_dependencies("nara", re.compile(rf"{SHIPPING_BANS.pattern}|ctrlc$"), "--all-features", "--target", "all")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
             "nara", re.compile(rf"^(?:nara_render_2d|nara_ui|{native_devices})$"),
@@ -351,7 +381,7 @@ if __name__ == "__main__":
     )
     check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_gameplay_3d)$"), "--all-features")
     check_dependencies(
-        "nara", shipping,
+        "nara", SHIPPING_BANS,
         "--no-default-features", "--features",
         "physics-2d,audio-device,presentation-2d,presentation-ui,desktop-winit,render-wgpu",
     )
@@ -360,17 +390,17 @@ if __name__ == "__main__":
         "--no-default-features", "--features", "desktop-winit,render-3d,scene-cooked",
     )
     check_dependencies(
-        "nara-reference-game", shipping, "--manifest-path", "reference-game/Cargo.toml",
+        "nara-reference-game", SHIPPING_BANS, "--manifest-path", "reference-game/Cargo.toml",
         "--features", "desktop",
     )
     check_fret_authoring()
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
-    check_dependencies("nara_project", re.compile(rf"{editor}|^(?:wgpu|winit)$"), "--all-features")
-    check_dependencies("nara_import_baozi", re.compile(rf"{editor}|^(?:wgpu|winit)$"))
+    check_dependencies("nara_project", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"), "--all-features")
+    check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))
     check_dependencies(
         "nara_render_data",
         re.compile(
-            rf"{shipping.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
+            rf"{SHIPPING_BANS.pattern}|^(?:wgpu|winit|nara_window|nara_audio|nara_ui|nara_render_core|nara_render_2d|nara_render_3d|{native_devices})$"
         ),
         "--all-features",
         "--target",
@@ -382,20 +412,20 @@ if __name__ == "__main__":
     check_dependencies("nara_world_3d", re.compile(r"^(nara_ui|nara_render_2d|winit)$"), "--all-features")
     check_dependencies(
         "nara_editor_core",
-        re.compile(rf"{editor}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),
+        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),
         "--all-features",
     )
     check_dependencies(
         "nara_editor_gizmo",
-        re.compile(rf"{editor}|(?:winit|dockspace)(?:[-_]|$)"),
+        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:winit|dockspace)(?:[-_]|$)"),
         "--all-features",
     )
-    editor_packages = re.compile(editor)
+    editor_packages = re.compile(EDITOR_PACKAGE_PATTERN)
     for manifest in sorted(Path("crates").glob("nara_*/Cargo.toml")):
         with manifest.open("rb") as stream:
             package = tomllib.load(stream)["package"]["name"]
         if not editor_packages.match(package) and package not in {"nara_project", "nara_import_baozi"}:
-            check_dependencies(package, shipping, "--all-features", "--target", "all")
+            check_dependencies(package, SHIPPING_BANS, "--all-features", "--target", "all")
     check_locked_versions()
     check_rust_sources()
     check_source_size()

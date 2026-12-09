@@ -37,15 +37,15 @@ use nara::{
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
     gameplay3d::{CameraRig3dPlugin, PosePostProcessPlugin},
     render_core::{
-        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFramePacketError,
-        RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
-        RenderImageTargets, RenderPlugin, ViewDimension,
+        Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
+        RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
+        ViewDimension,
         image::{ImagePlugin, ImagePreparePlugin},
         runtime_integration::RenderExtractSet,
     },
     render_wgpu::{
-        GpuContext, GpuDeviceRequirements, PostProcessStage, RenderFrameOutput, Renderer,
-        WgpuRenderError, wgpu,
+        GpuDeviceRequirements, OffscreenFrame, OffscreenRunner, PostProcessStage,
+        RenderFrameOutput, Renderer, WgpuRenderError, wgpu,
     },
     render2d::{
         Camera2dPlugin,
@@ -221,17 +221,15 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
         app.update_with_delta(Duration::ZERO)?;
     }
 
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    match options.backend {
-        Backend::Auto => {}
-        Backend::Dx12 => descriptor.backends = wgpu::Backends::DX12,
-        Backend::Vulkan => descriptor.backends = wgpu::Backends::VULKAN,
-        Backend::Metal => descriptor.backends = wgpu::Backends::METAL,
-        Backend::Gl => descriptor.backends = wgpu::Backends::GL,
-    }
+    let backends = match options.backend {
+        Backend::Auto => None,
+        Backend::Dx12 => Some(wgpu::Backends::DX12),
+        Backend::Vulkan => Some(wgpu::Backends::VULKAN),
+        Backend::Metal => Some(wgpu::Backends::METAL),
+        Backend::Gl => Some(wgpu::Backends::GL),
+    };
     let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
-    let gpu =
-        GpuContext::request_with_requirements(wgpu::Instance::new(descriptor), None, requirements)?;
+    let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
     let adapter = gpu.adapter().get_info();
     let mut renderer = Renderer::new(gpu);
     renderer.adopt_passes(app.world_mut()?)?;
@@ -402,11 +400,9 @@ fn render_frames(
         }
         let world = app.world();
         let views = world.resource::<ExtractedViews>();
-        let mut frame = RenderFrameBuilder::new(generation, u64::from(index), views);
-        frame.add_image_targets(views.image_targets());
-        let frame = frame.build()?;
+        let frame = OffscreenFrame::capture(views, u64::from(index), generation)?;
         let start = Instant::now();
-        let output = renderer.render_frame(world, &frame, &[])?;
+        let output = frame.submit(renderer, world)?;
         readback::poll_gpu(
             renderer.context(),
             Some(output.report.submission.clone()),

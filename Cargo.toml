@@ -186,6 +186,7 @@ headless = ["runtime-core", "replay"]
 3d = ["physics-3d", "render-3d", "runtime-input", "scene-cooked"]
 full-2d = ["2d", "nav-2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked", "web-save"]
 full-3d = ["3d", "world-3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
+dev-3d = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud"]
 tool-shot = ["render-2d", "render-3d", "world-3d", "scene-cooked", "presentation-ui", "nara_core/visual-verification", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 runtime-core = [
     "dep:nara_app",

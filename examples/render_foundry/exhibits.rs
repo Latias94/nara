@@ -5,10 +5,7 @@ use std::{error::Error, f32::consts::FRAC_PI_2, sync::Arc};
 use nara::{
     asset::{
         add_asset,
-        model::{
-            Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAssetError,
-            MeshAttributes,
-        },
+        model::{MaterialAlphaMode, MeshAsset, MeshAssetError, MeshAttributes},
     },
     prelude::*,
     render3d::{LodSettings3d, ShadowLodPolicy, geometry},
@@ -36,23 +33,22 @@ pub fn spawn_material_exhibits(
     world.spawn((
         Name::new("HeroReactorCore"),
         Mesh3d(geometry::sphere(1.13, 80, 48)?),
-        stock_surface(Color::rgb(0.12, 0.24, 0.32), 0.78, 0.25, Vec3::ZERO)?,
+        StandardMaterial::from_color(Color::rgb(0.12, 0.24, 0.32))
+            .metallic(0.78)
+            .roughness(0.25),
         reactor,
         ReactorCore,
         Outline3d::VISIBLE,
         Transform3d::from_translation(REACTOR_CENTER),
     ));
 
-    let guard = StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-        base_color: Color::rgb(0.055, 0.29, 0.34),
-        metallic: 0.58,
-        roughness: 0.36,
-        alpha_mode: MaterialAlphaMode::Mask {
+    let guard = StandardMaterial::from_color(Color::rgb(0.055, 0.29, 0.34))
+        .metallic(0.58)
+        .roughness(0.36)
+        .alpha_mode(MaterialAlphaMode::Mask {
             cutoff: CONTAINMENT_CUTOFF,
-        },
-        double_sided: true,
-        ..Default::default()
-    })?));
+        })
+        .double_sided(true);
     for (name, start, end) in [
         ("ContainmentShroudWest", 2.22, 3.54),
         ("ContainmentShroudEast", -0.40, 0.92),
@@ -71,7 +67,9 @@ pub fn spawn_material_exhibits(
     world.spawn((
         Name::new("OpaquePlasmaPrism"),
         Mesh3d(prism_mesh()?),
-        stock_surface(Color::rgb(0.12, 0.34, 0.56), 0.21, 0.15, Vec3::ZERO)?,
+        StandardMaterial::from_color(Color::rgb(0.12, 0.34, 0.56))
+            .metallic(0.21)
+            .roughness(0.15),
         prism,
         NotShadowCaster,
         Transform3d::from_translation(lens_position).with_rotation(Quat::from_rotation_y(-0.46)),
@@ -89,7 +87,9 @@ pub fn spawn_material_exhibits(
     world.spawn((
         Name::new("ArrayDiagnosticDisplay"),
         Mesh3d(geometry::quad(diagnostic_size)?),
-        stock_surface(Color::rgb(0.012, 0.019, 0.028), 0.28, 0.44, Vec3::ZERO)?,
+        StandardMaterial::from_color(Color::rgb(0.012, 0.019, 0.028))
+            .metallic(0.28)
+            .roughness(0.44),
         diagnostic,
         AnimatedDisplay::Diagnostic,
         NotShadowCaster,
@@ -112,7 +112,7 @@ pub fn spawn_material_exhibits(
     world.spawn((
         Name::new("StorageHarmonicColumns"),
         Mesh3d(harmonic_columns()?),
-        stock_surface(Color::rgb(0.022, 0.032, 0.067), 0.0, 0.60, Vec3::ZERO)?,
+        StandardMaterial::matte(Color::rgb(0.022, 0.032, 0.067), 0.60),
         harmonics,
         AnimatedDisplay::Harmonics,
         NotShadowCaster,
@@ -176,7 +176,10 @@ pub fn spawn_lod_beacons(
             mesh: add_asset(world, (*mesh).clone())?,
             material: Some(add_asset(
                 world,
-                stock_surface(color, 0.61, 0.34, emissive)?,
+                StandardMaterial::from_color(color)
+                    .metallic(0.61)
+                    .roughness(0.34)
+                    .emissive(emissive),
             )?),
         })
     })
@@ -217,23 +220,6 @@ pub fn spawn_lod_beacons(
         ));
     }
     Ok(())
-}
-
-pub fn stock_surface(
-    base_color: Color,
-    metallic: f32,
-    roughness: f32,
-    emissive: Vec3,
-) -> Result<StandardMaterial, nara::asset::model::Material3dAssetError> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
-        Material3dDescriptor {
-            base_color,
-            metallic,
-            roughness,
-            emissive,
-            ..Default::default()
-        },
-    )?)))
 }
 
 fn containment_mesh(start: f32, end: f32) -> Result<Arc<MeshAsset>, MeshAssetError> {

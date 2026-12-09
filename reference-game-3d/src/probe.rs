@@ -11,11 +11,10 @@ use nara::{
     },
     input::ButtonTransitionPhase,
     prelude::*,
-    render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
+    render_core::RenderFrameTarget,
     render_wgpu::{
-        GpuContext, RenderFrameOutput, Renderer,
+        OffscreenRunner, OffscreenRunnerConfig,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
-        poll_gpu, readback_rgba8, wgpu,
     },
     scene::{
         animation::graph::{AnimationEvent, AnimationGraphPlayer},
@@ -109,19 +108,21 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     app.add_plugins(DefaultPlugins::headless())?
         .add_plugins(RenderPlugin::default())?;
     let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    app.world_mut()?
-        .resource_mut::<RenderImageTargets>()
-        .insert(image);
-    install_game(&mut app, RenderTarget::Image(image.image()), &source, false)?;
-
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let backend = gpu.adapter().get_info().backend;
+    let config = OffscreenRunnerConfig {
+        gpu_timeout: GPU_TIMEOUT,
+        ..Default::default()
+    };
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let image = builder.primary_image();
+    install_game(
+        builder.app_mut(),
+        RenderTarget::Image(image.image()),
+        &source,
+        false,
     )?;
-    let mut renderer = Renderer::new(gpu.clone());
-    renderer.adopt_passes(app.world_mut()?)?;
-    let mut runtime = RuntimeInstance::start(app)?;
+    let mut runner = builder.start()?;
     let target = RenderFrameTarget::Image(image);
     let mut motion_states = BTreeSet::new();
     let mut rest = Vec::new();
@@ -138,28 +139,25 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     let mut drone_moved = false;
     let mut pulse_particles = false;
     for frame_index in 1..=80 {
+        let runtime = runner.runtime_mut();
         match frame_index {
-            18 => key(&mut runtime, KeyCode::KeyW, ButtonTransitionPhase::Pressed)?,
-            32 => key(&mut runtime, KeyCode::Space, ButtonTransitionPhase::Pressed)?,
-            33 => key(
-                &mut runtime,
-                KeyCode::Space,
-                ButtonTransitionPhase::Released,
-            )?,
-            36 => key(&mut runtime, KeyCode::KeyW, ButtonTransitionPhase::Released)?,
+            18 => key(runtime, KeyCode::KeyW, ButtonTransitionPhase::Pressed)?,
+            32 => key(runtime, KeyCode::Space, ButtonTransitionPhase::Pressed)?,
+            33 => key(runtime, KeyCode::Space, ButtonTransitionPhase::Released)?,
+            36 => key(runtime, KeyCode::KeyW, ButtonTransitionPhase::Released)?,
             42 => {
                 runtime.with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
                         world.resource_mut::<Run>().phase = Phase::ChargeGate
                     });
                 })?;
-                key(&mut runtime, KeyCode::KeyE, ButtonTransitionPhase::Pressed)?;
+                key(runtime, KeyCode::KeyE, ButtonTransitionPhase::Pressed)?;
             }
-            43 => key(&mut runtime, KeyCode::KeyE, ButtonTransitionPhase::Released)?,
+            43 => key(runtime, KeyCode::KeyE, ButtonTransitionPhase::Released)?,
             _ => {}
         }
-        runtime.drive(STEP)?;
-        let world = runtime.world();
+        let output = runner.step(STEP)?;
+        let world = runner.runtime().world();
         let rig = world.resource::<PilotRig>();
         let player = world
             .get::<AnimationGraphPlayer>(rig.player)
@@ -207,7 +205,6 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         if frame_index >= 32 {
             airborne |= !world.resource::<Run>().grounded;
         }
-        let output = render(&mut renderer, &runtime, frame_index)?;
         if output.report.world_instances(target) < 12 {
             return Err("Relay Vault did not draw its level and rig".into());
         }
@@ -226,8 +223,9 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
             }
         }
         if frame_index == 17 {
-            rest = read(&gpu, &output, image.image())?;
-            let mask = read(&gpu, &output, world.resource::<ObjectiveMask>().image)?;
+            rest = runner.readback_primary(&output)?;
+            let mask = runner.readback_target(&output, world.resource::<ObjectiveMask>().image)?;
+            let mask = mask.as_chunks::<4>().0;
             objective_pixels = mask.iter().filter(|pixel| pixel[0] == 255).count();
             if objective_pixels < 8 || objective_pixels >= mask.len() / 20 {
                 return Err(format!(
@@ -235,8 +233,9 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 )
                 .into());
             }
-            let colors = rest.iter().collect::<BTreeSet<_>>();
-            if colors.len() < 96 || rest.iter().any(|pixel| pixel[3] != 255) {
+            let pixels = rest.as_chunks::<4>().0;
+            let colors = pixels.iter().collect::<BTreeSet<_>>();
+            if colors.len() < 96 || pixels.iter().any(|pixel| pixel[3] != 255) {
                 return Err(format!(
                     "Relay Vault produced only {} distinct pixels or incomplete coverage",
                     colors.len()
@@ -244,14 +243,14 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                 .into());
             }
         } else if frame_index == 35 {
-            let moving = read(&gpu, &output, image.image())?;
+            let moving = runner.readback_primary(&output)?;
             changed_pixels = rest
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .zip(moving.iter())
+                .zip(moving.as_chunks::<4>().0)
                 .filter(|(a, b)| a != b)
                 .count();
-        } else {
-            poll_gpu(&gpu, Some(output.report.submission), GPU_TIMEOUT)?;
         }
         if matches!(frame_index, 17 | 31 | 35) {
             let pose = rig
@@ -331,11 +330,9 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
     {
         return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, drone moving {drone_moved}").into());
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
+    runner.finish()?;
     println!(
-        "{:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} allocation-free GPU frames",
-        gpu.adapter().get_info().backend
+        "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} allocation-free GPU frames",
     );
     Ok(())
 }
@@ -352,33 +349,4 @@ fn key(
         .output
         .ok_or("could not send Relay Vault probe input")?;
     Ok(())
-}
-
-fn render(
-    renderer: &mut Renderer,
-    runtime: &RuntimeInstance,
-    index: u64,
-) -> GameResult<RenderFrameOutput> {
-    let world = runtime.world();
-    let views = world.resource::<ExtractedViews>();
-    let mut frame = RenderFrameBuilder::new(runtime.generation().into(), index, views);
-    frame.add_image_targets(views.image_targets());
-    Ok(renderer.render_frame(world, &frame.build()?, &[])?)
-}
-
-fn read(
-    gpu: &GpuContext,
-    output: &RenderFrameOutput,
-    handle: Handle<RenderImage2d>,
-) -> GameResult<Vec<[u8; 4]>> {
-    let (_, image) = output
-        .images
-        .iter()
-        .find(|(packet, _)| packet.image() == handle)
-        .ok_or("Relay Vault did not render the requested image")?;
-    let texture = image
-        .native_texture()
-        .ok_or("Relay Vault image is unavailable")?;
-    let rgba = readback_rgba8(gpu, texture)?;
-    Ok(rgba.as_chunks::<4>().0.to_vec())
 }

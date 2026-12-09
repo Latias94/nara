@@ -3,7 +3,7 @@
 use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ShadingModel3d},
+    asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
     ecs::{IntoScheduleConfigs, With, Without, bevy_ecs::error::Result as SystemResult},
     prelude::*,
     render_core::{
@@ -30,10 +30,7 @@ use nara::{
 
 use crate::{
     custom_pipeline::{ToonCustomPipeline, install_stock_features},
-    exhibits::{
-        REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits,
-        stock_surface as mat_pbr,
-    },
+    exhibits::{REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits},
     extensions::{FoundryConfig, TacticalEdgePostProcess},
     materials::{AnimatedDisplay, FoundryMaterials},
     prewarm::{FoundryPrewarm, PsoCounts},
@@ -277,38 +274,37 @@ pub fn setup_foundry(
     let drone_mesh = geometry::icosphere(0.16, 2)?;
     let translucent_shield = geometry::cylinder(1.58, 0.32, 48)?;
 
-    let floor_mat = mat_pbr(Color::rgb(0.060, 0.082, 0.112), 0.40, 0.57, Vec3::ZERO)?;
-    let wall_mat = mat_pbr(Color::rgb(0.035, 0.046, 0.071), 0.32, 0.71, Vec3::ZERO)?;
-    let pillar_mat = mat_pbr(Color::rgb(0.11, 0.15, 0.205), 0.56, 0.34, Vec3::ZERO)?;
-    let cyan_trim_mat = mat_pbr(
-        Color::rgb(0.15, 0.85, 1.0),
-        0.1,
-        0.2,
-        Vec3::new(0.058, 0.62, 1.02),
-    )?;
-    let amber_trim_mat = mat_pbr(
-        Color::rgb(1.0, 0.65, 0.18),
-        0.1,
-        0.2,
-        Vec3::new(1.16, 0.49, 0.082),
-    )?;
-    let pedestal_mat = mat_pbr(Color::rgb(0.16, 0.20, 0.26), 0.80, 0.22, Vec3::ZERO)?;
-    let bezel_mat = mat_pbr(Color::rgb(0.12, 0.14, 0.18), 0.85, 0.24, Vec3::ZERO)?;
-    let drone_mat = mat_pbr(
-        Color::rgb(0.7, 0.95, 1.0),
-        0.2,
-        0.15,
-        Vec3::new(0.7, 2.5, 3.5),
-    )?;
-    let shield_mat = StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-        base_color: Color::rgba(0.14, 0.72, 1.0, 0.16),
-        metallic: 0.0,
-        roughness: 0.12,
-        emissive: Vec3::new(0.05, 0.35, 0.55),
-        alpha_mode: MaterialAlphaMode::Blend,
-        double_sided: true,
-        ..Default::default()
-    })?));
+    let floor_mat = StandardMaterial::from_color(Color::rgb(0.060, 0.082, 0.112))
+        .metallic(0.40)
+        .roughness(0.57);
+    let wall_mat = StandardMaterial::from_color(Color::rgb(0.035, 0.046, 0.071))
+        .metallic(0.32)
+        .roughness(0.71);
+    let pillar_mat = StandardMaterial::from_color(Color::rgb(0.11, 0.15, 0.205))
+        .metallic(0.56)
+        .roughness(0.34);
+    let cyan_trim_mat = StandardMaterial::from_color(Color::rgb(0.15, 0.85, 1.0))
+        .metallic(0.1)
+        .roughness(0.2)
+        .emissive(Vec3::new(0.058, 0.62, 1.02));
+    let amber_trim_mat = StandardMaterial::from_color(Color::rgb(1.0, 0.65, 0.18))
+        .metallic(0.1)
+        .roughness(0.2)
+        .emissive(Vec3::new(1.16, 0.49, 0.082));
+    let pedestal_mat = StandardMaterial::from_color(Color::rgb(0.16, 0.20, 0.26))
+        .metallic(0.80)
+        .roughness(0.22);
+    let bezel_mat = StandardMaterial::from_color(Color::rgb(0.12, 0.14, 0.18))
+        .metallic(0.85)
+        .roughness(0.24);
+    let drone_mat = StandardMaterial::from_color(Color::rgb(0.7, 0.95, 1.0))
+        .metallic(0.2)
+        .roughness(0.15)
+        .emissive(Vec3::new(0.7, 2.5, 3.5));
+    let shield_mat = StandardMaterial::matte(Color::rgba(0.14, 0.72, 1.0, 0.16), 0.12)
+        .emissive(Vec3::new(0.05, 0.35, 0.55))
+        .alpha_mode(MaterialAlphaMode::Blend)
+        .double_sided(true);
 
     // Showcase material gallery (clearcoat car paint, velvet sheen, chrome, brushed copper).
     let gallery_materials = [
@@ -328,8 +324,10 @@ pub fn setup_foundry(
             sheen_roughness: 0.35,
             ..Default::default()
         })?)),
-        mat_pbr(Color::rgb(0.92, 0.94, 0.98), 1.0, 0.08, Vec3::ZERO)?,
-        mat_pbr(Color::rgb(0.88, 0.52, 0.26), 0.95, 0.24, Vec3::ZERO)?,
+        StandardMaterial::metal(Color::rgb(0.92, 0.94, 0.98), 0.08),
+        StandardMaterial::from_color(Color::rgb(0.88, 0.52, 0.26))
+            .metallic(0.95)
+            .roughness(0.24),
     ];
 
     let cool_env = make_environment_cubemap(false)?;
@@ -489,12 +487,10 @@ pub fn setup_foundry(
         }
     }
     let lane_mesh = geometry::cuboid(Vec3::new(0.045, 0.024, 1.57))?;
-    let lane_mat = mat_pbr(
-        Color::rgb(0.15, 0.42, 0.49),
-        0.35,
-        0.43,
-        Vec3::new(0.05, 0.32, 0.45),
-    )?;
+    let lane_mat = StandardMaterial::from_color(Color::rgb(0.15, 0.42, 0.49))
+        .metallic(0.35)
+        .roughness(0.43)
+        .emissive(Vec3::new(0.05, 0.32, 0.45));
     for x in [-2.33, 2.33] {
         for z in [-3.5, -1.55, 0.40, 2.35, 4.30] {
             world.spawn((
@@ -543,12 +539,10 @@ pub fn setup_foundry(
         world.spawn((
             Name::new("ToonReactorCore"),
             Mesh3d(geometry::sphere(1.13, 48, 32)?),
-            mat_pbr(
-                Color::rgb(0.10, 0.37, 0.56),
-                0.78,
-                0.18,
-                Vec3::new(0.045, 0.19, 0.29),
-            )?,
+            StandardMaterial::from_color(Color::rgb(0.10, 0.37, 0.56))
+                .metallic(0.78)
+                .roughness(0.18)
+                .emissive(Vec3::new(0.045, 0.19, 0.29)),
             Transform3d::from_translation(REACTOR_CENTER),
         ));
     }
@@ -589,16 +583,11 @@ pub fn setup_foundry(
             scale: Vec3::ONE,
         },
     ));
-    let monitor_material =
-        StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-            base_color: if custom_pipeline {
-                Color::rgb(0.022, 0.044, 0.072)
-            } else {
-                Color::WHITE
-            },
-            shading_model: ShadingModel3d::Unlit,
-            ..Default::default()
-        })?));
+    let monitor_material = StandardMaterial::unlit(if custom_pipeline {
+        Color::rgb(0.022, 0.044, 0.072)
+    } else {
+        Color::WHITE
+    });
     let mut display = world.spawn((
         Name::new("SecurityMonitorDisplay"),
         Mesh3d(screen_quad),

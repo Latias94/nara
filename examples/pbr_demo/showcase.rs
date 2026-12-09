@@ -1,14 +1,8 @@
 use std::{error::Error, sync::Arc, time::Duration};
 
-use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor},
-    prelude::*,
-    render_core::ExtractedViews,
-    render_wgpu::{GpuContext, RenderPassRegistry, Renderer, wgpu},
-    render3d::geometry,
-};
+use nara::{prelude::*, render_core::ExtractedViews, render3d::geometry};
 
-use super::{read_image, render_images};
+use super::{offscreen_builder, read_pixels};
 
 pub(super) const WINDOW_SIZE: (u32, u32) = (960, 720);
 const COLUMNS: [(f32, f32); 3] = [(-1.35, 0.06), (0.0, 0.32), (1.35, 0.85)];
@@ -32,12 +26,9 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
             world.spawn((
                 Name::new(format!("Metallic {metallic}, roughness {roughness}")),
                 Mesh3d(Arc::clone(&sphere)),
-                StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-                    base_color: Color::rgb(0.85, 0.49, 0.19),
-                    metallic,
-                    roughness,
-                    ..Default::default()
-                })?)),
+                StandardMaterial::from_color(Color::rgb(0.85, 0.49, 0.19))
+                    .roughness(roughness)
+                    .metallic(metallic),
                 Transform3d::from_translation(center),
             ));
             #[cfg(feature = "debug-draw")]
@@ -89,25 +80,14 @@ pub(super) fn studio_camera(
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
     let extent = Extent2d::new(320, 240).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    let world = app.world_mut()?;
-    world.resource_mut::<RenderImageTargets>().insert(image);
-    setup(world, RenderTarget::Image(image.image()))?;
-    let context = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )?;
-    let mut renderer = Renderer::new(context.clone());
-    *renderer.passes_mut() = world
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-    let mut runtime = RuntimeInstance::start(app)?;
-    runtime.drive(Duration::from_millis(17))?;
-    let output = render_images(&mut renderer, &runtime, 1)?;
-    let pixels = read_image(&context, &output, extent)?;
-    renderer.check_errors()?;
+    let mut builder = offscreen_builder(app, extent, None)?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    setup(builder.app_mut().world_mut()?, target)?;
+    let mut runner = builder.start()?;
+    let output = runner.step(Duration::from_millis(17))?;
+    let pixels = read_pixels(&runner, output, extent)?;
 
-    let views = runtime.world().resource::<ExtractedViews>();
+    let views = runner.runtime().world().resource::<ExtractedViews>();
     let view = views.as_slice().first().ok_or("missing gallery view")?;
     let sample = |column: usize, row: usize, offset: Vec2| -> Result<u16, Box<dyn Error>> {
         let world_point = Vec3::new(COLUMNS[column].0, ROWS[row].0, 0.0) + offset.extend(0.0);
@@ -133,10 +113,10 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let backend = runner.renderer().context().adapter().get_info().backend;
     println!(
-        "{:?}: dielectric {smooth_dielectric}, metal {smooth_metal}, smooth contrast {smooth_contrast}, rough contrast {rough_contrast}",
-        context.adapter().get_info().backend,
+        "{backend:?}: dielectric {smooth_dielectric}, metal {smooth_metal}, smooth contrast {smooth_contrast}, rough contrast {rough_contrast}"
     );
-    runtime.finish()?;
+    runner.finish()?;
     Ok(())
 }

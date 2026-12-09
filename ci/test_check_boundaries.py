@@ -1,7 +1,7 @@
 import re
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from ci import check_boundaries
 
@@ -68,3 +68,60 @@ class FretAuthoringTests(unittest.TestCase):
                 with patch.object(check_boundaries.subprocess, "check_output", return_value=f"{package} v1.0.0\n"):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
                         check_boundaries.check_fret_authoring()
+
+
+class Dev3dFeatureTests(unittest.TestCase):
+    def test_manifest_declares_the_dev_alias_outside_shipping_profiles(self):
+        with Path("Cargo.toml").open("rb") as manifest:
+            features = check_boundaries.tomllib.load(manifest)["features"]
+        self.assertEqual(features["dev-3d"], [
+            "desktop-winit", "world-3d", "physics-3d", "presentation-ui",
+            "shader-wesl", "gpu-timestamps", "debug-hud",
+        ])
+        check_boundaries.check_shipping_profile_features(features)
+
+    def test_rejects_direct_and_transitive_inclusions_in_each_shipping_profile(self):
+        for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
+            for feature in ("dev-3d", "alias"):
+                with self.subTest(profile=profile, feature=feature):
+                    features = {profile: [feature], "alias": ["nested"], "nested": ["dev-3d"], "dev-3d": []}
+                    with self.assertRaisesRegex(SystemExit, rf"Shipping profile {profile} enables dev-3d$"):
+                        check_boundaries.check_shipping_profile_features(features)
+
+    def test_ignores_dependency_features_and_unreachable_aliases(self):
+        check_boundaries.check_shipping_profile_features({
+            "headless": ["dep:dev-3d", "dependency/dev-3d", "dependency?/dev-3d"],
+            "tools": ["dev-3d"],
+            "dev-3d": [],
+        })
+
+
+class Dev3dGraphTests(unittest.TestCase):
+    runtime = {"nara", "nara_world_3d", "nara_physics3d", "nara_ui", "wesl"}
+
+    def test_requests_all_targets_for_bans_and_normal_edges_for_runtime(self):
+        with patch.object(check_boundaries, "packages", return_value=self.runtime) as packages:
+            check_boundaries.check_dev_3d()
+        options = ("-p", "nara", "--no-default-features", "--features", "dev-3d")
+        self.assertEqual(packages.call_args_list, [
+            call(*options, "--target", "all", edges="normal,build"),
+            call(*options, edges="normal"),
+        ])
+
+    def test_rejects_authoring_packages_in_the_dev_graph(self):
+        for package in (
+            "nara_editor", "nara_editor_core", "nara_editor_viewport", "nara_project",
+            "dockspace", "baozi", "nara_import_baozi", "fret-host",
+        ):
+            with self.subTest(package=package):
+                with patch.object(check_boundaries, "packages", return_value=self.runtime | {package}):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
+                        check_boundaries.check_dev_3d()
+
+    def test_requires_each_package_on_normal_edges(self):
+        for package in sorted(self.runtime - {"nara"}):
+            with self.subTest(package=package):
+                graphs = (self.runtime, self.runtime - {package})
+                with patch.object(check_boundaries, "packages", side_effect=graphs):
+                    with self.assertRaisesRegex(SystemExit, rf"is missing runtime packages: {package}$"):
+                        check_boundaries.check_dev_3d()

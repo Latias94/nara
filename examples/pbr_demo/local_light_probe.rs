@@ -1,30 +1,20 @@
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, time::Duration};
 
-use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor},
-    prelude::*,
-    render_wgpu::{GpuContext, RenderPassRegistry, Renderer, wgpu},
-    render3d::geometry,
-};
+use nara::{prelude::*, render3d::geometry};
 
-use super::{read_image, render_images};
+use super::{offscreen_builder, read_pixels};
 
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )?;
-    let mut renderer = Renderer::new(gpu.clone());
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-    let world = app.world_mut()?;
     let extent = Extent2d::new(192, 144).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    world.resource_mut::<RenderImageTargets>().insert(image);
+    let mut builder = offscreen_builder(app, extent, Some(2))?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let world = builder.app_mut().world_mut()?;
     let position = Vec3::new(3.5, 3.2, 5.0);
     let view = Quat::from_rotation_arc(Vec3::NEG_Z, -position.normalize());
     world.spawn((
         Camera3d {
-            target: RenderTarget::Image(image.image()),
+            target,
             ..Default::default()
         },
         Transform3d {
@@ -33,18 +23,11 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             ..Default::default()
         },
     ));
-    let matte = Arc::new(Material3dAsset::new(Material3dDescriptor {
-        base_color: Color::rgb(0.65, 0.65, 0.65),
-        roughness: 1.0,
-        ..Default::default()
-    })?);
-    world.spawn((
-        Mesh3d(geometry::plane(Vec2::splat(10.0))?),
-        StandardMaterial(Arc::clone(&matte)),
-    ));
+    let matte = StandardMaterial::matte(Color::rgb(0.65, 0.65, 0.65), 1.0);
+    world.spawn((Mesh3d(geometry::plane(Vec2::splat(10.0))?), matte.clone()));
     world.spawn((
         Mesh3d(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9))?),
-        StandardMaterial(matte),
+        matte,
         Transform3d::from_translation(Vec3::Y * 0.8),
     ));
     let point = world
@@ -75,10 +58,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         ))
         .id();
 
-    *renderer.passes_mut() = world
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-    let mut runtime = RuntimeInstance::start(app)?;
+    let mut runner = builder.start()?;
     let set_shadows = |runtime: &mut RuntimeInstance, point_enabled, spot_enabled| {
         runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
@@ -87,42 +67,19 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
             })
         })
     };
-    set_shadows(&mut runtime, true, true)?;
-    let mut shadowed = Vec::new();
-    for frame in 1..=10 {
-        runtime.drive(Duration::from_millis(16))?;
-        let output = render_images(&mut renderer, &runtime, frame)?;
-        if frame > 2
-            && (output.report.work.created_buffer_calls != 0
-                || output.report.work.created_texture_calls != 0)
-        {
-            return Err(format!(
-                "warmed local shadows allocated GPU resources: {:?}",
-                output.report.work
-            )
-            .into());
-        }
-        if frame < 10 {
-            gpu.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(output.report.submission),
-                timeout: Some(Duration::from_secs(10)),
-            })?;
-        } else {
-            shadowed = read_image(&gpu, &output, extent)?;
-        }
-    }
+    set_shadows(runner.runtime_mut(), true, true)?;
+    let delta = Duration::from_millis(16);
+    let output = runner.step_frames(10, delta)?;
+    let shadowed = read_pixels(&runner, output, extent)?;
 
+    runner.warm_up_again(2);
     let mut shadow_count = [0; 2];
     for (light, (point_enabled, spot_enabled, channel)) in
         [(false, true, 0), (true, false, 2)].into_iter().enumerate()
     {
-        set_shadows(&mut runtime, point_enabled, spot_enabled)?;
-        runtime.drive(Duration::from_millis(16))?;
-        let single = read_image(
-            &gpu,
-            &render_images(&mut renderer, &runtime, 11 + light as u64)?,
-            extent,
-        )?;
+        set_shadows(runner.runtime_mut(), point_enabled, spot_enabled)?;
+        let output = runner.step(delta)?;
+        let single = read_pixels(&runner, output, extent)?;
         shadow_count[light] = single
             .iter()
             .zip(&shadowed)
@@ -135,13 +92,11 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
+    let backend = runner.renderer().context().adapter().get_info().backend;
+    runner.finish()?;
     println!(
-        "{:?}: {} point-shadow pixels and {} spot-shadow pixels, eight steady allocation-free frames",
-        gpu.adapter().get_info().backend,
-        shadow_count[0],
-        shadow_count[1],
+        "{backend:?}: {} point-shadow pixels and {} spot-shadow pixels, eight steady allocation-free frames",
+        shadow_count[0], shadow_count[1],
     );
     Ok(())
 }

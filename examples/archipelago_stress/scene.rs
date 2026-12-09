@@ -6,7 +6,7 @@ use std::{
 };
 
 use nara::{
-    asset::model::{Material3dAssetError, MeshAsset, MeshAssetError, MeshAttributes},
+    asset::model::{MeshAsset, MeshAssetError, MeshAttributes},
     ecs::{DetectChangesMut, IntoScheduleConfigs},
     prelude::*,
     render_core::graph::PassId,
@@ -741,10 +741,8 @@ impl Primitives {
     }
 }
 
-fn matte(rgb: [f32; 3], roughness: f32) -> Result<StandardMaterial, Material3dAssetError> {
-    StandardMaterial::default()
-        .with_base_color(Color::rgb(rgb[0], rgb[1], rgb[2]))?
-        .with_roughness(roughness)
+fn matte([r, g, b]: [f32; 3], roughness: f32) -> StandardMaterial {
+    StandardMaterial::matte(Color::rgb(r, g, b), roughness)
 }
 
 fn part(
@@ -811,9 +809,9 @@ struct Lamp {
     range: f32,
 }
 
-fn lantern(world: &mut World, parent: Entity, mesh: &Arc<MeshAsset>, lamp: Lamp) -> DemoResult {
-    let unlit = matte([0.68, 0.38, 0.11], 0.28)?;
-    let lit = unlit.clone().with_emissive(Vec3::new(6.2, 2.2, 0.48))?;
+fn lantern(world: &mut World, parent: Entity, mesh: &Arc<MeshAsset>, lamp: Lamp) {
+    let unlit = matte([0.68, 0.38, 0.11], 0.28);
+    let lit = unlit.clone().emissive(Vec3::new(6.2, 2.2, 0.48));
     let core = part(world, parent, mesh, &unlit, lamp.position, lamp.size);
     world.entity_mut(core).insert((
         PointLight {
@@ -830,7 +828,6 @@ fn lantern(world: &mut World, parent: Entity, mesh: &Arc<MeshAsset>, lamp: Lamp)
             active: false,
         },
     ));
-    Ok(())
 }
 
 fn light_and_weather(
@@ -886,10 +883,10 @@ fn spawn_lighthouse(
             Transform3d::from_xyz(LIGHTHOUSE.x, peak - 0.24, LIGHTHOUSE.y),
         ))
         .id();
-    let ivory = matte([0.91, 0.86, 0.71], 0.67)?;
-    let coral_red = matte([0.61, 0.047, 0.029], 0.62)?;
-    let iron = matte([0.053, 0.083, 0.093], 0.47)?.with_metallic(0.38)?;
-    let stone = matte([0.22, 0.205, 0.18], 0.92)?;
+    let ivory = matte([0.91, 0.86, 0.71], 0.67);
+    let coral_red = matte([0.61, 0.047, 0.029], 0.62);
+    let iron = matte([0.053, 0.083, 0.093], 0.47).metallic(0.38);
+    let stone = matte([0.22, 0.205, 0.18], 0.92);
     part(
         world,
         tower,
@@ -935,7 +932,7 @@ fn spawn_lighthouse(
             power: 340.0,
             range: 31.0,
         },
-    )?;
+    );
     part(
         world,
         tower,
@@ -1030,12 +1027,12 @@ fn spawn_coastal_details(
         ))
         .id();
     let timbers = [
-        matte([0.26, 0.122, 0.053], 0.87)?,
-        matte([0.31, 0.177, 0.086], 0.82)?,
-        matte([0.36, 0.202, 0.105], 0.86)?,
+        matte([0.26, 0.122, 0.053], 0.87),
+        matte([0.31, 0.177, 0.086], 0.82),
+        matte([0.36, 0.202, 0.105], 0.86),
     ];
-    let piling = matte([0.155, 0.082, 0.047], 0.95)?;
-    let braiding = matte([0.38, 0.33, 0.19], 1.0)?;
+    let piling = matte([0.155, 0.082, 0.047], 0.95);
+    let braiding = matte([0.38, 0.33, 0.19], 1.0);
     let mut rng = DeterministicRng::from_seed(8533);
     for i in 0..44 {
         let z = (i as f32 - 22.0) * 0.34;
@@ -1098,7 +1095,7 @@ fn spawn_coastal_details(
                 power: 11.0,
                 range: 6.0,
             },
-        )?;
+        );
         part(
             world,
             dock,
@@ -1116,9 +1113,9 @@ fn spawn_coastal_details(
         ))
         .id();
     let basalt = [
-        matte([0.085, 0.075, 0.070], 0.92)?,
-        matte([0.13, 0.119, 0.103], 0.93)?,
-        matte([0.16, 0.156, 0.118], 0.91)?,
+        matte([0.085, 0.075, 0.070], 0.92),
+        matte([0.13, 0.119, 0.103], 0.93),
+        matte([0.16, 0.156, 0.118], 0.91),
     ];
     for (center, spread, count) in [
         (Vec2::new(-51.0, 22.0), Vec2::new(18.0, 18.0), 31),
@@ -1179,10 +1176,10 @@ fn spawn_explorer(world: &mut World, field: &Heightfield3dAsset, props: &Primiti
             },
         ))
         .id();
-    let yellow = matte([0.90, 0.52, 0.07], 0.89)?;
-    let skin = matte([0.41, 0.22, 0.12], 0.84)?;
-    let trousers = matte([0.035, 0.076, 0.088], 0.93)?;
-    let canvas = matte([0.51, 0.321, 0.108], 0.96)?;
+    let yellow = matte([0.90, 0.52, 0.07], 0.89);
+    let skin = matte([0.41, 0.22, 0.12], 0.84);
+    let trousers = matte([0.035, 0.076, 0.088], 0.93);
+    let canvas = matte([0.51, 0.321, 0.108], 0.96);
     part(
         world,
         explorer,
@@ -1327,13 +1324,13 @@ fn spawn_boats(
         spawn_boat(world, water, Route::Lagoon),
         spawn_boat(world, water, Route::Moored),
     );
-    let painted = matte([0.11, 0.28, 0.30], 0.59)?;
-    let cedar = matte([0.30, 0.115, 0.043], 0.76)?;
-    let cream = matte([0.85, 0.77, 0.56], 0.62)?;
-    let trim = matte([0.55, 0.065, 0.039], 0.65)?;
+    let painted = matte([0.11, 0.28, 0.30], 0.59);
+    let cedar = matte([0.30, 0.115, 0.043], 0.76);
+    let cream = matte([0.85, 0.77, 0.56], 0.62);
+    let trim = matte([0.55, 0.065, 0.039], 0.65);
     let planking = [
-        matte([0.36, 0.207, 0.097], 0.84)?,
-        matte([0.46, 0.267, 0.122], 0.86)?,
+        matte([0.36, 0.207, 0.097], 0.84),
+        matte([0.46, 0.267, 0.122], 0.86),
     ];
     // Two painted strakes and two pale gunwales wrap a lower hull of varnished cedar.
     for (from, to, finish) in [
@@ -1429,7 +1426,7 @@ fn spawn_boats(
         Vec3::new(0.0, 0.99, -1.42),
         Vec3::new(1.58, 0.10, 1.74),
     );
-    let window = matte([0.022, 0.068, 0.091], 0.23)?.with_metallic(0.27)?;
+    let window = matte([0.022, 0.068, 0.091], 0.23).metallic(0.27);
     for x in [-0.746, 0.746] {
         for z in [-1.91, -1.42, -0.93] {
             part(
@@ -1460,7 +1457,7 @@ fn spawn_boats(
             power: 16.0,
             range: 8.0,
         },
-    )?;
+    );
     part(
         world,
         sailboat,
@@ -1496,7 +1493,7 @@ fn spawn_boats(
         Name::new("Skiff mooring line"),
         MooringLine(skiff),
         Mesh3d(Arc::clone(&props.post)),
-        matte([0.58, 0.45, 0.26], 0.95)?,
+        matte([0.58, 0.45, 0.26], 0.95),
         Transform3d::IDENTITY,
     ));
     Ok((sailboat, skiff))
@@ -1739,9 +1736,9 @@ fn spawn_sails(
         Vec3::new(0.21, 1.57, -4.02),
         0.125,
     );
-    let canvas = matte([0.88, 0.79, 0.62], 0.86)?.with_double_sided(true)?;
-    let seam = matte([0.69, 0.61, 0.47], 0.90)?.with_double_sided(true)?;
-    let red = trim.clone().with_double_sided(true)?;
+    let canvas = matte([0.88, 0.79, 0.62], 0.86).double_sided(true);
+    let seam = matte([0.69, 0.61, 0.47], 0.90).double_sided(true);
+    let red = trim.clone().double_sided(true);
     let mainsail = |u: f32, t: f32| {
         let foot = 0.085 + 4.0 * (1.0 - t).powf(0.90);
         Vec3::new(
@@ -1780,7 +1777,7 @@ fn spawn_sails(
         )
     })?;
     part(world, hull, &pennant, &red, Vec3::ZERO, Vec3::ONE);
-    let rope = matte([0.26, 0.193, 0.12], 0.94)?;
+    let rope = matte([0.26, 0.193, 0.12], 0.94);
     let crown = mast + Vec3::Y * 8.24;
     for end in [
         Vec3::new(0.0, 1.04, 3.72),

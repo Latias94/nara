@@ -8,16 +8,14 @@ use std::{
 };
 
 use nara::{
-    asset::model::{
-        Material3dAsset, Material3dDescriptor, MeshAsset, SkeletonAsset, SkeletonJoint, VertexSkin,
-    },
+    asset::model::{MeshAsset, SkeletonAsset, SkeletonJoint, VertexSkin},
     core::Affine3A,
     prelude::*,
-    render_core::{ExtractedViews, RenderFrameBuilder, ViewDimension, graph::PassId},
+    render_core::{ExtractedViews, ViewDimension, graph::PassId},
     render_wgpu::{
-        Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderPass, RenderPassContext,
-        RenderPassRegistry, Renderer, WgpuRenderError, desktop::DesktopPresentation, poll_gpu,
-        readback_rgba8, wgpu,
+        Bloom2d, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, PostProcess2d,
+        RenderFrameOutput, RenderPass, RenderPassContext, WgpuRenderError,
+        desktop::DesktopPresentation, wgpu,
     },
     render3d::geometry,
 };
@@ -42,10 +40,12 @@ mod skin_probe;
 #[path = "pbr_demo/stress.rs"]
 mod stress;
 
+const DEPTH_PROBE_PASS: PassId = PassId("demo.depth-probe");
+
 struct DemoMesh {
     name: String,
     mesh: Arc<MeshAsset>,
-    material: Arc<Material3dAsset>,
+    material: StandardMaterial,
     skeleton: Arc<SkeletonAsset>,
     #[cfg(feature = "scene-cooked")]
     animation: Option<[Handle<nara::scene::animation::PropertyAnimationClip>; 2]>,
@@ -184,7 +184,7 @@ fn setup_scene(
     let cube = world.spawn((
         Name::new(model.name.clone()),
         Mesh3d(Arc::clone(&model.mesh)),
-        StandardMaterial(Arc::clone(&model.material)),
+        model.material.clone(),
         Material3d::from_wgsl("fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
         Transform3d::default(),
     )).id();
@@ -194,14 +194,7 @@ fn setup_scene(
         .insert(MeshSkin3d::new(Arc::clone(&model.skeleton), vec![joint])?);
     world.spawn((
         Mesh3d(geometry::plane(Vec2::splat(8.0))?),
-        StandardMaterial(
-            Material3dAsset::new(Material3dDescriptor {
-                base_color: Color::rgb(0.36, 0.37, 0.34),
-                roughness: 0.7,
-                ..Default::default()
-            })?
-            .into(),
-        ),
+        StandardMaterial::matte(Color::rgb(0.36, 0.37, 0.34), 0.7),
         Transform3d::from_translation(-0.65 * Vec3::Y),
     ));
     world.spawn((
@@ -266,145 +259,112 @@ fn procedural_cube() -> Result<DemoMesh, Box<dyn Error>> {
         name: "Cube".into(),
         mesh: Arc::new(mesh),
         skeleton: Arc::new(skeleton),
-        material: Arc::new(Material3dAsset::new(Material3dDescriptor {
-            base_color: Color::rgb(1.0, 0.22, 0.06),
-            roughness: 0.28,
-            metallic: 0.35,
-            emissive: Vec3::new(1.55, 0.18, 0.01),
-            ..Default::default()
-        })?),
+        material: StandardMaterial::from_color(Color::rgb(1.0, 0.22, 0.06))
+            .roughness(0.28)
+            .metallic(0.35)
+            .emissive(Vec3::new(1.55, 0.18, 0.01)),
         #[cfg(feature = "scene-cooked")]
         animation: None,
     })
 }
 
-fn verify(mut app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let context = GpuContext::request(instance, None)?;
-    let adapter = context.adapter().get_info();
-    let mut renderer = Renderer::new(context.clone());
+fn verify(app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(256, 144).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
-    let world = app.world_mut()?;
-    world.resource_mut::<RenderImageTargets>().insert(image);
-    let joint = setup_scene(world, RenderTarget::Image(image.image()), model)?;
-    *renderer.passes_mut() = world
-        .remove_non_send::<RenderPassRegistry>()
-        .ok_or("missing render pass registry")?;
-    renderer.passes_mut().register_view_overlay(
-        ViewDimension::ThreeD,
-        PassId("demo.depth-probe"),
-        DepthProbe,
-    )?;
-    let mut runtime = RuntimeInstance::start(app)?;
-    for index in 1..=10 {
-        runtime.drive(Duration::from_millis(17))?;
-        let output = render_images(&mut renderer, &runtime, index)?;
-        if index > 2
-            && (output.report.work.created_texture_calls != 0
-                || output.report.work.created_buffer_calls != 0)
-        {
-            return Err(format!(
-                "steady PBR frame {index} allocated resources: {:?}",
-                output.report.work
-            )
-            .into());
-        }
-        if index == 10 {
-            let pixels = read_image(&context, &output, extent)?;
-            let pixel = |x: u32, y: u32| pixels[(y * extent.width + x) as usize];
-            let (center, sky) = (pixel(extent.width / 2, extent.height / 2), pixel(2, 2));
-            if !(center[0] > 150
-                && center[0] > center[1]
-                && center[1] > center[2]
-                && center[3] == 255
-                && sky[2] > sky[1]
-                && sky[1] > sky[0]
-                && sky[3] == 255)
-            {
-                return Err(
-                    format!("unexpected PBR pixels: center {center:?}, sky {sky:?}").into(),
-                );
-            }
-            #[cfg(feature = "render-2d")]
-            {
-                let sprite = pixel(217, 25);
-                let [red, green, blue, alpha] = sprite.map(u16::from);
-                if !(green > 150 && green > red + 40 && green > blue + 40 && alpha == 255) {
-                    return Err(
-                        format!("unexpected 2D sprite over the 3D image: {sprite:?}").into(),
-                    );
-                }
-            }
-            drop(output);
-            runtime.with_driver_scope(|scope| {
-                scope.with_world_mut(|world| {
-                    for mut light in world.query::<&mut DirectionalLight>().iter_mut(world) {
-                        light.shadows_enabled = false;
-                    }
-                })
-            })?;
-            runtime.drive(Duration::from_millis(17))?;
-            let unshadowed = read_image(
-                &context,
-                &render_images(&mut renderer, &runtime, index + 1)?,
-                extent,
-            )?;
-            let shadow_texels = pixels
-                .iter()
-                .zip(&unshadowed)
-                .filter(|(shadow, lit)| {
-                    u16::from(lit[0]) >= u16::from(shadow[0]) + 5
-                        && u16::from(lit[1]) >= u16::from(shadow[1]) + 5
-                })
-                .count();
-            if shadow_texels < 8 {
-                return Err(format!(
-                    "expected a visible cascade shadow, found {shadow_texels} shadowed pixels"
-                )
-                .into());
-            }
-            let moved = move_joint(&mut runtime, joint, model)?;
-            let skinned = read_image(
-                &context,
-                &render_images(&mut renderer, &runtime, index + 2)?,
-                extent,
-            )?;
-            let new_position = runtime
-                .world()
-                .resource::<ExtractedViews>()
-                .as_slice()
-                .iter()
-                .find_map(|view| view.world_to_viewport_3d(moved))
-                .ok_or("missing 3D projection for the skinned model")?;
-            let moved_pixel = *skinned
-                .get((new_position.y as u32 * extent.width + new_position.x as u32) as usize)
-                .ok_or("the skinned model moved outside the probe image")?;
-            let original_pixel =
-                skinned[((extent.height / 2) * extent.width + extent.width / 2) as usize];
-            if moved_pixel[0] < 150
-                || moved_pixel[0] <= moved_pixel[1]
-                || u16::from(original_pixel[0]) + 30 >= u16::from(center[0])
-            {
-                return Err(format!("joint translation left incorrect pixels: moved {moved_pixel:?}, original {original_pixel:?}").into());
-            }
-            println!(
-                "{:?} {}: PBR center {center:?}, sky {sky:?}, skinned {moved_pixel:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
-                adapter.backend, adapter.name
-            );
-        } else {
-            poll_gpu(
-                &context,
-                Some(output.report.submission),
-                Duration::from_secs(10),
-            )?;
+    let mut builder = offscreen_builder(app, extent, Some(2))?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let joint = setup_scene(builder.app_mut().world_mut()?, target, model)?;
+    let mut runner = start_with_depth_probe(builder, DEPTH_PROBE_PASS)?;
+
+    let delta = Duration::from_millis(17);
+    let output = runner.step_frames(10, delta)?;
+    let pixels = read_pixels(&runner, output, extent)?;
+    let pixel = |x: u32, y: u32| pixels[(y * extent.width + x) as usize];
+    let (center, sky) = (pixel(extent.width / 2, extent.height / 2), pixel(2, 2));
+    if !(center[0] > 150
+        && center[0] > center[1]
+        && center[1] > center[2]
+        && center[3] == 255
+        && sky[2] > sky[1]
+        && sky[1] > sky[0]
+        && sky[3] == 255)
+    {
+        return Err(format!("unexpected PBR pixels: center {center:?}, sky {sky:?}").into());
+    }
+    #[cfg(feature = "render-2d")]
+    {
+        let sprite = pixel(217, 25);
+        let [red, green, blue, alpha] = sprite.map(u16::from);
+        if !(green > 150 && green > red + 40 && green > blue + 40 && alpha == 255) {
+            return Err(format!("unexpected 2D sprite over the 3D image: {sprite:?}").into());
         }
     }
-    renderer.check_errors()?;
-    runtime.finish()?;
-    skin_probe::verify(&mut renderer)?;
-    Ok(())
+
+    runner.warm_up_again(2);
+    runner.runtime_mut().with_driver_scope(|scope| {
+        scope.with_world_mut(|world| {
+            for mut light in world.query::<&mut DirectionalLight>().iter_mut(world) {
+                light.shadows_enabled = false;
+            }
+        })
+    })?;
+    let output = runner.step(delta)?;
+    let unshadowed = read_pixels(&runner, output, extent)?;
+    let shadow_texels = pixels
+        .iter()
+        .zip(&unshadowed)
+        .filter(|(shadow, lit)| {
+            u16::from(lit[0]) >= u16::from(shadow[0]) + 5
+                && u16::from(lit[1]) >= u16::from(shadow[1]) + 5
+        })
+        .count();
+    if shadow_texels < 8 {
+        return Err(format!(
+            "expected a visible cascade shadow, found {shadow_texels} shadowed pixels"
+        )
+        .into());
+    }
+
+    let moved = move_joint(runner.runtime_mut(), joint, model)?;
+    let output = runner.render_current()?;
+    let skinned = read_pixels(&runner, output, extent)?;
+    let new_position = runner
+        .runtime()
+        .world()
+        .resource::<ExtractedViews>()
+        .as_slice()
+        .iter()
+        .find_map(|view| view.world_to_viewport_3d(moved))
+        .ok_or("missing 3D projection for the skinned model")?;
+    let moved_pixel = *skinned
+        .get((new_position.y as u32 * extent.width + new_position.x as u32) as usize)
+        .ok_or("the skinned model moved outside the probe image")?;
+    let original_pixel = skinned[((extent.height / 2) * extent.width + extent.width / 2) as usize];
+    if moved_pixel[0] < 150
+        || moved_pixel[0] <= moved_pixel[1]
+        || u16::from(original_pixel[0]) + 30 >= u16::from(center[0])
+    {
+        return Err(format!("joint translation left incorrect pixels: moved {moved_pixel:?}, original {original_pixel:?}").into());
+    }
+    let gpu = runner.renderer().context().clone();
+    let adapter = gpu.adapter().get_info();
+    println!(
+        "{:?} {}: PBR center {center:?}, sky {sky:?}, skinned {moved_pixel:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
+        adapter.backend, adapter.name
+    );
+    runner.finish()?;
+    skin_probe::verify(gpu)
+}
+
+fn start_with_depth_probe(
+    builder: OffscreenRunnerBuilder,
+    pass: PassId,
+) -> Result<OffscreenRunner, Box<dyn Error>> {
+    builder.start_with(|renderer, _| {
+        renderer
+            .passes_mut()
+            .register_view_overlay(ViewDimension::ThreeD, pass, DepthProbe)?;
+        Ok(())
+    })
 }
 
 struct DepthProbe;
@@ -452,30 +412,32 @@ fn move_joint(
     Ok(moved)
 }
 
-fn render_images(
-    renderer: &mut Renderer,
-    runtime: &RuntimeInstance,
-    index: u64,
-) -> Result<RenderFrameOutput, Box<dyn Error>> {
-    let world = runtime.world();
-    let views = world.resource::<ExtractedViews>();
-    let mut frame = RenderFrameBuilder::new(runtime.generation().into(), index, views);
-    frame.add_image_targets(views.image_targets());
-    Ok(renderer.render_frame(world, &frame.build()?, &[])?)
+fn offscreen_builder(
+    app: App,
+    extent: Extent2d,
+    steady_after: Option<u64>,
+) -> Result<OffscreenRunnerBuilder, Box<dyn Error>> {
+    let mut config = OffscreenRunnerConfig::default();
+    if let Some(warmup_frames) = steady_after {
+        config.warmup_frames = warmup_frames;
+        config.assert_zero_steady_allocations = true;
+        config.gpu_timeout = Duration::from_secs(10);
+    }
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    Ok(OffscreenRunner::builder(gpu, app, extent, config)?)
 }
 
-fn read_image(
-    context: &GpuContext,
-    output: &RenderFrameOutput,
+fn read_pixels(
+    runner: &OffscreenRunner,
+    output: RenderFrameOutput,
     extent: Extent2d,
 ) -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
-    let [(packet, image)] = output.images.as_slice() else {
+    let [(packet, _)] = output.images.as_slice() else {
         return Err("expected one rendered image".into());
     };
-    let texture = image.native_texture().ok_or("image lease has no texture")?;
     if packet.extent() != extent {
         return Err("unexpected rendered image extent".into());
     }
-    let rgba = readback_rgba8(context, texture)?;
+    let rgba = runner.readback_primary(&output)?;
     Ok(rgba.as_chunks::<4>().0.to_vec())
 }
