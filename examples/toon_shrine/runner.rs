@@ -105,6 +105,7 @@ fn run_offscreen_session(
         assert_zero_steady_allocations: true,
         gpu_timeout: Duration::from_secs(10),
         diagnostics: true,
+        ..Default::default()
     };
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
     let image = builder.primary_image();
@@ -126,6 +127,7 @@ fn run_offscreen_session(
     } else {
         Vec::new()
     };
+    drop(output);
     let idle_mb = runner.renderer().estimated_idle_texture_bytes() as f64 / (1024.0 * 1024.0);
     let cache = runner.renderer().texture_cache_stats();
     let summary = runner.timing_summary();

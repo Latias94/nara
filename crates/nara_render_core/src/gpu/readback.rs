@@ -117,6 +117,31 @@ pub fn write_rgba8_png(
     fs::write(path, encode_rgba8_png(width, height, rgba)?).map_err(ReadbackError::Io)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn unpremultiply_srgb_rgba8(pixels: &mut [u8]) {
+    let linear = std::array::from_fn::<_, 256, _>(|channel| {
+        nara_core::Color::from_srgb_u8(channel as u8, 0, 0, 255).r
+    });
+    for [red, green, blue, alpha] in pixels.as_chunks_mut::<4>().0 {
+        let opacity = f32::from(*alpha) / 255.0;
+        for channel in [red, green, blue] {
+            match *alpha {
+                0 => *channel = 0,
+                255 => (),
+                _ => {
+                    let value = (linear[usize::from(*channel)] / opacity).clamp(0.0, 1.0);
+                    let encoded = if value <= 0.0031308 {
+                        value * 12.92
+                    } else {
+                        1.055 * value.powf(1.0 / 2.4) - 0.055
+                    };
+                    *channel = (encoded * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+}
+
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -147,7 +172,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(super) use native::readback_rgba8_timeout;
+pub(super) use native::readback_image_rgba8_timeout;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{TextureReadback, poll_gpu, readback_rgba8};
 
@@ -158,7 +183,7 @@ mod native {
         time::{Duration, Instant},
     };
 
-    use super::super::{GpuContext, GpuEpoch, WgpuRenderError};
+    use super::super::{GpuContext, GpuEpoch, WgpuImageOutput, WgpuRenderError};
 
     const GPU_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -309,20 +334,35 @@ mod native {
         gpu: &GpuContext,
         texture: &wgpu::Texture,
     ) -> Result<Vec<u8>, WgpuRenderError> {
-        readback_rgba8_timeout(gpu, texture, GPU_TIMEOUT)
+        readback_rgba8_timeout(gpu, texture, GPU_TIMEOUT, Vec::new())
     }
 
-    pub(in crate::gpu) fn readback_rgba8_timeout(
+    pub(in crate::gpu) fn readback_image_rgba8_timeout(
+        gpu: &GpuContext,
+        image: &WgpuImageOutput,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, WgpuRenderError> {
+        readback_rgba8_timeout(
+            gpu,
+            image.texture_for_submission(gpu)?,
+            timeout,
+            vec![Box::new(image.clone())],
+        )
+    }
+
+    fn readback_rgba8_timeout(
         gpu: &GpuContext,
         texture: &wgpu::Texture,
         timeout: Duration,
+        retained: Vec<Box<dyn Send + Sync>>,
     ) -> Result<Vec<u8>, WgpuRenderError> {
         let order = ChannelOrder::from_format(texture.format())?;
         let mut encoder = gpu.device().create_command_encoder(&Default::default());
         let readback = TextureReadback::record(gpu, &mut encoder, texture)?;
         let submission = {
             let owner = gpu.owner()?;
-            gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?.1
+            // The submission retains pooled source images even if read_after times out.
+            gpu.submit_owned(&owner, [encoder.finish()], retained)?.1
         };
         let mut pixels = readback.read_after(gpu, Some(submission), timeout)?;
         order.into_rgba(&mut pixels);
@@ -382,79 +422,5 @@ mod native {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn png_round_trips_multiple_deflate_blocks_and_idat_chunks() {
-        let (width, height) = (1025, 260);
-        let rgba: Vec<u8> = (0..width * height * 4)
-            .map(|index| (index % 251) as u8)
-            .collect();
-        let png = encode_rgba8_png(width, height, &rgba).unwrap();
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        let mut chunks = &png[8..];
-        let mut zlib = Vec::new();
-        let mut kinds = Vec::new();
-        while !chunks.is_empty() {
-            let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-            let (chunk, rest) = chunks[4..].split_at(len + 8);
-            let kind: &[u8; 4] = chunk[..4].try_into().unwrap();
-            kinds.push(kind);
-            assert_eq!(
-                crc32(&chunk[..len + 4]),
-                u32::from_be_bytes(chunk[len + 4..].try_into().unwrap())
-            );
-            match kind {
-                b"IHDR" => assert_eq!(&chunk[4..17], &[0, 0, 4, 1, 0, 0, 1, 4, 8, 6, 0, 0, 0]),
-                b"IDAT" => zlib.extend_from_slice(&chunk[4..len + 4]),
-                b"IEND" => assert_eq!(len, 0),
-                _ => panic!("unexpected PNG chunk {kind:?}"),
-            }
-            chunks = rest;
-        }
-        assert_eq!(kinds, [b"IHDR", b"IDAT", b"IDAT", b"IEND"]);
-        assert_eq!(&zlib[..2], &[0x78, 0x01]);
-        let mut stored = &zlib[2..];
-        let mut decoded = Vec::new();
-        loop {
-            let final_block = stored[0];
-            assert!(final_block <= 1);
-            let len = u16::from_le_bytes(stored[1..3].try_into().unwrap());
-            assert_eq!(!len, u16::from_le_bytes(stored[3..5].try_into().unwrap()));
-            let (block, rest) = stored[5..].split_at(usize::from(len));
-            decoded.extend_from_slice(block);
-            stored = rest;
-            if final_block == 1 {
-                break;
-            }
-        }
-        assert_eq!(stored, adler32(&decoded).to_be_bytes());
-        assert_eq!(decoded.len(), rgba.len() + height as usize);
-        for (filtered, pixels) in decoded.chunks_exact(4101).zip(rgba.chunks_exact(4100)) {
-            assert_eq!(filtered[0], 0);
-            assert_eq!(&filtered[1..], pixels);
-        }
-    }
-
-    #[test]
-    fn png_checksums_match_reference_values() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
-    }
-
-    #[test]
-    fn png_rejects_invalid_dimensions_and_mismatched_lengths() {
-        for (width, height) in [(0, 1), (1, 0), (u32::MAX, 1), (1, u32::MAX)] {
-            assert!(matches!(
-                encode_rgba8_png(width, height, &[]),
-                Err(ReadbackError::InvalidPngDimensions { .. })
-            ));
-        }
-        for actual in [7, 9] {
-            assert!(
-                matches!(encode_rgba8_png(2, 1, &vec![0; actual]), Err(ReadbackError::InvalidRgbaLength { expected: 8, actual: count }) if count == actual)
-            );
-        }
-    }
-}
+#[path = "../../tests/unit/gpu/readback.rs"]
+mod tests;

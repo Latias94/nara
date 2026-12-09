@@ -22,7 +22,7 @@ pub struct RenderFrameDiagnostics {
 #[derive(Debug, Default, Resource)]
 pub struct RenderDiagnostics {
     enabled: bool,
-    frame: Option<RenderFrameDiagnostics>,
+    frames: Vec<RenderFrameDiagnostics>,
     gpu: Option<GpuPassTimings>,
 }
 
@@ -39,7 +39,12 @@ impl RenderDiagnostics {
     }
 
     pub const fn latest_frame(&self) -> Option<&RenderFrameDiagnostics> {
-        self.frame.as_ref()
+        self.frames.as_slice().last()
+    }
+
+    /// Returns the diagnostics for this target in the most recently published frame.
+    pub fn frame_for_target(&self, target: RenderTarget) -> Option<&RenderFrameDiagnostics> {
+        self.frames.iter().find(|frame| frame.target == target)
     }
 
     /// Returns asynchronous GPU timings with the frame identity that produced them.
@@ -57,10 +62,22 @@ impl RenderDiagnostics {
         if self.enabled
             && let Some(passes) = report.active_passes(packet.target())
         {
-            self.frame = Some(RenderFrameDiagnostics {
-                source: packet.source_generation(),
-                frame_index: packet.frame_index(),
-                target: packet.target().logical_id(),
+            let source = packet.source_generation();
+            let frame_index = packet.frame_index();
+            let target = packet.target().logical_id();
+            if self
+                .latest_frame()
+                .is_some_and(|frame| frame.source != source || frame.frame_index != frame_index)
+            {
+                self.frames.clear();
+            } else if let Some(index) = self.frames.iter().position(|frame| frame.target == target)
+            {
+                self.frames.remove(index);
+            }
+            self.frames.push(RenderFrameDiagnostics {
+                source,
+                frame_index,
+                target,
                 passes: Arc::clone(passes),
                 draw_calls: report.draw_calls(packet.target()),
                 world_instances: report.world_instances(packet.target()),
@@ -72,7 +89,7 @@ impl RenderDiagnostics {
 
     /// Publishes timing readbacks after the host polls the renderer.
     pub fn collect_timings(&mut self, renderer: &Renderer) {
-        self.gpu = self.frame.as_ref().and_then(|frame| {
+        self.gpu = self.latest_frame().and_then(|frame| {
             renderer
                 .latest_gpu_pass_timings()
                 .filter(|timings| {
@@ -85,7 +102,7 @@ impl RenderDiagnostics {
 
     /// Withdraws observations when the associated surface becomes invalid.
     pub fn clear(&mut self) {
-        self.frame = None;
+        self.frames.clear();
         self.gpu = None;
     }
 }

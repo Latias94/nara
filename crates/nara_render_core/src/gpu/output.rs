@@ -2,7 +2,10 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::{Extent2d, RenderPresentationStamp};
 
-use super::{GpuSubmission, RenderTargetView, WgpuRenderError, texture_cache::TextureLease};
+use super::{
+    GpuContext, GpuSubmission, GpuWorkStatus, RenderTargetView, WgpuRenderError,
+    texture_cache::TextureLease,
+};
 
 /// A pooled offscreen image in sRGB with premultiplied alpha.
 ///
@@ -42,6 +45,23 @@ impl WgpuImageOutput {
 
     pub fn producer(&self) -> Option<&GpuSubmission> {
         Some(&self.1.get()?.ticket)
+    }
+
+    pub(super) fn texture_for_submission(
+        &self,
+        gpu: &GpuContext,
+    ) -> Result<&wgpu::Texture, WgpuRenderError> {
+        let producer = self.producer().ok_or(WgpuRenderError::StaleSubmission)?;
+        if producer.ticket().epoch != gpu.epoch()
+            || matches!(
+                producer.status(),
+                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled
+            )
+        {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        self.native_texture()
+            .ok_or(WgpuRenderError::StaleSubmission)
     }
 
     /// Identifies the exact rendering held by a live lease for presented input queries.
@@ -88,7 +108,7 @@ impl WgpuImageOutput {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use crate::gpu::{GpuContext, PooledTextureDescriptor, TextureCache, WgpuNativeWorkStats};
+    use crate::gpu::{PooledTextureDescriptor, TextureCache, WgpuNativeWorkStats};
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]

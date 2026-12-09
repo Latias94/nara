@@ -4,8 +4,7 @@ use std::sync::{
 };
 
 use super::{
-    GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, WgpuImageOutput,
-    WgpuRenderError,
+    GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, WgpuImageOutput, WgpuRenderError,
     work::{GpuBoundary, GpuEvent},
 };
 
@@ -372,16 +371,7 @@ impl GpuContext {
         let owner = self.owner()?;
         self.collect(&owner)?;
         for image in images {
-            let producer = image.producer().ok_or(WgpuRenderError::StaleSubmission)?;
-            if producer.ticket().epoch != self.epoch()
-                || matches!(
-                    producer.status(),
-                    GpuWorkStatus::Failed | GpuWorkStatus::Cancelled
-                )
-                || image.native_texture().is_none()
-            {
-                return Err(WgpuRenderError::StaleSubmission);
-            }
+            image.texture_for_submission(self)?;
         }
         let retained = images
             .iter()
@@ -609,6 +599,7 @@ pub fn validate_custom_pipeline<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::gpu::GpuWorkStatus;
 
     fn context() -> GpuContext {
         GpuContext::request(

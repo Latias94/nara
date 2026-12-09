@@ -345,14 +345,12 @@ fn verify(app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     {
         return Err(format!("joint translation left incorrect pixels: moved {moved_pixel:?}, original {original_pixel:?}").into());
     }
-    let gpu = runner.renderer().context().clone();
-    let adapter = gpu.adapter().get_info();
+    let adapter = runner.renderer().context().adapter().get_info();
     println!(
         "{:?} {}: PBR center {center:?}, sky {sky:?}, skinned {moved_pixel:?}, {shadow_texels} shadowed pixels, 8 steady allocation-free frames",
         adapter.backend, adapter.name
     );
-    runner.finish()?;
-    skin_probe::verify(gpu)
+    skin_probe::verify(runner.into_renderer()?)
 }
 
 fn start_with_depth_probe(
@@ -417,14 +415,22 @@ fn offscreen_builder(
     extent: Extent2d,
     steady_after: Option<u64>,
 ) -> Result<OffscreenRunnerBuilder, Box<dyn Error>> {
-    let mut config = OffscreenRunnerConfig::default();
-    if let Some(warmup_frames) = steady_after {
-        config.warmup_frames = warmup_frames;
-        config.assert_zero_steady_allocations = true;
-        config.gpu_timeout = Duration::from_secs(10);
-    }
     let gpu = OffscreenRunner::request_gpu(None, None)?;
-    Ok(OffscreenRunner::builder(gpu, app, extent, config)?)
+    Ok(OffscreenRunner::builder(
+        gpu,
+        app,
+        extent,
+        offscreen_config(steady_after),
+    )?)
+}
+
+fn offscreen_config(steady_after: Option<u64>) -> OffscreenRunnerConfig {
+    OffscreenRunnerConfig {
+        warmup_frames: steady_after.unwrap_or_default(),
+        assert_zero_steady_allocations: steady_after.is_some(),
+        gpu_timeout: Duration::from_secs(10),
+        ..Default::default()
+    }
 }
 
 fn read_pixels(

@@ -116,7 +116,7 @@ pub enum PrimitiveMeshError {
     InvalidDimension(&'static str),
     #[error("primitive {0} requires at least {1} segments")]
     TooFewSegments(&'static str, u32),
-    #[error("primitive tessellation exceeds {MAX_PRIMITIVE_VERTICES} vertices")]
+    #[error("primitive tessellation exceeds the {MAX_PRIMITIVE_VERTICES}-vertex or work limit")]
     TessellationLimit,
     #[error("primitive triangle {0} collapses at the requested dimensions")]
     CollapsedTriangle(usize),
@@ -263,7 +263,20 @@ impl MeshBuilder {
     }
 
     fn finish(self) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
-        for (index, triangle) in self.indices.chunks_exact(3).enumerate() {
+        self.finish_with_validated_triangles(0)
+    }
+
+    // Extrusion already validates cap triangles with an exact-sign planar predicate.
+    fn finish_with_validated_triangles(
+        self,
+        validated_prefix: usize,
+    ) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+        for (index, triangle) in self
+            .indices
+            .chunks_exact(3)
+            .enumerate()
+            .skip(validated_prefix)
+        {
             let a = self.positions[triangle[0] as usize].as_dvec3();
             let b = self.positions[triangle[1] as usize].as_dvec3();
             let c = self.positions[triangle[2] as usize].as_dvec3();

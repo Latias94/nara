@@ -128,6 +128,7 @@ fn offscreen_session(
         assert_zero_steady_allocations: true,
         gpu_timeout: GPU_TIMEOUT,
         diagnostics: !capture,
+        ..Default::default()
     };
     let mut builder = OffscreenRunner::builder(gpu.clone(), app, extent, config)?;
     let image = builder.primary_image();

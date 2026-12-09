@@ -94,6 +94,7 @@ fn run_offscreen_session(
         assert_zero_steady_allocations: true,
         gpu_timeout: Duration::from_secs(10),
         diagnostics: true,
+        ..Default::default()
     };
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
     let main_packet = builder.primary_image();
@@ -149,6 +150,7 @@ fn run_offscreen_session(
             });
         }
     }
+    drop(output);
 
     if !custom_pipeline {
         let world = runner.runtime().world();

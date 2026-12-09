@@ -19,7 +19,8 @@ const HISTORY_IDLE_FRAMES: u64 = 4;
 
 fn frame_texture_cache(backend: wgpu::Backend) -> TextureCache {
     // WebGPU completion is asynchronous. Leave room for a second full frame while the
-    // first still owns its leases. Renderer preflight bounds each submission separately.
+    // first still owns its leases, and cache both sets when the GPU becomes idle.
+    // Renderer preflight bounds each submission separately.
     if backend == wgpu::Backend::BrowserWebGpu {
         TextureCache::with_max_active(2 * TextureCache::MAX_ACTIVE)
     } else {
@@ -827,40 +828,6 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
-    fn webgpu_frame_texture_pool_holds_two_frames_until_leases_return() {
-        let gpu = GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap();
-        let cache = frame_texture_cache(wgpu::Backend::BrowserWebGpu);
-        let descriptor = PooledTextureDescriptor::target(
-            Extent2d::new(4, 4).unwrap(),
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let mut work = WgpuNativeWorkStats::default();
-        let mut acquire_frame = || {
-            cache.check_available(TextureCache::MAX_ACTIVE).unwrap();
-            (0..TextureCache::MAX_ACTIVE)
-                .map(|_| cache.acquire(&gpu, descriptor, &mut work).unwrap())
-                .collect::<Vec<_>>()
-        };
-
-        let first = acquire_frame();
-        let second = acquire_frame();
-        assert!(matches!(
-            cache.check_available(1),
-            Err(WgpuRenderError::TargetsBusy)
-        ));
-        assert_ne!(first[0].target().view, second[0].target().view);
-        drop(first);
-        let third = acquire_frame();
-        assert_eq!(cache.stats().created, (2 * TextureCache::MAX_ACTIVE) as u64);
-        drop((second, third));
-    }
-
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
     fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_temporal_state() {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
@@ -939,3 +906,7 @@ mod tests {
         assert!(resources.in_flight_history.is_empty());
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/frame_texture_pool.rs"]
+mod frame_texture_pool_tests;

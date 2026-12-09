@@ -336,21 +336,19 @@ fn lathe_poles_close_the_surface_with_one_triangle_per_sector() {
         } else {
             Vec3::Y
         };
-        assert!(
-            normals[..width]
-                .iter()
-                .all(|&normal| normal == start_normal)
-        );
-        assert!(
-            normals[3 * width..]
-                .iter()
-                .all(|&normal| normal == -start_normal)
-        );
-        for (row, ring) in mesh.positions().chunks_exact(width).enumerate() {
-            assert_ring_wrap(&mesh, row * width, row * width + sectors);
-            if row == 0 || row == 3 {
-                assert!(ring.iter().all(|point| *point == Vec3::Y * profile[row].y));
+        let uvs = mesh.attributes().tex_coords_0.as_ref().unwrap();
+        for (start, row, expected_normal) in [
+            (0, 0, start_normal),
+            (sectors + 2 * width, 3, -start_normal),
+        ] {
+            for col in 0..sectors {
+                assert_eq!(normals[start + col], expected_normal);
+                assert_eq!(mesh.positions()[start + col], Vec3::Y * profile[row].y);
+                assert_eq!(uvs[start + col].x, (col as f32 + 0.5) / sectors as f32);
             }
+        }
+        for start in [sectors, sectors + width] {
+            assert_ring_wrap(&mesh, start, start + sectors);
         }
         assert_mesh_frames(&mesh);
         assert_welded_mesh_closed(&mesh);
@@ -378,6 +376,29 @@ fn lathe_handles_axis_only_spans_and_profile_coordinates_at_large_scale() {
     assert_eq!(wide.bounds().max().y, f32::MAX);
     assert_eq!(wide.attributes().tex_coords_0.as_ref().unwrap()[9].y, 1.0);
     assert_mesh_frames(&wide);
+}
+
+#[test]
+fn lathe_three_sector_pole_fans_have_positive_tangent_frames_in_both_orders() {
+    for profile in [[Vec2::ZERO, Vec2::X], [Vec2::X, Vec2::ZERO]] {
+        let mesh = lathe(&profile, 3).unwrap();
+        assert_eq!(mesh.indices().len(), 9);
+        assert_mesh_frames(&mesh);
+    }
+}
+
+#[test]
+fn lathe_reserves_uv_space_for_a_short_final_ring() {
+    let profile = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1_000_000.0),
+        Vec2::new(1.01, 1_000_000.0),
+    ];
+    let mesh = lathe(&profile, 8).unwrap();
+    let uvs = mesh.attributes().tex_coords_0.as_ref().unwrap();
+    assert!(uvs[0].y < uvs[9].y && uvs[9].y < uvs[18].y);
+    assert_eq!(uvs[18].y, 1.0);
+    assert_mesh_frames(&mesh);
 }
 
 #[test]
@@ -510,6 +531,91 @@ fn extrusion_preserves_collinear_boundary_vertices_and_accepts_closing_point() {
 }
 
 #[test]
+fn extrusion_triangulates_a_forty_thousand_vertex_rectangle_quickly() {
+    use std::time::{Duration, Instant};
+
+    let mut outline: Vec<_> = (0..39_998).map(|x| Vec2::new(x as f32, 0.0)).collect();
+    outline.extend([Vec2::new(39_997.0, 1.0), Vec2::Y]);
+    let start = Instant::now();
+    let mesh = extrude(&outline, 1.0).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "extrusion took {elapsed:?}"
+    );
+    assert_eq!(mesh.positions().len(), 6 * outline.len());
+    assert_eq!(mesh.indices().len(), 12 * (outline.len() - 1));
+}
+
+#[test]
+fn extrusion_keeps_subdivisions_on_every_convex_side_and_avoids_collinear_chords() {
+    let mut square = Vec::new();
+    for (corner, direction) in [
+        (Vec2::ZERO, Vec2::X),
+        (Vec2::X, Vec2::Y),
+        (Vec2::ONE, Vec2::NEG_X),
+        (Vec2::Y, Vec2::NEG_Y),
+    ] {
+        square.extend((0..32).map(|step| corner + (step as f32 / 32.0) * direction));
+    }
+    let triangle = [Vec2::Y, Vec2::ZERO, Vec2::X, Vec2::X * 2.0, Vec2::X * 3.0];
+    for outline in [&square[..], &triangle] {
+        let mesh = extrude(outline, 1.0).unwrap();
+        assert_eq!(mesh.indices().len(), 12 * (outline.len() - 1));
+        assert_mesh_frames(&mesh);
+        assert_welded_mesh_closed(&mesh);
+    }
+}
+
+#[test]
+fn extrusion_bounds_ear_checks_for_a_deeply_concave_comb() {
+    let width = 4_000;
+    let mut outline = vec![Vec2::ZERO, Vec2::new(width as f32, 0.0)];
+    outline.extend(
+        (0..=width)
+            .rev()
+            .map(|x| Vec2::new(x as f32, 2.0 + (x % 2) as f32)),
+    );
+    assert!(matches!(
+        extrude(&outline, 1.0),
+        Err(PrimitiveMeshError::TessellationLimit)
+    ));
+}
+
+#[test]
+fn extrusion_reserves_uv_space_for_a_short_final_side() {
+    let outline = [
+        Vec2::ZERO,
+        Vec2::new(1_000_000.0, 0.0),
+        Vec2::new(1_000_000.0, 1.0),
+        Vec2::Y,
+        Vec2::new(0.0, 0.01),
+    ];
+    let mesh = extrude(&outline, 1.0).unwrap();
+    let uvs = mesh.attributes().tex_coords_0.as_ref().unwrap();
+    for side in uvs[2 * outline.len()..].chunks_exact(4) {
+        assert!(side[0].x < side[1].x);
+    }
+    assert_eq!(uvs.last().unwrap().x, 1.0);
+    assert_mesh_frames(&mesh);
+}
+
+#[test]
+fn extrusion_resolves_near_collinear_turns_across_large_coordinate_differences() {
+    let high = (1_u64 << 60) as f32;
+    let outline = [Vec2::splat(high), Vec2::ZERO, Vec2::Y];
+    let mesh = extrude(&outline, 1.0).unwrap();
+    assert_eq!(mesh.indices().len(), 24);
+    assert_welded_mesh_closed(&mesh);
+
+    let [a, b, c] =
+        [0, 1, 2].map(|i| mesh.positions()[mesh.indices().iter().nth(i).unwrap() as usize]);
+    let [a, b, c] = [a, b, c].map(|point| point.as_dvec3());
+    let area = (b - a).cross(c - a).z;
+    assert_eq!(area, f64::from(high));
+}
+
+#[test]
 fn extrusion_keeps_valid_frames_when_f32_area_would_underflow_or_overflow() {
     for scale in [1e-30, 1e30] {
         let outline = [
@@ -553,6 +659,12 @@ fn extrusion_rejects_self_intersections_contacts_and_retraced_edges() {
             Err(PrimitiveMeshError::SelfIntersectingPolygon)
         ));
     }
+    // Each local turn of this pentagram is positive even though the outline crosses itself.
+    let star = [0, 2, 4, 1, 3].map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 5.0));
+    assert!(matches!(
+        extrude(&star, 1.0),
+        Err(PrimitiveMeshError::SelfIntersectingPolygon)
+    ));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 import re
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 from ci import check_boundaries
 
@@ -81,7 +81,7 @@ class Dev3dFeatureTests(unittest.TestCase):
         check_boundaries.check_shipping_profile_features(features)
 
     def test_rejects_direct_and_transitive_inclusions_in_each_shipping_profile(self):
-        for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
+        for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
             for feature in ("dev-3d", "alias"):
                 with self.subTest(profile=profile, feature=feature):
                     features = {profile: [feature], "alias": ["nested"], "nested": ["dev-3d"], "dev-3d": []}
@@ -97,16 +97,31 @@ class Dev3dFeatureTests(unittest.TestCase):
 
 
 class Dev3dGraphTests(unittest.TestCase):
-    runtime = {"nara", "nara_world_3d", "nara_physics3d", "nara_ui", "wesl"}
+    runtime = {
+        "nara": "dev-3d",
+        "nara_world_3d": "",
+        "nara_physics3d": "",
+        "nara_ui": "debug-hud,wgpu",
+        "nara_render_core": "debug-draw,gpu-timestamps,wgpu",
+        "nara_window": "winit",
+        "wesl": "",
+    }
+
+    @staticmethod
+    def tree(runtime):
+        return "\n".join(f"{name} v0.1.0|{features} (*)" for name, features in runtime.items())
 
     def test_requests_all_targets_for_bans_and_normal_edges_for_runtime(self):
-        with patch.object(check_boundaries, "packages", return_value=self.runtime) as packages:
+        with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()) as packages, \
+                patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(self.runtime)) as tree:
             check_boundaries.check_dev_3d()
         options = ("-p", "nara", "--no-default-features", "--features", "dev-3d")
-        self.assertEqual(packages.call_args_list, [
-            call(*options, "--target", "all", edges="normal,build"),
-            call(*options, edges="normal"),
-        ])
+        packages.assert_called_once_with(*options, "--target", "all", edges="normal,build")
+        tree.assert_called_once_with(
+            ["cargo", "tree", "--locked", "--color=never", "--edges", "normal",
+             "--prefix", "none", "--format", "{p}|{f}", *options],
+            text=True,
+        )
 
     def test_rejects_authoring_packages_in_the_dev_graph(self):
         for package in (
@@ -114,14 +129,32 @@ class Dev3dGraphTests(unittest.TestCase):
             "dockspace", "baozi", "nara_import_baozi", "fret-host",
         ):
             with self.subTest(package=package):
-                with patch.object(check_boundaries, "packages", return_value=self.runtime | {package}):
+                with patch.object(check_boundaries, "packages", return_value=self.runtime.keys() | {package}):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
                         check_boundaries.check_dev_3d()
 
     def test_requires_each_package_on_normal_edges(self):
-        for package in sorted(self.runtime - {"nara"}):
+        for package in self.runtime.keys() - {"nara"}:
             with self.subTest(package=package):
-                graphs = (self.runtime, self.runtime - {package})
-                with patch.object(check_boundaries, "packages", side_effect=graphs):
+                runtime = dict(self.runtime)
+                del runtime[package]
+                with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()), \
+                        patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(runtime)):
                     with self.assertRaisesRegex(SystemExit, rf"is missing runtime packages: {package}$"):
+                        check_boundaries.check_dev_3d()
+
+    def test_requires_each_dev_feature_on_its_dependency(self):
+        for package, feature in (
+            ("nara_ui", "debug-hud"),
+            ("nara_render_core", "gpu-timestamps"),
+            ("nara_render_core", "debug-draw"),
+            ("nara_window", "winit"),
+        ):
+            with self.subTest(package=package, feature=feature):
+                runtime = dict(self.runtime)
+                runtime[package] = ",".join(name for name in runtime[package].split(",") if name != feature)
+                runtime["nara"] += f",{feature}"
+                with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()), \
+                        patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(runtime)):
+                    with self.assertRaisesRegex(SystemExit, rf"is missing runtime features: {package}/{feature}$"):
                         check_boundaries.check_dev_3d()

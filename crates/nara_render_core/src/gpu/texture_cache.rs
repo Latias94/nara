@@ -265,6 +265,7 @@ struct TexturePool {
     epoch: Option<GpuEpoch>,
     textures: VecDeque<CachedTexture>,
     idle_budget_bytes: u64,
+    max_idle_textures: usize,
     max_active: usize,
     active: usize,
     created: u64,
@@ -277,6 +278,7 @@ impl Default for TexturePool {
             epoch: None,
             textures: VecDeque::new(),
             idle_budget_bytes: 0,
+            max_idle_textures: MAX_IDLE_TEXTURES,
             max_active: MAX_ACTIVE_TEXTURES,
             active: 0,
             created: 0,
@@ -331,6 +333,7 @@ impl TextureCache {
     fn with_limits(budget_bytes: u64, max_active: usize) -> Self {
         Self(Arc::new(Mutex::new(TexturePool {
             idle_budget_bytes: budget_bytes,
+            max_idle_textures: max_active.max(MAX_IDLE_TEXTURES),
             max_active,
             ..TexturePool::default()
         })))
@@ -545,7 +548,7 @@ impl Drop for TextureLease {
                     .idle_budget_bytes
                     .checked_sub(texture.as_ref().unwrap().estimated_bytes)
             {
-                if idle.textures.len() == MAX_IDLE_TEXTURES {
+                if idle.textures.len() == idle.max_idle_textures {
                     retired.extend(idle.textures.pop_front());
                 }
                 idle.trim_idle(remaining, &mut retired);

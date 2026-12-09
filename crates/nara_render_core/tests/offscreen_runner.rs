@@ -2,17 +2,28 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use nara_app::{App, FixedTime};
+use nara_app::{
+    App, AppExit, AppExitRequests, FixedTime, RuntimeControl, RuntimeControlRequestResult,
+};
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, RenderTargetDependency,
     gpu::{
-        GpuDeviceRequirements, GpuWorkStatus, OffscreenDurationSummary, OffscreenRunner,
-        OffscreenRunnerConfig, OffscreenRunnerError, RenderPass, RenderPassContext,
-        RenderPassRegistry, WgpuRenderError, begin_color_pass, wgpu,
+        GpuContext, GpuDeviceRequirements, GpuWorkStatus, OffscreenDurationSummary,
+        OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor,
+        RenderPass, RenderPassContext, RenderPassRegistry, TextureCache, WgpuImageOutput,
+        WgpuRenderError, begin_color_pass, wgpu,
     },
     graph::PassId,
 };
+
+fn vulkan_gpu() -> GpuContext {
+    OffscreenRunner::request_gpu(
+        Some(wgpu::Backends::VULKAN),
+        Some(GpuDeviceRequirements::default()),
+    )
+    .unwrap()
+}
 
 #[test]
 fn timing_summary_uses_median_and_nearest_rank() {
@@ -61,11 +72,12 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
         }
     }
 
-    let gpu = OffscreenRunner::request_gpu(
-        Some(wgpu::Backends::VULKAN),
-        Some(GpuDeviceRequirements::default()),
-    )
-    .unwrap();
+    let gpu = vulkan_gpu();
+    #[cfg(feature = "render-diagnostics")]
+    let supports_timestamps = gpu
+        .adapter()
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY);
     let mut app = App::new();
     app.add_plugins(RenderPlugin::default()).unwrap();
     let extent = Extent2d::new(17, 9).unwrap();
@@ -120,7 +132,7 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     runner.step_frames(2, step).unwrap();
     assert!(runner.timing_summary().cpu.is_none());
     let tick = runner.runtime().world().resource::<FixedTime>().tick();
-    let output = runner.render_current().unwrap();
+    let mut output = runner.render_current().unwrap();
     assert_eq!(
         runner.runtime().world().resource::<FixedTime>().tick(),
         tick
@@ -156,31 +168,65 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     assert!(
         matches!(runner.readback_target(&output, missing), Err(OffscreenRunnerError::MissingImage(id)) if id == missing)
     );
-    drop(output);
-    assert_eq!(runner.timing_summary().cpu.unwrap().samples, 1);
+    let summary = runner.timing_summary();
+    assert_eq!(summary.cpu.unwrap().samples, 1);
     #[cfg(feature = "render-diagnostics")]
     {
         use nara_render_core::gpu::RenderDiagnostics;
         let diagnostics = runner.runtime().world().resource::<RenderDiagnostics>();
-        assert_eq!(diagnostics.latest_frame().unwrap().frame_index, 3);
-        if let Some(stats) = runner.timing_summary().gpu {
-            assert_eq!(stats.samples, 1);
-            let targets: Vec<_> = runner
-                .timing_summary()
+        assert_eq!(
+            diagnostics.latest_frame().unwrap().target,
+            RenderTarget::Image(primary.image())
+        );
+        let expected = [other, primary]
+            .into_iter()
+            .flat_map(|packet| {
+                let target = RenderFrameTarget::Image(packet);
+                let frame = diagnostics.frame_for_target(target.logical_id()).unwrap();
+                assert_eq!(frame.frame_index, 3);
+                assert!(frame.passes.contains(&PROBE));
+                assert_eq!(&*frame.passes, output.report.pass_ids(target));
+                frame.passes.iter().map(move |&id| (frame.target, id))
+            })
+            .collect::<Vec<_>>();
+        if supports_timestamps {
+            assert_eq!(
+                summary
+                    .gpu
+                    .expect("Vulkan adapter supports timestamps")
+                    .samples,
+                1
+            );
+            let timings = diagnostics.latest_pass_timings().unwrap();
+            assert_eq!(timings.frame.frame_index, 3);
+            let recorded: Vec<_> = timings
                 .passes
                 .iter()
-                .filter(|pass| pass.id == PROBE)
-                .map(|pass| pass.target)
+                .map(|pass| (pass.target, pass.id))
                 .collect();
-            assert_eq!(
-                targets,
-                [
-                    RenderTarget::Image(other.image()),
-                    RenderTarget::Image(primary.image())
-                ]
-            );
+            assert_eq!(recorded, expected);
+            let recorded: Vec<_> = summary
+                .passes
+                .iter()
+                .map(|pass| (pass.target, pass.id))
+                .collect();
+            assert_eq!(recorded, expected);
         }
     }
+    let synthetic_cache = TextureCache::default();
+    let lease = synthetic_cache
+        .acquire(
+            runner.renderer().context(),
+            PooledTextureDescriptor::target(extent, WgpuImageOutput::FORMAT),
+            &mut Default::default(),
+        )
+        .unwrap();
+    output.images[1].1 = WgpuImageOutput::new(lease).unwrap();
+    assert!(matches!(
+        runner.readback_primary(&output),
+        Err(OffscreenRunnerError::Gpu(WgpuRenderError::StaleSubmission))
+    ));
+    drop(output);
 
     // A new texture extent must trigger the steady allocation assertion.
     let resized = RenderImagePacket::new(primary.image(), Extent2d::new(22, 12).unwrap()).unwrap();
@@ -199,5 +245,121 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     let output = runner.step(step).unwrap();
     assert_eq!(runner.readback_primary(&output).unwrap().len(), 22 * 12 * 4);
     assert_eq!(runner.timing_summary().cpu.unwrap().samples, 2);
+    drop(output);
+
+    runner.set_collect_timings(false);
+    runner.step(step).unwrap();
+    assert_eq!(runner.timing_summary().cpu.unwrap().samples, 2);
+    runner.clear_timings();
+    assert_eq!(runner.timing_summary(), Default::default());
+    runner.set_collect_timings(true);
+    runner.step(step).unwrap();
+    assert_eq!(runner.timing_summary().cpu.unwrap().samples, 1);
+
+    runner
+        .runtime_mut()
+        .apply_command(move |world: &mut nara_ecs::World| {
+            world
+                .resource_mut::<RenderImageTargets>()
+                .remove(primary.image());
+        })
+        .unwrap();
+    assert!(
+        matches!(runner.step(step), Err(OffscreenRunnerError::MissingImage(image)) if image == primary.image())
+    );
+    assert_eq!(runner.timing_summary().cpu.unwrap().samples, 1);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_step_rejects_exit_and_stop_without_submitting_stale_extraction() {
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let config = OffscreenRunnerConfig::default().with_collect_timings(false);
+    let mut runner =
+        OffscreenRunner::builder(vulkan_gpu(), app, Extent2d::new(8, 8).unwrap(), config)
+            .unwrap()
+            .start()
+            .unwrap();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    runner.step(step).unwrap();
+    assert_eq!(runner.timing_summary(), Default::default());
+    runner
+        .runtime_mut()
+        .apply_command(|world: &mut nara_ecs::World| {
+            world.resource_mut::<AppExitRequests>().request_exit();
+        })
+        .unwrap();
+    assert!(matches!(
+        runner.step(step),
+        Err(OffscreenRunnerError::RuntimeStopped(Some(
+            AppExit::Requested
+        )))
+    ));
+    assert_eq!(runner.frame_index(), 1);
+    runner.render_current().unwrap();
+    assert_eq!(runner.frame_index(), 2);
+
+    assert!(matches!(
+        runner.runtime_mut().request_control(RuntimeControl::Stop),
+        RuntimeControlRequestResult::Accepted(_)
+    ));
+    assert!(matches!(
+        runner.step_frames(2, step),
+        Err(OffscreenRunnerError::RuntimeStopped(None))
+    ));
+    assert_eq!(runner.frame_index(), 2);
+    runner.finish().unwrap();
+}
+
+#[cfg(feature = "render-diagnostics")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_last_frame_fails_when_diagnostics_publication_faults() {
+    use std::sync::Arc;
+
+    use nara_app::{PluginId, RuntimeFault, RuntimeFaultKind, RuntimeScopeError};
+    use nara_render_core::gpu::RenderDiagnostics;
+
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let fault = RuntimeFault::engine(
+        RuntimeFaultKind::RequiredService,
+        "test.offscreen.diagnostics",
+    );
+    let expected = fault.clone();
+    app.register_runtime_validator(
+        PluginId::new("test.offscreen.diagnostics"),
+        Arc::new(move |world, _| {
+            if world
+                .resource::<RenderDiagnostics>()
+                .latest_frame()
+                .is_some_and(|frame| frame.frame_index == 2)
+            {
+                return Err(fault.clone());
+            }
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let config = OffscreenRunnerConfig {
+        diagnostics: true,
+        ..Default::default()
+    };
+    let mut runner =
+        OffscreenRunner::builder(vulkan_gpu(), app, Extent2d::new(8, 8).unwrap(), config)
+            .unwrap()
+            .start()
+            .unwrap();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    runner.step(step).unwrap();
+    let before = runner.timing_summary();
+    assert_eq!(before.cpu.unwrap().samples, 1);
+    assert!(
+        matches!(runner.step(step), Err(OffscreenRunnerError::Diagnostics(RuntimeScopeError::Faulted { fault })) if fault == expected)
+    );
+    assert_eq!(runner.frame_index(), 2);
+    assert_eq!(runner.timing_summary(), before);
     runner.finish().unwrap();
 }

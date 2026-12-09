@@ -11,23 +11,25 @@ use nara::{
     core::{Affine3A, Vec4},
     prelude::*,
     render_core::ViewportRect,
-    render_wgpu::{GpuContext, OffscreenRunner, OffscreenRunnerConfig, post_process::HdrSettings},
+    render_wgpu::{OffscreenRunner, RenderPassRegistry, Renderer, post_process::HdrSettings},
 };
 
-use super::{DEPTH_PROBE_PASS, read_pixels, start_with_depth_probe};
+use super::{offscreen_config, read_pixels};
 
 const VIEW_SIDE: u32 = 64;
 const CENTERS: [f32; 2] = [-0.5, 0.5];
 const HANDEDNESS: [f32; 2] = [1.0, -1.0];
 const NORMAL_TEXEL: [u8; 4] = [191, 191, 218, 255];
 
-pub(super) fn verify(gpu: GpuContext) -> Result<(), Box<dyn Error>> {
+pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(2 * VIEW_SIDE, VIEW_SIDE).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-    let mut builder = OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
-    let target = RenderTarget::Image(builder.primary_image().image());
-    let world = builder.app_mut().world_mut()?;
+    let target = RenderTarget::Image(image.image());
+    let world = app.world_mut()?;
+    // The renderer already owns the stock passes and the depth probe used by this world.
+    world.remove_non_send::<RenderPassRegistry>();
     world.insert_resource(HdrSettings::default());
     for (index, z, rotation) in [
         (0, 2.0, Quat::IDENTITY),
@@ -149,7 +151,8 @@ pub(super) fn verify(gpu: GpuContext) -> Result<(), Box<dyn Error>> {
         .entity_mut(sample)
         .insert(MeshSkin3d::new(skeleton, joints.to_vec())?);
 
-    let mut runner = start_with_depth_probe(builder, DEPTH_PROBE_PASS)?;
+    let mut runner =
+        OffscreenRunner::start_with_renderer(renderer, app, Some(image), offscreen_config(None))?;
     let delta = Duration::from_millis(17);
     for (material, double_sided) in materials.iter().zip([false, true]) {
         runner.runtime_mut().with_driver_scope(|scope| {

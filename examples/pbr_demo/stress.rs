@@ -1,6 +1,10 @@
 use std::{error::Error, sync::Arc, time::Duration};
 
-use nara::{prelude::*, render3d::geometry};
+use nara::{
+    prelude::*,
+    render_core::{RenderFrameTarget, graph::PassId},
+    render3d::geometry,
+};
 
 use super::{offscreen_builder, procedural_cube, setup_scene};
 
@@ -11,7 +15,8 @@ const WARMUP: u64 = 8;
 pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(1920, 1080).unwrap();
     let mut builder = offscreen_builder(app, extent, Some(WARMUP))?;
-    let target = RenderTarget::Image(builder.primary_image().image());
+    let image = builder.primary_image();
+    let target = RenderTarget::Image(image.image());
     let world = builder.app_mut().world_mut()?;
     setup_scene(world, target, &procedural_cube()?)?;
     let mesh = geometry::sphere(0.055, 12, 8)?;
@@ -33,16 +38,32 @@ pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
         }
     }
     let mut runner = builder.start()?;
-    runner.step_frames(WARMUP + SAMPLE_COUNT, Duration::from_millis(17))?;
+    let delta = Duration::from_millis(17);
+    runner.step_frames(WARMUP, delta)?;
+    let target = RenderFrameTarget::Image(image);
+    let (meshes, sprites) = (GRID_SIZE * GRID_SIZE + 2, GRID_SIZE * GRID_SIZE + 1);
+    for _ in 0..SAMPLE_COUNT {
+        let output = runner.step(delta)?;
+        let report = &output.report;
+        let passes = report.pass_ids(target);
+        let instances = report.world_instances(target);
+        // Either dimension alone has fewer instances than the minimum mixed workload.
+        if !passes.contains(&PassId("3d.opaque_sky"))
+            || !passes.contains(&PassId("nara.2d.sprites"))
+            || instances <= meshes.max(sprites) as usize
+        {
+            return Err(format!(
+                "expected mixed 2D and 3D work, got {instances} instances across {passes:?}"
+            )
+            .into());
+        }
+    }
     let summary = runner.timing_summary();
     let info = runner.renderer().context().adapter().get_info();
     runner.finish()?;
     println!(
         "{:?} {}, 1920×1080, {} meshes and {} sprites",
-        info.backend,
-        info.name,
-        GRID_SIZE * GRID_SIZE + 2,
-        GRID_SIZE * GRID_SIZE + 1
+        info.backend, info.name, meshes, sprites
     );
     println!("{summary}\nZero steady resource creations");
     Ok(())

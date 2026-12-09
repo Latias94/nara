@@ -7,7 +7,7 @@ use std::{
 };
 
 use nara_app::{
-    App, AppRunError, PluginError, RuntimeDriveError, RuntimeInstance, RuntimeRetirement,
+    App, AppExit, AppRunError, PluginError, RuntimeDriveError, RuntimeInstance, RuntimeRetirement,
 };
 use nara_asset::{AssetError, Handle};
 use nara_ecs::World;
@@ -16,12 +16,14 @@ use nara_ecs::World;
 use super::RenderDiagnostics;
 use super::{
     GpuContext, GpuDeviceRequirements, ReadbackError, RenderFrameOutput, Renderer, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError, poll_gpu, readback::readback_rgba8_timeout,
+    WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
+    readback::{readback_image_rgba8_timeout, unpremultiply_srgb_rgba8},
     write_rgba8_png,
 };
 use crate::{
     Extent2d, ExtractedViews, RenderFrame, RenderFrameBuilder, RenderFramePacketError,
-    RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderImageTargets,
+    RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
+    RenderImageTargets,
 };
 #[cfg(feature = "gpu-timestamps")]
 use crate::{RenderTarget, graph::PassId};
@@ -73,9 +75,13 @@ pub struct OffscreenRunnerConfig {
     pub warmup_frames: u64,
     /// Fail when a steady submission creates any GPU buffers or textures tracked by the renderer.
     pub assert_zero_steady_allocations: bool,
-    /// Maximum wait for a frame submission or image readback.
+    /// Maximum wait for a frame submission.
     pub gpu_timeout: Duration,
-    /// Enable graph-pass timestamps and publish diagnostics for the primary image.
+    /// Maximum wait for the image copy and map during readback.
+    pub readback_timeout: Duration,
+    /// Retain samples for the steady-state timing summary.
+    pub collect_timings: bool,
+    /// Enable graph-pass timestamps and publish diagnostics for rendered images.
     #[cfg(feature = "render-diagnostics")]
     pub diagnostics: bool,
 }
@@ -86,9 +92,19 @@ impl Default for OffscreenRunnerConfig {
             warmup_frames: 0,
             assert_zero_steady_allocations: false,
             gpu_timeout: Duration::from_secs(30),
+            readback_timeout: Duration::from_secs(30),
+            collect_timings: true,
             #[cfg(feature = "render-diagnostics")]
             diagnostics: false,
         }
+    }
+}
+
+impl OffscreenRunnerConfig {
+    /// Sets whether the runner retains steady-state timing samples.
+    pub const fn with_collect_timings(mut self, collect: bool) -> Self {
+        self.collect_timings = collect;
+        self
     }
 }
 
@@ -107,6 +123,8 @@ pub enum OffscreenRunnerError {
     Startup(#[from] AppRunError),
     #[error(transparent)]
     Drive(#[from] RuntimeDriveError),
+    #[error("offscreen runtime stopped or exited ({0:?})")]
+    RuntimeStopped(Option<AppExit>),
     #[cfg(feature = "render-diagnostics")]
     #[error(transparent)]
     Diagnostics(#[from] nara_app::RuntimeScopeError),
@@ -154,7 +172,7 @@ impl OffscreenRunnerBuilder {
         configure: impl FnOnce(&mut Renderer, &mut App) -> Result<(), E>,
     ) -> Result<OffscreenRunner, E> {
         OffscreenRunner::start(
-            self.gpu,
+            Renderer::new(self.gpu),
             self.app,
             Some(self.primary.image()),
             self.config,
@@ -195,13 +213,23 @@ impl OffscreenRunner {
     /// Starts an app with its existing image targets and an optional primary image to register.
     pub fn new(
         gpu: GpuContext,
+        app: App,
+        primary_image: Option<RenderImagePacket>,
+        config: OffscreenRunnerConfig,
+    ) -> Result<Self, OffscreenRunnerError> {
+        Self::start_with_renderer(Renderer::new(gpu), app, primary_image, config)
+    }
+
+    /// Starts a new runtime on an existing renderer, adopting any nonconflicting app passes.
+    pub fn start_with_renderer(
+        renderer: Renderer,
         mut app: App,
         primary_image: Option<RenderImagePacket>,
         config: OffscreenRunnerConfig,
     ) -> Result<Self, OffscreenRunnerError> {
         Self::prepare(&mut app, primary_image, config)?;
         Self::start(
-            gpu,
+            renderer,
             app,
             primary_image.map(RenderImagePacket::image),
             config,
@@ -248,13 +276,12 @@ impl OffscreenRunner {
     }
 
     fn start<E: From<OffscreenRunnerError>>(
-        gpu: GpuContext,
+        mut renderer: Renderer,
         mut app: App,
         primary: Option<Handle<RenderImage2d>>,
         config: OffscreenRunnerConfig,
         configure: impl FnOnce(&mut Renderer, &mut App) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let mut renderer = Renderer::new(gpu);
         renderer
             .adopt_passes(app.world_mut().map_err(OffscreenRunnerError::from)?)
             .map_err(OffscreenRunnerError::from)?;
@@ -303,7 +330,11 @@ impl OffscreenRunner {
     /// Advances the runtime, renders, and waits for the submission to complete.
     pub fn step(&mut self, delta: Duration) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let start = Instant::now();
-        self.runtime.drive(delta)?;
+        let frame = self.runtime.drive(delta)?.frame();
+        let exit = frame.and_then(|frame| frame.exit);
+        if frame.is_none() || exit.is_some() {
+            return Err(OffscreenRunnerError::RuntimeStopped(exit));
+        }
         self.render(start)
     }
 
@@ -338,40 +369,67 @@ impl OffscreenRunner {
         )?;
         self.renderer.poll_gpu()?;
 
-        if index > self.config.warmup_frames {
-            let work = output.report.work;
-            if self.config.assert_zero_steady_allocations
-                && (work.created_buffer_calls != 0 || work.created_texture_calls != 0)
-            {
-                return Err(OffscreenRunnerError::SteadyAllocations {
-                    frame_index: index,
-                    work,
-                });
-            }
-            self.samples.cpu.push(elapsed);
-        }
-        #[cfg(feature = "gpu-timestamps")]
-        self.samples
-            .record_gpu(&self.renderer, generation, self.config.warmup_frames);
-        #[cfg(feature = "render-diagnostics")]
-        if self.config.diagnostics
-            && let Some((packet, _)) = output
-                .images
-                .iter()
-                .find(|(p, _)| Some(p.image()) == self.primary)
-            && let Some(frame) = output
-                .report
-                .presented_packet(crate::RenderFrameTarget::Image(*packet))
+        let _primary = self
+            .primary
+            .map(|primary| {
+                let (packet, _) = Self::image(&output, primary)?;
+                output
+                    .report
+                    .presented_packet(RenderFrameTarget::Image(*packet))
+                    .ok_or(OffscreenRunnerError::MissingImage(primary))
+            })
+            .transpose()?;
+        let steady = index > self.config.warmup_frames;
+        let work = output.report.work;
+        if steady
+            && self.config.assert_zero_steady_allocations
+            && (work.created_buffer_calls != 0 || work.created_texture_calls != 0)
         {
-            self.runtime.with_driver_scope(|scope| {
-                scope.with_world_mut(|world| {
-                    if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
-                        diagnostics.presented(&self.renderer, frame, &output.report);
-                    }
-                });
-            })?;
+            return Err(OffscreenRunnerError::SteadyAllocations {
+                frame_index: index,
+                work,
+            });
+        }
+        #[cfg(feature = "render-diagnostics")]
+        if self.config.diagnostics {
+            self.publish_diagnostics(&output, _primary)?;
+        }
+        if steady && self.config.collect_timings {
+            self.samples.cpu.push(elapsed);
+            #[cfg(feature = "gpu-timestamps")]
+            self.samples.record_gpu(&self.renderer, generation, index);
         }
         Ok(output)
+    }
+
+    #[cfg(feature = "render-diagnostics")]
+    fn publish_diagnostics(
+        &mut self,
+        output: &RenderFrameOutput,
+        primary: Option<&crate::RenderFramePacket>,
+    ) -> Result<(), OffscreenRunnerError> {
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
+                    let auxiliary_frames = output
+                        .images
+                        .iter()
+                        .filter(|(packet, _)| Some(packet.image()) != self.primary)
+                        .filter_map(|(packet, _)| {
+                            output
+                                .report
+                                .presented_packet(RenderFrameTarget::Image(*packet))
+                        });
+                    for frame in auxiliary_frames.chain(primary) {
+                        diagnostics.presented(&self.renderer, frame, &output.report);
+                    }
+                }
+            });
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        Ok(())
     }
 
     /// Reads the primary output as tightly packed, premultiplied sRGB RGBA8.
@@ -385,6 +443,7 @@ impl OffscreenRunner {
         )
     }
 
+    /// Reads an image output as tightly packed, premultiplied sRGB RGBA8.
     pub fn readback_target(
         &self,
         output: &RenderFrameOutput,
@@ -393,7 +452,7 @@ impl OffscreenRunner {
         self.read_image(&Self::image(output, image)?.1)
     }
 
-    /// Writes the primary output using its submitted dimensions and original channel values.
+    /// Writes the primary output as a straight-alpha sRGB PNG.
     pub fn write_primary_png(
         &self,
         output: &RenderFrameOutput,
@@ -404,12 +463,9 @@ impl OffscreenRunner {
             self.primary.ok_or(OffscreenRunnerError::NoPrimaryImage)?,
         )?;
         let extent = packet.extent();
-        Ok(write_rgba8_png(
-            path,
-            extent.width,
-            extent.height,
-            &self.read_image(image)?,
-        )?)
+        let mut pixels = self.read_image(image)?;
+        unpremultiply_srgb_rgba8(&mut pixels);
+        Ok(write_rgba8_png(path, extent.width, extent.height, &pixels)?)
     }
 
     fn image(
@@ -424,19 +480,21 @@ impl OffscreenRunner {
     }
 
     fn read_image(&self, image: &WgpuImageOutput) -> Result<Vec<u8>, OffscreenRunnerError> {
-        let gpu = self.renderer.context();
-        if image
-            .producer()
-            .is_some_and(|ticket| ticket.ticket().epoch != gpu.epoch())
-        {
-            return Err(WgpuRenderError::StaleSubmission.into());
-        }
-        let texture = image.native_texture().ok_or(WgpuRenderError::DeviceLost)?;
-        Ok(readback_rgba8_timeout(
-            gpu,
-            texture,
-            self.config.gpu_timeout,
+        Ok(readback_image_rgba8_timeout(
+            self.renderer.context(),
+            image,
+            self.config.readback_timeout,
         )?)
+    }
+
+    /// Controls sample collection for subsequent frames and preserves existing samples.
+    pub fn set_collect_timings(&mut self, collect: bool) {
+        self.config.collect_timings = collect;
+    }
+
+    /// Discards timing samples and frees their storage.
+    pub fn clear_timings(&mut self) {
+        self.samples = TimingSamples::default();
     }
 
     /// Summarizes successful steady submissions and their completed timestamp samples.
@@ -444,10 +502,16 @@ impl OffscreenRunner {
         self.samples.summarize()
     }
 
-    pub fn finish(mut self) -> Result<(), OffscreenRunnerError> {
+    /// Retires the runtime and returns the renderer with its warmed passes and caches.
+    pub fn into_renderer(mut self) -> Result<Renderer, OffscreenRunnerError> {
         let gpu = self.renderer.check_errors();
         self.runtime.finish().map_err(Box::new)?;
-        Ok(gpu?)
+        gpu?;
+        Ok(self.renderer)
+    }
+
+    pub fn finish(self) -> Result<(), OffscreenRunnerError> {
+        self.into_renderer().map(drop)
     }
 }
 
@@ -559,8 +623,6 @@ struct TimingSamples {
     #[cfg(feature = "gpu-timestamps")]
     gpu: Vec<Duration>,
     #[cfg(feature = "gpu-timestamps")]
-    last_gpu_frame: u64,
-    #[cfg(feature = "gpu-timestamps")]
     passes: Vec<(RenderTarget, PassId, Vec<Duration>)>,
 }
 
@@ -570,14 +632,15 @@ impl TimingSamples {
         &mut self,
         renderer: &Renderer,
         generation: RenderFrameSourceGeneration,
-        warmup: u64,
+        frame_index: u64,
     ) {
-        let Some(timing) = renderer.latest_gpu_timing().filter(|sample| {
-            sample.source == generation && sample.frame_index > warmup.max(self.last_gpu_frame)
-        }) else {
+        // Earlier samples may belong to failed, warmup, or unmeasured frames.
+        let Some(timing) = renderer
+            .latest_gpu_timing()
+            .filter(|sample| sample.source == generation && sample.frame_index == frame_index)
+        else {
             return;
         };
-        self.last_gpu_frame = timing.frame_index;
         self.gpu.push(timing.duration);
         if let Some(timings) = renderer
             .latest_gpu_pass_timings()

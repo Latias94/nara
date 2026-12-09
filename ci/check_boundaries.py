@@ -43,7 +43,7 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
 
 
 def check_shipping_profile_features(features):
-    for profile in SHIPPING_PROFILES:
+    for profile in ("default", *SHIPPING_PROFILES):
         pending = [profile]
         visited = set()
         while pending:
@@ -62,10 +62,25 @@ def check_dev_3d():
     options = ("--no-default-features", "--features", "dev-3d")
     check_dependencies("nara", SHIPPING_BANS, *options, "--target", "all")
     # Stock shaders already pull in WESL through build dependencies.
-    runtime = packages("-p", "nara", *options, edges="normal")
-    missing = sorted({"nara_world_3d", "nara_physics3d", "nara_ui", "wesl"} - runtime)
+    runtime = resolved_features("-p", "nara", *options, edges="normal")
+    required = {
+        "nara_world_3d": set(),
+        "nara_physics3d": set(),
+        "nara_ui": {"debug-hud"},
+        "nara_render_core": {"gpu-timestamps", "debug-draw"},
+        "nara_window": {"winit"},
+        "wesl": set(),
+    }
+    missing = sorted(required.keys() - runtime.keys())
     if missing:
         raise SystemExit(f"nara dev-3d is missing runtime packages: {', '.join(missing)}")
+    missing = sorted(
+        f"{name}/{feature}"
+        for name, features in required.items()
+        for feature in features - runtime[name]
+    )
+    if missing:
+        raise SystemExit(f"nara dev-3d is missing runtime features: {', '.join(missing)}")
 
 
 def check_game_ui(package, *features):
@@ -88,18 +103,28 @@ def check_fret_authoring():
     )
 
 
-def check_play_features(*arguments, development=False):
+def resolved_features(*arguments, edges="normal,build"):
     graph = subprocess.check_output(
-        ["cargo", "tree", "--locked", "--color=never", "--edges", "normal,build",
+        ["cargo", "tree", "--locked", "--color=never", "--edges", edges,
          "--prefix", "none", "--format", "{p}|{f}", *arguments],
         text=True,
     )
-    play = {"nara_core/dev-channel", "nara_window/supervised-play"}
-    found = set()
+    resolved = defaultdict(set)
     for line in graph.splitlines():
-        package, features = line.removesuffix(" (*)").rsplit("|", 1)
+        package, features = line.rsplit("|", 1)
         name = package.split(maxsplit=1)[0]
-        found.update(f"{name}/{feature}" for feature in features.split(","))
+        features = features.removesuffix(" (*)")
+        resolved[name].update(features.split(",") if features else ())
+    return resolved
+
+
+def check_play_features(*arguments, development=False):
+    play = {"nara_core/dev-channel", "nara_window/supervised-play"}
+    found = {
+        f"{name}/{feature}"
+        for name, features in resolved_features(*arguments).items()
+        for feature in features
+    }
     authoring = found & {"nara_asset/authoring", "nara_asset/cook"}
     if authoring and not development:
         raise SystemExit(f"Unexpected asset features for {' '.join(arguments)}: {sorted(authoring)}")
