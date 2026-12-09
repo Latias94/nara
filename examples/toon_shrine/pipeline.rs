@@ -1355,10 +1355,15 @@ impl ToonShrinePipeline {
                 prev_world_to_clip: view_proj,
                 prev_relative_world_to_clip: view_proj,
                 prev_origin: eye,
+                prev_forward: mapping3d
+                    .ray(Vec2::ZERO)
+                    .map_or(Vec3::NEG_Z, |ray| ray.direction()),
                 time_seconds: 0.0,
                 delta_seconds: 0.0,
                 frame_index: 0,
                 history_reset: true,
+                target: view.target,
+                submission_sequence: 0,
             },
         })
     }
