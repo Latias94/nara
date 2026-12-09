@@ -4,6 +4,7 @@ pub use wgpu;
 
 mod cache;
 mod canvas;
+mod compute;
 #[cfg(feature = "debug-draw")]
 mod debug;
 #[cfg(all(
@@ -50,6 +51,12 @@ mod work;
 pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
     SamplerCache,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use compute::readback_compute_buffer;
+pub use compute::{
+    ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
+    ComputePipelineSpec, ComputeShader, GpuComputeGraph,
 };
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};

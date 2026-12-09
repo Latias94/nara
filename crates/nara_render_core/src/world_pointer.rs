@@ -623,4 +623,5 @@ pub(crate) fn invalidate_window_presentation(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/world_pointer.rs"]
 mod tests;

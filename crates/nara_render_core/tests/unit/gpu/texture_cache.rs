@@ -1,0 +1,418 @@
+
+use super::*;
+use wgpu::{TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension};
+
+fn target() -> PooledTextureDescriptor {
+    PooledTextureDescriptor::target(Extent2d::new(8, 8).unwrap(), TextureFormat::Rgba8Unorm)
+}
+
+fn validate(descriptor: PooledTextureDescriptor) -> Result<(), WgpuRenderError> {
+    let features = wgpu::Features::empty();
+    descriptor.validate(wgpu::Limits::default(), features, |format| {
+        format.guaranteed_format_features(features)
+    })
+}
+
+#[test]
+fn normalizes_implicit_view_dimensions() {
+    let target = target();
+    for (dimension, layers, view) in [
+        (TextureDimension::D1, 1, TextureViewDimension::D1),
+        (TextureDimension::D2, 1, TextureViewDimension::D2),
+        (TextureDimension::D2, 6, TextureViewDimension::D2Array),
+        (TextureDimension::D3, 8, TextureViewDimension::D3),
+    ] {
+        let implicit = PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                height: 1,
+                depth_or_array_layers: layers,
+                ..target.size
+            },
+            usage: TextureUsages::TEXTURE_BINDING,
+            dimension,
+            view_dimension: None,
+            ..target
+        };
+        let explicit = PooledTextureDescriptor {
+            view_dimension: Some(view),
+            ..implicit
+        };
+        assert_eq!(implicit.normalized(), explicit);
+        assert_eq!(explicit.normalized(), explicit);
+    }
+    let single_layer_array = PooledTextureDescriptor {
+        view_dimension: Some(TextureViewDimension::D2Array),
+        ..target
+    };
+    assert_eq!(single_layer_array.normalized(), single_layer_array);
+}
+
+#[test]
+fn rejects_invalid_multisample_and_usage_combinations() {
+    let target = target();
+    let msaa = PooledTextureDescriptor {
+        sample_count: 4,
+        ..target
+    };
+    assert!(validate(msaa).is_ok());
+    for invalid in [
+        PooledTextureDescriptor {
+            sample_count: 3,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            sample_count: 8,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            format: TextureFormat::Rgba32Float,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            mip_level_count: 2,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            dimension: TextureDimension::D3,
+            view_dimension: Some(TextureViewDimension::D3),
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                depth_or_array_layers: 2,
+                ..target.size
+            },
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            view_dimension: Some(TextureViewDimension::D2Array),
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            usage: msaa.usage | TextureUsages::STORAGE_BINDING,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            usage: TextureUsages::TEXTURE_BINDING,
+            ..msaa
+        },
+        PooledTextureDescriptor {
+            usage: TextureUsages::empty(),
+            ..target
+        },
+    ] {
+        assert!(
+            matches!(validate(invalid), Err(WgpuRenderError::InvalidTarget(_))),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unavailable_formats_and_format_specific_usages() {
+    let compressed = PooledTextureDescriptor {
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        ..target()
+    };
+    assert!(matches!(
+        validate(compressed),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+
+    let storage = PooledTextureDescriptor {
+        usage: TextureUsages::STORAGE_BINDING,
+        ..target()
+    };
+    assert!(validate(storage).is_ok());
+    assert!(matches!(
+        validate(PooledTextureDescriptor {
+            format: TextureFormat::Rgba8UnormSrgb,
+            ..storage
+        }),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+}
+
+#[test]
+fn rejects_incompatible_dimensions_and_multiplanar_mip_extents() {
+    let target = target();
+    for invalid in [
+        PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                height: 1,
+                ..target.size
+            },
+            dimension: TextureDimension::D1,
+            view_dimension: Some(TextureViewDimension::D1),
+            ..target
+        },
+        PooledTextureDescriptor {
+            format: TextureFormat::Depth32Float,
+            dimension: TextureDimension::D3,
+            view_dimension: Some(TextureViewDimension::D3),
+            ..target
+        },
+    ] {
+        assert!(matches!(
+            validate(invalid),
+            Err(WgpuRenderError::InvalidTarget(_))
+        ));
+    }
+
+    let features = wgpu::Features::TEXTURE_FORMAT_NV12;
+    for (width, valid) in [(8, true), (6, false), (7, false)] {
+        let descriptor = PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                width,
+                ..target.size
+            },
+            format: TextureFormat::NV12,
+            view_aspect: TextureAspect::Plane0,
+            usage: TextureUsages::TEXTURE_BINDING,
+            mip_level_count: 2,
+            ..target
+        };
+        assert_eq!(
+            descriptor
+                .validate(wgpu::Limits::default(), features, |format| {
+                    format.guaranteed_format_features(features)
+                })
+                .is_ok(),
+            valid,
+            "{descriptor:?}"
+        );
+    }
+}
+
+#[test]
+fn validates_cube_views_and_texture_aspects() {
+    let target = target();
+    for (view, width, layers, valid) in [
+        (TextureViewDimension::Cube, 8, 6, true),
+        (TextureViewDimension::Cube, 4, 6, false),
+        (TextureViewDimension::Cube, 8, 12, false),
+        (TextureViewDimension::CubeArray, 8, 12, true),
+        (TextureViewDimension::CubeArray, 4, 12, false),
+        (TextureViewDimension::CubeArray, 8, 7, false),
+        (TextureViewDimension::D3, 8, 1, false),
+    ] {
+        let descriptor = PooledTextureDescriptor {
+            size: wgpu::Extent3d {
+                width,
+                depth_or_array_layers: layers,
+                ..target.size
+            },
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_dimension: Some(view),
+            ..target
+        };
+        assert_eq!(validate(descriptor).is_ok(), valid, "{descriptor:?}");
+    }
+
+    let depth_view = PooledTextureDescriptor {
+        view_aspect: TextureAspect::DepthOnly,
+        ..target
+    };
+    assert!(matches!(
+        validate(depth_view),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    let depth_view = PooledTextureDescriptor {
+        format: TextureFormat::Depth24PlusStencil8,
+        ..depth_view
+    };
+    assert!(validate(depth_view).is_ok());
+}
+
+#[test]
+fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
+    let compressed = wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 12,
+            height: 12,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 4,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Bc1RgbaUnorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    assert_eq!(
+        estimated_allocation_bytes(&compressed),
+        (9 + 4 + 1 + 1) * 2 * 8
+    );
+
+    let msaa = wgpu::TextureDescriptor {
+        size: target().size,
+        mip_level_count: 1,
+        sample_count: 4,
+        format: TextureFormat::Rgba16Float,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        ..compressed
+    };
+    assert_eq!(estimated_allocation_bytes(&msaa), 8 * 8 * 8 * 4);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn gpu() -> GpuContext {
+    GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap()
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn multisampling_uses_enabled_adapter_specific_sample_counts() {
+    let default_context = gpu();
+    let feature = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    if !default_context.adapter().features().contains(feature) {
+        return;
+    }
+    let context = GpuContext::request_with_requirements(
+        default_context.instance().clone(),
+        None,
+        super::super::GpuDeviceRequirements {
+            required_features: feature,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let target = target();
+    let flags = context
+        .adapter()
+        .get_texture_format_features(target.format)
+        .flags;
+    let cache = TextureCache::default();
+    let mut work = WgpuNativeWorkStats::default();
+    for sample_count in [2, 4, 8, 16] {
+        let result = cache.acquire(
+            &context,
+            PooledTextureDescriptor {
+                sample_count,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                ..target
+            },
+            &mut work,
+        );
+        if flags.sample_count_supported(sample_count) {
+            assert!(result.is_ok(), "{sample_count} samples: {result:?}");
+        } else {
+            assert!(matches!(result, Err(WgpuRenderError::InvalidTarget(_))));
+        }
+    }
+    context.check_signal(&mut 0).unwrap();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn reuses_implicit_and_explicit_views_but_distinguishes_aspects() {
+    let context = gpu();
+    let cache = TextureCache::default();
+    let mut work = WgpuNativeWorkStats::default();
+    let implicit = PooledTextureDescriptor {
+        format: TextureFormat::Depth24PlusStencil8,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_dimension: None,
+        ..target()
+    };
+    let lease = cache.acquire(&context, implicit, &mut work).unwrap();
+    let all_aspects = lease.target().view.clone();
+    drop(lease);
+
+    let explicit = PooledTextureDescriptor {
+        view_dimension: Some(TextureViewDimension::D2),
+        ..implicit
+    };
+    let lease = cache.acquire(&context, explicit, &mut work).unwrap();
+    assert_eq!(lease.descriptor(), explicit);
+    assert_eq!(lease.target().view, &all_aspects);
+    assert_eq!(work.created_texture_calls, 1);
+    drop(lease);
+
+    let depth = PooledTextureDescriptor {
+        view_aspect: TextureAspect::DepthOnly,
+        ..explicit
+    };
+    let lease = cache.acquire(&context, depth, &mut work).unwrap();
+    assert_ne!(lease.target().view, &all_aspects);
+    let layout = context
+        .device()
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+    let _group = context
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(lease.target().view),
+            }],
+        });
+    context.check_signal(&mut 0).unwrap();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn idle_byte_budget_evicts_oldest_and_skips_oversized_leases() {
+    const MSAA_BYTES: u64 = 8 * 8 * 4 * 4;
+    const HDR_MIP_BYTES: u64 = (8 * 8 + 4 * 4) * 8;
+
+    let context = gpu();
+    let cache = TextureCache::with_idle_budget_bytes(MSAA_BYTES + HDR_MIP_BYTES);
+    let mut work = WgpuNativeWorkStats::default();
+    let target = target();
+    let hdr = PooledTextureDescriptor {
+        format: TextureFormat::Rgba16Float,
+        mip_level_count: 2,
+        ..target
+    };
+    let msaa = PooledTextureDescriptor {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        sample_count: 4,
+        ..target
+    };
+
+    for descriptor in [target, hdr, msaa] {
+        drop(cache.acquire(&context, descriptor, &mut work).unwrap());
+    }
+    assert_eq!(cache.stats().idle, 2);
+    for descriptor in [hdr, msaa] {
+        drop(cache.acquire(&context, descriptor, &mut work).unwrap());
+    }
+    assert_eq!(work.created_texture_calls, 3);
+
+    cache.set_idle_budget_bytes(MSAA_BYTES);
+    assert_eq!(cache.stats().idle, 1);
+    let active = cache.acquire(&context, msaa, &mut work).unwrap();
+    assert_eq!(work.created_texture_calls, 3);
+    drop(cache.acquire(&context, target, &mut work).unwrap());
+    cache.set_idle_budget_bytes(8 * 8 * 4);
+    drop(active);
+    assert_eq!(cache.stats().idle, 1);
+    assert_eq!(work.created_texture_calls, 4);
+
+    cache.set_idle_budget_bytes(0);
+    assert_eq!(cache.stats().idle, 0);
+    context.check_signal(&mut 0).unwrap();
+}

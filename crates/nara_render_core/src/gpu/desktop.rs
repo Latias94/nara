@@ -1122,4 +1122,5 @@ fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowP
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/desktop.rs"]
 mod tests;

@@ -29,7 +29,6 @@ pub mod diagnostics;
 mod execution;
 mod failure_metadata;
 mod plugin;
-#[cfg(feature = "profiling")]
 pub mod profiling;
 mod runtime;
 mod scaled_time;

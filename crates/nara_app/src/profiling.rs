@@ -1,14 +1,21 @@
-//! Frame, stage, and system instrumentation through `tracing`.
+//! Frame and resource budgets, with optional CPU and GPU Chrome Trace capture.
 //!
-//! Install a span-timing subscriber before creating the app and adding plugins. Spans under
-//! `nara_app::profiling` cover each frame and schedule invocation, including individual fixed
-//! ticks. Bevy emits `system` and `system_commands` spans for system work and command application.
-//! A subscriber can retain, aggregate, or export the timings without changing the executor.
+//! With the `profiling` feature, install a subscriber before creating the app and adding plugins.
+//! Spans under `nara_app::profiling` cover frames and schedule invocations, including fixed ticks.
+//! Bevy emits `system` and `system_commands` spans for system work and command application.
 
-use nara_ecs::{World, bevy_ecs::schedule::InternedScheduleLabel};
+use nara_ecs::World;
 
+#[cfg(feature = "profiling")]
 use crate::{FixedTime, FrameExecutionStart};
+#[cfg(feature = "profiling")]
+use nara_ecs::bevy_ecs::schedule::InternedScheduleLabel;
 
+mod trace;
+pub use bevy_platform::time::Instant as TraceInstant;
+pub use trace::{ChromeTraceRecorder, TraceValue};
+
+#[cfg(feature = "profiling")]
 pub(crate) fn frame_span(world: &World) -> tracing::Span {
     let frame = world
         .get_resource::<FrameExecutionStart>()
@@ -16,10 +23,173 @@ pub(crate) fn frame_span(world: &World) -> tracing::Span {
     tracing::info_span!("frame", frame)
 }
 
+#[cfg(feature = "profiling")]
 pub(crate) fn stage_span(world: &World, stage: InternedScheduleLabel) -> tracing::Span {
     let frame = world
         .get_resource::<FrameExecutionStart>()
         .map(|start| start.frame());
     let tick = world.get_resource::<FixedTime>().map(FixedTime::tick);
     tracing::info_span!("stage", ?stage, frame, tick)
+}
+
+/// A GPU pass on the recorder's monotonic CPU timeline, in microseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuTraceSpan {
+    pub label: String,
+    pub target: String,
+    pub start_us: u64,
+    pub duration_us: u64,
+    pub frame_index: u64,
+}
+
+/// Measurements for one frame, with optional metrics for services that may be absent.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct RuntimeBudgetSnapshot {
+    pub frame_index: u64,
+    pub cpu_frame_ms: f64,
+    pub gpu_frame_ms: Option<f64>,
+    pub entity_count: u64,
+    pub archetype_count: u64,
+    /// Buffers created while recording this frame.
+    pub gpu_created_buffers: u64,
+    /// Textures created while recording this frame.
+    pub gpu_created_textures: u64,
+    pub gpu_idle_texture_bytes: u64,
+    pub gpu_active_textures: u64,
+    pub resident_asset_bytes: Option<u64>,
+}
+
+/// Inclusive upper bounds. `None` leaves a metric unrestricted.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct RuntimeBudgetLimits {
+    pub cpu_frame_ms: Option<f64>,
+    pub gpu_frame_ms: Option<f64>,
+    pub entity_count: Option<u64>,
+    pub archetype_count: Option<u64>,
+    pub gpu_created_buffers: Option<u64>,
+    pub gpu_created_textures: Option<u64>,
+    pub gpu_idle_texture_bytes: Option<u64>,
+    pub gpu_active_textures: Option<u64>,
+    pub resident_asset_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudgetMetric {
+    CpuFrameMs,
+    GpuFrameMs,
+    EntityCount,
+    ArchetypeCount,
+    GpuCreatedBuffers,
+    GpuCreatedTextures,
+    GpuIdleTextureBytes,
+    GpuActiveTextures,
+    ResidentAssetBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetValue {
+    Milliseconds(f64),
+    Count(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BudgetViolation {
+    pub metric: BudgetMetric,
+    pub actual: BudgetValue,
+    pub limit: BudgetValue,
+}
+
+impl RuntimeBudgetSnapshot {
+    /// Counts spawned entities and all registered archetypes, including empty archetypes.
+    pub fn from_world(world: &World, frame_index: u64, cpu_frame_ms: f64) -> Self {
+        let archetypes = world.archetypes();
+        Self {
+            frame_index,
+            cpu_frame_ms,
+            entity_count: archetypes
+                .iter()
+                .map(|archetype| u64::from(archetype.len()))
+                .sum(),
+            archetype_count: archetypes.len() as u64,
+            ..Self::default()
+        }
+    }
+
+    /// Reports every exceeded limit in metric order. Missing measurements are skipped.
+    pub fn check_limits(&self, limits: &RuntimeBudgetLimits) -> Result<(), Vec<BudgetViolation>> {
+        use BudgetMetric as Metric;
+        use BudgetValue::{Count, Milliseconds};
+
+        let mut violations = Vec::new();
+        for (metric, actual, limit) in [
+            (
+                Metric::CpuFrameMs,
+                Some(self.cpu_frame_ms),
+                limits.cpu_frame_ms,
+            ),
+            (Metric::GpuFrameMs, self.gpu_frame_ms, limits.gpu_frame_ms),
+        ] {
+            if let (Some(actual), Some(limit)) = (actual, limit)
+                && (!actual.is_finite() || limit.is_nan() || actual > limit)
+            {
+                violations.push(BudgetViolation {
+                    metric,
+                    actual: Milliseconds(actual),
+                    limit: Milliseconds(limit),
+                });
+            }
+        }
+        for (metric, actual, limit) in [
+            (
+                Metric::EntityCount,
+                Some(self.entity_count),
+                limits.entity_count,
+            ),
+            (
+                Metric::ArchetypeCount,
+                Some(self.archetype_count),
+                limits.archetype_count,
+            ),
+            (
+                Metric::GpuCreatedBuffers,
+                Some(self.gpu_created_buffers),
+                limits.gpu_created_buffers,
+            ),
+            (
+                Metric::GpuCreatedTextures,
+                Some(self.gpu_created_textures),
+                limits.gpu_created_textures,
+            ),
+            (
+                Metric::GpuIdleTextureBytes,
+                Some(self.gpu_idle_texture_bytes),
+                limits.gpu_idle_texture_bytes,
+            ),
+            (
+                Metric::GpuActiveTextures,
+                Some(self.gpu_active_textures),
+                limits.gpu_active_textures,
+            ),
+            (
+                Metric::ResidentAssetBytes,
+                self.resident_asset_bytes,
+                limits.resident_asset_bytes,
+            ),
+        ] {
+            if let (Some(actual), Some(limit)) = (actual, limit)
+                && actual > limit
+            {
+                violations.push(BudgetViolation {
+                    metric,
+                    actual: Count(actual),
+                    limit: Count(limit),
+                });
+            }
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
 }

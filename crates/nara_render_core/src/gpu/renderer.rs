@@ -337,6 +337,39 @@ impl Renderer {
         self.timing.as_ref()?.latest_passes()
     }
 
+    /// Converts the latest completed pass timings to this recorder's timeline. Enable render
+    /// diagnostics when submitting frames to request per-pass timestamp queries.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn latest_gpu_trace_spans(
+        &self,
+        recorder: &nara_app::profiling::ChromeTraceRecorder,
+    ) -> Vec<nara_app::profiling::GpuTraceSpan> {
+        self.latest_gpu_pass_timings()
+            .map_or_else(Vec::new, |timings| timings.to_trace_spans(recorder))
+    }
+
+    /// Adds this report's allocations and the current texture pool residency. A GPU timing is
+    /// available when its submission and frame match the report and snapshot.
+    pub fn populate_gpu_budget(
+        &self,
+        snapshot: &mut nara_app::profiling::RuntimeBudgetSnapshot,
+        report: &RenderReport,
+    ) {
+        snapshot.gpu_created_buffers = report.work.created_buffer_calls;
+        snapshot.gpu_created_textures = report.work.created_texture_calls;
+        let (idle_bytes, active) = self.resources.textures.residency();
+        snapshot.gpu_idle_texture_bytes = idle_bytes;
+        snapshot.gpu_active_textures = active as u64;
+        snapshot.gpu_frame_ms = None;
+        #[cfg(feature = "gpu-timestamps")]
+        if let Some(timing) = self.timing.as_ref()
+            && let Some(frame) = timing.latest_for_submission(report.ticket.ticket())
+            && frame.frame_index == snapshot.frame_index
+        {
+            snapshot.gpu_frame_ms = Some(frame.duration.as_secs_f64() * 1_000.0);
+        }
+    }
+
     fn discard_caches(&mut self) {
         self.resources.discard_caches();
         self.canvas = CanvasPipelines::default();
@@ -961,6 +994,10 @@ impl Renderer {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }
             self.resources.retain_transients(&mut retained);
+            #[cfg(feature = "gpu-timestamps")]
+            let submitted_at = timing
+                .as_ref()
+                .map(|_| nara_app::profiling::TraceInstant::now());
             let (ticket, submission) = context.submit_owned(&owner, commands, retained)?;
             let mut image_outputs = images.iter();
             for target in &targets {
@@ -971,8 +1008,16 @@ impl Renderer {
                 }
             }
             #[cfg(feature = "gpu-timestamps")]
-            if let (Some((recording, packet)), Some(profiler)) = (timing, &mut self.timing) {
-                profiler.submit_recording(recording, packet, &context, &owner, &ticket);
+            if let (Some((recording, packet)), Some(profiler), Some(submitted_at)) =
+                (timing, &mut self.timing, submitted_at)
+            {
+                profiler.submit_recording(
+                    recording,
+                    (packet, submitted_at),
+                    &context,
+                    &owner,
+                    &ticket,
+                );
             }
             self.context.check_signal(&mut self.error_cursor)?;
             Ok(RenderReport {
