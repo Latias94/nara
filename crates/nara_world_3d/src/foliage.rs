@@ -1,15 +1,12 @@
 //! GPU-cullable single-blade grass anchored to terrain or a standalone heightfield.
 
 mod gpu;
+mod interactions;
 
-use std::{
-    collections::{HashMap, VecDeque},
-    ops::Range,
-    sync::Arc,
-};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use nara_app::VirtualTime;
-use nara_core::{Aabb3d, Color, Vec2, Vec3, Vec4};
+use nara_core::{Aabb3d, Color, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
@@ -26,12 +23,13 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 
 use crate::{
     GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
-    WorldInteractorState3d,
     clipmap::{effective_ring_count, ring_resolution},
     gpu::{Surface, shadow_view},
     heightfield::SharedHeightfieldBuffers,
+    interactors::{WorldInteractorSelection, select_view_interactors},
 };
 use gpu::{FoliageGpu, FoliageUniform};
+use interactions::FootprintTrail;
 
 /// Grass covering a heightfield. Place this on the terrain entity or use its world transform.
 /// Spacing and blade sizes are in world units. This component honors inherited visibility and
@@ -178,97 +176,11 @@ impl ExtractedField {
     }
 }
 
-const FOOTPRINT_LIFETIME: f64 = 2.2;
-
-struct Footprint {
-    row: GpuWorldInteractor3d,
-    last_contact: f64,
-}
-
 #[derive(Default)]
-struct FootprintTrail {
-    footprints: VecDeque<Footprint>,
-    rows: Vec<GpuWorldInteractor3d>,
-    last_sample: Option<(WorldId, f64)>,
-}
-
-impl FootprintTrail {
-    fn extract(&mut self, world: &World, time: f64) {
-        if self
-            .last_sample
-            .is_some_and(|(id, last)| id != world.id() || time < last)
-        {
-            self.footprints.clear();
-        }
-        self.last_sample = Some((world.id(), time));
-        while self
-            .footprints
-            .front()
-            .is_some_and(|footprint| time - footprint.last_contact >= FOOTPRINT_LIFETIME)
-        {
-            self.footprints.pop_front();
-        }
-
-        self.rows.clear();
-        let active = world
-            .get_resource::<WorldInteractorState3d>()
-            .map_or(&[][..], WorldInteractorState3d::rows);
-        if !active.is_empty() && self.rows.capacity() == 0 {
-            self.rows.reserve_exact(MAX_WORLD_INTERACTORS);
-            self.footprints.reserve_exact(MAX_WORLD_INTERACTORS);
-        }
-        for &row in active.iter().filter(|row| row.velocity_strength[3] > 0.0) {
-            self.rows.push(row);
-            self.stamp(row, time);
-        }
-        let remaining = MAX_WORLD_INTERACTORS - self.rows.len();
-        self.rows.extend(
-            self.footprints
-                .iter()
-                .rev()
-                .filter(|footprint| footprint.last_contact < time)
-                .take(remaining)
-                .map(|footprint| {
-                    let age = (time - footprint.last_contact) as f32;
-                    let mut row = footprint.row;
-                    let end = (-2.2 * FOOTPRINT_LIFETIME as f32).exp();
-                    row.velocity_strength[3] *= ((-2.2 * age).exp() - end) / (1.0 - end);
-                    row
-                }),
-        );
-    }
-
-    fn stamp(&mut self, row: GpuWorldInteractor3d, time: f64) {
-        let center = Vec4::from_array(row.position_radius).truncate();
-        let spacing = (0.45 * (row.position_radius[3] + row.params[0])).clamp(0.12, 1.0);
-        let nearby = self.footprints.iter().rposition(|footprint| {
-            let previous = footprint.row;
-            let old_center = Vec4::from_array(previous.position_radius).truncate();
-            let axis = Vec4::from_array(row.axis_half_height);
-            let old_axis = Vec4::from_array(previous.axis_half_height);
-            center.distance_squared(old_center) <= spacing * spacing
-                && (axis.w - old_axis.w).abs() <= spacing
-                && (axis.w + old_axis.w < spacing
-                    || axis.truncate().dot(old_axis.truncate()).abs() > 0.85)
-        });
-        let footprint = if let Some(mut footprint) = nearby.and_then(|i| self.footprints.remove(i))
-        {
-            let anchor = footprint.row.position_radius;
-            footprint.row = row;
-            footprint.row.position_radius[..3].copy_from_slice(&anchor[..3]);
-            footprint.last_contact = time;
-            footprint
-        } else {
-            if self.footprints.len() == MAX_WORLD_INTERACTORS {
-                self.footprints.pop_front();
-            }
-            Footprint {
-                row,
-                last_contact: time,
-            }
-        };
-        self.footprints.push_back(footprint);
-    }
+struct FoliageView {
+    layers: RenderLayers,
+    interactors: Option<WorldInteractorSelection>,
+    uploaded: bool,
 }
 
 /// Computes and draws visible grass in the stock 3D opaque pass.
@@ -278,11 +190,11 @@ pub struct FoliageFeature3d {
     heightfield_buffers: SharedHeightfieldBuffers,
     fields: Vec<ExtractedField>,
     uniforms: Vec<FoliageUniform>,
+    upload_bytes: Vec<u8>,
     pending: Vec<usize>,
-    view_layers: HashMap<RenderViewId, RenderLayers>,
+    views: HashMap<RenderViewId, FoliageView>,
     elapsed: f64,
     footprints: FootprintTrail,
-    upload_interactors: bool,
     stamp: Option<RenderPresentationStamp>,
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
@@ -315,23 +227,24 @@ impl RenderFeature3d for FoliageFeature3d {
         if let Some(state) = &mut self.gpu {
             state.prune_bindings();
         }
-        self.view_layers.clear();
-        self.view_layers.extend(
+        self.views.clear();
+        self.views.extend(
             frame
                 .views()
                 .iter()
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
                 .map(|view| {
-                    (
-                        view.id,
-                        world
+                    let state = FoliageView {
+                        layers: world
                             .get::<RenderLayers>(view.camera_entity)
                             .copied()
                             .unwrap_or_default(),
-                    )
+                        ..Default::default()
+                    };
+                    (view.id, state)
                 }),
         );
-        if self.view_layers.is_empty() {
+        if self.views.is_empty() {
             return;
         }
         match &mut self.query {
@@ -371,15 +284,14 @@ impl RenderFeature3d for FoliageFeature3d {
         }
         if !self.fields.is_empty() {
             self.footprints.extract(world, self.elapsed);
-            self.upload_interactors = true;
         }
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.view_layers.get(&view.id).is_some_and(|mask| {
+        self.views.get(&view.id).is_some_and(|state| {
             self.fields
                 .iter()
-                .any(|field| mask.intersects(field.layers))
+                .any(|field| state.layers.intersects(field.layers))
         })
     }
 
@@ -394,9 +306,10 @@ impl RenderFeature3d for FoliageFeature3d {
     }
 
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
-        let Some(&mask) = self.view_layers.get(&view.id) else {
+        let Some(state) = self.views.get(&view.id) else {
             return;
         };
+        let mask = state.layers;
         for field in self
             .fields
             .iter()
@@ -471,7 +384,7 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn record(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        view: &RenderFeature3dView<'_>,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         if let (Some(pipeline), Some(state)) = (&self.pipeline, &self.gpu) {
@@ -479,7 +392,7 @@ impl RenderFeature3d for FoliageFeature3d {
             if let Some(lighting) = &self.lighting {
                 pass.set_bind_group(1, lighting, &[]);
             }
-            state.draw(pass, self.draws.clone());
+            state.draw(pass, view.view.id, self.draws.clone());
         }
         Ok(())
     }
@@ -493,7 +406,9 @@ impl RenderFeature3d for FoliageFeature3d {
         self.pipeline = None;
         self.gpu = None;
         self.lighting = None;
-        self.upload_interactors = true;
+        for view in self.views.values_mut() {
+            view.uploaded = false;
+        }
     }
 }
 
@@ -532,9 +447,10 @@ impl FoliageFeature3d {
         self.pipeline = None;
         self.lighting = None;
         self.draws = self.next_slot..self.next_slot;
-        let Some(&mask) = self.view_layers.get(&view.view.id) else {
+        let Some(extracted_view) = self.views.get_mut(&view.view.id) else {
             return Ok(());
         };
+        let mask = extracted_view.layers;
         self.uniforms.clear();
         self.pending.clear();
         let device_capacity = FoliageGpu::blade_limit(gpu.device());
@@ -548,7 +464,6 @@ impl FoliageFeature3d {
                 view,
                 self.elapsed,
                 device_capacity,
-                self.footprints.rows.len() as u32,
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
@@ -557,17 +472,49 @@ impl FoliageFeature3d {
         if self.uniforms.is_empty() {
             return Ok(());
         }
+        let selection = extracted_view.interactors.get_or_insert_with(|| {
+            let margin = self
+                .uniforms
+                .iter()
+                .map(FoliageUniform::interactor_margin)
+                .fold(0.0, f32::max);
+            select_view_interactors(view.view, self.footprints.samples(), None, margin, |_| true)
+        });
+        for uniform in &mut self.uniforms {
+            uniform.set_interactor_count(selection.rows().len() as u32);
+        }
+        let uniforms = bytemuck::cast_slice(&self.uniforms);
+        let mut interactor_range = None;
+        let bytes = if extracted_view.uploaded {
+            uniforms
+        } else {
+            let rows = bytemuck::cast_slice(selection.rows());
+            let offset = uniforms.len();
+            let end = offset + rows.len();
+            if !rows.is_empty() {
+                interactor_range = Some(offset as u64..end as u64);
+            }
+            // Reserve a fixed slab in the first upload of each view. Entering or leaving the
+            // frustum keeps the upload ring's capacity and allocation count stable.
+            self.upload_bytes.clear();
+            self.upload_bytes.extend_from_slice(uniforms);
+            self.upload_bytes.extend_from_slice(rows);
+            self.upload_bytes.resize(
+                offset + MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>(),
+                0,
+            );
+            &self.upload_bytes
+        };
         let upload = gpu.upload_buffer(
             "nara_foliage3d_uniforms",
             wgpu::BufferUsages::COPY_SRC,
-            bytemuck::cast_slice(&self.uniforms),
+            bytes,
         )?;
         let state = self.gpu.get_or_insert_with(|| {
             FoliageGpu::new(gpu.gpu_context(), self.heightfield_buffers.clone())
         });
-        if std::mem::take(&mut self.upload_interactors) {
-            state.upload_interactors(gpu, &self.footprints.rows)?;
-        }
+        state.prepare_motion(gpu, view, interactor_range.map(|range| (&upload, range)));
+        extracted_view.uploaded = true;
         for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
             let field = &self.fields[index];
             let splats = &field.surface.component.heightfield;
@@ -603,7 +550,6 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
-        state.prepare_motion(gpu.device(), &view.wind);
         self.pipeline = Some(state.pipeline(gpu.device(), view, color, shadow));
         if color {
             self.lighting = Some(state.lighting.prepare(gpu, view)?);

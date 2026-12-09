@@ -53,6 +53,7 @@ pub struct VolumetricClouds3d {
     pub light_steps: u32,
     pub forward_scattering: f32,
     pub silver_lining: f32,
+    /// Reflectance tint for the ambient and multiply scattered light from this view.
     pub ambient_tint: Color,
     pub resolution_scale: f32,
 }
@@ -147,6 +148,7 @@ pub struct VolumetricGodrays3d {
     pub dust_scale: f32,
     pub max_distance: f32,
     pub ray_steps: u32,
+    /// Multiplies the directional light scattered by this view's shafts.
     pub tint: Color,
     pub resolution_scale: f32,
 }
@@ -246,6 +248,7 @@ impl WaterFloater3d {
     }
 }
 
+/// Maximum number of interactor rows bound by one shader consumer.
 pub const MAX_WORLD_INTERACTORS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
@@ -313,27 +316,31 @@ pub struct GpuWorldInteractor3d {
 #[derive(Default, Resource)]
 pub struct WorldInteractorState3d {
     previous: HashMap<Entity, (Vec3, u64)>,
-    candidates: Vec<(f32, Entity, GpuWorldInteractor3d)>,
+    entities: Vec<Entity>,
     rows: Vec<GpuWorldInteractor3d>,
     generation: u64,
 }
 
 impl WorldInteractorState3d {
+    /// All active sampled rows. Each render view applies its own GPU budget.
     pub fn rows(&self) -> &[GpuWorldInteractor3d] {
         &self.rows
     }
-}
 
-impl WorldInteractorState3d {
-    /// Samples shared interactor data into this state's own velocity history and GPU rows.
+    /// Returns the rows with their entity identities for deterministic view selection.
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = (Entity, GpuWorldInteractor3d)> {
+        self.entities.iter().copied().zip(self.rows.iter().copied())
+    }
+
+    /// Samples shared interactor data into this state's own velocity history and snapshots.
     pub fn extract<'a>(
         &mut self,
-        origins: &[Vec3],
         dt: f32,
         interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform3d)>,
     ) {
         self.generation = self.generation.wrapping_add(1);
-        self.candidates.clear();
+        self.entities.clear();
+        self.rows.clear();
         for (entity, interactor, transform) in interactors {
             let position = transform.translation();
             if !interactor.enabled || !transform.affine().is_finite() {
@@ -349,26 +356,11 @@ impl WorldInteractorState3d {
                         .map_or(Vec3::ZERO, |(last, _)| (position - last) / dt)
                 }
             });
-            let row = pack(interactor, transform, velocity);
-            let distance_sq = origins
-                .iter()
-                .map(|origin| position.distance_squared(*origin))
-                .fold(f32::INFINITY, f32::min);
-            self.candidates.push((distance_sq, entity, row));
+            self.entities.push(entity);
+            self.rows.push(pack(interactor, transform, velocity));
         }
         self.previous
             .retain(|_, (_, generation)| *generation == self.generation);
-        let order =
-            |a: &(f32, Entity, _), b: &(f32, Entity, _)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        if self.candidates.len() > MAX_WORLD_INTERACTORS {
-            self.candidates
-                .select_nth_unstable_by(MAX_WORLD_INTERACTORS, order);
-            self.candidates.truncate(MAX_WORLD_INTERACTORS);
-        }
-        self.candidates.sort_unstable_by(order);
-        self.rows.clear();
-        self.rows
-            .extend(self.candidates.iter().map(|&(_, _, row)| row));
     }
 }
 
@@ -552,12 +544,15 @@ pub struct Water3d {
     /// Use the view's mean global wind for the FFT spectrum and foam drift.
     /// CPU surface queries use the authored spectrum wind.
     pub use_world_wind: bool,
+    /// Linear reflectance of the shallow water body.
     pub shallow_color: Color,
+    /// Linear reflectance of the deep water body.
     pub deep_color: Color,
     /// Linear tint of sunlight transmitted through wave crests.
     pub subsurface_color: Color,
     /// Per-channel Beer-Lambert extinction in inverse world units.
     pub absorption: Vec3,
+    /// Linear diffuse reflectance of contact, crest and wake foam.
     pub foam_color: Color,
     /// Maximum perpendicular distance from the water surface that receives contact foam.
     pub foam_depth: f32,
@@ -571,6 +566,9 @@ pub struct Water3d {
     pub wave_speed: f32,
     /// Maximum distortion scale relative to the viewport dimensions.
     pub refraction_strength: f32,
+    /// Screen-space reflection strength. Set to zero to disable it.
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 1.0))]
+    pub ssr_strength: f32,
     pub fresnel_f0: f32,
     pub roughness: f32,
     /// Mirrors the reflection UV horizontally (`1 - u`), matching standard right-handed
@@ -598,6 +596,7 @@ impl Default for Water3d {
             wave_frequency: 1.2,
             wave_speed: 1.0,
             refraction_strength: 0.025,
+            ssr_strength: 0.65,
             fresnel_f0: 0.02,
             roughness: 0.16,
             planar_reflection_flip_x: true,
@@ -1105,7 +1104,6 @@ mod tests {
         let entity = world.spawn_empty().id();
         let mut interactor = WorldInteractor3d::default();
         state.extract(
-            &[Vec3::ZERO],
             1.0,
             [(entity, &interactor, &GlobalTransform3d::IDENTITY)].into_iter(),
         );
@@ -1120,35 +1118,23 @@ mod tests {
             scale: Vec3::splat(2.0),
             ..Default::default()
         });
-        state.extract(
-            &[Vec3::ZERO],
-            0.5,
-            [(entity, &interactor, &transform)].into_iter(),
-        );
+        state.extract(0.5, [(entity, &interactor, &transform)].into_iter());
         let row = state.rows()[0];
         assert_eq!(row.position_radius, [1., 0., 0., 1.]);
         assert_eq!(row.axis_half_height, [1., 0., 0., 4.]);
         assert_eq!(row.velocity_strength, [2., 0., 0., 1.]);
         let teleported = GlobalTransform3d::from_transform(Transform3d::from_xyz(100.0, 0.0, 0.0));
         interactor.reset_velocity = true;
-        state.extract(
-            &[Vec3::ZERO],
-            0.5,
-            [(entity, &interactor, &teleported)].into_iter(),
-        );
+        state.extract(0.5, [(entity, &interactor, &teleported)].into_iter());
         assert_eq!(state.rows()[0].velocity_strength, [0., 0., 0., 1.]);
         assert!(interactor.reset_velocity);
         interactor.velocity_override = Some(Vec3::Y);
-        state.extract(
-            &[Vec3::ZERO],
-            0.5,
-            [(entity, &interactor, &transform)].into_iter(),
-        );
+        state.extract(0.5, [(entity, &interactor, &transform)].into_iter());
         assert_eq!(state.rows()[0].velocity_strength, [0., 1., 0., 1.]);
     }
 
     #[test]
-    fn bounds_rows_and_prioritizes_the_nearest() {
+    fn retains_all_samples_and_expires_velocity_history() {
         let mut state = WorldInteractorState3d::default();
         let mut world = nara_ecs::World::new();
         let samples: Vec<_> = (0..100)
@@ -1161,31 +1147,20 @@ mod tests {
             })
             .collect();
         state.extract(
-            &[Vec3::X * 99.0],
             1.0,
             samples
                 .iter()
                 .map(|(entity, interactor, transform)| (*entity, interactor, transform)),
         );
-        assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS);
-        assert_eq!(state.rows()[0].position_radius[0], 99.0);
-        assert_eq!(state.rows()[63].position_radius[0], 36.0);
-        // Split-screen multi-camera selection keeps nearest interactors from BOTH cameras!
-        state.extract(
-            &[Vec3::ZERO, Vec3::X * 99.0],
-            1.0,
-            samples
-                .iter()
-                .map(|(entity, interactor, transform)| (*entity, interactor, transform)),
-        );
-        assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS);
-        let mut first_two = [
-            state.rows()[0].position_radius[0],
-            state.rows()[1].position_radius[0],
-        ];
-        first_two.sort_by(f32::total_cmp);
-        assert_eq!(first_two, [0.0, 99.0]);
-        state.extract(&[Vec3::ZERO], 1.0, std::iter::empty());
+        assert_eq!(state.rows().len(), samples.len());
+        for ((entity, row), (expected, _, transform)) in state.samples().zip(&samples) {
+            assert_eq!(entity, *expected);
+            assert_eq!(
+                Vec3::from_slice(&row.position_radius),
+                transform.translation()
+            );
+        }
+        state.extract(1.0, std::iter::empty());
         assert!(state.previous.is_empty() && state.rows().is_empty());
     }
 }

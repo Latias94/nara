@@ -26,6 +26,23 @@ public struct VolumeRay {
     far_length: f32,
 }
 
+public struct VolumeWind {
+    tile: vec4f, // Camera-relative tile phase (XZ), inverse tile size, gust amplitude.
+    flow: vec4f, // Mean direction (XZ), backtrace distance, turbulence strength.
+}
+
+public fn volume_wind_offset(wind: VolumeWind, point: vec2f, footprint: f32,
+    noise_map: texture_2d<f32>, repeat_sampler: sampler) -> vec2f {
+    let weight = 1.0 - smoothstep(0.125, 0.5, footprint * wind.tile.z);
+    if wind.flow.z == 0.0 || weight == 0.0 || (wind.tile.w == 0.0 && wind.flow.w == 0.0) {
+        return vec2f(0.0);
+    }
+    let uv = wind.tile.xy + point * wind.tile.z;
+    let noise = textureSampleLevel(noise_map, repeat_sampler, uv, 0.0) * 2.0 - 1.0;
+    let gust = (0.75 * noise.x + 0.25 * noise.y) * wind.tile.w;
+    return (wind.flow.xy * gust + noise.zw * wind.flow.w) * (wind.flow.z * weight);
+}
+
 public fn volume_texel(view: VolumeView, full_size: vec2u, uv: vec2f) -> vec2i {
     let extent = vec2f(full_size);
     let sample_uv = (view.viewport.xy + uv * view.viewport.zw) / extent;
@@ -218,13 +235,16 @@ struct CloudUniform {
     view: VolumeView,
     sun_direction: vec4f,
     sun_radiance: vec4f,
+    moon_direction: vec4f,
+    moon_radiance: vec4f,
     ambient: vec4f,
+    wind: VolumeWind,
     layer: vec4f, // Base altitude, thickness, coverage, density.
     noise: vec4f, // Camera-relative base phase (XZ), frequency, erosion.
     weather: vec4f, // Camera-relative weather phase (XZ), frequency, contrast.
     shape: vec4f, // Planet radius, anvil bias, forward lobe, silver lining.
     shadow: vec4f, // Camera-relative projection corner (XZ), extent.
-    steps: vec4u,
+    steps: vec4u, // View steps and light steps.
 }
 
 @group(0) @binding(0) var<uniform> clouds: CloudUniform;
@@ -239,6 +259,7 @@ struct CloudUniform {
 @group(0) @binding(9) var history_geometry: texture_2d<f32>;
 @group(0) @binding(10) var shadow_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var weather_map: texture_2d<f32>;
+@group(0) @binding(12) var wind_noise: texture_2d<f32>;
 
 fn radial_altitude(point: vec3f) -> f32 {
     let radius = clouds.shape.x;
@@ -304,7 +325,8 @@ fn cloud_density(point: vec3f, footprint: f32) -> f32 {
     if h <= 0.0 || h >= 1.0 {
         return 0.0;
     }
-    let weather_uv = point.xz * clouds.weather.z + clouds.weather.xy;
+    let position = point.xz - volume_wind_offset(clouds.wind, point.xz, footprint, wind_noise, noise_sampler);
+    let weather_uv = position * clouds.weather.z + clouds.weather.xy;
     let weather_weight = 1.0 - smoothstep(0.025, 0.20, footprint * clouds.weather.z);
     let field = mix(vec3f(0.5), textureSampleLevel(weather_map, noise_sampler, weather_uv, 0.0).rgb, weather_weight);
     let coverage = clouds.layer.z;
@@ -318,8 +340,8 @@ fn cloud_density(point: vec3f, footprint: f32) -> f32 {
     }
     let anvil = clouds.shape.y * tall * smoothstep(0.35, 0.82, h);
     let phase = clouds.noise.xy + 0.34 * (field.gb - 0.5) + anvil * vec2f(0.21, -0.11);
-    let uvw = vec3f(point.x * clouds.noise.z + phase.x, h * clouds.layer.y * clouds.noise.z,
-        point.z * clouds.noise.z + phase.y);
+    let uvw = vec3f(position.x * clouds.noise.z + phase.x, h * clouds.layer.y * clouds.noise.z,
+        position.y * clouds.noise.z + phase.y);
     let threshold = mix(0.79, 0.19, local_coverage) - 0.12 * anvil;
     let mean_shape = smoothstep(threshold - 0.12, threshold + 0.36, 0.48);
     let density = clouds.layer.w * profile * mix(0.65, 1.35, field.b);
@@ -359,6 +381,20 @@ fn light_transmission(point: vec3f, direction: vec3f, footprint: f32) -> f32 {
     let beer = exp(-depth);
     let powder = 1.0 - exp(-2.0 * depth);
     return beer + 0.45 * exp(-0.35 * depth) * powder;
+}
+
+fn cloud_phase(ray: vec3f, direction: vec3f) -> vec2f {
+    let angle = clamp(dot(ray, direction), -1.0, 1.0);
+    let phase = mix(henyey_greenstein(angle, -0.22), henyey_greenstein(angle, clouds.shape.z), 0.80);
+    return vec2f(4.0 * phase, clouds.shape.w * pow(max(angle, 0.0), 8.0));
+}
+
+fn cloud_scattering(point: vec3f, footprint: f32, direct: vec3f, direction: vec3f,
+    phase: vec2f, rim_weight: f32) -> vec3f {
+    if all(direct <= vec3f(0.0)) {
+        return vec3f(0.0);
+    }
+    return direct * (phase.x + phase.y * rim_weight) * light_transmission(point, direction, footprint);
 }
 
 @compute @workgroup_size(8, 8)
@@ -403,12 +439,10 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     if step_length > 0.0 {
         let jitter = volume_jitter(clouds.view, texel);
         let sun = clouds.sun_direction.xyz;
-        let elevation = smoothstep(-0.08, 0.22, sun.y);
-        let weather_tint = mix(vec3f(1.0, 0.53, 0.29), vec3f(0.92, 0.96, 1.0), elevation);
-        let angle = clamp(dot(ray.direction, sun), -1.0, 1.0);
-        let phase = mix(henyey_greenstein(angle, -0.22), henyey_greenstein(angle, clouds.shape.z), 0.80);
-        let rim = clouds.shape.w * pow(max(angle, 0.0), 8.0);
-        let sunlight = clouds.sun_radiance.rgb * weather_tint * smoothstep(-0.08, 0.06, sun.y);
+        let moon = clouds.moon_direction.xyz;
+        let sun_phase = cloud_phase(ray.direction, sun);
+        let moon_phase = cloud_phase(ray.direction, moon);
+        let sunlight = clouds.sun_radiance.rgb;
         var color = vec3f(0.0);
         var visible_opacity = 0.0;
         var transmittance = 1.0;
@@ -421,11 +455,10 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
             if density > 0.0 {
                 let step_transmittance = exp(-density * step_length);
                 let weight = transmittance * (1.0 - step_transmittance);
-                var light = clouds.ambient.rgb;
-                if any(sunlight > vec3f(0.0)) {
-                    let visibility = light_transmission(point, sun, footprint);
-                    light += sunlight * (4.0 * phase + rim * (1.0 - clamp(density / clouds.layer.w, 0.0, 1.0))) * visibility;
-                }
+                let rim_weight = 1.0 - clamp(density / clouds.layer.w, 0.0, 1.0);
+                let light = clouds.ambient.rgb
+                    + cloud_scattering(point, footprint, sunlight, sun, sun_phase, rim_weight)
+                    + cloud_scattering(point, footprint, clouds.moon_radiance.rgb, moon, moon_phase, rim_weight);
                 let relative = ray.origin + ray.direction * distance;
                 let fog_t = volume_fog_transmittance(clouds.view, relative);
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;

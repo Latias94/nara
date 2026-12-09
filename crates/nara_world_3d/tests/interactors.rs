@@ -4,11 +4,13 @@ use nara_app::{App, CoreStage, VirtualTime};
 use nara_asset::AssetPlugin;
 use nara_core::Vec3;
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource};
-use nara_render_3d::Render3dPlugin;
+use nara_render_3d::{Projection3d, Render3dPlugin};
+use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d};
 use nara_world_3d::{
-    World3dPlugin, WorldInteractor3d, WorldInteractorState3d,
-    interactors::WorldInteractorExtractSet,
+    GpuWorldInteractor3d, MAX_WORLD_INTERACTORS, World3dPlugin, WorldInteractor3d,
+    WorldInteractorState3d,
+    interactors::{WorldInteractorExtractSet, select_view_interactors},
 };
 
 #[derive(Default, Resource)]
@@ -19,9 +21,279 @@ fn sample_preview(
     interactors: Query<(Entity, &WorldInteractor3d, &GlobalTransform3d)>,
     mut preview: ResMut<PreviewState>,
 ) {
-    preview
-        .0
-        .extract(&[Vec3::ZERO], time.delta_seconds(), interactors.iter());
+    preview.0.extract(time.delta_seconds(), interactors.iter());
+}
+
+fn orthographic_view(
+    camera: Entity,
+    viewport: ViewportRect,
+    transform: Transform3d,
+    viewport_height: f32,
+) -> ExtractedView {
+    let projection = Projection3d::Orthographic {
+        viewport_height,
+        near: 0.1,
+        far: 100.0,
+    };
+    ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::PrimaryWindow,
+        order: 0,
+        viewport,
+        mapping: projection
+            .view_mapping(transform.affine().into(), viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Load,
+    }
+}
+
+#[test]
+fn base_influence_outranks_closer_wake_margin_candidates() {
+    let mut world = nara_ecs::World::new();
+    let viewport = ViewportRect::new(160, 0, 160, 160).unwrap();
+    let view = orthographic_view(
+        world.spawn_empty().id(),
+        viewport,
+        Transform3d::from_xyz(42.0, 0.0, 0.0),
+        4.0,
+    );
+    let mut candidate = |x, z, half_height, falloff, identifier| {
+        (
+            world.spawn_empty().id(),
+            GpuWorldInteractor3d {
+                position_radius: [x, 0.0, z, 0.1],
+                axis_half_height: [0.0, 1.0, 0.0, half_height],
+                velocity_strength: [1.0, 0.0, 0.0, 1.0],
+                params: [falloff, 1.0, identifier, 0.0],
+            },
+        )
+    };
+    let mut margin_only: Vec<_> = (0..MAX_WORLD_INTERACTORS)
+        .map(|i| candidate(0.0, -1.0, 0.0, 0.2, i as f32))
+        .collect();
+    // An axial capsule points up, so its height does not extend into the view horizontally.
+    let upright = candidate(46.0, -1.0, 4.0, 0.2, 64.0);
+    let from_falloff = candidate(44.25, -70.0, 0.0, 0.2, 65.0);
+    let visible_hull = candidate(42.0, -75.0, 0.0, 0.2, 66.0);
+    let mut samples = margin_only.clone();
+    samples.extend([upright, visible_hull, from_falloff]);
+
+    let select = |samples: &[(Entity, GpuWorldInteractor3d)], focus, margin| {
+        select_view_interactors(&view, samples, focus, margin, |_| true)
+            .rows()
+            .iter()
+            .map(|row| row.params[2])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(select(&samples, None, 0.0), [65.0, 66.0]);
+    margin_only.sort_by_key(|(entity, _)| *entity);
+    let expected: Vec<_> = [65.0, 66.0, 64.0]
+        .into_iter()
+        .chain(margin_only.iter().map(|(_, row)| row.params[2]))
+        .take(MAX_WORLD_INTERACTORS)
+        .collect();
+    assert_eq!(select(&samples, None, 121.0), expected);
+    samples.reverse();
+    assert_eq!(select(&samples, None, 121.0), expected);
+
+    let near_focus = [
+        candidate(42.0, -5.0, 0.0, 0.2, 67.0),
+        candidate(42.0, -3.0, 0.0, 0.2, 68.0),
+        candidate(42.0, -4.0, 0.0, 0.2, 69.0),
+    ];
+    assert_eq!(
+        select(&near_focus, Some(Vec3::new(42.0, 0.0, -4.0)), 0.0),
+        [69.0, 68.0, 67.0]
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod native {
+    use std::sync::Arc;
+
+    use nara_core::{Color, Vec2};
+    use nara_ecs::World;
+    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass};
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        ViewDimension, build_image_render_frame_packet,
+        gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
+    };
+    use nara_render_data::RenderLayers;
+    use nara_world_3d::{FoliageField3d, Heightfield3dAsset, install_world_3d_features};
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn split_views_preserve_active_trampling_and_recovering_footprints_over_the_row_budget() {
+        const PANEL_WIDTH: u32 = 280;
+        const WIDTH: u32 = 2 * PANEL_WIDTH;
+        const HEIGHT: u32 = 288;
+        const RIGHT: f32 = 42.0;
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .expect("native WGPU adapter");
+        let adapter = gpu.adapter().get_info();
+        eprintln!(
+            "Foliage probe adapter: {} ({:?})",
+            adapter.name, adapter.backend
+        );
+        if std::env::var("WGPU_BACKEND").as_deref() == Ok("vulkan") {
+            assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        }
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut pass = Gpu3dPass::default();
+        install_world_3d_features(&mut pass);
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewDimension::ThreeD, pass)
+            .unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn((
+            AmbientLight {
+                color: Color::WHITE,
+                intensity: 0.9,
+            },
+            RenderLayers::ALL,
+        ));
+        let heightfield =
+            Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(2.6, 1.3), 1.0).unwrap());
+        let mut grass = FoliageField3d::new(heightfield);
+        grass.spacing = 0.135;
+        grass.blade_width = 0.082;
+        grass.blade_height_min = 0.95;
+        grass.blade_height_max = 1.10;
+        grass.max_blades = 1024;
+        grass.wind_strength = 0.0;
+        grass.view_distance = 20.0;
+        grass.dry_tip_color = grass.tip_color;
+        let image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(WIDTH, HEIGHT).unwrap(),
+        )
+        .unwrap();
+        let mut views = ExtractedViews::default();
+        for (panel, x) in [0.0, RIGHT].into_iter().enumerate() {
+            let layers = RenderLayers::layer(panel as u8);
+            world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0), layers));
+            let pose =
+                Transform3d::looking_at(Vec3::new(x, 2.7, 7.0), Vec3::new(x, 1.45, 0.0), Vec3::Y)
+                    .unwrap();
+            let camera = world.spawn((Camera3d::default(), pose, layers)).id();
+            let viewport =
+                ViewportRect::new(panel as u32 * PANEL_WIDTH, 0, PANEL_WIDTH, HEIGHT).unwrap();
+            let mut view = orthographic_view(camera, viewport, pose, 3.6);
+            view.target = RenderTarget::Image(image.image());
+            view.order = panel as i32;
+            view.load = if panel == 0 {
+                ViewLoadOp::Clear(Color::BLACK)
+            } else {
+                ViewLoadOp::ClearViewport(Color::BLACK)
+            };
+            views.push(view);
+        }
+        let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let mut frame_index = 0;
+        let mut draw = |world: &World| {
+            let packet = build_image_render_frame_packet(generation, frame_index, &views, image)
+                .unwrap()
+                .unwrap();
+            frame_index += 1;
+            let input = RenderInput::capture(world, packet);
+            let (output, report) = renderer.render_to_image(world, &input).unwrap();
+            let bytes = readback_rgba8(&gpu, output.native_texture().unwrap()).unwrap();
+            renderer.check_errors().unwrap();
+            (bytes, report.work)
+        };
+        let canopy = |bytes: &[u8]| {
+            let mut counts = [0; 2];
+            for row in bytes
+                .chunks_exact(WIDTH as usize * 4)
+                .take(HEIGHT as usize / 2)
+            {
+                for (panel, pixels) in row.chunks_exact(PANEL_WIDTH as usize * 4).enumerate() {
+                    counts[panel] += pixels
+                        .chunks_exact(4)
+                        .filter(|rgba| {
+                            rgba[1] > rgba[0].saturating_add(13)
+                                && rgba[1] > rgba[2].saturating_add(26)
+                        })
+                        .count();
+                }
+            }
+            counts
+        };
+        let check_allocations = |work: WgpuNativeWorkStats| {
+            assert_eq!(work.created_buffer_calls, 0, "{work:?}");
+            assert_eq!(work.created_texture_calls, 0, "{work:?}");
+            assert_eq!(work.created_geometry_bind_group_calls, 0, "{work:?}");
+        };
+        let step = |app: &mut App, frames| {
+            for _ in 0..frames {
+                app.update_with_delta(Duration::from_millis(50)).unwrap();
+            }
+        };
+        step(&mut app, 1);
+        for _ in 0..3 {
+            draw(app.world());
+        }
+        let (still, work) = draw(app.world());
+        check_allocations(work);
+        let baseline = canopy(&still);
+
+        let world = app.world_mut().unwrap();
+        let contact = WorldInteractor3d {
+            shape: nara_world_3d::InteractorShape3d::Sphere { radius: 0.6 },
+            radius_falloff: 0.6,
+            ..Default::default()
+        };
+        let right_foot = world
+            .spawn((contact, Transform3d::from_xyz(RIGHT, 1.38, 0.0)))
+            .id();
+        for i in 0..MAX_WORLD_INTERACTORS {
+            let x = (i % 8) as f32 * 0.16 - 0.56;
+            let z = (i / 8) as f32 * 0.05 + 0.38;
+            world.spawn((contact, Transform3d::from_xyz(x, 1.38, z)));
+        }
+        step(&mut app, 1);
+        let state = app.world().resource::<WorldInteractorState3d>();
+        assert_eq!(state.rows().len(), MAX_WORLD_INTERACTORS + 1);
+        assert!(state.samples().any(|(entity, _)| entity == right_foot));
+        let (active, work) = draw(app.world());
+        check_allocations(work);
+        let pressed = canopy(&active);
+        for panel in 0..2 {
+            assert!(
+                baseline[panel] > 1_000 && pressed[panel] * 4 < baseline[panel] * 3,
+                "canopy should flatten in both panels: {baseline:?} -> {pressed:?}"
+            );
+        }
+
+        assert!(app.world_mut().unwrap().despawn(right_foot));
+        let recovered = [6, 10, 30].map(|frames| {
+            step(&mut app, frames);
+            let (pixels, work) = draw(app.world());
+            check_allocations(work);
+            let counts = canopy(&pixels);
+            assert_eq!(counts[0], pressed[0], "the left camera stays trampled");
+            counts[1]
+        });
+        eprintln!(
+            "Canopy pixels: baseline {baseline:?}, trampled {pressed:?}, right recovery {recovered:?}"
+        );
+        assert!(pressed[1] < recovered[0] && recovered[0] < recovered[1]);
+        assert!(recovered[1] < baseline[1]);
+        assert_eq!(recovered[2], baseline[1]);
+    }
 }
 
 #[test]

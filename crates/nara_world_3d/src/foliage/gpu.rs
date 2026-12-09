@@ -7,17 +7,21 @@ use std::{
 use crate::shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
-use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView, WorldWind3dView};
-use nara_render_core::gpu::{GpuContext, WgpuRenderError};
+use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_core::{
+    RenderViewId,
+    gpu::{GpuContext, WgpuRenderError},
+};
 
 use crate::{
-    GpuWorldInteractor3d, Heightfield3dAsset, WorldInteractorGpuBuffer,
+    Heightfield3dAsset,
     clipmap::{MAX_RINGS, ring_transforms},
     gpu::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
         sampler_entry, sampler_layout, texture_entry, texture_layout,
     },
     heightfield::SharedHeightfieldBuffers,
+    interactors::interactor_buffer,
 };
 
 use super::{FoliageField3d, TerrainClipmap};
@@ -65,7 +69,6 @@ impl FoliageUniform {
         view: &RenderFeature3dView<'_>,
         elapsed: f64,
         device_capacity: u32,
-        interactor_count: u32,
     ) -> Option<Self> {
         let field = &surface.component;
         let splats = &field.heightfield;
@@ -249,7 +252,7 @@ impl FoliageUniform {
             ],
             world_wind,
             wind_tile,
-            interactors: [interactor_count, 0, 0, 0],
+            interactors: [0; 4],
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
                 field.root_color,
@@ -259,6 +262,16 @@ impl FoliageUniform {
             ]
             .map(|color| rgb(color).extend(0.0).to_array()),
         })
+    }
+
+    pub(super) fn set_interactor_count(&mut self, count: u32) {
+        self.interactors[0] = count;
+    }
+
+    pub(super) fn interactor_margin(&self) -> f32 {
+        // Matches the blade reach used by the foliage cull shader.
+        let maximum_bend = (self.wind[2] + 0.31).max(0.97);
+        self.blade[2] * (1.0 + maximum_bend) + self.blade[0] * 1.27
     }
 
     fn workgroups(&self) -> u32 {
@@ -417,6 +430,12 @@ struct MotionBindings {
     group: wgpu::BindGroup,
 }
 
+struct ViewMotion {
+    interactors: wgpu::Buffer,
+    bindings: Option<MotionBindings>,
+    last_used: u64,
+}
+
 pub(super) struct FoliageGpu {
     compute: [wgpu::ComputePipeline; 3],
     compute_layout: wgpu::BindGroupLayout,
@@ -426,8 +445,7 @@ pub(super) struct FoliageGpu {
     render_layout: wgpu::BindGroupLayout,
     motion_layout: wgpu::BindGroupLayout,
     wind_sampler: wgpu::Sampler,
-    interactors: WorldInteractorGpuBuffer,
-    motion: Option<MotionBindings>,
+    motion: HashMap<RenderViewId, ViewMotion>,
     pipeline_layout: wgpu::PipelineLayout,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
@@ -540,8 +558,7 @@ impl FoliageGpu {
             render_layout,
             motion_layout,
             wind_sampler,
-            interactors: WorldInteractorGpuBuffer::new(gpu),
-            motion: None,
+            motion: HashMap::new(),
             pipelines: HashMap::new(),
             heightfield_buffers,
             fields: HashMap::new(),
@@ -550,44 +567,40 @@ impl FoliageGpu {
         }
     }
 
-    /// Updates the fixed-capacity buffer shared by all views of this snapshot via the frame ring.
-    pub(super) fn upload_interactors(
-        &self,
+    pub(super) fn prepare_motion(
+        &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        rows: &[GpuWorldInteractor3d],
-    ) -> Result<(), WgpuRenderError> {
-        if !rows.is_empty() {
-            let count = rows.len().min(crate::interactors::MAX_WORLD_INTERACTORS);
-            let mut staged =
-                [GpuWorldInteractor3d::zeroed(); crate::interactors::MAX_WORLD_INTERACTORS];
-            staged[..count].copy_from_slice(&rows[..count]);
-            let bytes = bytemuck::cast_slice(&staged);
-            let source = gpu.upload_buffer(
-                "nara_foliage_interactors_upload",
-                wgpu::BufferUsages::COPY_SRC,
-                bytes,
-            )?;
+        view: &RenderFeature3dView<'_>,
+        upload: Option<(&wgpu::Buffer, Range<u64>)>,
+    ) {
+        let motion = self
+            .motion
+            .entry(view.view.id)
+            .or_insert_with(|| ViewMotion {
+                interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
+                bindings: None,
+                last_used: self.submission,
+            });
+        motion.last_used = self.submission;
+        if let Some((source, range)) = upload {
             gpu.encoder().copy_buffer_to_buffer(
-                &source,
+                source,
+                range.start,
+                &motion.interactors,
                 0,
-                self.interactors.buffer(),
-                0,
-                (count * size_of::<GpuWorldInteractor3d>()) as u64,
+                range.end - range.start,
             );
         }
-        Ok(())
-    }
-
-    pub(super) fn prepare_motion(&mut self, device: &wgpu::Device, wind: &WorldWind3dView<'_>) {
-        if self.motion.as_ref().is_some_and(|cached| {
+        let wind = &view.wind;
+        if motion.bindings.as_ref().is_some_and(|cached| {
             cached.noise_residency.strong_count() > 0
                 && Weak::ptr_eq(&cached.noise_residency, &wind.noise_residency)
         }) {
             return;
         }
-        self.motion = Some(MotionBindings {
+        motion.bindings = Some(MotionBindings {
             noise_residency: wind.noise_residency.clone(),
-            group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+            group: gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_foliage3d_motion"),
                 layout: &self.motion_layout,
                 entries: &[
@@ -595,7 +608,7 @@ impl FoliageGpu {
                     sampler_entry(1, &self.wind_sampler),
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: self.interactors.buffer().as_entire_binding(),
+                        resource: motion.interactors.as_entire_binding(),
                     },
                 ],
             }),
@@ -612,6 +625,8 @@ impl FoliageGpu {
 
     pub(super) fn begin_submission(&mut self) {
         self.submission = self.submission.saturating_add(1);
+        self.motion
+            .retain(|_, motion| self.submission - motion.last_used <= RESIZE_DELAY);
         // Each submission uses a contiguous prefix, so only its idle suffix can expire.
         while self
             .slots
@@ -626,12 +641,14 @@ impl FoliageGpu {
     }
 
     pub(super) fn prune_bindings(&mut self) {
-        if self
-            .motion
-            .as_ref()
-            .is_some_and(|motion| motion.noise_residency.strong_count() == 0)
-        {
-            self.motion = None;
+        for motion in self.motion.values_mut() {
+            if motion
+                .bindings
+                .as_ref()
+                .is_some_and(|bindings| bindings.noise_residency.strong_count() == 0)
+            {
+                motion.bindings = None;
+            }
         }
         self.fields
             .retain(|_, field| field.source.strong_count() > 0);
@@ -833,9 +850,14 @@ impl FoliageGpu {
             .clone()
     }
 
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, draws: Range<usize>) {
-        let motion = self
-            .motion
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: RenderViewId,
+        draws: Range<usize>,
+    ) {
+        let motion = self.motion[&view]
+            .bindings
             .as_ref()
             .expect("prepared foliage has motion bindings");
         pass.set_bind_group(2, &motion.group, &[]);

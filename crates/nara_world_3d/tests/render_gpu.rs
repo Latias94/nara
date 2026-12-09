@@ -173,12 +173,14 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         roughness: 0.9,
         metallic: 0.0,
         uv_scale: 0.0,
+        ..Default::default()
     };
     terrain.layers[1] = TerrainLayer3d {
         base_color: Color::rgb(0.10, 0.85, 0.14),
         roughness: 0.9,
         metallic: 0.0,
         uv_scale: 0.0,
+        ..Default::default()
     };
     terrain.lod_rings = 3;
     terrain.ring_grid_resolution = 16;
@@ -320,6 +322,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         roughness: 0.9,
         metallic: 0.0,
         uv_scale: 0.0,
+        ..Default::default()
     };
     world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
     world.spawn((

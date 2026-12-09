@@ -6,8 +6,9 @@ use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dVie
 use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
 
 use crate::gpu::{
-    CascadeUniform, ComponentQuery, VolumeInputs, VolumePass, VolumeView, rgb, sampler_layout,
-    shader_module, texture_layout, volume_extent, volume_texture,
+    CascadeUniform, ComponentQuery, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
+    VolumeWind, repeat_linear_sampler, rgb, sampler_layout, shader_module, texture_layout,
+    volume_extent, volume_texture,
 };
 
 /// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
@@ -23,6 +24,7 @@ struct GodrayUniform {
     radiance: [f32; 4],
     scattering: [f32; 4],
     dust: [f32; 4],
+    wind: VolumeWind,
     steps: [u32; 4],
 }
 
@@ -31,6 +33,7 @@ const LABEL: &str = "nara_volumetric_godrays";
 struct GodrayGpu {
     pass: VolumePass,
     sampler: wgpu::Sampler,
+    wind_sampler: wgpu::Sampler,
 }
 
 impl GodrayGpu {
@@ -68,9 +71,14 @@ impl GodrayGpu {
                     wgpu::TextureViewDimension::D2Array,
                 ),
                 sampler_layout(5, compute, wgpu::SamplerBindingType::Comparison),
+                sampler_layout(13, compute, wgpu::SamplerBindingType::Filtering),
             ],
         );
-        Self { pass, sampler }
+        Self {
+            pass,
+            sampler,
+            wind_sampler: repeat_linear_sampler(gpu.device(), LABEL),
+        }
     }
 }
 
@@ -79,6 +87,7 @@ impl GodrayGpu {
 pub struct VolumetricGodraysFeature3d {
     query: ComponentQuery<VolumetricGodrays3d>,
     config: Option<VolumetricGodrays3d>,
+    atmospheres: VolumeAtmospheres,
     gpu: Option<GodrayGpu>,
 }
 
@@ -103,12 +112,14 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         true
     }
 
-    fn extract(&mut self, world: &World, _: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.config = self
             .query
             .first_enabled(world, |rays| rays.enabled)
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
+        self.atmospheres
+            .capture(world, frame, self.config.is_some());
         if let Some(state) = &mut self.gpu {
             state.pass.prune_bindings(self.config.is_some());
         }
@@ -127,18 +138,36 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         else {
             return Ok(());
         };
-        let radiance = rgb(rays.tint) * cascades.light_radiance * rays.intensity;
+        let toward_caster = -cascades.light_direction;
+        let direct = if cascades.is_dominant {
+            view.lighting.sun_radiance
+        } else {
+            cascades.light_radiance
+        };
+        // The CSM supplies the ray direction and occlusion. Use the closer celestial body's
+        // illumination to bound the caster radiance when cameras have different skies.
+        let incident = self.atmospheres.get(view).map_or(direct, |sky| {
+            let celestial =
+                if toward_caster.dot(sky.sun_direction) >= toward_caster.dot(sky.moon_direction) {
+                    rgb(sky.sun_color) * sky.sun_intensity
+                } else {
+                    rgb(sky.moon_color) * sky.moon_intensity
+                };
+            direct.min(celestial)
+        });
+        let radiance = rgb(rays.tint) * incident * rays.intensity;
         if radiance.max_element() <= 0.0 {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
-        let phase = VolumeView::advected_phase(view, Vec2::ZERO, 0.0, rays.dust_scale, 256.0);
+        let phase =
+            VolumeView::advected_phase(view, Vec2::ZERO, 0.0, f64::from(rays.dust_scale), 256.0);
         let vertical_phase = (f64::from(VolumeView::origin(view).y) * f64::from(rays.dust_scale))
             .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {
             view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
             csm: cascades.into(),
-            sun_direction: (-cascades.light_direction).extend(0.0).to_array(),
+            sun_direction: toward_caster.extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
             scattering: [
                 rays.density,
@@ -147,6 +176,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 rays.dust_scale,
             ],
             dust: [phase.x, vertical_phase, phase.y, 0.0],
+            wind: VolumeWind::new(view),
             steps: [rays.ray_steps, 0, 0, 0],
         };
         let state = self.gpu.get_or_insert_with(|| GodrayGpu::new(gpu));
@@ -159,6 +189,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 source: cascades.shadow_map,
                 sampler: &state.sampler,
                 weather: None,
+                wind_sampler: Some(&state.wind_sampler),
             },
             |valid| {
                 uniform.view = uniform.view.with_history(valid);

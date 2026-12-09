@@ -25,7 +25,7 @@ pub use godrays::{VolumetricGodrays3d, VolumetricGodraysFeature3d};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use interactors::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
-    WorldInteractorGpuBuffer, WorldInteractorState3d,
+    WorldInteractorState3d,
 };
 pub use nara_render_data::WaterFloater3d;
 pub use nara_render_data::{FoliageField3dSource, Terrain3dSource};

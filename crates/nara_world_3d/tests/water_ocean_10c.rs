@@ -753,6 +753,8 @@ mod native {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let camera = world.spawn(Camera3d::default()).id();
+        // Foam visibility depends on incident light just like the rest of the water surface.
+        sun(world, Vec3::new(-4.0, 12.0, 8.0), 2.8);
         let water_settings = Water3d {
             wave_amplitude: 0.0,
             foam_depth: 0.0,

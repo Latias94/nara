@@ -5,13 +5,37 @@ use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
+
+/// One material in the terrain's four-channel splat map.
+///
+/// PNGs imported by `nara.image` use `compression: Rgba8` by default. Set `srgb: false`
+/// for data maps and `normal_map: true` for normal-map mip filtering. Cooked container
+/// compression can stay on `Auto`. Missing images and products with a different pixel format
+/// or color space use the layer tint, heightfield normal, or scalar roughness and full ambient
+/// visibility for their respective slots.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct TerrainLayer3d {
     pub base_color: Color,
     pub roughness: f32,
     pub metallic: f32,
-    /// Repeats of the procedural detail per local unit.
+    /// Texture or procedural detail repeats per terrain-local unit.
+    #[schema(default = 0.25)]
     pub uv_scale: f32,
+    /// Optional sRGB RGBA8 image. Its RGB multiplies `base_color`.
+    #[schema(default)]
+    pub base_color_texture: Option<AssetProductRef>,
+    /// Optional linear RGBA8 image with tangent-space normals in RGB.
+    #[schema(default)]
+    pub normal_texture: Option<AssetProductRef>,
+    /// Optional linear RGBA8 image. R multiplies `roughness`, and G attenuates indirect light.
+    #[schema(default)]
+    pub roughness_ao_texture: Option<AssetProductRef>,
+    /// Exponent shaping the triplanar projection weights.
+    #[schema(default = 4.0)]
+    pub triplanar_blend_sharpness: f32,
+    /// Center of the blend from XZ to triplanar, measured as `1 - normal.y` in terrain space.
+    #[schema(default = 0.35)]
+    pub triplanar_slope_threshold: f32,
 }
 
 impl Default for TerrainLayer3d {
@@ -20,7 +44,12 @@ impl Default for TerrainLayer3d {
             base_color: Color::rgb(0.21, 0.33, 0.13),
             roughness: 0.85,
             metallic: 0.0,
-            uv_scale: 1.0,
+            uv_scale: 0.25,
+            base_color_texture: None,
+            normal_texture: None,
+            roughness_ao_texture: None,
+            triplanar_blend_sharpness: 4.0,
+            triplanar_slope_threshold: 0.35,
         }
     }
 }
