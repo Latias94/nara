@@ -1,6 +1,6 @@
 use nara_asset::model::MeshTopology;
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4};
-use nara_render_core::{Extent2d, gpu::PooledTextureDescriptor};
+use nara_render_core::{Extent2d, ViewMapping3d, gpu::PooledTextureDescriptor};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
@@ -10,7 +10,7 @@ use super::{
     instances::Draw,
     material::Alpha,
     pipeline::DEPTH_FORMAT,
-    scene::{Camera, Scene, ViewData, rebase_projection},
+    scene::{Camera, Scene, ViewData},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -20,8 +20,33 @@ mod render_tests;
 pub(super) const CASCADE_COUNT: usize = 3;
 const NORMAL_OFFSET_TEXELS: f32 = 0.6;
 
+/// A shadow projection anchored before its translation can lose precision in f32.
+#[derive(Clone, Copy)]
+pub(super) struct ShadowProjection {
+    pub(super) origin: Vec3,
+    pub(super) relative: Mat4,
+}
+
+impl ShadowProjection {
+    pub(super) fn relative_to(self, origin: Vec3) -> Mat4 {
+        let delta = origin.as_dvec3() - self.origin.as_dvec3();
+        let translation = self.relative.as_dmat4() * delta.extend(1.0);
+        Mat4::from_cols(
+            self.relative.x_axis,
+            self.relative.y_axis,
+            self.relative.z_axis,
+            translation.as_vec4(),
+        )
+    }
+
+    pub(super) fn world_to_clip(self) -> Mat4 {
+        self.relative_to(Vec3::ZERO)
+    }
+}
+
 pub(super) struct Cascades {
-    pub(super) matrices: [Mat4; CASCADE_COUNT],
+    pub(super) matrices: [ShadowProjection; CASCADE_COUNT],
+    near_center_relative: Vec3,
     splits: [f32; CASCADE_COUNT],
     texel_sizes: [f32; CASCADE_COUNT],
     inverse_depth_spans: [f32; CASCADE_COUNT],
@@ -54,25 +79,30 @@ impl Cascades {
         };
         let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
         let light_transform = Affine3A::from_mat4(light_from_world);
+        let origin = camera.relative_origin(None);
+        let mapping = ViewMapping3d::new(camera.relative_clip(origin))?;
+        let near_center_relative = mapping.ray(Vec2::ZERO)?.origin();
+        let relative_to_light = |bounds: Aabb3d| {
+            bounds
+                .transformed(Affine3A::from_translation(-origin))?
+                .transformed(light_transform)
+        };
         let caster_bounds: Vec<_> = scene
             .instances
             .draws
             .iter()
             .filter_map(|draw| {
-                (layers.intersects(draw.layers) && casts_shadow(scene, draw))
-                    .then_some(draw.bounds)??
-                    .transformed(light_transform)
+                let bounds = (layers.intersects(draw.layers) && casts_shadow(scene, draw))
+                    .then_some(draw.bounds)??;
+                relative_to_light(bounds)
             })
-            .chain(
-                feature_bounds
-                    .iter()
-                    .filter_map(|bounds| bounds.transformed(light_transform)),
-            )
+            .chain(feature_bounds.iter().copied().filter_map(relative_to_light))
             .collect();
 
-        let far_center_clip = camera.mapping.clip_to_world_matrix().w_axis;
+        let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
+        let far_center_clip = mapping.clip_to_world_matrix().w_axis;
         let far_center = far_center_clip.truncate() / far_center_clip.w;
-        let finite_far = camera.distance(far_center);
+        let finite_far = distance(far_center);
         let last = if finite_far.is_finite() && finite_far > 0.0 {
             finite_far.min(config.shadow_distance)
         } else {
@@ -82,7 +112,14 @@ impl Cascades {
             return None;
         }
 
-        let near = camera.distance(camera.eye.truncate()).abs().max(0.01);
+        let relative_eye = mapping.clip_to_world_matrix().z_axis;
+        let near = if relative_eye.w == 0.0 {
+            0.01
+        } else {
+            distance(relative_eye.truncate() / relative_eye.w)
+                .abs()
+                .max(0.01)
+        };
         let splits = std::array::from_fn(|i| {
             let fraction = (i + 1) as f32 / CASCADE_COUNT as f32;
             let linear = last * fraction;
@@ -99,12 +136,15 @@ impl Cascades {
             Vec2::new(1.0, -1.0),
             Vec2::ONE,
         ]
-        .map(|corner| camera.mapping.ray(corner));
+        .map(|corner| mapping.ray(corner));
         let [Some(a), Some(b), Some(c), Some(d)] = rays else {
             return None;
         };
         let rays = [a, b, c, d];
-        let mut matrices = [Mat4::IDENTITY; CASCADE_COUNT];
+        let mut matrices = [ShadowProjection {
+            origin,
+            relative: Mat4::IDENTITY,
+        }; CASCADE_COUNT];
         let mut texel_sizes = [0.0; CASCADE_COUNT];
         let mut inverse_depth_spans = [0.0; CASCADE_COUNT];
         for (index, matrix) in matrices.iter_mut().enumerate() {
@@ -121,9 +161,9 @@ impl Cascades {
                 if rate <= 0.0 {
                     return None;
                 }
-                let origin = camera.distance(ray.origin());
-                corners[corner] = ray.point_at((start - origin) / rate);
-                corners[corner + 4] = ray.point_at((end - origin) / rate);
+                let distance = distance(ray.origin());
+                corners[corner] = ray.point_at((start - distance) / rate);
+                corners[corner + 4] = ray.point_at((end - distance) / rate);
             }
             let fit = fit_cascade(
                 corners,
@@ -131,13 +171,15 @@ impl Cascades {
                 &caster_bounds,
                 resolution,
                 margin,
+                origin,
             )?;
-            *matrix = fit.matrix;
+            matrix.relative = fit.matrix;
             texel_sizes[index] = fit.texel_size;
             inverse_depth_spans[index] = fit.inverse_depth_span;
         }
         Some(Self {
             matrices,
+            near_center_relative,
             splits,
             texel_sizes,
             inverse_depth_spans,
@@ -153,14 +195,17 @@ impl Cascades {
         let origin = Vec4::from_array(data.camera_world_origin).truncate();
         data.shadow_matrices = self
             .matrices
-            .map(|matrix| rebase_projection(matrix, origin).to_cols_array_2d());
+            .map(|matrix| matrix.relative_to(origin).to_cols_array_2d());
         data.shadow_splits[..CASCADE_COUNT].copy_from_slice(&self.splits);
         data.shadow_splits[3] = self.overlap;
         data.shadow_texel_sizes[..CASCADE_COUNT].copy_from_slice(&self.texel_sizes);
         data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
         data.shadow_depth_axis = camera
             .depth_axis
-            .extend((origin - camera.near_center).dot(camera.depth_axis))
+            .extend(
+                (origin - self.matrices[0].origin - self.near_center_relative)
+                    .dot(camera.depth_axis),
+            )
             .to_array();
         data.counts[2] = self.light as u32 + 1;
     }
@@ -172,7 +217,7 @@ impl Cascades {
     ) -> RenderFeature3dCascades<'a> {
         RenderFeature3dCascades {
             shadow_map,
-            matrices: self.matrices,
+            matrices: self.matrices.map(ShadowProjection::world_to_clip),
             light_direction: self.light_direction,
             light_radiance: self.light_radiance,
             is_dominant: self.light == 0,
@@ -238,6 +283,7 @@ fn fit_cascade(
     caster_bounds: &[Aabb3d],
     resolution: u32,
     margin: f32,
+    origin: Vec3,
 ) -> Option<CascadeFit> {
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
@@ -252,7 +298,15 @@ fn fit_cascade(
     let radius = radius / (1.0 - 2.0 * margin / resolution as f32);
     let texel = 2.0 * radius / resolution as f32;
     let center = light_from_world.transform_point3(center);
-    let center_xy = (center.truncate() / texel).round() * texel;
+    // Keep the grid anchored in world space even as the camera-relative origin moves.
+    let grid_origin = light_from_world
+        .as_dmat4()
+        .transform_vector3(origin.as_dvec3())
+        .truncate();
+    let texel64 = f64::from(texel);
+    let center_xy = (((center.truncate().as_dvec2() + grid_origin) / texel64).round() * texel64
+        - grid_origin)
+        .as_vec2();
     let min_xy = center_xy - Vec2::splat(radius);
     let max_xy = center_xy + Vec2::splat(radius);
 

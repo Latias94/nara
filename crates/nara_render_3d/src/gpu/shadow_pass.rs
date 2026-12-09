@@ -156,7 +156,7 @@ pub(super) struct ShadowCommand {
 fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {
     const _: () = assert!(local_shadows::MAX_TILES <= u64::BITS);
     cameras.iter().enumerate().fold(0, |mask, (index, camera)| {
-        if bounds.is_none_or(|bounds| camera.frustum.intersects_aabb(bounds)) {
+        if bounds.is_none_or(|bounds| camera.intersects(bounds)) {
             mask | (1 << index)
         } else {
             mask

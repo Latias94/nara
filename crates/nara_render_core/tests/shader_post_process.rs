@@ -233,3 +233,202 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
     );
     runtime.finish().unwrap();
 }
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_is_ready() {
+    use std::time::{Duration, Instant};
+
+    use nara_app::{App, RuntimeInstance};
+    use nara_asset::{
+        AssetAppExt, AssetEventKind, AssetEvents, AssetPlugin, AssetProductRef, AssetStates,
+        Assets, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource, load_asset_product_sync,
+        reload_asset_product_sync, set_runtime_asset_source,
+    };
+    use nara_render_core::{
+        Extent2d, RenderImage2d, RenderImagePacket, RenderPlugin, RenderWindowPacket,
+        gpu::{
+            CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, readback_rgba8,
+            write_rgba8_png,
+        },
+        graph::PassId,
+        runtime_integration::build_window_overlay_frame_packet,
+    };
+    use nara_window::{WindowId, WindowResolution};
+
+    const PASS: PassId = PassId("test.post_process_asset_replacement");
+    let reference =
+        AssetProductRef::primary("0193a100-1111-7000-8000-000000000063".parse().unwrap());
+    let source = |body: &str| {
+        let wgsl = format!(
+            "{BINDINGS}\n@fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {{ {body} }}"
+        );
+        RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+            .with_product_overrides(
+                [(
+                    reference,
+                    NpakEntryKind::PostProcessShader,
+                    wgsl.into_bytes(),
+                )],
+                None,
+            )
+    };
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, RenderPlugin::default()))
+        .unwrap();
+    app.set_asset_source(source("return vec4f(1.0, 0.0, 0.0, 1.0);"))
+        .unwrap();
+    let handle =
+        load_asset_product_sync::<PostProcessShaderAsset>(app.world_mut().unwrap(), reference)
+            .unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let packet = build_window_overlay_frame_packet(
+        runtime.generation(),
+        1,
+        RenderWindowPacket {
+            id: WindowId::new(1),
+            resolution: WindowResolution::new(extent.width, extent.height),
+            present_mode: Default::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .with_image_target(image)
+    .unwrap();
+    let mut renderer = Renderer::new(
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap(),
+    );
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PASS,
+            PostProcessStage::AfterToneMapping,
+            CustomPostProcess::new(handle).with_target_filter(|_| true),
+        )
+        .unwrap();
+    let draw = |renderer: &mut Renderer, runtime: &RuntimeInstance| {
+        let world = runtime.world();
+        let input = RenderInput::capture(world, packet.clone());
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let rgba = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
+        renderer.check_errors().unwrap();
+        rgba
+    };
+    let reload = |runtime: &mut RuntimeInstance, body| {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    set_runtime_asset_source(world, source(body)).unwrap();
+                    reload_asset_product_sync::<PostProcessShaderAsset>(world, reference)
+                })
+            })
+            .unwrap()
+            .output
+    };
+
+    let red = draw(&mut renderer, &runtime);
+    assert_eq!(red[..4], [255, 0, 0, 255]);
+    // The green PSO is in flight when the author makes an invalid edit.
+    assert_eq!(
+        reload(&mut runtime, "return vec4f(0.0, 1.0, 0.0, 1.0);").unwrap(),
+        handle
+    );
+    assert_eq!(draw(&mut renderer, &runtime), red);
+    let world = runtime.world();
+    let usable = world.resource::<AssetStates>().version(handle.id());
+    let revision = world
+        .resource::<Assets<PostProcessShaderAsset>>()
+        .slot_revision(handle);
+    for body in [
+        "return vec4f(1.0;",
+        "return vec3f(1.0);",
+        "if p.x > 0.0 { return textureSample(scene, linear_sampler, vec2f(0.5)); } return vec4f(0.0);",
+    ] {
+        let error = reload(&mut runtime, body).unwrap_err();
+        assert!(
+            matches!(error, nara_asset::AssetLoadError::Decode { .. }),
+            "{error}"
+        );
+        let world = runtime.world();
+        let (_, event) = world.resource::<AssetEvents>().latest_reload().unwrap();
+        assert_eq!(
+            (event.id(), event.kind()),
+            (handle.id(), AssetEventKind::ReloadFailed)
+        );
+        assert_eq!(
+            world
+                .resource::<Assets<PostProcessShaderAsset>>()
+                .slot_revision(handle),
+            revision
+        );
+        for _ in 0..2 {
+            assert_eq!(draw(&mut renderer, &runtime), red);
+        }
+        let failure = renderer
+            .passes_mut()
+            .post_process_mut::<CustomPostProcess>(PASS)
+            .unwrap()
+            .shader_asset_failure(world)
+            .unwrap();
+        assert_eq!(
+            (failure.handle, failure.usable_version),
+            (handle.id(), usable)
+        );
+        assert!(
+            failure.message.contains("WGSL validation failed"),
+            "{failure:?}"
+        );
+        if body.contains("textureSample") {
+            assert!(
+                failure
+                    .message
+                    .contains("requires uniform fragment control flow"),
+                "{failure:?}"
+            );
+        }
+    }
+
+    assert_eq!(
+        reload(&mut runtime, "return vec4f(0.0, 0.0, 1.0, 1.0);").unwrap(),
+        handle
+    );
+    assert_eq!(draw(&mut renderer, &runtime), red);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blue = loop {
+        let pixels = draw(&mut renderer, &runtime);
+        if pixels[..4] == [0, 0, 255, 255] {
+            break pixels;
+        }
+        assert_eq!(pixels, red);
+        assert!(
+            Instant::now() < deadline,
+            "the replacement PSO did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(
+        renderer
+            .passes_mut()
+            .post_process_mut::<CustomPostProcess>(PASS)
+            .unwrap()
+            .shader_asset_failure(runtime.world())
+            .is_none()
+    );
+    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+        let directory = std::path::PathBuf::from(directory);
+        for (name, pixels) in [
+            ("post-reload-last-good.png", red),
+            ("post-reload-fixed.png", blue),
+        ] {
+            write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();
+        }
+    }
+    runtime.finish().unwrap();
+}

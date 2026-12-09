@@ -4,6 +4,8 @@ struct Params {
     adaptation: vec4f,
     high_percentile: f32,
     history_valid: u32,
+    low_light_threshold_ev: f32,
+    low_light_bias_ev: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -75,7 +77,13 @@ fn adapt_exposure() {
         ev = textureLoad(previous, vec2i(0), 0).g;
     }
     if kept > 0.0 {
-        let target_ev = clamp(weighted / kept - log2(0.18), params.ev.x, params.ev.y);
+        let metered_ev = weighted / kept - log2(0.18);
+        var target_ev = clamp(metered_ev, params.ev.x, params.ev.y);
+        if params.low_light_threshold_ev > params.ev.x {
+            let toe = 1.0 - smoothstep(params.ev.x, params.low_light_threshold_ev, metered_ev);
+            // A negative bias raises the adapted target EV and reduces the resulting gain.
+            target_ev -= params.low_light_bias_ev * toe;
+        }
         if params.history_valid == 0u {
             ev = target_ev;
         } else {

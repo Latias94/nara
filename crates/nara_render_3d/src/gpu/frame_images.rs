@@ -1,4 +1,5 @@
 use nara_asset::Handle;
+use nara_core::Affine3A;
 use nara_render_core::{RenderImage2d, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
@@ -62,22 +63,21 @@ pub(super) fn declare(
             .into_iter()
             .flat_map(|cascades| &cascades.matrices)
             .chain(locals.into_iter().flat_map(|locals| &locals.matrices));
-        frusta.extend(
-            matrices
-                .copied()
-                .filter_map(Frustum::from_clip_matrix)
-                .map(|frustum| (view.layers, frustum)),
-        );
+        frusta.extend(matrices.copied().filter_map(|projection| {
+            Frustum::from_clip_matrix(projection.relative)
+                .map(|frustum| (view.layers, frustum, projection.origin))
+        }));
     }
     for draw in &scene.instances.draws {
         let material = scene.instances.materials.get(draw.material);
         if let Some(image) = material.images.render_image
             && material.alpha == Alpha::Mask
             && shadows::casts_shadow(scene, draw)
-            && frusta.iter().any(|(layers, frustum)| {
+            && frusta.iter().any(|(layers, frustum, origin)| {
                 layers.intersects(draw.layers)
                     && draw
                         .bounds
+                        .and_then(|bounds| bounds.transformed(Affine3A::from_translation(-*origin)))
                         .is_none_or(|bounds| frustum.intersects_aabb(bounds))
             })
         {

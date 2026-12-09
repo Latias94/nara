@@ -1,0 +1,213 @@
+use super::*;
+use crate::graph::CompiledRenderGraph;
+
+fn declare_test_graph(
+    bloom: Option<(BloomMode, f32)>,
+) -> RenderGraph<PooledTextureDescriptor, FrameNode> {
+    let mut graph = RenderGraph::new();
+    let scene = graph.import("test.scene");
+    let output = graph.import("test.output");
+    let extent = Extent2d::new(17, 9).unwrap();
+    SceneComposite::declare(
+        &mut graph,
+        scene,
+        output,
+        extent,
+        &[],
+        bloom,
+        CompositeDestination::Output,
+    );
+    graph
+}
+
+fn steps(
+    graph: &CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+) -> impl Iterator<Item = FrameNode> {
+    graph.passes().iter().map(|pass| pass.node)
+}
+
+#[test]
+fn classic_bloom_graph_pings_and_pongs_two_slots() {
+    use BloomStep::{Extract, Horizontal, Vertical};
+    use PostProcessStep::{Bloom, Composite};
+
+    let graph = declare_test_graph(Some((BloomMode::Classic, 8.0)))
+        .compile()
+        .unwrap();
+    assert!(
+        steps(&graph).eq([
+            Bloom(Extract(BloomMode::Classic)),
+            Bloom(Horizontal),
+            Bloom(Vertical),
+            Composite(Some(BloomMode::Classic), CompositeDestination::Output),
+        ]
+        .map(FrameNode::PostProcess))
+    );
+    let [extract, horizontal, vertical, composite] = graph.passes() else {
+        panic!("unexpected classic bloom graph");
+    };
+    let first = graph.slot(extract.writes[0]).unwrap();
+    let second = graph.slot(horizontal.writes[0]).unwrap();
+    assert_eq!(graph.slot_descriptors().len(), 2);
+    assert_ne!(first, second);
+    assert_eq!(graph.slot(vertical.writes[0]), Some(first));
+    assert_eq!(composite.reads[1], vertical.writes[0]);
+}
+
+#[test]
+fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
+    use BloomStep::{Downsample, Extract, Upsample};
+    use PostProcessStep::{Bloom, Composite};
+
+    let local = declare_test_graph(Some((BloomMode::MipChain, 0.0)))
+        .compile()
+        .unwrap();
+    let wide = declare_test_graph(Some((BloomMode::MipChain, 6.0)));
+    assert_eq!(wide, declare_test_graph(Some((BloomMode::MipChain, 7.0))));
+    let wide = wide.compile().unwrap();
+    assert_eq!(wide.slot_descriptors(), local.slot_descriptors());
+    assert_eq!(wide.slot_descriptors().len(), 1);
+    assert_eq!(wide.slot_descriptors()[0].mip_level_count, 4);
+    assert!(
+        steps(&local).eq([
+            Bloom(Extract(BloomMode::MipChain)),
+            Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
+        ]
+        .map(FrameNode::PostProcess))
+    );
+    assert!(
+        steps(&wide).eq([
+            Bloom(Extract(BloomMode::MipChain)),
+            Bloom(Downsample { fine_mip: 0 }),
+            Bloom(Downsample { fine_mip: 1 }),
+            Bloom(Upsample { fine_mip: 1 }),
+            Bloom(Upsample { fine_mip: 0 }),
+            Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
+        ]
+        .map(FrameNode::PostProcess))
+    );
+    let (composite, levels) = wide.passes().split_last().unwrap();
+    assert!(
+        levels
+            .iter()
+            .all(|pass| wide.slot(pass.writes[0]) == Some(0))
+    );
+    assert_eq!(wide.slot(composite.reads[1]), Some(0));
+    assert_eq!(composite.reads[1], levels.last().unwrap().writes[0]);
+}
+
+#[test]
+fn post_process_waits_for_a_final_view_without_a_color_write() {
+    let extent = Extent2d::new(17, 9).unwrap();
+    for bloom in [None, Some((BloomMode::Classic, 8.0))] {
+        let mut graph = RenderGraph::new();
+        let scene = graph.import("test.scene");
+        let output = graph.import("test.output");
+        let signal = graph.transient(
+            "test.view.signal",
+            PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm),
+        );
+        let prepare_view = FrameNode::View { view: 0, step: 0 };
+        let finish_view = FrameNode::View { view: 0, step: 1 };
+        let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
+        SceneComposite::declare(
+            &mut graph,
+            scene,
+            output,
+            extent,
+            &[last],
+            bloom,
+            CompositeDestination::Output,
+        );
+        graph.add_pass(PassId("test.prepare"), prepare_view, &[], &[signal], &[]);
+
+        let compiled = graph.compile().unwrap();
+        let mut nodes = steps(&compiled);
+        assert_eq!(nodes.next(), Some(prepare_view));
+        assert_eq!(nodes.next(), Some(finish_view));
+        assert!(matches!(nodes.next(), Some(FrameNode::PostProcess(_))));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
+    use crate::gpu::GpuContext;
+    use bloom::validate_classic_bloom;
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let format = SceneComposite::FORMAT;
+    let scene_extent = Extent2d::new(5, 3).unwrap();
+    let half = Extent2d::new(3, 2).unwrap();
+    let texture = |extent, usage| {
+        let descriptor = PooledTextureDescriptor::target(extent, format);
+        gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: descriptor.size,
+            mip_level_count: descriptor.mip_level_count,
+            sample_count: descriptor.sample_count,
+            dimension: descriptor.dimension,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let view =
+        |texture: wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let sampled = attachment | wgpu::TextureUsages::TEXTURE_BINDING;
+    let scene = RenderTargetView {
+        view: &view(texture(scene_extent, sampled)),
+        extent: scene_extent,
+        format,
+    };
+    let first = RenderTargetView {
+        view: &view(texture(half, sampled)),
+        extent: half,
+        format,
+    };
+    let second = RenderTargetView {
+        view: &view(texture(half, sampled)),
+        ..first
+    };
+    assert!(validate_classic_bloom(scene, first, half).is_ok());
+    assert!(validate_classic_bloom(first, second, half).is_ok());
+
+    let wrong_metadata = RenderTargetView {
+        extent: scene_extent,
+        ..first
+    };
+    let wrong_texture_size = RenderTargetView {
+        view: &view(texture(scene_extent, sampled)),
+        ..first
+    };
+    let missing_usage = RenderTargetView {
+        view: &view(texture(half, attachment)),
+        ..first
+    };
+    for invalid in [wrong_metadata, wrong_texture_size, missing_usage] {
+        assert!(matches!(
+            validate_classic_bloom(scene, invalid, half),
+            Err(WgpuRenderError::InvalidTarget(
+                "invalid classic bloom attachment"
+            ))
+        ));
+    }
+
+    let aliased = RenderTargetView {
+        view: &view(first.view.texture().clone()),
+        ..first
+    };
+    assert_ne!(first.view, aliased.view);
+    assert!(matches!(
+        validate_classic_bloom(first, aliased, half),
+        Err(WgpuRenderError::InvalidTarget(
+            "classic bloom attachments must use distinct textures"
+        ))
+    ));
+}

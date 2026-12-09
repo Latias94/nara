@@ -29,7 +29,8 @@ use crate::{
     BaseColorRenderImage, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect,
     LightmapUvSet, LodGroup3d, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d,
     MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster, NotShadowReceiver, SkinnedMesh,
-    StandardMaterial, model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
+    StandardMaterial, material::LiveMaterialSnapshots, model_scene::ModelMorphWeights,
+    vfx::NotDecalReceiver,
 };
 
 use super::{
@@ -180,6 +181,7 @@ pub(super) struct InstanceTable {
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
     pub(super) materials: MaterialTable,
+    pub(super) live_materials: LiveMaterialSnapshots,
     pub(super) last_good: HashMap<Entity, Material3dOptions>,
     pub(super) joints: Vec<Matrix>,
     pub(super) morph: MorphFrame,
@@ -271,6 +273,7 @@ impl InstanceTable {
         self.joints.clear();
         self.morph.clear();
         self.deformed_meshes.clear();
+        self.live_materials.begin();
         self.materials.refresh_images(world, since);
 
         for (entity, mesh, transform, visibility) in meshes.iter(world) {
@@ -328,6 +331,7 @@ impl InstanceTable {
             }
         }
         self.finish_materials(world)?;
+        self.live_materials.finish();
         self.skin_joint_ranges
             .retain(|mesh, _| self.deformed_meshes.contains(mesh));
         self.morph
@@ -361,7 +365,10 @@ impl InstanceTable {
         let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, mesh));
         let geometry_changed = transform_changed || mesh_changed;
         let deformed = mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty();
-        let material = MaterialInputs::get(entity, override_material);
+        let shader = self
+            .live_materials
+            .resolve(world, entity.get::<Material3d>());
+        let material = MaterialInputs::get(entity, override_material, shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(material.shader, self.last_good.get(&entity.id()).copied());
@@ -499,7 +506,11 @@ impl InstanceTable {
     fn finish_materials(&mut self, world: &World) -> Result<(), &'static str> {
         for (order, material) in &self.material_edits {
             let draw = &mut self.draws[self.order[*order]];
-            let inputs = MaterialInputs::get(world.entity(draw.entity), material.as_ref());
+            let entity = world.entity(draw.entity);
+            let shader = self
+                .live_materials
+                .resolve(world, entity.get::<Material3d>());
+            let inputs = MaterialInputs::get(entity, material.as_ref(), shader);
             draw.material = self.materials.acquire(world, inputs)?;
             draw.double_sided =
                 self.materials.get(draw.material).double_sided || draw.uncertain_winding;
@@ -707,13 +718,17 @@ struct MaterialInputs<'a> {
 }
 
 impl<'a> MaterialInputs<'a> {
-    fn get(entity: EntityRef<'a>, override_material: Option<&'a StandardMaterial>) -> Self {
+    fn get(
+        entity: EntityRef<'a>,
+        override_material: Option<&'a StandardMaterial>,
+        shader: Option<&'a Material3d>,
+    ) -> Self {
         Self {
             base: override_material
                 .or_else(|| entity.get::<StandardMaterial>())
                 .map(|material| &material.0),
             image: entity.get::<BaseColorRenderImage>().map(|image| image.0),
-            shader: entity.get::<Material3d>(),
+            shader,
         }
     }
 

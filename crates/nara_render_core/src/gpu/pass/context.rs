@@ -7,6 +7,7 @@ use nara_asset::{
 
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, RenderViewId,
+    ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, View3dMetadata,
         WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
@@ -36,6 +37,7 @@ pub struct RenderPassContext<'a> {
     #[cfg(feature = "debug-draw")]
     pub(crate) shadow_debug: Option<crate::DebugDraw3d>,
     active_view: Option<ExtractedView>,
+    scoped_post_process: bool,
     view_depth: Option<RenderTargetView<'a>>,
     overlay: Option<GraphPass<'a>>,
 }
@@ -66,6 +68,7 @@ impl<'a> RenderPassContext<'a> {
             #[cfg(feature = "debug-draw")]
             shadow_debug: None,
             active_view: None,
+            scoped_post_process: false,
             view_depth: None,
             overlay: None,
         }
@@ -95,8 +98,18 @@ impl<'a> RenderPassContext<'a> {
     ) {
         self.target = target;
         self.active_view = view;
+        self.scoped_post_process = false;
         self.view_depth = depth;
         self.overlay = overlay;
+    }
+
+    pub(in crate::gpu) fn set_effect_target(
+        &mut self,
+        target: RenderTargetView<'a>,
+        view: Option<ExtractedView>,
+    ) {
+        self.set_node(target, view, None, None);
+        self.scoped_post_process = view.is_some();
     }
 
     /// Makes the frame's image outputs available to later targets through declared dependencies.
@@ -185,9 +198,20 @@ impl<'a> RenderPassContext<'a> {
         }
     }
 
-    /// Returns the current world view while executing a view renderer or its overlays.
+    /// Returns the current world view while executing a view renderer, its overlays, or a
+    /// view-scoped post-process effect.
     pub fn active_view(&self) -> Option<&ExtractedView> {
         self.active_view.as_ref()
+    }
+
+    /// The current view's stable identity, if the pass is scoped to a view.
+    pub fn active_view_id(&self) -> Option<RenderViewId> {
+        self.active_view().map(|view| view.id)
+    }
+
+    /// The current view's viewport in world raster pixels, before canvas magnification.
+    pub fn active_viewport(&self) -> Option<ViewportRect> {
+        self.active_view().map(|view| view.viewport)
     }
 
     /// Acquires this view's last submitted history and its writable destination.
@@ -257,12 +281,25 @@ impl<'a> RenderPassContext<'a> {
         self.resources.samplers.get_or_create(descriptor).clone()
     }
 
+    /// Begins a color pass on the current target. View-scoped effects start with their
+    /// viewport as the scissor, using full-raster coordinates. A clear initializes the
+    /// entire attachment, which is isolated for a scoped effect.
     pub fn begin_color_pass(
         &mut self,
         label: &str,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'_> {
-        begin_color_pass(self.encoder, self.target.view, label, load)
+        let viewport = self.active_viewport().filter(|_| self.scoped_post_process);
+        let mut pass = begin_color_pass(self.encoder, self.target.view, label, load);
+        if let Some(viewport) = viewport {
+            pass.set_scissor_rect(
+                viewport.physical_x,
+                viewport.physical_y,
+                viewport.physical_width,
+                viewport.physical_height,
+            );
+        }
+        pass
     }
 
     /// Begins a color pass with the current view's depth attached read-only.

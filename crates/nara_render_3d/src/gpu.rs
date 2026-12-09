@@ -1216,7 +1216,7 @@ impl RenderViewPass for Gpu3dPass {
                 (
                     instances,
                     &mut gpu.geometry,
-                    (self.wind, self.wind_time),
+                    wind_noise.view(self.wind, self.wind_time),
                     |view: &ExtractedView| {
                         self.publish_csm
                             || feature_csm_requested(

@@ -326,7 +326,7 @@ fn vertex_padding_expands_the_world_aabb_and_does_not_accumulate() {
 
     const HOOK: &str = r#"
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + vec3f(0.25), input.world_normal, input.world_tangent);
+    return VertexDisplaceOutput(vec3f(0.25), input.world_normal, input.world_tangent);
 }
 "#;
     let mut world = World::new();

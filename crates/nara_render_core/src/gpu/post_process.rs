@@ -1,4 +1,4 @@
-//! Target-wide post-processing, HDR compositing, and stock effects.
+//! Post-processing, HDR compositing, and stock effects.
 
 mod bloom;
 mod custom;
@@ -11,7 +11,7 @@ use std::{any::Any, collections::HashMap};
 use nara_ecs::{Resource, World};
 
 use crate::{
-    Extent2d, RenderFramePacket, WorldCanvasFrame,
+    Extent2d, RenderFramePacket, RenderViewId, ViewportRect, WorldCanvasFrame,
     graph::{PassId, PassIndex, RenderGraph, ResourceId},
 };
 
@@ -29,34 +29,82 @@ pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
 
 /// Where a registered effect runs relative to the scene composite.
 ///
-/// Both stages process the full world raster in premultiplied linear RGBA. A fixed
+/// All stages process the world raster in premultiplied linear RGBA. A fixed
 /// world canvas is magnified and letterboxed only after the full effect chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostProcessStage {
     /// Reads scene radiance after the views and view overlays, before bloom and tone mapping.
     BeforeToneMapping,
+    /// Reads scene radiance with bloom already added, before vignette, exposure and tone mapping.
+    /// When bloom is disabled, this follows the `BeforeToneMapping` effects directly.
+    AfterBloom,
     /// Reads the scene composite before the 2D fade, final output, and screen overlays.
     AfterToneMapping,
 }
 
-/// Replaces a destination's world color once in the ordered post-process graph.
+/// Selects the world raster regions affected by a registered post-process pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PostProcessViewScope {
+    /// Run once over the entire destination, including targets without views.
+    #[default]
+    Target,
+    /// Run once per matching view in frame order, ignoring absent and duplicate IDs.
+    Views(Vec<RenderViewId>),
+}
+
+impl PostProcessViewScope {
+    pub(in crate::gpu) fn invocations<'a>(
+        &'a self,
+        frame: &'a RenderFramePacket,
+    ) -> impl Iterator<Item = Option<usize>> + 'a {
+        matches!(self, Self::Target)
+            .then_some(None)
+            .into_iter()
+            .chain(
+                frame
+                    .views()
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, view)| match self {
+                        Self::Views(ids) if ids.contains(&view.id) => Some(Some(index)),
+                        _ => None,
+                    }),
+            )
+    }
+}
+
+/// Processes a destination's world color in the ordered post-process graph.
 ///
 /// Register through [`super::RenderPassRegistry::register_post_process`]. The graph binds the
 /// previous color at read index 0 and a distinct output at write index 0, also exposed as
 /// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
-/// Write premultiplied linear RGBA across the entire output. A pass can encode multiple GPU
-/// commands using its declared scratch textures, available from write index 1 onward.
+/// Write premultiplied linear RGBA using full-raster pixel coordinates. For a view-scoped
+/// invocation, the renderer seeds an isolated output with the previous color and composites
+/// only that view's viewport back into the raster. Pixels outside the viewport retain their
+/// exact values at this stage. The read-only color source covers the full raster, so taps can
+/// sample across a viewport edge. Use [`RenderPassContext::active_viewport`] to clamp taps to
+/// the selected region when needed. Overlapping viewports process the preceding result in
+/// frame order, and the merged raster feeds subsequent stages.
+/// A pass can encode multiple GPU commands using its declared scratch textures,
+/// available from write index 1 onward.
 /// Use [`RenderPassContext::view_3d_metadata`] with a view ID from the frame packet to read
 /// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
-    /// Names required view-produced attachments for a target with an active plan. If a target
-    /// does not produce every attachment, the effect is omitted. The latest versions are
-    /// available from read index 1 onward in this order.
+    /// Selects the destination or view IDs to process from the current world and packet.
+    /// The renderer can query the scope during both dependency discovery and effect planning.
+    fn view_scope(&self, _world: &World, _frame: &RenderFramePacket) -> PostProcessViewScope {
+        PostProcessViewScope::Target
+    }
+
+    /// Names required attachments published by views of this target. If a target does not
+    /// produce every attachment, the effect is omitted. All invocations read the latest
+    /// target-wide versions from read index 1 onward in this order.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
     }
 
-    /// Declares an active effect and its ordered scratch textures. `None` skips this target.
+    /// Declares an active effect and its ordered scratch textures for each invocation on this
+    /// target. `None` skips this target. The extent is the entire world raster.
     /// Runs before commands are recorded or frame hooks run, using the current world and packet.
     /// Scratch with `COPY_DST` stays exclusive within the submission because queue writes run
     /// before the encoded passes.
@@ -84,7 +132,7 @@ pub trait PostProcessPass: Any {
     /// Advances renderer-local state once per submission, including skipped targets.
     fn begin_frame(&mut self) {}
 
-    /// Captures data for the active target immediately before recording its effect.
+    /// Captures data for the active target immediately before each effect invocation.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     fn record(
@@ -140,6 +188,8 @@ pub enum BloomMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostProcessStep {
     Bloom(BloomStep),
+    MergeBloom(BloomMode),
+    Passthrough(Option<usize>),
     Composite(Option<BloomMode>, CompositeDestination),
     Output,
 }
@@ -200,6 +250,28 @@ impl SceneComposite {
         );
     }
 
+    pub(super) fn declare_bloom_merge(
+        graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+        scene: ResourceId,
+        extent: Extent2d,
+        after: &[PassIndex],
+        (mode, radius): (BloomMode, f32),
+    ) -> ResourceId {
+        let bloom = bloom::declare(graph, scene, extent, after, mode, radius);
+        let output = graph.transient(
+            "post.bloom",
+            PooledTextureDescriptor::target(extent, Self::FORMAT),
+        );
+        graph.add_pass(
+            PassId("nara.bloom.composite"),
+            FrameNode::PostProcess(PostProcessStep::MergeBloom(mode)),
+            &[scene, bloom],
+            &[output],
+            &[],
+        );
+        output
+    }
+
     /// Ages cached bindings once per submission, including frames that skip this pass.
     pub(super) fn begin_frame(&mut self) {
         if let Some(native) = &mut self.native {
@@ -234,10 +306,7 @@ impl SceneComposite {
         let native = self
             .native
             .get_or_insert_with(|| NativePostProcess::new(device));
-        if matches!(
-            step,
-            PostProcessStep::Bloom(BloomStep::Extract(_)) | PostProcessStep::Composite(None, _)
-        ) {
+        if native.target.is_none() && !matches!(step, PostProcessStep::Passthrough(_)) {
             native.target = Some(TargetSettings::upload(
                 context,
                 &mut native.bindings,
@@ -247,6 +316,11 @@ impl SceneComposite {
             )?);
         }
         match step {
+            PostProcessStep::Passthrough(view) => {
+                let viewport = view.map(|index| context.frame.views()[index].viewport);
+                record_passthrough(context, native, source.target, output.target, viewport);
+                Ok(())
+            }
             PostProcessStep::Bloom(step) => {
                 let settings = native
                     .target
@@ -261,6 +335,17 @@ impl SceneComposite {
                     step,
                     [source, output],
                     settings,
+                )
+            }
+            PostProcessStep::MergeBloom(mode) => {
+                let bloom = bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode)?;
+                record_composite(
+                    context,
+                    native,
+                    source.target,
+                    output.target,
+                    CompositeKind::Bloom,
+                    Some(&bloom),
                 )
             }
             PostProcessStep::Composite(mode, destination) => {
@@ -296,11 +381,49 @@ impl SceneComposite {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CompositeKind {
+    Bloom,
     Scene {
         bloom: bool,
         destination: CompositeDestination,
     },
     Output,
+}
+
+fn record_passthrough(
+    context: &mut RenderPassContext<'_>,
+    native: &mut NativePostProcess,
+    source: RenderTargetView<'_>,
+    target: RenderTargetView<'_>,
+    viewport: Option<ViewportRect>,
+) {
+    let pipeline = native.passthrough.get_or_insert_with(|| {
+        FullscreenPipeline::new(
+            &native.device,
+            &native.shader,
+            &native.bindings.layouts.sample,
+            SceneComposite::FORMAT,
+            "nara_post_passthrough",
+            ["vs_main", "fs_passthrough"],
+            None,
+        )
+    });
+    let source = native.bindings.texture(context.device, source.view);
+    if let Some(viewport) = viewport {
+        // Load the preceding color in place. The scissored draw never stores outside this view.
+        let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
+        let ViewportRect {
+            physical_x: x,
+            physical_y: y,
+            physical_width: width,
+            physical_height: height,
+        } = viewport;
+        pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x, y, width, height);
+        pipeline.draw(&mut pass, &[&source]);
+    } else {
+        pipeline.draw_to(context.encoder, target.view, &[&source]);
+    }
+    context.record_draw_calls(1);
 }
 
 fn record_composite(
@@ -325,7 +448,7 @@ fn record_composite(
         CompositeKind::Scene {
             destination: CompositeDestination::Raster,
             ..
-        }
+        } | CompositeKind::Bloom
     ) {
         (None, wgpu::Color::TRANSPARENT)
     } else {
@@ -419,6 +542,7 @@ fn composite_pipeline(
 ) -> FullscreenPipeline {
     let device = &native.device;
     let entry_point = match kind {
+        CompositeKind::Bloom => "fs_bloom_hdr",
         CompositeKind::Scene {
             bloom: false,
             destination: CompositeDestination::Output,
@@ -438,6 +562,7 @@ fn composite_pipeline(
         CompositeKind::Output => "fs_output",
     };
     let exposed_entry = match kind {
+        CompositeKind::Bloom => "fs_bloom_hdr",
         CompositeKind::Scene {
             bloom: false,
             destination: CompositeDestination::Output,
@@ -457,7 +582,9 @@ fn composite_pipeline(
         CompositeKind::Output => "fs_output",
     };
     let layout = match kind {
-        CompositeKind::Scene { bloom: true, .. } => &native.bindings.layouts.composite_bloom,
+        CompositeKind::Bloom | CompositeKind::Scene { bloom: true, .. } => {
+            &native.bindings.layouts.composite_bloom
+        }
         _ => &native.bindings.layouts.with_settings,
     };
     FullscreenPipeline::new(
@@ -600,6 +727,7 @@ struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
+    passthrough: Option<FullscreenPipeline>,
     composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
     target: Option<TargetSettings>,
@@ -614,6 +742,7 @@ impl NativePostProcess {
                 source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
             bloom: BloomPipelines::default(),
+            passthrough: None,
             composites: HashMap::new(),
             bindings: PostProcessBindings::new(device),
             target: None,
@@ -668,218 +797,5 @@ impl CanvasViewport {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::graph::CompiledRenderGraph;
-
-    fn declare_test_graph(
-        bloom: Option<(BloomMode, f32)>,
-    ) -> RenderGraph<PooledTextureDescriptor, FrameNode> {
-        let mut graph = RenderGraph::new();
-        let scene = graph.import("test.scene");
-        let output = graph.import("test.output");
-        let extent = Extent2d::new(17, 9).unwrap();
-        SceneComposite::declare(
-            &mut graph,
-            scene,
-            output,
-            extent,
-            &[],
-            bloom,
-            CompositeDestination::Output,
-        );
-        graph
-    }
-
-    fn steps(
-        graph: &CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
-    ) -> impl Iterator<Item = FrameNode> {
-        graph.passes().iter().map(|pass| pass.node)
-    }
-
-    #[test]
-    fn classic_bloom_graph_pings_and_pongs_two_slots() {
-        use BloomStep::{Extract, Horizontal, Vertical};
-        use PostProcessStep::{Bloom, Composite};
-
-        let graph = declare_test_graph(Some((BloomMode::Classic, 8.0)))
-            .compile()
-            .unwrap();
-        assert!(
-            steps(&graph).eq([
-                Bloom(Extract(BloomMode::Classic)),
-                Bloom(Horizontal),
-                Bloom(Vertical),
-                Composite(Some(BloomMode::Classic), CompositeDestination::Output),
-            ]
-            .map(FrameNode::PostProcess))
-        );
-        let [extract, horizontal, vertical, composite] = graph.passes() else {
-            panic!("unexpected classic bloom graph");
-        };
-        let first = graph.slot(extract.writes[0]).unwrap();
-        let second = graph.slot(horizontal.writes[0]).unwrap();
-        assert_eq!(graph.slot_descriptors().len(), 2);
-        assert_ne!(first, second);
-        assert_eq!(graph.slot(vertical.writes[0]), Some(first));
-        assert_eq!(composite.reads[1], vertical.writes[0]);
-    }
-
-    #[test]
-    fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
-        use BloomStep::{Downsample, Extract, Upsample};
-        use PostProcessStep::{Bloom, Composite};
-
-        let local = declare_test_graph(Some((BloomMode::MipChain, 0.0)))
-            .compile()
-            .unwrap();
-        let wide = declare_test_graph(Some((BloomMode::MipChain, 6.0)));
-        assert_eq!(wide, declare_test_graph(Some((BloomMode::MipChain, 7.0))));
-        let wide = wide.compile().unwrap();
-        assert_eq!(wide.slot_descriptors(), local.slot_descriptors());
-        assert_eq!(wide.slot_descriptors().len(), 1);
-        assert_eq!(wide.slot_descriptors()[0].mip_level_count, 4);
-        assert!(
-            steps(&local).eq([
-                Bloom(Extract(BloomMode::MipChain)),
-                Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
-            ]
-            .map(FrameNode::PostProcess))
-        );
-        assert!(
-            steps(&wide).eq([
-                Bloom(Extract(BloomMode::MipChain)),
-                Bloom(Downsample { fine_mip: 0 }),
-                Bloom(Downsample { fine_mip: 1 }),
-                Bloom(Upsample { fine_mip: 1 }),
-                Bloom(Upsample { fine_mip: 0 }),
-                Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
-            ]
-            .map(FrameNode::PostProcess))
-        );
-        let (composite, levels) = wide.passes().split_last().unwrap();
-        assert!(
-            levels
-                .iter()
-                .all(|pass| wide.slot(pass.writes[0]) == Some(0))
-        );
-        assert_eq!(wide.slot(composite.reads[1]), Some(0));
-        assert_eq!(composite.reads[1], levels.last().unwrap().writes[0]);
-    }
-
-    #[test]
-    fn post_process_waits_for_a_final_view_without_a_color_write() {
-        let extent = Extent2d::new(17, 9).unwrap();
-        for bloom in [None, Some((BloomMode::Classic, 8.0))] {
-            let mut graph = RenderGraph::new();
-            let scene = graph.import("test.scene");
-            let output = graph.import("test.output");
-            let signal = graph.transient(
-                "test.view.signal",
-                PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm),
-            );
-            let prepare_view = FrameNode::View { view: 0, step: 0 };
-            let finish_view = FrameNode::View { view: 0, step: 1 };
-            let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
-            SceneComposite::declare(
-                &mut graph,
-                scene,
-                output,
-                extent,
-                &[last],
-                bloom,
-                CompositeDestination::Output,
-            );
-            graph.add_pass(PassId("test.prepare"), prepare_view, &[], &[signal], &[]);
-
-            let compiled = graph.compile().unwrap();
-            let mut nodes = steps(&compiled);
-            assert_eq!(nodes.next(), Some(prepare_view));
-            assert_eq!(nodes.next(), Some(finish_view));
-            assert!(matches!(nodes.next(), Some(FrameNode::PostProcess(_))));
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
-        use crate::gpu::GpuContext;
-        use bloom::validate_classic_bloom;
-
-        let gpu = GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap();
-        let format = SceneComposite::FORMAT;
-        let scene_extent = Extent2d::new(5, 3).unwrap();
-        let half = Extent2d::new(3, 2).unwrap();
-        let texture = |extent, usage| {
-            let descriptor = PooledTextureDescriptor::target(extent, format);
-            gpu.device().create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: descriptor.size,
-                mip_level_count: descriptor.mip_level_count,
-                sample_count: descriptor.sample_count,
-                dimension: descriptor.dimension,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let view =
-            |texture: wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let sampled = attachment | wgpu::TextureUsages::TEXTURE_BINDING;
-        let scene = RenderTargetView {
-            view: &view(texture(scene_extent, sampled)),
-            extent: scene_extent,
-            format,
-        };
-        let first = RenderTargetView {
-            view: &view(texture(half, sampled)),
-            extent: half,
-            format,
-        };
-        let second = RenderTargetView {
-            view: &view(texture(half, sampled)),
-            ..first
-        };
-        assert!(validate_classic_bloom(scene, first, half).is_ok());
-        assert!(validate_classic_bloom(first, second, half).is_ok());
-
-        let wrong_metadata = RenderTargetView {
-            extent: scene_extent,
-            ..first
-        };
-        let wrong_texture_size = RenderTargetView {
-            view: &view(texture(scene_extent, sampled)),
-            ..first
-        };
-        let missing_usage = RenderTargetView {
-            view: &view(texture(half, attachment)),
-            ..first
-        };
-        for invalid in [wrong_metadata, wrong_texture_size, missing_usage] {
-            assert!(matches!(
-                validate_classic_bloom(scene, invalid, half),
-                Err(WgpuRenderError::InvalidTarget(
-                    "invalid classic bloom attachment"
-                ))
-            ));
-        }
-
-        let aliased = RenderTargetView {
-            view: &view(first.view.texture().clone()),
-            ..first
-        };
-        assert_ne!(first.view, aliased.view);
-        assert!(matches!(
-            validate_classic_bloom(first, aliased, half),
-            Err(WgpuRenderError::InvalidTarget(
-                "classic bloom attachments must use distinct textures"
-            ))
-        ));
-    }
-}
+#[path = "../../tests/unit/gpu/post_process.rs"]
+mod tests;

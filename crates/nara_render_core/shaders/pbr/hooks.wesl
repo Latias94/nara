@@ -17,10 +17,14 @@ struct VertexDisplaceInput {
     time_seconds: f32,
     wind_direction_speed: vec4f,
     wind_motion: vec4f,
+    // World-space periodic wind coordinates, including advection, evaluated without
+    // adding a small local vertex offset to a large absolute world position.
+    wind_uv: vec2f,
 };
 
 struct VertexDisplaceOutput {
-    world_position: vec3f,
+    // World-axis offset in meters, added to the rebased vertex before projection.
+    displacement: vec3f,
     world_normal: vec3f,
     world_tangent: vec4f,
 };
@@ -68,7 +72,7 @@ struct LightingCustomInput {
 };
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position, input.world_normal, input.world_tangent);
+    return VertexDisplaceOutput(vec3f(0.0), input.world_normal, input.world_tangent);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

@@ -120,7 +120,7 @@ impl RenderPassRegistry {
             .record(context, view, step, bindings)
     }
 
-    /// Runs the effect once per active destination, in registration order within its stage.
+    /// Runs effects in registration order within their stage, once per target or scoped view.
     pub fn register_post_process(
         &mut self,
         id: PassId,
@@ -286,6 +286,11 @@ impl RenderPassRegistry {
             frame.post_process_mode() == crate::PostProcessMode::Inherit
                 && self.post_process.iter().any(|(_, _, pass)| {
                     pass.required_view_transients().contains(&label)
+                        && pass
+                            .view_scope(world, frame)
+                            .invocations(frame)
+                            .next()
+                            .is_some()
                         && !matches!(pass.plan_with_gpu(world, frame, extent, gpu), Ok(None))
                 })
         };

@@ -1,0 +1,240 @@
+use super::*;
+
+const MATERIALS: [&str; 7] = [
+    r#"{"name":"Default","alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"emissiveTexture":{"index":1},"emissiveFactor":[1,1,1]}"#,
+    r#"{"name":"Nearby","alphaMode":"MASK","alphaCutoff":0.5001,"pbrMetallicRoughness":{"baseColorTexture":{"index":1}}}"#,
+    r#"{"name":"Factor","alphaMode":"MASK","alphaCutoff":0.25,"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"baseColorFactor":[1,1,1,0.5]}}"#,
+    r#"{"name":"Higher","alphaMode":"MASK","alphaCutoff":0.75,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#,
+    r#"{"name":"Opaque","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#,
+    r#"{"name":"Blend","alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}"#,
+    r#"{"name":"Hidden","alphaMode":"MASK","alphaCutoff":0.75,"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"baseColorFactor":[1,1,1,0.5]}}"#,
+];
+const COLOR_SLOT: &str = "image:srgb:uri:leaves.png";
+const MASK_SLOT: &str = "image:srgb-mask-128:uri:leaves.png";
+const HIGHER_MASK_SLOT: &str = "image:srgb-mask-192:uri:leaves.png";
+
+fn encode_materials(
+    materials: &[&str],
+    ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
+) -> (EncodedAppearance, Vec<ImportedProduct>) {
+    let primitives = (0..materials.len())
+        .map(|index| {
+            format!(
+                r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"material":{index}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let materials = materials.join(",");
+    let json = format!(
+        r#"{{
+          "asset":{{"version":"2.0"}},
+          "scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],
+          "meshes":[{{"primitives":[{primitives}]}}],
+          "buffers":[{{"uri":"mesh.bin","byteLength":96}}],
+          "bufferViews":[
+            {{"buffer":0,"byteOffset":0,"byteLength":36}},
+            {{"buffer":0,"byteOffset":36,"byteLength":36}},
+            {{"buffer":0,"byteOffset":72,"byteLength":24}}
+          ],
+          "accessors":[
+            {{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]}},
+            {{"bufferView":1,"componentType":5126,"type":"VEC3","count":3}},
+            {{"bufferView":2,"componentType":5126,"type":"VEC2","count":3}}
+          ],
+          "images":[{{"uri":"leaves.png"}}],
+          "samplers":[{{"minFilter":9987}},{{"minFilter":9984}}],
+          "textures":[{{"source":0,"sampler":0}},{{"source":0,"sampler":1}}],
+          "materials":[{materials}]
+        }}"#,
+    );
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let normals = [0.0_f32, 0.0, 1.0].repeat(3);
+    let uvs = [0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0];
+    let buffer: Vec<_> = positions
+        .into_iter()
+        .chain(normals)
+        .chain(uvs)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    // Unaligned RGBA8 source with twelve covered base texels. A color-only mip loses them all.
+    let pixels: Vec<_> = (0..48_usize)
+        .flat_map(|index| {
+            let (x, y) = (index % 8, index / 8);
+            let alpha = if x.is_multiple_of(2) && y.is_multiple_of(2) {
+                255
+            } else if x / 2 + 4 * (y / 2) < 3 {
+                64
+            } else {
+                0
+            };
+            [64, 128, 96, alpha]
+        })
+        .collect();
+    let png = encode_png(&pixels, 8, 6);
+    let report = import(
+        "leaves.gltf",
+        &[
+            ("leaves.gltf", json.as_bytes()),
+            ("mesh.bin", &buffer),
+            ("leaves.png", &png),
+        ],
+    );
+    let format = report.format.id;
+    let mut products = Vec::new();
+    let appearance = encode(
+        &report.scene,
+        format,
+        ctx,
+        settings,
+        &mut products,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    (appearance, products)
+}
+
+fn material(products: &[ImportedProduct], ctx: &ImportContext<'_>, name: &str) -> Material3dAsset {
+    let reference = ctx
+        .named_subproduct(&format!("material:name:{name}"))
+        .unwrap();
+    let product = products
+        .iter()
+        .find(|product| product.reference == reference)
+        .unwrap();
+    Material3dAsset::from_cooked(&product.bytes).unwrap()
+}
+
+fn image(products: &[ImportedProduct], reference: AssetProductRef) -> ImageAsset {
+    let product = products
+        .iter()
+        .find(|product| product.reference == reference)
+        .unwrap();
+    assert_eq!(product.kind, NpakEntryKind::Image);
+    ImageAsset::from_cooked(&product.bytes).unwrap()
+}
+
+fn mip_coverage(image: &ImageAsset, level: usize, cutoff: f32) -> usize {
+    image
+        .mips()
+        .nth(level)
+        .unwrap()
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| f32::from(pixel[3]) / 255.0 >= cutoff)
+        .count()
+}
+
+#[test]
+fn gltf_masks_share_quantized_effective_cutoffs_and_preserve_coverage() {
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc");
+    let settings = BaoziImportSettings::default();
+    let (appearance, products) = encode_materials(&MATERIALS, &ctx, &settings);
+    assert_eq!(appearance.texture_slots.len(), 3);
+    let [regular, masked, higher] = [COLOR_SLOT, MASK_SLOT, HIGHER_MASK_SLOT].map(|key| {
+        let reference = ctx.named_subproduct(key).unwrap();
+        assert_eq!(appearance.texture_slots[key], reference);
+        reference
+    });
+    for (reference, names) in [
+        (regular, &["Opaque", "Blend", "Hidden"][..]),
+        (masked, &["Default", "Nearby", "Factor"][..]),
+        (higher, &["Higher"][..]),
+    ] {
+        for name in names {
+            assert_eq!(
+                material(&products, &ctx, name)
+                    .descriptor()
+                    .base_color_texture
+                    .unwrap()
+                    .image,
+                reference,
+                "{name}",
+            );
+        }
+    }
+    let default = material(&products, &ctx, "Default");
+    assert_eq!(
+        default.descriptor().emissive_texture.unwrap().image,
+        regular
+    );
+    assert_eq!(
+        default.descriptor().alpha_mode,
+        MaterialAlphaMode::Mask { cutoff: 0.5 }
+    );
+    let color = image(&products, regular);
+    for (reference, cutoff) in [(masked, 0.5), (higher, 0.75)] {
+        let coverage = image(&products, reference);
+        assert_eq!(coverage.format(), ImageFormat::Rgba8);
+        assert_eq!(coverage.color_space(), ImageColorSpace::Srgb);
+        assert_eq!(coverage.pixels(), color.pixels());
+        assert_eq!(mip_coverage(&coverage, 0, cutoff), 12);
+        assert_eq!(mip_coverage(&coverage, 1, cutoff), 3);
+        assert_eq!(mip_coverage(&color, 1, cutoff), 0);
+    }
+    assert_ne!(image(&products, masked), image(&products, higher));
+
+    let mut reordered = MATERIALS;
+    reordered.reverse();
+    let (new_appearance, new_products) = encode_materials(&reordered, &ctx, &settings);
+    assert_eq!(new_appearance.texture_slots, appearance.texture_slots);
+    for product in products
+        .iter()
+        .filter(|product| product.kind == NpakEntryKind::Image)
+    {
+        assert_eq!(
+            new_products
+                .iter()
+                .find(|candidate| candidate.reference == product.reference)
+                .unwrap()
+                .bytes,
+            product.bytes,
+        );
+    }
+}
+
+#[test]
+fn gltf_mask_override_slots_use_canonical_quantized_keys() {
+    const TARGET: &str = "0193a100-1111-7000-8000-000000000022";
+    let override_meta = |slot| {
+        AssetMeta::from_ron(format!(
+            r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000001",importer:"nara.baozi",settings:(texture_overrides:{{"{slot}":(source:"{TARGET}",product:(kind:"primary"))}}))"#,
+        ))
+        .unwrap()
+    };
+    let meta = override_meta(MASK_SLOT);
+    let ctx = ImportContext::new(&meta, "pc");
+    let settings = BaoziImportSettings::read(&ctx).unwrap();
+    let (appearance, products) = encode_materials(&MATERIALS, &ctx, &settings);
+    let target = AssetProductRef::primary(TARGET.parse().unwrap());
+    assert_eq!(appearance.texture_slots[MASK_SLOT], target);
+    for name in ["Default", "Nearby", "Factor"] {
+        assert_eq!(
+            material(&products, &ctx, name)
+                .descriptor()
+                .base_color_texture
+                .unwrap()
+                .image,
+            target
+        );
+    }
+    assert_eq!(
+        products
+            .iter()
+            .filter(|product| product.kind == NpakEntryKind::Image)
+            .count(),
+        2
+    );
+    for slot in [
+        "image:srgb-mask-0128:uri:leaves.png",
+        "image:srgb-mask-256:uri:leaves.png",
+        "image:srgb-mask--1:uri:leaves.png",
+    ] {
+        let meta = override_meta(slot);
+        assert!(BaoziImportSettings::read(&ImportContext::new(&meta, "pc")).is_err());
+    }
+}

@@ -220,7 +220,7 @@ const COVERAGE_HOOKS: &str = r"
 @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + input.instance_custom.xyz * input.wind_direction_speed.z * 0.25,
+    return VertexDisplaceOutput(input.instance_custom.xyz * input.wind_direction_speed.z * 0.25,
         input.world_normal, input.world_tangent);
 }
 
@@ -276,11 +276,19 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
     world.entity_mut(receiver).insert(NotShadowCaster);
     let camera = world.spawn(Camera3d::default()).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
-    let shader = Material3d::from_wgsl_with_options(r"
+    let shader = Material3d::from_wgsl_with_options(
+        r"
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
     let offset = input.instance_custom.xyz * input.wind_direction_speed.z * 0.25;
-    return VertexDisplaceOutput(input.world_position + offset, input.world_normal, input.world_tangent);
-}", Material3dOptions { tier: MaterialLayoutTier::UnlitCustom, vertex_bounds_padding: 1.0, ..Default::default() }).unwrap();
+    return VertexDisplaceOutput(offset, input.world_normal, input.world_tangent);
+}",
+        Material3dOptions {
+            tier: MaterialLayoutTier::UnlitCustom,
+            vertex_bounds_padding: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let center = Vec3::new(-0.5, 0.1, -3.0);
     let offset = Vec3::new(0.5, 0.25, 0.0);
     let caster = world

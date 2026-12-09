@@ -3,7 +3,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use nara_asset::image::{ImageAsset, SamplerDescriptor};
+use nara_asset::{
+    AssetHandleId,
+    image::{ImageAsset, SamplerDescriptor},
+};
 use nara_ecs::Component;
 use nara_render_core::material::{
     CompiledMaterial3d, Material3dShaderError as CompileError, compile_material_3d,
@@ -11,7 +14,10 @@ use nara_render_core::material::{
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::{material::compile_material_3d_wesl, shader::WeslSource};
 
+mod live;
 mod resources;
+pub(crate) use live::LiveMaterialSnapshots;
+use live::LiveShader;
 use resources::MaterialResources;
 pub(crate) use resources::{CustomResource, binding_kind_name};
 
@@ -35,6 +41,7 @@ static NEXT_MATERIAL_GEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Component)]
 pub struct Material3d {
     shader: Arc<CompiledMaterial3d>,
+    live_shader: Option<LiveShader>,
     uniform: Option<Arc<MaterialUniform>>,
     resources: Arc<MaterialResources>,
     material_gen: u64,
@@ -138,21 +145,7 @@ impl Material3d {
     ) -> Result<Self, Material3dShaderError> {
         let reflected = Self::cooked_layout(asset)?;
         let layout = Arc::new(T::parameter_layout()?);
-        let matches = if asset.compiled().generated_parameters() {
-            reflected == layout
-        } else {
-            // Authored WGSL has physical fields and no stable Rust field IDs.
-            reflected.byte_size() == layout.byte_size()
-                && reflected.fields().len() == layout.fields().len()
-                && reflected
-                    .fields()
-                    .iter()
-                    .zip(layout.fields())
-                    .all(|(a, b)| {
-                        (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset())
-                    })
-        };
-        if !matches {
+        if !matching_parameters(asset.compiled(), &reflected, &layout) {
             return Err(Material3dShaderError::ParameterLayout);
         }
         let uniform = MaterialUniform::from_typed(layout, parameters)?;
@@ -192,6 +185,7 @@ impl Material3d {
     fn new(shader: CompiledMaterial3d, uniform: Option<Arc<MaterialUniform>>) -> Self {
         Self {
             shader: Arc::new(shader),
+            live_shader: None,
             uniform,
             resources: Arc::default(),
             material_gen: next_material_gen(),
@@ -361,6 +355,25 @@ fn next_material_gen() -> u64 {
     NEXT_MATERIAL_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
+fn matching_parameters(
+    shader: &CompiledMaterial3d,
+    reflected: &MaterialParameterLayout,
+    provided: &MaterialParameterLayout,
+) -> bool {
+    if shader.generated_parameters() {
+        reflected == provided
+    } else {
+        // Authored WGSL has physical fields and no stable Rust field IDs.
+        reflected.byte_size() == provided.byte_size()
+            && reflected.fields().len() == provided.fields().len()
+            && reflected
+                .fields()
+                .iter()
+                .zip(provided.fields())
+                .all(|(a, b)| (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset()))
+    }
+}
+
 #[derive(Debug)]
 struct MaterialUniform {
     layout: Arc<MaterialParameterLayout>,
@@ -406,6 +419,8 @@ impl MaterialUniform {
 pub enum Material3dShaderError {
     #[error(transparent)]
     Shader(#[from] CompileError),
+    #[error("the material shader asset {0:?} is not resident")]
+    ShaderNotResident(AssetHandleId),
     #[error("the material shader has no parameter uniform")]
     MissingParameters,
     #[error("the Rust parameter layout differs from the admitted material layout")]

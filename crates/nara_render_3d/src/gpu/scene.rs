@@ -78,6 +78,7 @@ pub(super) struct ViewData {
     pub(super) wind_params: [f32; 4],
     pub(super) wind_motion: [f32; 4],
     pub(super) cloud_shadow_bounds: [f32; 4],
+    pub(super) wind_uv_origin: [f32; 4],
 }
 
 impl ViewData {

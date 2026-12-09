@@ -26,7 +26,10 @@ pub(super) enum FrameNode {
         depth: bool,
     },
     PostProcess(PostProcessStep),
-    Effect(usize),
+    Effect {
+        index: usize,
+        view: Option<usize>,
+    },
     BlitScene,
     Overlay(usize),
 }
@@ -302,6 +305,7 @@ struct PlannedEffect {
     index: usize,
     id: PassId,
     stage: PostProcessStage,
+    views: Vec<Option<usize>>,
     view_reads: Vec<ResourceId>,
     scratch: Vec<PooledTextureDescriptor>,
 }
@@ -310,6 +314,7 @@ struct EffectCandidate {
     index: usize,
     id: PassId,
     stage: PostProcessStage,
+    views: Vec<Option<usize>>,
     labels: Vec<&'static str>,
     scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,
 }
@@ -325,6 +330,7 @@ impl EffectCandidate {
             index: self.index,
             id: self.id,
             stage: self.stage,
+            views: self.views,
             view_reads,
             scratch,
         }))
@@ -350,11 +356,16 @@ fn plan_effects(
     passes
         .post_processes()
         .filter_map(|(index, id, stage, pass)| {
+            let views: Vec<_> = pass.view_scope(world, packet).invocations(packet).collect();
+            if views.is_empty() {
+                return None;
+            }
             let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
             Some(EffectCandidate {
                 index,
                 id,
                 stage,
+                views,
                 labels: pass.required_view_transients().to_vec(),
                 scratch,
             })
@@ -368,10 +379,10 @@ fn append_post_process(
     output: ResourceId,
     extent: Extent2d,
     last_view: &[PassIndex],
-    bloom: Option<(BloomMode, f32)>,
+    mut bloom: Option<(BloomMode, f32)>,
     effects: &[PlannedEffect],
 ) {
-    let scene = append_effects(
+    let mut scene = append_effects(
         graph,
         scene,
         extent,
@@ -380,6 +391,17 @@ fn append_post_process(
             .iter()
             .filter(|effect| effect.stage == PostProcessStage::BeforeToneMapping),
     );
+    let mut after_bloom = effects
+        .iter()
+        .filter(|effect| effect.stage == PostProcessStage::AfterBloom)
+        .peekable();
+    if after_bloom.peek().is_some() {
+        // Keep the fused bloom/tone-map path when no effect needs the intermediate HDR raster.
+        if let Some(bloom) = bloom.take() {
+            scene = SceneComposite::declare_bloom_merge(graph, scene, extent, last_view, bloom);
+        }
+        scene = append_effects(graph, scene, extent, last_view, after_bloom);
+    }
     let mut after = effects
         .iter()
         .filter(|effect| effect.stage == PostProcessStage::AfterToneMapping)
@@ -425,25 +447,52 @@ fn append_effects<'a>(
 ) -> ResourceId {
     let descriptor = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
     for effect in effects {
-        let next = graph.transient("post.color", descriptor);
-        let mut reads = vec![color];
-        reads.extend_from_slice(&effect.view_reads);
-        let mut writes = vec![next];
-        writes.extend(
-            effect
-                .scratch
-                .iter()
-                .map(|descriptor| graph.transient("post.scratch", descriptor.normalized())),
-        );
-        graph.add_pass(
-            effect.id,
-            FrameNode::Effect(effect.index),
-            &reads,
-            &writes,
-            after,
-        );
-        color = next;
-        after = &[];
+        for &view in &effect.views {
+            let mut next = graph.transient("post.color", descriptor);
+            if view.is_some() {
+                graph.add_pass(
+                    PassId("nara.post.scope_seed"),
+                    FrameNode::PostProcess(PostProcessStep::Passthrough(None)),
+                    &[color],
+                    &[next],
+                    after,
+                );
+                next = graph.next_version(next);
+            }
+            let mut reads = vec![color];
+            reads.extend_from_slice(&effect.view_reads);
+            let mut writes = vec![next];
+            writes.extend(
+                effect
+                    .scratch
+                    .iter()
+                    .map(|descriptor| graph.transient("post.scratch", descriptor.normalized())),
+            );
+            graph.add_pass(
+                effect.id,
+                FrameNode::Effect {
+                    index: effect.index,
+                    view,
+                },
+                &reads,
+                &writes,
+                after,
+            );
+            color = if let Some(view) = view {
+                let merged = graph.next_version(color);
+                graph.add_pass(
+                    PassId("nara.post.scope_composite"),
+                    FrameNode::PostProcess(PostProcessStep::Passthrough(Some(view))),
+                    &[next, color],
+                    &[merged],
+                    &[],
+                );
+                merged
+            } else {
+                next
+            };
+            after = &[];
+        }
     }
     color
 }
@@ -801,6 +850,7 @@ mod tests {
             index,
             id: PassId(id),
             stage,
+            views: vec![None],
             view_reads: Vec::new(),
             scratch: Vec::new(),
         })

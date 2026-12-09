@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync:
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
-use nara_core::{Mat4, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
@@ -20,8 +20,8 @@ use super::{
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
     reflections::{Probe, ProbeBinding},
-    scene::{Background, Scene, rebase_projection},
-    shadows::{self, CASCADE_COUNT},
+    scene::{Background, Scene},
+    shadows::{self, CASCADE_COUNT, ShadowProjection},
 };
 
 #[derive(Default)]
@@ -118,14 +118,16 @@ pub(super) struct GeometryBindings {
 struct GeometryBinding {
     buffer: wgpu::Buffer,
     residency: Weak<()>,
+    wind_residency: Weak<()>,
     ranges: [Binding; 4],
     group: wgpu::BindGroup,
 }
 
 impl GeometryBindings {
     pub(super) fn prune(&mut self) {
-        self.entries
-            .retain(|entry| entry.residency.strong_count() != 0);
+        self.entries.retain(|entry| {
+            entry.residency.strong_count() != 0 && entry.wind_residency.strong_count() != 0
+        });
     }
 
     fn get(
@@ -135,6 +137,7 @@ impl GeometryBindings {
         draws: &wgpu::Buffer,
         (buffer, residency): (&wgpu::Buffer, Weak<()>),
         ranges: [Binding; 4],
+        wind: &crate::WorldWind3dView<'_>,
     ) -> wgpu::BindGroup {
         if self.draws.as_ref() != Some(draws) {
             self.entries.clear();
@@ -148,12 +151,17 @@ impl GeometryBindings {
             .position(|entry| entry.buffer == *buffer);
         if let Some(slot) = slot {
             let entry = &self.entries[slot];
-            if entry.ranges == ranges {
+            if entry.ranges == ranges && entry.wind_residency.ptr_eq(&wind.noise_residency) {
                 return entry.group.clone();
             }
             self.entries.swap_remove(slot);
         }
         let [joints, instances, surfaces, morph] = ranges;
+        let wind_sampler = context.image_sampler(SamplerDescriptor {
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            ..SamplerDescriptor::LINEAR_CLAMP
+        });
         let group = context
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -168,13 +176,22 @@ impl GeometryBindings {
                     instances.entry(2, buffer),
                     surfaces.entry(3, buffer),
                     morph.entry(4, buffer),
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(wind.noise),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Sampler(&wind_sampler),
+                    },
                 ],
             });
         context.record_geometry_bind_group_creation();
-        if residency.strong_count() != 0 {
+        if residency.strong_count() != 0 && wind.noise_residency.strong_count() != 0 {
             self.entries.push(GeometryBinding {
                 buffer: buffer.clone(),
                 residency,
+                wind_residency: wind.noise_residency.clone(),
                 ranges,
                 group: group.clone(),
             });
@@ -210,6 +227,7 @@ pub(super) const SHADOW_UNIFORM_SIZE: u64 = size_of::<[[f32; 4]; 5]>() as u64;
 
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
+    origin: Vec3,
     pub(super) offset: u32,
     pub(super) world_to_clip: Mat4,
 }
@@ -217,23 +235,31 @@ pub(super) struct ShadowCamera {
 impl ShadowCamera {
     fn append(
         bytes: &mut Vec<u8>,
-        matrix: Mat4,
+        projection: ShadowProjection,
         origin: Vec3,
         alignment: usize,
         invalid_frustum: &'static str,
     ) -> Result<Self, WgpuRenderError> {
-        let frustum = Frustum::from_clip_matrix(matrix)
+        let relative = projection.relative_to(origin);
+        let frustum = Frustum::from_clip_matrix(relative)
             .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
-        let [x, y, z, w] = rebase_projection(matrix, origin).to_cols_array_2d();
+        let [x, y, z, w] = relative.to_cols_array_2d();
         let uniform = [x, y, z, w, origin.extend(0.0).to_array()];
         let binding = append(bytes, bytemuck::bytes_of(&uniform), alignment)?;
         let offset = u32::try_from(binding.offset)
             .map_err(|_| WgpuRenderError::Capacity("3D shadow camera offset"))?;
         Ok(Self {
             frustum,
+            origin,
             offset,
-            world_to_clip: matrix,
+            world_to_clip: projection.world_to_clip(),
         })
+    }
+
+    pub(super) fn intersects(&self, bounds: Aabb3d) -> bool {
+        bounds
+            .transformed(Affine3A::from_translation(-self.origin))
+            .is_none_or(|relative| self.frustum.intersects_aabb(relative))
     }
 }
 
@@ -248,7 +274,7 @@ impl FrameData {
         (draws, geometry, wind, csm_consumer, cloud_bounds): (
             &wgpu::Buffer,
             &mut GeometryBindings,
-            (crate::WorldWind3d, f32),
+            crate::WorldWind3dView<'_>,
             impl Fn(&nara_render_core::ExtractedView) -> bool,
             impl Fn(&nara_render_core::ExtractedView, bool) -> [f32; 4],
         ),
@@ -383,14 +409,28 @@ impl FrameData {
             } else {
                 None
             };
-            let (wind, time) = wind;
+            let (params, time) = (wind.params, wind.time_seconds);
             data.wind_params = [
-                wind.direction.x,
-                wind.direction.y,
-                wind.speed,
-                wind.gust_strength,
+                params.direction.x,
+                params.direction.y,
+                params.speed,
+                params.gust_strength,
             ];
-            data.wind_motion = [wind.gust_frequency, wind.noise_scale, time, wind.turbulence];
+            data.wind_motion = [
+                params.gust_frequency,
+                params.noise_scale,
+                time,
+                params.turbulence,
+            ];
+            let phase = (nara_core::Vec2::new(origin.x, origin.z).as_dvec2()
+                - params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time)))
+                / f64::from(params.noise_scale);
+            data.wind_uv_origin = [
+                phase.x.rem_euclid(1.0) as f32,
+                phase.y.rem_euclid(1.0) as f32,
+                0.0,
+                0.0,
+            ];
             data.cloud_shadow_bounds = cloud_bounds(view, first_cascade.is_some());
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
             let atmosphere = match scene
@@ -438,6 +478,7 @@ impl FrameData {
             draws,
             (&buffer, residency),
             [joints, instances, surfaces, morph],
+            &wind,
         );
         for bindings in views
             .values_mut()
@@ -672,10 +713,7 @@ fn append_lighting(
         .map_err(|_| WgpuRenderError::Capacity("3D local shadow cameras"))?;
     let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
     for (index, &matrix) in plan.matrices.iter().enumerate() {
-        tiles[index] = TileData::new(
-            rebase_projection(matrix, origin),
-            plan.layout.tile(index as u32),
-        );
+        tiles[index] = TileData::new(matrix.relative_to(origin), plan.layout.tile(index as u32));
         shadow_views.push(ShadowCamera::append(
             bytes,
             matrix,

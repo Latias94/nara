@@ -4,7 +4,117 @@ use nara_render_core::gpu::{
 
 use super::*;
 
+mod after_bloom;
 mod chain;
+mod view_scope;
+
+fn vulkan_renderer() -> Renderer {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let context = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    assert_eq!(context.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    Renderer::new(context)
+}
+
+fn max_lsb_outside(
+    extent: Extent2d,
+    viewport: ViewportRect,
+    baseline: &[[u8; 4]],
+    processed: &[[u8; 4]],
+) -> u8 {
+    baseline
+        .iter()
+        .zip(processed)
+        .enumerate()
+        .filter(|(index, _)| {
+            let x = *index as u32 % extent.width;
+            let y = *index as u32 / extent.width;
+            x < viewport.physical_x
+                || x >= viewport.physical_x + viewport.physical_width
+                || y < viewport.physical_y
+                || y >= viewport.physical_y + viewport.physical_height
+        })
+        .flat_map(|(_, (baseline, processed))| {
+            baseline.iter().zip(processed).map(|(a, b)| a.abs_diff(*b))
+        })
+        .max()
+        .unwrap()
+}
+
+fn write_readback_proof(name: &str, extent: Extent2d, panels: &[&[[u8; 4]]]) {
+    let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let zoom = 3;
+    let width = (extent.width as usize * panels.len() + panels.len() - 1) * zoom;
+    let height = extent.height as usize * zoom;
+    let mut pixels = Vec::with_capacity(width * height);
+    let mut row = Vec::with_capacity(width);
+    for y in 0..extent.height as usize {
+        row.clear();
+        let start = y * extent.width as usize;
+        for (index, panel) in panels.iter().enumerate() {
+            if index > 0 {
+                row.extend(std::iter::repeat_n([96, 96, 96, 255], zoom));
+            }
+            for &pixel in &panel[start..start + extent.width as usize] {
+                row.extend(std::iter::repeat_n(pixel, zoom));
+            }
+        }
+        for _ in 0..zoom {
+            pixels.extend_from_slice(&row);
+        }
+    }
+    let path = directory.join(name);
+    nara_render_core::gpu::write_rgba8_png(
+        &path,
+        width as u32,
+        height as u32,
+        bytemuck::cast_slice(&pixels),
+    )
+    .unwrap();
+    println!("Readback proof written to {}", path.display());
+}
+
+fn viewport_packet(
+    extent: Extent2d,
+    canvas: Option<WorldCanvas>,
+    world_views: impl IntoIterator<Item = (ViewportRect, ViewLoadOp)>,
+) -> RenderFramePacket {
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let window = Window::new(
+        "post process",
+        WindowResolution::new(extent.width, extent.height),
+    );
+    let mut views = ExtractedViews::default();
+    for (order, (viewport, load)) in world_views.into_iter().enumerate() {
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Window(window.id),
+            order: order as i32,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load,
+        });
+    }
+    let packet = build_render_frame_packet_with_world_canvas(
+        runtime.generation(),
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        canvas,
+    )
+    .unwrap()
+    .unwrap();
+    runtime.finish().unwrap();
+    packet
+}
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -425,10 +535,19 @@ impl ReadbackTarget {
     }
 
     fn draw(&self, renderer: &mut Renderer, frame: &RenderInput) -> (Vec<[u8; 4]>, RenderReport) {
+        self.draw_with_world(renderer, &World::new(), frame)
+    }
+
+    fn draw_with_world(
+        &self,
+        renderer: &mut Renderer,
+        world: &World,
+        frame: &RenderInput,
+    ) -> (Vec<[u8; 4]>, RenderReport) {
         let format = self.texture.format();
         let report = renderer
             .render_to_view(
-                &World::new(),
+                world,
                 frame,
                 RenderTargetView {
                     view: &self.view,

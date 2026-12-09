@@ -10,19 +10,19 @@ use crate::{
         RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
     },
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
-    shader::{PostProcessShaderAsset, builtin},
+    shader::{PostProcessShaderAsset, ShaderAssetFailure, builtin},
 };
 
 use super::{
-    PostProcessPass, SceneComposite,
+    PostProcessPass, PostProcessViewScope, SceneComposite,
     effects::{TargetFilter, accepts_target},
     pipeline::BindingCache,
 };
 
-#[cfg(not(target_family = "wasm"))]
-use crate::gpu::validate_custom_pipeline;
 #[cfg(target_family = "wasm")]
 use crate::gpu::work::ValidationRedraw;
+#[cfg(not(target_family = "wasm"))]
+use crate::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 const LABEL: &str = "nara_custom_post_process";
 const PIPELINE_CAPACITY: usize = 8;
@@ -30,13 +30,14 @@ const PIPELINE_GRACE_FRAMES: u64 = 3;
 
 /// A fullscreen effect backed by a hot-reloadable [`PostProcessShaderAsset`].
 ///
-/// Register it with [`crate::gpu::RenderPassRegistry::register_post_process`] at either stage.
+/// Register it with [`crate::gpu::RenderPassRegistry::register_post_process`] at the desired stage.
 /// The shader reads and writes premultiplied linear RGBA. The effect starts when its first
 /// shader is ready. A pending or rejected replacement keeps the last validated effect active
 /// while the shader asset remains resident.
 pub struct CustomPostProcess {
     shader: Handle<PostProcessShaderAsset>,
     filter: Option<Box<TargetFilter>>,
+    scope: PostProcessViewScope,
     parameters: Option<Parameters>,
     state: RefCell<CustomState>,
     frame: u64,
@@ -49,6 +50,7 @@ impl CustomPostProcess {
         Self {
             shader,
             filter: None,
+            scope: PostProcessViewScope::Target,
             parameters: None,
             state: RefCell::default(),
             frame: 0,
@@ -64,6 +66,18 @@ impl CustomPostProcess {
     ) -> Self {
         self.filter = Some(Box::new(filter));
         self
+    }
+
+    /// Restricts the output to selected world viewports.
+    #[must_use]
+    pub fn with_view_scope(mut self, scope: PostProcessViewScope) -> Self {
+        self.set_view_scope(scope);
+        self
+    }
+
+    /// Selects the target or viewports to process on subsequent frames.
+    pub fn set_view_scope(&mut self, scope: PostProcessViewScope) {
+        self.scope = scope;
     }
 
     /// Supplies a value whose encase layout must match the shader's binding 2 struct.
@@ -121,6 +135,12 @@ impl CustomPostProcess {
             .rejected
             .as_ref()
             .map(|rejected| rejected.error.to_string())
+    }
+
+    /// Reads a failed import or decode for this effect's watched shader.
+    #[must_use]
+    pub fn shader_asset_failure<'a>(&self, world: &'a World) -> Option<ShaderAssetFailure<'a>> {
+        ShaderAssetFailure::for_handle(world, self.shader)
     }
 
     fn validate_parameters(
@@ -202,6 +222,15 @@ impl CustomPostProcess {
         state.revision = Some(revision);
         // Planning precedes begin_frame. Touch pipelines in the frame that will use them.
         let frame = self.frame.saturating_add(1);
+        if self.shader_asset_failure(world).is_some()
+            && let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active)
+        {
+            gpu.validation = None;
+            gpu.reuse_pipeline(active, frame)?;
+            state.pending = None;
+            state.rejected = None;
+            return Ok(Some(Vec::new()));
+        }
         let key = pipeline_key(shader);
         let admitted = if let Some(rejected) = &state.rejected
             && rejected.key == key
@@ -231,7 +260,9 @@ impl CustomPostProcess {
                     state.clear_candidate();
                     if matches!(
                         error,
-                        WgpuRenderError::Validation(_) | WgpuRenderError::Capacity(_)
+                        WgpuRenderError::Validation(_)
+                            | WgpuRenderError::Capacity(_)
+                            | WgpuRenderError::Device(_)
                     ) {
                         state.rejected = Some(RejectedEffect {
                             key,
@@ -254,6 +285,10 @@ impl CustomPostProcess {
 }
 
 impl PostProcessPass for CustomPostProcess {
+    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+        self.scope.clone()
+    }
+
     fn plan(
         &self,
         world: &World,
@@ -356,7 +391,6 @@ impl CustomState {
 
     fn clear_candidate(&mut self) {
         self.pending = None;
-        #[cfg(target_family = "wasm")]
         if let Some(gpu) = &mut self.gpu {
             gpu.validation = None;
         }
@@ -373,21 +407,18 @@ impl CustomState {
     ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
         let key = pipeline_key(shader);
+        let destination = (target, callbacks, self.active.is_some());
         let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
         {
             self.pending = None;
             if let Some(active) = self.active.as_ref().filter(|active| active.key == key) {
                 // The authored shader returned to the active version.
-                #[cfg(target_family = "wasm")]
-                {
-                    gpu.validation = None;
-                }
+                gpu.validation = None;
                 Some(gpu.reuse_pipeline(active, frame)?)
             } else {
-                gpu.plan_pipeline(device, shader, frame, target, callbacks)?
+                gpu.plan_pipeline(device, shader, frame, destination)?
             }
         } else {
-            #[cfg(target_family = "wasm")]
             if let Some(gpu) = &mut self.gpu {
                 gpu.validation = None;
             }
@@ -402,7 +433,7 @@ impl CustomState {
                 .pending
                 .as_mut()
                 .expect("initialized pipeline candidate");
-            let pipeline = gpu.plan_pipeline(device, shader, frame, target, callbacks)?;
+            let pipeline = gpu.plan_pipeline(device, shader, frame, destination)?;
             if pipeline.is_some() {
                 self.gpu = self.pending.take();
             }
@@ -438,8 +469,7 @@ fn pipeline_key(shader: &PostProcessShaderAsset) -> PipelineKey {
 
 struct CustomGpu {
     pipelines: RenderPipelineCache<PipelineKey>,
-    #[cfg(target_family = "wasm")]
-    validation: Option<BrowserValidation>,
+    validation: Option<PipelineValidation>,
     stock_vertex: Option<wgpu::ShaderModule>,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -474,7 +504,6 @@ impl CustomGpu {
         });
         Self {
             pipelines: RenderPipelineCache::new(device, PIPELINE_CAPACITY),
-            #[cfg(target_family = "wasm")]
             validation: None,
             stock_vertex: None,
             layout,
@@ -499,27 +528,89 @@ impl CustomGpu {
     #[cfg(not(target_family = "wasm"))]
     fn plan_pipeline(
         &mut self,
-        _: &wgpu::Device,
+        device: &wgpu::Device,
         shader: &PostProcessShaderAsset,
         frame: u64,
-        _: crate::RenderTarget,
-        _: Option<&GpuCallbackHub>,
+        (_, callbacks, replacement): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
+        use std::task::Poll;
+
         let key = pipeline_key(shader);
-        let (pipeline, ()) = self.pipelines.get_or_try_create(key, frame, |device| {
-            validate_custom_pipeline(device, || {
-                (
-                    create_pipeline(
+        if let Some((pipeline, ())) = self.pipelines.resident(&key, frame) {
+            self.validation = None;
+            return Ok(Some(pipeline));
+        }
+        if !replacement {
+            let (pipeline, ()) = self.pipelines.get_or_try_create(key, frame, |device| {
+                validate_custom_pipeline(device, || {
+                    let pipeline = create_pipeline(
                         device,
                         shader,
                         &self.pipeline_layout,
                         &mut self.stock_vertex,
-                    ),
-                    (),
-                )
-            })
-        })?;
-        Ok(Some(pipeline))
+                    );
+                    (pipeline, ())
+                })
+            })?;
+            return Ok(Some(pipeline));
+        }
+        let redraw = callbacks.and_then(GpuCallbackHub::redraw_waker);
+        let mut validation = match self
+            .validation
+            .take()
+            .filter(|validation| validation.key == key)
+        {
+            Some(validation) => validation,
+            None => {
+                let device = device.clone();
+                let shader = shader.clone();
+                let layout = self.pipeline_layout.clone();
+                let mut stock_vertex = self.stock_vertex.clone();
+                let job = NativePipelineJob::start(move || {
+                    let pipeline = validate_custom_pipeline(&device, || {
+                        create_pipeline(&device, &shader, &layout, &mut stock_vertex)
+                    })?;
+                    Ok((pipeline, stock_vertex))
+                });
+                match job {
+                    Ok(job) => {
+                        job.set_waker(redraw.as_ref());
+                        self.validation = Some(PipelineValidation {
+                            key,
+                            job,
+                            last_poll: frame,
+                        });
+                        return Ok(None);
+                    }
+                    Err(WgpuRenderError::TargetsBusy) => {
+                        if let Some(redraw) = redraw {
+                            redraw.wake();
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if validation.last_poll == frame {
+            self.validation = Some(validation);
+            return Ok(None);
+        }
+        validation.last_poll = frame;
+        match validation.job.poll(redraw.as_ref()) {
+            Poll::Pending => {
+                self.validation = Some(validation);
+                Ok(None)
+            }
+            Poll::Ready(result) => {
+                let (pipeline, stock_vertex) = result?;
+                self.stock_vertex = stock_vertex;
+                let (pipeline, ()) = self
+                    .pipelines
+                    .get_or_try_create(key, frame, |_| Ok((pipeline, ())))?;
+                Ok(Some(pipeline))
+            }
+        }
     }
 
     #[cfg(target_family = "wasm")]
@@ -528,8 +619,7 @@ impl CustomGpu {
         device: &wgpu::Device,
         shader: &PostProcessShaderAsset,
         frame: u64,
-        target: crate::RenderTarget,
-        callbacks: Option<&GpuCallbackHub>,
+        (target, callbacks, _): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         use std::task::{Context, Poll, Waker};
 
@@ -550,7 +640,7 @@ impl CustomGpu {
                     &self.pipeline_layout,
                     &mut self.stock_vertex,
                 );
-                BrowserValidation {
+                PipelineValidation {
                     key,
                     pipeline,
                     error: Box::pin(scope.pop()),
@@ -638,12 +728,19 @@ impl CustomGpu {
 }
 
 #[cfg(target_family = "wasm")]
-struct BrowserValidation {
+struct PipelineValidation {
     key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
     error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
     redraw: ValidationRedraw,
     waker: Option<std::task::Waker>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct PipelineValidation {
+    key: PipelineKey,
+    job: NativePipelineJob<(wgpu::RenderPipeline, Option<wgpu::ShaderModule>)>,
+    last_poll: u64,
 }
 
 fn create_pipeline(

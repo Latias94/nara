@@ -18,7 +18,8 @@ struct Params {
     adaptation: [f32; 4],
     high_percentile: f32,
     history_valid: u32,
-    padding: [u32; 2],
+    low_light_threshold_ev: f32,
+    low_light_bias_ev: f32,
 }
 
 impl Params {
@@ -54,12 +55,18 @@ impl Params {
                     defaults.adaptation_speed_down,
                 )
                 .max(0.0),
-                delta,
+                finite(delta, 0.0).clamp(0.0, 0.25),
                 0.0,
             ],
             high_percentile: high,
             history_valid: 0,
-            padding: [0; 2],
+            low_light_threshold_ev: finite(
+                settings.low_light_threshold_ev,
+                defaults.low_light_threshold_ev,
+            )
+            .clamp(-20.0, 20.0),
+            low_light_bias_ev: finite(settings.low_light_bias_ev, defaults.low_light_bias_ev)
+                .clamp(-20.0, 0.0),
         }
     }
 }
@@ -173,7 +180,7 @@ impl Exposure {
                 mapped_at_creation: false,
             })
         });
-        let mut params = Params::new(settings, viewport, temporal.delta_seconds.clamp(0.0, 0.25));
+        let mut params = Params::new(settings, viewport, temporal.delta_seconds);
         params.history_valid = valid.into();
         let uniform = context.upload_buffer(
             "nara_auto_exposure",
@@ -242,6 +249,55 @@ mod tests {
         readback::{read_image, wait_for_submission},
     };
     use crate::{Camera3d, CameraCut3d, Mesh3d, PointLight, StandardMaterial};
+
+    #[test]
+    fn low_light_parameters_sanitize_nonfinite_and_extreme_ev_values() {
+        use super::{AutoExposure3d, Extent2d, Params, ViewportRect};
+
+        let viewport = ViewportRect::from_extent(Extent2d::new(16, 8).unwrap()).unwrap();
+        let defaults = AutoExposure3d::default();
+        for value in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let params = Params::new(
+                AutoExposure3d {
+                    low_light_threshold_ev: value,
+                    low_light_bias_ev: value,
+                    ..defaults
+                },
+                viewport,
+                value,
+            );
+            assert_eq!(
+                params.low_light_threshold_ev,
+                defaults.low_light_threshold_ev
+            );
+            assert_eq!(params.low_light_bias_ev, defaults.low_light_bias_ev);
+            assert_eq!(params.adaptation[2], 0.0);
+        }
+        let params = Params::new(
+            AutoExposure3d {
+                low_light_threshold_ev: f32::MAX,
+                low_light_bias_ev: f32::MIN,
+                ..defaults
+            },
+            viewport,
+            1.0,
+        );
+        assert_eq!(params.low_light_threshold_ev, 20.0);
+        assert_eq!(params.low_light_bias_ev, -20.0);
+        assert_eq!(params.adaptation[2], 0.25);
+
+        let params = Params::new(
+            AutoExposure3d {
+                low_light_threshold_ev: f32::MIN,
+                low_light_bias_ev: f32::MAX,
+                ..defaults
+            },
+            viewport,
+            0.0,
+        );
+        assert_eq!(params.low_light_threshold_ev, -20.0);
+        assert_eq!(params.low_light_bias_ev, 0.0);
+    }
 
     #[test]
     #[ignore = "requires native Vulkan WGPU"]

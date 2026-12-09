@@ -8,7 +8,7 @@ use crate::shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
 
 const VERTEX: &str = "
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + vec3f(0.0, 0.5, 0.0), input.world_normal, input.world_tangent);
+    return VertexDisplaceOutput(vec3f(0.0, 0.5, 0.0), input.world_normal, input.world_tangent);
 }
 ";
 const SURFACE: &str = "
@@ -242,7 +242,7 @@ fn deformation(uv: vec2f) -> vec3f {
         + textureLoad(custom_array, vec2i(0), 1, 0).rgb;
 }
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    let pos = input.world_position + material_storage[0u].xyz + deformation(input.uv0) * material_parameters.amount;
+    let pos = material_storage[0u].xyz + deformation(input.uv0) * material_parameters.amount;
     return VertexDisplaceOutput(pos, input.world_normal, input.world_tangent);
 }
 ";

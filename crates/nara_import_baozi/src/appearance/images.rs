@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     io::Cursor,
 };
 
@@ -18,10 +19,11 @@ use nara_asset::{
         CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent,
         ImageFormat, ImageMipFilter,
     },
+    model::{Material3dDescriptor, MaterialAlphaMode},
 };
 
 use super::ConversionError;
-use crate::settings::is_slot_label;
+use crate::settings::{MASK_IMAGE_PROFILE_PREFIX, is_slot_label};
 
 // Match the Nara source PNG and cooked RGBA8 limits for both source codecs.
 const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
@@ -46,10 +48,33 @@ pub(super) enum ImageProfile {
     Linear,
     Normal,
     Occlusion,
+    /// Smallest RGBA8 alpha code that passes the material's alpha test.
+    AlphaCoverage {
+        cutoff: u8,
+    },
 }
 
 impl ImageProfile {
-    pub(super) fn for_binding(role: TextureRole, color_space: ImageColorSpace) -> Self {
+    pub(super) fn for_binding(
+        role: TextureRole,
+        color_space: ImageColorSpace,
+        format: &str,
+        material: &Material3dDescriptor,
+    ) -> Self {
+        if format == "gltf"
+            && role == TextureRole::BaseColor
+            && color_space == ImageColorSpace::Srgb
+            && let MaterialAlphaMode::Mask { cutoff } = material.alpha_mode
+        {
+            // Match the shader's inclusive test, including the uniform base-color alpha factor.
+            // A cutoff that no texel can pass requires no coverage adjustment.
+            let cutoff = cutoff.clamp(0.0, 1.0);
+            if let Some(cutoff) = (0..=u8::MAX)
+                .find(|&alpha| f32::from(alpha) / 255.0 * material.base_color.a >= cutoff)
+            {
+                return Self::AlphaCoverage { cutoff };
+            }
+        }
         match (role, color_space) {
             (TextureRole::Normal | TextureRole::ClearcoatNormal, _) => Self::Normal,
             (TextureRole::Occlusion, _) => Self::Occlusion,
@@ -58,26 +83,22 @@ impl ImageProfile {
         }
     }
 
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Srgb => "srgb",
-            Self::Linear => "linear",
-            Self::Normal => "normal",
-            Self::Occlusion => "occlusion",
-        }
-    }
-
     fn bake(self, extent: ImageExtent, pixels: Vec<u8>) -> Result<ImageAsset, ImageError> {
         let color_space = match self {
-            Self::Srgb => ImageColorSpace::Srgb,
+            Self::Srgb | Self::AlphaCoverage { .. } => ImageColorSpace::Srgb,
             _ => ImageColorSpace::Linear,
         };
-        let filter = match self {
-            Self::Normal => ImageMipFilter::Normal,
-            _ => ImageMipFilter::Color,
+        let image = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?;
+        if let Self::AlphaCoverage { cutoff } = self {
+            // Retain exact alpha codes for masked sampling. BC7 can move them across the cutoff.
+            return Ok(image.generate_alpha_coverage_mips(f32::from(cutoff) / 255.0)?);
+        }
+        let filter = if self == Self::Normal {
+            ImageMipFilter::Normal
+        } else {
+            ImageMipFilter::Color
         };
-        let image = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?
-            .generate_mips(filter)?;
+        let image = image.generate_mips(filter)?;
         if !extent.width.is_multiple_of(4) || !extent.height.is_multiple_of(4) {
             return Ok(image);
         }
@@ -96,6 +117,20 @@ impl ImageProfile {
             _ => ImageFormat::Bc7,
         };
         Ok(image.compress(format)?)
+    }
+}
+
+impl fmt::Display for ImageProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Srgb => formatter.write_str("srgb"),
+            Self::Linear => formatter.write_str("linear"),
+            Self::Normal => formatter.write_str("normal"),
+            Self::Occlusion => formatter.write_str("occlusion"),
+            Self::AlphaCoverage { cutoff } => {
+                write!(formatter, "{MASK_IMAGE_PROFILE_PREFIX}{cutoff}")
+            }
+        }
     }
 }
 
@@ -149,10 +184,10 @@ impl<'scene> Images<'scene> {
         .ok_or_else(|| {
             ImportError::adapter(ConversionError("image has no source identity".into()))
         })?;
-        let key = format!("image:{}:{identity}", profile.tag());
+        let key = format!("image:{profile}:{identity}");
         let fallback = match (format, source_index, identity.split_once(':')) {
             ("gltf", Some(ordinal), Some(("name" | "uri", label))) if !is_slot_label(label) => {
-                Some(format!("image:{}:gltf:{ordinal}", profile.tag()))
+                Some(format!("image:{profile}:gltf:{ordinal}"))
             }
             _ => None,
         };

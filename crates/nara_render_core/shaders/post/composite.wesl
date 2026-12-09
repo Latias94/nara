@@ -125,19 +125,32 @@ fn world_pixel(position: vec2f) -> vec2i {
     return clamp(vec2i(floor(uv * vec2f(size))), vec2i(0), vec2i(size) - vec2i(1));
 }
 
-fn composite(pixel: vec2i, glow: vec3f, multiplier: f32) -> vec4f {
+fn raster_precision(color: vec4f) -> vec4f {
+    // Match the Rgba16Float store without requiring shader f16 support. Subnormal values
+    // use the same step as the smallest normal half float (biased f32 exponent 113).
+    let bounded = clamp(color, vec4f(-HALF_FLOAT_MAX), vec4f(HALF_FLOAT_MAX));
+    let exponent = bitcast<vec4u>(abs(bounded)) & vec4u(0x7f800000u);
+    let step = bitcast<vec4f>(max(exponent, vec4u(113u << 23u)) - vec4u(10u << 23u));
+    return round(bounded / step) * step;
+}
+
+fn scene_color(pixel: vec2i) -> vec4f {
     let scene = textureLoad(source, pixel, 0);
-    let alpha = clamp(scene.a, 0.0, 1.0);
-    let scene_rgb = clamp(scene.rgb, vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX));
-    let glow_rgb = clamp(glow, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
-    // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
-    var rgb = scene_rgb + glow_rgb * (settings.bloom_intensity * alpha);
+    return vec4f(
+        clamp(scene.rgb, vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX)),
+        clamp(scene.a, 0.0, 1.0),
+    );
+}
+
+fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
+    let alpha = scene.a;
+    var rgb = scene.rgb;
     if settings.vignette_intensity > 0.0 {
         let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
         rgb *= vignette_multiplier(uv, vec2f(1.0), settings.vignette_intensity, settings.vignette_smoothness);
     }
     rgb = tone_map(rgb * multiplier, alpha);
-    return vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
+    return raster_precision(vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha));
 }
 
 fn output_color(color: vec4f) -> vec4f {
@@ -149,12 +162,14 @@ fn output_color(color: vec4f) -> vec4f {
 
 @fragment
 fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return output_color(composite(world_pixel(position.xy), vec3f(0.0), 1.0));
+    let pixel = world_pixel(position.xy);
+    return output_color(composite(pixel, scene_color(pixel), 1.0));
 }
 
 @fragment
 fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return composite(vec2i(position.xy), vec3f(0.0), 1.0);
+    let pixel = vec2i(position.xy);
+    return composite(pixel, scene_color(pixel), 1.0);
 }
 
 fn bloom_at(pixel: vec2i) -> vec3f {
@@ -163,16 +178,34 @@ fn bloom_at(pixel: vec2i) -> vec3f {
     return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
 }
 
+fn bloom_scene(pixel: vec2i) -> vec4f {
+    let scene = scene_color(pixel);
+    let glow = clamp(bloom_at(pixel), vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+    // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
+    let rgb = scene.rgb + glow * (settings.bloom_intensity * scene.a);
+    return raster_precision(vec4f(rgb, scene.a));
+}
+
+@fragment
+fn fs_bloom_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return bloom_scene(vec2i(position.xy));
+}
+
+@fragment
+fn fs_passthrough(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return textureLoad(source, vec2i(position.xy), 0);
+}
+
 @fragment
 fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, bloom_at(pixel), 1.0));
+    return output_color(composite(pixel, bloom_scene(pixel), 1.0));
 }
 
 @fragment
 fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
-    return composite(pixel, bloom_at(pixel), 1.0);
+    return composite(pixel, bloom_scene(pixel), 1.0);
 }
 
 @fragment
@@ -186,22 +219,24 @@ fn exposure_multiplier() -> f32 {
 
 @fragment
 fn fs_exposure(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return output_color(composite(world_pixel(position.xy), vec3f(0.0), exposure_multiplier()));
+    let pixel = world_pixel(position.xy);
+    return output_color(composite(pixel, scene_color(pixel), exposure_multiplier()));
 }
 
 @fragment
 fn fs_exposure_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return composite(vec2i(position.xy), vec3f(0.0), exposure_multiplier());
+    let pixel = vec2i(position.xy);
+    return composite(pixel, scene_color(pixel), exposure_multiplier());
 }
 
 @fragment
 fn fs_exposure_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, bloom_at(pixel), exposure_multiplier()));
+    return output_color(composite(pixel, bloom_scene(pixel), exposure_multiplier()));
 }
 
 @fragment
 fn fs_exposure_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
-    return composite(pixel, bloom_at(pixel), exposure_multiplier());
+    return composite(pixel, bloom_scene(pixel), exposure_multiplier());
 }

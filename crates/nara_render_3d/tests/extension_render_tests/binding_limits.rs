@@ -503,7 +503,7 @@ struct MaterialParameters { base_scale: vec4f }
 @group(3) @binding(5) var test_layer_sampler: sampler;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz,
+    return VertexDisplaceOutput(material_storage[0].xyz,
         input.world_normal, input.world_tangent);
 }
 
@@ -521,7 +521,7 @@ struct MaterialParameters { base_scale: vec4f }
 @group(3) @binding(5) var test_layer_sampler: sampler;
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position + material_storage[0].xyz,
+    return VertexDisplaceOutput(material_storage[0].xyz,
         input.world_normal, input.world_tangent);
 }
 

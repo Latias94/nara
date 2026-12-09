@@ -1,12 +1,56 @@
+use std::sync::Arc;
+
 #[cfg(feature = "mip-bake")]
 use block_compression::{BC7Settings, CompressionVariant, encode::compress_rgba8};
 
 #[cfg(feature = "mip-bake")]
 use super::ImageFormat;
-use super::{ImageColorSpace, ImageExtent};
+use super::{
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageMipFilter,
+};
 
 #[cfg(test)]
 mod tests;
+
+impl ImageAsset {
+    /// Generates color mips and scales each level's alpha to approximate the base level's
+    /// fraction of texels at or above `cutoff`. A level keeps its original alpha when it already
+    /// has a closest achievable coverage. Straight RGB retains the color-filtered values.
+    /// Premultiplied RGB follows the adjusted alpha in linear light.
+    ///
+    /// Finite cutoffs are clamped to `[0, 1]`. Nonfinite cutoffs use `0.5`.
+    pub fn generate_alpha_coverage_mips(self, cutoff: f32) -> Result<Self, ImageAssetCreateError> {
+        let image = self.generate_mips(ImageMipFilter::Color)?;
+        let cutoff = if cutoff.is_finite() {
+            cutoff.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        if image.mip_level_count == 1 || cutoff == 0.0 {
+            return Ok(image);
+        }
+        // Use the inclusive alpha test on normalized RGBA8 values, including exact code boundaries.
+        let cutoff = (1..=u8::MAX)
+            .find(|&alpha| f32::from(alpha) / 255.0 >= cutoff)
+            .unwrap_or(u8::MAX);
+        let mut pixels = Arc::unwrap_or_clone(image.pixels.packed);
+        preserve_alpha_coverage(
+            image.extent,
+            &mut pixels,
+            image.color_space,
+            image.flags,
+            cutoff,
+        );
+        Self::with_mips_and_flags(
+            image.extent,
+            image.format,
+            image.color_space,
+            image.flags,
+            image.mip_level_count,
+            pixels,
+        )
+    }
+}
 
 /// Resamples a validated RGBA8 level to its floor-halved successor with a box filter.
 pub(super) fn downsample_rgba8(
@@ -54,6 +98,122 @@ pub(super) fn downsample_rgba8(
         }
     }
     result
+}
+
+const ALPHA_SCALE_ONE: u64 = 1 << 24;
+
+/// Adjusts a complete RGBA8 mip chain against its untouched base coverage. Filtering the whole
+/// chain before this pass keeps one level's correction from biasing the next level's averages.
+fn preserve_alpha_coverage(
+    extent: ImageExtent,
+    pixels: &mut [u8],
+    color_space: ImageColorSpace,
+    flags: ImageFlags,
+    cutoff: u8,
+) {
+    let base_count = extent.pixel_count();
+    let (base, mut remaining) = pixels.split_at_mut(base_count as usize * 4);
+    let base_covered = base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[3] >= cutoff)
+        .count() as u64;
+    let premultiplied = flags.contains(ImageFlags::PREMULTIPLIED_ALPHA);
+    for level in 1..extent.mip_level_count() {
+        let mip = extent.mip_extent(level).expect("validated mip count");
+        let (bytes, rest) = remaining.split_at_mut(mip.pixel_count() as usize * 4);
+        remaining = rest;
+        let (pixels, _) = bytes.as_chunks_mut::<4>();
+        let scale = alpha_coverage_scale(pixels, cutoff, base_count, base_covered);
+        if scale == ALPHA_SCALE_ONE && !premultiplied {
+            continue;
+        }
+        for pixel in pixels {
+            let alpha = ((u64::from(pixel[3]) * scale + ALPHA_SCALE_ONE / 2) / ALPHA_SCALE_ONE)
+                .min(255) as u8;
+            if premultiplied && (alpha != pixel[3] || alpha == 0) {
+                rescale_premultiplied_rgb(pixel, alpha, color_space);
+            }
+            pixel[3] = alpha;
+        }
+    }
+}
+
+fn alpha_coverage_scale(pixels: &[[u8; 4]], cutoff: u8, base_count: u64, base_covered: u64) -> u64 {
+    let mut counts = [0_u64; 257];
+    for pixel in pixels {
+        counts[usize::from(pixel[3])] += 1;
+    }
+    for alpha in (1..256).rev() {
+        counts[alpha] += counts[alpha + 1];
+    }
+    // Rounding the scaled alpha to RGBA8 passes at (cutoff - 0.5) code units. The
+    // fixed-point scale resolves every crossing for input codes 1 through 255.
+    let boundary = u64::from(cutoff) * ALPHA_SCALE_ONE - ALPHA_SCALE_ONE / 2;
+    let coverage = |scale: u64| {
+        if scale == 0 {
+            return 0;
+        }
+        counts[boundary.div_ceil(scale).min(256) as usize] * base_count
+    };
+    // Compare exact coverage ratios without rounding the target to a whole texel.
+    let target = base_covered * pixels.len() as u64;
+    let current = coverage(ALPHA_SCALE_ONE);
+    if current == target {
+        return ALPHA_SCALE_ONE;
+    }
+    let max_scale = u64::from(cutoff) * ALPHA_SCALE_ONE;
+    let crossing = first_scale(0, max_scale, |scale| coverage(scale) >= target);
+    let below = coverage(crossing.saturating_sub(1));
+    let above = coverage(crossing);
+    // Equal alpha codes can make the coverage jump across the target on coarse mips.
+    let best_coverage = if below.abs_diff(target) <= above.abs_diff(target) {
+        below
+    } else {
+        above
+    };
+    if current.abs_diff(target) <= best_coverage.abs_diff(target) {
+        return ALPHA_SCALE_ONE;
+    }
+    // Within the chosen coverage plateau, keep the scale as close to unity as possible.
+    if best_coverage > current {
+        first_scale(ALPHA_SCALE_ONE, max_scale, |scale| {
+            coverage(scale) >= best_coverage
+        })
+    } else {
+        first_scale(0, ALPHA_SCALE_ONE, |scale| coverage(scale) > best_coverage) - 1
+    }
+}
+
+fn first_scale(mut low: u64, mut high: u64, accepts: impl Fn(u64) -> bool) -> u64 {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if accepts(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
+}
+
+fn rescale_premultiplied_rgb(pixel: &mut [u8; 4], alpha: u8, color_space: ImageColorSpace) {
+    if pixel[3] == 0 || alpha == 0 {
+        pixel[..3].fill(0);
+        return;
+    }
+    // Use the actual quantized and saturated alpha ratio. RGB is premultiplied in linear light.
+    let ratio = f64::from(alpha) / f64::from(pixel[3]);
+    let limit = f64::from(alpha) / 255.0;
+    for channel in &mut pixel[..3] {
+        let encoded = f64::from(*channel) / 255.0;
+        let adjusted = match color_space {
+            ImageColorSpace::Linear => (encoded * ratio).min(limit),
+            ImageColorSpace::Srgb => linear_to_srgb((srgb_to_linear(encoded) * ratio).min(limit)),
+        };
+        *channel = (adjusted * 255.0).round() as u8;
+    }
 }
 
 /// In scaled coordinates, a source texel spans `target` units and a target texel spans `source`.
