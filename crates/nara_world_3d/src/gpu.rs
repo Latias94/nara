@@ -538,7 +538,7 @@ impl PipelineKey {
         }
     }
 
-    fn create(
+    pub(crate) fn create(
         self,
         device: &wgpu::Device,
         label: &str,
@@ -893,7 +893,7 @@ pub(crate) struct VolumeView {
     temporal: [u32; 4],
 }
 
-fn rebase_previous_raster_clip(
+pub(crate) fn rebase_previous_raster_clip(
     previous_relative: Mat4,
     current_origin: Vec3,
     previous_origin: Vec3,
