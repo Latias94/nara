@@ -7,15 +7,10 @@
 
 use std::{io, sync::Arc};
 
-#[cfg(feature = "cook")]
-use std::fs;
-
 use nara_asset as asset_api;
-#[cfg(feature = "cook")]
-use nara_asset::RuntimeAssetSource;
 use nara_asset::{
     AssetLoadContext, AssetLoader, AssetProductRef, AssetServer, Assets, ImportedBundle,
-    ImportedProduct, ImporterRegistry, NpakEntryKind,
+    ImportedProduct, ImporterRegistry, NpakEntryKind, RuntimeAssetSource,
 };
 
 #[path = "support/runtime_project_imports.rs"]
@@ -28,6 +23,8 @@ use fixtures::{ENTRY, IMPORTER, app, project};
 #[cfg(feature = "cook")]
 #[test]
 fn preview_imports_survive_an_unavailable_cache_and_reject_non_regular_entries() {
+    use std::fs;
+
     let (directory, _, source) = project(compound_registry(), b"first|auxiliary");
     let root = directory.path();
     let id = ENTRY.parse().unwrap();
@@ -128,4 +125,96 @@ fn queuing_a_typed_decoded_link_defers_project_import_until_publication() {
         std::thread::yield_now();
     }
     assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn native_atomic_saves_publish_one_revision_per_distinct_raw_payload() {
+    use std::{
+        fs,
+        io::Write as _,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use nara_asset::{AssetEventKind, AssetEvents, AssetStates, AssetVersion, load_asset_sync};
+
+    struct Bytes;
+
+    impl AssetLoader for Bytes {
+        type Asset = Vec<u8>;
+        type Error = std::convert::Infallible;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    let (directory, entry, _) = project(ImporterRegistry::new(), b"before");
+    fs::write(
+        entry.with_extension("fixture.meta"),
+        format!(r#"(id: "{ENTRY}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let mut app = app(&source, Bytes);
+    let handle =
+        load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), ENTRY.parse().unwrap()).unwrap();
+    let sentinel = load_asset_sync::<Vec<u8>>(
+        app.world_mut().unwrap(),
+        fixtures::COMPANION.parse().unwrap(),
+    )
+    .unwrap();
+    let sentinel_path = entry.with_file_name("companion.bin");
+    fs::write(entry.with_file_name("editor-save.bak"), b"before").unwrap();
+
+    for revision in 2..=4 {
+        for _ in 0..3 {
+            let mut staging = tempfile::Builder::new()
+                .prefix("editor-save-")
+                .tempfile_in(entry.parent().unwrap())
+                .unwrap();
+            staging.write_all(b"after").unwrap();
+            staging.persist(&entry).unwrap();
+        }
+        // A distinct write after each rename burst ensures a fresh watcher batch is processed.
+        fs::write(&sentinel_path, [revision as u8]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let world = app.world();
+            let states = world.resource::<AssetStates>();
+            if states.state(sentinel.id()).unwrap().usable_version()
+                == Some(AssetVersion::from_raw(revision))
+            {
+                assert_eq!(
+                    states.state(handle.id()).unwrap().usable_version(),
+                    Some(AssetVersion::from_raw(2))
+                );
+                assert_eq!(
+                    world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+                    b"after"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "atomic save was not observed");
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+    let events = app.world().resource::<AssetEvents>();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.id() == handle.id() && event.kind() == AssetEventKind::Modified)
+            .count(),
+        1
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.id() == handle.id() && event.kind() == AssetEventKind::ReloadFailed)
+    );
 }

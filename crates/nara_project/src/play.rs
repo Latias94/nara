@@ -349,7 +349,7 @@ pub(crate) fn capture_stdout(
     Ok((status, bytes))
 }
 
-#[cfg(feature = "delivery")]
+#[cfg(any(feature = "delivery", feature = "replay"))]
 pub(crate) fn capture_stdout_with_timeout(
     directory: &Path,
     executable: &Path,

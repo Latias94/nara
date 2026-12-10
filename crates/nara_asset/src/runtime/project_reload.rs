@@ -1,11 +1,14 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nara_core::AssetId;
-use nara_ecs::World;
+use nara_ecs::{World, bevy_ecs, bevy_ecs::event::Event};
 
 use crate::{
     Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetStates, AssetVersion, LoadState, RuntimeAssetMode, RuntimeAssetPayload,
+    AssetStates, AssetVersion, LoadState, NpakEntryKind, RuntimeAssetMode, RuntimeAssetPayload,
     RuntimeAssetSource,
 };
 
@@ -20,11 +23,43 @@ impl ProjectImportInputs {
     }
 }
 
+/// A watched project product was replaced in its existing runtime slot.
+/// Observers see the new value, dependency edges, and usable version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Event)]
+pub struct AssetReloaded {
+    pub reference: AssetProductRef,
+    pub handle: AssetHandleId,
+    pub version: AssetVersion,
+}
+
 #[derive(Default)]
 pub(super) struct ProjectImportObservations {
     pub(super) root: Option<(std::path::PathBuf, String)>,
-    pub(super) raw_products: BTreeMap<AssetProductRef, blake3::Hash>,
+    pub(super) raw_products: BTreeMap<AssetProductRef, RawProductFingerprint>,
+    pub(super) linked_products: BTreeMap<AssetProductRef, Option<NpakEntryKind>>,
     pub(super) imports: BTreeMap<AssetId, Arc<ProjectImportInputs>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RawProductFingerprint {
+    content: blake3::Hash,
+    sidecar: Option<blake3::Hash>,
+}
+
+impl RawProductFingerprint {
+    pub(super) fn new(
+        source: &RuntimeAssetSource,
+        reference: AssetProductRef,
+        bytes: &[u8],
+    ) -> Self {
+        Self {
+            content: blake3::hash(bytes),
+            sidecar: source
+                .backend()
+                .meta(reference.source_id())
+                .map(|meta| blake3::hash(meta.as_ron().as_bytes())),
+        }
+    }
 }
 
 impl ProjectImportObservations {
@@ -34,6 +69,22 @@ impl ProjectImportObservations {
                 .imports
                 .values()
                 .all(|inputs| inputs.dependencies.is_some())
+    }
+
+    fn affected_by(&self, changed: &BTreeSet<AssetId>) -> bool {
+        self.raw_products
+            .keys()
+            .chain(self.linked_products.keys())
+            .any(|target| changed.contains(&target.source_id()))
+            || self.imports.iter().any(|(id, inputs)| {
+                changed.contains(id)
+                    || inputs.dependencies.as_ref().is_none_or(|manifest| {
+                        manifest
+                            .files()
+                            .values()
+                            .any(|dependency| changed.contains(&dependency.id))
+                    })
+            })
     }
 }
 
@@ -71,7 +122,7 @@ pub(super) fn record_project_import_observations(
 }
 
 pub(super) enum StagedProjectReload {
-    Publish(AssetVersion, DecodedAsset),
+    Publish(AssetReloaded, DecodedAsset),
     Retain {
         handle: AssetHandleId,
         inputs: ProjectImportObservations,
@@ -110,14 +161,24 @@ struct ReloadCandidates {
 
 pub(crate) fn resident_project_import_sources(
     world: &World,
-) -> std::collections::BTreeSet<AssetId> {
+    changed: Option<&BTreeSet<AssetId>>,
+) -> BTreeSet<AssetId> {
     world
         .get_resource::<PublishedProjectImports>()
         .into_iter()
         .flat_map(|imports| &imports.entries)
-        .filter_map(|(&handle, (slot, _))| {
-            published_project_product(world, handle, slot)
-                .map(|(reference, _)| reference.source_id())
+        .filter_map(|(&handle, (slot, observed))| {
+            let (reference, _) = published_project_product(world, handle, slot)?;
+            let source = reference.source_id();
+            let failed = world
+                .resource::<AssetStates>()
+                .state(handle)
+                .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }));
+            (failed
+                || changed.is_none_or(|changed| {
+                    changed.contains(&source) || observed.affected_by(changed)
+                }))
+            .then_some(source)
         })
         .collect()
 }
@@ -233,7 +294,12 @@ impl ProjectReload {
                     .get(&id)
                     .is_some_and(|old| old.matches(&import.inputs)),
                 None => raw.as_ref().is_some_and(|payload| {
-                    previous.raw_products.get(reference) == Some(&blake3::hash(&payload.bytes))
+                    previous.raw_products.get(reference)
+                        == Some(&RawProductFingerprint::new(
+                            source,
+                            *reference,
+                            &payload.bytes,
+                        ))
                 }),
             };
             if root_unchanged
@@ -241,6 +307,9 @@ impl ProjectReload {
                 && project_dependencies_match(source, id, &previous.imports, &mut imports)
                 && raw_dependencies_match(source, *reference, &previous.raw_products)
             {
+                for (&target, &expected) in &previous.linked_products {
+                    source.backend().probe_resident(target, expected)?;
+                }
                 continue;
             }
             candidates
@@ -309,10 +378,14 @@ impl ReloadCandidates {
             .collect::<Result<Vec<_>, _>>()?;
         // Hold replaced values and discarded candidates until the whole batch is published.
         let mut retired = Vec::with_capacity(staged.len());
+        let mut reloaded = Vec::with_capacity(staged.len());
         for reload in staged {
             match reload {
-                StagedProjectReload::Publish(version, publish) => {
-                    retired.extend(publish(world, version));
+                StagedProjectReload::Publish(event, publish) => {
+                    if let Some(previous) = publish(world, event.version) {
+                        retired.push(previous);
+                        reloaded.push(event);
+                    }
                 }
                 StagedProjectReload::Retain {
                     handle,
@@ -330,6 +403,19 @@ impl ReloadCandidates {
                 handle,
                 &AssetLoadError::NotFound { reference }.to_string(),
             );
+        }
+        for event in reloaded {
+            let current = world.get_resource::<AssetStates>().is_some_and(|states| {
+                states.version(event.handle) == Some(event.version)
+                    && states
+                        .published_slot_revision(event.handle)
+                        .is_some_and(|slot| {
+                            published_project_product(world, event.handle, slot).is_some()
+                        })
+            });
+            if current {
+                world.trigger(event);
+            }
         }
         Ok(())
     }
@@ -350,16 +436,17 @@ pub(super) fn refresh_project_import(
 fn raw_dependencies_match(
     source: &RuntimeAssetSource,
     root: AssetProductRef,
-    previous: &BTreeMap<AssetProductRef, blake3::Hash>,
+    previous: &BTreeMap<AssetProductRef, RawProductFingerprint>,
 ) -> bool {
-    previous.iter().all(|(&reference, hash)| {
+    previous.iter().all(|(&reference, fingerprint)| {
         reference == root
             || source
                 .backend()
                 .read_product(reference, None)
                 .is_ok_and(|payload| {
                     payload.mode == RuntimeAssetMode::Source
-                        && blake3::hash(&payload.bytes) == *hash
+                        && RawProductFingerprint::new(source, reference, &payload.bytes)
+                            == *fingerprint
                 })
     })
 }
@@ -393,6 +480,9 @@ fn project_dependencies_match(
 
 fn record_project_reload_failure(world: &mut World, handle: AssetHandleId, message: &str) {
     world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+        if matches!(states.state(handle).map(|state| state.load_state()), Some(LoadState::Failed { message: previous }) if previous == message) {
+            return;
+        }
         states.fail_loading(
             handle,
             message.to_owned(),

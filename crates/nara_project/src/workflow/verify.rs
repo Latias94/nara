@@ -1,5 +1,6 @@
 //! Turns the headless checks into deterministic CI results with a stable exit contract.
 
+mod budget;
 mod perf;
 
 use std::{
@@ -11,6 +12,7 @@ use nara_asset::SCENE_IMPORTER;
 use nara_core::editor_ipc::VerifyBadgesWire;
 use serde::{Deserialize, Serialize};
 
+pub use budget::{BudgetCheck, BudgetOptions, BudgetReport, BudgetSnapshot, BudgetValue};
 pub use perf::{PerfBudgets, PerfReport};
 
 use crate::play::{BuildEvent, OutputLine, ProjectTrust};
@@ -32,6 +34,7 @@ pub enum VerifySuite {
     Gameplay,
     Perf,
     All,
+    Budget,
 }
 
 impl VerifySuite {
@@ -49,7 +52,8 @@ impl FromStr for VerifySuite {
             "gameplay" => Ok(Self::Gameplay),
             "perf" => Ok(Self::Perf),
             "all" => Ok(Self::All),
-            _ => Err("--suite requires static, gameplay, perf, or all".into()),
+            "budget" => Ok(Self::Budget),
+            _ => Err("--suite requires static, gameplay, perf, all, or budget".into()),
         }
     }
 }
@@ -63,22 +67,40 @@ pub struct VerifyOptions {
     pub replay: ReplayRunOptions,
     pub helper: Option<PathBuf>,
     pub budgets: PerfBudgets,
+    /// Runs the runtime budget gate. Use `VerifySuite::Budget` for a budget-only run.
+    pub budget: Option<BudgetOptions>,
 }
 
 impl VerifyOptions {
     pub fn validate(&self) -> Result<(), String> {
+        if self.suite == VerifySuite::Budget && self.budget.is_none() {
+            return Err("the budget suite requires --budget".into());
+        }
         if self.replay_log.is_some() && !self.suite.includes(VerifySuite::Gameplay) {
             return Err("--log requires the gameplay or all suite".into());
         }
-        if (self.helper.is_some() || self.budgets != PerfBudgets::default())
+        let perf_helper = self.perf_helper();
+        if (perf_helper.is_some() || self.budgets != PerfBudgets::default())
             && !self.suite.includes(VerifySuite::Perf)
         {
             return Err("performance options require the perf or all suite".into());
         }
-        if self.budgets.requires_capture() && self.helper.is_none() {
+        if self.budgets.requires_capture() && perf_helper.is_none() {
             return Err("draw-call and frame-time budgets require --helper".into());
         }
         Ok(())
+    }
+
+    fn perf_helper(&self) -> Option<&Path> {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| budget.report_file.is_none())
+        {
+            None
+        } else {
+            self.helper.as_deref()
+        }
     }
 }
 
@@ -95,6 +117,8 @@ pub struct VerifyReport {
     pub gameplay: Option<ReplayOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub perf: Option<PerfReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetReport>,
     #[serde(skip)]
     tool_error: bool,
 }
@@ -112,9 +136,12 @@ impl VerifyReport {
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>) {
+        self.tool_failure(Diagnostic::error(code, "verify", message));
+    }
+
+    fn tool_failure(&mut self, diagnostic: Diagnostic) {
         self.tool_error = true;
-        self.diagnostics
-            .push(Diagnostic::error(code, "verify", message));
+        self.diagnostics.push(diagnostic);
     }
 
     fn extend(&mut self, entries: impl IntoIterator<Item = Diagnostic>) {
@@ -168,6 +195,7 @@ pub fn verify_project(
         static_scenes: None,
         gameplay: None,
         perf: None,
+        budget: None,
         tool_error: false,
     };
     if let Err(error) = options.validate() {
@@ -238,6 +266,9 @@ pub fn verify_project(
             report.extend(outcome.diagnostics.iter().cloned());
             report.gameplay = Some(outcome);
         }
+    }
+    if options.budget.is_some() && !stop() {
+        budget::run(project, options, &mut report, &mut stop, &mut output);
     }
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");

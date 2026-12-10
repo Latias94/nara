@@ -1,0 +1,115 @@
+use super::*;
+
+#[test]
+fn built_in_wire_tags_remain_stable() {
+    use NpakEntryKind::*;
+    let builtin = [
+        Scene,
+        Image,
+        Shader,
+        Material,
+        Raw,
+        Audio,
+        Font,
+        TileSet,
+        SpriteAnimation,
+        PropertyAnimation,
+        Mesh,
+        Skeleton,
+        Material3d,
+        Model,
+        PostProcessShader,
+        FretBundle,
+        FretAtlas,
+        FretShader,
+        NavMesh,
+        Prefab,
+        AnimationGraph,
+        Material3dShader,
+        LocalizationCatalog,
+        DataTable,
+        Timeline,
+        Mesh2d,
+        AudioMix,
+        Heightfield,
+    ];
+    for (tag, kind) in (1..=28).zip(builtin) {
+        assert_eq!(kind.to_wire(), tag);
+        assert_eq!(kind.checked_to_wire(), Some(tag));
+        assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
+        assert_eq!(NpakEntryKind::custom_raw(tag), None);
+    }
+    for tag in [0, 29, 100, CUSTOM_TAG_BIT - 1] {
+        assert_eq!(NpakEntryKind::from_wire(tag), None);
+        assert_eq!(NpakEntryKind::custom_raw(tag), None);
+    }
+    for (kind, name) in [
+        (LocalizationCatalog, "localization_catalog"),
+        (DataTable, "data_table"),
+        (Timeline, "timeline"),
+        (Mesh2d, "mesh2d"),
+        (AudioMix, "audio_mix"),
+        (Heightfield, "heightfield"),
+    ] {
+        assert_eq!(kind.builtin_name(), Some(name));
+    }
+}
+
+#[test]
+fn custom_names_map_to_stable_high_bit_tags() {
+    let id = "vendor.dialogue.v1";
+    let kind = NpakEntryKind::custom(id).unwrap();
+    let digest = blake3::hash(id.as_bytes());
+    let tag = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) | CUSTOM_TAG_BIT;
+    assert_eq!(kind.to_wire(), tag);
+    assert_eq!(kind.checked_to_wire(), Some(tag));
+    assert_eq!(NpakEntryKind::custom_raw(tag), Some(kind));
+    assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
+    assert_eq!(
+        NpakEntryKind::from_wire(u64::MAX),
+        Some(NpakEntryKind::Custom(u64::MAX))
+    );
+    assert_ne!(NpakEntryKind::custom("vendor.dialogue.v2").unwrap(), kind);
+    assert_eq!(kind.to_string(), format!("custom:0x{tag:016x}"));
+    #[cfg(feature = "serde")]
+    {
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            format!("custom:0x{tag:016x}")
+        );
+        assert_eq!(
+            serde_json::to_value(NpakEntryKind::TileSet).unwrap(),
+            "tile_set"
+        );
+    }
+    for invalid in [
+        "",
+        ".vendor",
+        "vendor.",
+        "vendor..dialogue",
+        "vendor dialogue",
+        "vendor.\n",
+        "vendor.台詞",
+        "vendor/dialogue",
+    ] {
+        assert_eq!(NpakEntryKind::custom(invalid), Err(CustomEntryKindError));
+    }
+}
+
+#[test]
+fn checked_wire_encoding_requires_the_custom_bit() {
+    assert_eq!(NpakEntryKind::Custom(1).checked_to_wire(), None);
+    let tag = CUSTOM_TAG_BIT | 1;
+    assert_eq!(NpakEntryKind::Custom(tag).checked_to_wire(), Some(tag));
+}
+
+#[test]
+fn product_compression_has_feature_independent_cache_tags() {
+    use crate::ProductCompression;
+
+    assert_eq!(ProductCompression::default(), ProductCompression::Auto);
+    assert_eq!(ProductCompression::Auto as u32, 0);
+    assert_eq!(ProductCompression::None as u32, 1);
+    assert_eq!(ProductCompression::Lz4 as u32, 2);
+    assert_eq!(ProductCompression::Zstd as u32, 3);
+}

@@ -576,7 +576,7 @@ fn project_import_observations_are_scoped_to_the_watched_root() {
     let id = ENTRY.parse().unwrap();
     let reference = AssetProductRef::primary(id);
     let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
-    assert!(resident_project_import_sources(world).contains(&id));
+    assert!(resident_project_import_sources(world, None).contains(&id));
 
     let reopened = RuntimeAssetSource::from_project_dir_with_importers(
         first_dir.path(),
@@ -586,10 +586,10 @@ fn project_import_observations_are_scoped_to_the_watched_root() {
     )
     .unwrap();
     set_runtime_asset_source(world, reopened).unwrap();
-    assert!(resident_project_import_sources(world).contains(&id));
+    assert!(resident_project_import_sources(world, None).contains(&id));
 
     set_runtime_asset_source(world, second).unwrap();
-    assert!(resident_project_import_sources(world).is_empty());
+    assert!(resident_project_import_sources(world, None).is_empty());
     assert_eq!(
         world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
         b"first"
@@ -599,7 +599,7 @@ fn project_import_observations_are_scoped_to_the_watched_root() {
         reload_asset_product_sync::<Vec<u8>>(world, reference).unwrap(),
         handle
     );
-    assert!(resident_project_import_sources(world).contains(&id));
+    assert!(resident_project_import_sources(world, None).contains(&id));
     assert_eq!(
         world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
         b"second"

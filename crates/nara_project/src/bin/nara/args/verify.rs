@@ -1,6 +1,9 @@
 use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
 
-use nara_project::workflow::{ProjectTrust, verify::VerifyOptions};
+use nara_project::workflow::{
+    ProjectTrust,
+    verify::{BudgetOptions, VerifyOptions, VerifySuite},
+};
 
 use super::{Command, text_arg, unknown_option, value_path};
 
@@ -9,6 +12,7 @@ pub(super) fn parse_verify(
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<Command, String> {
     let mut options = VerifyOptions::default();
+    let mut budget = BudgetOptions::default();
     let mut seen = BTreeSet::new();
     while let Some(option) = arguments.next() {
         let flag = option.to_str().ok_or_else(|| unknown_option(&option))?;
@@ -16,7 +20,7 @@ pub(super) fn parse_verify(
             return Err(unknown_option(&option));
         }
         match flag {
-            "--json" => {}
+            "--json" | "--budget" => {}
             "--trusted" => options.trust = ProjectTrust::Trusted,
             "--suite" => options.suite = text_arg(&mut arguments, flag)?.parse()?,
             "--scene" => options.scene = Some(text_arg(&mut arguments, flag)?),
@@ -40,8 +44,30 @@ pub(super) fn parse_verify(
             "--baseline-draw-calls" => {
                 options.budgets.baseline_draw_calls = Some(limit(&mut arguments, flag)?)
             }
+            "--budget-file" => budget.config_file = Some(value_path(&mut arguments, flag)?),
+            "--budget-report" => budget.report_file = Some(value_path(&mut arguments, flag)?),
+            "--max-vram-mb" => budget.limits.max_vram_mb = Some(float_limit(&mut arguments, flag)?),
+            "--max-steady-gpu-allocs" => {
+                budget.limits.max_steady_gpu_allocs = Some(limit(&mut arguments, flag)?)
+            }
+            "--max-frame-p95-ms" => {
+                budget.limits.max_frame_p95_ms = Some(float_limit(&mut arguments, flag)?)
+            }
+            "--max-resident-assets" => {
+                budget.limits.max_resident_assets = Some(limit(&mut arguments, flag)?)
+            }
+            "--trace-out" => budget.trace_out = Some(value_path(&mut arguments, flag)?),
             _ => return Err(unknown_option(&option)),
         }
+    }
+    if seen.contains("--budget") {
+        budget.limits.max_entities = options.budgets.max_entities.take();
+        options.budget = Some(budget);
+        if !seen.contains("--suite") {
+            options.suite = VerifySuite::Budget;
+        }
+    } else if budget != BudgetOptions::default() {
+        return Err("runtime budget options require --budget".into());
     }
     options.validate()?;
     Ok(Command::Verify {
@@ -49,6 +75,14 @@ pub(super) fn parse_verify(
         options: Box::new(options),
         json: seen.contains("--json"),
     })
+}
+
+fn float_limit(arguments: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<f64, String> {
+    text_arg(arguments, flag)?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .ok_or_else(|| format!("{flag} requires a finite nonnegative number"))
 }
 
 fn limit<T: std::str::FromStr>(
