@@ -55,11 +55,11 @@ pub use one_shot::{AudioClipBank, OneShot, OneShotOptions};
 pub use player::{
     AudioFinished, AudioPlayback, AudioPlayer, PlaybackState, setup_audio, update_audio_players,
 };
-pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, builtin_audio_schemas};
+pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, builtin_audio_schemas};
 pub use source::AudioClipSource;
 pub use spatial::{
     AttenuationModel, AudioAttenuation, AudioCone3d, AudioListener, AudioOcclusion,
-    AudioPosition2d, SpatialAudio,
+    AudioOcclusion3d, AudioPosition2d, SpatialAudio, select_audio_listener_3d,
 };
 pub use stream::{
     AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,

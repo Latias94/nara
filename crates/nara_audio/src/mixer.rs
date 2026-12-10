@@ -34,6 +34,7 @@ use crate::{
         chain_memory_bytes, limiter_memory_bytes,
     },
     one_shot::AudioRandom,
+    spatial::OcclusionLowPass,
 };
 
 mod dsp;
@@ -672,7 +673,9 @@ impl AudioMixer {
         let config = VoiceConfig {
             priority: Some(settings.priority),
             clock_mode: settings.clock_mode,
-            occlusion: settings.clock_mode.map(|_| settings.occlusion),
+            occlusion: settings
+                .clock_mode
+                .map(|_| settings.occlusion.unwrap_or(OcclusionLowPass::BYPASSED)),
             spatial_sends: settings.clock_mode.map(|_| settings.spatial_sends),
         };
         bus.voices
@@ -830,7 +833,7 @@ pub(super) struct VoiceSettings {
     pub(super) looping: bool,
     pub(super) priority: u8,
     pub(super) clock_mode: Option<AudioClockMode>,
-    pub(super) occlusion: f32,
+    pub(super) occlusion: Option<OcclusionLowPass>,
     pub(super) spatial_sends: SpatialSendLevels,
     pub(super) start: Duration,
     pub(super) fade_in: Duration,
@@ -845,7 +848,7 @@ impl Default for VoiceSettings {
             looping: false,
             priority: 0,
             clock_mode: None,
-            occlusion: 0.0,
+            occlusion: None,
             spatial_sends: SpatialSendLevels::default(),
             start: Duration::ZERO,
             fade_in: Duration::ZERO,

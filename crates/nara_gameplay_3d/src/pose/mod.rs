@@ -1,10 +1,13 @@
 //! Procedural presentation poses evaluated after animation and spatial propagation.
 
+mod chain;
+mod fabrik;
 mod look_at;
 mod math;
 mod order;
 mod reach;
 mod socket;
+mod spring;
 mod two_bone;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,15 +19,17 @@ use nara_app::{
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Resource, SystemSet, World,
-    bevy_ecs::{error::BevyError, lifecycle::RemovedComponentReader},
+    bevy_ecs::{entity::EntityHashMap, error::BevyError, lifecycle::RemovedComponentReader},
 };
 use nara_scene::animation::{AnimationHydrationSet, AnimationSet};
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
 };
 
+pub use fabrik::FabrikIk3d;
 pub use look_at::LookAtIk3d;
 pub use socket::{BoneSocket, BoneSocketTarget};
+pub use spring::{SpringBone3d, SpringCollider3d};
 pub use two_bone::{IkPole3d, TwoBoneIk3d};
 
 /// Presentation pose stages in `CoreStage::PostUpdate`, before render extraction.
@@ -34,6 +39,8 @@ pub enum PosePostProcessSet {
     Prepare,
     /// Evaluate constraints and their socket producers in dependency order.
     SolveIk,
+    /// Layer secondary motion over the completed animated and IK pose.
+    SecondaryMotion,
     /// Publish completed skeleton transforms, including writes by other pose systems.
     Propagate,
     /// Publish exact socket world affines and attached hierarchies.
@@ -56,8 +63,24 @@ impl Plugin for PosePostProcessPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        install(app)
+        install(app)?;
+        register_schemas(app)
     }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        register_schemas(app)
+    }
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    use nara_scene::register_builtin_scene_component as register;
+    let error = |error: Box<nara_scene::SceneError>| PluginError::SetupFailed {
+        plugin: POSE_POST_PROCESS_PLUGIN_ID,
+        message: error.to_string(),
+    };
+    register::<FabrikIk3d>(app).map_err(error)?;
+    register::<SpringBone3d>(app).map_err(error)?;
+    register::<SpringCollider3d>(app).map_err(error)
 }
 
 fn install(app: &mut App) -> Result<(), PluginError> {
@@ -80,6 +103,7 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             (
                 PosePostProcessSet::Prepare,
                 PosePostProcessSet::SolveIk,
+                PosePostProcessSet::SecondaryMotion,
                 PosePostProcessSet::Propagate,
                 PosePostProcessSet::SyncSockets,
             )
@@ -92,6 +116,7 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             (
                 prepare.in_set(PosePostProcessSet::Prepare),
                 solve_ik.in_set(PosePostProcessSet::SolveIk),
+                spring::solve.in_set(PosePostProcessSet::SecondaryMotion),
                 propagate_spatial_3d.in_set(PosePostProcessSet::Propagate),
                 publish_sockets.in_set(PosePostProcessSet::SyncSockets),
             ),
@@ -101,12 +126,13 @@ fn install(app: &mut App) -> Result<(), PluginError> {
 
 #[derive(Resource, Default)]
 struct PoseState {
-    rotations: BTreeMap<Entity, SavedRotation>,
+    rotations: EntityHashMap<SavedRotation>,
     look_at: BTreeMap<Entity, look_at::ReferencePose>,
     removed_look_at: RemovedComponentReader<LookAtIk3d>,
     bends: BTreeMap<Entity, two_bone::BendFrame>,
     operations: Vec<order::PreparedOperation>,
-    late_sockets: Vec<order::PreparedOperation>,
+    sockets: Vec<(order::PreparedOperation, bool)>,
+    springs_changed: bool,
     socket_poses: socket::SocketPoses,
     hidden_sockets: BTreeMap<Entity, socket::HiddenSocket>,
 }
@@ -130,7 +156,7 @@ impl PoseState {
     // survive, as do translation and scale changes. Animation receives a clean base every frame.
     fn restore_rotations(&mut self, world: &mut World) -> bool {
         let mut changed = false;
-        for (entity, saved) in std::mem::take(&mut self.rotations) {
+        for (entity, saved) in self.rotations.drain() {
             if let Some(mut local) = world.get_mut::<Transform3d>(entity)
                 && local.rotation == saved.output
             {
@@ -169,6 +195,7 @@ fn prepare(world: &mut World) -> Result<(), BevyError> {
             propagate(world)?;
         }
         look_at::capture_references(world, &mut state);
+        state.springs_changed = false;
         state.bends.retain(|&entity, _| {
             world
                 .get::<TwoBoneIk3d>(entity)
@@ -209,7 +236,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                 early_sockets.extend(prepared.socket_dependencies.iter().copied());
             }
         }
-        state.late_sockets.clear();
+        state.sockets.clear();
         for prepared in operations {
             let entity = prepared.entity;
             let ready = prepared.ready(&state.socket_poses);
@@ -226,10 +253,17 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
                     two_bone::solve(world, &mut state, entity, &solver)?
                 }
                 Operation::TwoBone(_) => {}
-                Operation::Socket(joint) if early_sockets.contains(&entity) => {
-                    socket::sync_socket(world, &mut state, entity, joint.filter(|_| ready))?;
+                Operation::Fabrik(solver) if ready => {
+                    fabrik::solve(world, &mut state, entity, &solver)?
                 }
-                Operation::Socket(_) => state.late_sockets.push(prepared),
+                Operation::Fabrik(_) => {}
+                Operation::Socket(joint) => {
+                    let early = early_sockets.contains(&entity);
+                    if early {
+                        socket::sync_socket(world, &mut state, entity, joint.filter(|_| ready))?;
+                    }
+                    state.sockets.push((prepared, early));
+                }
             }
         }
         Ok(())
@@ -241,12 +275,16 @@ fn publish_sockets(world: &mut World) -> Result<(), BevyError> {
         // The spatial pass between SolveIk and SyncSockets may have refreshed the local TRS
         // branches. Restore exact early socket affines before resolving late socket consumers.
         state.socket_poses.publish(world, None)?;
-        for prepared in std::mem::take(&mut state.late_sockets) {
-            if let order::Operation::Socket(joint) = prepared.operation {
+        let mut sockets = std::mem::take(&mut state.sockets);
+        for (prepared, early) in sockets.drain(..) {
+            if (!early || state.springs_changed)
+                && let order::Operation::Socket(joint) = prepared.operation
+            {
                 let joint = joint.filter(|_| prepared.ready(&state.socket_poses));
                 socket::sync_socket(world, &mut state, prepared.entity, joint)?;
             }
         }
+        state.sockets = sockets;
         Ok(())
     })
 }
@@ -264,16 +302,26 @@ fn propagate_pose(
 /// path cannot be used for a world-space constraint.
 fn hierarchy_path(world: &World, entity: Entity) -> Option<Vec<Entity>> {
     let mut path = Vec::new();
-    let mut visited = BTreeSet::new();
+    hierarchy_into(world, entity, &mut path).then_some(path)
+}
+
+fn hierarchy_into(world: &World, entity: Entity, path: &mut Vec<Entity>) -> bool {
+    path.clear();
+    let parent = |entity| world.get::<ChildOf>(entity).map(ChildOf::parent);
     let mut cursor = Some(entity);
+    let mut ahead = cursor;
     while let Some(entity) = cursor {
-        if !visited.insert(entity) || world.get_entity(entity).is_err() {
-            return None;
+        if world.get_entity(entity).is_err() {
+            return false;
         }
         path.push(entity);
-        cursor = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        cursor = parent(entity);
+        ahead = ahead.and_then(parent).and_then(parent);
+        if cursor.is_some() && cursor == ahead {
+            return false;
+        }
     }
-    Some(path)
+    true
 }
 
 fn joint(world: &World, entity: Entity) -> Option<(Transform3d, Affine3A)> {
