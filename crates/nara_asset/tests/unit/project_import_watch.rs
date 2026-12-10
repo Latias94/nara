@@ -109,7 +109,7 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
     let reads = Arc::new(AtomicUsize::new(0));
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
-    app.set_asset_source(source).unwrap();
+    app.set_asset_source(source.clone()).unwrap();
     app.register_asset_loader(Bytes(Arc::clone(&reads)))
         .unwrap();
     app.add_plugin(ProjectImportWatchPlugin).unwrap();
@@ -122,9 +122,10 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
     };
     let in_flight = request(&mut app, in_flight);
     app.update_with_delta(Duration::ZERO).unwrap();
-    app.world_mut().unwrap().resource_scope(
-        |world, mut watcher: nara_ecs::Mut<ProjectImportWatch>| {
-            watcher.invalidate(world);
+    app.world_mut()
+        .unwrap()
+        .resource_scope(|_, mut watcher: nara_ecs::Mut<ProjectImportWatch>| {
+            source.advance_project_inputs(None);
             watcher.catalogue = Some(CatalogueRefresh {
                 paths: None,
                 retry: Retry {
@@ -133,8 +134,7 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
                 },
                 task: None,
             });
-        },
-    );
+        });
     let queued = request(&mut app, queued);
     let project = request(&mut app, project);
 
@@ -156,13 +156,13 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
     }
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 
-    app.world_mut().unwrap().resource_scope(
-        |world, mut watcher: nara_ecs::Mut<ProjectImportWatch>| {
-            watcher.invalidate(world);
+    app.world_mut()
+        .unwrap()
+        .resource_scope(|_, mut watcher: nara_ecs::Mut<ProjectImportWatch>| {
+            source.advance_project_inputs(None);
             watcher.catalogue = None;
             watcher.reported_remount_error = true;
-        },
-    );
+        });
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -176,4 +176,128 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
+    use super::super::AssetChange;
+    use crate::{
+        AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, Assets, NpakEntryKind,
+        load_asset_sync,
+    };
+    use std::{
+        fs,
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    struct Blocking {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl AssetLoader for Blocking {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            if bytes == b"new" {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(io::Error::other)?;
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let owner = "0193a100-1111-7000-8000-000000000001"
+        .parse::<AssetId>()
+        .unwrap();
+    let unrelated = "0193a100-1111-7000-8000-000000000002"
+        .parse::<AssetId>()
+        .unwrap();
+    for (name, id) in [("owner.bin", owner), ("noise.bin", unrelated)] {
+        fs::write(assets.join(name), b"old").unwrap();
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!(r#"(id: "{id}", importer: "nara.raw", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(source).unwrap();
+    let (started, pending) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    app.register_asset_loader(Blocking {
+        started,
+        release: Mutex::new(release),
+    })
+    .unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), owner).unwrap();
+    fs::write(assets.join("owner.bin"), b"new").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pending.try_recv().is_err() {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(Instant::now() < deadline, "reload worker did not start");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let noise = |app: &App, age: Duration| {
+        let watcher = app
+            .world()
+            .resource::<ProjectImportWatch>()
+            .watcher
+            .as_ref()
+            .unwrap();
+        watcher.changes.lock().unwrap().record(
+            Instant::now() - age,
+            AssetChange {
+                kind: ChangeKind::Content,
+                paths: BTreeSet::from([watcher.root.join("noise.bin")]),
+            },
+        );
+    };
+    // Accept an unrelated batch while the owner worker is blocked.
+    noise(&app, Duration::from_millis(120));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Keep another unrelated batch in its debounce interval during publication.
+        noise(&app, Duration::ZERO);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if app
+            .world()
+            .resource::<Assets<Vec<u8>>>()
+            .get(handle)
+            .unwrap()
+            == b"new"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unrelated events starved a completed reload"
+        );
+        assert!(
+            pending.try_recv().is_err(),
+            "unrelated events restarted the owner worker"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pending.try_recv().is_err());
 }

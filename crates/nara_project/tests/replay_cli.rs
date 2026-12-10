@@ -471,6 +471,58 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     let report: Value = serde_json::from_slice(&passed.stdout).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["gameplay"]["verified_ticks"], 4);
+
+    // A successful gameplay probe may be combined with an offline budget report.
+    // An otherwise successful verification must never publish over either baseline.
+    write_log(root, "replay.json", &log());
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Replay fixture'\nversion='0.1.0'\n[verify.budget]\nmax_entities=3\n",
+    )
+    .unwrap();
+    fs::write(root.join("snapshot.json"), r#"{"entity_count": 3}"#).unwrap();
+    let combined = |destination: &str, extra: &[&str]| {
+        let output = cli(root)
+            .args([
+                "verify",
+                ".",
+                "--suite",
+                "gameplay",
+                "--trusted",
+                "--budget",
+                "--budget-report",
+                "snapshot.json",
+                "--trace-out",
+                destination,
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["gameplay"]["ok"], true, "{report}");
+        assert_eq!(report["gameplay"]["verified_ticks"], 4);
+        (output.status.code().unwrap(), report)
+    };
+    let (exit, report) = combined("capture.json", &[]);
+    assert_eq!(exit, 0, "{report}");
+    assert_eq!(report["budget"]["ok"], true);
+    for (baseline, extra) in [
+        ("replay.json", &[][..]),
+        ("expected.json", &["--log", "expected.json"][..]),
+    ] {
+        let before = fs::read(root.join(baseline)).unwrap();
+        let (exit, report) = combined(baseline, extra);
+        assert_eq!(exit, 1, "{report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "nara.verify.budget_trace_write")
+        );
+        assert_eq!(fs::read(root.join(baseline)).unwrap(), before);
+    }
 }
 
 #[test]

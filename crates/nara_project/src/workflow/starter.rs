@@ -240,6 +240,7 @@ fn cargo_manifest(
                 schema_binary = toml_string(SCHEMA_BINARY),
                 desktop_feature = toml_string(DESKTOP_FEATURE),
                 checkout = toml_path(&checkout)?,
+                project_path = toml_path(&checkout.join("crates/nara_project"))?,
                 winit_path = toml_path(&winit_path)?,
             )
         };

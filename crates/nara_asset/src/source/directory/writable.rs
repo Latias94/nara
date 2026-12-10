@@ -1,15 +1,20 @@
-use std::{fs::File, io, time::SystemTime};
+#[cfg(feature = "cook")]
+use std::time::SystemTime;
+use std::{fs::File, io};
 
 use super::{SourceDirectory, check_name, native};
 
 pub(crate) enum CacheFileAccess {
+    #[cfg(any(feature = "cook", unix))]
     Read,
+    #[cfg(feature = "cook")]
     Touch,
     Lock,
     Stage,
     PublicStage,
 }
 
+#[cfg(feature = "cook")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CacheEntry {
     pub bytes: u64,
@@ -91,11 +96,13 @@ impl SourceDirectory {
         native::cache_file(&self.handle, name, access)
     }
 
+    #[cfg(feature = "cook")]
     pub(crate) fn cache_entry(&self, name: &str) -> io::Result<CacheEntry> {
         check_name(name)?;
         native::cache_entry(&self.handle, name)
     }
 
+    #[cfg(feature = "cook")]
     pub(crate) fn remove_cache_entry(
         &self,
         name: &str,
@@ -159,10 +166,6 @@ impl Drop for StagedSourceFile<'_> {
             let _ = self.directory.remove_staging(&self.file, &self.name);
         }
     }
-}
-
-pub(crate) fn same_file(left: &File, right: &File) -> io::Result<bool> {
-    Ok(native::directory_id(left)? == native::directory_id(right)?)
 }
 
 pub(crate) fn single_link(file: &File) -> io::Result<bool> {

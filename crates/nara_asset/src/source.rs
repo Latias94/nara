@@ -79,10 +79,8 @@ pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub(crate) mod directory;
-#[cfg(all(feature = "cook", any(unix, windows)))]
-pub use directory::StagedSourceFile;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use directory::{SourceDirectory, SourceDirectoryEntry};
+pub use directory::{SourceDirectory, SourceDirectoryEntry, StagedSourceFile, same_file};
 
 #[cfg(feature = "runtime")]
 mod runtime;
@@ -93,6 +91,8 @@ mod runtime;
     any(unix, windows)
 ))]
 pub(crate) use runtime::ProjectCatalogueUpdate;
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub(crate) use runtime::ProjectInput;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,

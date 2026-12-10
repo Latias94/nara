@@ -1,19 +1,26 @@
 use std::{
-    io::{self, BufWriter, Write as _},
-    path::{self, Path},
+    borrow::Cow,
+    fmt,
+    io::{self, BufWriter, Write},
+    marker::PhantomData,
     time::Duration,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Map, Value};
 
-use super::{BudgetError, BudgetReport};
+use super::{BudgetError, BudgetReport, MAX_REPORT_BYTES};
 
 const SCHEMA_VERSION: u32 = 1;
 const BUDGET_CATEGORY: &str = "budget";
 const SAMPLE_NAME: &str = "nara.runtime_budget";
 const SUMMARY_NAME: &str = "nara.verify.budget";
 const FRAME_CATEGORY: &str = "nara_app::profiling";
+const MAX_SNAPSHOTS: usize = 100_000;
+const MAX_TRACE_EVENTS: usize = 2 * MAX_SNAPSHOTS + 1;
 
 /// JSON wire form of a Wave 11A `RuntimeBudgetSnapshot`, extended with measured `vram_bytes`
 /// (total VRAM) and `resident_asset_count` (live asset count). An absent or null metric means
@@ -76,99 +83,187 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
     IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
+pub(super) struct JsonObject<T>(pub(super) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotSeries {
     schema_version: Option<u32>,
-    snapshots: Vec<BudgetSnapshot>,
+    #[serde(rename = "snapshots")]
+    _snapshots: IgnoredAny,
 }
 
 pub(super) struct BudgetEvidence {
-    pub(super) snapshots: Vec<BudgetSnapshot>,
-    trace: Option<ChromeTrace>,
+    pub(super) samples: Samples,
+    bytes: Vec<u8>,
+    format: EvidenceFormat,
+}
+
+enum EvidenceFormat {
+    Snapshots(Option<usize>),
+    Trace {
+        end: usize,
+        timestamp: u64,
+        events: usize,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct Samples {
+    pub(super) count: usize,
+    pub(super) frame_times: Vec<f64>,
+    pub(super) vram_bytes: Option<u64>,
+    pub(super) gpu_allocs: Option<u64>,
+    pub(super) entities: Option<u64>,
+    pub(super) resident_assets: Option<u64>,
+}
+
+impl Samples {
+    fn push(&mut self, sample: BudgetSnapshot) -> io::Result<()> {
+        if self.count == MAX_SNAPSHOTS {
+            return Err(invalid(format!(
+                "too many snapshots (limit {MAX_SNAPSHOTS})"
+            )));
+        }
+        let allocs = sample
+            .gpu_created_buffers
+            .zip(sample.gpu_created_textures)
+            .and_then(|(buffers, textures)| buffers.checked_add(textures));
+        for (peak, measurement) in [
+            (&mut self.vram_bytes, sample.vram_bytes),
+            (&mut self.gpu_allocs, allocs),
+            (&mut self.entities, sample.entity_count),
+            (&mut self.resident_assets, sample.resident_asset_count),
+        ] {
+            *peak = if self.count == 0 {
+                measurement
+            } else {
+                peak.zip(measurement)
+                    .map(|(peak, measured)| peak.max(measured))
+            };
+        }
+        self.count += 1;
+        self.frame_times.extend(sample.cpu_frame_ms);
+        Ok(())
+    }
 }
 
 impl BudgetEvidence {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, BudgetError> {
-        let invalid = BudgetError::ReportInvalid;
-        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(invalid("expected a JSON object".into()));
-        }
-        let keys: ReportKeys =
-            serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-        if keys.trace {
-            let trace: ChromeTrace = serde_json::from_slice(bytes)
-                .map_err(|error| BudgetError::TraceInvalid(error.to_string()))?;
-            let snapshots = trace.snapshots().map_err(BudgetError::TraceInvalid)?;
-            return Ok(Self {
-                snapshots,
-                trace: Some(trace),
-            });
-        }
-        let snapshots = if keys.snapshots {
-            let series: SnapshotSeries =
-                serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-            check_version(series.schema_version).map_err(invalid)?;
-            series.snapshots
+    pub(super) fn parse(bytes: Vec<u8>) -> Result<Self, BudgetError> {
+        let report_invalid = BudgetError::ReportInvalid;
+        let JsonObject(keys) = serde_json::from_slice::<JsonObject<ReportKeys>>(&bytes)
+            .map_err(|error| report_invalid(error.to_string()))?;
+        let mut samples = Samples::default();
+        let format = if keys.trace {
+            if keys.snapshots {
+                return Err(report_invalid(
+                    "expected either traceEvents or snapshots, not both".into(),
+                ));
+            }
+            parse_trace(&bytes, &mut samples)
+                .map_err(|error| BudgetError::TraceInvalid(error.to_string()))?
         } else {
-            vec![serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?]
+            let start = if keys.snapshots {
+                let JsonObject(series) =
+                    serde_json::from_slice::<JsonObject<SnapshotSeries>>(&bytes)
+                        .map_err(|error| report_invalid(error.to_string()))?;
+                check_version(series.schema_version).map_err(report_invalid)?;
+                Some(bytes.len() - field(&bytes, "snapshots").map_err(report_invalid)?.len())
+            } else {
+                None
+            };
+            for_snapshots(&bytes, start, |_, sample| samples.push(sample))
+                .map_err(|error| report_invalid(error.to_string()))?;
+            if samples.frame_times.len() != samples.count {
+                samples.frame_times.clear();
+            }
+            EvidenceFormat::Snapshots(start)
         };
-        for (index, snapshot) in snapshots.iter().enumerate() {
-            snapshot
-                .validate()
-                .map_err(|error| invalid(format!("snapshot {index}: {error}")))?;
-        }
         Ok(Self {
-            snapshots,
-            trace: None,
+            samples,
+            bytes,
+            format,
         })
     }
 
-    pub(super) fn frame_times(&self) -> Vec<f64> {
-        if self
-            .snapshots
-            .iter()
-            .any(|sample| sample.cpu_frame_ms.is_some())
-        {
-            return self
-                .snapshots
-                .iter()
-                .map(|sample| sample.cpu_frame_ms)
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default();
-        }
-        self.trace
-            .iter()
-            .flat_map(|trace| &trace.events)
-            .filter(|event| event.name == "frame" && event.cat == FRAME_CATEGORY)
-            .filter_map(|event| event.dur.map(|duration| duration as f64 / 1_000.0))
-            .collect()
-    }
-
-    pub(super) fn peak(&self, measured: impl Fn(&BudgetSnapshot) -> Option<u64>) -> Option<u64> {
-        self.snapshots
-            .iter()
-            .map(measured)
-            .try_fold(0, |maximum, sample| Some(maximum.max(sample?)))
-            .filter(|_| !self.snapshots.is_empty())
-    }
-
-    pub(super) fn write_trace(self, path: &Path, report: &BudgetReport) -> io::Result<()> {
-        let mut trace = match self.trace {
-            Some(trace) => trace,
-            None => ChromeTrace::from_snapshots(&self.snapshots)?,
+    pub(super) fn write_trace(&self, file: impl Write, report: &BudgetReport) -> io::Result<()> {
+        let mut writer = BoundedTrace {
+            output: BufWriter::new(file),
+            remaining: MAX_REPORT_BYTES,
         };
-        trace.append_summary(report).map_err(io::Error::other)?;
+        let (timestamp, nonempty, suffix) = match self.format {
+            EvidenceFormat::Trace {
+                end,
+                timestamp,
+                events,
+            } => {
+                if events == MAX_TRACE_EVENTS {
+                    return Err(invalid(format!(
+                        "no room for the summary in the {MAX_TRACE_EVENTS} event trace limit"
+                    )));
+                }
+                writer.write_all(&self.bytes[..end])?;
+                (timestamp, events != 0, &self.bytes[end..])
+            }
+            EvidenceFormat::Snapshots(start) => {
+                writer.write_all(br#"{"traceEvents":["#)?;
+                let timestamp = write_snapshots(&mut writer, &self.bytes, start)?;
+                (
+                    timestamp,
+                    self.samples.count != 0,
+                    &b"],\"displayTimeUnit\":\"ms\"}"[..],
+                )
+            }
+        };
+        if nonempty {
+            writer.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut writer, &summary(timestamp, report)?)?;
+        writer.write_all(suffix)?;
+        writer.flush()
+    }
+}
 
-        let path = path::absolute(path)?;
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        let mut writer = BufWriter::new(file.as_file_mut());
-        serde_json::to_writer(&mut writer, &trace).map_err(io::Error::other)?;
-        writer.flush()?;
-        drop(writer);
-        file.persist(path).map_err(|error| error.error)?;
-        Ok(())
+struct BoundedTrace<W> {
+    output: W,
+    remaining: usize,
+}
+
+impl<W: Write> Write for BoundedTrace<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("trace exceeds {MAX_REPORT_BYTES} bytes"),
+            ));
+        }
+        let written = self.output.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
     }
 }
 
@@ -181,27 +276,23 @@ fn check_version(version: Option<u32>) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-struct ChromeTrace {
-    #[serde(rename = "traceEvents")]
-    events: Vec<TraceEvent>,
-    #[serde(flatten)]
-    metadata: Map<String, Value>,
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 #[derive(Deserialize, Serialize)]
-struct TraceEvent {
-    name: String,
-    cat: String,
+struct TraceEvent<'a, Args> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    cat: Cow<'a, str>,
     ph: Phase,
     ts: u64,
     pid: u32,
     tid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     dur: Option<u64>,
-    args: Map<String, Value>,
-    #[serde(flatten)]
-    metadata: Map<String, Value>,
+    args: Args,
 }
 
 #[derive(PartialEq, Eq, Deserialize, Serialize)]
@@ -210,8 +301,8 @@ enum Phase {
     C,
 }
 
-impl TraceEvent {
-    fn counter(name: &str, ts: u64, args: Map<String, Value>) -> Self {
+impl TraceEvent<'static, Map<String, Value>> {
+    fn counter(name: &'static str, ts: u64, args: Map<String, Value>) -> Self {
         Self {
             name: name.into(),
             cat: BUDGET_CATEGORY.into(),
@@ -221,52 +312,100 @@ impl TraceEvent {
             tid: 1,
             dur: None,
             args,
-            metadata: Map::new(),
         }
     }
 }
 
-impl ChromeTrace {
-    fn snapshots(&self) -> Result<Vec<BudgetSnapshot>, String> {
-        let mut snapshots = Vec::new();
-        for (index, event) in self.events.iter().enumerate() {
-            if (event.ph == Phase::X) != event.dur.is_some() {
-                return Err(format!("event {index}: only phase X requires a duration"));
-            }
-            if event.ts.checked_add(event.dur.unwrap_or(0)).is_none() {
-                return Err(format!(
-                    "event {index}: timestamp plus duration exceeds u64"
-                ));
-            }
-            if event.ph == Phase::C && event.cat == BUDGET_CATEGORY && event.name == SAMPLE_NAME {
-                let snapshot: BudgetSnapshot =
-                    serde_json::from_value(Value::Object(event.args.clone()))
-                        .map_err(|error| format!("event {index}: {error}"))?;
-                snapshot
-                    .validate()
-                    .map_err(|error| format!("event {index}: {error}"))?;
-                snapshots.push(snapshot);
-            }
+fn parse_trace(bytes: &[u8], samples: &mut Samples) -> io::Result<EvidenceFormat> {
+    type Event<'a> = JsonObject<TraceEvent<'a, JsonObject<IgnoredAny>>>;
+    std::str::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut events = Entries::new(
+        field(bytes, "traceEvents").map_err(invalid)?,
+        MAX_TRACE_EVENTS,
+    )
+    .map_err(invalid)?;
+    let mut timestamp = 0;
+    let mut spans = Vec::new();
+    while let Some((JsonObject(event), source)) = events.next::<Event<'_>>().map_err(invalid)? {
+        let index = events.index - 1;
+        let event_error = |message| invalid(format!("event {index}: {message}"));
+        if (event.ph == Phase::X) != event.dur.is_some() {
+            return Err(event_error("only phase X requires a duration".to_owned()));
         }
-        Ok(snapshots)
+        timestamp = timestamp.max(
+            event
+                .ts
+                .checked_add(event.dur.unwrap_or_default())
+                .ok_or_else(|| event_error("timestamp plus duration exceeds u64".to_owned()))?,
+        );
+        if event.ph == Phase::C && event.cat == BUDGET_CATEGORY && event.name == SAMPLE_NAME {
+            let mut args = JsonCursor(field(source, "args").map_err(event_error)?);
+            let JsonObject(snapshot): JsonObject<BudgetSnapshot> =
+                args.next().map_err(event_error)?;
+            snapshot.validate().map_err(event_error)?;
+            samples
+                .push(snapshot)
+                .map_err(|error| event_error(error.to_string()))?;
+        } else if event.name == "frame"
+            && event.cat == FRAME_CATEGORY
+            && let Some(duration) = event.dur
+        {
+            spans.push(duration as f64 / 1_000.0);
+        }
     }
+    if samples.frame_times.is_empty() {
+        samples.frame_times = spans;
+    } else if samples.frame_times.len() != samples.count {
+        samples.frame_times.clear();
+    }
+    Ok(EvidenceFormat::Trace {
+        end: bytes.len() - events.cursor.0.len(),
+        timestamp,
+        events: events.index,
+    })
+}
 
-    fn from_snapshots(snapshots: &[BudgetSnapshot]) -> io::Result<Self> {
-        let invalid_clock = || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "frame data exceeds the trace clock range",
-            )
-        };
-        let mut events = Vec::with_capacity(snapshots.len() + 1);
-        let mut timestamp = 0_u64;
-        for (index, snapshot) in snapshots.iter().enumerate() {
-            // Standalone samples lack absolute timestamps. Lay out measured frames in order.
-            if let Some(ms) = snapshot.cpu_frame_ms {
-                let duration =
-                    Duration::try_from_secs_f64(ms / 1_000.0).map_err(|_| invalid_clock())?;
-                let micros = u64::try_from(duration.as_micros()).map_err(|_| invalid_clock())?;
-                events.push(TraceEvent {
+fn for_snapshots(
+    bytes: &[u8],
+    start: Option<usize>,
+    mut visit: impl FnMut(usize, BudgetSnapshot) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut accept = |index, snapshot: BudgetSnapshot| {
+        snapshot
+            .validate()
+            .map_err(|error| invalid(format!("snapshot {index}: {error}")))?;
+        visit(index, snapshot)
+    };
+    if let Some(start) = start {
+        let mut entries = Entries::new(&bytes[start..], MAX_SNAPSHOTS).map_err(invalid)?;
+        while let Some((JsonObject(snapshot), _)) = entries
+            .next::<JsonObject<BudgetSnapshot>>()
+            .map_err(invalid)?
+        {
+            accept(entries.index - 1, snapshot)?;
+        }
+    } else {
+        let JsonObject(snapshot) = serde_json::from_slice(bytes)?;
+        accept(0, snapshot)?;
+    }
+    Ok(())
+}
+
+fn write_snapshots(writer: &mut impl Write, bytes: &[u8], start: Option<usize>) -> io::Result<u64> {
+    let invalid_clock = || invalid("frame data exceeds the trace clock range");
+    let mut timestamp = 0_u64;
+    for_snapshots(bytes, start, |index, snapshot| {
+        if index != 0 {
+            writer.write_all(b",")?;
+        }
+        if let Some(ms) = snapshot.cpu_frame_ms {
+            let duration =
+                Duration::try_from_secs_f64(ms / 1_000.0).map_err(|_| invalid_clock())?;
+            let micros = u64::try_from(duration.as_micros()).map_err(|_| invalid_clock())?;
+            serde_json::to_writer(
+                &mut *writer,
+                &TraceEvent {
                     name: "frame".into(),
                     cat: FRAME_CATEGORY.into(),
                     ph: Phase::X,
@@ -278,52 +417,122 @@ impl ChromeTrace {
                         "frame".into(),
                         Value::from(snapshot.frame_index.unwrap_or(index as u64)),
                     )]),
-                    metadata: Map::new(),
-                });
-                timestamp = timestamp.checked_add(micros).ok_or_else(invalid_clock)?;
-            }
-            let mut args: Map<String, Value> =
-                serde_json::from_value(serde_json::to_value(snapshot)?)?;
-            args.retain(|_, value| value.is_number());
-            events.push(TraceEvent::counter(SAMPLE_NAME, timestamp, args));
-            timestamp = timestamp.checked_add(1).ok_or_else(invalid_clock)?;
+                },
+            )?;
+            writer.write_all(b",")?;
+            timestamp = timestamp.checked_add(micros).ok_or_else(invalid_clock)?;
         }
+        let mut args: Map<String, Value> = serde_json::from_value(serde_json::to_value(snapshot)?)?;
+        args.retain(|_, value| value.is_number());
+        serde_json::to_writer(
+            &mut *writer,
+            &TraceEvent::counter(SAMPLE_NAME, timestamp, args),
+        )?;
+        timestamp = timestamp.checked_add(1).ok_or_else(invalid_clock)?;
+        Ok(())
+    })?;
+    Ok(timestamp.saturating_sub(1))
+}
+
+fn summary(
+    timestamp: u64,
+    report: &BudgetReport,
+) -> serde_json::Result<TraceEvent<'static, Map<String, Value>>> {
+    let passed = report.checks.iter().filter(|check| check.ok).count();
+    let mut args = Map::from_iter([
+        ("schema_version".into(), Value::from(SCHEMA_VERSION)),
+        ("ok".into(), Value::from(u8::from(report.ok))),
+        ("snapshot_count".into(), Value::from(report.snapshot_count)),
+        (
+            "frame_sample_count".into(),
+            Value::from(report.frame_sample_count),
+        ),
+        ("passed".into(), Value::from(passed)),
+        ("failed".into(), Value::from(report.checks.len() - passed)),
+    ]);
+    for check in &report.checks {
+        args.insert(
+            format!("{}_limit", check.metric),
+            serde_json::to_value(check.limit)?,
+        );
+        if let Some(observed) = check.observed {
+            args.insert(check.metric.into(), serde_json::to_value(observed)?);
+        }
+    }
+    Ok(TraceEvent::counter(SUMMARY_NAME, timestamp, args))
+}
+
+struct JsonCursor<'a>(&'a [u8]);
+
+impl<'a> JsonCursor<'a> {
+    fn expect(&mut self, token: u8) -> Result<(), String> {
+        self.0 = self.0.trim_ascii_start();
+        self.0 = self
+            .0
+            .strip_prefix(&[token])
+            .ok_or_else(|| format!("expected '{}'", char::from(token)))?;
+        Ok(())
+    }
+
+    fn next<T: Deserialize<'a>>(&mut self) -> Result<T, String> {
+        let mut values = serde_json::Deserializer::from_slice(self.0).into_iter::<T>();
+        let value = values
+            .next()
+            .ok_or("expected a JSON value")?
+            .map_err(|error| error.to_string())?;
+        self.0 = &self.0[values.byte_offset()..];
+        Ok(value)
+    }
+}
+
+fn field<'a>(bytes: &'a [u8], name: &str) -> Result<&'a [u8], String> {
+    let mut cursor = JsonCursor(bytes);
+    cursor.expect(b'{')?;
+    loop {
+        let key: String = cursor.next()?;
+        cursor.expect(b':')?;
+        if key == name {
+            return Ok(cursor.0.trim_ascii_start());
+        }
+        cursor.next::<IgnoredAny>()?;
+        cursor.expect(b',')?;
+    }
+}
+
+struct Entries<'a> {
+    cursor: JsonCursor<'a>,
+    index: usize,
+    limit: usize,
+}
+
+impl<'a> Entries<'a> {
+    fn new(bytes: &'a [u8], limit: usize) -> Result<Self, String> {
+        let mut cursor = JsonCursor(bytes);
+        cursor.expect(b'[')?;
         Ok(Self {
-            events,
-            metadata: Map::from_iter([("displayTimeUnit".into(), Value::from("ms"))]),
+            cursor,
+            index: 0,
+            limit,
         })
     }
 
-    fn append_summary(&mut self, report: &BudgetReport) -> serde_json::Result<()> {
-        let timestamp = self
-            .events
-            .iter()
-            .map(|event| event.ts + event.dur.unwrap_or(0))
-            .max()
-            .unwrap_or_default();
-        let passed = report.checks.iter().filter(|check| check.ok).count();
-        let mut args = Map::from_iter([
-            ("schema_version".into(), Value::from(SCHEMA_VERSION)),
-            ("ok".into(), Value::from(u8::from(report.ok))),
-            ("snapshot_count".into(), Value::from(report.snapshot_count)),
-            (
-                "frame_sample_count".into(),
-                Value::from(report.frame_sample_count),
-            ),
-            ("passed".into(), Value::from(passed)),
-            ("failed".into(), Value::from(report.checks.len() - passed)),
-        ]);
-        for check in &report.checks {
-            args.insert(
-                format!("{}_limit", check.metric),
-                serde_json::to_value(check.limit)?,
-            );
-            if let Some(observed) = check.observed {
-                args.insert(check.metric.into(), serde_json::to_value(observed)?);
-            }
+    fn next<T: Deserialize<'a>>(&mut self) -> Result<Option<(T, &'a [u8])>, String> {
+        self.cursor.0 = self.cursor.0.trim_ascii_start();
+        if self.cursor.0.first() == Some(&b']') {
+            return Ok(None);
         }
-        self.events
-            .push(TraceEvent::counter(SUMMARY_NAME, timestamp, args));
-        Ok(())
+        if self.index == self.limit {
+            return Err(format!("too many entries (limit {})", self.limit));
+        }
+        if self.index != 0 {
+            self.cursor.expect(b',')?;
+        }
+        let start = self.cursor.0.trim_ascii_start();
+        let value = self
+            .cursor
+            .next()
+            .map_err(|error| format!("entry {}: {error}", self.index))?;
+        self.index += 1;
+        Ok(Some((value, &start[..start.len() - self.cursor.0.len()])))
     }
 }

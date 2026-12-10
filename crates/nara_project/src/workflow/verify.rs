@@ -4,6 +4,7 @@ mod budget;
 mod perf;
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -65,6 +66,7 @@ pub struct VerifyOptions {
     pub trust: ProjectTrust,
     pub replay_log: Option<PathBuf>,
     pub replay: ReplayRunOptions,
+    /// Capture helper. With live budgeting and capture limits, it must support both protocols.
     pub helper: Option<PathBuf>,
     pub budgets: PerfBudgets,
     /// Runs the runtime budget gate. Use `VerifySuite::Budget` for a budget-only run.
@@ -96,11 +98,20 @@ impl VerifyOptions {
             .budget
             .as_ref()
             .is_some_and(|budget| budget.report_file.is_none())
+            && !self.budgets.requires_capture()
         {
             None
         } else {
             self.helper.as_deref()
         }
+    }
+
+    fn gameplay_log(&self, project: &Path) -> Option<Cow<'_, Path>> {
+        self.suite.includes(VerifySuite::Gameplay).then(|| {
+            self.replay_log
+                .as_deref()
+                .map_or_else(|| Cow::Owned(project.join("replay.json")), Cow::Borrowed)
+        })
     }
 }
 
@@ -182,7 +193,7 @@ impl VerifyReport {
 pub fn verify_project(
     project: &Path,
     options: &VerifyOptions,
-    mut stop: impl FnMut() -> bool,
+    mut stop_requested: impl FnMut() -> bool,
     mut build: impl FnMut(BuildEvent),
     mut output: impl FnMut(OutputLine),
 ) -> VerifyReport {
@@ -204,10 +215,17 @@ pub fn verify_project(
     }
     let run_static = options.suite.includes(VerifySuite::Static);
     let run_perf = options.suite.includes(VerifySuite::Perf);
+    let mut interrupted = false;
+    let mut stop = || {
+        interrupted = interrupted || stop_requested();
+        interrupted
+    };
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");
         return report.finish();
     }
+    let gameplay_log = options.gameplay_log(project);
+    let trace = budget::prepare_trace(project, options, gameplay_log.as_deref());
     if run_static {
         match check_project(project) {
             Ok(diagnostics) => report.extend(diagnostics),
@@ -225,7 +243,7 @@ pub fn verify_project(
                 if run_static {
                     static_suite(project, &scenes, &mut report, &mut stop);
                 }
-                if run_perf {
+                if run_perf && !stop() {
                     perf::run(
                         project,
                         options,
@@ -242,20 +260,18 @@ pub fn verify_project(
             }
         }
     }
-    if options.suite.includes(VerifySuite::Gameplay) {
+    if let Some(baseline) = gameplay_log.as_deref()
+        && !stop()
+    {
         if options.trust != ProjectTrust::Trusted {
             report.error(
                 "nara.verify.gameplay_untrusted",
                 "Gameplay verification was skipped. Pass --trusted to run the game replay probe.",
             );
-        } else if !stop() {
-            let baseline = options
-                .replay_log
-                .clone()
-                .unwrap_or_else(|| project.join("replay.json"));
+        } else {
             let outcome = run_project(
                 project,
-                &baseline,
+                baseline,
                 &options.replay,
                 options.trust,
                 &mut stop,
@@ -268,7 +284,7 @@ pub fn verify_project(
         }
     }
     if options.budget.is_some() && !stop() {
-        budget::run(project, options, &mut report, &mut stop, &mut output);
+        budget::run(project, options, trace, &mut report, &mut stop, &mut output);
     }
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");

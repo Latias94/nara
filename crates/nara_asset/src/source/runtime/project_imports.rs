@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -137,12 +137,23 @@ impl ProjectBackend {
     #[cfg(feature = "hot-reload")]
     pub(super) fn update_known_sources(
         &self,
+        mut database: ProjectAssetDatabase,
+        conflicts: &std::collections::BTreeSet<crate::AssetSourcePath>,
         paths: &std::collections::BTreeSet<crate::AssetSourcePath>,
     ) -> Option<ProjectAssetDatabase> {
         use std::{fs, io};
 
-        let mut database = self.database();
         for path in paths {
+            if conflicts.contains(path)
+                || conflicts.range(path.clone()..).next().is_some_and(|entry| {
+                    entry
+                        .as_str()
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+            {
+                return None;
+            }
             if let Some(record) = database.record_for_path(path) {
                 // An editor can replace either file of a known pair by rename. Read only the
                 // notified pair when the existing path and stable ID still identify the asset.
@@ -178,18 +189,6 @@ impl ProjectBackend {
             }
         }
         Some(database)
-    }
-
-    pub(super) fn read_source(
-        &self,
-        database: &ProjectAssetDatabase,
-        id: AssetId,
-        limit: u64,
-    ) -> Result<Vec<u8>, AssetLoadError> {
-        ProjectAssetSource::new(&self.directory, database)
-            .open_asset(id)
-            .and_then(|file| read_bounded(file, limit))
-            .map_err(|source| AssetLoadError::Read { id, source })
     }
 
     pub(super) fn imported(
@@ -246,8 +245,18 @@ impl ProjectBackend {
                 #[cfg(feature = "cook")]
                 cache_outputs.then_some(self.directory.root()),
             )?;
+            let mut dependency_edges = BTreeMap::new();
+            for product in bundle.products() {
+                let edges = importer
+                    .product_dependency_edges(product)
+                    .map_err(|source| AssetLoadError::ImportProduct { reference, source })?;
+                if !edges.is_empty() {
+                    dependency_edges.insert(product.reference, edges);
+                }
+            }
             let import = Arc::new(ProjectImport {
                 bundle,
+                dependency_edges,
                 inputs: Arc::new(ProjectImportInputs {
                     #[cfg(feature = "hot-reload")]
                     mount: imports.mount.clone(),

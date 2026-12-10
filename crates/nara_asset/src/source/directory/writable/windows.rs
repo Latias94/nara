@@ -14,16 +14,22 @@ use windows_sys::{
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_WRITE_ATTRIBUTES,
-            FileDispositionInfoEx, GetFileInformationByHandle, SYNCHRONIZE,
-            SetFileInformationByHandle,
+            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FileDispositionInfoEx,
+            GetFileInformationByHandle, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
 };
 
+#[cfg(feature = "cook")]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
+};
+
 use super::{SHARING, directory_access, open_child_with, status_error};
-use crate::source::directory::{CacheEntry, CacheFileAccess};
+#[cfg(feature = "cook")]
+use crate::source::directory::CacheEntry;
+use crate::source::directory::CacheFileAccess;
 
 pub(in crate::source::directory) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
     open_child_with(
@@ -42,7 +48,9 @@ pub(in crate::source::directory) fn cache_file(
     access: CacheFileAccess,
 ) -> io::Result<File> {
     let (access, disposition, sharing) = match access {
+        #[cfg(feature = "cook")]
         CacheFileAccess::Read => (FILE_GENERIC_READ, FILE_OPEN, SHARING),
+        #[cfg(feature = "cook")]
         CacheFileAccess::Touch => (
             FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES,
             FILE_OPEN,
@@ -76,6 +84,7 @@ pub(in crate::source::directory) fn open_publish_file(
     )
 }
 
+#[cfg(feature = "cook")]
 pub(in crate::source::directory) fn cache_entry(
     parent: &File,
     name: &str,
@@ -91,6 +100,7 @@ pub(in crate::source::directory) fn cache_entry(
     entry(&file)
 }
 
+#[cfg(feature = "cook")]
 fn entry(file: &File) -> io::Result<CacheEntry> {
     let metadata = file.metadata()?;
     Ok(CacheEntry {
@@ -99,6 +109,7 @@ fn entry(file: &File) -> io::Result<CacheEntry> {
     })
 }
 
+#[cfg(feature = "cook")]
 pub(in crate::source::directory) fn remove_cache_entry(
     parent: &File,
     name: &str,

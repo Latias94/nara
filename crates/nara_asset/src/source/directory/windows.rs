@@ -38,10 +38,8 @@ use windows_sys::{
 
 use super::{SourceDirectoryEntry, link_error};
 
-#[cfg(feature = "cook")]
 #[path = "writable/windows.rs"]
 mod writable;
-#[cfg(feature = "cook")]
 pub(super) use writable::*;
 
 const SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;

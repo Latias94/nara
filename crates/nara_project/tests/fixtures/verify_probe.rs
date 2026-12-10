@@ -1,0 +1,23 @@
+use std::{env, fs, path::Path};
+
+fn main() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["--version"] {
+        println!("nara-shot {}", env!("SHOT_TEST_VERSION"));
+    } else if args == ["--budget", "--json"] {
+        fs::write("live-budget-probe-ran", b"ok").unwrap();
+        println!(r#"{{"entity_count":11}}"#);
+    } else {
+        let arg = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
+        assert!(fs::read(arg("--archive")).unwrap().starts_with(b"NPAK"));
+        fs::write("perf-probe-ran", b"ok").unwrap();
+        let report = fs::read_to_string("capture-report.json").unwrap();
+        print!(
+            "{}",
+            report.replace(
+                "\"__capture_out__\"",
+                &format!("{:?}", arg("--out").to_string_lossy())
+            )
+        );
+    }
+}

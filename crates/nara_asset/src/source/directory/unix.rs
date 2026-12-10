@@ -13,10 +13,8 @@ use rustix::{
 
 use super::{SourceDirectoryEntry, link_error};
 
-#[cfg(feature = "cook")]
 #[path = "writable/unix.rs"]
 mod writable;
-#[cfg(feature = "cook")]
 pub(super) use writable::*;
 
 const READ_FLAGS: OFlags = OFlags::RDONLY

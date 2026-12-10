@@ -6,12 +6,11 @@ use nara_core::vfs::AssetPath;
 #[cfg_attr(windows, path = "directory/windows.rs")]
 mod native;
 
-#[cfg(feature = "cook")]
 mod writable;
-#[cfg(feature = "cook")]
+pub(crate) use writable::CacheFileAccess;
 pub use writable::StagedSourceFile;
 #[cfg(feature = "cook")]
-pub(crate) use writable::{CacheEntry, CacheFileAccess, same_file, single_link};
+pub(crate) use writable::{CacheEntry, single_link};
 
 /// A native source directory held open for confined authoring reads.
 #[derive(Debug)]
@@ -64,6 +63,11 @@ impl SourceDirectory {
         native::read_dir(&self.handle)
     }
 
+    /// Checks whether both open handles refer to the same directory.
+    pub fn is_same_directory(&self, other: &Self) -> io::Result<bool> {
+        same_file(&self.handle, &other.handle)
+    }
+
     /// Checks whether an existing directory resolves through this opened directory.
     /// The caller must control the candidate path during the check.
     pub fn contains_directory(&self, candidate: &Path) -> io::Result<bool> {
@@ -75,6 +79,11 @@ impl SourceDirectory {
         }
         Ok(false)
     }
+}
+
+/// Compares the filesystem identities of two open files or directories.
+pub fn same_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
+    Ok(native::directory_id(left)? == native::directory_id(right)?)
 }
 
 fn check_name(name: &str) -> io::Result<()> {

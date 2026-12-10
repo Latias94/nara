@@ -14,7 +14,13 @@ name = "game_components"
 
 [features]
 default = ["source", "schema"]
-source = ["nara/scene-cook"]
+source = [
+    "nara/scene-cook",
+    "nara/asset-cook",
+    "nara/asset-watch",
+    "nara/audio",
+    "dep:nara_project",
+]
 schema = ["nara/serde"]
 editor-play = ["desktop", "source", "nara/asset-cook", "nara/shader-authoring", "nara/supervised-play"]
 desktop = [
@@ -28,6 +34,9 @@ desktop = [
 
 [dependencies]
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_project = {{ path = {project_path}, default-features = false, features = ["delivery"], optional = true }}
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile = "3.27"

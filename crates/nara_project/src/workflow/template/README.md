@@ -3,9 +3,10 @@
 From the project directory, run `nara play . --trusted` or `cargo run --features desktop` to open
 a window with a spinning sprite. Change `game.Spin` in `assets/main.scene.ron` to adjust the speed.
 The scene mounts `assets/sprite.prefab.ron`, which defines the sprite's size, tint, starting
-transform, and PNG image. The development game resolves assets by their `.meta` IDs and cooks
-the scene in memory. Move or rename an asset together with its `.meta` file to keep its references
-working. Save scene changes before using Play in the editor. Stop closes the game.
+transform, and PNG image. The development game resolves assets by their `.meta` IDs and refreshes
+loaded asset products when their sources change. Move or rename an asset together with its `.meta`
+file to keep its references working. Restart Play to rebuild the initial scene entities. Stop closes
+the game.
 
 ## Export
 
@@ -34,7 +35,7 @@ on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export inclu
 
 Run `nara check .` to validate the project manifest, Cargo package, and source assets. The project
 manifest requires `[project]` with `name` and `version`. If you change `paths.assets`, pass the same
-path to `RuntimeAssetSource::from_project_dir` in `src/main.rs`. Tooling can read optional `[window]`
+path to the project asset mount in `src/main.rs`. Tooling can read optional `[window]`
 metadata (`title`, `width`, and `height`). The running app configures its window in Rust.
 
 Run `nara schema . --trusted` to build `src/bin/nara_schema.rs` and update `.nara/schema_cache.json`.
