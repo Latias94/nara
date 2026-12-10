@@ -109,12 +109,13 @@ fn cookie_modulation(light: Light, relative: vec3f, footprint: mat3x3f,
     }
     let level = u32(lod);
     let blend = fract(lod);
-    var color = cookie_sample_mip(atlas, linear_sampler, light.cookie_layer,
-        cookie_mip_rect(rect, level), uv, inverse_atlas_size);
-    if blend > 0.0 {
-        let coarse = cookie_sample_mip(atlas, linear_sampler, light.cookie_layer,
-            cookie_mip_rect(rect, level + 1u), uv, inverse_atlas_size);
-        color = mix(color, coarse, blend);
+    let passes = select(1u, 2u, blend > 0.0);
+    var color = vec3f(0.0);
+    for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
+        let sample_color = cookie_sample_mip(atlas, linear_sampler, light.cookie_layer,
+            cookie_mip_rect(rect, level + mip_pass), uv, inverse_atlas_size);
+        let weight = select(1.0 - blend, blend, mip_pass == 1u);
+        color += sample_color * select(1.0, weight, passes > 1u);
     }
     return mix(vec3f(1.0), color, intensity);
 }

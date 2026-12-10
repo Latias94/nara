@@ -28,15 +28,19 @@ fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 
         size = max(size >> vec2u(1), vec2u(1));
     }
     let texel = uv * vec2f(size);
-    if !linear {
-        return scalar_texel(vec2i(floor(texel)), size, start, source);
-    }
-    let footprint = texel - 0.5;
+    let footprint = select(texel, texel - 0.5, linear);
     let base = vec2i(floor(footprint));
-    let weight = fract(footprint);
-    let x0 = mix(scalar_texel(base, size, start, source), scalar_texel(base + vec2i(1, 0), size, start, source), weight.x);
-    let x1 = mix(scalar_texel(base + vec2i(0, 1), size, start, source), scalar_texel(base + vec2i(1, 1), size, start, source), weight.x);
-    return mix(x0, x1, weight.y);
+    let weight = select(vec2f(0.0), fract(footprint), linear);
+    let taps = select(1u, 4u, linear);
+    var sum = 0.0;
+    for (var k = 0u; k < taps; k += 1u) {
+        let ox = i32(k & 1u);
+        let oy = i32(k >> 1u);
+        let wx = select(1.0 - weight.x, weight.x, ox != 0);
+        let wy = select(1.0 - weight.y, weight.y, oy != 0);
+        sum += scalar_texel(base + vec2i(ox, oy), size, start, source) * select(1.0, wx * wy, linear);
+    }
+    return sum;
 }
 
 fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
@@ -46,18 +50,21 @@ fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
     let linear = (source.filters & select(2u, 1u, lod <= 0.0)) != 0u;
     let mip_filter = source.filters >> 2u;
     let level = clamp(lod, 0.0, f32(source.mip_count - 1u));
-    if mip_filter == 2u {
-        return scalar_mip(source, uv, 0u, linear);
-    }
+    var first = 0u;
+    var blend = 0.0;
     if mip_filter == 0u {
-        return scalar_mip(source, uv, u32(floor(level + 0.5)), linear);
+        first = u32(floor(level + 0.5));
+    } else if mip_filter != 2u {
+        first = u32(level);
+        blend = fract(level);
     }
-    let first = u32(level);
-    let low = scalar_mip(source, uv, first, linear);
-    if fract(level) == 0.0 {
-        return low;
+    let passes = select(1u, 2u, blend > 0.0);
+    var sum = 0.0;
+    for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
+        let weight = select(1.0 - blend, blend, mip_pass == 1u);
+        sum += scalar_mip(source, uv, first + mip_pass, linear) * select(1.0, weight, passes > 1u);
     }
-    return mix(low, scalar_mip(source, uv, first + 1u, linear), fract(level));
+    return sum;
 }
 
 fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradient_y: vec2f) -> f32 {
@@ -68,9 +75,6 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
     let minor = max(min(dx, dy), 1.0);
     let taps = min(source.anisotropy, max(1u, u32(ceil(major / minor))));
     let lod = log2(max(major / f32(taps), 1e-6));
-    if taps == 1u {
-        return scalar_lod(source, uv, lod);
-    }
     let axis = select(gradient_y, gradient_x, dx >= dy);
     var sum = 0.0;
     for (var tap = 0u; tap < taps; tap += 1u) {
@@ -81,25 +85,39 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
 }
 
 // March from the top of the height field, then refine the bracket of the first intersection.
+// Keep both phases in one loop so HLSL/DXC does not unroll and duplicate the sampler call tree.
 fn parallax_depth(source: ScalarSource, uv: vec2f, dx: vec2f, dy: vec2f, travel: vec2f, no_v: f32) -> f32 {
     let layers = u32(mix(32.0, 8.0, clamp(no_v, 0.0, 1.0)));
     var outside = 0.0;
     var inside = 0.0;
-    for (var i = 0u; i <= layers; i += 1u) {
-        inside = f32(i) / f32(layers);
-        let height = sample_layer_scalar(source, uv + travel * inside, dx, dy);
-        if inside >= 1.0 - clamp(height, 0.0, 1.0) {
-            break;
-        }
-        outside = inside;
-    }
-    for (var i = 0u; i < 5u; i += 1u) {
-        let mid = (outside + inside) * 0.5;
-        let height = sample_layer_scalar(source, uv + travel * mid, dx, dy);
-        if mid < 1.0 - clamp(height, 0.0, 1.0) {
-            outside = mid;
+    var refining = false;
+    var refine_left = 5u;
+    var step = 0u;
+    loop {
+        if !refining {
+            inside = f32(step) / f32(layers);
         } else {
-            inside = mid;
+            if refine_left == 0u {
+                break;
+            }
+            refine_left -= 1u;
+        }
+        let sample_t = select(inside, (outside + inside) * 0.5, refining);
+        let height = sample_layer_scalar(source, uv + travel * sample_t, dx, dy);
+        if !refining {
+            if sample_t >= 1.0 - clamp(height, 0.0, 1.0) {
+                refining = true;
+            } else {
+                outside = inside;
+                step += 1u;
+                if step > layers {
+                    refining = true;
+                }
+            }
+        } else if sample_t < 1.0 - clamp(height, 0.0, 1.0) {
+            outside = sample_t;
+        } else {
+            inside = sample_t;
         }
     }
     return (outside + inside) * 0.5;
