@@ -24,6 +24,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         time_seconds: 1.0,
         delta_seconds: 0.016,
         has_clock: true,
+        world_origin_offset: [0.0; 3],
     };
     let mut current = TemporalSample {
         time_seconds: 2.0,
@@ -286,6 +287,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
                 time_seconds: step as f32 * 0.016,
                 delta_seconds: 0.016,
                 has_clock: true,
+                world_origin_offset: [0.0; 3],
             },
         );
         assert_eq!(temporal.frame_index, step);
@@ -378,6 +380,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                     time_seconds: 1.0,
                     delta_seconds: 0.016,
                     has_clock: true,
+                    world_origin_offset: [0.0; 3],
                 },
             );
             assert_eq!(temporal.target, target);

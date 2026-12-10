@@ -19,6 +19,7 @@ use crate::{
 mod bindings;
 mod motion;
 #[cfg(test)]
+#[path = "../../../tests/unit/animation/graph/pose/tests.rs"]
 mod tests;
 
 pub(super) use bindings::{BindingFields, Bindings, Field, VectorPath};

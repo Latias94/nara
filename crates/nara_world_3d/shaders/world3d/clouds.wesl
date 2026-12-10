@@ -431,7 +431,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let ray = volume_ray(clouds.view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
     let limit = volume_end(ray, depth, clouds.view.reprojection.x);
-    let sea_origin = ray.origin + vec3f(0.0, clouds.view.origin.y, 0.0);
+    let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
     let segment = cloud_range(sea_origin, ray.direction, limit);
     let step_length = shell_length(segment) / f32(clouds.steps.x);
     var hit = -1.0;
@@ -505,7 +505,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     let texel = vec2i(pixel.xy);
     let ray = volume_ray(clouds.view, texel);
     let limit = volume_end(ray, textureLoad(opaque_depth, texel, 0), clouds.view.reprojection.x);
-    let sea_origin = ray.origin + vec3f(0.0, clouds.view.origin.y, 0.0);
+    let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
     if shell_length(cloud_range(sea_origin, ray.direction, limit)) <= 0.0 {
         return vec4f(0.0);
     }

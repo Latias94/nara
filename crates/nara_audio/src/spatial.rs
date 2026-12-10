@@ -1,3 +1,5 @@
+pub(crate) mod origin;
+
 use bevy_ecs::prelude::{Component, Entity};
 use kira::Decibels;
 use nara_core::{Vec2, Vec3};

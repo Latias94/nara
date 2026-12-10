@@ -5,6 +5,7 @@ use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::{World, bevy_ecs::world::WorldId};
 use nara_render_core::ExtractedView;
 use nara_render_data::RenderLayers;
+use nara_scene::WorldOriginOffset3d;
 
 use crate::interactors::{
     InteractorView, WorldInteractorSample, WorldInteractorSelection, world_interactor_samples,
@@ -28,6 +29,7 @@ pub(super) struct FootprintTrail {
     active_count: usize,
     order: u64,
     last_sample: Option<(WorldId, Duration)>,
+    origin: WorldOriginOffset3d,
 }
 
 impl FootprintTrail {
@@ -56,9 +58,21 @@ impl FootprintTrail {
         let previous = self
             .last_sample
             .filter(|&(id, last)| id == world.id() && elapsed >= last);
+        let origin = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
         if previous.is_none() {
             self.footprints.clear();
+        } else if self.origin.accumulated_offset != origin.accumulated_offset {
+            for footprint in &mut self.footprints {
+                let position = &mut footprint.sample.row.position_radius[..3];
+                let local = origin
+                    .world_f64_to_local(self.origin.local_to_world_f64(Vec3::from_slice(position)));
+                position.copy_from_slice(&local.to_array());
+            }
         }
+        self.origin = origin;
         // Repeated extraction and paused movement only replace the active samples.
         let stamp_contacts =
             !time.delta.is_zero() && previous.is_none_or(|(_, last)| elapsed > last);

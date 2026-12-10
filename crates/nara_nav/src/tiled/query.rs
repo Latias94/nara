@@ -81,7 +81,23 @@ pub(crate) struct SurfaceStep {
     pub(crate) max_snap_distance: f32,
 }
 
+impl CorridorCursor {
+    pub(crate) fn translate_origin(&mut self, delta: Vec3) {
+        if let Some(crossing) = &mut self.crossing {
+            *crossing += delta.as_dvec3().xz();
+        }
+    }
+}
+
 impl TiledCorridor {
+    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
+        for portal in &mut self.portals {
+            for point in portal.outgoing.iter_mut().chain(&mut portal.incoming) {
+                *point += delta;
+            }
+        }
+    }
+
     pub(crate) fn at_goal(&self, cursor: CorridorCursor) -> bool {
         cursor.face + 1 == self.faces.len() && cursor.crossing.is_none()
     }

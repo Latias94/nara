@@ -476,7 +476,7 @@ impl FrameData {
                 time,
                 params.turbulence,
             ];
-            let phase = (nara_core::Vec2::new(origin.x, origin.z).as_dvec2()
+            let phase = (temporal.world_xz_f64(origin)
                 - params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time)))
                 / f64::from(params.noise_scale);
             data.wind_uv_origin = [

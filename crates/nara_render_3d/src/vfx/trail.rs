@@ -81,6 +81,12 @@ impl Trail3d {
         &self.points
     }
 
+    pub(super) fn translate_origin(&mut self, delta: Vec3) {
+        for point in &mut self.points {
+            point.position += delta;
+        }
+    }
+
     pub(super) fn advance(&mut self, position: Vec3, delta: f32) {
         let lifetime = nonnegative(self.settings.lifetime);
         let limit = self.settings.max_points.min(MAX_POINTS_PER_TRAIL);

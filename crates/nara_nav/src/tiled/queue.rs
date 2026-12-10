@@ -30,7 +30,25 @@ pub(super) struct PendingTile {
     retries: u32,
 }
 
+impl PendingTile {
+    pub(super) fn translate_origin(&mut self, delta: DVec2) {
+        self.footprint = self.footprint.map(|bounds| bounds.translated(delta));
+    }
+}
+
 impl DirtyNavTiles {
+    pub(super) fn translate_origin(&mut self, delta: DVec2, config: NavTileConfig) {
+        for pending in self.pending.values_mut() {
+            pending.translate_origin(delta);
+        }
+        self.priority = RTree::bulk_load(
+            self.fifo
+                .iter()
+                .filter_map(|&(_, _, coord)| Self::indexed(config, coord, self.pending[&coord]))
+                .collect(),
+        );
+    }
+
     #[must_use]
     pub fn desired_generation(&self, coord: NavTileCoord) -> Option<u64> {
         self.pending

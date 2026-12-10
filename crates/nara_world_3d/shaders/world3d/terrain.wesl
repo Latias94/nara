@@ -14,6 +14,7 @@ struct Layer {
 struct Terrain {
     view: WorldView,
     world_from_local: mat4x4f,
+    clip_from_local: mat4x4f,
     normal_from_local: mat3x3f,
     grid: vec4u, // Source columns/rows, ring resolution, ring count.
     terrain: vec4f, // XZ extent, height scale, skirt depth.
@@ -126,8 +127,9 @@ struct TerrainVertex {
         y -= surface.terrain.w;
     }
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
-    let world = surface.world_from_local * vec4f(xz.x, y, xz.y, 1.0);
-    return TerrainVertex(surface.view.view_proj * world, world.xyz, p, y);
+    let local = vec4f(xz.x, y, xz.y, 1.0);
+    let world = surface.world_from_local * local;
+    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, y);
 }
 
 fn terrain_normal(p: vec2f) -> vec3f {

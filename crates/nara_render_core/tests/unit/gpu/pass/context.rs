@@ -86,6 +86,7 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
             prev_relative_world_to_clip: Mat4::IDENTITY,
             prev_origin: Vec3::X,
             prev_forward: Vec3::NEG_Z,
+            world_origin_offset: [0.0; 3],
             time_seconds: 0.0,
             delta_seconds: 0.0,
             frame_index: 0,

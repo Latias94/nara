@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use glam::{DVec3, Vec3Swizzles};
 use nara_ecs::Resource;
 use rstar::RTree;
 
@@ -41,6 +42,7 @@ pub struct NavTileRevision {
 #[derive(Debug, Resource)]
 pub struct TiledNavMesh3d {
     config: NavTileConfig,
+    source_to_local: DVec3,
     tiles: HashMap<NavTileCoord, NavMeshTile3d>,
     slots: HashMap<NavTileCoord, TileSlot>,
     coverage: RTree<[f64; 2]>,
@@ -77,6 +79,16 @@ impl Default for TiledNavMesh3d {
 }
 
 impl TiledNavMesh3d {
+    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
+        self.source_to_local += delta;
+        self.config.origin = (self.config.origin.as_dvec2() + delta.xz()).as_vec2();
+        for tile in self.tiles.values_mut() {
+            tile.translate_origin(delta);
+        }
+        self.obstacles.translate_origin(delta);
+        self.dirty.translate_origin(delta.xz(), self.config);
+    }
+
     pub fn new(config: NavTileConfig) -> Result<Self, NavTileError> {
         config.validate()?;
         Ok(Self::empty(config))
@@ -85,6 +97,7 @@ impl TiledNavMesh3d {
     fn empty(config: NavTileConfig) -> Self {
         Self {
             config,
+            source_to_local: DVec3::ZERO,
             tiles: HashMap::new(),
             slots: HashMap::new(),
             coverage: RTree::new(),

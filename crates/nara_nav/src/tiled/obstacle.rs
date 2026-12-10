@@ -64,6 +64,16 @@ pub struct NavTileObstacle {
 }
 
 impl NavTileObstacle {
+    pub(super) fn translate_origin(&mut self, delta: DVec3) {
+        let center = (Vec3::from(self.world_transform.translation).as_dvec3() + delta).as_vec3();
+        self.world_transform.translation = center.into();
+        if let Some(extent) = self.shape.world_extent(self.world_transform) {
+            let extent = extent + Vec3::splat(self.padding);
+            self.min = center - extent;
+            self.max = center + extent;
+        }
+    }
+
     /// Captures an enabled, finite obstacle with a nondegenerate world transform.
     #[must_use]
     pub fn new(entity: Entity, obstacle: NavObstacle3d, world_transform: Affine3A) -> Option<Self> {
@@ -123,6 +133,18 @@ pub(super) struct ObstacleTracking {
 }
 
 impl ObstacleTracking {
+    pub(super) fn translate_origin(&mut self, delta: DVec3) {
+        for (obstacle, _) in self.active.values_mut() {
+            obstacle.translate_origin(delta);
+        }
+        self.index = RTree::bulk_load(
+            self.active
+                .values()
+                .map(|&(obstacle, _)| indexed(obstacle))
+                .collect(),
+        );
+    }
+
     fn update(
         &mut self,
         config: NavTileConfig,

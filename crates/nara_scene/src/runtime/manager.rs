@@ -266,6 +266,7 @@ type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> +
 
 #[derive(Default)]
 struct PendingScene {
+    authored_world_space: bool,
     scene: Option<Handle<SceneAsset>>,
     prepared: Option<(SceneAsset, SceneDependencies)>,
     root_pin: Option<AssetLease>,
@@ -676,13 +677,24 @@ fn instantiate_pending(
     kind: ActivationKind,
 ) -> Result<SceneInstanceId, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = spawn::prepare_scene(
+    let mut prepared = spawn::prepare_scene(
         world,
         scene_id,
         &scene,
         request.options,
         request.preload_source.as_ref(),
     )?;
+    if request.authored_world_space
+        && let Some(origin) = world.get_resource::<crate::WorldOriginOffset3d>()
+        && origin.accumulated_offset != [0.0; 3]
+    {
+        prepared.map_root_components::<crate::spatial::Transform3d>(|transform| {
+            let mut transform = transform.unwrap_or_default();
+            transform.translation =
+                origin.world_f64_to_local(transform.translation.to_array().map(f64::from));
+            transform
+        });
+    }
     let (_, dependencies) = request
         .prepared
         .as_mut()

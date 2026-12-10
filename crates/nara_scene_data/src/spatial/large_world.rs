@@ -1,0 +1,244 @@
+use bevy_ecs::{component::Component, resource::Resource};
+use nara_core::{Aabb3d, AssetId, Vec3};
+
+use super::Transform3d;
+
+/// Tracks this entity's propagated translation when choosing the local world origin.
+/// If several anchors exist, the one with the lowest entity ID takes precedence.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[require(Transform3d)]
+#[cfg_attr(
+    feature = "schema",
+    derive(nara_reflect::Schema),
+    schema(
+        id = "nara.FloatingOrigin3d",
+        version = 1,
+        group = "Large World",
+        default,
+        authoring_initial
+    )
+)]
+pub struct FloatingOrigin3d;
+
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct FloatingOriginSettings3d {
+    pub rebase_threshold: f32,
+    /// Zero disables quantization. Positive values snap the shift to the nearest grid point.
+    pub grid_snap: f32,
+    pub enabled: bool,
+    pub axis_mask: [bool; 3],
+}
+
+impl Default for FloatingOriginSettings3d {
+    fn default() -> Self {
+        Self {
+            rebase_threshold: 1024.0,
+            grid_snap: 0.0,
+            enabled: true,
+            axis_mask: [true; 3],
+        }
+    }
+}
+
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorldOriginOffset3d {
+    pub accumulated_offset: [f64; 3],
+    pub generation: u64,
+    pub last_delta: Vec3,
+}
+
+impl WorldOriginOffset3d {
+    #[must_use]
+    pub fn local_to_world_f64(self, local: Vec3) -> [f64; 3] {
+        let local = local.to_array();
+        std::array::from_fn(|i| f64::from(local[i]) + self.accumulated_offset[i])
+    }
+
+    #[must_use]
+    pub fn world_f64_to_local(self, world: [f64; 3]) -> Vec3 {
+        Vec3::from_array(std::array::from_fn(|i| {
+            (world[i] - self.accumulated_offset[i]) as f32
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldPartitionCell {
+    pub coord: [i32; 3],
+    pub scene: AssetId,
+    /// Absolute bounds. Omit to use the cube at `coord * cell_size`.
+    pub bounds: Option<Aabb3d>,
+    pub priority: i32,
+}
+
+/// Controls additive streaming of scenes authored in absolute world coordinates.
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct WorldPartitionGrid {
+    pub cell_size: f32,
+    pub load_radius: f32,
+    pub unload_radius: f32,
+    pub max_concurrent_preloads: usize,
+    pub max_activations_per_frame: usize,
+    pub cells: Vec<WorldPartitionCell>,
+}
+
+impl Default for WorldPartitionGrid {
+    fn default() -> Self {
+        Self {
+            cell_size: 256.0,
+            load_radius: 256.0,
+            unload_radius: 384.0,
+            max_concurrent_preloads: 4,
+            max_activations_per_frame: 1,
+            cells: Vec::new(),
+        }
+    }
+}
+
+impl WorldPartitionGrid {
+    #[must_use]
+    pub fn has_valid_distances(&self) -> bool {
+        self.cell_size.is_finite()
+            && self.cell_size > 0.0
+            && self.load_radius.is_finite()
+            && self.load_radius >= 0.0
+            && self.unload_radius.is_finite()
+            && self.unload_radius > self.load_radius
+    }
+}
+
+/// A loader of nearby cells and trigger for streaming volumes.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[require(Transform3d)]
+#[cfg_attr(
+    feature = "schema",
+    derive(nara_reflect::Schema),
+    schema(
+        id = "nara.StreamingSource3d",
+        version = 1,
+        group = "Large World",
+        default,
+        authoring_initial
+    )
+)]
+pub struct StreamingSource3d {
+    /// Replaces the grid's load radius and retains its load-to-unload margin.
+    pub radius_override: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+pub enum StreamingVolumeShape3d {
+    #[cfg_attr(feature = "schema", schema(discriminant = 0))]
+    Sphere { radius: f32 },
+    #[cfg_attr(feature = "schema", schema(discriminant = 1))]
+    Box { bounds: Aabb3d },
+}
+
+/// Pins scenes while a streaming source occupies the shape in this entity's local frame.
+#[derive(Component, Clone, Debug, PartialEq)]
+#[require(Transform3d)]
+#[cfg_attr(
+    feature = "schema",
+    derive(nara_reflect::Schema),
+    schema(
+        id = "nara.StreamingVolume3d",
+        version = 1,
+        group = "Large World",
+        default,
+        authoring_initial
+    )
+)]
+pub struct StreamingVolume3d {
+    pub shape: StreamingVolumeShape3d,
+    /// Additional local distance a source must travel before releasing this volume.
+    #[cfg_attr(feature = "schema", schema(range(min_inclusive = 0.0)))]
+    pub exit_margin: f32,
+    #[cfg_attr(feature = "schema", schema(asset_demand = deferred))]
+    pub scenes: Vec<AssetId>,
+}
+
+impl Default for StreamingVolume3d {
+    fn default() -> Self {
+        Self {
+            shape: StreamingVolumeShape3d::Sphere { radius: 64.0 },
+            exit_margin: 8.0,
+            scenes: Vec::new(),
+        }
+    }
+}
+
+/// Authored grid configuration. A live instance supplies the partition configuration for a world.
+#[derive(Component, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::Schema), schema(
+    id = "nara.WorldPartitionGrid", version = 1, group = "Large World", default, authoring_initial,
+    validate = Self::validate_schema
+))]
+pub struct WorldPartitionGridSource {
+    pub cell_size: f32,
+    pub load_radius: f32,
+    pub unload_radius: f32,
+    pub max_concurrent_preloads: u32,
+    pub max_activations_per_frame: u32,
+    pub cells: Vec<WorldPartitionCellSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+pub struct WorldPartitionCellSource {
+    pub coord: nara_core::IVec3,
+    #[cfg_attr(feature = "schema", schema(asset_demand = deferred))]
+    pub scene: AssetId,
+    pub bounds: Option<Aabb3d>,
+    pub priority: i32,
+}
+
+impl Default for WorldPartitionGridSource {
+    fn default() -> Self {
+        let grid = WorldPartitionGrid::default();
+        Self {
+            cell_size: grid.cell_size,
+            load_radius: grid.load_radius,
+            unload_radius: grid.unload_radius,
+            max_concurrent_preloads: grid.max_concurrent_preloads as u32,
+            max_activations_per_frame: grid.max_activations_per_frame as u32,
+            cells: Vec::new(),
+        }
+    }
+}
+
+impl From<&WorldPartitionGridSource> for WorldPartitionGrid {
+    fn from(source: &WorldPartitionGridSource) -> Self {
+        Self {
+            cell_size: source.cell_size,
+            load_radius: source.load_radius,
+            unload_radius: source.unload_radius,
+            max_concurrent_preloads: source.max_concurrent_preloads as usize,
+            max_activations_per_frame: source.max_activations_per_frame as usize,
+            cells: source
+                .cells
+                .iter()
+                .map(|cell| WorldPartitionCell {
+                    coord: cell.coord.to_array(),
+                    scene: cell.scene,
+                    bounds: cell.bounds,
+                    priority: cell.priority,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(feature = "schema")]
+impl WorldPartitionGridSource {
+    fn validate_schema(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if WorldPartitionGrid::from(self).has_valid_distances() {
+            Ok(())
+        } else {
+            Err(nara_reflect::ComponentCodecError::invalid_field(
+                "unload_radius",
+                "finite radii with 0 <= load_radius < unload_radius and a positive cell_size",
+            ))
+        }
+    }
+}

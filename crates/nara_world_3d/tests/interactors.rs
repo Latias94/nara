@@ -403,3 +403,49 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
         &[8.0, 0.0, 0.0]
     );
 }
+
+#[test]
+fn interactor_velocity_preserves_real_movement_on_a_rebase_frame() {
+    use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    let moving = world
+        .spawn((
+            WorldInteractor3d::default(),
+            Transform3d::from_xyz(50_001.0, 1.0, 0.0),
+        ))
+        .id();
+    let still = world
+        .spawn((
+            WorldInteractor3d::default(),
+            Transform3d::from_xyz(50_002.0, 0.0, 0.0),
+        ))
+        .id();
+    let dt = Duration::from_millis(125);
+    app.update_with_delta(dt).unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform3d>(moving).unwrap().translation.x += 0.5;
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+    app.update_with_delta(dt).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world.resource::<WorldOriginOffset3d>().accumulated_offset,
+        [50_000.0, 0.0, 0.0]
+    );
+    let state = world.resource::<WorldInteractorState3d>();
+    let row = |entity| {
+        state
+            .samples()
+            .find_map(|(sample, row)| (sample == entity).then_some(row))
+            .unwrap()
+    };
+    assert_eq!(&row(still).position_radius[..3], &[2.0, 0.0, 0.0]);
+    assert_eq!(&row(still).velocity_strength[..3], &[0.0; 3]);
+    assert_eq!(&row(moving).position_radius[..3], &[1.5, 1.0, 0.0]);
+    assert_eq!(&row(moving).velocity_strength[..3], &[4.0, 0.0, 0.0]);
+}

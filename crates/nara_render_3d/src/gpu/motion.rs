@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, RenderViewId,
@@ -140,7 +140,7 @@ impl MotionUniform {
             ),
             |previous| previous.wind,
         );
-        let phase = (Vec2::new(temporal.prev_origin.x, temporal.prev_origin.z).as_dvec2()
+        let phase = (temporal.world_xz_f64(temporal.prev_origin)
             - wind.direction.as_dvec2() * (f64::from(wind.speed) * f64::from(time)))
             / f64::from(wind.noise_scale);
         Self {
@@ -286,6 +286,8 @@ impl MotionFrame {
                 next.joints.extend_from_slice(joints);
                 let material = pipelines.motion_material(draw.entity);
                 if !inputs.temporal.history_reset {
+                    // Snapshots store both individual and MultiMesh poses relative to the
+                    // previous camera. Rebasing that camera leaves these poses invariant.
                     let mut old = DrawData::zeroed();
                     old.skin_offset = CAMERA_ONLY;
                     if let Some(pose) = previous.and_then(|sample| sample.poses.get(&key)) {

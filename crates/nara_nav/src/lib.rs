@@ -9,6 +9,7 @@
 mod asset;
 #[cfg(feature = "nav-bake")]
 pub mod bake;
+mod origin;
 mod query;
 mod query2d;
 mod steering;
@@ -83,14 +84,20 @@ impl Plugin for Nav3dPlugin {
 }
 
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
-    app.configure_sets(
-        CoreStage::FixedUpdate,
-        NavUpdateSet.in_set(FixedUpdateSet::Simulate),
-    )?
-    .add_systems(
-        CoreStage::FixedUpdate,
-        steering::update.in_set(NavUpdateSet),
-    )?;
+    use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet};
+    app.init_resource::<steering::SteeringScratch>()?
+        .add_systems(
+            WorldOriginRebase,
+            origin::rebase_navigation.in_set(WorldOriginRebaseSet),
+        )?
+        .configure_sets(
+            CoreStage::FixedUpdate,
+            NavUpdateSet.in_set(FixedUpdateSet::Simulate),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            steering::update.in_set(NavUpdateSet),
+        )?;
     Ok(())
 }
 

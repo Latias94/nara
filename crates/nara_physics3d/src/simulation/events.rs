@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::mpsc};
+use std::sync::mpsc;
 
 use bevy_ecs::{
     prelude::{Entity, Message, Messages, Res, ResMut},
@@ -205,7 +205,6 @@ pub(crate) struct RapierEvents {
     collector: Collector,
     collision_recv: mpsc::Receiver<Collision>,
     contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
-    active: HashMap<(Entity, Entity, bool), ContactPair3d>,
     contacts: Vec<ContactEvent3d>,
     forces: Vec<ContactForceEvent3d>,
 }
@@ -221,7 +220,6 @@ impl Default for RapierEvents {
             },
             collision_recv,
             contact_force_recv,
-            active: HashMap::new(),
             contacts: Vec::new(),
             forces: Vec::new(),
         }
@@ -242,7 +240,11 @@ impl RapierEvents {
         &self.collector
     }
 
-    pub(super) fn publish(&mut self, physics: &PhysicsWorld3d, messages: &mut ContactMessages<'_>) {
+    pub(super) fn publish(
+        &mut self,
+        physics: &mut PhysicsWorld3d,
+        messages: &mut ContactMessages<'_>,
+    ) {
         for (event, geometry) in self.collision_recv.try_iter() {
             let is_sensor = event.sensor();
             let Some(mut pair) =
@@ -254,9 +256,9 @@ impl RapierEvents {
             let key = (a, b, is_sensor);
             let started = event.started();
             if started {
-                self.active.insert(key, pair);
+                physics.active_contacts.insert(key, pair);
             } else {
-                pair = self.active.remove(&key).unwrap_or(pair);
+                pair = physics.active_contacts.remove(&key).unwrap_or(pair);
             }
             self.contacts.push(ContactEvent3d {
                 a,
@@ -394,7 +396,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            events.publish(&physics, &mut messages);
+            events.publish(&mut physics, &mut messages);
         }
 
         assert_eq!(

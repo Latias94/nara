@@ -1,7 +1,7 @@
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use bytemuck::Zeroable;
-use nara_core::{Affine3A, BoundingSphere, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
+use nara_core::{Affine3A, BoundingSphere, Mat4, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewportRect,
@@ -302,7 +302,11 @@ impl DeviceData {
                 &limits,
                 (&lights, &lighting, wind),
                 request,
-                (camera, direction),
+                (
+                    camera,
+                    direction,
+                    scene.world_origin.local_to_world_f64(request.origin),
+                ),
             )?;
             faces.push(CaptureFace {
                 index,
@@ -458,7 +462,7 @@ fn capture_face(
     limits: &wgpu::Limits,
     (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WorldWind3dView<'_>),
     request: CaptureRequest,
-    (camera, direction): (Camera, Vec3),
+    (camera, direction, [x, _, z]): (Camera, Vec3, [f64; 3]),
 ) -> Result<ViewBindings, WgpuRenderError> {
     let (extent, viewport) = face_viewport(request)?;
     let side = request.settings.resolution;
@@ -492,12 +496,11 @@ fn capture_face(
         time,
         params.turbulence,
     ];
-    let phase = (Vec2::new(request.origin.x, request.origin.z).as_dvec2()
-        - params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time)))
-        / f64::from(params.noise_scale);
+    let advection = params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time));
+    let scale = f64::from(params.noise_scale);
     data.wind_uv_origin = [
-        phase.x.rem_euclid(1.0) as f32,
-        phase.y.rem_euclid(1.0) as f32,
+        ((x - advection.x) / scale).rem_euclid(1.0) as f32,
+        ((z - advection.y) / scale).rem_euclid(1.0) as f32,
         0.0,
         0.0,
     ];

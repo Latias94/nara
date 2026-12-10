@@ -35,6 +35,13 @@ pub struct NavTileBounds {
 }
 
 impl NavTileBounds {
+    pub(super) fn translated(self, delta: DVec2) -> Self {
+        Self {
+            min: (self.min.as_dvec2() + delta).as_vec2(),
+            max: (self.max.as_dvec2() + delta).as_vec2(),
+        }
+    }
+
     #[must_use]
     pub fn expanded(self, margin: f32) -> Self {
         Self {

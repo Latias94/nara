@@ -434,6 +434,7 @@ impl FogParameters {
         let prev_axis = (previous_clip.row(3) - previous_clip.row(2))
             .truncate()
             .normalize_or_zero();
+        // Temporal cameras already share the current local basis after a world rebase.
         let origin_delta = origin.as_dvec3() - view.temporal.prev_origin.as_dvec3();
         let relative_to_prev_clip =
             rebase_previous_raster_clip(previous_clip, origin, view.temporal.prev_origin);
@@ -468,7 +469,8 @@ impl FogParameters {
             density: [
                 settings.base_density,
                 settings.height_falloff,
-                settings.base_height - origin.y,
+                (f64::from(settings.base_height) - view.temporal.world_position_f64(origin).y)
+                    as f32,
                 settings.extinction_scale,
             ],
             albedo_phase: settings.albedo.extend(settings.anisotropy).to_array(),

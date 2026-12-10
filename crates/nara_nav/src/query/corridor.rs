@@ -24,6 +24,13 @@ fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
 }
 
 impl OffMeshLinks {
+    pub(super) fn translate_origin(&mut self, delta: DVec3) {
+        for link in self.entries.values_mut() {
+            link.translate_origin(delta);
+        }
+        self.budget.translate_origin(delta);
+    }
+
     pub(super) fn add_link(&mut self, link: ResolvedLink) -> Result<OffMeshLinkId, NavQueryError> {
         let id = OffMeshLinkId::allocate()?;
         self.budget.insert(link.key(), link.incident_faces())?;

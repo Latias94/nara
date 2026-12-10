@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use glam::{DVec2, DVec3};
 use nara_core::{Mat4, Vec3};
 
 use nara_asset::RuntimeAssetSource;
@@ -68,6 +69,8 @@ pub struct ViewTemporalContext {
     pub prev_relative_world_to_clip: Mat4,
     pub prev_origin: Vec3,
     pub prev_forward: Vec3,
+    /// Absolute world coordinate of the current local frame origin.
+    pub world_origin_offset: [f64; 3],
     pub time_seconds: f32,
     pub delta_seconds: f32,
     /// Advances with consecutive view samples, including camera cuts.
@@ -77,6 +80,34 @@ pub struct ViewTemporalContext {
     pub target: RenderTarget,
     /// Renderer-local sequence that advances only when a submission commits.
     pub submission_sequence: u64,
+}
+
+impl ViewTemporalContext {
+    /// Expresses the prior camera in the shifted local basis while preserving its relative
+    /// projection and history validity.
+    pub fn apply_origin_rebase(&mut self, delta: Vec3) {
+        let delta = delta.as_dvec3();
+        self.prev_origin = (self.prev_origin.as_dvec3() - delta).as_vec3();
+        self.prev_world_to_clip = absolute_clip(self.prev_relative_world_to_clip, self.prev_origin);
+        self.world_origin_offset = (DVec3::from_array(self.world_origin_offset) + delta).to_array();
+    }
+
+    #[must_use]
+    pub fn world_position_f64(&self, local: Vec3) -> DVec3 {
+        DVec3::from_array(self.world_origin_offset) + local.as_dvec3()
+    }
+
+    #[must_use]
+    pub fn world_xz_f64(&self, local: Vec3) -> DVec2 {
+        let position = self.world_position_f64(local);
+        DVec2::new(position.x, position.z)
+    }
+}
+
+fn absolute_clip(relative: Mat4, origin: Vec3) -> Mat4 {
+    let mut clip = relative;
+    clip.w_axis = (relative.as_dmat4() * (-origin.as_dvec3()).extend(1.0)).as_vec4();
+    clip
 }
 
 /// Current camera geometry used to detect discontinuities in accumulated history.
@@ -98,6 +129,7 @@ pub(super) struct TemporalSample {
     pub(super) target: RenderTarget,
     pub(super) submission_sequence: u64,
     pub(super) camera: ViewTemporalCamera,
+    pub(super) world_origin_offset: [f64; 3],
     pub(super) cut: Option<u64>,
     pub(super) time_seconds: f32,
     pub(super) delta_seconds: f32,
@@ -127,6 +159,17 @@ fn projection_changed(prev: &ViewTemporalCamera, current: &ViewTemporalCamera) -
 
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
+        let previous = previous.copied().map(|mut prev| {
+            if prev.world_origin_offset != self.world_origin_offset {
+                let delta = DVec3::from_array(self.world_origin_offset)
+                    - DVec3::from_array(prev.world_origin_offset);
+                prev.camera.position = (prev.camera.position.as_dvec3() - delta).as_vec3();
+                prev.camera.world_to_clip =
+                    absolute_clip(prev.camera.relative_world_to_clip, prev.camera.position);
+            }
+            prev
+        });
+        let previous = previous.as_ref();
         let history_reset = previous.is_none_or(|prev| {
             prev.camera.extent != self.camera.extent
                 || prev.camera.viewport != self.camera.viewport
@@ -149,6 +192,7 @@ impl TemporalSample {
             prev_relative_world_to_clip: previous_camera.relative_world_to_clip,
             prev_origin: previous_camera.position,
             prev_forward: previous_camera.forward,
+            world_origin_offset: self.world_origin_offset,
             time_seconds,
             delta_seconds,
             frame_index,
@@ -174,6 +218,7 @@ pub struct GpuFrameResources {
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     temporal: HashMap<RenderViewId, TemporalState>,
     pending_temporal: HashMap<RenderViewId, TemporalState>,
+    pub(in crate::gpu) world_origin_offset: [f64; 3],
     in_flight_history: VecDeque<(u64, GpuSubmission)>,
     pub(super) view_exposure: HashMap<RenderViewId, wgpu::TextureView>,
 }
@@ -194,6 +239,7 @@ impl GpuFrameResources {
             pending_persistent: HashMap::new(),
             temporal: HashMap::new(),
             pending_temporal: HashMap::new(),
+            world_origin_offset: [0.0; 3],
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
         }

@@ -59,10 +59,34 @@ impl Plugin for Spatial3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_spatial_3d(app.world_mut()?);
         crate::lifecycle::install_despawn_systems(app)?;
+        #[cfg(feature = "schema")]
+        register_large_world_schemas(app)?;
         install_pass(app, |phase| {
             propagate_spatial_3d.after(Spatial2dPass(phase))
         })
     }
+
+    #[cfg(feature = "schema")]
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        register_large_world_schemas(app)
+    }
+}
+
+#[cfg(feature = "schema")]
+fn register_large_world_schemas(app: &mut App) -> Result<(), PluginError> {
+    use nara_reflect::{RegisterSchema, component_registry};
+
+    if component_registry(app.world()).is_some() {
+        app.ensure_schema::<super::FloatingOrigin3d>()
+            .and_then(|app| app.ensure_schema::<super::StreamingSource3d>())
+            .and_then(|app| app.ensure_schema::<super::StreamingVolume3d>())
+            .and_then(|app| app.ensure_schema::<super::WorldPartitionGridSource>())
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: SPATIAL_3D_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
+    }
+    Ok(())
 }
 
 fn install_pass(

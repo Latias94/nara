@@ -602,4 +602,5 @@ impl Writer {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/animation/graph/cooked/tests.rs"]
 mod tests;

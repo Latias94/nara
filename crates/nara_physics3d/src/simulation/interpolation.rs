@@ -18,6 +18,17 @@ pub(super) struct PreviousPhysicsPose3d {
 }
 
 impl PreviousPhysicsPose3d {
+    pub(super) fn translate(&mut self, delta: Vec3) {
+        self.previous.translation += delta;
+        self.current.translation += delta;
+        if let Some(visual) = &mut self.visual {
+            visual.translation += delta;
+        }
+        if let Some(target) = &mut self.character_target {
+            target.translation += delta;
+        }
+    }
+
     pub(super) fn new(pose: PhysicsPose3d) -> Self {
         Self {
             previous: pose,
