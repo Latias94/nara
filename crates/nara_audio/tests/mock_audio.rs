@@ -4,10 +4,11 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     entity_disabling::Disabled,
     prelude::{Entity, Mut, On, Query, ResMut, Resource, Schedule, World},
+    schedule::IntoScheduleConfigs,
 };
 use nara_app::{
-    App, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance, RuntimeState,
-    RuntimeTimeSettings, VirtualTime,
+    App, CoreStage, FixedUpdateSet, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance,
+    RuntimeState, RuntimeTimeSettings, VirtualTime,
 };
 use nara_asset::{
     AssetAppExt, AssetEvents, AssetPlugin, AssetReferenceDemand, AssetStates, Assets, Handle,
@@ -17,13 +18,18 @@ use nara_asset::{
 use nara_audio::{
     AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioClip, AudioClipBank,
     AudioClipError, AudioClipSource, AudioClockMode, AudioCone3d, AudioError, AudioFinished,
-    AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOutput, AudioPlayback,
-    AudioPlayer, AudioPlugin, AudioPosition2d, BusDucking, OneShotOptions, PlaybackState,
-    SpatialAudio, SpatialAudio3d, cook_audio, setup_audio, update_audio_players,
+    AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioOutput,
+    AudioPlayback, AudioPlayer, AudioPlugin, AudioPosition2d, AudioReverbZone3d, AudioSendId,
+    AudioSpatialSet, BusDucking, OneShotOptions, PlaybackState, ReverbSendConfig, SpatialAudio,
+    SpatialAudio3d, builtin_audio_schemas, cook_audio, select_audio_listener_3d, setup_audio,
+    update_audio_players,
 };
 use nara_core::{AssetId, Quat, Vec2, Vec3, vfs::MemoryAssetSource};
 use nara_reflect::{ComponentValue, ComponentValueShape, Schema};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Spatial3dPlugin, Transform2d, Transform3d};
+use nara_scene::spatial::{
+    ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin,
+    SpatialSet, Transform2d, Transform3d,
+};
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const STEP: Duration = Duration::from_millis(20);
@@ -970,14 +976,7 @@ fn emitter_cone_uses_propagated_forward_and_smoothly_transitions_to_outer_gain()
 fn occlusion_attenuates_gain_and_filters_only_the_obstructed_voice() {
     let (mut world, mut schedule) = runtime();
     let dc = add_tone(&mut world, 1_000);
-    let high_frequency = allocate_anonymous_handle().unwrap();
-    let mut wav = tone_wav(1_000);
-    for frame in wav[44..].chunks_exact_mut(4) {
-        frame[2..].copy_from_slice(&(-16_384_i16).to_le_bytes());
-    }
-    world
-        .resource_mut::<Assets<AudioClip>>()
-        .insert(high_frequency, AudioClip::from_bytes(wav).unwrap());
+    let high_frequency = add_clip(&mut world, alternating_tone_wav(1_000));
     let blocked = world.spawn(AudioPlayer::new(dc)).id();
     let noisy = world
         .spawn(AudioPlayer {
@@ -1006,6 +1005,334 @@ fn occlusion_attenuates_gain_and_filters_only_the_obstructed_voice() {
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 40);
     assert_level(meter(&world, &AudioBusId::BGM).peak_left, 0.5);
+}
+
+#[test]
+fn spatial_occlusion_filters_only_one_voice_on_a_shared_bus_and_recovers_clear_audio() {
+    let (mut world, mut schedule) = runtime();
+    // One period of a 6 kHz sine wave at the mock clock's 48 kHz sample rate.
+    let period = [0, 11_585, 16_384, 11_585, 0, -11_585, -16_384, -11_585];
+    let clip = add_clip(&mut world, periodic_tone_wav(1_000, &period));
+    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    let emitter = spawn_spatial_voice(&mut world, clip, -Vec3::X);
+    spawn_spatial_voice(&mut world, clip, Vec3::X);
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    let clear = meter(&world, &AudioBusId::SFX);
+    assert!(clear.peak_left > 0.25 && clear.peak_right > 0.25);
+    assert_eq!(occlusion_targets(&world, emitter), (Some(1.0), None));
+
+    let settings = AudioOcclusion3d {
+        occluded_cutoff_hz: 1_000.0,
+        max_gain_attenuation_db: 0.0,
+        ..Default::default()
+    };
+    for (factor, cutoff, expected_ratio) in [
+        (0.0, 20_000.0, 1.0..=1.0),
+        (0.25, 15_250.0, 0.80..=0.98),
+        (1.0, 1_000.0, 0.0..=0.04),
+    ] {
+        world.entity_mut(emitter).insert(AudioOcclusion3d {
+            occlusion_factor: factor,
+            ..settings
+        });
+        schedule.run(&mut world);
+        advance(&mut world, &mut schedule, 40);
+        assert_eq!(
+            occlusion_targets(&world, emitter),
+            (Some(1.0), Some(cutoff))
+        );
+        let output = meter(&world, &AudioBusId::SFX);
+        assert_level(output.peak_right, clear.peak_right);
+        let ratio = output.peak_left / clear.peak_left;
+        assert!(
+            expected_ratio.contains(&ratio),
+            "filtered peak ratio {ratio}"
+        );
+    }
+
+    world
+        .get_mut::<AudioOcclusion3d>(emitter)
+        .unwrap()
+        .occlusion_factor = 0.0;
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_eq!(meter(&world, &AudioBusId::SFX), clear);
+
+    world
+        .get_mut::<AudioOcclusion3d>(emitter)
+        .unwrap()
+        .clear_cutoff_hz = 8_000.0;
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_eq!(
+        occlusion_targets(&world, emitter),
+        (Some(1.0), Some(8_000.0))
+    );
+    let ratio = meter(&world, &AudioBusId::SFX).peak_left / clear.peak_left;
+    assert!(
+        (0.55..0.75).contains(&ratio),
+        "clear cutoff peak ratio {ratio}"
+    );
+
+    world.entity_mut(emitter).remove::<AudioOcclusion3d>();
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 40);
+    assert_eq!(occlusion_targets(&world, emitter), (Some(1.0), None));
+    assert_eq!(meter(&world, &AudioBusId::SFX), clear);
+}
+
+#[test]
+fn spatial_occlusion_applies_decibels_independently_of_filtering() {
+    let (mut world, mut schedule) = runtime();
+    let clip = add_clip(&mut world, alternating_tone_wav(1_000));
+    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
+    let settings = AudioOcclusion3d {
+        occluded_cutoff_hz: 20_000.0,
+        clear_cutoff_hz: 20_000.0,
+        max_gain_attenuation_db: 24.0,
+        ..Default::default()
+    };
+    // Test positive gain loss in dB, clamping, and a non-finite runtime sample.
+    for (factor, gain) in [(0.5, 0.251_188_64), (1.5, 0.063_095_73), (f32::NAN, 1.0)] {
+        world.entity_mut(emitter).insert(AudioOcclusion3d {
+            occlusion_factor: factor,
+            ..settings
+        });
+        schedule.run(&mut world);
+        advance(&mut world, &mut schedule, 40);
+        let (effective_gain, cutoff) = occlusion_targets(&world, emitter);
+        assert_level(effective_gain.unwrap(), gain);
+        assert_eq!(cutoff, Some(20_000.0));
+        assert_level(meter(&world, &AudioBusId::SFX).peak_left, 0.5 * gain);
+    }
+}
+
+#[test]
+fn spatial_occlusion_filters_and_attenuates_the_voice_reverb_send() {
+    let tail_peak = |settings| {
+        let (mut world, mut schedule) = runtime();
+        world
+            .resource_mut::<AudioMixer>()
+            .add_reverb_send(
+                AudioSendId::new("room"),
+                ReverbSendConfig {
+                    feedback: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+        world.spawn((
+            AudioReverbZone3d {
+                send_track: "room".into(),
+                wet_level: 1.0,
+                ..Default::default()
+            },
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let mut wav = alternating_tone_wav(15);
+        wav[48..].fill(0);
+        let clip = add_clip(&mut world, wav);
+        let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
+        world.entity_mut(emitter).insert(settings);
+        schedule.run(&mut world);
+        advance(&mut world, &mut schedule, 16);
+        (0..80)
+            .map(|_| {
+                advance(&mut world, &mut schedule, 1);
+                assert_silent(meter(&world, &AudioBusId::SFX));
+                meter(&world, &AudioBusId::MASTER).peak_left
+            })
+            .fold(0.0_f32, f32::max)
+    };
+    let settings = AudioOcclusion3d {
+        occluded_cutoff_hz: 120.0,
+        max_gain_attenuation_db: 0.0,
+        ..Default::default()
+    };
+    let clear = tail_peak(settings);
+    let filtered = tail_peak(AudioOcclusion3d {
+        occlusion_factor: 1.0,
+        ..settings
+    });
+    let attenuated = tail_peak(AudioOcclusion3d {
+        occlusion_factor: 1.0,
+        occluded_cutoff_hz: settings.clear_cutoff_hz,
+        max_gain_attenuation_db: 12.0,
+        ..settings
+    });
+    assert!(clear > 0.001, "clear reverb peak {clear}");
+    assert!(filtered < clear * 0.1, "filtered reverb peak {filtered}");
+    assert_level(attenuated / clear, 0.251_188_64);
+}
+
+#[test]
+fn spatial_occlusion_schema_registers_and_persists_only_authored_controls() {
+    let mut app = App::new();
+    app.add_plugins((nara_reflect::ComponentRegistryPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let registry = nara_reflect::component_registry(app.world()).unwrap();
+    let schema = AudioOcclusion3d::type_schema().unwrap();
+    assert!(registry.components().contains(&schema));
+    assert!(builtin_audio_schemas().unwrap().contains(&schema));
+    assert_eq!(schema.id().as_str(), "nara.AudioOcclusion3d");
+
+    let authored = AudioOcclusion3d {
+        occluded_cutoff_hz: 900.0,
+        clear_cutoff_hz: 16_000.0,
+        max_gain_attenuation_db: 9.0,
+        smoothing_speed: 8.0,
+        ..Default::default()
+    };
+    let sample = AudioOcclusion3d {
+        occlusion_factor: 0.5,
+        ..authored
+    };
+    let encoded = sample.encode_component().unwrap();
+    assert_eq!(encoded, authored.encode_component().unwrap());
+    assert_eq!(
+        AudioOcclusion3d::decode_component((&encoded).into()).unwrap(),
+        authored
+    );
+    let cooked = sample.encode_postcard().unwrap();
+    assert_eq!(
+        AudioOcclusion3d::decode_postcard(&cooked).unwrap(),
+        authored
+    );
+    assert!(
+        AudioOcclusion3d {
+            occluded_cutoff_hz: 17_000.0,
+            ..authored
+        }
+        .encode_component()
+        .is_err()
+    );
+}
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn spatial_occlusion_spawns_from_a_cooked_scene_with_the_audio_plugin() {
+    use nara_scene::{
+        SceneAsset, SceneManager, ScenePlugin, authoring::SceneDocument,
+        cook::cook_flattened_scene, instantiate_scene_asset_sync,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_reflect::ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        AudioPlugin::mock(),
+    ))
+    .unwrap();
+    let registry = nara_reflect::component_registry(app.world()).unwrap();
+    let scene_id = "0193a100-1111-7000-8000-000000000010";
+    let document = SceneDocument::parse_with(
+        r#"Scene(
+            version: 1,
+            id: "0193a100-1111-7000-8000-000000000010",
+            entities: [(
+                id: "0193a100-1111-7000-8000-000000000011",
+                name: "Emitter",
+                components: { "nara.AudioOcclusion3d": (occluded_cutoff_hz: 800.0) },
+            )],
+        )"#,
+        registry.components(),
+    )
+    .unwrap();
+    let cooked = cook_flattened_scene(&document, registry).unwrap();
+    let asset = SceneAsset::from_cooked(cooked.bytes).unwrap();
+    let world = app.world_mut().unwrap();
+    let outcome =
+        instantiate_scene_asset_sync(world, scene_id.parse().unwrap(), &asset, Default::default())
+            .unwrap();
+    let entities = world
+        .resource::<SceneManager>()
+        .entities(outcome.instance)
+        .unwrap();
+    assert_eq!(
+        world.get::<AudioOcclusion3d>(entities[&document.entities[0].id]),
+        Some(&AudioOcclusion3d {
+            occluded_cutoff_hz: 800.0,
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn spatial_occlusion_producers_see_propagated_poses_before_fixed_player_updates() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+        .unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|mut emitters: Query<(&GlobalTransform3d, &mut AudioOcclusion3d)>| {
+            for (pose, mut occlusion) in &mut emitters {
+                occlusion.occlusion_factor = pose.translation().z;
+            }
+        })
+        .after(SpatialSet::AfterFixed)
+        .before(AudioSpatialSet)
+        .in_set(FixedUpdateSet::Finalize),
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 1_000);
+    let parent = world.spawn(Transform3d::default()).id();
+    world.spawn((AudioListener3d, Transform3d::default()));
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d::default(),
+            Transform3d::default(),
+            ChildOf(parent),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        occlusion_targets(app.world(), emitter),
+        (Some(1.0), Some(20_000.0))
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(parent)
+        .unwrap()
+        .translation
+        .z = 1.0;
+    app.step_fixed(STEP).unwrap();
+    let (gain, cutoff) = occlusion_targets(app.world(), emitter);
+    assert_level(gain.unwrap(), 10.0_f32.powf(-18.0 / 20.0));
+    assert_eq!(cutoff, Some(1_000.0));
+}
+
+#[test]
+fn active_listener_selection_skips_invalid_poses_and_orders_by_entity_bits() {
+    let (mut world, mut schedule) = runtime();
+    let mut entities: [_; 4] = std::array::from_fn(|_| world.spawn_empty().id());
+    entities.sort_unstable_by_key(|entity| entity.to_bits());
+    let poses = [
+        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::splat(f32::NAN))),
+        GlobalTransform3d::from_transform(Transform3d {
+            scale: Vec3::ZERO,
+            ..Default::default()
+        }),
+        GlobalTransform3d::IDENTITY,
+        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Z * 20.0)),
+    ];
+    let listeners = entities.into_iter().zip(&poses).rev();
+    assert_eq!(select_audio_listener_3d(listeners).unwrap().0, entities[2]);
+    for (entity, pose) in entities.into_iter().zip(poses) {
+        world.entity_mut(entity).insert((AudioListener3d, pose));
+    }
+    let clip = add_tone(&mut world, 1_000);
+    let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
+    schedule.run(&mut world);
+    assert_eq!(occlusion_targets(&world, emitter), (Some(1.0), None));
 }
 
 #[test]
@@ -1514,6 +1841,41 @@ fn add_tone(world: &mut World, millis: u32) -> Handle<AudioClip> {
         .resource_mut::<Assets<AudioClip>>()
         .insert(handle, tone(millis));
     handle
+}
+
+fn add_clip(world: &mut World, wav: Vec<u8>) -> Handle<AudioClip> {
+    let handle = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(handle, AudioClip::from_bytes(wav).unwrap());
+    handle
+}
+
+fn alternating_tone_wav(millis: u32) -> Vec<u8> {
+    periodic_tone_wav(millis, &[16_384, -16_384])
+}
+
+fn periodic_tone_wav(millis: u32, period: &[i16]) -> Vec<u8> {
+    let mut wav = tone_wav(millis);
+    for (sample, value) in wav[44..].chunks_exact_mut(2).zip(period.iter().cycle()) {
+        sample.copy_from_slice(&value.to_le_bytes());
+    }
+    wav
+}
+
+fn spawn_spatial_voice(world: &mut World, clip: Handle<AudioClip>, position: Vec3) -> Entity {
+    world
+        .spawn((
+            AudioPlayer::new(clip),
+            SpatialAudio3d::default(),
+            GlobalTransform3d::from_transform(Transform3d::from_translation(position)),
+        ))
+        .id()
+}
+
+fn occlusion_targets(world: &World, emitter: Entity) -> (Option<f32>, Option<f32>) {
+    let playback = world.get::<AudioPlayback>(emitter).unwrap();
+    (playback.effective_gain(), playback.occlusion_cutoff_hz())
 }
 
 fn tone(millis: u32) -> AudioClip {

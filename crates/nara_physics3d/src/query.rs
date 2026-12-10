@@ -84,6 +84,23 @@ pub struct ShapeHit3d {
 }
 
 impl PhysicsWorld3d {
+    /// Tests whether a solid ray meets any admitted collider within `max_distance` scene units.
+    /// Starting inside a collider counts as a hit.
+    pub fn intersects_ray(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<bool, PhysicsError> {
+        let ray = validate_ray(origin, direction, max_distance)?;
+        Ok(self.with_queries(filter, |query| {
+            query
+                .cast_ray(&ray, max_distance.next_up(), true)
+                .is_some_and(|(_, distance)| distance <= max_distance)
+        }))
+    }
+
     /// Casts a solid ray. The direction is normalized so `max_distance` uses scene units.
     ///
     /// A ray starting inside a solid collider hits at distance zero. Ties use entity order.

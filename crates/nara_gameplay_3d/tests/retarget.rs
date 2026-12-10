@@ -1,0 +1,543 @@
+use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
+
+use nara_app::App;
+use nara_asset::{
+    Assets, allocate_anonymous_handle,
+    model::{SkeletonAsset, SkeletonJoint},
+};
+use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
+use nara_ecs::{Entity, World};
+use nara_gameplay_3d::{
+    LookAtIk3d, PosePostProcessPlugin,
+    retarget::{
+        AnimationRetarget3d, AnimationRetargetError, AnimationRetargetMap, AnimationRetargetPlugin,
+        AnimationRetargetSource, BoneRetargetRule, HumanoidBone, RetargetRootMotion, RetargetTwist,
+        SkeletalAnimationClip,
+    },
+};
+use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema, component_registry};
+use nara_render_data::{MeshSkin3d, ModelInstance3d};
+use nara_scene::{
+    animation::{
+        Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
+        PropertyTrack,
+    },
+    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
+};
+
+const STEP: Duration = Duration::from_millis(16);
+
+fn joint(name: &str, parent: Option<u32>, local: Transform3d) -> SkeletonJoint {
+    SkeletonJoint {
+        name: name.into(),
+        parent,
+        local_transform: local.affine(),
+        inverse_bind: Affine3A::IDENTITY,
+    }
+}
+
+fn skeleton(joints: Vec<SkeletonJoint>) -> Arc<SkeletonAsset> {
+    Arc::new(SkeletonAsset::new(joints).unwrap())
+}
+
+fn single_joint(name: &str, local: Transform3d) -> Arc<SkeletonAsset> {
+    skeleton(vec![joint(name, None, local)])
+}
+
+fn assert_vec(actual: Vec3, expected: Vec3) {
+    assert!(
+        actual.abs_diff_eq(expected, 1e-5),
+        "{actual:?} != {expected:?}"
+    );
+}
+
+fn assert_rotation(actual: Quat, expected: Quat) {
+    assert!(actual.is_normalized(), "{actual:?}");
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        assert_vec(actual * axis, expected * axis);
+    }
+}
+
+#[test]
+fn named_rules_rebase_a_delta_through_different_local_and_parent_bind_axes() {
+    let source_parent = Quat::from_rotation_x(0.4);
+    let source_bind = Quat::from_rotation_y(-0.5);
+    let target_parent = Quat::from_rotation_z(0.6);
+    let target_bind = Quat::from_rotation_x(0.7);
+    let source = skeleton(vec![
+        joint(
+            "shoulder.L",
+            Some(1),
+            Transform3d::from_rotation(source_bind),
+        ),
+        joint(
+            "source-spine",
+            None,
+            Transform3d::from_rotation(source_parent),
+        ),
+    ]);
+    let target = skeleton(vec![
+        joint(
+            "target-spine",
+            None,
+            Transform3d::from_rotation(target_parent),
+        ),
+        joint(
+            "left_upper_arm",
+            Some(0),
+            Transform3d::from_rotation(target_bind),
+        ),
+    ]);
+    let map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::named("shoulder.L", "left_upper_arm")],
+        ..Default::default()
+    };
+    let bound = map.bind(&source, &target).unwrap();
+    let untouched = Transform3d::from_rotation(target_parent).with_translation(Vec3::Y);
+    let target_arm = Transform3d::from_rotation(target_bind)
+        .with_translation(2.0 * Vec3::X)
+        .with_scale(Vec3::splat(3.0));
+    let mut pose = [untouched, target_arm];
+    let local_delta = Quat::from_rotation_z(0.9);
+    let source_pose = [
+        Transform3d::from_rotation(source_bind * local_delta).with_translation(5.0 * Vec3::Y),
+        Transform3d::from_rotation(source_parent),
+    ];
+    bound.retarget_pose(&source_pose, &mut pose).unwrap();
+
+    let source_world_delta =
+        source_parent * source_pose[0].rotation * (source_parent * source_bind).conjugate();
+    let target_world_delta =
+        target_parent * pose[1].rotation * (target_parent * target_bind).conjugate();
+    assert_rotation(target_world_delta, source_world_delta);
+    assert_eq!(pose[0], untouched);
+    assert_eq!(pose[1].translation, target_arm.translation);
+    assert_eq!(pose[1].scale, target_arm.scale);
+
+    let first = pose;
+    for _ in 0..32 {
+        bound.retarget_pose(&source_pose, &mut pose).unwrap();
+        assert_eq!(
+            pose[1].rotation.to_array().map(f32::to_bits),
+            first[1].rotation.to_array().map(f32::to_bits)
+        );
+    }
+
+    let source_rest = [Transform3d::from_rotation(source_bind), source_pose[1]];
+    bound.retarget_pose(&source_rest, &mut pose).unwrap();
+    assert_rotation(pose[1].rotation, target_bind);
+}
+
+#[test]
+fn humanoid_hips_scale_parent_space_displacement_by_rest_height() {
+    let source_parent = Transform3d::from_translation(Vec3::Y);
+    let source_hips = Transform3d::from_translation(Vec3::Y);
+    let target_rotation = Quat::from_rotation_z(FRAC_PI_2);
+    let target_parent = source_parent.with_rotation(target_rotation);
+    let target_hips = Transform3d::from_translation(3.0 * Vec3::X);
+    let source = skeleton(vec![
+        joint("rig", None, source_parent),
+        joint("pelvis", Some(0), source_hips),
+    ]);
+    let target = skeleton(vec![
+        joint("Armature", None, target_parent),
+        joint("Hips", Some(0), target_hips),
+    ]);
+    let map = AnimationRetargetMap::from_humanoid(
+        &BTreeMap::from([(HumanoidBone::Hips, "pelvis".into())]),
+        &BTreeMap::from([(HumanoidBone::Hips, "Hips".into())]),
+    );
+    let bound = map.bind(&source, &target).unwrap();
+    let displacement = Vec3::new(0.25, 0.5, -0.75);
+    let mut pose = [target_parent, target_hips];
+    let source_pose = [
+        source_parent,
+        source_hips.with_translation(source_hips.translation + displacement),
+    ];
+    bound.retarget_pose(&source_pose, &mut pose).unwrap();
+
+    assert_vec(
+        target_rotation * (pose[1].translation - target_hips.translation),
+        2.0 * displacement,
+    );
+    assert_eq!(pose[0], target_parent);
+
+    let disabled = AnimationRetargetMap {
+        root_motion: RetargetRootMotion::Disabled,
+        ..map
+    };
+    pose[1] = target_hips;
+    disabled
+        .bind(&source, &target)
+        .unwrap()
+        .retarget_pose(&source_pose, &mut pose)
+        .unwrap();
+    assert_eq!(pose[1].translation, target_hips.translation);
+}
+
+#[test]
+fn named_root_motion_uses_explicit_hip_heights_when_the_pivot_is_on_the_ground() {
+    let source = single_joint("source-root", Transform3d::IDENTITY);
+    let target = single_joint("target-root", Transform3d::IDENTITY);
+    let map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::named("source-root", "target-root")],
+        root_motion: RetargetRootMotion::Joint {
+            target: "target-root".into(),
+            source_hip_height: Some(1.5),
+            target_hip_height: Some(2.4),
+        },
+        ..Default::default()
+    };
+    let mut pose = [Transform3d::IDENTITY];
+    map.bind(&source, &target)
+        .unwrap()
+        .retarget_pose(&[Transform3d::from_xyz(0.0, 1.5, -3.0)], &mut pose)
+        .unwrap();
+    assert_vec(pose[0].translation, Vec3::new(0.0, 2.4, -4.8));
+}
+
+#[test]
+fn mask_leaves_target_locals_intact_and_twist_weight_preserves_swing() {
+    let rest = Transform3d::IDENTITY;
+    let source = skeleton(vec![joint("arm", None, rest), joint("head", None, rest)]);
+    let target = skeleton(vec![joint("limb", None, rest), joint("face", None, rest)]);
+    let map = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::named("arm", "limb").with_twist(RetargetTwist {
+                axis: Vec3::Y,
+                weight: 0.5,
+            }),
+            BoneRetargetRule::named("head", "face"),
+        ],
+        mask: Some(vec!["limb".into()]),
+        ..Default::default()
+    };
+    let swing = Quat::from_rotation_x(0.7);
+    let twist = Quat::from_rotation_y(-1.2);
+    let source_pose = [
+        Transform3d::from_rotation(swing * twist),
+        Transform3d::from_rotation(twist),
+    ];
+    let face = Transform3d::from_rotation(Quat::from_rotation_z(0.3));
+    let mut pose = [rest, face];
+    let bound = map.bind(&source, &target).unwrap();
+    bound.retarget_pose(&source_pose, &mut pose).unwrap();
+    assert_rotation(pose[0].rotation, swing * Quat::from_rotation_y(-0.6));
+    assert_eq!(pose[1], face);
+
+    // A half-turn perpendicular to the twist axis has no unique twist. Preserve its swing.
+    let half_turn = Quat::from_xyzw(1.0, 0.0, 0.0, 0.0);
+    bound
+        .retarget_pose(&[Transform3d::from_rotation(half_turn), rest], &mut pose)
+        .unwrap();
+    assert_rotation(pose[0].rotation, half_turn);
+}
+
+#[test]
+fn ambiguous_names_and_invalid_source_poses_are_rejected_before_writes() {
+    let rest = Transform3d::IDENTITY;
+    let duplicate = skeleton(vec![joint("arm", None, rest), joint("arm", None, rest)]);
+    let target = skeleton(vec![joint("arm", None, rest), joint("head", None, rest)]);
+    let map = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::named("arm", "arm"),
+            BoneRetargetRule::named("head", "head"),
+        ],
+        ..Default::default()
+    };
+    assert!(matches!(
+        map.bind(&duplicate, &target),
+        Err(AnimationRetargetError::AmbiguousJoint { .. })
+    ));
+
+    let bound = map.bind(&target, &target).unwrap();
+    let mut pose = [rest, rest];
+    let invalid = Transform3d::from_rotation(Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0));
+    assert!(
+        bound
+            .retarget_pose(
+                &[
+                    Transform3d::from_rotation(Quat::from_rotation_x(0.5)),
+                    invalid
+                ],
+                &mut pose
+            )
+            .is_err()
+    );
+    assert_eq!(pose, [rest, rest]);
+}
+
+fn spawn_skin(world: &mut World, name: &str, bind: Transform3d) -> (Entity, Entity) {
+    let bone = world.spawn(bind).id();
+    let skin = MeshSkin3d::new(single_joint(name, bind), vec![bone]).unwrap();
+    (world.spawn(skin).id(), bone)
+}
+
+#[test]
+fn live_retarget_propagates_before_look_at_and_only_reads_source_animation() {
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        Spatial3dPlugin,
+        PosePostProcessPlugin,
+        AnimationRetargetPlugin,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let (source, source_bone) = spawn_skin(world, "pelvis", Transform3d::from_xyz(0.0, 1.0, 0.0));
+    let (target, target_bone) = spawn_skin(world, "hips", Transform3d::from_xyz(0.0, 2.0, 0.0));
+    let source_pose =
+        Transform3d::from_xyz(0.5, 1.0, -1.0).with_rotation(Quat::from_rotation_x(0.75));
+    world.entity_mut(source_bone).insert(source_pose);
+    let map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::humanoid(
+            HumanoidBone::Hips,
+            "pelvis",
+            "hips",
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        AnimationRetargetMap::decode_postcard(&map.encode_postcard().unwrap()).unwrap(),
+        map
+    );
+    world
+        .entity_mut(target)
+        .insert((map, AnimationRetarget3d::new(source)));
+    let aim = world
+        .spawn(LookAtIk3d {
+            target_entity: Some(target_bone.into()),
+            ..Default::default()
+        })
+        .id();
+
+    for _ in 0..3 {
+        app.update_with_delta(STEP).unwrap();
+        let world = app.world();
+        let expected = Vec3::new(1.0, 2.0, -2.0);
+        assert_eq!(world.get::<Transform3d>(source_bone), Some(&source_pose));
+        assert_vec(
+            world
+                .get::<GlobalTransform3d>(target_bone)
+                .unwrap()
+                .translation(),
+            expected,
+        );
+        assert_rotation(
+            world.get::<Transform3d>(target_bone).unwrap().rotation,
+            source_pose.rotation,
+        );
+        assert_vec(
+            world.get::<GlobalTransform3d>(aim).unwrap().forward(),
+            expected.normalize(),
+        );
+    }
+    assert!(
+        component_registry(app.world())
+            .unwrap()
+            .components()
+            .iter()
+            .any(|schema| schema.id().as_str() == AnimationRetargetMap::COMPONENT_ID)
+    );
+}
+
+#[test]
+fn live_model_retarget_folds_static_relays_in_skeleton_space() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let model = world
+        .spawn(Transform3d::from_xyz(10.0, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.5)))
+        .id();
+    let root = world.spawn((Transform3d::IDENTITY, ChildOf(model))).id();
+    let relay_pose = Transform3d::from_rotation(Quat::from_rotation_y(FRAC_PI_2));
+    let relay = world.spawn((relay_pose, ChildOf(root))).id();
+    let source_delta = Quat::from_rotation_x(0.7);
+    let source_bone = world
+        .spawn((Transform3d::from_rotation(source_delta), ChildOf(relay)))
+        .id();
+    let source_skin = world
+        .spawn((
+            MeshSkin3d::new(
+                skeleton(vec![
+                    joint("elbow", Some(1), relay_pose),
+                    joint("shoulder", None, Transform3d::IDENTITY),
+                ]),
+                vec![source_bone, root],
+            )
+            .unwrap(),
+            ChildOf(model),
+        ))
+        .id();
+    world.entity_mut(model).insert(ModelInstance3d::new(
+        vec![root],
+        vec![root, relay, source_bone],
+        vec![source_skin],
+        BTreeMap::new(),
+        model,
+    ));
+    let (target, target_bone) = spawn_skin(world, "elbow", Transform3d::IDENTITY);
+    world.entity_mut(target).insert((
+        AnimationRetargetMap {
+            rules: vec![BoneRetargetRule::named("elbow", "elbow")],
+            ..Default::default()
+        },
+        AnimationRetarget3d::new(model),
+    ));
+
+    app.update_with_delta(STEP).unwrap();
+    let expected = relay_pose.rotation * source_delta * relay_pose.rotation.conjugate();
+    assert_rotation(
+        app.world()
+            .get::<Transform3d>(target_bone)
+            .unwrap()
+            .rotation,
+        expected,
+    );
+}
+
+#[test]
+fn overlapping_live_input_and_output_palettes_cannot_feed_retargeted_poses_back() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let (left, left_bone) = spawn_skin(world, "left", Transform3d::IDENTITY);
+    let (right, right_bone) = spawn_skin(world, "right", Transform3d::IDENTITY);
+    let left_pose = Transform3d::from_rotation(Quat::from_rotation_x(0.5));
+    let right_pose = Transform3d::from_rotation(Quat::from_rotation_y(1.0));
+    world.entity_mut(left_bone).insert(left_pose);
+    world.entity_mut(right_bone).insert(right_pose);
+    for (target, target_name, source, source_name) in [
+        (left, "left", right, "right"),
+        (right, "right", left, "left"),
+    ] {
+        world.entity_mut(target).insert((
+            AnimationRetargetMap {
+                rules: vec![BoneRetargetRule::named(source_name, target_name)],
+                ..Default::default()
+            },
+            AnimationRetarget3d::new(source),
+        ));
+    }
+    for _ in 0..8 {
+        app.update_with_delta(STEP).unwrap();
+        assert_eq!(app.world().get::<Transform3d>(left_bone), Some(&left_pose));
+        assert_eq!(
+            app.world().get::<Transform3d>(right_bone),
+            Some(&right_pose)
+        );
+    }
+}
+
+#[test]
+fn samples_a_cooked_npan_clip_through_a_shared_map_without_source_entities() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let uuid: EntityUuid = "0193f990-1111-7000-8000-000000000001".parse().unwrap();
+    let half = Duration::from_millis(500);
+    let duration = Duration::from_secs(1);
+    let start = Transform3d::from_xyz(0.0, 1.0, 0.0);
+    let track = |path: &str, first, last| {
+        PropertyTrack::new(
+            Some(uuid),
+            ComponentTypeId::new(Transform3d::COMPONENT_ID),
+            path.parse().unwrap(),
+            vec![
+                PropertyKeyframe::new(Duration::ZERO, first, Easing::Linear),
+                PropertyKeyframe::new(duration, last, Easing::Linear),
+            ],
+        )
+        .unwrap()
+    };
+    let clip = PropertyAnimationClip::new(
+        duration,
+        PropertyPlaybackMode::Once,
+        vec![
+            track(
+                "rotation",
+                KeyframeValue::Quat(Quat::IDENTITY),
+                KeyframeValue::Quat(Quat::from_rotation_x(1.0)),
+            ),
+            track(
+                "translation",
+                KeyframeValue::Vec3(start.translation),
+                KeyframeValue::Vec3(Vec3::new(0.0, 1.0, -2.0)),
+            ),
+            track(
+                "translation.x",
+                KeyframeValue::F32(0.0),
+                KeyframeValue::F32(2.0),
+            ),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let bytes = clip.encode_cooked().unwrap();
+    assert_eq!(&bytes[..4], b"NPAN");
+    let clip = SkeletalAnimationClip::new(
+        PropertyAnimationClip::from_cooked(&bytes).unwrap(),
+        single_joint("pelvis", start),
+        &BTreeMap::from([(Some(uuid), 0)]),
+    )
+    .unwrap();
+    let map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::humanoid(
+            HumanoidBone::Hips,
+            "pelvis",
+            "root",
+        )],
+        ..Default::default()
+    };
+    let clip_handle = allocate_anonymous_handle().unwrap();
+    let map_handle = allocate_anonymous_handle().unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<SkeletalAnimationClip>>()
+        .insert(clip_handle, clip);
+    world
+        .resource_mut::<Assets<AnimationRetargetMap>>()
+        .insert(map_handle, map);
+    let (target, bone) = spawn_skin(world, "root", Transform3d::from_xyz(0.0, 2.0, 0.0));
+    world.entity_mut(target).insert(AnimationRetarget3d {
+        source: AnimationRetargetSource::Clip {
+            clip: clip_handle,
+            time: half,
+        },
+        target: None,
+        map_asset: Some(map_handle),
+    });
+
+    app.update_with_delta(STEP).unwrap();
+    let result = *app.world().get::<Transform3d>(bone).unwrap();
+    assert_vec(result.translation, Vec3::new(2.0, 2.0, -2.0));
+    assert_rotation(result.rotation, Quat::from_rotation_x(0.5));
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<Transform3d>(bone), Some(&result));
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<AnimationRetarget3d>(target).unwrap().source = AnimationRetargetSource::Clip {
+        clip: clip_handle,
+        time: duration,
+    };
+    world
+        .resource_mut::<Assets<AnimationRetargetMap>>()
+        .get_mut(map_handle)
+        .unwrap()
+        .mask = Some(Vec::new());
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<Transform3d>(bone), Some(&result));
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<AnimationRetargetMap>>()
+        .get_mut(map_handle)
+        .unwrap()
+        .mask = None;
+    app.update_with_delta(STEP).unwrap();
+    let end = app.world().get::<Transform3d>(bone).unwrap();
+    assert_vec(end.translation, Vec3::new(4.0, 2.0, -4.0));
+    assert_rotation(end.rotation, Quat::from_rotation_x(1.0));
+}

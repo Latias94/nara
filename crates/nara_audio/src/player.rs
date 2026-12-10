@@ -15,15 +15,16 @@ use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibil
 
 use crate::{
     AudioAttenuation, AudioBusId, AudioClip, AudioClockMode, AudioCone3d, AudioDopplerSettings,
-    AudioError, AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioPosition2d,
-    AudioReverbZone3d, AudioVelocity3d, SpatialAudio, SpatialAudio3d,
+    AudioError, AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d,
+    AudioPosition2d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio, SpatialAudio3d,
     mixer::{
         MAX_PITCH, MIN_PITCH, RoutedVoice, SpatialSendLevels, VoiceSettings, decibels, loop_region,
         tween, validate_pitch, validate_volume,
     },
+    select_audio_listener_3d,
     spatial::{
-        ListenerPose2d, ListenerPose3d, ResolvedReverbZone, SpatialMix, resolve_reverb_zones,
-        reverb_sends, world_position,
+        ListenerPose2d, ListenerPose3d, OcclusionLowPass, ResolvedReverbZone, SpatialMix,
+        resolve_reverb_zones, reverb_sends, world_position,
     },
 };
 
@@ -92,19 +93,31 @@ impl AudioPlayer {
         &self,
         spatial: SpatialMix,
         occlusion: AudioOcclusion,
+        occlusion_3d: Option<&AudioOcclusion3d>,
         spatial_sends: SpatialSendLevels,
     ) -> Result<VoiceSettings, AudioError> {
         validate_volume(self.volume)?;
         validate_pitch(self.pitch)?;
-        let (occlusion_gain, factor) = occlusion.mix();
+        let (occlusion_gain, legacy_filter) = occlusion.mix();
+        let (spatial_occlusion_gain, occlusion) =
+            occlusion_3d.map_or((1.0, legacy_filter), |occlusion| {
+                let (gain, filter) = occlusion.mix();
+                let low_pass = match legacy_filter {
+                    Some(legacy) if !filter.enabled || legacy.cutoff_hz <= filter.cutoff_hz => {
+                        legacy
+                    }
+                    _ => filter,
+                };
+                (gain, Some(low_pass))
+            });
         Ok(VoiceSettings {
-            gain: self.volume * spatial.gain * occlusion_gain,
+            gain: self.volume * spatial.gain * occlusion_gain * spatial_occlusion_gain,
             pitch: (self.pitch * spatial.pitch_ratio).clamp(MIN_PITCH, MAX_PITCH),
             pan: spatial.pan,
             looping: self.looping,
             priority: self.priority,
             clock_mode: Some(self.clock_mode),
-            occlusion: factor,
+            occlusion,
             spatial_sends,
             ..VoiceSettings::default()
         })
@@ -164,6 +177,29 @@ impl AudioPlayback {
     #[must_use]
     pub fn position(&self) -> Option<Duration> {
         self.voice.as_ref().map(PlayerVoice::position)
+    }
+
+    /// Returns the active voice's last submitted linear gain target, including distance, cone,
+    /// and occlusion. Playback fades, bus effects, and bus gain apply separately.
+    #[must_use]
+    pub fn effective_gain(&self) -> Option<f32> {
+        self.active_voice().map(|voice| voice.settings.gain)
+    }
+
+    /// Returns the active voice's occlusion cutoff target in Hz, before sample-rate limits.
+    /// A 20 kHz target from [`AudioOcclusion3d`] represents bypass. Returns `None` when the voice
+    /// has no configured cutoff or playback has ended.
+    #[must_use]
+    pub fn occlusion_cutoff_hz(&self) -> Option<f32> {
+        self.active_voice()
+            .and_then(|voice| voice.settings.occlusion)
+            .map(|low_pass| low_pass.cutoff_hz as f32)
+    }
+
+    fn active_voice(&self) -> Option<&PlayerVoice> {
+        self.voice.as_ref().filter(|voice| {
+            !voice.routed.was_stolen() && voice.routed.handle.state() != KiraPlaybackState::Stopped
+        })
     }
 
     #[must_use]
@@ -456,7 +492,10 @@ impl PlayerVoice {
             self.routed.set_clock_mode(clock_mode);
         }
         if settings.occlusion != self.settings.occlusion {
-            self.routed.set_occlusion(settings.occlusion, smooth);
+            self.routed.set_occlusion(
+                settings.occlusion.unwrap_or(OcclusionLowPass::BYPASSED),
+                smooth,
+            );
         }
         if settings.spatial_sends != self.settings.spatial_sends
             && !self.routed.set_spatial_sends(settings.spatial_sends)
@@ -511,6 +550,7 @@ type PlayerQuery = (
     Option<&'static AudioAttenuation>,
     Option<&'static AudioCone3d>,
     Option<&'static AudioOcclusion>,
+    Option<&'static AudioOcclusion3d>,
 );
 
 type ListenerQuery2d = (
@@ -555,14 +595,15 @@ impl AudioPlayerUpdate<'_, '_> {
             })
             .min_by_key(|(entity, _)| entity.to_bits())
             .map(|(_, pose)| pose);
-        let listener_3d = self
-            .listeners_3d
-            .iter()
-            .filter_map(|(entity, global, velocity)| {
-                ListenerPose3d::from_global(global, velocity).map(|pose| (entity, pose))
-            })
-            .min_by_key(|(entity, _)| entity.to_bits())
-            .map(|(_, pose)| pose);
+        let listener_3d = select_audio_listener_3d(
+            self.listeners_3d
+                .iter()
+                .map(|(entity, global, _)| (entity, global)),
+        )
+        .and_then(|(entity, global)| {
+            let (_, _, velocity) = self.listeners_3d.get(entity).ok()?;
+            ListenerPose3d::from_global(global, velocity)
+        });
         let zones_active = self.mixer.has_reverb_sends();
         let mut zones_resolved = false;
 
@@ -579,6 +620,7 @@ impl AudioPlayerUpdate<'_, '_> {
             attenuation,
             cone,
             occlusion,
+            occlusion_3d,
         ) in &mut self.players
         {
             if clock.is_some_and(|mode| player.clock_mode != mode) {
@@ -621,7 +663,12 @@ impl AudioPlayerUpdate<'_, '_> {
                     }
                     _ => SpatialSendLevels::default(),
                 };
-                player.voice_settings(spatial, occlusion.copied().unwrap_or_default(), sends)
+                player.voice_settings(
+                    spatial,
+                    occlusion.copied().unwrap_or_default(),
+                    spatial_3d.and(occlusion_3d),
+                    sends,
+                )
             };
             if let Some(end) = playback.update(
                 player,
@@ -791,6 +838,7 @@ mod tests {
             player.voice_settings(
                 SpatialMix::CENTER,
                 AudioOcclusion::default(),
+                None,
                 reverb_sends(&zones, Vec3::ZERO),
             )
         };

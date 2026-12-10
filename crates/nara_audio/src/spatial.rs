@@ -1,4 +1,5 @@
-use bevy_ecs::prelude::Component;
+use bevy_ecs::prelude::{Component, Entity};
+use kira::Decibels;
 use nara_core::{Vec2, Vec3};
 use nara_reflect::Schema;
 use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
@@ -154,10 +155,117 @@ impl Default for AudioOcclusion {
 }
 
 impl AudioOcclusion {
-    pub(super) fn mix(self) -> (f32, f32) {
+    pub(super) fn mix(self) -> (f32, Option<OcclusionLowPass>) {
         let factor = unit_or(self.factor, 0.0);
-        (1.0 + (unit_or(self.min_gain, 1.0) - 1.0) * factor, factor)
+        let gain = 1.0 + (unit_or(self.min_gain, 1.0) - 1.0) * factor;
+        let filter = (factor > 0.0).then(|| OcclusionLowPass {
+            cutoff_hz: OcclusionLowPass::BYPASSED.cutoff_hz * 0.05_f64.powf(f64::from(factor)),
+            enabled: true,
+        });
+        (gain, filter)
     }
+}
+
+/// Per-voice obstruction response for a [`SpatialAudio3d`] emitter.
+///
+/// The mixer interpolates cutoff in Hz and attenuation in decibels as obstruction rises. The
+/// response applies before the voice feeds its bus and reverb sends. If [`AudioOcclusion`] is
+/// also present, the gains multiply and the lower active cutoff wins.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.AudioOcclusion3d",
+    version = 1,
+    alias = "Audio Occlusion 3D",
+    group = "Audio",
+    default,
+    authoring_initial,
+    validate = Self::validate_schema
+)]
+pub struct AudioOcclusion3d {
+    /// Cutoff at full obstruction, in Hz.
+    #[schema(range(min_inclusive = 20.0, max_inclusive = 20_000.0))]
+    pub occluded_cutoff_hz: f32,
+    /// Cutoff at zero obstruction, in Hz. A target of 20 kHz bypasses the filter.
+    #[schema(range(min_inclusive = 20.0, max_inclusive = 20_000.0))]
+    pub clear_cutoff_hz: f32,
+    /// Positive gain loss at full obstruction, in dB. Zero is unity gain and 60 dB is silence.
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 60.0))]
+    pub max_gain_attenuation_db: f32,
+    /// Smoothing rate in inverse seconds for the system supplying the obstruction factor.
+    /// At runtime, `smoothing_speed <= 0.0` snaps to the new obstruction factor.
+    #[schema(range(min_inclusive = 0.0))]
+    pub smoothing_speed: f32,
+    /// Runtime obstruction supplied by gameplay, from `0.0` (clear) to `1.0` (fully blocked).
+    #[schema(skip)]
+    pub occlusion_factor: f32,
+}
+
+const OCCLUSION_FULL_BAND_HZ: f32 = 20_000.0;
+
+impl Default for AudioOcclusion3d {
+    fn default() -> Self {
+        Self {
+            occluded_cutoff_hz: 1_000.0,
+            clear_cutoff_hz: OCCLUSION_FULL_BAND_HZ,
+            max_gain_attenuation_db: 18.0,
+            smoothing_speed: 12.0,
+            occlusion_factor: 0.0,
+        }
+    }
+}
+
+impl AudioOcclusion3d {
+    fn validate_schema(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.occluded_cutoff_hz > self.clear_cutoff_hz {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "occluded_cutoff_hz",
+                "a frequency at or below clear_cutoff_hz",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn mix(self) -> (f32, OcclusionLowPass) {
+        let defaults = Self::default();
+        let frequency = |hz: f32, fallback| {
+            if hz.is_finite() {
+                hz.clamp(20.0, OCCLUSION_FULL_BAND_HZ)
+            } else {
+                fallback
+            }
+        };
+        let clear = frequency(self.clear_cutoff_hz, defaults.clear_cutoff_hz);
+        let occluded = frequency(self.occluded_cutoff_hz, defaults.occluded_cutoff_hz).min(clear);
+        let attenuation = if self.max_gain_attenuation_db.is_finite() {
+            self.max_gain_attenuation_db.clamp(0.0, 60.0)
+        } else {
+            defaults.max_gain_attenuation_db
+        };
+        let factor = unit_or(self.occlusion_factor, 0.0);
+        let (clear, occluded) = (f64::from(clear), f64::from(occluded));
+        let cutoff_hz = clear + (occluded - clear) * f64::from(factor);
+        let gain = Decibels(-attenuation * factor).as_amplitude();
+        (
+            gain,
+            OcclusionLowPass {
+                cutoff_hz,
+                enabled: cutoff_hz < f64::from(OCCLUSION_FULL_BAND_HZ),
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct OcclusionLowPass {
+    pub(super) cutoff_hz: f64,
+    pub(super) enabled: bool,
+}
+
+impl OcclusionLowPass {
+    pub(super) const BYPASSED: Self = Self {
+        cutoff_hz: 12_000.0,
+        enabled: false,
+    };
 }
 
 fn unit_or(value: f32, default: f32) -> f32 {
@@ -208,6 +316,18 @@ impl ListenerPose3d {
             velocity: velocity.copied().unwrap_or_default().0,
         })
     }
+}
+
+/// Selects the active 3D listener from entities marked with [`crate::AudioListener3d`].
+/// A valid world pose has a finite position and a normalizable right axis. The smallest
+/// [`Entity::to_bits`] among valid poses wins.
+#[must_use]
+pub fn select_audio_listener_3d<'a>(
+    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform3d)>,
+) -> Option<(Entity, &'a GlobalTransform3d)> {
+    listeners
+        .filter(|(_, global)| ListenerPose3d::from_global(global, None).is_some())
+        .min_by_key(|(entity, _)| entity.to_bits())
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +587,31 @@ mod tests {
     use nara_scene::spatial::Transform3d;
 
     use super::*;
+
+    #[test]
+    fn spatial_occlusion_bounds_runtime_controls() {
+        let settings = AudioOcclusion3d {
+            clear_cutoff_hz: 30.0,
+            occluded_cutoff_hz: f32::NAN,
+            max_gain_attenuation_db: f32::INFINITY,
+            occlusion_factor: 2.0,
+            ..Default::default()
+        };
+        let (gain, filter) = settings.mix();
+        assert_eq!(gain, Decibels(-18.0).as_amplitude());
+        assert_eq!(filter.cutoff_hz, 30.0);
+        assert!(filter.enabled);
+
+        let (gain, filter) = AudioOcclusion3d {
+            occluded_cutoff_hz: 1.0,
+            max_gain_attenuation_db: -1.0,
+            occlusion_factor: 1.0,
+            ..Default::default()
+        }
+        .mix();
+        assert_eq!(gain, 1.0);
+        assert_eq!(filter.cutoff_hz, 20.0);
+    }
 
     #[test]
     fn extreme_tangential_velocity_preserves_exact_unity_doppler_pitch() {

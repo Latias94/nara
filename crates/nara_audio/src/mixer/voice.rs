@@ -15,6 +15,7 @@ use crate::{
     FilterMode,
     dsp::{FilterBuilder, FilterHandle},
     handoff::{AudioReceiver, AudioSender, OwnedSlot, handoff},
+    spatial::OcclusionLowPass,
 };
 
 use super::{
@@ -104,7 +105,7 @@ impl PauseGate {
 pub(in crate::mixer) struct VoiceConfig {
     pub(in crate::mixer) priority: Option<u8>,
     pub(in crate::mixer) clock_mode: Option<AudioClockMode>,
-    pub(in crate::mixer) occlusion: Option<f32>,
+    pub(in crate::mixer) occlusion: Option<OcclusionLowPass>,
     pub(in crate::mixer) spatial_sends: Option<SpatialSendLevels>,
 }
 
@@ -171,11 +172,11 @@ impl<H> RoutedVoice<H> {
             .store(mode == AudioClockMode::Realtime, Ordering::Relaxed);
     }
 
-    pub(crate) fn set_occlusion(&mut self, factor: f32, fade: Tween) {
+    pub(crate) fn set_occlusion(&mut self, low_pass: OcclusionLowPass, fade: Tween) {
         if let Some(filter) = &mut self.filter {
-            filter.handle.set_cutoff(cutoff(factor), fade);
-            filter.handle.set_mix(f32::from(factor > 0.0), fade);
-            if factor > 0.0 {
+            filter.handle.set_cutoff(low_pass.cutoff_hz, fade);
+            filter.handle.set_mix(f32::from(low_pass.enabled), fade);
+            if low_pass.enabled {
                 filter.engaged.store(true, Ordering::Release);
             }
         }
@@ -213,10 +214,6 @@ fn has_wet_send(levels: &SpatialSendLevels) -> bool {
 struct FilterControl {
     handle: FilterHandle,
     engaged: Arc<AtomicBool>,
-}
-
-fn cutoff(factor: f32) -> f64 {
-    12_000.0 * 0.05_f64.powf(f64::from(factor))
 }
 
 /// Kira retires `Sound`s at callback boundaries. Keep a bounded set of replaceable slots on each
@@ -296,15 +293,16 @@ impl VoiceSlots {
             use_virtual_pause: config.clock_mode.is_some(),
             pending_send_tap: OwnedSlot::new(),
         });
-        let (effect, filter) = if let Some(occlusion) = config.occlusion {
+        // The player can gain an occlusion component after starting. Build its filter once.
+        let (effect, filter) = if let Some(low_pass) = config.occlusion {
             let (effect, handle) = FilterBuilder {
                 mode: FilterMode::LowPass,
-                cutoff: cutoff(occlusion),
+                cutoff: low_pass.cutoff_hz,
                 resonance: 0.0,
-                mix: f32::from(occlusion > 0.0),
+                mix: f32::from(low_pass.enabled),
             }
             .build();
-            let engaged = Arc::new(AtomicBool::new(occlusion > 0.0));
+            let engaged = Arc::new(AtomicBool::new(low_pass.enabled));
             (
                 Some((effect, engaged.clone())),
                 Some(FilterControl { handle, engaged }),

@@ -22,6 +22,7 @@ mod motor;
 mod query;
 mod simulation;
 pub mod stateless;
+pub mod vehicle;
 
 use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
 use nara_app::{
@@ -66,6 +67,7 @@ pub use simulation::{
     ColliderGeometry3d, CompoundColliderGeometry3d, ContactEvent3d, ContactForceEvent3d,
     ContactPair3d, PhysicsWorld3d,
 };
+pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
@@ -132,6 +134,7 @@ impl Plugin for Physics3dPlugin {
                     simulation::collect_body_edits,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,
+                    vehicle::write_wheel_visuals,
                     propagate_physics_spatial,
                 )
                     .chain()
@@ -163,6 +166,10 @@ macro_rules! physics_components {
             Dominance3d,
             MassProperties3d,
             Velocity3d,
+            RaycastVehicle3d,
+            VehicleInput3d,
+            VehicleWheel3d,
+            VehicleWheelState3d,
         )
     };
 }

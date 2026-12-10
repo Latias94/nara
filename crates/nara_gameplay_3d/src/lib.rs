@@ -1,10 +1,19 @@
-//! 3D gameplay middleware for cameras, picking, and procedural poses.
+//! 3D gameplay middleware for cameras, picking, skeletal poses, and character physics.
 
+#[cfg(all(feature = "physics", feature = "audio"))]
+pub mod audio_occlusion;
 #[cfg(feature = "interaction")]
 pub mod camera_rig;
 #[cfg(feature = "interaction")]
 pub mod picking;
 pub mod pose;
+#[cfg(feature = "physics")]
+pub mod ragdoll;
+pub mod retarget;
+#[cfg(all(feature = "physics", feature = "audio"))]
+pub use audio_occlusion::{
+    AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin, AudioOcclusionProbe3d,
+};
 #[cfg(all(feature = "interaction", feature = "physics"))]
 pub use camera_rig::SpringArmCollision3d;
 #[cfg(feature = "interaction")]
@@ -12,10 +21,25 @@ pub use camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
     OrbitCameraState3d, SpringArmState3d, VirtualCamera3d,
 };
+#[cfg(feature = "physics")]
+pub use nara_physics3d::vehicle::{
+    RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d,
+};
 pub use nara_render_data::PoseEntity3d;
 #[cfg(feature = "interaction")]
 pub use picking::{Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin};
 pub use pose::{
-    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, POSE_POST_PROCESS_PLUGIN_ID,
-    PosePostProcessPlugin, PosePostProcessSet, TwoBoneIk3d,
+    BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, POSE_POST_PROCESS_PLUGIN_ID,
+    PosePostProcessPlugin, PosePostProcessSet, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
+};
+#[cfg(feature = "physics")]
+pub use ragdoll::{
+    PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, RAGDOLL_3D_PLUGIN_ID, Ragdoll3d,
+    Ragdoll3dPlugin, Ragdoll3dSet, RagdollBodies3d, RagdollMode,
+};
+pub use retarget::{
+    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetError,
+    AnimationRetargetMap, AnimationRetargetPlugin, AnimationRetargetSet, AnimationRetargetSource,
+    BoneRetargetRule, BoundAnimationRetargetMap, HumanoidBone, RetargetRootMotion, RetargetTwist,
+    SkeletalAnimationClip,
 };

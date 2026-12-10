@@ -30,6 +30,7 @@ use crate::{
     dynamics::{ConsumedImpulses, DynamicsInput},
     joint::{JointInputs, JointState},
     native_vector, normalize_rotation, scene_vector,
+    vehicle::{VehicleInputs, VehicleStep, refresh_vehicle_queries},
 };
 
 mod dirty;
@@ -656,12 +657,21 @@ pub(super) fn step_physics(
         Res<PhysicsInterpolationSettings>,
         ResMut<PhysicsWorld3d>,
     ),
-    (bodies, dirty, area_inputs): (Query<BodyInput, BodyFilter>, Res<DirtyBodies>, AreaInputs),
+    (bodies, dirty, area_inputs, mut vehicle_inputs): (
+        Query<BodyInput, BodyFilter>,
+        Res<DirtyBodies>,
+        AreaInputs,
+        VehicleInputs,
+    ),
     ancestors: SpatialAncestors,
     joints: JointInputs,
     mut messages: ContactMessages<'_>,
     mut commands: Commands,
-    (mut events, mut visited): (Local<RapierEvents>, Local<EntityHashSet>),
+    (mut events, mut visited, mut vehicles): (
+        Local<RapierEvents>,
+        Local<EntityHashSet>,
+        Local<VehicleStep>,
+    ),
 ) {
     let physics = &mut *physics;
     for entity in physics.written.drain(..) {
@@ -741,9 +751,19 @@ pub(super) fn step_physics(
         });
 
     let areas = physics.active_areas(&area_inputs);
-    physics.native.integration_parameters.dt = time.delta().as_secs_f32();
+    let dt = time.delta().as_secs_f32();
+    physics.native.integration_parameters.dt = dt;
     physics.apply_areas(&areas, &mut messages.areas);
+    if vehicles.collect(physics, &mut vehicle_inputs) {
+        let changed = dirty
+            .ordered
+            .iter()
+            .filter_map(|entity| Some(physics.bodies.get(entity)?.collider.as_ref()?.handle));
+        refresh_vehicle_queries(&mut physics.native, changed);
+        vehicles.apply(physics, &mut vehicle_inputs, dt);
+    }
     physics.native.step_with_events(&(), events.handler());
+    vehicles.restore(&mut physics.native);
     physics.areas.restore_authored(&mut physics.native);
     if !areas.is_empty() {
         physics.finish_areas(&areas, &mut messages.areas);

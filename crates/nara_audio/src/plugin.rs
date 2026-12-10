@@ -1,6 +1,6 @@
 use bevy_ecs::{
     prelude::{Res, ResMut},
-    schedule::{IntoScheduleConfigs, common_conditions::resource_exists},
+    schedule::{IntoScheduleConfigs, SystemSet, common_conditions::resource_exists},
 };
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
@@ -10,7 +10,8 @@ use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoader, AssetServer, Runtime
 use nara_scene::spatial::SpatialSet;
 
 use crate::{
-    AudioClipLoader, AudioClockMode, AudioMixLoader, AudioMixer, AudioOcclusion, AudioStreamPlayer,
+    AudioClipLoader, AudioClockMode, AudioMixLoader, AudioMixer, AudioOcclusion, AudioOcclusion3d,
+    AudioStreamPlayer,
     player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
     setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
@@ -20,6 +21,11 @@ use crate::{
 pub const AUDIO_PLUGIN_ID: PluginId = PluginId::new("nara.audio");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime);
+
+/// Gameplay audio player updates in fixed-step finalization, after [`SpatialSet::AfterFixed`].
+/// Order systems that supply obstruction factors before this set to apply them in the same step.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+pub struct AudioSpatialSet;
 
 /// Installs the shared mixer. Gameplay clip players run in fixed-step finalization.
 /// Realtime clip players continue in late frame updates (`CoreStage::Last`) while paused.
@@ -32,7 +38,8 @@ const DECLARATION: PluginDeclaration =
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
 /// `Spatial3dPlugin` propagates poses for 3D audio. Reverb zones use named sends configured on
-/// the mixer, and [`crate::AudioDopplerSettings`] controls Doppler for opted-in emitters.
+/// the mixer. [`crate::AudioDopplerSettings`] controls Doppler, and [`AudioOcclusion3d`] applies
+/// the obstruction supplied by gameplay to individual spatial voices.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioPlugin {
     device: bool,
@@ -93,7 +100,8 @@ impl Plugin for AudioPlugin {
                     update_stream_players,
                     restart_recovered_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
                 )
-                    .chain_ignore_deferred(),
+                    .chain_ignore_deferred()
+                    .in_set(AudioSpatialSet),
             )
                 .chain()
                 .after(SpatialSet::AfterFixed)
@@ -124,7 +132,7 @@ impl Plugin for AudioPlugin {
 
 macro_rules! audio_components {
     ($visit:ident) => {
-        $visit!(AudioStreamPlayer, AudioOcclusion)
+        $visit!(AudioStreamPlayer, AudioOcclusion, AudioOcclusion3d)
     };
 }
 

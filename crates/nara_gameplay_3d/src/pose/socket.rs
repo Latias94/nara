@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nara_core::Affine3A;
 use nara_ecs::{
     DetectChanges, DetectChangesMut, Entity, World,
     bevy_ecs::{change_detection::Tick, error::BevyError},
@@ -97,6 +98,15 @@ pub(super) struct SocketPoses {
 impl SocketPoses {
     pub(super) fn resolved(&self, entity: Entity) -> bool {
         self.paths.contains_key(&entity)
+    }
+
+    pub(super) fn override_affine(&self, entity: Entity) -> Option<Affine3A> {
+        Some(
+            self.paths
+                .get(&entity)?
+                .iter()
+                .fold(Affine3A::IDENTITY, |affine, local| affine * local.affine()),
+        )
     }
 
     pub(super) fn reset(&mut self, world: &mut World) -> bool {
@@ -258,6 +268,11 @@ pub(super) fn sync_socket(
     {
         changed |= transform.set_if_neq(local);
         state.socket_poses.paths.insert(entity, path);
+    } else if state.socket_poses.paths.remove(&entity).is_some()
+        && let Some(mut local) = world.get_mut::<Transform3d>(entity)
+    {
+        local.set_changed();
+        changed = true;
     }
     if changed {
         propagate(world)?;
