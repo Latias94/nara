@@ -11,16 +11,21 @@ fn a_burst_settles_after_its_last_event_and_leaves_the_next_batch_pending() {
     let mut changes = PendingChange::default();
     changes.record(start, ChangeKind::Remount);
     changes.record(start + half, ChangeKind::Content);
-    assert_eq!(changes.take(start + QUIET_INTERVAL), None);
+    assert!(changes.take(start + QUIET_INTERVAL).is_none());
     let settled = start + QUIET_INTERVAL + half;
-    assert_eq!(changes.take(settled), Some(ChangeKind::Remount));
-    changes.record(settled, ChangeKind::Content);
-    assert_eq!(changes.take(settled), None);
     assert_eq!(
-        changes.take(settled + QUIET_INTERVAL),
+        changes.take(settled).map(|change| change.kind),
+        Some(ChangeKind::Remount)
+    );
+    changes.record(settled, ChangeKind::Content);
+    assert!(changes.take(settled).is_none());
+    assert_eq!(
+        changes
+            .take(settled + QUIET_INTERVAL)
+            .map(|change| change.kind),
         Some(ChangeKind::Content)
     );
-    assert_eq!(changes.take(settled + QUIET_INTERVAL), None);
+    assert!(changes.take(settled + QUIET_INTERVAL).is_none());
 }
 
 #[test]
@@ -33,15 +38,19 @@ fn a_continuous_burst_cannot_postpone_a_batch_indefinitely() {
         assert!(!changes.ready(start + elapsed));
     }
     changes.record(start + step * 10, ChangeKind::Catalogue);
-    assert_eq!(changes.take(start + step * 10), Some(ChangeKind::Catalogue));
+    assert_eq!(
+        changes.take(start + step * 10).map(|change| change.kind),
+        Some(ChangeKind::Catalogue)
+    );
 }
 
 #[test]
 fn only_the_asset_tree_and_its_mount_path_are_relevant() {
     let root = Path::new("project").join("content").join("assets");
     let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
-    let event =
-        |kind, path: &Path| relevant_change(Ok(Event::new(kind).add_path(path.into())), &root);
+    let event = |kind, path: &Path| {
+        relevant_change(Ok(Event::new(kind).add_path(path.into())), &root).map(|change| change.kind)
+    };
     assert_eq!(event(rename, Path::new("project/target")), None);
     assert_eq!(event(rename, Path::new("project/content/unrelated")), None);
     assert_eq!(
@@ -69,6 +78,10 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
         event(edit, &root.join("ship.png.meta")),
         Some(ChangeKind::Catalogue)
     );
+    assert_eq!(
+        event(edit, &root.join("ship.png.META")),
+        Some(ChangeKind::Catalogue)
+    );
     for hidden in [
         ".nara-write-file.tmp",
         "nested/.nara-meta-file",
@@ -82,7 +95,8 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
                 .add_path(root.join(".nara-write-file.tmp"))
                 .add_path(root.join("ship.png"))),
             &root,
-        ),
+        )
+        .map(|change| change.kind),
         Some(ChangeKind::Catalogue),
     );
 }

@@ -1,6 +1,8 @@
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 use std::sync::{PoisonError, RwLock};
 use std::{collections::BTreeMap, fmt, sync::Arc};
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use std::{collections::BTreeSet, path::PathBuf};
 
 use nara_core::{
     AssetId,
@@ -382,14 +384,15 @@ impl RuntimeAssetSource {
             imports,
         };
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        if project.imports.is_some() {
+        {
             let project = Arc::new(project);
-            return Ok(Self {
+            Ok(Self {
                 backend: project.clone(),
                 import_project: Some(project),
                 product_overrides: Arc::default(),
-            });
+            })
         }
+        #[cfg(not(all(feature = "hot-reload", any(unix, windows))))]
         Ok(Self::new(project))
     }
 }
@@ -405,12 +408,67 @@ impl RuntimeAssetSource {
         Some((project.directory.root(), project.scope.prefix()?.as_str()))
     }
 
+    pub(crate) fn project_changed_paths(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+    ) -> Option<BTreeSet<crate::AssetSourcePath>> {
+        let (root, _) = self.project_import_watch_root()?;
+        if paths.is_empty() {
+            return None;
+        }
+        paths
+            .iter()
+            .map(|path| {
+                let relative = path
+                    .strip_prefix(root)
+                    .ok()?
+                    .iter()
+                    .map(|part| part.to_str())
+                    .collect::<Option<Vec<_>>>()?
+                    .join("/");
+                let source = match relative.rsplit_once('.') {
+                    Some((source, "meta")) => source,
+                    // The full scan can detect an incorrectly cased sidecar or a collision.
+                    Some((_, suffix)) if suffix.eq_ignore_ascii_case("meta") => return None,
+                    _ => &relative,
+                };
+                crate::AssetSourcePath::new(source).ok()
+            })
+            .collect()
+    }
+
+    pub(crate) fn project_sources_at(
+        &self,
+        paths: &BTreeSet<crate::AssetSourcePath>,
+    ) -> BTreeSet<AssetId> {
+        let Some(project) = &self.import_project else {
+            return BTreeSet::new();
+        };
+        let database = project.database();
+        paths
+            .iter()
+            .filter_map(|path| {
+                let record = database.record_for_path_ignoring_case(path)?;
+                AssetId::try_from(record.stable_id()).ok()
+            })
+            .collect()
+    }
+
     pub(crate) fn read_project_catalogue(
         &self,
-    ) -> Result<Option<crate::ProjectAssetDatabase>, crate::AssetScanError> {
+        paths: Option<&BTreeSet<crate::AssetSourcePath>>,
+    ) -> Result<Option<ProjectCatalogueUpdate>, crate::AssetScanError> {
         let Some(project) = &self.import_project else {
             return Ok(None);
         };
+        if let Some(paths) = paths
+            && let Some(database) = project.update_known_sources(paths)
+        {
+            return Ok(Some(ProjectCatalogueUpdate {
+                database,
+                changed: Some(self.project_sources_at(paths)),
+            }));
+        }
         project
             .scope
             .prefix()
@@ -419,7 +477,10 @@ impl RuntimeAssetSource {
                     &project.directory,
                     std::slice::from_ref(root),
                 )
-                .map(|report| report.database)
+                .map(|report| ProjectCatalogueUpdate {
+                    database: report.database,
+                    changed: None,
+                })
             })
             .transpose()
     }
@@ -442,6 +503,12 @@ impl RuntimeAssetSource {
             None => Ok(None),
         }
     }
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub(crate) struct ProjectCatalogueUpdate {
+    pub(crate) database: crate::ProjectAssetDatabase,
+    pub(crate) changed: Option<BTreeSet<AssetId>>,
 }
 
 impl fmt::Debug for RuntimeAssetSource {

@@ -6,6 +6,8 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod inspect;
 #[cfg(feature = "delivery")]
+mod preview;
+#[cfg(feature = "delivery")]
 pub use inspect::bake_lighting;
 #[cfg(feature = "replay")]
 pub mod mcp;
@@ -23,6 +25,8 @@ pub use check::{
     CargoPackage, CheckOptions, ProjectCheckError, check_project, check_project_with_options,
     read_project_manifest,
 };
+#[cfg(feature = "delivery")]
+pub use preview::project_preview_importers;
 pub use schema::{
     SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, builtin_subsystem_schemas,
     read_schema_cache, refresh_schema, refresh_schema_interruptible,

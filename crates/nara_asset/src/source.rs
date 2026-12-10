@@ -86,6 +86,13 @@ pub use directory::{SourceDirectory, SourceDirectoryEntry};
 
 #[cfg(feature = "runtime")]
 mod runtime;
+#[cfg(all(
+    feature = "authoring",
+    feature = "hot-reload",
+    feature = "tasks",
+    any(unix, windows)
+))]
+pub(crate) use runtime::ProjectCatalogueUpdate;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,

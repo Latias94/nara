@@ -23,7 +23,8 @@ use crate::{
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use super::project_reload::{
-    ProjectImportObservations, ProjectReloadCandidate, ReloadInput, StagedProjectReload,
+    AssetReloaded, ProjectImportObservations, ProjectReloadCandidate, RawProductFingerprint,
+    ReloadInput, StagedProjectReload,
 };
 use super::{
     AssetLoadContext, AssetLoadError, AssetLoader, DecodedAsset, MAX_DEPENDENCY_DECODE_DEPTH,
@@ -308,10 +309,53 @@ impl AssetLoadContext<'_> {
         if payload.mode == RuntimeAssetMode::Source
             && self.source.project_import_watch_root().is_some()
         {
-            self.raw_products
-                .entry(reference)
-                .or_insert_with(|| blake3::hash(&payload.bytes));
+            self.raw_products.entry(reference).or_insert_with(|| {
+                RawProductFingerprint::new(self.source, reference, &payload.bytes)
+            });
         }
+    }
+
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn observe_project_links(
+        &mut self,
+        kind: Option<NpakEntryKind>,
+    ) -> Result<BTreeMap<AssetProductRef, Option<NpakEntryKind>>, AssetLoadError> {
+        use NpakEntryKind::*;
+
+        if !matches!(
+            kind,
+            Some(
+                Scene
+                    | Prefab
+                    | AnimationGraph
+                    | Timeline
+                    | AudioMix
+                    | LocalizationCatalog
+                    | DataTable
+            )
+        ) || !(self.raw_products.contains_key(&self.reference)
+            || self
+                .project_imports
+                .contains_key(&self.reference.source_id()))
+        {
+            return Ok(BTreeMap::new());
+        }
+        let mut links = BTreeMap::new();
+        for edge in &self.dependencies {
+            if edge.target != self.reference && !self.raw_products.contains_key(&edge.target) {
+                let expected = links.entry(edge.target).or_insert(None);
+                *expected = edge.expected_kind.or(*expected);
+            }
+        }
+        for (&target, &expected) in &links {
+            if kind == Some(AnimationGraph) {
+                // A clip edit can affect a resident graph even when its own bytes are unchanged.
+                self.read_payload(target, expected)?;
+            } else {
+                self.source.backend().probe_resident(target, expected)?;
+            }
+        }
+        Ok(links)
     }
 }
 
@@ -401,6 +445,8 @@ fn prepare_asset_product_inner<L: AssetLoader>(
             .load(&payload.bytes, &mut context)
             .map_err(|source| context.loader_error(reference, source))?;
         normalize_edges(&mut context.dependencies);
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        let linked_products = context.observe_project_links(kind)?;
         let mut dependencies: Vec<_> = context
             .dependencies
             .iter()
@@ -417,6 +463,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
                     .project_import_watch_root()
                     .map(|(directory, prefix)| (directory.to_path_buf(), prefix.to_owned())),
                 raw_products: context.raw_products,
+                linked_products,
                 imports: context
                     .project_imports
                     .into_iter()
@@ -574,7 +621,11 @@ impl<L: AssetLoader> ErasedLoader for L {
                 });
             }
             Ok(StagedProjectReload::Publish(
-                world.resource::<AssetStates>().next_version(handle)?,
+                AssetReloaded {
+                    reference,
+                    handle,
+                    version: world.resource::<AssetStates>().next_version(handle)?,
+                },
                 prepared.into_publication(handle),
             ))
         }))

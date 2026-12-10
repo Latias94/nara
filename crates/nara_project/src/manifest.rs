@@ -25,6 +25,8 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub editor: ProjectEditor,
     pub delivery: Option<ProjectDelivery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<ProjectVerify>,
     /// Human-readable names for individual bits, keyed by Schema bitmask registry name.
     #[serde(
         default,
@@ -213,6 +215,42 @@ pub struct ProjectWindow {
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectEditor {
     pub play: EditorPlayMode,
+}
+
+/// Defaults for opt-in verification gates in `nara.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectVerify {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetLimits>,
+}
+
+/// Inclusive runtime budget limits. Omitted metrics have no limit in this configuration layer.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetLimits {
+    /// Total measured VRAM, in units of 1,048,576 bytes.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_vram_mb: Option<f64>,
+    /// Maximum buffers plus textures created in any one measured steady-state frame.
+    pub max_steady_gpu_allocs: Option<u64>,
+    /// Nearest-rank 95th percentile of measured CPU frame durations, in milliseconds.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_frame_p95_ms: Option<f64>,
+    pub max_entities: Option<u64>,
+    pub max_resident_assets: Option<u64>,
+}
+
+fn optional_budget_float<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+        return Err(D::Error::custom(
+            "expected a finite nonnegative budget limit",
+        ));
+    }
+    Ok(value)
 }
 
 /// How the editor launches the project's default game binary.

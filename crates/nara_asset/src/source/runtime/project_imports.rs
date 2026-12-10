@@ -134,6 +134,52 @@ impl ProjectImports {
 }
 
 impl ProjectBackend {
+    #[cfg(feature = "hot-reload")]
+    pub(super) fn update_known_sources(
+        &self,
+        paths: &std::collections::BTreeSet<crate::AssetSourcePath>,
+    ) -> Option<ProjectAssetDatabase> {
+        use std::{fs, io};
+
+        let mut database = self.database();
+        for path in paths {
+            if let Some(record) = database.record_for_path(path) {
+                // An editor can replace either file of a known pair by rename. Read only the
+                // notified pair when the existing path and stable ID still identify the asset.
+                let (_, meta) = open_indexed_source(&self.directory, record).ok()?;
+                if record.meta() != Some(&meta) {
+                    let record = record.clone();
+                    database.remove_exact(&record);
+                    database
+                        .insert(crate::AssetRecord::from_meta(path.clone(), meta))
+                        .ok()?;
+                }
+            } else {
+                if database.record_for_path_ignoring_case(path).is_some()
+                    || database
+                        .records_with_prefix(&format!("{path}/"))
+                        .next()
+                        .is_some()
+                {
+                    return None;
+                }
+                // Temporary files without sidecars have no catalogue entry. A new directory
+                // or registered pair requires the normal inventory and collision checks.
+                let root = self.directory.root();
+                match fs::symlink_metadata(root.join(path.as_str())) {
+                    Ok(meta) if meta.is_file() && !crate::scan::is_link(&meta) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => return None,
+                }
+                if !matches!(fs::symlink_metadata(root.join(path.meta_path())), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(database)
+    }
+
     pub(super) fn read_source(
         &self,
         database: &ProjectAssetDatabase,

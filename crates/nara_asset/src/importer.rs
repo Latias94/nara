@@ -208,6 +208,20 @@ impl<'a> ImportContext<'a> {
             .map_err(|source| ImportError::ReadDependency { id, source })
     }
 
+    /// Reads a tracked source and its verified sidecar from the same project lookup.
+    #[cfg(any(unix, windows))]
+    pub fn read_dependency_source_with_meta(
+        &self,
+        id: AssetId,
+        limit: usize,
+    ) -> Result<(Vec<u8>, AssetMeta), ImportError> {
+        self.project
+            .as_ref()
+            .ok_or(ImportError::NoProjectSource)?
+            .read_id_with_meta(id, limit.min(DEFAULT_SOURCE_LIMIT))
+            .map_err(|source| ImportError::ReadDependency { id, source })
+    }
+
     /// Clones the scoped reader for parsers that require owned, unwind-safe I/O.
     #[cfg(any(unix, windows))]
     #[must_use]

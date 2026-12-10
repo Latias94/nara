@@ -52,6 +52,8 @@ pub use loader::{prepare_asset, prepare_asset_product};
 ))]
 pub(crate) use pending::invalidate_pending_project_imports;
 use pending::{already_settled, load_sync};
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub use project_reload::AssetReloaded;
 #[cfg(all(
     test,
     feature = "authoring",
@@ -152,7 +154,7 @@ pub struct AssetLoadContext<'a> {
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     project_imports: BTreeMap<AssetId, Arc<ProjectImport>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    raw_products: BTreeMap<AssetProductRef, blake3::Hash>,
+    raw_products: BTreeMap<AssetProductRef, project_reload::RawProductFingerprint>,
     #[cfg(all(
         feature = "tasks",
         feature = "authoring",

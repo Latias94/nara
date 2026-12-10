@@ -1,6 +1,7 @@
 //! Native source notifications and opt-in refresh of loaded development assets.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs, io,
     path::{Path, PathBuf},
@@ -117,8 +118,8 @@ impl AssetWatcher {
         let target = root.clone();
         let mut watcher = RecommendedWatcher::new(
             move |event| {
-                if let Some(kind) = relevant_change(event, &target) {
-                    signal.lock().unwrap().record(Instant::now(), kind);
+                if let Some(change) = relevant_change(event, &target) {
+                    signal.lock().unwrap().record(Instant::now(), change);
                 }
             },
             Config::default().with_follow_symlinks(false),
@@ -154,10 +155,12 @@ impl AssetWatcher {
         Ok(self.take_change()?.is_some())
     }
 
-    fn take_change(&self) -> notify::Result<Option<ChangeKind>> {
+    fn take_change(&self) -> notify::Result<Option<AssetChange>> {
         let mut watches = self.watches.lock()?;
         let change = self.changes.lock().unwrap().take(Instant::now());
-        if change == Some(ChangeKind::Remount)
+        if change
+            .as_ref()
+            .is_some_and(|change| change.kind == ChangeKind::Remount)
             && let Err(error) = watches.remount(&self.root)
         {
             self.changes.lock().unwrap().retry_remount(Instant::now());
@@ -176,7 +179,21 @@ struct PendingChange {
 struct ChangeBatch {
     started: Instant,
     deadline: Instant,
+    change: AssetChange,
+}
+
+struct AssetChange {
     kind: ChangeKind,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl From<ChangeKind> for AssetChange {
+    fn from(kind: ChangeKind) -> Self {
+        Self {
+            kind,
+            paths: BTreeSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -187,14 +204,21 @@ enum ChangeKind {
 }
 
 impl PendingChange {
-    fn record(&mut self, now: Instant, kind: ChangeKind) {
-        let batch = self.batch.get_or_insert(ChangeBatch {
+    fn record(&mut self, now: Instant, change: impl Into<AssetChange>) {
+        let change = change.into();
+        let batch = self.batch.get_or_insert_with(|| ChangeBatch {
             started: now,
             deadline: now,
-            kind,
+            change: change.kind.into(),
         });
         batch.deadline = (now + QUIET_INTERVAL).min(batch.started + MAX_BATCH_INTERVAL);
-        batch.kind = batch.kind.max(kind);
+        batch.change.kind = batch.change.kind.max(change.kind);
+        if batch.change.kind != ChangeKind::Remount {
+            batch.change.paths.extend(change.paths);
+            if batch.change.paths.len() > 4096 {
+                batch.change = ChangeKind::Remount.into();
+            }
+        }
     }
 
     fn retry_remount(&mut self, now: Instant) {
@@ -209,18 +233,18 @@ impl PendingChange {
             && self.retry_at.is_none_or(|retry_at| now >= retry_at)
     }
 
-    fn take(&mut self, now: Instant) -> Option<ChangeKind> {
+    fn take(&mut self, now: Instant) -> Option<AssetChange> {
         if !self.ready(now) {
             return None;
         }
         self.retry_at = None;
-        self.batch.take().map(|batch| batch.kind)
+        self.batch.take().map(|batch| batch.change)
     }
 }
 
-fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<ChangeKind> {
+fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<AssetChange> {
     let (paths, topology, uncertain) = match event {
-        Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount),
+        Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount.into()),
         Ok(event) => {
             if event.kind.is_access()
                 && event.kind != EventKind::Access(AccessKind::Close(AccessMode::Write))
@@ -239,29 +263,32 @@ fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<
             );
             (event.paths, topology, uncertain)
         }
-        Err(error) if error.paths.is_empty() => return Some(ChangeKind::Remount),
+        Err(error) if error.paths.is_empty() => return Some(ChangeKind::Remount.into()),
         Err(error) => (error.paths, true, true),
     };
-    paths
-        .iter()
-        .filter_map(|path| {
-            if topology && root.starts_with(path) {
-                return Some(ChangeKind::Remount);
+    let mut change = AssetChange::from(ChangeKind::Content);
+    for path in paths {
+        if topology && root.starts_with(&path) {
+            return Some(ChangeKind::Remount.into());
+        }
+        if let Ok(relative) = path.strip_prefix(root)
+            && !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+        {
+            if topology
+                || uncertain
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("meta"))
+            {
+                change.kind = ChangeKind::Catalogue;
             }
-            let relative = path.strip_prefix(root).ok()?;
-            let visible = !relative.as_os_str().is_empty()
-                && relative
-                    .components()
-                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."));
-            visible.then(|| {
-                if topology || uncertain || path.extension().is_some_and(|ext| ext == "meta") {
-                    ChangeKind::Catalogue
-                } else {
-                    ChangeKind::Content
-                }
-            })
-        })
-        .max()
+            change.paths.insert(path);
+        }
+    }
+    (!change.paths.is_empty()).then_some(change)
 }
 
 struct DirectoryWatches {
@@ -423,4 +450,5 @@ fn refresh_images(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/asset_watch.rs"]
 mod tests;

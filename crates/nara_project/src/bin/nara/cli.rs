@@ -58,6 +58,12 @@ Usage:
     Gameplay uses --log <expected.json> or replay.json in the project directory.
     Perf options: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
     --max-cooked-products, --helper, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
+  nara verify <project> --budget (--budget-report <snapshot-or-trace.json> | --trusted --helper <path>) [--json]
+    --budget-file <limits.ron|json> overrides nara.toml [verify.budget]. Flags override both.
+    --max-vram-mb <MiB>, --max-steady-gpu-allocs <N>, --max-frame-p95-ms <ms>,
+    --max-entities <N>, --max-resident-assets <N>, --trace-out <path.trace.json>.
+    A budget probe runs in the project directory with --budget --json and optional --scene.
+    Add --suite to include its checks alongside the runtime budget gate.
   nara mcp serve <project> [--trusted] [--editor-ipc]
   nara schema <project> [--trusted]
   nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]

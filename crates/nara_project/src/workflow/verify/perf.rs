@@ -95,7 +95,7 @@ pub(super) fn run(
         }
     }
     metrics.max_scene_entities = largest_scene;
-    if let Some(helper) = options.helper.as_deref() {
+    if let Some(helper) = options.perf_helper() {
         if options.trust != ProjectTrust::Trusted {
             report.error(
                 "nara.verify.helper_untrusted",
