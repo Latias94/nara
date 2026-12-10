@@ -38,6 +38,123 @@ fn default_audio_can_be_disabled_by_type_or_id() {
     }
 }
 
+#[cfg(feature = "full-3d")]
+mod audio_occlusion_tests {
+    use nara::{
+        DefaultPlugins,
+        app::{AddPluginsError, App, FixedTime, PluginGroup, PluginGroupBuilder, PluginPlanError},
+        audio::{AudioOcclusion3d, AudioPlugin, SpatialAudio3d},
+        gameplay3d::{AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin},
+        physics3d::Physics3dPlugin,
+        scene::spatial::Spatial3dPlugin,
+    };
+
+    fn occlusion_after_step(app: &mut App) -> f32 {
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                SpatialAudio3d::default(),
+                AudioOcclusion3d {
+                    smoothing_speed: 0.0,
+                    occlusion_factor: 1.0,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        app.world()
+            .get::<AudioOcclusion3d>(entity)
+            .unwrap()
+            .occlusion_factor
+    }
+
+    fn assert_audio_disabled(plugins: PluginGroupBuilder) {
+        let mut app = App::new();
+        app.add_plugins(plugins).unwrap();
+        assert!(!app.has_plugin(AudioPlugin::id()));
+        assert_eq!(occlusion_after_step(&mut app), 1.0);
+    }
+
+    #[test]
+    fn full_3d_can_disable_audio_by_type() {
+        for defaults in [
+            DefaultPlugins::headless(),
+            DefaultPlugins::new("No audio").without_gamepad(),
+        ] {
+            assert_audio_disabled(defaults.build().disable::<AudioPlugin>());
+        }
+    }
+
+    #[test]
+    fn full_3d_can_disable_audio_by_id() {
+        for defaults in [
+            DefaultPlugins::headless(),
+            DefaultPlugins::new("No audio").without_gamepad(),
+        ] {
+            assert_audio_disabled(defaults.build().disable_id(AudioPlugin::id()));
+        }
+    }
+
+    #[test]
+    fn default_occlusion_runs_with_audio_and_can_be_disabled_by_id() {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        assert!(app.has_plugin(AUDIO_OCCLUSION_3D_PLUGIN_ID));
+        assert_eq!(occlusion_after_step(&mut app), 0.0);
+
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins::headless()
+                .build()
+                .disable_id(AUDIO_OCCLUSION_3D_PLUGIN_ID),
+        )
+        .unwrap();
+        assert!(app.has_plugin(AudioPlugin::id()));
+        assert!(!app.has_plugin(AUDIO_OCCLUSION_3D_PLUGIN_ID));
+        assert_eq!(occlusion_after_step(&mut app), 1.0);
+    }
+
+    #[test]
+    fn default_occlusion_uses_audio_added_before_startup() {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless().build().disable::<AudioPlugin>())
+            .unwrap();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        assert_eq!(occlusion_after_step(&mut app), 0.0);
+    }
+
+    #[test]
+    fn full_3d_can_disable_physics_without_activating_its_default_bridges() {
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins::headless()
+                .build()
+                .disable::<Physics3dPlugin>(),
+        )
+        .unwrap();
+        assert!(app.has_plugin(AudioPlugin::id()));
+        assert_eq!(occlusion_after_step(&mut app), 1.0);
+        assert!(
+            !app.world()
+                .contains_resource::<nara::physics3d::PhysicsWorld3d>()
+        );
+    }
+
+    #[test]
+    fn standalone_occlusion_requires_audio() {
+        let mut app = App::new();
+        assert_eq!(
+            app.add_plugins((Spatial3dPlugin, Physics3dPlugin, AudioOcclusion3dPlugin))
+                .err(),
+            Some(AddPluginsError::Plan(PluginPlanError::MissingPlugin {
+                plugin: AUDIO_OCCLUSION_3D_PLUGIN_ID,
+                required: AudioPlugin::id(),
+            }))
+        );
+    }
+}
+
 #[cfg(all(
     feature = "desktop-winit",
     feature = "render-wgpu",

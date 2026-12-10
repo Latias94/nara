@@ -7,7 +7,11 @@ use super::DebugDrawLayers;
 #[cfg(feature = "nav-3d")]
 use super::{Color, Vec3};
 #[cfg(feature = "nav-3d")]
-use nara_nav::{NavAgent3d, NavMeshQuery, NavObstacle3d, OffMeshLink3d};
+use nara_ecs::Entity;
+#[cfg(feature = "nav-3d")]
+use nara_nav::{
+    NavAgent3d, NavMeshQuery, NavObstacle3d, NavObstacleShape3d, NavTileObstacle, OffMeshLink3d,
+};
 #[cfg(feature = "nav-3d")]
 use nara_scene::spatial::GlobalTransform3d;
 
@@ -82,11 +86,11 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
             draw.line(a + LIFT, b + LIFT, color);
         }
     }
-    if let Some(mut obstacles) = world.try_query::<(&GlobalTransform3d, &NavObstacle3d)>() {
-        for (pose, obstacle) in obstacles.iter(world) {
-            obstacle_lines(pose.translation(), *obstacle, |from, to| {
-                draw.line(from, to, Color::rgb(1.0, 0.4, 0.23));
-            });
+    if let Some(mut obstacles) = world.try_query::<(Entity, &GlobalTransform3d, &NavObstacle3d)>() {
+        for (entity, pose, obstacle) in obstacles.iter(world) {
+            if let Some(obstacle) = NavTileObstacle::new(entity, *obstacle, pose.affine()) {
+                draw_obstacle(draw, obstacle, Color::rgb(1.0, 0.4, 0.23));
+            }
         }
     }
     if let Some(links) = world.get_resource::<DebugNavLinks3d>() {
@@ -99,12 +103,30 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
 }
 
 #[cfg(feature = "nav-3d")]
-fn obstacle_lines(base: Vec3, obstacle: NavObstacle3d, line: impl FnMut(Vec3, Vec3)) {
-    let (radius, height) = (obstacle.radius, obstacle.height);
-    if obstacle.enabled && radius.is_finite() && height.is_finite() && radius > 0.0 && height > 0.0
-    {
-        let caps = [base + Vec3::Y * height, base];
-        super::cylinder_lines(caps, [Vec3::X * radius, Vec3::Z * radius], line);
+fn draw_obstacle(draw: &mut super::DebugDraw3d, obstacle: NavTileObstacle, color: Color) {
+    let world = obstacle.world_transform;
+    let center = world.translation.into();
+    match obstacle.shape {
+        NavObstacleShape3d::Box { half_extents } => draw.box_outline(
+            super::box_corners_3d(-half_extents, half_extents, |local| {
+                world.transform_point3(local)
+            }),
+            color,
+        ),
+        NavObstacleShape3d::Cylinder {
+            radius,
+            half_height,
+        } => {
+            let caps =
+                [Vec3::Y, Vec3::NEG_Y].map(|axis| world.transform_point3(axis * half_height));
+            let axes = [Vec3::X, Vec3::Z].map(|axis| world.transform_vector3(axis * radius));
+            super::cylinder_lines(caps, axes, |from, to| draw.line(from, to, color));
+        }
+        NavObstacleShape3d::Sphere { radius } => {
+            let axes =
+                [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| world.transform_vector3(axis * radius));
+            super::sphere_axes(draw, center, axes, color);
+        }
     }
 }
 
@@ -118,91 +140,6 @@ fn link_lines(start: Vec3, end: Vec3, mut line: impl FnMut(Vec3, Vec3)) {
         for anchor in [start, end] {
             line(anchor - marker, anchor + marker);
         }
-    }
-}
-
-#[cfg(all(test, feature = "nav-3d"))]
-#[test]
-fn navigation_lines_show_cylinder_height_and_link_anchors() {
-    let mut lines = Vec::new();
-    obstacle_lines(Vec3::X, NavObstacle3d::default(), |a, b| lines.push((a, b)));
-    assert_eq!(lines.len(), 52);
-    assert!(lines.contains(&(Vec3::new(1.3, 1.75, 0.0), Vec3::new(1.3, 0.0, 0.0))));
-
-    lines.clear();
-    link_lines(Vec3::ZERO, Vec3::Y, |a, b| lines.push((a, b)));
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0], (Vec3::ZERO, Vec3::Y));
-    assert_eq!((lines[1].0 + lines[1].1) * 0.5, Vec3::ZERO);
-    assert_eq!((lines[2].0 + lines[2].1) * 0.5, Vec3::Y);
-}
-
-#[cfg(all(test, feature = "nav-3d"))]
-#[test]
-fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
-    use nara_app::RuntimeTimeSettings;
-    use nara_scene::spatial::Transform3d;
-    use std::time::Duration;
-
-    let mut app = App::new();
-    app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
-    #[cfg(not(feature = "render-3d"))]
-    app.add_systems(
-        CoreStage::Extract,
-        nara_scene::spatial::propagate_spatial_3d,
-    )
-    .unwrap();
-    let world = app.world_mut().unwrap();
-    let parent = world
-        .spawn((Transform3d::IDENTITY, NavObstacle3d::default()))
-        .id();
-    #[cfg(feature = "render-3d")]
-    {
-        use nara_asset::model::{SkeletonAsset, SkeletonJoint};
-        use nara_core::Affine3A;
-        use nara_render_3d::MeshSkin3d;
-        use nara_scene::spatial::ChildOf;
-        use std::sync::Arc;
-
-        let child = world
-            .spawn((Transform3d::from_translation(Vec3::Y), ChildOf(parent)))
-            .id();
-        let joint = |name: &str, parent| SkeletonJoint {
-            name: name.into(),
-            parent,
-            local_transform: Affine3A::IDENTITY,
-            inverse_bind: Affine3A::IDENTITY,
-        };
-        let skeleton =
-            Arc::new(SkeletonAsset::new(vec![joint("root", None), joint("tip", Some(0))]).unwrap());
-        world.spawn(MeshSkin3d::new(skeleton, vec![parent, child]).unwrap());
-    }
-    world.resource_mut::<RuntimeTimeSettings>().set_paused(true);
-    let frame = app.update_with_delta(Duration::ZERO).unwrap();
-    assert!(frame.status.simulation_paused);
-    let world = app.world_mut().unwrap();
-    world.get_mut::<Transform3d>(parent).unwrap().translation = Vec3::X * 10.0;
-    for (skeletons, navigation) in [(true, true), (false, true), (true, false), (false, false)] {
-        *app.world_mut().unwrap().resource_mut::<DebugDrawLayers>() = DebugDrawLayers {
-            skeletons,
-            navigation,
-            ..Default::default()
-        };
-        app.update_with_delta(Duration::ZERO).unwrap();
-        let geometry = app.world().resource::<DeveloperDebugGeometry>();
-        let lines = geometry.three_d.lines().to_vec();
-        let expected =
-            52 * usize::from(navigation) + usize::from(skeletons && cfg!(feature = "render-3d"));
-        assert_eq!(lines.len(), expected);
-        assert!(
-            lines
-                .iter()
-                .flat_map(|line| line.points)
-                .all(|point| (point.x - 10.0).abs() < 1.0)
-        );
-        app.update_with_delta(Duration::ZERO).unwrap();
-        let rebuilt = app.world().resource::<DeveloperDebugGeometry>();
-        assert_eq!(rebuilt.three_d.lines(), lines);
     }
 }
 
@@ -237,3 +174,7 @@ fn skeletons(draw: &mut super::DebugDraw3d, world: &World) {
         }
     }
 }
+
+#[cfg(all(test, feature = "nav-3d"))]
+#[path = "../../tests/unit/debug_draw/developer.rs"]
+mod tests;

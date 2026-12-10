@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
     AssetProductRef,
-    model::{Material3dDescriptor, MaterialAlphaMode, MeshTopology},
+    model::{Material3dDescriptor, MaterialAlphaMode, MeshTopology, ShadingModel3d},
 };
 use nara_render_core::material::{
     CompiledMaterial3d, MAX_PSO_MANIFEST_BYTES, MaterialLayoutTier, PsoAlphaMode, PsoManifest,
@@ -28,6 +28,7 @@ pub(super) struct PsoProducts {
 pub(super) struct Surface {
     alpha: PsoAlphaMode,
     double_sided: bool,
+    transmission: bool,
 }
 
 impl Default for Surface {
@@ -35,6 +36,7 @@ impl Default for Surface {
         Self {
             alpha: PsoAlphaMode::Opaque,
             double_sided: false,
+            transmission: false,
         }
     }
 }
@@ -48,6 +50,8 @@ impl From<&Material3dDescriptor> for Surface {
                 MaterialAlphaMode::Blend => PsoAlphaMode::Blend,
             },
             double_sided: material.double_sided,
+            transmission: material.shading_model == ShadingModel3d::Pbr
+                && material.transmission_factor > 0.0,
         }
     }
 }
@@ -173,9 +177,11 @@ fn variant(
     custom_shader: Option<AssetProductRef>,
     shader: Shader,
 ) -> PsoManifestEntry {
+    let uses_scene_color =
+        shader.uses_scene_color || (custom_shader.is_none() && surface.transmission);
     let mut passes = PsoPassMask::MESH | PsoPassMask::OUTLINE | PsoPassMask::WIREFRAME;
     if surface.alpha != PsoAlphaMode::Blend {
-        if !shader.uses_scene_color {
+        if !uses_scene_color {
             passes = passes | PsoPassMask::DEPTH;
         }
         if topology == MeshTopology::TriangleList {
@@ -187,7 +193,7 @@ fn variant(
         alpha: surface.alpha,
         topology,
         double_sided: surface.double_sided,
-        uses_scene_color: shader.uses_scene_color,
+        uses_scene_color,
         custom_shader,
         shader_digest: Some(shader.digest),
         passes,

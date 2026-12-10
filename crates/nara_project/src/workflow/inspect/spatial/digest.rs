@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, path::Path};
 
-use nara_core::{Aabb3d, Affine2, AssetId, DocumentId, EntityUuid, Vec2};
+use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, DocumentId, EntityUuid, Vec2};
 use nara_reflect::{ComponentTypeId, Schema};
+use nara_render_data::MultiMesh3d;
 use nara_scene::{
     authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab},
     components::{
@@ -55,7 +56,7 @@ pub struct SpatialDigestEntity {
     pub prefab_child_path: Option<Vec<EntityUuid>>,
     /// World XY bounds of authored sprites, tile grids, and known solid collision shapes.
     pub bounds_hint_2d: Option<SpatialBoundsHint<[f32; 2]>>,
-    /// World XYZ bounds of known rest-pose meshes and solid collision shapes.
+    /// World XYZ bounds of known rest-pose meshes, visible mesh instances, and solid collision shapes.
     pub bounds_hint_3d: Option<SpatialBoundsHint<[f32; 3]>>,
 }
 
@@ -139,6 +140,7 @@ pub fn inspect_spatial_digest(
                         Transform3d::COMPONENT_ID
                             | Camera3dSource::COMPONENT_ID
                             | Mesh3dSource::COMPONENT_ID
+                            | MultiMesh3d::COMPONENT_ID
                     )
                 })
             });
@@ -275,10 +277,36 @@ fn solid_render_bounds(
         match meshes
             .mesh(source.mesh)
             .map_err(|error| error.to_string())
-            .and_then(|mesh| transformed_bounds(mesh.bounds(), frame))
+            .and_then(|mesh| transformed_bounds(mesh.bounds(), frame.affine))
         {
             Ok(mesh) => include(&mut bounds, mesh.min().to_array(), mesh.max().to_array()),
             Err(error) => bounds_diagnostic::<Mesh3dSource>(scene, row.id, diagnostics, error),
+        }
+    }
+    if let Some(multi) = row.typed::<MultiMesh3d>().ok().flatten() {
+        let instances = multi.visible_instances();
+        let mesh_bounds = multi
+            .mesh_source
+            .filter(|_| instances.iter().any(|instance| instance.bounds.is_none()))
+            .and_then(|source| match meshes.mesh(source) {
+                Ok(mesh) => Some(mesh.bounds()),
+                Err(error) => {
+                    bounds_diagnostic::<MultiMesh3d>(scene, row.id, diagnostics, error.to_string());
+                    None
+                }
+            });
+        let mut transform_error = None;
+        for instance in instances {
+            let Some(local_bounds) = instance.bounds.or(mesh_bounds) else {
+                continue;
+            };
+            match transformed_bounds(local_bounds, frame.affine * instance.transform) {
+                Ok(world) => include(&mut bounds, world.min().to_array(), world.max().to_array()),
+                Err(error) => transform_error = Some(error),
+            }
+        }
+        if let Some(error) = transform_error {
+            bounds_diagnostic::<MultiMesh3d>(scene, row.id, diagnostics, error);
         }
     }
     if let Some(source) = row.typed::<ModelScene3dSource>().ok().flatten() {
@@ -293,7 +321,7 @@ fn solid_render_bounds(
                         let mesh = meshes
                             .mesh(primitive.mesh)
                             .map_err(|error| error.to_string())?;
-                        let mesh = transformed_bounds(mesh.bounds(), frame)?;
+                        let mesh = transformed_bounds(mesh.bounds(), frame.affine)?;
                         include(&mut bounds, mesh.min().to_array(), mesh.max().to_array());
                     }
                 }
@@ -306,9 +334,9 @@ fn solid_render_bounds(
     bounds
 }
 
-fn transformed_bounds(bounds: Aabb3d, frame: World3d) -> Result<Aabb3d, String> {
+fn transformed_bounds(bounds: Aabb3d, transform: Affine3A) -> Result<Aabb3d, String> {
     bounds
-        .transformed(frame.affine)
+        .transformed(transform)
         .ok_or_else(|| "World bounds are outside the finite coordinate range.".into())
 }
 

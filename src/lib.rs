@@ -7,8 +7,6 @@ pub mod debug_draw;
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
 pub use nara_audio as audio;
-#[cfg(feature = "render-3d")]
-pub use nara_gameplay_3d as gameplay3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -19,8 +17,6 @@ pub use nara_physics2d as physics2d;
 pub use nara_physics3d as physics3d;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
 pub use nara_render_2d as render2d;
-#[cfg(feature = "render-3d")]
-pub use nara_render_3d as render3d;
 #[cfg(any(
     feature = "material-authoring",
     feature = "runtime-2d",
@@ -40,6 +36,8 @@ pub use nara_render_core::gpu as render_wgpu;
 pub use nara_render_data as render_data;
 #[cfg(feature = "world-3d")]
 pub use nara_world_3d as world3d;
+#[cfg(feature = "render-3d")]
+pub use {nara_gameplay_3d as gameplay3d, nara_render_3d as render3d};
 /// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
@@ -136,11 +134,12 @@ mod live_bridge_plugin {
     .with_observer(observe_live_startup);
 }
 #[cfg(feature = "runtime-core")]
-pub use nara_reflect::SchemaValue;
-#[cfg(feature = "runtime-core")]
-pub use {nara_app as app, nara_asset as asset, nara_core as core, nara_ecs as ecs};
-#[cfg(feature = "runtime-core")]
-pub use {nara_app::tasks, nara_reflect as reflect, nara_scene as scene};
+pub use {
+    nara_app::{self as app, tasks},
+    nara_asset as asset, nara_core as core, nara_ecs as ecs,
+    nara_reflect::{self as reflect, SchemaValue},
+    nara_scene as scene,
+};
 
 #[cfg(feature = "runtime-core")]
 extern crate self as nara;
@@ -162,14 +161,15 @@ pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
-    pub use nara_app::CoreStage::{
-        Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
-    };
-    pub use nara_app::StartupStage::Scene as Startup;
     pub use nara_app::{
-        AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage, FixedTime,
-        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration,
-        PluginError, PluginGroup, PluginId, RealTime, RuntimeInstance, RuntimeState, StartupStage,
+        AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
+        CoreStage::{
+            Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
+        },
+        FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, PluginCategory,
+        PluginDeclaration, PluginError, PluginGroup, PluginId, RealTime, RuntimeInstance,
+        RuntimeState, StartupStage,
+        StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime,
     };
     #[cfg(any(
@@ -261,20 +261,16 @@ pub mod prelude {
     #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d,
-        ColliderShape2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, ContactEvent2d,
-        ContactForceEvent2d, ContactPair2d, Damping2d, Dominance2d, ExternalForce2d,
-        ExternalForceAtPoint2d, ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d,
-        Joint2d, JointKind2d, LockedAxes2d, MassProperties2d, OneWayCollider2d,
-        OneWayPassThrough2d, Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d,
-        PhysicsAreaOverrideMode, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
+        ColliderShape2d, CollisionEvent, CollisionGroups2d, CollisionLayerMask, CompoundBox2d,
+        CompoundCollider2d, ContactEvent2d, ContactForceEvent2d, ContactPair2d, Damping2d,
+        Dominance2d, ExternalForce2d, ExternalForceAtPoint2d, ExternalImpulse2d,
+        ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d,
+        MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, Physics2dSet,
+        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsInterpolation,
+        PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
         PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
         PlatformerJumpTimers, PlatformerMovement, PointGravity2d, PointProjection2d, RigidBody2d,
-        Sensor2d, Teleport2d, TopDownCharacter, Velocity2d, builtin_physics2d_schemas,
-    };
-    #[cfg(feature = "physics-2d")]
-    pub use nara_physics2d::{
-        CollisionEvent, CollisionLayerMask, PhysicsInterpolation, PhysicsInterpolationSettings,
-        SensorEvent,
+        Sensor2d, SensorEvent, Teleport2d, TopDownCharacter, Velocity2d, builtin_physics2d_schemas,
     };
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{
@@ -297,45 +293,38 @@ pub mod prelude {
     };
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue};
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator};
-    #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::camera::{
-        CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
-        CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d,
-        ParallaxLayer2d, VirtualCamera2d,
-    };
-    #[cfg(feature = "presentation-2d")]
-    pub use nara_render_2d::lighting::{
-        LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
-    };
-    #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
-    pub use nara_render_2d::mesh2d::Mesh2dSourceHydrationPlugin;
-    #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::mesh2d::{
-        Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex,
-    };
-    #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::particles::{
-        EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
-        ParticleEmitterState2d, ParticlePlugin,
-    };
-    #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
-    pub use nara_render_2d::sprite::SpriteSourceHydrationPlugin;
-    #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::sprite::{Sprite, SpriteAnchor, SpriteMaterial, TextureRegion};
-    #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::tilemap::{
-        TileAtlasLayout, TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex,
-        TileLayer, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSet, TileSetAsset,
-        TileTerrain, TileTerrainId, Tilemap,
-    };
-    #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::{
         Camera2d, Camera2dPlugin, Pickable2d, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
+        animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator},
+        camera::{
+            CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
+            CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d,
+            CameraTracking2d, ParallaxLayer2d, VirtualCamera2d,
+        },
+        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
+        particles::{
+            EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
+            ParticleEmitterState2d, ParticlePlugin,
+        },
         pick_2d,
+        sprite::{Sprite, SpriteAnchor, SpriteMaterial, TextureRegion},
+        tilemap::{
+            TileAtlasLayout, TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex,
+            TileLayer, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSet,
+            TileSetAsset, TileTerrain, TileTerrainId, Tilemap,
+        },
     };
     #[cfg(feature = "presentation-2d")]
-    pub use nara_render_2d::{Trail2d, Trail2dState};
+    pub use nara_render_2d::{
+        Trail2d, Trail2dState,
+        lighting::{
+            LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
+        },
+    };
+    #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
+    pub use nara_render_2d::{
+        mesh2d::Mesh2dSourceHydrationPlugin, sprite::SpriteSourceHydrationPlugin,
+    };
     #[cfg(feature = "render-3d")]
     pub use nara_render_3d::vfx::{
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
@@ -379,15 +368,10 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_core::{ClearColor, RenderPlugin, WorldCanvas, WorldPointer};
-    #[cfg(any(
-        feature = "runtime-2d",
-        feature = "presentation-ui",
-        feature = "render-wgpu"
-    ))]
     pub use nara_render_core::{
-        Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket,
-        RenderImageTargets, RenderTarget, RenderTargetDependency, ViewLoadOp,
+        ClearColor, Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d,
+        RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget, RenderTargetDependency,
+        ViewLoadOp, WorldCanvas, WorldPointer,
     };
     #[cfg(any(
         feature = "runtime-2d",

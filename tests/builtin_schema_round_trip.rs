@@ -27,10 +27,12 @@ use nara::{
     audio::PlaybackState,
     prelude::*,
     reflect::{
-        BitmaskPatch, ComponentFieldPath, ComponentSchema, ComponentSchemaCatalog, ComponentTypeId,
-        ComponentValue, SchemaHash, SetPatch, component_registry,
+        BitmaskPatch, ComponentCapability, ComponentFieldPath, ComponentSchema,
+        ComponentSchemaCatalog, ComponentTypeId, ComponentValue, SchemaHash, SetPatch,
+        component_registry,
     },
     render_core::RenderViewId,
+    render_data::{CanvasGroup2d, ClipMask2d, Lightmap3dSource, MultiMesh2d},
     render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
     render3d::{LodSettings3d, ShadowLodPolicy},
     scene::{
@@ -88,10 +90,10 @@ fn new_schemas() -> Vec<ComponentSchema> {
 
 #[test]
 fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
-    fn check<T: Default + Schema>(
+    fn check_schema<T: Schema>(
         catalog: &ComponentSchemaCatalog,
         runtime: &ComponentSchemaCatalog,
-    ) {
+    ) -> ComponentSchema {
         let direct = T::type_schema().unwrap();
         let normalized = ComponentSchemaCatalog::from_components([direct.clone()]).unwrap();
         let schema = &normalized.components()[0];
@@ -109,31 +111,39 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         assert_eq!(hash, direct.postcard_schema_hash());
         assert_eq!(hash, SchemaHash::from_hex(&hash.to_hex()).unwrap());
         assert_ne!(hash.as_bytes(), &[0; 32]);
-        let native = T::default();
-        let initial = schema.authoring_initial_value().unwrap();
-        assert_eq!(
-            initial,
-            &native.encode_component().unwrap(),
-            "{}",
-            schema.id()
-        );
-        assert_eq!(
-            initial,
-            T::type_schema().unwrap().authoring_initial_value().unwrap()
-        );
+        schema.clone()
+    }
+
+    fn check_postcard<T: Schema>(schema: &ComponentSchema, native: T) -> ComponentValue {
+        let value = native.encode_component().unwrap();
         let bytes = native.encode_postcard().unwrap();
         assert_eq!(
-            schema.encode_postcard_value(initial).unwrap(),
+            schema.encode_postcard_value(&value).unwrap(),
             bytes,
             "{}",
             schema.id()
         );
         assert_eq!(
-            &T::decode_postcard(&bytes)
+            T::decode_postcard(&bytes)
                 .unwrap()
                 .encode_component()
                 .unwrap(),
-            initial
+            value
+        );
+        value
+    }
+
+    fn check_default<T: Default + Schema>(
+        catalog: &ComponentSchemaCatalog,
+        runtime: &ComponentSchemaCatalog,
+    ) {
+        let schema = check_schema::<T>(catalog, runtime);
+        let value = check_postcard(&schema, T::default());
+        assert_eq!(
+            schema.authoring_initial_value(),
+            Some(&value),
+            "{}",
+            schema.id()
         );
     }
 
@@ -147,12 +157,24 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         .collect();
     macro_rules! check_components {
         ($($component:ty),+ $(,)?) => {{
-            $(check::<$component>(&catalog, runtime);)+
-            assert_eq!(ids, BTreeSet::from([$(<$component>::COMPONENT_ID),+]));
+            $(check_default::<$component>(&catalog, runtime);)+
+            assert_eq!(ids, BTreeSet::from([
+                $(<$component>::COMPONENT_ID,)+
+                Mesh2dSource::COMPONENT_ID,
+                VehicleWheelState3d::COMPONENT_ID,
+            ]));
         }};
     }
     check_components!(
         RenderLayers,
+        CanvasGroup2d,
+        ClipMask2d,
+        MultiMesh2d,
+        MultiMesh3d,
+        AreaLight3d,
+        LightCookie3d,
+        ReflectionCapture3d,
+        MaterialInstanceData3d,
         NotShadowCaster,
         NotShadowReceiver,
         Unlit2d,
@@ -164,20 +186,51 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         ParallaxLayer2d,
         Trail2d,
         CameraBounds2d,
+        CameraFraming2d,
         CameraRig2d,
         CameraShake2d,
+        CameraShake3d,
         ParticleEmitter2d,
         LodGroup3d,
         LodSettings3d,
         Outline3d,
         ProceduralSky,
         GtaoSettings,
+        DepthOfFieldSettings,
+        MotionBlurSettings,
+        SsrSettings,
+        TaaSettings,
+        VolumetricFog3d,
+        FogVolume3d,
         EnvironmentSettings3d,
         OrbitCamera3d,
         SpringArm3d,
         WorldUi3d,
+        AtmosphericSky3d,
+        DayNightCycle3d,
+        AutoExposure3d,
+        WorldWind3d,
+        GpuParticleEmitter3d,
+        Water3d,
+        VolumetricClouds3d,
+        VolumetricGodrays3d,
+        WorldInteractor3d,
+        WaterFloater3d,
+        Terrain3dSource,
+        FoliageField3dSource,
+        VirtualCamera3d,
+        CameraBrain3d,
+        TwoBoneIk3d,
+        LookAtIk3d,
+        BoneSocket,
+        Lightmap3dSource,
+        LightmapAtlas3d,
+        IrradianceProbe3d,
         AudioStreamPlayer,
         AudioOcclusion,
+        AudioOcclusion3d,
+        PhysicsArea2d,
+        OneWayCollider2d,
         CollisionGroups2d,
         PhysicsMaterial2d,
         Damping2d,
@@ -189,6 +242,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         MassProperties2d,
         Velocity2d,
         RigidBody2d,
+        PhysicsArea3d,
         CollisionGroups3d,
         PhysicsMaterial3d,
         Damping3d,
@@ -198,9 +252,35 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         Dominance3d,
         MassProperties3d,
         Velocity3d,
+        RaycastVehicle3d,
+        VehicleWheel3d,
+        VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 47);
+    assert_eq!(ids.len(), 92);
+
+    let mesh = check_schema::<Mesh2dSource>(&catalog, runtime);
+    assert!(mesh.authoring_initial_value().is_none());
+    check_postcard(
+        &mesh,
+        Mesh2dSource {
+            mesh: AssetProductRef::primary(MESH.parse().unwrap()),
+            texture: None,
+            tint: Color::WHITE,
+            alpha_mode: AlphaMode2d::default(),
+            z_order: 0.0,
+        },
+    );
+
+    let wheel_state = check_schema::<VehicleWheelState3d>(&catalog, runtime);
+    assert!(wheel_state.authoring_initial_value().is_none());
+    let inspect = BTreeSet::from([ComponentCapability::Inspect]);
+    assert_eq!(wheel_state.capabilities, inspect);
+    assert_eq!(wheel_state.fields().len(), 6);
+    for field in wheel_state.fields() {
+        assert_eq!(field.capabilities, inspect, "{}", field.path());
+    }
+    check_postcard(&wheel_state, VehicleWheelState3d::default());
 }
 
 fn project(root: &Path) -> std::path::PathBuf {
@@ -272,11 +352,12 @@ template Status {
     let mut document = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(LEFT.parse().unwrap(), "Authored subsystems");
     for schema in new_schemas() {
-        let initial = schema.authoring_initial_value().unwrap().clone();
-        row.components.insert(
-            schema.id().clone(),
-            SceneComponent::known(schema.version(), initial),
-        );
+        if let Some(initial) = schema.authoring_initial_value() {
+            row.components.insert(
+                schema.id().clone(),
+                SceneComponent::known(schema.version(), initial.clone()),
+            );
+        }
     }
     let panel = WorldUi3d::from_document(
         AssetProductRef::primary(PANEL.parse().unwrap()),
@@ -400,6 +481,67 @@ template Status {
         );
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn vehicle_and_audio_occlusion_settings_round_trip_through_cook() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets = project(temp.path());
+    let mut document = SceneDocument::new(SCENE.parse().unwrap());
+    let mut chassis = SceneEntity::new(LEFT.parse().unwrap(), "Chassis");
+    let mut wheel = SceneEntity::new(RIGHT.parse().unwrap(), "Wheel");
+    wheel.parent = Some(chassis.id);
+    let occlusion = AudioOcclusion3d {
+        occluded_cutoff_hz: 750.0,
+        clear_cutoff_hz: 14_000.0,
+        max_gain_attenuation_db: 11.0,
+        smoothing_speed: 7.0,
+        occlusion_factor: 0.0,
+    };
+    let vehicle = RaycastVehicle3d {
+        max_steering_angle: 0.4,
+        anti_roll_stiffness: 4_500.0,
+        ..Default::default()
+    };
+    let input = VehicleInput3d {
+        throttle: 0.75,
+        steering: -0.25,
+        brake: 0.5,
+        handbrake: 0.125,
+    };
+    let suspension = VehicleWheel3d {
+        mount: Vec3::new(1.1, 0.2, -1.25),
+        axle: 2,
+        steerable: true,
+        radius: 0.37,
+        drive_force: 6_000.0,
+        ..Default::default()
+    };
+    chassis.set(&occlusion).unwrap();
+    chassis.set(&vehicle).unwrap();
+    chassis.set(&input).unwrap();
+    wheel.set(&suspension).unwrap();
+    document.entities.extend([chassis, wheel]);
+    let registry = registry();
+    let ron = document
+        .to_ron_with(registry.catalog().components())
+        .unwrap();
+    fs::write(assets.join("example.scene.ron"), ron).unwrap();
+
+    let mut app = app();
+    let instance = spawn_scene(&mut app, cooked_source(temp.path()));
+    let chassis = entity(&app, instance, LEFT);
+    let wheel = entity(&app, instance, RIGHT);
+    let world = app.world();
+    assert_eq!(world.get::<AudioOcclusion3d>(chassis), Some(&occlusion));
+    assert_eq!(world.get::<RaycastVehicle3d>(chassis), Some(&vehicle));
+    assert_eq!(world.get::<VehicleInput3d>(chassis), Some(&input));
+    assert_eq!(world.get::<VehicleWheel3d>(wheel), Some(&suspension));
+    assert_eq!(world.get::<ChildOf>(wheel).unwrap().parent(), chassis);
+    assert_eq!(
+        world.get::<VehicleWheelState3d>(wheel),
+        Some(&VehicleWheelState3d::default())
+    );
 }
 
 #[test]

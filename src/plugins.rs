@@ -25,6 +25,8 @@ impl PluginGroup for MinimalPlugins {
 }
 
 /// Installs the game plugins selected by the enabled Cargo features.
+/// The default 3D physics bridges activate at startup when their dependencies are installed.
+/// Use `disable_id` with the bridge's plugin ID to opt out of a bridge in the built group.
 #[derive(Clone, Debug)]
 pub struct DefaultPlugins {
     #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
@@ -222,9 +224,11 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_gameplay_3d::PosePostProcessPlugin>()
             .add_default::<nara_gameplay_3d::AnimationRetargetPlugin>();
         #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
-        let plugins = plugins.add_default::<nara_gameplay_3d::Ragdoll3dPlugin>();
+        let plugins =
+            plugins.add_default::<bridges::Conditional<nara_gameplay_3d::Ragdoll3dPlugin>>();
         #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
-        let plugins = plugins.add_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>();
+        let plugins =
+            plugins.add_default::<bridges::Conditional<nara_gameplay_3d::AudioOcclusion3dPlugin>>();
         #[cfg(feature = "world-3d")]
         let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
@@ -286,6 +290,54 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
         plugins
+    }
+}
+
+#[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+mod bridges {
+    use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError};
+    use nara_gameplay_3d::{RAGDOLL_3D_PLUGIN_ID, Ragdoll3dPlugin};
+
+    pub(super) trait DefaultBridge: Plugin {
+        const DEFAULT_DECLARATION: PluginDeclaration;
+    }
+
+    impl DefaultBridge for Ragdoll3dPlugin {
+        const DEFAULT_DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(RAGDOLL_3D_PLUGIN_ID, PluginCategory::Runtime);
+    }
+
+    #[cfg(feature = "audio")]
+    impl DefaultBridge for nara_gameplay_3d::AudioOcclusion3dPlugin {
+        const DEFAULT_DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            nara_gameplay_3d::AUDIO_OCCLUSION_3D_PLUGIN_ID,
+            PluginCategory::Runtime,
+        );
+    }
+
+    #[derive(Default)]
+    pub(super) struct Conditional<P>(P);
+
+    impl<P: DefaultBridge> Plugin for Conditional<P> {
+        fn declaration() -> &'static PluginDeclaration {
+            &P::DEFAULT_DECLARATION
+        }
+
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            // The occlusion probe schema is needed for synchronous scene loads during setup.
+            self.0.finish(app)
+        }
+
+        fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+            if P::declaration()
+                .requires_plugins
+                .iter()
+                .all(|&id| app.has_plugin(id))
+            {
+                self.0.build(app)?;
+            }
+            Ok(())
+        }
     }
 }
 

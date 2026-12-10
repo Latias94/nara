@@ -32,8 +32,9 @@ use nara_render_core::{
     shader::validate_post_process_wgsl,
 };
 use nara_render_data::{
-    FoliageField3dSource, IrradianceProbe3d, LightmapAtlas3d, LodGroup3d, Mesh2dSource,
-    MultiMesh2d, ParticleEmitter2d, SpriteMaterialData, Terrain3dSource, WorldUi3d, WorldUiSource,
+    FoliageField3dSource, IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d,
+    Mesh2dSource, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, SpriteMaterialData, Terrain3dSource,
+    WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -1001,6 +1002,8 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
         .and_then(|registry| registry.register::<LodGroup3d>())
         .and_then(|registry| registry.register::<Mesh2dSource>())
         .and_then(|registry| registry.register::<MultiMesh2d>())
+        .and_then(|registry| registry.register::<MultiMesh3d>())
+        .and_then(|registry| registry.register::<LightCookie3d>())
         .and_then(|registry| registry.register::<WorldUi3d>())
         .and_then(|registry| registry.register::<ParticleEmitter2d>())
         .and_then(|registry| registry.register::<Terrain3dSource>())
@@ -1053,6 +1056,24 @@ fn record_component_links(
             .map(|source| source.material);
         if let Some(mesh) = row.get::<Mesh3dSource>() {
             links.record_draw(owner, mesh.mesh, material);
+        }
+        if let Some(multi) = row.get::<MultiMesh3d>() {
+            if let Some(mesh) = multi.mesh_source {
+                links
+                    .product_kinds
+                    .push((owner, mesh, NpakEntryKind::Mesh, true));
+                links.record_draw(owner, mesh, multi.material_source.or(material));
+            }
+            if let Some(material) = multi.material_source {
+                links
+                    .product_kinds
+                    .push((owner, material, NpakEntryKind::Material3d, true));
+            }
+        }
+        if let Some(image) = row.get::<LightCookie3d>().and_then(|cookie| cookie.image) {
+            links
+                .product_kinds
+                .push((owner, image, NpakEntryKind::Image, true));
         }
         if let Some(model) = row.get::<ModelScene3dSource>() {
             if let Some(material) = model.material {

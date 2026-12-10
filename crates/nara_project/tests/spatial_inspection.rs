@@ -37,6 +37,8 @@ const DOCUMENT: &str = "f2ccaa32-2020-7000-8000-000000000002";
 const PREFAB: &str = "f2ccaa32-2020-7000-8000-000000000003";
 const AUX: &str = "f2ccaa32-2020-7000-8000-000000000004";
 const SCENE_FILE: &str = "room.scene.ron";
+#[cfg(feature = "baozi-importer")]
+const FLOOR_OBJ: &str = "v 0 0 0\nv 0 0 2\nv 2 0 0\nf 1 2 3\n";
 
 fn project(root: &Path) {
     fs::create_dir(root.join("assets")).unwrap();
@@ -620,6 +622,88 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
 
 #[cfg(feature = "baozi-importer")]
 #[test]
+fn digest_unions_world_bounds_of_visible_multimesh_instances() {
+    use nara_asset::AssetProductRef;
+    use nara_core::{Aabb3d, Affine3A, Quat};
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    asset(root, "floor.obj", AUX, "nara.baozi", FLOOR_OBJ);
+
+    let mut parent = entity(60, "Parent");
+    parent
+        .set(&Transform3d::from_xyz(10.0, 20.0, 30.0))
+        .unwrap();
+    let mut host = entity(61, "Mesh instances");
+    host.parent = Some(parent.id);
+    host.set(&Transform3d::from_xyz(1.0, 2.0, 3.0).with_scale(Vec3::new(2.0, 3.0, 4.0)))
+        .unwrap();
+    let host_id = host.id;
+
+    let mut multi = MultiMesh3d::default();
+    multi.mesh_source = Some(AssetProductRef::named(AUX.parse().unwrap(), "mesh:obj:0:0").unwrap());
+    multi.instances = MultiMesh3dInstances::new(vec![
+        MultiMesh3dInstance {
+            transform: Affine3A::from_scale_rotation_translation(
+                Vec3::new(2.0, 1.0, 0.5),
+                Quat::IDENTITY,
+                Vec3::new(1.0, 2.0, 3.0),
+            ),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(-3.0, -2.0, -1.0)),
+            bounds: Aabb3d::new(Vec3::new(-1.0, -1.0, -2.0), Vec3::new(4.0, 1.0, 6.0)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::splat(100.0)),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+
+    let schemas = schemas();
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    scene.entities = vec![host, parent];
+    let all_instances = Some(([3.0, 13.0, 21.0], [215.0, 322.0, 441.0]));
+    for (visible_count, expected) in [
+        (Some(0), None),
+        (Some(1), Some(([13.0, 28.0, 45.0], [21.0, 28.0, 49.0]))),
+        (Some(2), Some(([3.0, 13.0, 21.0], [21.0, 28.0, 53.0]))),
+        (None, all_instances),
+        (Some(u32::MAX), all_instances),
+    ] {
+        multi.visible_count = visible_count;
+        scene.entities[0].set(&multi).unwrap();
+        asset(
+            root,
+            SCENE_FILE,
+            SCENE,
+            "nara.scene",
+            &scene.to_ron_with(schemas.components()).unwrap(),
+        );
+        let report = inspect_spatial_digest(root, None).unwrap();
+        assert!(report.ok, "{:?}", report.diagnostics);
+        let host = report
+            .entities
+            .iter()
+            .find(|row| row.spatial.entity == host_id)
+            .unwrap();
+        assert_eq!(
+            host.bounds_hint_3d
+                .as_ref()
+                .map(|bounds| (bounds.min, bounds.max)),
+            expected,
+            "visible_count={visible_count:?}"
+        );
+    }
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
 fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
     use nara_asset::AssetProductRef;
 
@@ -644,8 +728,7 @@ fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
         "nara.scene",
         &scene.to_ron().unwrap(),
     );
-    let mesh = "v 0 0 0\nv 0 0 2\nv 2 0 0\nf 1 2 3\n";
-    asset(root, "floor.obj", AUX, "nara.baozi", mesh);
+    asset(root, "floor.obj", AUX, "nara.baozi", FLOOR_OBJ);
     let spec = SpatialQuerySpec::Raycast3d {
         origin: [0.5, 4.0, 0.5],
         direction: [0.0, -1.0, 0.0],
@@ -672,7 +755,7 @@ fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
         );
         query
     };
-    let before = inspect(4.0, mesh);
+    let before = inspect(4.0, FLOOR_OBJ);
     let edited = "v 0 1 0\nv 0 1 2\nv 2 1 0\nf 1 2 3\n";
     fs::write(root.join("assets/floor.obj"), edited).unwrap();
     let after = inspect(3.0, edited);

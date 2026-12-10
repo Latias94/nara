@@ -202,9 +202,13 @@ pub fn joints_3d(draw: &mut DebugDraw3d, world: &World, color: Color) {
 
 #[cfg(feature = "physics-3d")]
 fn collider_3d(draw: &mut DebugDraw3d, shape: &Collider3d, pose: PhysicsPose3d, color: Color) {
+    let to_world = |point| pose.translation + pose.rotation * point;
     match shape {
         Collider3d::Cuboid { half_extents } => {
-            draw.box_outline(box_corners_3d(pose, -*half_extents, *half_extents), color);
+            draw.box_outline(
+                box_corners_3d(-*half_extents, *half_extents, to_world),
+                color,
+            );
         }
         Collider3d::Sphere { radius } => sphere(draw, pose.translation, *radius, color),
         Collider3d::CapsuleY {
@@ -237,7 +241,7 @@ fn collider_3d(draw: &mut DebugDraw3d, shape: &Collider3d, pose: PhysicsPose3d, 
                 (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
                 |(min, max), point| (min.min(point), max.max(point)),
             );
-            draw.box_outline(box_corners_3d(pose, min, max), color);
+            draw.box_outline(box_corners_3d(min, max, to_world), color);
         }
         Collider3d::Heightfield { heights, scale, .. } => {
             let (min_y, max_y) = heights
@@ -249,7 +253,7 @@ fn collider_3d(draw: &mut DebugDraw3d, shape: &Collider3d, pose: PhysicsPose3d, 
             let half = *scale * 0.5;
             let min = Vec3::new(-half.x, min_y * scale.y, -half.z);
             let max = Vec3::new(half.x, max_y * scale.y, half.z);
-            draw.box_outline(box_corners_3d(pose, min, max), color);
+            draw.box_outline(box_corners_3d(min, max, to_world), color);
         }
     }
 }
@@ -335,8 +339,8 @@ fn circle_2d(draw: &mut DebugDraw2d, center: Vec2, radius: f32, color: Color) {
     });
 }
 
-#[cfg(feature = "physics-3d")]
-fn box_corners_3d(pose: PhysicsPose3d, min: Vec3, max: Vec3) -> [Vec3; 8] {
+#[cfg(any(feature = "physics-3d", all(feature = "debug-hud", feature = "nav-3d")))]
+fn box_corners_3d(min: Vec3, max: Vec3, to_world: impl FnMut(Vec3) -> Vec3) -> [Vec3; 8] {
     [
         min,
         Vec3::new(max.x, min.y, min.z),
@@ -347,18 +351,35 @@ fn box_corners_3d(pose: PhysicsPose3d, min: Vec3, max: Vec3) -> [Vec3; 8] {
         max,
         Vec3::new(min.x, max.y, max.z),
     ]
-    .map(|p| pose.translation + pose.rotation * p)
+    .map(to_world)
 }
 
 #[cfg(any(feature = "physics-3d", feature = "render-3d"))]
 fn sphere(draw: &mut DebugDraw3d, center: Vec3, radius: f32, color: Color) {
-    let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| axis * radius);
+    sphere_axes(
+        draw,
+        center,
+        [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| axis * radius),
+        color,
+    );
+}
+
+#[cfg(any(
+    feature = "physics-3d",
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
+))]
+fn sphere_axes(draw: &mut DebugDraw3d, center: Vec3, [x, y, z]: [Vec3; 3], color: Color) {
     circle_3d(draw, center, x, y, color);
     circle_3d(draw, center, x, z, color);
     circle_3d(draw, center, y, z, color);
 }
 
-#[cfg(any(feature = "physics-3d", feature = "render-3d"))]
+#[cfg(any(
+    feature = "physics-3d",
+    feature = "render-3d",
+    all(feature = "debug-hud", feature = "nav-3d")
+))]
 fn circle_3d(draw: &mut DebugDraw3d, center: Vec3, x: Vec3, y: Vec3, color: Color) {
     outline(circle().map(|p| center + p.x * x + p.y * y), |from, to| {
         draw.line(from, to, color)
@@ -443,30 +464,5 @@ fn outline<P: Copy>(mut points: impl Iterator<Item = P>, mut line: impl FnMut(P,
 }
 
 #[cfg(all(test, any(feature = "physics-2d", feature = "physics-3d")))]
-#[test]
-fn capsule_profile_joins_cap_ends_with_parallel_sides() {
-    let mut sides = Vec::new();
-    outline(capsule_profile(3.0, 2.0), |from, to| {
-        if (from.y - to.y).abs() > 3.0 {
-            sides.push((from, to));
-        }
-    });
-    assert_eq!(sides.len(), 2);
-    for ((from, to), (x, y)) in sides.into_iter().zip([(-2.0, 3.0), (2.0, -3.0)]) {
-        assert!(from.abs_diff_eq(Vec2::new(x, y), 1e-5));
-        assert!(to.abs_diff_eq(Vec2::new(x, -y), 1e-5));
-    }
-}
-
-#[cfg(all(test, feature = "physics-3d"))]
-#[test]
-fn compound_box_edges_follow_the_collider_and_local_poses() {
-    let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-    let pose = compound_part_pose(
-        PhysicsPose3d::new(Vec3::Z, turn),
-        PhysicsPose3d::new(Vec3::X, turn),
-    );
-    let [from, to, ..] = box_corners_3d(pose, Vec3::NEG_ONE, Vec3::ONE);
-    assert!(from.abs_diff_eq(Vec3::new(1.0, 2.0, 0.0), 1e-5));
-    assert!(to.abs_diff_eq(Vec3::new(-1.0, 2.0, 0.0), 1e-5));
-}
+#[path = "../tests/unit/debug_draw/geometry.rs"]
+mod tests;
