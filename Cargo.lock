@@ -2754,6 +2754,7 @@ version = "0.1.0"
 dependencies = [
  "nara_app",
  "nara_asset",
+ "nara_audio",
  "nara_core",
  "nara_ecs",
  "nara_input",

@@ -219,7 +219,12 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "render-3d")]
         let plugins = plugins
             .add_default::<nara_render_3d::Render3dPlugin>()
-            .add_default::<nara_gameplay_3d::PosePostProcessPlugin>();
+            .add_default::<nara_gameplay_3d::PosePostProcessPlugin>()
+            .add_default::<nara_gameplay_3d::AnimationRetargetPlugin>();
+        #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+        let plugins = plugins.add_default::<nara_gameplay_3d::Ragdoll3dPlugin>();
+        #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
+        let plugins = plugins.add_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>();
         #[cfg(feature = "world-3d")]
         let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
