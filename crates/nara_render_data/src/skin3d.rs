@@ -6,8 +6,9 @@ use nara_ecs::{Component, Entity, World};
 use nara_scene::spatial::GlobalTransform3d;
 
 /// Connects a mesh to the joint entities corresponding to its skeleton's palette order.
-/// The renderer captures the joint globals with the mesh's completed transform. A missing
-/// joint leaves the entire mesh in its bind pose until the binding can be replaced.
+/// The renderer captures the joint globals in the host entity's completed local space.
+/// Instances on the same host share this pose and apply their own placement afterward.
+/// A missing joint leaves the entire mesh in its bind pose until the joint is available.
 #[derive(Debug, Clone, Component)]
 pub struct MeshSkin3d {
     skeleton: Arc<SkeletonAsset>,
@@ -53,9 +54,13 @@ impl MeshSkin3d {
             .filter_map(move |(joint, entity)| (joint.name == name).then_some(entity))
     }
 
-    /// Writes the completed joint palette in mesh space, or clears it if a joint is missing.
+    /// Writes the palette in mesh space using the inverse of the host's completed world transform.
+    /// Clears the palette if a joint is missing or the pose is nonfinite.
     pub fn write_palette(&self, world: &World, mesh_from_world: Mat4, matrices: &mut Vec<Mat4>) {
         matrices.clear();
+        if !mesh_from_world.is_finite() {
+            return;
+        }
         matrices.reserve(self.joints.len());
         for (&entity, joint) in self.joints.iter().zip(self.skeleton.joints()) {
             let Some(pose) = world.get::<GlobalTransform3d>(entity) else {

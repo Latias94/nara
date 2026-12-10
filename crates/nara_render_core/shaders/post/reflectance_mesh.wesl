@@ -15,12 +15,38 @@ fn nara_surface_layer_weight(input: Varyings, stock: SurfaceData, g: MaterialGra
     return (1.0 - sheen_strength * sheen_albedo) * (1.0 - coat.amount * coat_fresnel);
 }
 
+fn nara_surface_lobe(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
+    let n = surface.world_normal;
+    let rough = surface.roughness;
+    let lobe = anisotropic_reflection(n, v, rough, anisotropic_lobe(input, stock, g, front, n, rough));
+    return nara_surface_Lobe(lobe.normal, lobe.spread, lobe.roughness);
+}
+
+fn nara_surface_environment(lobe: nara_surface_Lobe, surface: SurfaceOverrideOutput, v: vec3f, f0: vec3f, input: Varyings) -> EnvironmentSpecular {
+    let reflection = AnisotropicReflection(lobe.normal, lobe.spread, lobe.roughness);
+    return tier2_specular_environment(reflection, surface.world_normal, v, surface.roughness, f0, input.position.xy, input.world);
+}
+
 // Lean PBR layer attenuation.
 fn nara_surface_layer_weight(input: Varyings, stock: SurfaceData, g: MaterialGradients, front: bool, normal: vec3f, v: vec3f) -> f32 {
     return 1.0;
 }
 
+fn nara_surface_lobe(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f) -> nara_surface_Lobe {
+    return nara_surface_Lobe(surface.world_normal, vec3f(0.0), surface.roughness);
+}
+
+fn nara_surface_environment(lobe: nara_surface_Lobe, surface: SurfaceOverrideOutput, v: vec3f, f0: vec3f, input: Varyings) -> EnvironmentSpecular {
+    return specular_environment(lobe.normal, v, lobe.roughness, f0, input.position.xy, input.world);
+}
+
 // Lit material replay.
+struct nara_surface_Lobe {
+    normal: vec3f,
+    spread: vec3f,
+    roughness: f32,
+};
+
 fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
     let draw = draws[input.draw_index];
     if (stock.flags.w & MATERIAL_UNLIT) != 0u {
@@ -28,6 +54,7 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
     }
     let n = surface.world_normal;
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), n);
+    let lobe = nara_surface_lobe(input, stock, surface, g, front, v);
     let no_v = clamp(dot(n, v), 0.0, 1.0);
     let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, stock.transmission.y), vec3f(0.0), vec3f(1.0));
     let visibility = surface_visibility(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u);
@@ -37,13 +64,21 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
         * nara_surface_fog(input).a;
     var environment = vec3f(0.0);
     if view.counts.y != 0u || probe_data.header.reflection_count != 0u {
-        let specular = specular_environment(n, v, surface.roughness, f0, input.position.xy, input.world);
+        let specular = nara_surface_environment(lobe, surface, v, f0, input);
         environment = specular.radiance * clamp(specular.reflectance, vec3f(0.0), vec3f(1.0))
             * (weight * transmission * view.fog.near_center.w);
     }
+    let view_normal = normalize(nara_surface_view.world_to_view_normal * lobe.normal);
+    let width = length(lobe.spread);
+    var angle = 0.0;
+    if width > 0.0 {
+        let basis = nara_surface_reflection_basis(view_normal);
+        let spread = transpose(basis) * (nara_surface_view.world_to_view_normal * lobe.spread);
+        angle = atan2(spread.y, spread.x);
+    }
     return nara_surface_Reflectance(
-        vec4f(normalize(nara_surface_view.world_to_view_normal * n), surface.roughness),
-        vec4f(f0, weight * transmission), vec4f(min(environment, vec3f(65504.0)), 0.0),
+        vec4f(view_normal * (1.0 + width), surface.roughness),
+        vec4f(f0, weight * transmission), vec4f(min(environment, vec3f(65504.0)), angle),
     );
 }
 

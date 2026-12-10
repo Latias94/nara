@@ -4,25 +4,30 @@ use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins,
 };
 
+const PBR_FEATURES: &[(&str, bool)] = &[
+    ("PBR_LIT", true),
+    ("PBR_FULL", false),
+    ("CUSTOM_MATERIAL", false),
+];
+
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("FOLIAGE_CULL_3D", "world3d::foliage_cull")
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("FOLIAGE_3D", "world3d::foliage")
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("TERRAIN_3D", "world3d::terrain")
     },
     BuiltinShader {
-        features: &[
-            ("PBR_LIT", true),
-            ("PBR_FULL", false),
-            ("CUSTOM_MATERIAL", false),
-        ],
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("WATER_3D", "world3d::water")
     },
     BuiltinShader {
@@ -47,11 +52,7 @@ const SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
-        features: &[
-            ("PBR_LIT", true),
-            ("PBR_FULL", false),
-            ("CUSTOM_MATERIAL", false),
-        ],
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("FROXEL_LIGHT", "world3d::froxel_light")
     },
     BuiltinShader {

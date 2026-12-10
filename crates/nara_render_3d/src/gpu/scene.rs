@@ -30,7 +30,7 @@ use super::{
     batch::ViewDraws,
     clusters::ClusterView,
     fog::ViewFog,
-    ibl::{AtmosphericEnvironment, IblSource},
+    ibl::{AtmosphericEnvironment, IblCache, IblSource},
     instances::InstanceTable,
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
@@ -109,7 +109,7 @@ pub(super) struct Scene {
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
     outlined: Option<HashMap<Entity, bool>>,
     light_scene: SceneLights,
-    reflection_extractor: ReflectionExtractor,
+    pub(super) reflection_extractor: ReflectionExtractor,
     irradiance_extractor: IrradianceExtractor,
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
@@ -408,9 +408,13 @@ impl Scene {
             .and_then(Background::ibl_source)
     }
 
-    pub(super) fn environments(&self, device: &wgpu::Device) -> &Environments {
+    pub(super) fn environments(
+        &self,
+        device: &wgpu::Device,
+        ibl: Option<&IblCache>,
+    ) -> &Environments {
         self.environments
-            .get_or_init(|| Environments::new(self, device))
+            .get_or_init(|| Environments::new(self, device, ibl))
     }
 
     pub(super) fn view_fog(&self, id: RenderViewId, camera: Camera) -> ViewFog {

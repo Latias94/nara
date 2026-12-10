@@ -74,8 +74,9 @@ pub use post_process::{
 pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     CLOUD_SHADOW_LABEL, CloudShadowProjection, Render3dShared, RenderFeature3d,
-    RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView,
+    RenderFeature3dCascades, RenderFeature3dLightCookies, RenderFeature3dLighting,
+    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
+    RenderFeature3dView,
 };
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
 pub use skin::{MeshSkin3d, MeshSkinError};

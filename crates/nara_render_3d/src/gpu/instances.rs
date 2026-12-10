@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     AssetServer, Assets, Handle,
     image::ImageAsset,
-    model::{Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
+    model::{Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::{
@@ -43,7 +43,7 @@ use super::{
 };
 
 mod multi;
-use multi::{MultiDraw, MultiExtractor};
+use multi::{MultiDraw, MultiExtractor, MultiSource};
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/instances/tests.rs"]
@@ -70,8 +70,9 @@ type LodQuery = (
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct DrawData {
-    // Each affine transform stores three rows; the last row is always (0, 0, 0, 1).
+    // Position transform stores three rows with the last row implicitly (0, 0, 0, 1).
     world_from_local_rows: [[f32; 4]; 3],
+    // Inverse-transpose used for normals. It omits the inverse's translation.
     local_from_world_rows: [[f32; 4]; 3],
     pub(super) skin_offset: u32,
     pub(super) skin_count: u32,
@@ -168,11 +169,9 @@ pub(super) struct MaterialRoute {
 impl MaterialRoute {
     fn new(material: &MaterialInputs<'_>, last_good: Option<Material3dOptions>) -> Self {
         let stock_transmission = material.shader.is_none()
-            && material.base.is_some_and(|asset| {
-                let descriptor = asset.descriptor();
-                descriptor.shading_model == ShadingModel3d::Pbr
-                    && descriptor.transmission_factor > 0.0
-            });
+            && material
+                .base
+                .is_some_and(|asset| super::material::uses_stock_transmission(asset.descriptor()));
         let requested = material
             .shader
             .map_or_else(Material3dOptions::default, Material3d::options);
@@ -225,7 +224,19 @@ struct DrawSource<'a> {
     request: DrawRequest,
     lod_group: bool,
     override_material: Option<&'a Arc<Material3dAsset>>,
-    multi: Option<(MultiDraw, &'a MultiMesh3dInstance)>,
+    multi: Option<MultiSource<'a>>,
+}
+
+struct Deformation {
+    skin_offset: u32,
+    skin_count: u32,
+    winding: SkinWinding,
+    morph: [u32; 4],
+    bounds: Option<Aabb3d>,
+}
+
+fn has_deformation(mesh: &MeshAsset) -> bool {
+    mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty()
 }
 
 #[derive(Default)]
@@ -277,6 +288,10 @@ impl InstanceTable {
         draw: &Draw,
     ) -> bool {
         !draw.lod_group || self.lods.shows(target, view, draw.entity, draw.variant)
+    }
+
+    pub(super) fn shows_probe(&self, probe: Entity, draw: &Draw) -> bool {
+        !draw.lod_group || self.lods.shows_probe(probe, draw.entity, draw.variant)
     }
 
     #[cfg(test)]
@@ -426,7 +441,7 @@ impl InstanceTable {
             .map_or(0, nara_app::SpatialDiscontinuity::generation);
         let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
         let no_shadow_receiver = entity.contains::<NotShadowReceiver>()
-            || multi.is_some_and(|(draw, _)| !draw.receive_shadows);
+            || multi.is_some_and(|source| !source.draw.receive_shadows);
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
         let custom = multi
             .map_or_else(
@@ -435,14 +450,17 @@ impl InstanceTable {
                         .get::<MaterialInstanceData3d>()
                         .map_or(Vec4::ZERO, |data| data.0)
                 },
-                |(_, instance)| instance.custom,
+                |source| source.record.custom,
             )
             .to_array()
             .map(f32::to_bits);
         let color = multi
-            .map_or(Vec4::ONE, |(_, instance)| instance.color)
+            .map_or(Vec4::ONE, |source| source.record.color)
             .to_array();
-        let multi = multi.map(|(draw, _)| draw);
+        let shared_deformation = multi.and_then(|source| source.deformation);
+        let deformed =
+            multi.map_or_else(|| has_deformation(mesh), |_| shared_deformation.is_some());
+        let multi = multi.map(|source| source.draw);
         let ordinal = multi.map(|instance| instance.ordinal);
         let local_bounds = multi.and_then(|instance| instance.local_bounds);
         let key = InstanceKey(entity.id(), request.variant, ordinal);
@@ -454,7 +472,6 @@ impl InstanceTable {
             || mesh_changed
             || previous.and_then(|draw| draw.multi.and_then(|instance| instance.local_bounds))
                 != local_bounds;
-        let deformed = mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty();
         let shader = self
             .live_materials
             .resolve(world, entity.get::<Material3d>());
@@ -526,20 +543,40 @@ impl InstanceTable {
             data.lightmap_meta = previous.lightmap_meta;
         }
         let mesh = MeshKey(Arc::clone(mesh));
-        let (bounds, uncertain_winding) = if deformed {
-            self.deform(world, entity, &mesh, transform, &mut data)?
+        let (local_bounds, uncertain_winding) = if deformed {
+            let authored_pose;
+            let pose = match shared_deformation {
+                Some(pose) => pose,
+                None => {
+                    authored_pose = self.prepare_deformation(world, entity, &mesh, transform)?;
+                    &authored_pose
+                }
+            };
+            data.skin_offset = pose.skin_offset;
+            data.skin_count = pose.skin_count;
+            data.flags = (data.flags & REFLECTED_TRANSFORM)
+                | (u32::from(matches!(pose.winding, SkinWinding::UniformReflection(_)))
+                    * REFLECTED_SKIN);
+            data.morph = pose.morph;
+            let bounds = pose.bounds.and_then(|bounds| {
+                if let Some(custom) = local_bounds {
+                    Aabb3d::new(
+                        bounds.min().min(custom.min()),
+                        bounds.max().max(custom.max()),
+                    )
+                } else {
+                    Some(bounds)
+                }
+            });
+            (bounds, pose.winding == SkinWinding::Uncertain)
         } else {
             data.skin_offset = 0;
             data.skin_count = 0;
             data.morph = [0; 4];
             data.flags &= REFLECTED_TRANSFORM;
-            (
-                local_bounds
-                    .unwrap_or_else(|| mesh.0.bounds())
-                    .transformed(transform),
-                false,
-            )
+            (Some(local_bounds.unwrap_or_else(|| mesh.0.bounds())), false)
         };
+        let bounds = local_bounds.and_then(|bounds| bounds.transformed(transform));
         let center = bounds.map_or_else(|| transform.translation.into(), Aabb3d::center);
         let bounds = bounds.and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
         let (material, double_sided) = if material_changed {
@@ -657,14 +694,13 @@ impl InstanceTable {
         }
     }
 
-    fn deform(
+    fn prepare_deformation(
         &mut self,
         world: &World,
         entity: EntityRef<'_>,
         mesh: &MeshKey,
-        transform: Affine3A,
-        data: &mut DrawData,
-    ) -> Result<(Option<Aabb3d>, bool), &'static str> {
+        world_from_host: Affine3A,
+    ) -> Result<Deformation, &'static str> {
         const CAPACITY: &str = "3D skin palette";
         if !self.deformed_meshes.contains(mesh) {
             self.deformed_meshes.insert(mesh.clone());
@@ -673,10 +709,12 @@ impl InstanceTable {
         let palette = if skin.is_none() {
             &[][..]
         } else if let Some(binding) = entity.get::<MeshSkin3d>() {
-            let [x, y, z] = data.local_from_world_rows.map(Vec4::from_array);
-            let mesh_from_world = Mat4::from_cols(x, y, z, Vec4::W).transpose();
-            binding.write_palette(world, mesh_from_world, &mut self.skin_palette);
-            self.skin_palette.as_slice()
+            if let Some(host_from_world) = Mat4::from(world_from_host).try_inverse() {
+                binding.write_palette(world, host_from_world, &mut self.skin_palette);
+                self.skin_palette.as_slice()
+            } else {
+                &[]
+            }
         } else {
             entity
                 .get::<SkinnedMesh>()
@@ -706,31 +744,30 @@ impl InstanceTable {
             SkinWinding::UniformReflection(joint) => std::slice::from_ref(&palette[joint]),
             _ => palette,
         };
-        data.skin_offset = if palette.is_empty() {
+        let skin_offset = if palette.is_empty() {
             0
         } else {
             u32::try_from(self.joints.len()).map_err(|_| CAPACITY)?
         };
-        data.skin_count = u32::try_from(palette.len()).map_err(|_| CAPACITY)?;
-        data.skin_offset
-            .checked_add(data.skin_count)
-            .ok_or(CAPACITY)?;
+        let skin_count = u32::try_from(palette.len()).map_err(|_| CAPACITY)?;
+        skin_offset.checked_add(skin_count).ok_or(CAPACITY)?;
         self.joints
             .try_reserve(palette.len())
             .map_err(|_| CAPACITY)?;
         self.joints
             .extend(palette.iter().map(Mat4::to_cols_array_2d));
-        data.flags = (data.flags & REFLECTED_TRANSFORM)
-            | (u32::from(matches!(winding, SkinWinding::UniformReflection(_))) * REFLECTED_SKIN);
-        data.morph = morph;
-        let bounds = local_bounds.and_then(|bounds| {
-            if palette.is_empty() {
-                bounds.transformed(transform)
-            } else {
-                skinned_bounds(bounds, transform, palette)
-            }
-        });
-        Ok((bounds, winding == SkinWinding::Uncertain))
+        let bounds = if palette.is_empty() {
+            local_bounds
+        } else {
+            local_bounds.and_then(|bounds| skinned_bounds(bounds, Affine3A::IDENTITY, palette))
+        };
+        Ok(Deformation {
+            skin_offset,
+            skin_count,
+            winding,
+            morph,
+            bounds,
+        })
     }
 }
 

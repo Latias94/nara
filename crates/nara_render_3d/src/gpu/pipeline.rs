@@ -132,7 +132,10 @@ impl PassPipeline {
         match pass {
             DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer),
             DrawPass::Probe => Self::Mesh(
-                key,
+                MeshPipeline {
+                    dithered: false,
+                    ..key
+                },
                 wgpu::TextureFormat::Rgba16Float,
                 MsaaSamples::Off,
                 if key.alpha == Alpha::Blend {
@@ -352,7 +355,7 @@ impl Pipelines {
                 view_entry,
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: VERTEX,
+                    visibility: BOTH,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
@@ -418,6 +421,7 @@ impl Pipelines {
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.material_selection.clear();
         self.poll_groups(frame);
+        self.scene_color_mips.prune();
         self.custom_layouts
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
     }
@@ -506,11 +510,14 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let source = if transmission {
-            Some(PBR_TRANSMISSION)
-        } else {
-            (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier))
-        };
+        if transmission {
+            let prepared = self.create_transmission_pipeline(kind);
+            return self
+                .cache(kind)
+                .get_or_try_create(key, frame, |_| Ok(prepared));
+        }
+        let source =
+            (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier));
         let mut replay_shaders = ReplayShaders::default();
         let replay = replay_shaders.for_pass(&self.device, kind, tier, source);
         let shader = if let Some(replay) = replay {
@@ -525,36 +532,39 @@ impl Pipelines {
                         })
                 })
                 .clone()
-        } else if transmission {
-            tier_shader(
-                &self.device,
-                &mut self.transmission_shader,
-                PBR_TRANSMISSION,
-            )
-            .clone()
         } else {
             self.stock_shader(tier, fallback)
         };
-        let layout = transmission.then(|| {
-            self.transmission_layout
-                .get_or_insert_with(|| {
-                    self.device
-                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                            label: Some("nara_3d_stock_scene_color"),
-                            entries: &[texture_layout_entry(2)],
-                        })
-                })
-                .clone()
-        });
-        let pipeline = if transmission {
-            let mut compiler = self.pipeline_compiler(tier, false);
-            compiler.view = self.transmission_view_layout.clone();
-            compiler.create(kind, &shader, layout.as_ref(), replay)
-        } else {
-            self.create_pipeline(kind, tier, &shader, layout.as_ref(), replay)
-        };
+        let pipeline = self.create_pipeline(kind, tier, &shader, None, replay);
         self.cache(kind)
-            .get_or_try_create(key, frame, |_| Ok((pipeline, layout)))
+            .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
+    }
+
+    fn create_transmission_pipeline(&mut self, kind: PassPipeline) -> PreparedPipeline {
+        let shader = tier_shader(
+            &self.device,
+            &mut self.transmission_shader,
+            PBR_TRANSMISSION,
+        )
+        .clone();
+        let layout = self
+            .transmission_layout
+            .get_or_insert_with(|| {
+                self.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("nara_3d_stock_scene_color"),
+                        entries: &[texture_layout_entry(2)],
+                    })
+            })
+            .clone();
+        let mut compiler = self.pipeline_compiler(MaterialLayoutTier::FullPbr, false);
+        compiler.view = self.transmission_view_layout.clone();
+        #[cfg(test)]
+        self.creations.set(self.creations.get() + 1);
+        (
+            compiler.create(kind, &shader, Some(&layout), None),
+            Some(layout),
+        )
     }
 
     fn stock_shader(&mut self, tier: MaterialLayoutTier, fallback: bool) -> wgpu::ShaderModule {

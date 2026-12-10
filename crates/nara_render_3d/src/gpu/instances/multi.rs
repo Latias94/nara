@@ -8,8 +8,9 @@ use nara_core::{Aabb3d, Affine3A};
 use nara_render_data::MultiMesh3d;
 
 use super::{
-    CachedQuery, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform3d,
-    InheritedVisibility, InstanceKey, InstanceTable, RenderLayers, Variant, World,
+    CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform3d,
+    InheritedVisibility, InstanceKey, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers,
+    Variant, World, has_deformation,
 };
 
 #[derive(Clone, Copy)]
@@ -18,6 +19,13 @@ pub(in crate::gpu) struct MultiDraw {
     pub(super) local_bounds: Option<Aabb3d>,
     pub(super) receive_shadows: bool,
     pub(in crate::gpu) history: (usize, usize, u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MultiSource<'a> {
+    pub(super) draw: MultiDraw,
+    pub(super) record: &'a MultiMesh3dInstance,
+    pub(super) deformation: Option<&'a Deformation>,
 }
 
 type Query = (
@@ -64,11 +72,22 @@ impl MultiExtractor {
                 .get::<RenderLayers>()
                 .copied()
                 .unwrap_or(RenderLayers(multi.layers));
-            let parent = transform.affine();
+            let world_from_host = transform.affine();
+            // Each record places the same completed host-local pose.
+            let deformation = if has_deformation(mesh) {
+                Some(table.prepare_deformation(
+                    world,
+                    entity,
+                    &MeshKey(Arc::clone(mesh)),
+                    world_from_host,
+                )?)
+            } else {
+                None
+            };
             let dirty = self
                 .revisions
-                .insert(entity.id(), (parent, multi.instances.revision()))
-                .filter(|&(old_parent, _)| old_parent == parent)
+                .insert(entity.id(), (world_from_host, multi.instances.revision()))
+                .filter(|&(previous, _)| previous == world_from_host)
                 .map_or(0..records.len(), |(_, revision)| {
                     multi.instances.dirty_range_since(revision)
                 });
@@ -81,7 +100,7 @@ impl MultiExtractor {
                 let key = InstanceKey(entity.id(), Variant::Authored, Some(ordinal));
                 let cached = table.slots.get(&key).filter(|_| !dirty.contains(&ordinal));
                 let transform = cached.map_or_else(
-                    || parent * record.transform,
+                    || world_from_host * record.transform,
                     |&slot| table.draws[slot].transform,
                 );
                 table.extract_draw(
@@ -97,15 +116,16 @@ impl MultiExtractor {
                         },
                         lod_group: false,
                         override_material: material,
-                        multi: Some((
-                            MultiDraw {
+                        multi: Some(MultiSource {
+                            draw: MultiDraw {
                                 ordinal,
                                 local_bounds: record.bounds,
                                 receive_shadows: multi.receive_shadows,
                                 history,
                             },
                             record,
-                        )),
+                            deformation: deformation.as_ref(),
+                        }),
                     },
                 )?;
             }

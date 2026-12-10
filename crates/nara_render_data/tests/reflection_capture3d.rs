@@ -14,13 +14,22 @@ fn capture_settings_round_trip_without_the_runtime_refresh_revision() {
     settings.capture_layers = RenderLayers::layer(7);
     let authored = settings.encode_component().unwrap();
     settings.refresh();
-    assert_eq!(settings.refresh_revision(), 1);
+    assert_ne!(settings.refresh_revision(), 0);
     assert_eq!(settings.encode_component().unwrap(), authored);
     let decoded = ReflectionCapture3d::decode_component((&authored).into()).unwrap();
     assert_eq!(decoded.mode, settings.mode);
     assert_eq!(decoded.resolution, 64);
     assert_eq!(decoded.capture_layers, RenderLayers::layer(7));
     assert_eq!(decoded.refresh_revision(), 0);
+}
+
+#[test]
+fn refresh_tokens_are_unique_across_replaced_components() {
+    let mut first = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    let mut replacement = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    first.refresh();
+    replacement.refresh();
+    assert!(replacement.refresh_revision() > first.refresh_revision());
 }
 
 #[test]

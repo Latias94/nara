@@ -117,13 +117,19 @@ fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
 }
 
 fn material_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool) -> Varyings {
+    @if(PBR_FULL) return parallax_varyings(input, surface, g, front,
+        select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
+    @if(!PBR_FULL) return input;
+}
+
+@if(PBR_FULL)
+fn parallax_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool, toward_source: vec3f) -> Varyings {
     var mapped = input;
-    @if(PBR_FULL) if surface.anisotropy_height.z > 0.0 && (surface.flags.z & (1u << 14u)) != 0u {
+    if surface.anisotropy_height.z > 0.0 && (surface.flags.z & (1u << 14u)) != 0u {
         let coord = material_coordinates(input, surface, g, 14u);
         let n = facing_normal(input, front, geometric_normal(g));
         let frame = tangent_frame(input, surface, g, front, n, 14u, coord);
-        let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), n);
-        let ray = transpose(frame) * v;
+        let ray = transpose(frame) * unit(toward_source, n);
         let area = coord.dx.x * coord.dy.y - coord.dx.y * coord.dy.x;
         if abs(area) > 1e-12 && dot(ray.xy, ray.xy) > 0.0 {
             let travel = -ray.xy * min(surface.anisotropy_height.z / max(ray.z, 0.05), 4.0);

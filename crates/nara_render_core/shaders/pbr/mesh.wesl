@@ -8,7 +8,7 @@ import package::pbr::bindings::{
     draws, instance_draws, shadow_camera, surfaces, view,
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
-@if(PBR_LIT) import package::pbr::area_light::{AREA, AREA_SAMPLE_COUNT, area_light_sample, area_light_specular};
+@if(PBR_LIT) import package::pbr::area_light::{AREA, AREA_SAMPLE_COUNT, area_light_sample, area_light_specular, area_sample_bounds};
 @if(PBR_LIT) import package::pbr::brdf::{brdf_terms, direct_brdf, material_f0};
 @if(PBR_FULL) import package::pbr::brdf::fresnel;
 @if(PBR_FULL) import package::pbr::charlie::{CharlieSmith, charlie_lambda, charlie_smith};
@@ -17,6 +17,7 @@ import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
     MaterialGradients, material_gradients, material_surface, material_varyings,
 };
+@if(PBR_FULL) import package::pbr::fragment::parallax_varyings;
 @if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
@@ -27,8 +28,10 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 @if(!CUSTOM_MATERIAL) import package::pbr::ibl::environment;
 @if(PBR_FULL) import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
 @if(PBR_LIT) import package::pbr::light_cookie::light_cookie;
-@if(PBR_FULL) import package::pbr::tier2::{anisotropic_lobe, direct_tier2, subsurface_lobe};
-@if(PBR_TRANSMISSION) import package::pbr::transmission::{transmit_scene, transmission_amount};
+@if(PBR_FULL) import package::pbr::tier2::{anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
+@if(PBR_TRANSMISSION) import package::pbr::transmission::transmit_scene;
+@if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_fog;
+@if(PBR_FULL && !CUSTOM_MATERIAL) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::vertex::{Varyings, mesh_varyings};
@@ -89,7 +92,9 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
-        shaded = shade_lit(input, raw_uv, stock, surface, g, front, v, surface_visibility(input.position.xy, opaque_depth));
+        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, surface_visibility(input.position.xy, opaque_depth));
+        @if(PBR_TRANSMISSION) return lit;
+        @if(!PBR_TRANSMISSION) shaded = lit;
     }
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
     @if(CUSTOM_MATERIAL) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
@@ -133,7 +138,9 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     var ks = vec3f(0.0);
     var specular_light = vec3f(0.0);
     if has_specular {
-        let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
+        @if(PBR_FULL) let reflection = anisotropic_reflection(n, v, rough, anisotropy);
+        @if(PBR_FULL) let specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.world);
+        @if(!PBR_FULL) let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
         ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
         specular_light = specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         @if(PBR_FULL) if coat.amount > 0.0 {
@@ -175,6 +182,17 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         let light = lights[index];
         let cookie = light_cookie(light, input.relative);
         let rectangle = light.kind == AREA;
+        var area_bounds = vec4f(0.0);
+        if rectangle {
+            area_bounds = area_sample_bounds(light, input.relative);
+            @if(PBR_FULL) if coat.amount > 0.0 {
+                let l = area_light_specular(light, input.relative, coat.normal, v, coat.roughness);
+                if l.w > 0.0 {
+                    coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz)
+                        * (light.radiance * cookie * l.w);
+                }
+            }
+        }
         let samples = select(1u, AREA_SAMPLE_COUNT + 1u, rectangle);
         for (var node = 0u; node < samples; node += 1u) {
             let rectangle_specular = rectangle && node == AREA_SAMPLE_COUNT;
@@ -182,7 +200,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             if rectangle_specular {
                 l = area_light_specular(light, input.relative, n, v, rough);
             } else if rectangle {
-                l = area_light_sample(light, input.relative, node);
+                l = area_light_sample(light, input.relative, area_bounds, node);
             } else {
                 l = toward_light_relative(light, input.relative);
             }
@@ -220,27 +238,28 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             let specular = select(brdf.specular, vec3f(0.0), rectangle && !rectangle_specular);
             @if(PBR_FULL) outgoing += (diffuse + specular) * (radiance * base_scale);
             @if(!PBR_FULL) outgoing += (diffuse + specular) * radiance;
-            @if(PBR_FULL) if coat.amount > 0.0 && (!rectangle || rectangle_specular) {
-                var coat_l = l;
-                if rectangle {
-                    coat_l = area_light_specular(light, input.relative, coat.normal, v, coat.roughness);
-                }
-                coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, coat_l.xyz)
-                    * (light.radiance * cookie * (coat_l.w * visibility));
+            @if(PBR_FULL) if coat.amount > 0.0 && !rectangle {
+                coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz) * radiance;
             }
         }
     }
-    @if(PBR_TRANSMISSION) if transmitted > 0.0 && metal < 1.0 {
-        outgoing += transmit_scene(input, stock, g, n, v, rough, base, f0)
-            * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo));
-    }
     @if(PBR_FULL) outgoing += sheen_light + surface.emissive;
     @if(!PBR_FULL) outgoing += surface.emissive;
-    @if(PBR_FULL) if coat.amount > 0.0 {
-        let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
-        outgoing = outgoing * (1.0 - coat.amount * coat_fresnel) + coat_light * coat.amount;
+    @if(PBR_FULL) let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
+    @if(PBR_FULL) let coat_weight = 1.0 - coat.amount * coat_fresnel;
+    @if(PBR_FULL) outgoing = outgoing * coat_weight + coat_light * coat.amount;
+    @if(PBR_TRANSMISSION) {
+        let fog = nara_surface_fog(input);
+        let scatter = fog.rgb * view.fog.near_center.w;
+        var color = apply_fog(outgoing, input.relative) * fog.a + scatter;
+        if transmitted > 0.0 && metal < 1.0 {
+            let front_scattering = apply_fog(vec3f(0.0), input.relative) * fog.a + scatter;
+            color += transmit_scene(input, stock, g, geometric, n, v, rough, base, f0, front_scattering)
+                * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo) * coat_weight);
+        }
+        return color;
     }
-    return outgoing;
+    @if(!PBR_TRANSMISSION) return outgoing;
 }
 
 fn opaque_color(input: Varyings, front: bool) -> vec4f {
@@ -287,12 +306,14 @@ fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0)
     return blended_color(input, front);
 }
 
+fn coverage_threshold(pixel: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))));
+}
+
 // Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
 fn clip_lod(input: Varyings) {
     let t = bitcast<f32>(draws[input.draw_index].morph.w);
-    let pixel = floor(input.position.xy);
-    let noise = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
-    if (noise < abs(t)) == (t > 0.0) {
+    if (coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0) {
         discard;
     }
 }
@@ -332,7 +353,19 @@ fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
 
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
-    clip_alpha(coverage_surface(input, front));
+    let stock = surfaces[draws[input.draw_index].surface_index];
+    let g = material_gradients(input);
+    @if(PBR_FULL) let mapped = parallax_varyings(input, stock, g, front,
+        shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
+    @if(!PBR_FULL) let mapped = input;
+    let surface = material_surface(mapped, input.uv, stock, g, front);
+    clip_alpha(surface);
+    @if(PBR_FULL && !CUSTOM_MATERIAL) if stock.transmission.x > 0.0 && (stock.flags.w & MATERIAL_UNLIT) == 0u {
+        let transmitted = transmission_amount(mapped, stock, g) * (1.0 - surface.metallic);
+        if coverage_threshold(input.position.xy) < transmitted {
+            discard;
+        }
+    }
 }
 
 @fragment

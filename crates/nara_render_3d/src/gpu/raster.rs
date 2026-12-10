@@ -9,9 +9,10 @@ use crate::{
 };
 
 use super::{
-    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass_with_load,
-    color_load, custom_bindings::SceneColorViews, ibl::IblBindings, msaa::MsaaPipelines,
-    pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
+    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, batch::DrawBatch,
+    begin_depth_pass_with_load, color_load, custom_bindings::SceneColorViews, ibl::IblBindings,
+    material::Alpha, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background, schedule,
+    set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -335,9 +336,19 @@ impl DeviceData {
             .after_opaque_needs_cascades
             .then(|| graph.read(1).map(|read| read.target.view))
             .transpose()?;
+        let cookie_atlas = feature_uses_directional_cookies(
+            features,
+            record.view,
+            feature_base.active_cascades.is_some(),
+        )
+        .then(|| self.lightmaps.view(context, true).clone());
         let feature_view = if record.after_opaque {
             let mut view =
                 feature_base.build(attachments.color.format, None, None, feature_shadow_map);
+            view.light_cookies = cookie_atlas
+                .as_ref()
+                .map(|atlas| record.data.feature_light_cookies(record.view.id, atlas))
+                .transpose()?;
             if feature_shadow_map.is_some() {
                 view.shadow_cascades_residency = graph.read_residency(1);
             }
@@ -454,7 +465,7 @@ impl DeviceData {
             && (!later_after_scene_color_opaque || record.feature_needs_scene_color);
         let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
         attachments.preserve_color = later_after_scene_color_opaque;
-        let scene_color = scene_color_views(record, graph, true)?;
+        let scene_color = (Some(graph.read(1)?.target.view), None);
         self.record_color(
             context,
             record,
@@ -473,7 +484,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
-        vfx: Option<VfxDraws<'_>>,
+        mut vfx: Option<VfxDraws<'_>>,
     ) -> Result<(), WgpuRenderError> {
         let bindings = self
             .color_bindings
@@ -481,21 +492,119 @@ impl DeviceData {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D transparent pass requires its opaque pass bindings",
             ))?;
-        let attachments = ColorAttachments::new(
-            graph,
-            record.samples == MsaaSamples::X4 && !record.after_transparent,
-            wgpu::LoadOp::Load,
-            false,
-        )?;
-        let scene_color = scene_color_views(record, graph, record.batches.uses_scene_color)?;
+        let multisampled = record.samples == MsaaSamples::X4;
+        let resolves = multisampled && !record.after_transparent;
+        let writes_depth = record.batches.transmission_writes_depth();
+        let mut attachments =
+            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, writes_depth)?;
+        attachments.depth_write = false;
+        let snapshot = record
+            .batches
+            .uses_scene_color
+            .then(|| graph.read(1).map(|read| read.target.view))
+            .transpose()?;
+        let mut batches = record.batches.transparent();
+        let mut ordered = Vec::new();
+        let sort_depth = |batch: &DrawBatch| {
+            let draw = &record.scene.instances.draws[batch.draw];
+            (record.batches.camera.distance(draw.center), draw.order)
+        };
+        if writes_depth {
+            // Both partitions are still needed for opaque replays. Merge them only for color.
+            ordered
+                .try_reserve(batches.len())
+                .map_err(|_| WgpuRenderError::Capacity("3D transmission order"))?;
+            ordered.extend_from_slice(batches);
+            ordered.sort_unstable_by(|first, second| {
+                let (first_depth, first_order) = sort_depth(first);
+                let (second_depth, second_order) = sort_depth(second);
+                second_depth
+                    .total_cmp(&first_depth)
+                    .then(first_order.cmp(&second_order))
+            });
+            batches = &ordered;
+        }
+        if record.batches.stock_transmission {
+            let scratch = 1 + usize::from(resolves) + usize::from(writes_depth);
+            let source = graph.write(if multisampled { scratch } else { 0 })?;
+            let mip_index = scratch + usize::from(multisampled);
+            let mips = graph.write(mip_index)?;
+            let residency = graph.write_residency(mip_index);
+            let intermediate = ColorAttachments {
+                resolve: None,
+                ..attachments
+            };
+            let before_glass = ColorAttachments {
+                resolve: multisampled.then_some(source.target.view),
+                preserve_color: true,
+                ..intermediate
+            };
+            while let Some(index) = batches.iter().position(|batch| {
+                record.scene.instances.draws[batch.draw]
+                    .route
+                    .stock_transmission
+            }) {
+                let (before, remaining) = batches.split_at(index);
+                let (glass, after) = remaining.split_at(1);
+                if !before.is_empty() || vfx.is_some() || multisampled {
+                    self.record_color(
+                        context,
+                        record,
+                        before_glass,
+                        &bindings,
+                        ColorLayer::Transparent {
+                            batches: before,
+                            vfx: vfx.as_mut(),
+                            until: sort_depth(&glass[0]).0,
+                            scene_color: (snapshot, None),
+                        },
+                        None,
+                    )?;
+                }
+                self.pipelines.scene_color_mips.record_from(
+                    context,
+                    source,
+                    (mips, residency.clone()),
+                    record.view.viewport,
+                )?;
+                let draw = &record.scene.instances.draws[glass[0].draw];
+                let depth_write =
+                    record.scene.instances.materials.get(draw.material).alpha != Alpha::Blend;
+                self.record_color(
+                    context,
+                    record,
+                    ColorAttachments {
+                        depth_write,
+                        ..intermediate
+                    },
+                    &bindings,
+                    ColorLayer::Transparent {
+                        batches: glass,
+                        vfx: None,
+                        until: f32::NEG_INFINITY,
+                        scene_color: (snapshot, Some(mips.target.view)),
+                    },
+                    None,
+                )?;
+                batches = after;
+            }
+        }
         self.record_color(
             context,
             record,
             attachments,
             &bindings,
-            ColorLayer::Transparent(vfx, scene_color),
+            ColorLayer::Transparent {
+                batches,
+                vfx: vfx.as_mut(),
+                until: f32::NEG_INFINITY,
+                scene_color: (snapshot, None),
+            },
             None,
         )?;
+        if let Some(vfx) = vfx {
+            context.record_world_instances(vfx.instance_count());
+        }
         self.color_bindings = (record.batches.feature_lighting || record.ssr).then_some(bindings);
         Ok(())
     }
@@ -506,7 +615,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         attachments: ColorAttachments<'_>,
         bindings: &ColorBindings,
-        mut layer: ColorLayer<'_>,
+        mut layer: ColorLayer<'_, '_>,
         mut features: Option<(FeatureSlice<'_>, RenderFeature3dView<'_>, GraphPass<'_>)>,
     ) -> Result<(), WgpuRenderError> {
         let (batches, label, scene_color) = match &layer {
@@ -518,11 +627,11 @@ impl DeviceData {
                 "nara_3d_scene_color_opaque",
                 *scene_color,
             ),
-            ColorLayer::Transparent(_, scene_color) => (
-                record.batches.transparent(),
-                "nara_3d_transparent",
-                *scene_color,
-            ),
+            ColorLayer::Transparent {
+                batches,
+                scene_color,
+                ..
+            } => (*batches, "nara_3d_transparent", *scene_color),
         };
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let draw_pass = if wireframe {
@@ -559,7 +668,7 @@ impl DeviceData {
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
             let draw = &record.scene.instances.draws[batch.draw];
-            if let ColorLayer::Transparent(Some(vfx), _) = &mut layer {
+            if let ColorLayer::Transparent { vfx: Some(vfx), .. } = &mut layer {
                 let effect_draws =
                     vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
                 if effect_draws != 0 {
@@ -590,25 +699,21 @@ impl DeviceData {
             }
             draws += command.draw_batch(&mut pass, record, batch, false);
         }
-        let vfx_instances = if let ColorLayer::Transparent(Some(vfx), _) = &mut layer {
-            draws += vfx.draw_before(&mut pass, f32::NEG_INFINITY);
-            vfx.instance_count()
-        } else {
-            0
-        };
+        if let ColorLayer::Transparent {
+            vfx: Some(vfx),
+            until,
+            ..
+        } = &mut layer
+        {
+            draws += vfx.draw_before(&mut pass, *until);
+        }
         if let Some((features, view, _)) = features {
             record_features(&mut pass, &view, features)?;
         }
         drop(pass);
         context.record_draw_calls(draws);
         self.commands.clear();
-        context.record_world_instances(
-            vfx_instances
-                + batches
-                    .iter()
-                    .map(|batch| batch.instances.len())
-                    .sum::<usize>(),
-        );
+        context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
         Ok(())
     }
 }
@@ -619,6 +724,18 @@ pub(super) struct FeatureStageRecord<'a> {
     pub(super) needs: schedule::StageNeeds,
     pub(super) read_only_depth: bool,
     pub(super) scene_lighting: Option<(&'a wgpu::BindGroupLayout, &'a wgpu::BindGroup)>,
+    pub(super) light_cookies: Option<crate::RenderFeature3dLightCookies<'a>>,
+}
+
+pub(super) fn feature_uses_directional_cookies(
+    features: &[Box<dyn RenderFeature3d>],
+    view: &nara_render_core::ExtractedView,
+    has_csm: bool,
+) -> bool {
+    features.iter().any(|feature| {
+        feature.needs_directional_light_cookies()
+            && schedule::feature_active(feature.as_ref(), view, has_csm)
+    })
 }
 
 pub(super) fn record_feature_stage(
@@ -662,6 +779,7 @@ pub(super) fn record_feature_stage(
     view.opaque_depth_residency = depth_residency;
     view.shadow_cascades_residency = shadow_residency;
     view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
+    view.light_cookies = stage.light_cookies;
     prepare_features(
         context,
         &view,
@@ -737,30 +855,18 @@ fn record_features(
     Ok(())
 }
 
-fn scene_color_views<'a>(
-    record: ViewRecord<'_>,
-    graph: GraphPass<'a>,
-    snapshot: bool,
-) -> Result<SceneColorViews<'a>, WgpuRenderError> {
-    let sample = |index, needed: bool| -> Result<_, WgpuRenderError> {
-        Ok(needed
-            .then(|| graph.read(index))
-            .transpose()?
-            .map(|entry| entry.target.view))
-    };
-    Ok((
-        sample(1, snapshot)?,
-        sample(2, record.batches.stock_transmission)?,
-    ))
-}
-
-enum ColorLayer<'a> {
+enum ColorLayer<'a, 'vfx> {
     Opaque {
         viewport_clear: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
     },
     SceneColorOpaque(SceneColorViews<'a>),
-    Transparent(Option<VfxDraws<'a>>, SceneColorViews<'a>),
+    Transparent {
+        batches: &'a [DrawBatch],
+        vfx: Option<&'a mut VfxDraws<'vfx>>,
+        until: f32,
+        scene_color: SceneColorViews<'a>,
+    },
 }
 
 pub(super) struct ColorBindings {
@@ -787,6 +893,7 @@ impl ColorBindings {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ColorAttachments<'a> {
     color: RenderTargetView<'a>,
     resolve: Option<&'a wgpu::TextureView>,

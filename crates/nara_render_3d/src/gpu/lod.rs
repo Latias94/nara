@@ -23,11 +23,12 @@ use crate::{
     lod::{Band, LodDraw, Selection, capture_bands, select, transition},
 };
 
-use super::scene::Camera;
+use super::{reflections::CaptureRequest, scene::Camera};
 
 #[derive(Default)]
 pub(super) struct LodViews {
     active: Vec<LodView>,
+    pub(super) probes: Vec<CaptureRequest>,
     targets: HashSet<RenderTarget>,
     complete: bool,
 }
@@ -94,6 +95,7 @@ impl LodViews {
 
     pub(super) fn clear(&mut self) {
         self.active.clear();
+        self.probes.clear();
         self.targets.clear();
         self.complete = false;
     }
@@ -146,6 +148,7 @@ struct MeshSnapshot {
 #[derive(Default)]
 pub(super) struct LodFrame {
     selections: HashMap<(RenderTarget, RenderViewId, Entity), ViewSelection>,
+    probe_selections: HashMap<(Entity, Entity), Variant>,
     mesh_snapshots: HashMap<Handle<MeshAsset>, MeshSnapshot>,
     extraction: u64,
     bands: Vec<Band>,
@@ -156,6 +159,7 @@ pub(super) struct LodFrame {
 impl LodFrame {
     pub(super) fn begin(&mut self) {
         self.extraction = self.extraction.wrapping_add(1);
+        self.probe_selections.clear();
     }
 
     pub(super) fn prune(&mut self, world: &World, views: &LodViews) {
@@ -210,6 +214,10 @@ impl LodFrame {
         self.selections
             .get(&(target, view, entity))
             .is_some_and(|state| state.drawn.contains(&Some(variant)))
+    }
+
+    pub(super) fn shows_probe(&self, probe: Entity, entity: Entity, variant: Variant) -> bool {
+        self.probe_selections.get(&(probe, entity)) == Some(&variant)
     }
 
     pub(super) fn draw(&self, variant: Variant) -> Option<&LodDraw> {
@@ -375,6 +383,23 @@ impl LodFrame {
                     seen: self.extraction,
                 },
             );
+        }
+        for probe in &views.probes {
+            if probe.key.1 == entity.id() || !layers.intersects(probe.settings.capture_layers) {
+                continue;
+            }
+            let distance = probe.origin.distance(transform.translation());
+            let selected = match select(&self.bands, distance, None, 0.0) {
+                Selection::Level(index) if self.assets.get(index).is_none_or(Option::is_none) => {
+                    Selection::Authored
+                }
+                selected => selected,
+            };
+            if let Some(variant) = variant(selected) {
+                self.probe_selections
+                    .insert((probe.key.1, entity.id()), variant);
+                add_request(&mut self.requests, variant, 0.0, false);
+            }
         }
         if !layers.is_empty() && !entity.contains::<NotShadowCaster>() {
             let policy = match settings.shadow_lod {

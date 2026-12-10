@@ -16,9 +16,9 @@ use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, EnvironmentMap, Gpu3dPass, Mesh3d, NotShadowCaster, PointLight, Projection3d,
-    ReflectionProbe3d, Render3dPlugin, ShadowConfig3d, Skybox, SpotLight, StandardMaterial,
-    geometry,
+    DirectionalLight, EnvironmentMap, Gpu3dPass, LightCookie3d, Mesh3d, NotShadowCaster,
+    PointLight, Projection3d, ReflectionProbe3d, Render3dPlugin, ShadowConfig3d, Skybox, SpotLight,
+    StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, PostProcessMode,
@@ -31,9 +31,9 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, Transform3d};
 use nara_world_3d::{
-    Heightfield3dAsset, InteractorShape3d, Terrain3d, TerrainLayer3d, Water3d,
-    WaterPlanarReflection, WaterPlanarReflections, World3dPlugin, WorldInteractor3d,
-    WorldInteractorState3d, install_world_3d_features,
+    FogGridDimensions, FoliageField3d, Heightfield3dAsset, InteractorShape3d, Terrain3d,
+    TerrainLayer3d, VolumetricFog3d, Water3d, WaterPlanarReflection, WaterPlanarReflections,
+    World3dPlugin, WorldInteractor3d, WorldInteractorState3d, install_world_3d_features,
 };
 
 struct Offscreen {
@@ -274,6 +274,171 @@ fn flat_water() -> Water3d {
 
 fn overhead_camera() -> Transform3d {
     Transform3d::looking_at(Vec3::Y * 8.0, Vec3::ZERO, Vec3::NEG_Z).unwrap()
+}
+
+fn homogeneous_fog() -> VolumetricFog3d {
+    VolumetricFog3d {
+        base_density: 0.3,
+        height_falloff: 0.0,
+        albedo: Vec3::ONE,
+        ambient_inscatter: Vec3::ZERO,
+        anisotropy: 0.0,
+        max_distance: 16.0,
+        temporal_blend: 0.0,
+        grid_dimensions: FogGridDimensions([48, 48, 24]),
+        sky_coupling: 0.0,
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
+    const SIDE: u32 = 96;
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let projector = Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let texture = ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        vec![255, 0, 0, 255, 0, 0, 255, 255],
+    )
+    .unwrap();
+    let light = world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 3.0,
+                shadows_enabled: false,
+            },
+            GlobalTransform3d::from_transform(projector),
+            LightCookie3d {
+                directional_tile_size: Vec2::splat(8.0),
+                ..LightCookie3d::from_image(texture)
+            },
+        ))
+        .id();
+    let field =
+        std::sync::Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(10.0), 0.0).unwrap());
+    let pose = Transform3d::looking_at(Vec3::new(0.0, 6.0, 5.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 6.0,
+        near: 0.1,
+        far: 24.0,
+    };
+    let mut render = Offscreen::new(SIDE, SIDE).without_post_processing();
+    for surface in ["mesh", "water", "froxel", "terrain", "grass"] {
+        // Render each receiver alone so the feature-only views must admit the cookie themselves.
+        let receiver = match surface {
+            "mesh" => world.spawn((
+                Mesh3d(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
+                GlobalTransform3d::IDENTITY,
+                StandardMaterial::default(),
+            )),
+            "water" => world.spawn((flat_water(), GlobalTransform3d::IDENTITY)),
+            "froxel" => world.spawn(homogeneous_fog()),
+            "terrain" => {
+                let mut terrain = Terrain3d::new(field.clone());
+                terrain.layers[0].base_color = Color::WHITE;
+                world.spawn((terrain, GlobalTransform3d::IDENTITY))
+            }
+            "grass" => {
+                let mut grass = FoliageField3d::new(field.clone());
+                grass.wind_strength = 0.0;
+                grass.blade_width = 0.18;
+                grass.root_color = Color::WHITE;
+                grass.tip_color = Color::WHITE;
+                grass.dry_tip_color = Color::WHITE;
+                grass.subsurface_color = Color::WHITE;
+                world.spawn((
+                    grass,
+                    GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Y * 0.8)),
+                ))
+            }
+            _ => unreachable!(),
+        }
+        .id();
+        for mirrored in [false, true] {
+            world.get_mut::<LightCookie3d>(light).unwrap().uv_scale.x =
+                if mirrored { -1.0 } else { 1.0 };
+            let (pixels, _) = render.render(&world, camera, pose, projection);
+            let suffix = if mirrored { "mirrored" } else { "projected" };
+            render.capture(&format!("cookie-{surface}-{suffix}"), &pixels);
+            for (column, blue) in [(22, mirrored), (74, !mirrored)] {
+                let (dominant, suppressed) = if blue { (2, 0) } else { (0, 2) };
+                let region = (38..58).flat_map(|y| {
+                    &pixels[(y * SIDE + column - 4) as usize..(y * SIDE + column + 4) as usize]
+                });
+                let count = region
+                    .filter(|pixel| pixel[dominant] > pixel[suppressed].saturating_add(20))
+                    .count();
+                let center = pixels[(48 * SIDE + column) as usize];
+                assert!(
+                    count > 32,
+                    "{surface} {suffix}, column {column}: {count} colored pixels, center {center:?}"
+                );
+            }
+        }
+        world.despawn(receiver);
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let projector = Transform3d::looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let light = world
+        .spawn((
+            SpotLight {
+                color: Color::WHITE,
+                intensity: 180.0,
+                range: 10.0,
+                inner_angle: 0.3,
+                outer_angle: 0.55,
+                shadows_enabled: false,
+            },
+            GlobalTransform3d::from_transform(projector),
+        ))
+        .id();
+    let black = LightCookie3d::from_image(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![0, 0, 0, 255],
+        )
+        .unwrap(),
+    );
+    let mut render = Offscreen::new(64, 64).without_post_processing();
+    for surface in ["mesh", "water", "froxel"] {
+        let receiver = match surface {
+            "mesh" => world.spawn((
+                Mesh3d(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
+                GlobalTransform3d::IDENTITY,
+                StandardMaterial::default(),
+            )),
+            "water" => world.spawn((flat_water(), GlobalTransform3d::IDENTITY)),
+            "froxel" => world.spawn(homogeneous_fog()),
+            _ => unreachable!(),
+        }
+        .id();
+        let (lit, _) = render.render(&world, camera, overhead_camera(), Projection3d::default());
+        world.entity_mut(light).insert(black.clone());
+        let (blocked, _) =
+            render.render(&world, camera, overhead_camera(), Projection3d::default());
+        render.capture(&format!("spot-{surface}-lit"), &lit);
+        render.capture(&format!("spot-{surface}-blocked"), &blocked);
+        let (lit, blocked) = (render.center_pixel(&lit), render.center_pixel(&blocked));
+        assert!(
+            lit[0] > 45 && blocked[0] < 5,
+            "{surface}: {lit:?} -> {blocked:?}"
+        );
+        world.entity_mut(light).remove::<LightCookie3d>();
+        world.despawn(receiver);
+    }
 }
 
 #[test]

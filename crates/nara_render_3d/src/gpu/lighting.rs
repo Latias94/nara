@@ -1,7 +1,7 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use bytemuck::{Pod, Zeroable};
-use nara_asset::image::ImageContentHash;
+use nara_asset::image::ImageAsset;
 use nara_core::{Color, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, World};
 use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
@@ -123,7 +123,7 @@ struct CapturedLight {
     layers: RenderLayers,
     shadows: bool,
     data: LightData,
-    cookie: Option<ImageContentHash>,
+    cookie: Option<ImageAsset>,
 }
 
 impl CapturedLight {
@@ -163,7 +163,7 @@ impl CapturedLight {
                 [0.0; 2]
             }
         };
-        self.cookie = Some(image.content_hash());
+        self.cookie = Some(image.clone());
         self.data.projector_right = right.extend(scale_x).to_array();
         self.data.projector_up = up.extend(scale_y).to_array();
         self.data.shadow_filter[3] = cookie.intensity;
@@ -336,7 +336,7 @@ pub(super) struct ViewLights {
     pub(super) sun_shadow: Option<usize>,
     pub(super) data: Vec<LightData>,
     pub(super) local_shadow_candidates: Vec<(usize, Entity)>,
-    cookies: Vec<(usize, ImageContentHash)>,
+    cookies: Vec<(usize, Entity, ImageAsset)>,
 }
 
 impl ViewLights {
@@ -350,19 +350,33 @@ impl ViewLights {
     };
 
     fn push(&mut self, light: &CapturedLight) {
-        if let Some(key) = light.cookie {
-            self.cookies.push((self.data.len(), key));
+        if let Some(image) = &light.cookie {
+            self.cookies
+                .push((self.data.len(), light.entity, image.clone()));
         }
         self.data.push(light.data);
     }
 
     pub(super) fn apply_cookies(&self, data: &mut [LightData], atlas: &LightmapCache) {
-        for &(index, key) in &self.cookies {
-            if let Some(region) = atlas.cookie_region(key) {
-                data[index].cookie_rect = region.rect;
-                data[index].cookie_layer = region.layer + 1;
+        for (index, _, image) in &self.cookies {
+            if let Some(region) = atlas.cookie_region(image.content_hash()) {
+                data[*index].cookie_rect = region.rect;
+                data[*index].cookie_layer = region.layer + 1;
             }
         }
+    }
+
+    pub(super) fn visible_cookies(
+        &self,
+        sees: impl Fn(Vec3, f32) -> bool,
+    ) -> impl Iterator<Item = (u64, &ImageAsset)> {
+        self.cookies
+            .iter()
+            .filter_map(move |(index, entity, image)| {
+                let (center, radius) = self.data[*index].sphere();
+                (*index < self.directional_count || sees(center, radius))
+                    .then_some((entity.to_bits(), image))
+            })
     }
 
     pub(super) fn sun_direction(&self) -> Vec3 {

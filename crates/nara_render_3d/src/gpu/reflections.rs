@@ -41,7 +41,7 @@ enum EnvironmentOwner {
 }
 
 impl Environments {
-    pub(super) fn new(scene: &Scene, device: &wgpu::Device) -> Self {
+    pub(super) fn new(scene: &Scene, device: &wgpu::Device, ibl: Option<&IblCache>) -> Self {
         let maximum = max_slots(device);
         let mut keys = HashSet::new();
         let mut sources = Vec::new();
@@ -55,6 +55,12 @@ impl Environments {
         let capacity_exceeded = keys.len() > maximum;
         let mut probes = Vec::new();
         for (index, probe) in scene.probes.iter().enumerate() {
+            if let Some(request) = probe.capture_request()
+                && !ibl.is_some_and(|ibl| ibl.has_capture(request.key))
+                && IblCache::plan_capture(ibl, request).is_none()
+            {
+                continue;
+            }
             let key = probe.key();
             if keys.contains(&key) {
                 probes.push(index);
@@ -108,7 +114,7 @@ impl Environments {
         self.probes(scene).filter(|probe| {
             probe
                 .capture_request()
-                .is_none_or(|capture| ibl.capture_slot(capture).is_some())
+                .is_none_or(|capture| ibl.capture_slot(capture.key).is_some())
         })
     }
 }
@@ -199,7 +205,7 @@ impl ProbeBuffer {
         if let Some(binding) = &self.target {
             return Ok(binding.clone());
         }
-        let environments = scene.environments(context.device);
+        let environments = scene.environments(context.device, Some(cache));
         let reflection_count = environments.ready_probes(scene, cache).count();
         if environments.sources.is_empty()
             && reflection_count == 0
@@ -251,23 +257,27 @@ impl ProbeBuffer {
             .map_err(|_| WgpuRenderError::Capacity(LABEL))?;
         self.bytes.extend_from_slice(bytemuck::bytes_of(&header));
         for probe in environments.probes(scene) {
-            let slot = match probe.capture_request() {
+            let data = match probe.capture_request() {
                 Some(capture) => {
-                    let Some(slot) = cache.capture_slot(capture) else {
+                    let Some((slot, origin)) = cache.capture_slot(capture.key) else {
                         continue;
                     };
-                    slot
+                    let mut data = probe.data(slot);
+                    let offset = origin - capture.origin;
+                    for (column, delta) in data.world_to_box.iter_mut().zip(offset.to_array()) {
+                        column[3] = delta;
+                    }
+                    data
                 }
-                None => baked_slot(
+                None => probe.data(baked_slot(
                     cache,
                     context.frame,
                     probe
                         .source()
                         .ok_or(WgpuRenderError::InvalidTarget("missing 3D probe source"))?,
-                )?,
+                )?),
             };
-            self.bytes
-                .extend_from_slice(bytemuck::bytes_of(&probe.data(slot)));
+            self.bytes.extend_from_slice(bytemuck::bytes_of(&data));
         }
         for &index in &selected_indices {
             self.bytes
@@ -517,7 +527,7 @@ impl Probe {
         }
     }
 
-    fn capture_request(&self) -> Option<CaptureRequest> {
+    pub(super) fn capture_request(&self) -> Option<CaptureRequest> {
         match self.image {
             ProbeImage::Capture(capture) => Some(capture),
             _ => None,

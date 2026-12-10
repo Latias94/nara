@@ -31,12 +31,14 @@ impl Render3dShared {
     /// Alpha is zero for background and one for a geometric normal.
     pub const NORMAL_LABEL: &str = "3d.normal";
 
-    /// SSR-only `Rgba16Float` shading normal (view-space XYZ) and perceptual roughness (A).
+    /// SSR-only `Rgba16Float` bent normal (view-space XYZ) scaled by one plus the
+    /// anisotropic spread. Alpha is the narrow-axis perceptual roughness.
     /// Zero-length normals denote surfaces without SSR. A 4× view uses the closest depth sample.
     pub const SSR_SURFACE_LABEL: &str = "3d.ssr.surface";
     /// SSR-only `Rgba16Float` RGB Fresnel F0 and material reflection weight (A).
     pub const SSR_F0_LABEL: &str = "3d.ssr.f0";
     /// SSR-only `Rgba16Float` RGB environment specular in exposed scene units.
+    /// Alpha is the anisotropic spread angle in the bent normal's tangent plane.
     pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
 
     /// `Rgba16Float` 3D LUT of cumulative in-scattering (RGB) and optical depth (A).
@@ -158,6 +160,19 @@ impl Default for RenderFeature3dLighting {
     }
 }
 
+/// Stock light buffer and cookie atlas bindings for a feature that shades directional lights.
+#[derive(Clone, Debug)]
+pub struct RenderFeature3dLightCookies<'a> {
+    /// Shared lightmap and cookie texture in the stock `texture_2d_array<f32>` layout.
+    pub atlas: &'a wgpu::TextureView,
+    /// Uniform buffer range in the stock `ViewData` layout. `counts.w` is the directional light
+    /// count, and `counts.z` is the one-based cascade caster index (zero when absent).
+    pub view: wgpu::BufferBinding<'a>,
+    /// Read-only storage buffer range in the stock `array<Light>` layout. The dominant sun is
+    /// the first directional light. Cookie projection uses the origin in `ViewData`.
+    pub lights: wgpu::BufferBinding<'a>,
+}
+
 /// Directional cascaded shadow map view and projection parameters for custom 3D render features.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderFeature3dCascades<'a> {
@@ -231,6 +246,8 @@ pub struct RenderFeature3dView<'a> {
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
     /// Stock PBR view bindings for a late stage that requests [`RenderFeature3d::needs_scene_lighting`].
     pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
+    /// Cookie resources for a color stage that requests [`RenderFeature3d::needs_directional_light_cookies`].
+    pub light_cookies: Option<RenderFeature3dLightCookies<'a>>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
     /// Global wind field captured for this submission.
@@ -515,6 +532,11 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     /// Requests the stock PBR view bindings for a color stage after opaque shading.
     fn needs_scene_lighting(&self) -> bool {
+        false
+    }
+
+    /// Requests the stock directional light cookies for this feature's color stage.
+    fn needs_directional_light_cookies(&self) -> bool {
         false
     }
 

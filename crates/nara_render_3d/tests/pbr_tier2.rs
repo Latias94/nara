@@ -21,8 +21,8 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, CameraShading3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d,
-    RenderLayers, StandardMaterial,
+    Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass,
+    Mesh3d, MsaaSamples, Projection3d, ReflectionProbe3d, RenderLayers, StandardMaterial,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -236,6 +236,221 @@ fn unlit(base_color: Color) -> Material3dDescriptor {
         shading_model: ShadingModel3d::Unlit,
         ..Default::default()
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
+    let mut fixture = Fixture::new(false, 14);
+    let mut backgrounds = Vec::new();
+    for (x, color) in [(-0.5, Vec3::Y), (0.5, Vec3::Z)] {
+        let backdrop = fixture.mesh(
+            Vec2::new(0.5, 1.0),
+            Vec3::new(x, 0.0, -8.0),
+            0.0,
+            Material3dDescriptor {
+                base_color: Color::BLACK,
+                emissive: color,
+                ..Default::default()
+            },
+        );
+        backgrounds.push((backdrop, color));
+    }
+    let blend = |color: Color| Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Blend,
+        ..unlit(color)
+    };
+    fixture.mesh(
+        Vec2::new(0.85, 0.45),
+        Vec3::NEG_Z * 5.0,
+        0.0,
+        blend(Color::rgba(1.0, 0.0, 0.0, 0.65)),
+    );
+    fixture.mesh(
+        Vec2::new(0.65, 0.2),
+        Vec3::new(0.0, 0.28, -2.0),
+        0.0,
+        blend(Color::rgba(0.0, 1.0, 0.0, 0.65)),
+    );
+    let glass = fixture.mesh(
+        Vec2::splat(0.94),
+        Vec3::NEG_Z * 4.0,
+        0.0,
+        Material3dDescriptor::default(),
+    );
+    let neutral = Material3dDescriptor {
+        transmission_factor: 1.0,
+        ior: 1.0,
+        roughness: 1.0,
+        ..Default::default()
+    };
+    let assert_matching = |fixture: &Fixture, baseline: &[[u8; 4]], transmitted: &[[u8; 4]]| {
+        for (x, y) in [(13, 13), (50, 13), (13, 43), (50, 43), (13, 27), (50, 27)] {
+            let a = fixture.pixel(baseline, x, y);
+            let b = fixture.pixel(transmitted, x, y);
+            assert!(
+                a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= 2),
+                "({x}, {y}): {a:?} -> {b:?}"
+            );
+        }
+    };
+    fixture.world.entity_mut(fixture.camera).insert(Fog3d {
+        mode: FogMode3d::Linear {
+            start: 0.0,
+            end: 12.0,
+        },
+        color: Color::rgb(0.08, 0.03, 0.01),
+        ..Default::default()
+    });
+    for samples in SAMPLE_MODES {
+        fixture.world.entity_mut(glass).remove::<Mesh3d>();
+        let baseline = fixture.render(samples, "transmission-fog-without-glass", false);
+        let mesh = nara_render_3d::geometry::quad(Vec2::splat(1.88)).unwrap();
+        fixture.world.entity_mut(glass).insert(Mesh3d(mesh));
+        fixture.update(glass, neutral.clone());
+        let transmitted = fixture.render(samples, "transmission-fog-with-glass", true);
+        assert_matching(&fixture, &baseline, &transmitted);
+    }
+    fixture.world.entity_mut(fixture.camera).remove::<Fog3d>();
+    fixture
+        .world
+        .get_mut::<Camera3d>(fixture.camera)
+        .unwrap()
+        .exposure = -24.0;
+    for (backdrop, color) in backgrounds {
+        fixture.update(
+            backdrop,
+            Material3dDescriptor {
+                base_color: Color::BLACK,
+                emissive: color * 16_777_216.0,
+                ..Default::default()
+            },
+        );
+    }
+    let mesh = fixture.world.entity_mut(glass).take::<Mesh3d>().unwrap();
+    let baseline = fixture.render(
+        MsaaSamples::Off,
+        "transmission-low-exposure-without-glass",
+        false,
+    );
+    assert!(fixture.pixel(&baseline, 50, 13)[2] > 240);
+    fixture.world.entity_mut(glass).insert(mesh);
+    let transmitted = fixture.render(
+        MsaaSamples::Off,
+        "transmission-low-exposure-with-glass",
+        true,
+    );
+    assert_matching(&fixture, &baseline, &transmitted);
+    fixture.update(
+        glass,
+        Material3dDescriptor {
+            ior: 0.0,
+            ..neutral
+        },
+    );
+    let reflected = fixture.render(MsaaSamples::Off, "transmission-zero-ior", true);
+    assert!(fixture.pixel(&reflected, 50, 13)[2] < 5);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn anisotropic_reflection_rotates_in_the_environment_and_local_probe() {
+    let mut fixture = Fixture::new(false, 14);
+    let environment = EnvironmentMap::cubemap(
+        16,
+        [Vec3::X, Vec3::X, Vec3::Z, Vec3::Z, Vec3::ZERO, Vec3::ZERO]
+            .map(|color| vec![(color * 2.0).to_array(); 16 * 16]),
+    )
+    .unwrap();
+    let panel = fixture.mesh(
+        Vec2::ONE,
+        Vec3::NEG_Z * 4.0,
+        0.0,
+        Material3dDescriptor::default(),
+    );
+    for source in ["sky", "probe"] {
+        if source == "sky" {
+            fixture
+                .world
+                .entity_mut(fixture.camera)
+                .insert(environment.clone());
+        } else {
+            fixture
+                .world
+                .entity_mut(fixture.camera)
+                .remove::<EnvironmentMap>();
+            fixture.world.spawn((
+                ReflectionProbe3d::new(environment.clone(), Vec3::splat(3.0)),
+                pose(Vec3::NEG_Z * 4.0, 0.0),
+            ));
+        }
+        let [horizontal, vertical] = [("horizontal", 0.0), ("vertical", FRAC_PI_2)].map(
+            |(direction, anisotropy_rotation)| {
+                fixture.update(
+                    panel,
+                    Material3dDescriptor {
+                        base_color: Color::WHITE,
+                        metallic: 1.0,
+                        roughness: 0.18,
+                        anisotropy_strength: 1.0,
+                        anisotropy_rotation,
+                        ..Default::default()
+                    },
+                );
+                let pixels = fixture.render(
+                    MsaaSamples::Off,
+                    &format!("anisotropic-{source}-{direction}"),
+                    false,
+                );
+                fixture.pixel(&pixels, SIDE / 2, SIDE / 2)
+            },
+        );
+        assert!(
+            horizontal[0] > horizontal[2].saturating_add(80)
+                && vertical[2] > vertical[0].saturating_add(80),
+            "{source}: {horizontal:?} -> {vertical:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale() {
+    let mut fixture = Fixture::new(false, 14);
+    fixture.mesh(Vec2::ONE, Vec3::NEG_Z * 6.0, 0.0, unlit(Color::WHITE));
+    let glass = Material3dDescriptor {
+        transmission_factor: 1.0,
+        ior: 1.0,
+        thickness_factor: 1.0,
+        attenuation_distance: 1.0,
+        attenuation_color: Vec3::new(0.5, 0.7, 0.9),
+        ..Default::default()
+    };
+    let entity = fixture.mesh(Vec2::new(0.09, 0.9), Vec3::NEG_Z * 3.0, 0.0, glass.clone());
+    fixture
+        .world
+        .entity_mut(entity)
+        .insert(GlobalTransform3d::from_transform(Transform3d {
+            translation: Vec3::NEG_Z * 3.0,
+            scale: Vec3::new(10.0, 1.0, 1.0),
+            ..Default::default()
+        }));
+    let planar = fixture.render(MsaaSamples::Off, "transmission-flat-normal", true);
+    let normal = fixture.map(42, &[[218, 128, 218, 255]]);
+    fixture.update(
+        entity,
+        Material3dDescriptor {
+            normal_texture: Some(normal),
+            ..glass
+        },
+    );
+    let tilted = fixture.render(MsaaSamples::Off, "transmission-tilted-normal", true);
+    let [flat, mapped] = [&planar, &tilted].map(|pixels| fixture.pixel(pixels, 32, 32));
+    assert!((175..=198).contains(&flat[0]), "{flat:?}");
+    assert!(
+        flat.iter().zip(mapped).all(|(&a, b)| a.abs_diff(b) <= 2),
+        "{flat:?} -> {mapped:?}"
+    );
 }
 
 #[test]

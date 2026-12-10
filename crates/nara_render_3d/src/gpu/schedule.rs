@@ -56,7 +56,6 @@ pub(super) const MOTION_RESOLVE: u8 = 38;
 pub(super) const REFLECTANCE: u8 = 39;
 pub(super) const SSR_RESOLVE: u8 = 40;
 pub(super) const OPAQUE_COMPOSITE: u8 = 41;
-pub(super) const SCENE_COLOR_MIPS: u8 = 42;
 pub(super) const PROBE_CAPTURE: u8 = 43;
 const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
 
@@ -289,6 +288,11 @@ pub(super) fn plan(
     let has_csm = batches
         .cascades_for(&renderer.scene, resolution, csm_consumer)
         .is_some();
+    let directional_cookies = renderer
+        .feature_stages()
+        .into_iter()
+        .any(|features| super::raster::feature_uses_directional_cookies(features, view, has_csm));
+    renderer.plan_lightmaps(batches, directional_cookies);
     let [opaque, before, composite, after] = renderer
         .feature_stages()
         .map(|features| StageNeeds::new(features, view, has_csm));
@@ -309,6 +313,7 @@ pub(super) fn plan(
     let feature_needs_opaque_depth = before.opaque_depth || after.opaque_depth;
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
+    let transmission_depth = batches.transmission_writes_depth();
     let continues_color =
         scene_color_opaque || before_transparent || transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
@@ -323,7 +328,9 @@ pub(super) fn plan(
         .gpu
         .as_ref()
         .filter(|gpu| gpu.device == *graph.device());
-    let environments = renderer.scene.environments(graph.device());
+    let environments = renderer
+        .scene
+        .environments(graph.device(), baked.map(|gpu| &gpu.ibl));
     if environments.capacity_exceeded {
         return Err(WgpuRenderError::Capacity(
             "3D camera environment cube array",
@@ -428,7 +435,11 @@ pub(super) fn plan(
     let multisampled = samples == MsaaSamples::X4;
     let resolve_final = multisampled
         && needs_final_depth
-        && (after_opaque || scene_color_opaque || before_transparent || after_transparent);
+        && (after_opaque
+            || scene_color_opaque
+            || before_transparent
+            || transmission_depth
+            || after_transparent);
     let resolve_early = multisampled && (needs_gtao || needs_final_depth && !resolve_final);
     let indirect = batches.indirect_arguments != 0;
     if indirect {
@@ -605,20 +616,6 @@ pub(super) fn plan(
             &[copy],
         );
     }
-    let transmission_mips =
-        scene_color_copy
-            .filter(|_| batches.stock_transmission)
-            .map(|snapshot| {
-                let descriptor = SceneColorMips::descriptor(view.viewport, graph.format());
-                let mips = graph.transient("3d.scene_color_mips", descriptor);
-                graph.add_pass(
-                    PassId("3d.scene_color_mips"),
-                    SCENE_COLOR_MIPS,
-                    &[snapshot],
-                    &[mips],
-                );
-                mips
-            });
     let mut feature_scene_color = scene_color_copy;
     if scene_color_opaque {
         let copy = scene_color_copy.ok_or(WgpuRenderError::InvalidTarget(
@@ -658,7 +655,6 @@ pub(super) fn plan(
         late_reads[2..color_index + 1].copy_from_slice(&reads[1..color_index]);
         late_reads[color_index + 1] = mesh_color;
         let mut inputs = late_reads[..color_index + 2].to_vec();
-        inputs.splice(2..2, transmission_mips);
         inputs.extend_from_slice(&shared);
         graph.add_pass(
             PassId("3d.scene_color_opaque"),
@@ -680,7 +676,10 @@ pub(super) fn plan(
             feature_scene_color = Some(post_copy);
         }
     }
-    if graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
+    let outlines = |graph: &mut ViewGraph<'_>, raster_depth| {
+        if !graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
+            return Ok(());
+        }
         let has_draws = !batches.outlines.is_empty();
         let replace = preserves_outside
             && background.is_some_and(super::Background::is_opaque)
@@ -693,8 +692,13 @@ pub(super) fn plan(
                 multisampled,
                 has_draws,
                 replace,
-            )?;
+            )
+        } else {
+            Ok(())
         }
+    };
+    if !transmission_depth {
+        outlines(graph, raster_depth)?;
     }
     if before.active {
         let feature_depth = before.opaque_depth.then(|| {
@@ -799,17 +803,34 @@ pub(super) fn plan(
         }
         reads[color_index] = mesh_color;
         let mut inputs = reads[..color_index + 1].to_vec();
-        if transmission_mips.is_some() {
-            inputs.splice(2..2, transmission_mips);
-        }
         inputs.extend_from_slice(&shared);
-        graph.add_pass(
-            PassId("3d.transparent"),
-            TRANSPARENT,
-            &inputs,
-            &[color, scene_color][..1 + usize::from(resolves)],
-        );
+        let mut outputs = vec![color];
+        outputs.extend(resolves.then_some(scene_color));
+        if transmission_depth {
+            raster_depth = graph.next_version(raster_depth);
+            outputs.push(raster_depth);
+        }
+        let label = if batches.stock_transmission {
+            // One pair of scratch textures is reused between all ordered refraction layers.
+            if multisampled {
+                outputs.push(graph.transient(
+                    "3d.transmission_resolve",
+                    PooledTextureDescriptor::target(extent, graph.format()),
+                ));
+            }
+            outputs.push(graph.transient(
+                "3d.scene_color_mips",
+                SceneColorMips::descriptor(view.viewport, graph.format()),
+            ));
+            "3d.scene_color_mips"
+        } else {
+            "3d.transparent"
+        };
+        graph.add_pass(PassId(label), TRANSPARENT, &inputs, &outputs);
         mesh_color = color;
+    }
+    if transmission_depth {
+        outlines(graph, raster_depth)?;
     }
     if after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before

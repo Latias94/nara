@@ -1,9 +1,10 @@
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use bytemuck::Zeroable;
-use nara_core::{Affine3A, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
+use nara_core::{Affine3A, BoundingSphere, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
+use nara_ecs::World;
 use nara_render_core::{
-    Extent2d, RenderViewId, ViewportRect,
+    Extent2d, RenderFramePacket, RenderViewId, ViewportRect,
     gpu::{GraphPass, RenderPassContext, ViewGraph, WgpuRenderError},
     graph::PassId,
 };
@@ -12,9 +13,10 @@ use nara_scene::spatial::Frustum;
 use crate::{MaterialLayoutTier, Projection3d, WorldWind3dView, wind::WindNoise};
 
 use super::super::{
-    Alpha, DeviceData, DrawPass, Gpu3dPass, MeshPool, Scene, ShadowFallback,
+    DeviceData, DrawPass, Gpu3dPass, MeshPool, Scene, ShadowFallback,
+    batch::{BatchScratch, ViewBatches},
     clusters::{ClusterGrid, ClusterLists},
-    ibl::{self, CaptureWork},
+    ibl::{self, CaptureWork, IblCache},
     lighting::{LightData, ViewLights},
     local_shadows::TileData,
     material::SurfaceData,
@@ -36,28 +38,116 @@ const FACE_AXES: [(Vec3, Vec3); 6] = [
 ];
 
 impl Gpu3dPass {
+    pub(in crate::gpu) fn extract_probe_lods(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+    ) {
+        if world.component_id::<crate::ReflectionCapture3d>().is_none() {
+            return;
+        }
+        let frusta: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| frame.views())
+            .filter_map(|view| Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix()))
+            .collect();
+        let mut probes = Vec::new();
+        self.scene
+            .reflection_extractor
+            .capture(world, frusta.iter(), &mut probes);
+        let ibl = self.gpu.as_ref().map(|gpu| &gpu.ibl);
+        self.lod_views
+            .probes
+            .extend(probes.iter().filter_map(|probe| {
+                IblCache::plan_capture(ibl, probe.capture_request()?).map(|(request, _)| request)
+            }));
+    }
+
+    pub(in crate::gpu) fn plan_lightmaps(&self, batches: &ViewBatches, directional_cookies: bool) {
+        let lit = batches.needs_lighting();
+        if !lit && !directional_cookies {
+            return;
+        }
+        let mut lightmaps = self.lightmap_views.borrow_mut();
+        lightmaps.add_cookies(
+            self.scene
+                .lighting(batches.layers)
+                .visible_cookies(|center, radius| {
+                    lit && BoundingSphere::new(center, radius)
+                        .is_none_or(|sphere| batches.frustum.intersects_sphere(sphere))
+                }),
+            true,
+        );
+        if !lit {
+            return;
+        }
+        for index in batches.mesh_slots(&self.draws.instances) {
+            let draw = &self.scene.instances.draws[index];
+            if draw.lightmap.is_some()
+                && draw
+                    .bounds
+                    .is_none_or(|bounds| batches.frustum.intersects_aabb(bounds))
+            {
+                lightmaps.add_draw(index, true);
+            }
+        }
+    }
+
     pub(in crate::gpu) fn plan_probe_capture(
         &self,
         graph: &mut ViewGraph<'_>,
         view: RenderViewId,
         step: u8,
     ) -> Result<(), WgpuRenderError> {
-        let environments = self.scene.environments(graph.device());
-        let captures = environments.captures(&self.scene);
-        if environments.bake_view != Some(view) || captures.clone().next().is_none() {
+        let ibl = self
+            .gpu
+            .as_ref()
+            .filter(|gpu| gpu.device == *graph.device())
+            .map(|gpu| &gpu.ibl);
+        let environments = self.scene.environments(graph.device(), ibl);
+        if environments.bake_view != Some(view) {
             return Ok(());
         }
         let mut materials = self.material_requests.borrow_mut();
-        for &index in &self.scene.instances.order {
-            if captures
-                .clone()
-                .any(|request| captures_draw(&self.scene, index, request))
-            {
-                materials.add(&self.scene, index, DrawPass::Probe, false);
+        let mut lightmaps = self.lightmap_views.borrow_mut();
+        let mut scheduled = false;
+        for request in environments.captures(&self.scene) {
+            let Some((request, faces)) = IblCache::plan_capture(ibl, request) else {
+                continue;
+            };
+            scheduled = true;
+            let faces = faces
+                .map(|index| face_camera(request, index))
+                .collect::<Result<Vec<_>, _>>()?;
+            let lights = self.scene.capture_lighting(request.settings.capture_layers);
+            lightmaps.add_cookies(
+                lights.visible_cookies(|center, radius| {
+                    let relative = center - request.origin;
+                    BoundingSphere::new(relative, radius).is_none_or(|sphere| {
+                        faces
+                            .iter()
+                            .any(|(_, frustum)| frustum.intersects_sphere(sphere))
+                    })
+                }),
+                false,
+            );
+            for &index in &self.scene.instances.order {
+                if captures_draw(&self.scene, index, request)
+                    && faces
+                        .iter()
+                        .any(|(_, frustum)| face_sees(&self.scene, index, request.origin, frustum))
+                {
+                    if self.scene.instances.draws[index].lightmap.is_some() {
+                        lightmaps.add_draw(index, false);
+                    }
+                    materials.add(&self.scene, index, DrawPass::Probe, false);
+                }
             }
         }
-        let scratch = graph.transient("3d.probe_radiance", ibl::radiance_descriptor());
-        graph.add_pass(PassId("3d.probe_capture"), step, &[], &[scratch]);
+        if scheduled {
+            let scratch = graph.transient("3d.probe_radiance", ibl::radiance_descriptor());
+            graph.add_pass(PassId("3d.probe_capture"), step, &[], &[scratch]);
+        }
         Ok(())
     }
 
@@ -66,18 +156,15 @@ impl Gpu3dPass {
         context: &mut RenderPassContext<'_>,
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let environments = self.scene.environments(context.device);
+        let gpu = self.gpu.as_mut().expect("3D device data initialized");
+        let environments = self.scene.environments(context.device, Some(&gpu.ibl));
         let Some(view) = environments.bake_view else {
             return Ok(());
         };
-        let gpu = self.gpu.as_mut().expect("3D device data initialized");
         let mut captures = Vec::new();
         for request in environments.captures(&self.scene) {
-            if let Some(work) = gpu
-                .ibl
-                .prepare_capture(context, request, environments.keys())?
-            {
-                captures.push((request, work));
+            if let Some(work) = gpu.ibl.prepare_capture(context, request) {
+                captures.push(work);
             }
         }
         if captures.is_empty() {
@@ -96,13 +183,16 @@ impl Gpu3dPass {
             .as_ref()
             .expect("3D wind texture initialized")
             .view(self.wind, self.wind_time);
-        gpu.lightmaps
-            .prepare(context, &mut self.scene.instances, &self.lightmap_views);
+        gpu.lightmaps.prepare(
+            context,
+            &mut self.scene.instances,
+            self.lightmap_views.get_mut(),
+        );
         let draws = gpu
             .instances
             .upload(context, &mut self.scene.instances)?
             .clone();
-        for (request, work) in captures {
+        for work in captures {
             gpu.capture_probe(
                 context,
                 (&self.scene, &self.driven.pool, self.frame, view),
@@ -112,7 +202,6 @@ impl Gpu3dPass {
                     &mut self.light_clusters,
                     &mut self.upload_bytes,
                 ),
-                request,
                 &work,
             )?;
             gpu.ibl.finish_capture(context, &work, radiance)?;
@@ -126,7 +215,7 @@ fn captures_draw(scene: &Scene, index: usize, request: CaptureRequest) -> bool {
     let material = scene.instances.materials.get(draw.material);
     draw.entity != request.key.1
         && request.settings.capture_layers.intersects(draw.layers)
-        && !draw.dithered
+        && scene.instances.shows_probe(request.key.1, draw)
         && !draw.route.scene_color
         && material.images.render_image.is_none()
         && material
@@ -135,10 +224,17 @@ fn captures_draw(scene: &Scene, index: usize, request: CaptureRequest) -> bool {
             .is_none_or(|custom| !custom.options().uses_scene_color)
 }
 
+fn face_sees(scene: &Scene, index: usize, origin: Vec3, frustum: &Frustum) -> bool {
+    scene.instances.draws[index]
+        .bounds
+        .and_then(|bounds| bounds.transformed(Affine3A::from_translation(-origin)))
+        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+}
+
 struct CaptureFace {
     index: u32,
-    frustum: Frustum,
     view: ViewBindings,
+    batches: Vec<super::super::batch::DrawBatch>,
 }
 
 impl DeviceData {
@@ -152,9 +248,9 @@ impl DeviceData {
             &mut ClusterLists,
             &mut Vec<u8>,
         ),
-        request: CaptureRequest,
         work: &CaptureWork,
     ) -> Result<(), WgpuRenderError> {
+        let request = work.request;
         let limits = context.device.limits();
         let lights = scene.capture_lighting(request.settings.capture_layers);
         bytes.clear();
@@ -168,17 +264,52 @@ impl DeviceData {
             &mut Vec::new(),
         )?;
         let mut faces = Vec::new();
+        let mut indices = Vec::new();
+        let mut scratch = BatchScratch::default();
+        let candidates: Vec<_> = scene
+            .instances
+            .order
+            .iter()
+            .copied()
+            .filter(|&index| captures_draw(scene, index, request))
+            .collect();
         for index in work.faces.clone() {
-            faces.push(capture_face(
+            let (camera, frustum) = face_camera(request, index)?;
+            let direction = FACE_AXES[index as usize].0;
+            let mut batches = Vec::new();
+            scratch
+                .append_probe(
+                    scene,
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|&draw| face_sees(scene, draw, request.origin, &frustum))
+                        .map(|draw| {
+                            (
+                                draw,
+                                (scene.instances.draws[draw].center - request.origin)
+                                    .dot(direction),
+                            )
+                        }),
+                    |entity, material| self.pipelines.frame_material(entity, material),
+                    &mut indices,
+                    &mut batches,
+                )
+                .map_err(WgpuRenderError::Capacity)?;
+            let view = capture_face(
                 bytes,
                 clusters,
                 &limits,
                 (&lights, &lighting, wind),
                 request,
+                (camera, direction),
+            )?;
+            faces.push(CaptureFace {
                 index,
-            )?);
+                view,
+                batches,
+            });
         }
-        let indices: Vec<_> = (0..scene.instances.draws.len() as u32).collect();
         let joints = append_storage(
             bytes,
             nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]),
@@ -218,43 +349,20 @@ impl DeviceData {
             .shadow_fallback
             .get_or_insert_with(|| ShadowFallback::new(context));
         let shadows = [shadow.cascades.clone(), shadow.atlas.clone()];
-        let relative = Affine3A::from_translation(-request.origin);
-        self.commands.clear();
-        for &index in &scene.instances.order {
-            if captures_draw(scene, index, request) {
+        for face in faces {
+            data.views.insert(view, face.view);
+            self.commands.clear();
+            for batch in &face.batches {
                 let command = self.command_for(
                     context,
                     (scene, Some(pool), frame, false),
-                    index,
+                    batch.draw,
                     DrawPass::Probe,
                     (None, None),
                     false,
                 )?;
                 self.commands.push(command);
             }
-        }
-        self.commands.sort_by(|a, b| {
-            let a = &scene.instances.draws[a.index];
-            let b = &scene.instances.draws[b.index];
-            let blended = |draw: &super::super::instances::Draw| {
-                scene.instances.materials.get(draw.material).alpha == Alpha::Blend
-            };
-            let distance = |position: Vec3| {
-                request
-                    .origin
-                    .as_dvec3()
-                    .distance_squared(position.as_dvec3())
-            };
-            blended(a).cmp(&blended(b)).then_with(|| {
-                if blended(a) {
-                    distance(b.center).total_cmp(&distance(a.center))
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-        });
-        for face in faces {
-            data.views.insert(view, face.view);
             let device = context.device;
             let lit_view = |cloud| {
                 data.view(
@@ -298,23 +406,14 @@ impl DeviceData {
                 });
             pass.set_bind_group(1, &data.geometry, &[]);
             let mut calls = 0;
-            for command in &self.commands {
-                let draw = &scene.instances.draws[command.index];
-                if draw
-                    .bounds
-                    .and_then(|bounds| bounds.transformed(relative))
-                    .is_some_and(|bounds| !face.frustum.intersects_aabb(bounds))
-                {
-                    continue;
-                }
+            for (command, batch) in self.commands.iter().zip(face.batches) {
                 let bindings = match command.view_tier {
                     MaterialLayoutTier::FullPbr => &full,
                     MaterialLayoutTier::LeanPbr => &lean,
                     MaterialLayoutTier::UnlitCustom => &unlit,
                 };
                 pass.set_bind_group(0, bindings, &[]);
-                let slot = command.index as u32;
-                calls += command.draw(&mut pass, scene, slot..slot + 1);
+                calls += command.draw(&mut pass, scene, batch.instances);
             }
             drop(pass);
             context.record_draw_calls(calls);
@@ -324,19 +423,18 @@ impl DeviceData {
     }
 }
 
-fn capture_face(
-    bytes: &mut Vec<u8>,
-    clusters: &mut ClusterLists,
-    limits: &wgpu::Limits,
-    (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WorldWind3dView<'_>),
-    request: CaptureRequest,
-    index: u32,
-) -> Result<CaptureFace, WgpuRenderError> {
-    const CAMERA: WgpuRenderError =
-        WgpuRenderError::InvalidTarget("invalid reflection capture camera");
+const CAPTURE_CAMERA: WgpuRenderError =
+    WgpuRenderError::InvalidTarget("invalid reflection capture camera");
+
+fn face_viewport(request: CaptureRequest) -> Result<(Extent2d, ViewportRect), WgpuRenderError> {
     let side = request.settings.resolution;
-    let extent = Extent2d::new(side, side).ok_or(CAMERA)?;
-    let viewport = ViewportRect::from_extent(extent).ok_or(CAMERA)?;
+    let extent = Extent2d::new(side, side).ok_or(CAPTURE_CAMERA)?;
+    let viewport = ViewportRect::from_extent(extent).ok_or(CAPTURE_CAMERA)?;
+    Ok((extent, viewport))
+}
+
+fn face_camera(request: CaptureRequest, index: u32) -> Result<(Camera, Frustum), WgpuRenderError> {
+    let (_, viewport) = face_viewport(request)?;
     let (direction, up) = FACE_AXES[index as usize];
     let transform =
         Mat4::from_translation(request.origin) * look_to_mat4(Vec3::ZERO, direction, up).inverse();
@@ -348,9 +446,23 @@ fn capture_face(
     let camera = projection
         .view_mapping(transform, viewport)
         .and_then(Camera::new)
-        .ok_or(CAMERA)?;
+        .ok_or(CAPTURE_CAMERA)?;
     let clip = camera.relative_clip(request.origin);
-    let frustum = Frustum::from_clip_matrix(clip).ok_or(CAMERA)?;
+    let frustum = Frustum::from_clip_matrix(clip).ok_or(CAPTURE_CAMERA)?;
+    Ok((camera, frustum))
+}
+
+fn capture_face(
+    bytes: &mut Vec<u8>,
+    clusters: &mut ClusterLists,
+    limits: &wgpu::Limits,
+    (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WorldWind3dView<'_>),
+    request: CaptureRequest,
+    (camera, direction): (Camera, Vec3),
+) -> Result<ViewBindings, WgpuRenderError> {
+    let (extent, viewport) = face_viewport(request)?;
+    let side = request.settings.resolution;
+    let clip = camera.relative_clip(request.origin);
     let mut data = ViewData::zeroed();
     data.world_to_clip = clip.to_cols_array_2d();
     data.clip_to_world = clip.inverse().to_cols_array_2d();
@@ -412,17 +524,13 @@ fn capture_face(
         viewport: [0.0, 0.0, side as f32, side as f32],
     };
     let alignment = limits.min_uniform_buffer_offset_alignment as usize;
-    Ok(CaptureFace {
-        index,
-        frustum,
-        view: ViewBindings {
-            main: append(bytes, bytemuck::bytes_of(&data), alignment)?,
-            surface: append(bytes, bytemuck::bytes_of(&surface), alignment)?,
-            shadow_camera: None,
-            atmosphere: None,
-            cluster_words,
-            first_cascade: None,
-            lighting: lighting.clone(),
-        },
+    Ok(ViewBindings {
+        main: append(bytes, bytemuck::bytes_of(&data), alignment)?,
+        surface: append(bytes, bytemuck::bytes_of(&surface), alignment)?,
+        shadow_camera: None,
+        atmosphere: None,
+        cluster_words,
+        first_cascade: None,
+        lighting: lighting.clone(),
     })
 }

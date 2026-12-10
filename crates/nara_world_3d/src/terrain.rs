@@ -150,7 +150,7 @@ struct TerrainBinding {
 impl TerrainGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>, submission: Option<NonZeroU64>) -> Self {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
-        let lighting = WorldLighting::new(gpu.device());
+        let lighting = WorldLighting::with_directional_cookies(gpu.device());
         let [albedo, normal, roughness_ao, sampler] = TerrainTextureCache::layout();
         let pipeline = SurfacePipeline::new(
             gpu.device(),
@@ -379,6 +379,10 @@ impl RenderFeature3d for TerrainFeature3d {
         true
     }
     fn needs_shadow_cascades(&self) -> bool {
+        true
+    }
+
+    fn needs_directional_light_cookies(&self) -> bool {
         true
     }
 

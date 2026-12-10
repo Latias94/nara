@@ -291,7 +291,8 @@ impl DepthOfFieldPass {
 }
 
 camera_pass!(
-    /// Replaces environment specular on SSR hits. The labels are depth, normal/roughness, F0/weight, and environment specular.
+    /// Replaces environment specular on SSR hits using depth, normal and roughness,
+    /// Fresnel and reflection weight, and environment specular with anisotropic spread.
     SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels
 );
 

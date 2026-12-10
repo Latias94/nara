@@ -141,7 +141,7 @@ pub struct Gpu3dPass {
     extraction_started: bool,
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
-    lightmap_views: LightmapViews,
+    lightmap_views: RefCell<LightmapViews>,
     view_jitters: ViewJitters3d,
     motion: motion::MotionFrame,
 
@@ -324,7 +324,7 @@ impl Gpu3dPass {
     #[must_use]
     pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
         use nara_render_core::shader::builtin::{
-            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
+            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT, PBR_TRANSMISSION,
         };
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(b"nara.pso.3d.v1");
@@ -333,6 +333,7 @@ impl Gpu3dPass {
             PBR_FALLBACK_FULL,
             PBR_FALLBACK_LEAN,
             PBR_FALLBACK_UNLIT,
+            PBR_TRANSMISSION,
         ] {
             fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
         }
@@ -509,7 +510,6 @@ impl Gpu3dPass {
             .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
             .map_or(0.0, |time| time.elapsed_seconds() as f32);
         self.capture_draws(world, frame, outlines);
-        self.lightmap_views.capture_unknown_cookies(world);
         if let Some(gpu) = &mut self.gpu {
             gpu.probe_buffer.clear_target();
         }
@@ -579,6 +579,16 @@ impl Gpu3dPass {
 
 impl RenderViewPass for Gpu3dPass {
     fn prepare_device(&mut self, gpu: &GpuContext) {
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|cached| cached.epoch != gpu.epoch())
+        {
+            self.gpu = None;
+            self.uploaded = None;
+            self.pipeline_cache = None;
+            self.clear_feature_caches();
+        }
         self.shadow_texture_limit = Some(gpu.device().limits().max_texture_dimension_2d);
         self.driven.prepare_device(gpu);
     }
@@ -607,7 +617,7 @@ impl RenderViewPass for Gpu3dPass {
         self.driven.stage_retirements(frames, complete);
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
-        self.lightmap_views.capture(world, frames);
+        self.lightmap_views.get_mut().clear();
         self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
@@ -643,9 +653,11 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.scene.instances.last_good.clear();
         if let Some(gpu) = &mut self.gpu {
+            gpu.ibl.prune_captures(world);
             gpu.pipelines
                 .capture_last_good(world, &mut self.scene.instances.last_good);
         }
+        self.extract_probe_lods(world, frames);
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
     }
@@ -654,7 +666,7 @@ impl RenderViewPass for Gpu3dPass {
         if !std::mem::take(&mut self.extraction_started) {
             self.target_captures.clear();
             self.lod_views.clear();
-            self.lightmap_views.clear();
+            self.lightmap_views.get_mut().clear();
             self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
@@ -666,7 +678,13 @@ impl RenderViewPass for Gpu3dPass {
         self.driven.begin_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.begin_frame(self.frame);
-            gpu.meshes.prune(self.frame, 3);
+            // A probe-only mesh may be visible on just one face of an amortized cycle.
+            let mesh_grace = if self.lod_views.probes.is_empty() {
+                3
+            } else {
+                u64::from(ibl::CUBE_LAYERS)
+            };
+            gpu.meshes.prune(self.frame, mesh_grace);
             gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
             gpu.normal.prune(self.frame);
@@ -734,6 +752,10 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        if self.lod_views.is_empty() {
+            self.lod_views.capture(world, &[frame], false);
+            self.extract_probe_lods(world, &[frame]);
+        }
         self.publish_csm = false;
         self.prepare_target(
             world,
@@ -1177,14 +1199,31 @@ impl RenderViewPass for Gpu3dPass {
             _ => None,
         };
         if let Some((label, needs, final_color, features)) = late_stage {
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let scene_lighting = if needs.scene_lighting {
-                let bindings = self.gpu.as_ref().and_then(|gpu| {
-                    let group = gpu.color_bindings.as_ref()?.lean.as_ref()?;
-                    Some((&gpu.pipelines.view_layout, group))
-                });
+                let bindings = gpu
+                    .color_bindings
+                    .as_ref()
+                    .and_then(|bindings| bindings.lean.as_ref())
+                    .map(|group| (&gpu.pipelines.view_layout, group));
                 Some(bindings.ok_or(WgpuRenderError::InvalidTarget(
                     "3D feature stage requires scene lighting bindings",
                 ))?)
+            } else {
+                None
+            };
+            let light_cookies = if raster::feature_uses_directional_cookies(
+                features,
+                view,
+                active_cascades.is_some(),
+            ) {
+                let data = self
+                    .uploaded
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D feature stage requires uploaded light cookies",
+                    ))?;
+                Some(data.feature_light_cookies(view.id, gpu.lightmaps.view(context, true))?)
             } else {
                 None
             };
@@ -1197,6 +1236,7 @@ impl RenderViewPass for Gpu3dPass {
                     needs,
                     read_only_depth: step == schedule::OPAQUE_COMPOSITE,
                     scene_lighting,
+                    light_cookies,
                 },
                 feature_base,
                 features,
@@ -1256,7 +1296,7 @@ impl RenderViewPass for Gpu3dPass {
             }
             schedule::IBL_BAKE => {
                 let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-                let environments = self.scene.environments(context.device);
+                let environments = self.scene.environments(context.device, Some(&gpu.ibl));
                 for source in environments.sources(&self.scene) {
                     gpu.ibl
                         .bake(context, source, scratch, environments.keys())?;
@@ -1278,12 +1318,6 @@ impl RenderViewPass for Gpu3dPass {
                         },
                         self.frame,
                     );
-            }
-            schedule::SCENE_COLOR_MIPS => {
-                return gpu
-                    .pipelines
-                    .scene_color_mips
-                    .record(context, pass, view.viewport);
             }
             schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
                 gpu.msaa
@@ -1342,8 +1376,16 @@ impl RenderViewPass for Gpu3dPass {
                 &mut self.scene.instances,
                 &self.draws,
             )?;
-            gpu.lightmaps
-                .prepare(context, &mut self.scene.instances, &self.lightmap_views);
+            gpu.lightmaps.prepare(
+                context,
+                &mut self.scene.instances,
+                self.lightmap_views.get_mut(),
+            );
+            let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+            for request in environments.captures(&self.scene) {
+                gpu.ibl
+                    .restore_capture(context, request.key, environments.keys())?;
+            }
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
                 context,
@@ -1729,9 +1771,14 @@ impl DeviceData {
     ) -> Result<DrawCommand, WgpuRenderError> {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
+        let alpha = if matches!(pass, DrawPass::Shadow) {
+            shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
+        } else {
+            material.alpha
+        };
         let key = MeshPipeline {
             indirect,
-            ..MeshPipeline::for_draw(draw, material.alpha)
+            ..MeshPipeline::for_draw(draw, alpha)
         };
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
         let layer = DrawLayer::new(key.alpha, draw.route.scene_color, wireframe);
@@ -1900,6 +1947,7 @@ impl<'a> FeatureViewBase<'a> {
                 .zip(self.active_cascades)
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
             scene_lighting_group: None,
+            light_cookies: None,
             lighting: self.lighting,
             wind: self.wind.2.view(self.wind.0, self.wind.1),
             cloud_shadow: self.cloud_shadow,

@@ -106,10 +106,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let lut = core_shaders.join("pbr/froxel_lut.wesl");
     println!("cargo:rerun-if-changed={}", lut.display());
     let lut = fs::read_to_string(lut)?;
-    let (surface_view, transparent) = include_str!("shaders/pbr/surface_view.wesl")
-        .split_once("// Transparent mesh entry points.")
-        .ok_or("missing transparent mesh declarations")?;
+    let path = core_shaders.join("pbr/surface_view.wesl");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let surface_view = fs::read_to_string(path)?;
+    let (_, surface_view) = surface_view
+        .split_once("// View fog declarations shared with material replay.")
+        .ok_or("missing surface fog declarations")?;
     let surface_view = format!("{lut}\n{surface_view}");
+    let transparent = include_str!("shaders/pbr/surface_view.wesl");
     fs::write(
         out.join("transparent_material.txt"),
         format!("{surface_view}{transparent}"),
@@ -117,6 +121,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let reflectance = core_shaders.join("post/reflectance_mesh.wesl");
     println!("cargo:rerun-if-changed={}", reflectance.display());
     let source = fs::read_to_string(reflectance)?;
+    let basis = core_shaders.join("post/reflection_basis.wesl");
+    println!("cargo:rerun-if-changed={}", basis.display());
+    let basis = fs::read_to_string(basis)?;
     let (outputs, rest) = source
         .split_once("// Full PBR layer attenuation.")
         .ok_or("missing reflectance outputs")?;
@@ -139,7 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] {
         fs::write(
             out.join(format!("reflectance_{tier}.txt")),
-            format!("{surface_view}{outputs}{layers}{value}{entries}"),
+            format!("{surface_view}{outputs}{basis}{layers}{value}{entries}"),
         )?;
     }
     Ok(())

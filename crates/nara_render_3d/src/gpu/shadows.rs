@@ -210,6 +210,10 @@ impl Cascades {
         data.counts[2] = self.light as u32 + 1;
     }
 
+    pub(super) fn toward_light(&self) -> Vec3 {
+        -self.light_direction
+    }
+
     pub(super) fn to_feature_cascades<'a>(
         &self,
         shadow_map: &'a wgpu::TextureView,
@@ -229,6 +233,14 @@ impl Cascades {
                 .depth_axis
                 .extend(-camera.near_center.dot(camera.depth_axis)),
         }
+    }
+}
+
+pub(super) fn coverage_alpha(alpha: Alpha, stock_transmission: bool) -> Alpha {
+    if alpha == Alpha::Opaque && stock_transmission {
+        Alpha::Mask
+    } else {
+        alpha
     }
 }
 

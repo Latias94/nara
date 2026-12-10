@@ -7,6 +7,7 @@ use nara_asset::{
 };
 use nara_ecs::Schedule;
 use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
+use nara_render_data::{MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{material::MaterialParameters, model_scene::share};
@@ -318,6 +319,111 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     assert!(refresh(&mut table, &world).is_empty());
     assert!(table.skin_joint_ranges.is_empty());
     assert!(released.upgrade().is_none());
+}
+
+#[test]
+fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
+    let mut world = World::new();
+    let mesh = triangle(MeshAttributes {
+        skin: Some(vec![
+            VertexSkin {
+                joints: [0; 4],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            3
+        ]),
+        ..Default::default()
+    })
+    .with_morph_targets(
+        vec![MeshMorphTarget {
+            positions: Some(MorphDelta3d::Dense(vec![Vec3::X; 3])),
+            ..Default::default()
+        }],
+        vec![1.0],
+    )
+    .unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<MeshAsset>>()
+        .insert(handle, mesh);
+    let host = Transform3d::from_xyz(10.0, -2.0, -4.0);
+    let joint_offset = 2.0 * Vec3::Y;
+    let joint = world
+        .spawn(host.with_translation(host.translation + joint_offset))
+        .id();
+    let skeleton = SkeletonAsset::new(vec![SkeletonJoint {
+        name: "Joint".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        inverse_bind: Affine3A::IDENTITY,
+    }])
+    .unwrap();
+    let authored_corner = Vec3::splat(-4.0);
+    let records = [
+        MultiMesh3dInstance {
+            bounds: Aabb3d::new(authored_corner, Vec3::splat(-2.0)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(3.0 * Vec3::X),
+            bounds: Aabb3d::new(Vec3::ZERO, Vec3::splat(0.25)),
+            ..Default::default()
+        },
+    ];
+    let instances = MultiMesh3dInstances::new(records.to_vec()).unwrap();
+    let owner = world
+        .spawn((
+            MultiMesh3d::new(handle, instances),
+            host,
+            MeshSkin3d::new(Arc::new(skeleton), vec![joint]).unwrap(),
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    assert_eq!(refresh(&mut table, &world), [0, 1]);
+    assert_eq!(
+        table.joints,
+        [Mat4::from_translation(joint_offset).to_cols_array_2d()]
+    );
+    for slot in 0..records.len() {
+        let data = table.data[slot];
+        assert_eq!((data.skin_offset, data.skin_count), (0, 1));
+        assert_eq!(data.morph, table.data[0].morph);
+        assert_eq!(data.morph[2], 1);
+        let draw = &table.draws[slot];
+        let bounds = draw.bounds.unwrap();
+        assert!(
+            bounds.contains(
+                draw.transform
+                    .transform_point3(2.0 * Vec3::X + joint_offset)
+            )
+        );
+    }
+    assert!(
+        table.draws[0]
+            .bounds
+            .unwrap()
+            .contains(host.translation + authored_corner)
+    );
+    assert!(
+        !table.draws[1]
+            .bounds
+            .unwrap()
+            .contains(host.translation + authored_corner)
+    );
+
+    let updated = MultiMesh3dInstance {
+        custom: Vec4::new(-0.0, 0.0, 0.0, 0.0),
+        ..records[1]
+    };
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(1, &[updated])
+        .unwrap();
+    assert_eq!(refresh(&mut table, &world), [1]);
+    assert_eq!(table.data[1].custom, [0x8000_0000, 0, 0, 0]);
 }
 
 #[test]

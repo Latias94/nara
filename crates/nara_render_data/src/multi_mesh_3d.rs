@@ -19,18 +19,28 @@ use nara_reflect::{
 use nara_scene::spatial::Transform3d;
 
 /// One dense instance in the local space of a [`MultiMesh3d`] entity.
-#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+#[derive(Clone, Copy, Debug, SchemaValue)]
 pub struct MultiMesh3dInstance {
     #[schema(default = Affine3A::IDENTITY)]
     pub transform: Affine3A,
     #[schema(default = Vec4::ONE)]
     pub color: Vec4,
-    /// Passed to custom material hooks as four float bit patterns.
+    /// Four finite floats passed to custom material hooks and compared by their bit patterns.
     #[schema(default)]
     pub custom: Vec4,
-    /// Optional conservative mesh-local bounds. The shared mesh bounds are the default.
+    /// Optional conservative mesh-local bounds, after morphing and skinning and before placement.
+    /// Replaces the shared mesh bounds for rigid meshes and extends computed deformed bounds.
     #[schema(default)]
     pub bounds: Option<Aabb3d>,
+}
+
+impl PartialEq for MultiMesh3dInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.transform == other.transform
+            && self.color == other.color
+            && self.bounds == other.bounds
+            && self.custom.to_array().map(f32::to_bits) == other.custom.to_array().map(f32::to_bits)
+    }
 }
 
 impl Default for MultiMesh3dInstance {
@@ -187,8 +197,8 @@ nara_reflect::__schema_postcard_methods! {
     }
 }
 
-/// Dense instances sharing one mesh and material. Attach a `StandardMaterial` or custom
-/// `Material3d` to the entity to use the renderer's usual material component interface.
+/// Dense instances sharing one mesh, material, and deformation pose in the entity's local space.
+/// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[require(Transform3d)]
 #[schema(

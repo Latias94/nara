@@ -574,15 +574,22 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                         (binding.group == 0).then_some((binding.binding, global.space))
                     })
                     .collect();
-                // Full PBR needs the camera direction for consistent parallax alpha coverage.
-                let expected: &[_] = if tier == MaterialLayoutTier::FullPbr {
-                    &[(0, AddressSpace::Uniform)]
-                } else {
-                    &[]
+                // Parallax follows the light projection in shadow maps and the view elsewhere.
+                let expected: &[_] = match (tier, name) {
+                    (MaterialLayoutTier::FullPbr, "fs_shadow_mask") => {
+                        &[(6, AddressSpace::Uniform)]
+                    }
+                    (MaterialLayoutTier::FullPbr, _) => &[(0, AddressSpace::Uniform)],
+                    _ => &[],
                 };
                 assert_eq!(view_bindings, expected, "{name}");
+                let coverage = if name == "fs_shadow_mask" {
+                    "material_surface"
+                } else {
+                    "coverage_surface"
+                };
                 assert!(entry.function.body.iter().any(|stmt| matches!(stmt,
-                    Statement::Call { function, .. } if module.functions[*function].name.as_deref() == Some("coverage_surface")
+                    Statement::Call { function, .. } if module.functions[*function].name.as_deref() == Some(coverage)
                 )), "{name}");
             }
             if name == "fs_opaque" {
@@ -611,6 +618,7 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     match tier {
                         MaterialLayoutTier::UnlitCustom => [1, 2, slots, slots],
                         MaterialLayoutTier::LeanPbr => [2, 7, slots + 5, slots + 2],
+                        MaterialLayoutTier::FullPbr if source == PBR_TRANSMISSION => [3, 7, 14, 9],
                         MaterialLayoutTier::FullPbr => [2, 7, 14, 9],
                     }
                 );

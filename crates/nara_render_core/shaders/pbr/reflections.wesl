@@ -3,7 +3,7 @@ import package::pbr::bindings::{cluster_words, view};
 import package::pbr::clusters::cluster_index;
 
 struct ReflectionProbeData {
-    world_to_box: mat3x3f,
+    world_to_box: mat3x4f, // The W lanes hold the completed capture's offset from the box center.
     center_blend: vec4f,
     array_layer: vec4u,
 };
@@ -29,9 +29,9 @@ struct ProbeData {
 fn reflection_probe(index: u32) -> ReflectionProbeData {
     let first = index * 5u;
     return ReflectionProbeData(
-        mat3x3f(bitcast<vec3f>(probe_data.words[first].xyz),
-            bitcast<vec3f>(probe_data.words[first + 1u].xyz),
-            bitcast<vec3f>(probe_data.words[first + 2u].xyz)),
+        mat3x4f(bitcast<vec4f>(probe_data.words[first]),
+            bitcast<vec4f>(probe_data.words[first + 1u]),
+            bitcast<vec4f>(probe_data.words[first + 2u])),
         bitcast<vec4f>(probe_data.words[first + 3u]),
         probe_data.words[first + 4u],
     );
@@ -47,13 +47,14 @@ fn sample_camera_reflection(direction: vec3f, roughness: f32) -> vec3f {
 }
 
 fn box_project(probe: ReflectionProbeData, local: vec3f, origin_offset: vec3f, direction: vec3f) -> vec3f {
-    let ray = probe.world_to_box * direction;
+    let ray = (probe.world_to_box * direction).xyz;
     let moving = abs(ray) > vec3f(1e-30);
     let faces = select(vec3f(-1.0), vec3f(1.0), ray > vec3f(0.0));
     let distances = (faces - local) / select(vec3f(1.0), ray, moving);
     let exit = select(vec3f(1e30), distances, moving);
     let travel = min(exit.x, min(exit.y, exit.z));
-    return unit(origin_offset + direction * travel, direction);
+    let capture_offset = vec3f(probe.world_to_box[0].w, probe.world_to_box[1].w, probe.world_to_box[2].w);
+    return unit(origin_offset - capture_offset + direction * travel, direction);
 }
 
 fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fallback: vec3f) -> vec3f {
@@ -69,7 +70,7 @@ fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fall
     for (var index = first; index < end; index += 1u) {
         let probe = reflection_probe(cluster_words[index]);
         let origin_offset = world - probe.center_blend.xyz;
-        let local = probe.world_to_box * origin_offset;
+        let local = (probe.world_to_box * origin_offset).xyz;
         let edge = 1.0 - max(abs(local.x), max(abs(local.y), abs(local.z)));
         if edge <= 0.0 {
             continue;

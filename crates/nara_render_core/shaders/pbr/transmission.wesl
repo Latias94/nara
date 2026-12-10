@@ -12,17 +12,23 @@ fn transmission_amount(input: Varyings, stock: SurfaceData, g: MaterialGradients
     ), 0.0, 1.0);
 }
 
-fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, n: vec3f, v: vec3f,
-    roughness: f32, base: vec3f, f0: vec3f,
+fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, geometric: vec3f,
+    n: vec3f, v: vec3f, roughness: f32, base: vec3f, f0: vec3f, front_scattering: vec3f,
 ) -> vec3f {
-    let eta = 1.0 / stock.transmission.y;
-    let ray = refract(-v, n, eta);
+    let ior = stock.transmission.y;
+    // The explicit zero IOR is a perfect dielectric reflector.
+    if ior == 0.0 {
+        return vec3f(0.0);
+    }
+    let ray = refract(-v, n, 1.0 / ior);
+    let boundary = select(-geometric, geometric, dot(geometric, v) >= 0.0);
     let thickness = stock.transmission.z * max(0.0, sample_scalar_map(
         stock.layer_sources[4], material_coordinates(input, stock, g, 11u),
     ));
     let rows = draws[input.draw_index].world_from_local_rows;
-    let world_thickness = thickness * length(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz) * n);
-    let path = world_thickness / max(-dot(n, ray), 0.001);
+    // Transform the slab's plane equation by the model transpose to measure world thickness.
+    let world_thickness = thickness * length(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz) * boundary);
+    let path = world_thickness / max(-dot(boundary, ray), 0.001);
     let exit = view.world_to_clip * vec4f(input.relative + ray * path, 1.0);
     let inset = view.attachment_inverse_size.xy * 0.5;
     let bounds = view.scene_color_bounds;
@@ -32,14 +38,14 @@ fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, n: 
         uv = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
     }
     let max_level = f32(textureNumLevels(scene_color_image) - 1u);
-    let lod = roughness * max_level;
+    let lod = roughness * clamp((ior - 1.0) * 2.0, 0.0, 1.0) * max_level;
     let background = textureSampleLevel(scene_color_image, ibl_sampler, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
     var attenuation = vec3f(1.0);
     if path > 0.0 && stock.transmission.w > 0.0 {
         let optical_depth = min(path * stock.transmission.w, 1e6);
         attenuation = pow(clamp(stock.attenuation.rgb, vec3f(0.0), vec3f(1.0)), vec3f(optical_depth));
     }
-    let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
-    // Scene color already includes the view's exposure.
-    return background * base * attenuation * (vec3f(1.0) - reflectance) / max(view.fog.near_center.w, 1e-6);
+    let reflectance = select(fresnel(f0, clamp(dot(n, v), 0.0, 1.0)), f0, ior == 1.0);
+    // The snapshot is already exposed and includes the camera-to-surface in-scattering.
+    return (background - front_scattering) * base * attenuation * (vec3f(1.0) - reflectance);
 }

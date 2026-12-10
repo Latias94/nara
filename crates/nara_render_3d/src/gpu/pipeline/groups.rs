@@ -754,6 +754,14 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        if group.material.transmission {
+            group.passes.extend(
+                missing
+                    .into_iter()
+                    .map(|pass| (pass, self.create_transmission_pipeline(pass))),
+            );
+            return Ok(());
+        }
         let replay_source = shader.map_or_else(
             || super::fallback_source(group.material.tier),
             CompiledMaterial3d::source,

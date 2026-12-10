@@ -6,8 +6,8 @@ use nara_render_data::ReflectionCaptureMode;
 use super::{
     Arc, BakePass, Baker, CUBE_LAYERS, CUBE_SIZE, CacheEntry, CacheKey, CaptureKey,
     EnvironmentViews, FORMAT, HashSet, IblBindings, IblCache, RenderPassContext, SAMPLED,
-    SamplerDescriptor, WgpuRenderError, bake_shader, fallback, sampler_entry, square, storage_view,
-    texture_entry,
+    SamplerDescriptor, SpecularAtlas, WgpuRenderError, bake_shader, fallback, sampler_entry,
+    square, storage_view, texture_entry,
 };
 use crate::gpu::{pipeline::DEPTH_FORMAT, reflections::CaptureRequest};
 
@@ -16,14 +16,19 @@ pub(super) struct CaptureProgress {
     request: CaptureRequest,
     targets: Arc<CaptureTargets>,
     next_face: u32,
-    published_origin: Option<Vec3>,
+    completed: Option<CompletedCapture>,
+}
+
+#[derive(Clone)]
+struct CompletedCapture {
+    origin: Vec3,
+    cube: SpecularAtlas,
 }
 
 pub(in crate::gpu) struct CaptureWork {
+    pub(in crate::gpu) request: CaptureRequest,
     pub(in crate::gpu) faces: Range<u32>,
     pub(in crate::gpu) targets: Arc<CaptureTargets>,
-    key: CaptureKey,
-    slot: u32,
 }
 
 pub(in crate::gpu) struct CaptureTargets {
@@ -78,16 +83,47 @@ impl CaptureTargets {
 }
 
 impl IblCache {
-    pub(in crate::gpu) fn capture_slot(&self, request: CaptureRequest) -> Option<u32> {
-        self.recorded.entries.iter().find_map(|entry| {
-            (entry.key == CacheKey::Capture(request.key)
-                && entry
-                    .capture
-                    .as_ref()
-                    .and_then(|capture| capture.published_origin)
-                    == Some(request.origin))
-            .then_some(entry.maps.slot)
-        })
+    pub(in crate::gpu) fn has_capture(&self, key: CaptureKey) -> bool {
+        self.recorded
+            .captures
+            .get(&key)
+            .is_some_and(|state| state.completed.is_some())
+    }
+
+    pub(in crate::gpu) fn capture_slot(&self, key: CaptureKey) -> Option<(u32, Vec3)> {
+        let capture = self.recorded.captures.get(&key)?.completed.as_ref()?;
+        let entry = self
+            .recorded
+            .entries
+            .iter()
+            .find(|entry| entry.key == CacheKey::Capture(key))?;
+        Some((entry.maps.slot, capture.origin))
+    }
+
+    pub(in crate::gpu) fn plan_capture(
+        cache: Option<&Self>,
+        request: CaptureRequest,
+    ) -> Option<(CaptureRequest, Range<u32>)> {
+        let previous = cache.and_then(|cache| cache.recorded.captures.get(&request.key));
+        let revision = request.settings.refresh_revision();
+        let budget = match request.settings.mode {
+            ReflectionCaptureMode::RealtimeAmortized { faces_per_frame } => faces_per_frame,
+            ReflectionCaptureMode::OnDemand
+                if revision != 0
+                    && previous.is_none_or(|capture| {
+                        capture.request.settings.refresh_revision() != revision
+                    }) =>
+            {
+                CUBE_LAYERS
+            }
+            _ => return None,
+        };
+        let (locked, first) = previous
+            .filter(|capture| {
+                capture.next_face != 0 && capture.request.settings == request.settings
+            })
+            .map_or((request, 0), |capture| (capture.request, capture.next_face));
+        Some((locked, first..(first + budget).min(CUBE_LAYERS)))
     }
 
     pub(in crate::gpu) fn capture_bindings(
@@ -107,75 +143,70 @@ impl IblCache {
         &mut self,
         context: &mut RenderPassContext<'_>,
         request: CaptureRequest,
-        keep: &HashSet<CacheKey>,
-    ) -> Result<Option<CaptureWork>, WgpuRenderError> {
-        let key = CacheKey::Capture(request.key);
-        self.restore_key(context, &key, keep)?;
+    ) -> Option<CaptureWork> {
         if self.captured.iter().any(|&(_, probe)| probe == request.key) {
-            return Ok(None);
+            return None;
         }
-        let existing = self
-            .recorded
-            .entries
-            .iter()
-            .position(|entry| entry.key == key);
-        let previous = existing.and_then(|index| self.recorded.entries[index].capture.as_ref());
-        let revision = request.settings.refresh_revision();
-        let budget = match request.settings.mode {
-            ReflectionCaptureMode::RealtimeAmortized { faces_per_frame } => faces_per_frame,
-            ReflectionCaptureMode::OnDemand
-                if revision != 0
-                    && previous.is_none_or(|capture| {
-                        capture.request.settings.refresh_revision() != revision
-                    }) =>
-            {
-                CUBE_LAYERS
-            }
-            _ => return Ok(None),
-        };
-        let first = previous
-            .filter(|capture| capture.request == request)
-            .map_or(0, |capture| capture.next_face);
-        let end = (first + budget).min(CUBE_LAYERS);
+        let (request, faces) = Self::plan_capture(Some(self), request)?;
+        let previous = self.recorded.captures.get(&request.key);
         let targets = previous
             .filter(|capture| capture.request.settings.resolution == request.settings.resolution)
             .map_or_else(
                 || Arc::new(CaptureTargets::new(context, request.settings.resolution)),
                 |capture| Arc::clone(&capture.targets),
             );
-        let capture = Some(CaptureProgress {
+        let capture = CaptureProgress {
             request,
             targets: Arc::clone(&targets),
-            next_face: end % CUBE_LAYERS,
-            published_origin: previous.and_then(|capture| capture.published_origin),
-        });
-        let slot = if let Some(index) = existing {
-            let entry = &mut self.stage(context.frame).entries[index];
-            entry.capture = capture;
-            entry.maps.slot
-        } else {
-            let slot = self.reserve_slot(context, keep)?;
-            let irradiance = self
-                .fallback
-                .get_or_insert_with(|| fallback(context))
-                .irradiance
-                .clone();
-            self.stage(context.frame).entries.push_back(CacheEntry {
-                key,
-                maps: EnvironmentViews { irradiance, slot },
-                atmosphere: None,
-                capture,
-            });
-            slot
+            next_face: faces.end % CUBE_LAYERS,
+            completed: previous.and_then(|capture| capture.completed.clone()),
         };
+        self.stage(context.frame)
+            .captures
+            .insert(request.key, capture);
         self.captured
             .push((Self::target_stamp(context.frame), request.key));
-        Ok(Some(CaptureWork {
-            faces: first..end,
+        Some(CaptureWork {
+            request,
+            faces,
             targets,
-            key: request.key,
-            slot,
-        }))
+        })
+    }
+
+    pub(in crate::gpu) fn restore_capture(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        capture: CaptureKey,
+        keep: &HashSet<CacheKey>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.capture_slot(capture).is_some() {
+            return Ok(());
+        }
+        let Some(completed) = self
+            .recorded
+            .captures
+            .get(&capture)
+            .and_then(|capture| capture.completed.clone())
+        else {
+            return Ok(());
+        };
+        let slot = self.reserve_slot(context, keep)?;
+        self.recorded
+            .atlas
+            .as_ref()
+            .expect("reserved atlas slot")
+            .copy_from(context, &completed.cube, 0, slot);
+        let irradiance = self
+            .fallback
+            .get_or_insert_with(|| fallback(context))
+            .irradiance
+            .clone();
+        self.stage(context.frame).entries.push_back(CacheEntry {
+            key: CacheKey::Capture(capture),
+            maps: EnvironmentViews { irradiance, slot },
+            atmosphere: None,
+        });
+        Ok(())
     }
 
     pub(in crate::gpu) fn finish_capture(
@@ -187,13 +218,11 @@ impl IblCache {
         if work.faces.end != CUBE_LAYERS {
             return Ok(());
         }
-        let atlas = self
-            .recorded
-            .atlas
-            .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D reflection capture requires a specular atlas",
-            ))?;
+        let key = work.request.key;
+        let cube = match self.recorded.captures[&key].completed.as_ref() {
+            Some(completed) => completed.cube.clone(),
+            None => SpecularAtlas::grow(context, None, 1, std::iter::empty())?,
+        };
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
         let project = baker.project_capture.get_or_insert_with(|| {
@@ -211,17 +240,22 @@ impl IblCache {
             ],
         );
         baker.downsample(context, radiance, &sampler);
-        baker.prefilter(context, radiance, &atlas.texture, work.slot, &sampler);
-        let capture = self
-            .stage(context.frame)
-            .entries
-            .iter_mut()
-            .find(|entry| entry.key == CacheKey::Capture(work.key))
-            .and_then(|entry| entry.capture.as_mut())
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D reflection capture lost its atlas slot",
-            ))?;
-        capture.published_origin = Some(capture.request.origin);
+        baker.prefilter(context, radiance, &cube.texture, 0, &sampler);
+        if let Some((slot, _)) = self.capture_slot(key) {
+            self.recorded
+                .atlas
+                .as_ref()
+                .expect("resident atlas slot")
+                .copy_from(context, &cube, 0, slot);
+        }
+        self.stage(context.frame)
+            .captures
+            .get_mut(&key)
+            .expect("recorded capture")
+            .completed = Some(CompletedCapture {
+            origin: work.request.origin,
+            cube,
+        });
         Ok(())
     }
 }

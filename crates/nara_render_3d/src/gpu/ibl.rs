@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     f32::consts::PI,
     mem::size_of,
     sync::Arc,
@@ -38,7 +38,7 @@ const LUT_SIZE: u32 = 128;
 const IRRADIANCE_TERMS: u32 = 18;
 const IRRADIANCE_BYTES: u64 = size_of::<[f32; 4]>() as u64 * IRRADIANCE_TERMS as u64;
 const LUT_BYTES: u64 = size_of::<[u32; 2]>() as u64 * (LUT_SIZE * LUT_SIZE) as u64;
-const CUBE_LAYERS: u32 = 6;
+pub(super) const CUBE_LAYERS: u32 = 6;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SAMPLED: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING;
 const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING;
@@ -216,12 +216,12 @@ struct CacheEntry {
     key: CacheKey,
     maps: EnvironmentViews,
     atmosphere: Option<BakedAtmosphere>,
-    capture: Option<CaptureProgress>,
 }
 
 #[derive(Clone, Default)]
 struct IblResidency {
     entries: VecDeque<CacheEntry>,
+    captures: HashMap<CaptureKey, CaptureProgress>,
     atlas: Option<SpecularAtlas>,
     lut: Option<wgpu::Buffer>,
 }
@@ -249,6 +249,26 @@ impl IblCache {
     pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
         self.frame = self.frame.saturating_add(1);
+    }
+
+    pub(super) fn prune_captures(&mut self, world: &nara_ecs::World) {
+        self.abort_frame();
+        let live = |(owner, entity): CaptureKey| {
+            owner == world.id()
+                && world
+                    .get::<nara_render_data::ReflectionCapture3d>(entity)
+                    .is_some_and(|capture| {
+                        capture.mode != nara_render_data::ReflectionCaptureMode::Static
+                    })
+        };
+        if self.published.captures.keys().any(|&key| !live(key)) {
+            let state = Arc::make_mut(&mut self.published);
+            state.captures.retain(|&key, _| live(key));
+            state
+                .entries
+                .retain(|entry| !matches!(entry.key, CacheKey::Capture(key) if !live(key)));
+            self.recorded = Arc::clone(&self.published);
+        }
     }
 
     pub(super) fn abort_frame(&mut self) {
@@ -398,7 +418,6 @@ impl IblCache {
                 key,
                 maps,
                 atmosphere,
-                capture: None,
             });
         }
         Ok(())

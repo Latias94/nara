@@ -1,19 +1,35 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::{
+    future::Future,
+    pin::pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+};
+
 use nara_app::{App, FixedTime};
-use nara_asset::AssetPlugin;
-use nara_core::{Color, Vec2, Vec3};
+use nara_asset::{
+    AssetPlugin, AssetProductRef, AssetServer, Assets, allocate_anonymous_handle,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
+        ShadingModel3d, TextureUvSet, UvTransform2d,
+    },
+};
+use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    Camera3d, EnvironmentMap, Mesh3d, Projection3d, ReflectionCapture3d, ReflectionCaptureMode,
-    ReflectionProbe3d, Render3dPlugin, RenderLayers, StandardMaterial, geometry,
+    Camera3d, EnvironmentMap, LodGroup3dHandles, LodLevel3dHandles, Mesh3d, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
+    ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin, RenderLayers, StandardMaterial,
+    geometry,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget,
     gpu::{
-        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, post_process::HdrSettings,
-        write_rgba8_png,
+        GpuContext, GpuDeviceErrors, GpuDeviceRequirements, OffscreenRunner, OffscreenRunnerConfig,
+        RenderFrameOutput, post_process::HdrSettings, write_rgba8_png,
     },
     graph::PassId,
 };
@@ -158,14 +174,12 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
             });
         }
         let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
-        for image in [primary, secondary] {
-            assert!(
-                output
-                    .report
-                    .pass_ids(RenderFrameTarget::Image(image))
-                    .contains(&PassId("3d.probe_capture"))
-            );
-        }
+        assert!(
+            output
+                .report
+                .pass_ids(RenderFrameTarget::Image(primary))
+                .contains(&PassId("3d.probe_capture"))
+        );
         let primary_pixels = read(&runner, &output, primary);
         assert_eq!(
             primary_pixels,
@@ -222,4 +236,414 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
         pixel(&read(&runner, &refreshed, primary), MIRROR_HIT, SPHERE_HIT),
         1,
     );
+    change(&mut runner, |world| {
+        let mut replacement = settings;
+        replacement.mode = ReflectionCaptureMode::OnDemand;
+        replacement.refresh();
+        world
+            .entity_mut(probe)
+            .remove::<ReflectionCapture3d>()
+            .insert(replacement);
+        *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::X);
+    });
+    let replaced = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_color(
+        pixel(&read(&runner, &replaced, primary), MIRROR_HIT, SPHERE_HIT),
+        0,
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
+    // Exactly two atlas slots. The middle target occupies both, and the first and last
+    // targets share a dynamic probe which must survive that eviction twice per frame.
+    let gpu = OffscreenRunner::request_gpu(
+        Some(wgpu::Backends::VULKAN),
+        Some(GpuDeviceRequirements {
+            required_limits: wgpu::Limits {
+                max_texture_array_layers: 12,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(gpu.device().limits().max_texture_array_layers, 12);
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        RenderPlugin::default(),
+        Render3dPlugin,
+    ))
+    .unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.insert_resource(HdrSettings::default());
+    let images = [
+        primary,
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap(),
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap(),
+    ];
+    let cube = |color: Vec3| {
+        EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![color.to_array()])).unwrap()
+    };
+    for (index, image) in images.into_iter().enumerate() {
+        world.resource_mut::<RenderImageTargets>().insert(image);
+        let mut camera = world.spawn((
+            Camera3d {
+                target: RenderTarget::Image(image.image()),
+                projection: Projection3d::Orthographic {
+                    viewport_height: 4.0,
+                    near: 0.1,
+                    far: 12.0,
+                },
+                clear_color: Some(Color::BLACK),
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::new(if index == 1 { 20.0 } else { 0.0 }, 0.0, 5.0)),
+        ));
+        if index == 1 {
+            camera.insert(cube(Vec3::Y));
+        } else {
+            camera.insert(cube(Vec3::ZERO));
+        }
+    }
+    for x in [0.0, 20.0] {
+        world.spawn((
+            Mesh3d(geometry::quad(Vec2::new(3.8, 1.0)).unwrap()),
+            Transform3d::from_translation(Vec3::X * x),
+            StandardMaterial::metal(Color::WHITE, 0.045),
+        ));
+    }
+    world.spawn((
+        ReflectionProbe3d::new(cube(Vec3::Z), Vec3::splat(3.0)),
+        Transform3d::from_translation(Vec3::new(20.0, 0.0, 0.75)),
+    ));
+    let mut idle = ReflectionProbe3d::new(cube(Vec3::X), Vec3::splat(3.0));
+    idle.priority = 10;
+    world.spawn((
+        idle,
+        ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand),
+        Transform3d::from_translation(Vec3::new(20.0, 0.0, 0.75)),
+    ));
+    let mut settings =
+        ReflectionCapture3d::new(ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 1 });
+    settings.resolution = 64;
+    settings.far = 8.0;
+    settings.capture_layers = CAPTURE_LAYER;
+    let probe = world
+        .spawn((
+            ReflectionProbe3d::new(cube(Vec3::ZERO), Vec3::splat(3.0)),
+            settings,
+            Transform3d::from_translation(Vec3::Z * 0.75),
+        ))
+        .id();
+    let emitter = world
+        .spawn((
+            Mesh3d(geometry::cuboid(Vec3::new(0.38, 1.0, 0.25)).unwrap()),
+            Transform3d::from_translation(Vec3::new(0.95, 0.0, 3.0)),
+            CAPTURE_LAYER,
+            emissive(Vec3::X),
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    for frame in 1..=12 {
+        change(&mut runner, |world| {
+            // Hold the 6-face cycle at the first origin, yet the box continues to move.
+            world.get_mut::<Transform3d>(probe).unwrap().translation.x = (frame - 1) as f32 * 0.045;
+            if frame == 7 {
+                *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::Z);
+            }
+        });
+        let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            output
+                .images
+                .iter()
+                .map(|(image, _)| *image)
+                .collect::<Vec<_>>(),
+            images
+        );
+        let a = read(&runner, &output, images[0]);
+        assert_eq!(
+            a,
+            read(&runner, &output, images[2]),
+            "same-submission eviction on frame {frame}"
+        );
+        let b = read(&runner, &output, images[1]);
+        assert_color(pixel(&b, 48, 48), 2);
+        let hit = pixel(&a, 72, EXTENT.height / 2);
+        match frame {
+            1..=5 => assert_eq!(hit, [0, 0, 0, 255], "frame {frame}"),
+            6..=11 => assert_color(hit, 0),
+            _ => assert_color(hit, 2),
+        }
+        if [6, 7, 12].contains(&frame) {
+            capture(&format!("moving-probe-frame-{frame}"), &a);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
+    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        RenderPlugin::default(),
+        Render3dPlugin,
+    ))
+    .unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
+    let image = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.insert_resource(HdrSettings::default());
+    world.spawn((
+        Camera3d {
+            target: RenderTarget::Image(image.image()),
+            projection: Projection3d::Orthographic {
+                viewport_height: 4.0,
+                near: 0.1,
+                far: 15.0,
+            },
+            clear_color: Some(Color::BLACK),
+            ..Default::default()
+        },
+        Transform3d::from_translation(Vec3::Z * 5.0),
+    ));
+    let mirror = Mesh3d(geometry::quad(Vec2::splat(3.8)).unwrap());
+    world.spawn((
+        mirror,
+        StandardMaterial::metal(Color::WHITE, 0.045),
+        Transform3d::default(),
+    ));
+    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let mut probe = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    probe.resolution = 64;
+    probe.capture_layers = CAPTURE_LAYER;
+    probe.far = 6.0;
+    probe.refresh();
+    world.spawn((
+        ReflectionProbe3d::new(sky, Vec3::splat(4.0)),
+        probe,
+        Transform3d::from_translation(Vec3::Z * 0.75),
+    ));
+
+    let mesh: nara_asset::Handle<MeshAsset> = allocate_anonymous_handle().unwrap();
+    let box_mesh = geometry::cuboid(Vec3::new(0.7, 0.85, 0.3)).unwrap();
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(mesh, (*box_mesh).clone());
+    let lod_material = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<StandardMaterial>>()
+        .insert(lod_material, emissive(Vec3::X));
+    world.spawn((
+        LodGroup3dHandles(vec![LodLevel3dHandles {
+            max_distance: 3.25,
+            mesh,
+            material: Some(lod_material),
+        }]),
+        CAPTURE_LAYER,
+        NotShadowCaster,
+        Transform3d::from_translation(Vec3::new(0.0, 0.0, 3.0)),
+    ));
+    let instances = MultiMesh3dInstances::new(
+        (0..256)
+            .map(|index| MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::Y * (index as f32 / 512.0 - 0.25)),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    world.spawn((
+        MultiMesh3d::new(mesh, instances),
+        CAPTURE_LAYER,
+        Transform3d::from_translation(Vec3::new(1.2, 0.0, 3.0)),
+        emissive(Vec3::Y),
+    ));
+
+    let mut runner = builder.start().unwrap();
+    let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let pixels = read(&runner, &output, image);
+    assert_color(pixel(&pixels, 48, 48), 0);
+    let green = pixel(&pixels, 78, 48);
+    assert!(
+        green[1] > 120 && u16::from(green[1]) > 4 * u16::from(green[0]),
+        "{green:?}"
+    );
+    let calls = output.report.draw_calls(RenderFrameTarget::Image(image));
+    assert!(
+        calls < 20,
+        "probe issued {calls} draws for 256 identical instances"
+    );
+    capture("probe-lod-and-multimesh", &pixels);
+}
+
+fn vulkan_without_bc() -> GpuContext {
+    #[derive(Default)]
+    struct Errors(Mutex<Option<String>>);
+
+    impl GpuDeviceErrors for Errors {
+        fn observe_error(&self, _: &mut u64) -> Option<String> {
+            self.0.lock().unwrap().take()
+        }
+
+        fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    fn ready<T>(request: impl Future<Output = T>) -> T {
+        let Poll::Ready(value) = pin!(request).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("expected a synchronous native device request");
+        };
+        value
+    }
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    assert!(
+        !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    );
+    let errors = Arc::new(Errors::default());
+    let handler = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |error| {
+        *handler.0.lock().unwrap() = Some(error.to_string());
+    }));
+    GpuContext::from_shared(instance, adapter, device, queue, errors)
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        RenderPlugin::default(),
+        Render3dPlugin,
+    ))
+    .unwrap();
+    let mut builder = OffscreenRunner::builder(
+        vulkan_without_bc(),
+        app,
+        EXTENT,
+        OffscreenRunnerConfig::default(),
+    )
+    .unwrap();
+    let image = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.insert_resource(HdrSettings::default());
+    world.spawn((
+        Camera3d {
+            target: RenderTarget::Image(image.image()),
+            projection: Projection3d::Orthographic {
+                viewport_height: 4.0,
+                near: 0.1,
+                far: 15.0,
+            },
+            clear_color: Some(Color::BLACK),
+            ..Default::default()
+        },
+        Transform3d::from_translation(Vec3::Z * 5.0),
+    ));
+    let quad = |size| Mesh3d(geometry::quad(size).unwrap());
+    world.spawn((
+        quad(Vec2::splat(3.8)),
+        StandardMaterial::metal(Color::WHITE, 0.045),
+        Transform3d::default(),
+    ));
+    let origin = Vec3::Z * 0.75;
+    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let mut probe = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    probe.resolution = 64;
+    probe.capture_layers = CAPTURE_LAYER;
+    probe.far = 8.0;
+    probe.refresh();
+    world.spawn((
+        ReflectionProbe3d::new(sky, Vec3::splat(8.0)),
+        probe,
+        Transform3d::from_translation(origin),
+    ));
+
+    let material =
+        |descriptor| StandardMaterial(Arc::new(Material3dAsset::new(descriptor).unwrap()));
+    // Red is nearer along +Z but its off-axis center has a greater radial distance.
+    for (position, center_color) in [
+        (Vec3::new(3.0, 0.0, 4.0), Color::rgba(1.0, 0.0, 0.0, 0.5)),
+        (Vec3::Z * 4.5, Color::rgba(0.0, 0.0, 1.0, 0.5)),
+    ] {
+        world.spawn((
+            quad(Vec2::new(8.0, 4.0)),
+            CAPTURE_LAYER,
+            Transform3d::from_translation(origin + position),
+            material(Material3dDescriptor {
+                shading_model: ShadingModel3d::Unlit,
+                base_color: center_color,
+                alpha_mode: MaterialAlphaMode::Blend,
+                double_sided: true,
+                ..Default::default()
+            }),
+        ));
+    }
+    let product = AssetProductRef::from_bytes([17; 32]).unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    let image_asset = ImageAsset::new(
+        ImageExtent::new(2048, 2048),
+        ImageFormat::Bc7,
+        ImageColorSpace::Linear,
+        [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].repeat(512 * 512),
+    )
+    .unwrap();
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(handle, image_asset);
+    world.spawn((
+        quad(Vec2::ONE),
+        CAPTURE_LAYER,
+        Transform3d::from_translation(Vec3::Z * 20.0),
+        material(Material3dDescriptor {
+            base_color_texture: Some(MaterialTexture {
+                image: product,
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+            ..Default::default()
+        }),
+    ));
+
+    let mut runner = builder.start().unwrap();
+    let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        output
+            .report
+            .pass_ids(RenderFrameTarget::Image(image))
+            .contains(&PassId("3d.probe_capture"))
+    );
+    let pixels = read(&runner, &output, image);
+    let [r, g, b, _] = pixel(&pixels, 48, 48);
+    assert!(
+        r.saturating_sub(b) > 20 && b > 75 && g < 10,
+        "{r}, {g}, {b}"
+    );
+    capture("probe-face-blend-depth", &pixels);
 }
