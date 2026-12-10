@@ -335,54 +335,48 @@ fn indexed_primitives_share_material_variants_by_quantized_effective_vertex_alph
 }
 
 #[test]
-fn varying_vertex_alpha_keeps_mask_override_precedence_and_legacy_fallback() {
-    const LEGACY: &str = "image:srgb:gltf:0";
-    const PROFILE: &str = "image:srgb-mask-128:gltf:0";
-    const LEGACY_TARGET: &str = "0193a100-1111-7000-8000-000000000022";
-    const PROFILE_TARGET: &str = "0193a100-1111-7000-8000-000000000023";
+fn varying_vertex_alpha_accepts_only_the_mask_slot_override() {
+    const SRGB_SLOT: &str = "image:srgb:gltf:0";
+    const MASK_ORDINAL_SLOT: &str = "image:srgb-mask-128:gltf:0";
+    const SRGB_TARGET: &str = "0193a100-1111-7000-8000-000000000022";
+    const MASK_TARGET: &str = "0193a100-1111-7000-8000-000000000023";
     let path = AssetSourcePath::new("leaves.glb").unwrap();
-    for explicit in [false, true] {
-        let profile_override = if explicit {
-            format!(r#""{PROFILE}":(source:"{PROFILE_TARGET}",product:(kind:"primary")),"#)
+    for has_mask_override in [false, true] {
+        let mask_override = if has_mask_override {
+            format!(r#""{MASK_ORDINAL_SLOT}":(source:"{MASK_TARGET}",product:(kind:"primary")),"#)
         } else {
             String::new()
         };
         let meta = AssetMeta::from_ron(format!(
             r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000001",importer:"nara.baozi",settings:(texture_overrides:{{
-                "{LEGACY}":(source:"{LEGACY_TARGET}",product:(kind:"primary")),{profile_override}
+                "{SRGB_SLOT}":(source:"{SRGB_TARGET}",product:(kind:"primary")),{mask_override}
             }}))"#,
         )).unwrap();
         let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
         let report = import_mask_primitives(&ctx, &[[0.5, 1.0, 1.0]]);
-        let target = if explicit {
-            PROFILE_TARGET
+        let target = if has_mask_override {
+            AssetProductRef::primary(MASK_TARGET.parse().unwrap())
         } else {
-            LEGACY_TARGET
+            ctx.named_subproduct(MASK_ORDINAL_SLOT).unwrap()
         };
-        let target = AssetProductRef::primary(target.parse().unwrap());
         assert_eq!(
             report.texture_slots,
-            BTreeMap::from([(PROFILE.to_owned(), target)])
+            BTreeMap::from([(MASK_ORDINAL_SLOT.to_owned(), target)])
         );
         let material = report
             .bundle
             .get(report.material_slots["material:name:Leaves"])
             .unwrap();
         assert_eq!(material.dependencies, [target]);
-        assert!(
-            report
-                .bundle
-                .subproducts()
-                .iter()
-                .all(|product| product.kind != NpakEntryKind::Image)
+        assert_eq!(
+            report.bundle.get(target).map(|product| product.kind),
+            (!has_mask_override).then_some(NpakEntryKind::Image)
         );
         assert_eq!(
-            report
-                .warnings
-                .contains(&ModelImportWarning::UnusedTextureOverride {
-                    slot: LEGACY.into()
-                }),
-            explicit
+            report.warnings,
+            [ModelImportWarning::UnusedTextureOverride {
+                slot: SRGB_SLOT.into(),
+            }]
         );
     }
 }

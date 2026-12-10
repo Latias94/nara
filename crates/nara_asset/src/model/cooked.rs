@@ -32,8 +32,6 @@ pub enum CookedModelAssetError {
     InvalidCooked(&'static str),
     #[error("unsupported cooked 3D asset version {0}")]
     UnsupportedVersion(u16),
-    #[error("incompatible NMAT v1 layout; recook the material with the current Nara toolchain")]
-    IncompatibleMaterialLayout,
     #[error("cooked 3D asset exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]
     TooLarge,
     #[error("cooked 3D asset table exceeds the {MAX_EXPANDED_ROWS}-row limit")]

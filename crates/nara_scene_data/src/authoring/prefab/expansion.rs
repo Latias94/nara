@@ -16,6 +16,8 @@ use crate::{
     prefab_identity::visit_entity_references_mut,
 };
 
+#[cfg(feature = "cook")]
+use super::address::is_entity_set;
 use super::{
     super::{
         PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
@@ -23,20 +25,25 @@ use super::{
     },
     DeferredPrefabOverride, EntityIds, ExpandedScene, InstanceEntityIds, MAX_EXPANDED_ENTITIES,
     MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError, PrefabOverridePath, PrefabProvenance,
-    address::{find_schema, is_entity_set, nested_shape, split_target},
+    address::{find_schema, nested_shape, split_target},
     child_id, decode_override_value, derive_path,
 };
 
+#[cfg(feature = "cook")]
 const MAX_BINDING_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn expand(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
     mode: Mode,
-    standalone: bool,
+    #[cfg(feature = "cook")] mount_bindings: Option<&mut TemplateMountBindings>,
     load: impl FnMut(AssetId) -> Result<SceneDocument, PrefabError>,
-) -> Result<(ExpandedScene, Option<TemplateMountBindings>), PrefabError> {
+) -> Result<ExpandedScene, PrefabError> {
     validate_source(source)?;
+    #[cfg(feature = "cook")]
+    let standalone = mount_bindings.is_some();
+    #[cfg(not(feature = "cook"))]
+    let standalone = false;
     let mut expansion = Expansion {
         schemas,
         load,
@@ -50,7 +57,8 @@ pub(super) fn expand(
         asset_hints: BTreeMap::new(),
         deferred_overrides: Vec::new(),
         animation_targets: source.valid_animation_targets().into_owned(),
-        mount_bindings: standalone.then(TemplateMountBindings::default),
+        #[cfg(feature = "cook")]
+        mount_bindings,
     };
     expansion.collect_hints(source);
     let outer = Scope {
@@ -75,43 +83,44 @@ pub(super) fn expand(
         expansion.entity(entity, entity.id, entity.parent, &outer, None)?;
     }
     expansion.entities.sort_unstable_by_key(|entity| entity.id);
-    if let Some(bindings) = &mut expansion.mount_bindings {
+    #[cfg(feature = "cook")]
+    if let Some(bindings) = expansion.mount_bindings.as_deref_mut() {
         bindings.canonicalize_sets(source.id, &expansion.entities, schemas)?;
     }
-    Ok((
-        ExpandedScene {
-            document: SceneDocument {
-                id: source.id,
-                assets: source.assets.clone(),
-                entities: expansion.entities,
-                animation_targets: expansion.animation_targets,
-            },
-            provenance: expansion.provenance,
-            asset_hints: expansion.asset_hints,
-            deferred_overrides: expansion.deferred_overrides,
-            instance_ids: expansion.instance_ids,
-            authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
+    Ok(ExpandedScene {
+        document: SceneDocument {
+            id: source.id,
+            assets: source.assets.clone(),
+            entities: expansion.entities,
+            animation_targets: expansion.animation_targets,
         },
-        expansion.mount_bindings,
-    ))
+        provenance: expansion.provenance,
+        asset_hints: expansion.asset_hints,
+        deferred_overrides: expansion.deferred_overrides,
+        instance_ids: expansion.instance_ids,
+        authored_ids: outer.ids.into_keys().collect::<BTreeSet<_>>(),
+    })
 }
 
+#[cfg(feature = "cook")]
 type FieldBindings = BTreeMap<ComponentFieldPath, TemplateEntityBinding>;
 
+#[cfg(feature = "cook")]
 pub enum TemplateEntityBinding {
     MountFallback(EntityUuid),
     Unresolved(EntityUuid),
 }
 
+#[cfg(feature = "cook")]
 #[derive(Default)]
 pub struct TemplateMountBindings {
-    pub(crate) fields: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, FieldBindings>>,
-    pub(crate) animation: BTreeSet<EntityUuid>,
+    fields: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, FieldBindings>>,
+    animation: BTreeSet<EntityUuid>,
     path_bytes: usize,
 }
 
+#[cfg(feature = "cook")]
 impl TemplateMountBindings {
-    #[cfg(feature = "cook")]
     pub fn entity_fields(
         &self,
         entity: EntityUuid,
@@ -124,7 +133,6 @@ impl TemplateMountBindings {
         self.fields.get(&entity).into_iter().flatten()
     }
 
-    #[cfg(feature = "cook")]
     pub fn has_animation_fallback(&self, entity: EntityUuid) -> bool {
         self.animation.contains(&entity)
     }
@@ -176,11 +184,13 @@ impl TemplateMountBindings {
     }
 }
 
+#[cfg(feature = "cook")]
 struct BindingTrace<'a> {
     fields: &'a mut FieldBindings,
     path_bytes: &'a mut usize,
 }
 
+#[cfg(feature = "cook")]
 impl BindingTrace<'_> {
     fn record(
         &mut self,
@@ -206,6 +216,7 @@ impl BindingTrace<'_> {
     }
 }
 
+#[cfg(feature = "cook")]
 fn canonicalize_set_paths(
     fields: &mut FieldBindings,
     schema: &ComponentSchema,
@@ -238,6 +249,7 @@ fn canonicalize_set_paths(
     Ok(())
 }
 
+#[cfg(feature = "cook")]
 fn entity_set_wire_indices(list: &ComponentValue) -> Result<Vec<u32>, ComponentCodecError> {
     let invalid = || ComponentCodecError::invalid_field("NPRF binding", "a set of entity UUIDs");
     let ComponentValue::List(items) = list else {
@@ -293,8 +305,9 @@ impl Scope<'_> {
         &self,
         value: &mut ComponentValue,
         fallback: Option<&Scope<'_>>,
-        trace: Option<(BindingTrace<'_>, &ComponentFieldPath)>,
+        #[cfg(feature = "cook")] trace: Option<(BindingTrace<'_>, &ComponentFieldPath)>,
     ) -> Result<(), PrefabError> {
+        #[cfg(feature = "cook")]
         if let Some((mut trace, prefix)) = trace {
             // Enum variants are one-key maps in ComponentValue. Use the concrete key so
             // a sparse variant edit can replace bindings recorded for that subtree.
@@ -340,7 +353,7 @@ impl Scope<'_> {
         id: &ComponentTypeId,
         source: &SceneComponent,
         fallback: Option<&Scope<'_>>,
-        trace: Option<BindingTrace<'_>>,
+        #[cfg(feature = "cook")] trace: Option<BindingTrace<'_>>,
     ) -> Result<SceneComponent, PrefabError> {
         let SceneComponent::Known { version, value } = source else {
             return Ok(source.clone());
@@ -360,8 +373,14 @@ impl Scope<'_> {
                 )
             })?;
         }
+        #[cfg(feature = "cook")]
         let root = ComponentFieldPath::empty();
-        self.remap(&mut value, fallback, trace.map(|trace| (trace, &root)))?;
+        self.remap(
+            &mut value,
+            fallback,
+            #[cfg(feature = "cook")]
+            trace.map(|trace| (trace, &root)),
+        )?;
         Ok(SceneComponent::known(*version, value))
     }
 
@@ -394,6 +413,7 @@ impl Scope<'_> {
     }
 }
 
+#[cfg(feature = "cook")]
 fn remap_with_paths(
     value: &mut ComponentValue,
     path: &mut Vec<ComponentFieldPathSegment>,
@@ -458,7 +478,8 @@ struct Expansion<'a, F> {
     asset_hints: BTreeMap<AssetId, AssetPath>,
     deferred_overrides: Vec<DeferredPrefabOverride>,
     animation_targets: AnimationTargetBindings,
-    mount_bindings: Option<TemplateMountBindings>,
+    #[cfg(feature = "cook")]
+    mount_bindings: Option<&'a mut TemplateMountBindings>,
 }
 
 impl<F> Expansion<'_, F>
@@ -536,13 +557,26 @@ where
             .components
             .iter()
             .map(|(component, record)| {
+                #[cfg(feature = "cook")]
                 let mut fields = FieldBindings::new();
-                let trace = self.mount_bindings.as_mut().map(|bindings| BindingTrace {
-                    fields: &mut fields,
-                    path_bytes: &mut bindings.path_bytes,
-                });
-                let record = scope.component(entity.id, component, record, None, trace)?;
-                if let Some(bindings) = &mut self.mount_bindings
+                #[cfg(feature = "cook")]
+                let trace = self
+                    .mount_bindings
+                    .as_deref_mut()
+                    .map(|bindings| BindingTrace {
+                        fields: &mut fields,
+                        path_bytes: &mut bindings.path_bytes,
+                    });
+                let record = scope.component(
+                    entity.id,
+                    component,
+                    record,
+                    None,
+                    #[cfg(feature = "cook")]
+                    trace,
+                )?;
+                #[cfg(feature = "cook")]
+                if let Some(bindings) = self.mount_bindings.as_deref_mut()
                     && !fields.is_empty()
                 {
                     bindings
@@ -626,14 +660,16 @@ where
         }
         for component in &instance.removed_components {
             root.components.remove(component);
-            if let Some(bindings) = &mut self.mount_bindings
+            #[cfg(feature = "cook")]
+            if let Some(bindings) = self.mount_bindings.as_deref_mut()
                 && let Some(fields) = bindings.fields.get_mut(&mount.id)
             {
                 fields.remove(component);
             }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 self.animation_targets.players.remove(&mount.id);
-                if let Some(bindings) = &mut self.mount_bindings {
+                #[cfg(feature = "cook")]
+                if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     bindings.animation.remove(&mount.id);
                 }
             }
@@ -645,22 +681,29 @@ where
                     component: component.clone(),
                 });
             }
-            let std::collections::btree_map::Entry::Vacant(entry) =
-                root.components.entry(component.clone())
-            else {
+            let Entry::Vacant(entry) = root.components.entry(component.clone()) else {
                 return Err(PrefabError::DuplicateComponent {
                     instance: mount.id,
                     component: component.clone(),
                 });
             };
+            #[cfg(feature = "cook")]
             let trace = self
                 .mount_bindings
-                .as_mut()
+                .as_deref_mut()
                 .map(|bindings| bindings.trace(mount.id, component));
-            entry.insert(enclosing.component(entity.id, component, record, Some(&scope), trace)?);
+            entry.insert(enclosing.component(
+                entity.id,
+                component,
+                record,
+                Some(&scope),
+                #[cfg(feature = "cook")]
+                trace,
+            )?);
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
-                if let Some(bindings) = &mut self.mount_bindings {
+                #[cfg(feature = "cook")]
+                if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     bindings.animation.insert(mount.id);
                 }
             }
@@ -769,11 +812,17 @@ where
                 if let Some(shape) = edit.path.value_shape(self.schemas).map_err(invalid)? {
                     shape.materialize_defaults(&mut replacement);
                 }
+                #[cfg(feature = "cook")]
                 let trace = self
                     .mount_bindings
-                    .as_mut()
+                    .as_deref_mut()
                     .map(|bindings| (bindings.trace(target_id, &component), edit.path.field()));
-                enclosing.remap(&mut replacement, Some(prefab), trace)?;
+                enclosing.remap(
+                    &mut replacement,
+                    Some(prefab),
+                    #[cfg(feature = "cook")]
+                    trace,
+                )?;
                 edit.previous = value
                     .set_path(edit.path.field(), replacement)
                     .map_err(|error| invalid(error.into()))?;
@@ -798,7 +847,8 @@ where
             }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab));
-                if let Some(bindings) = &mut self.mount_bindings {
+                #[cfg(feature = "cook")]
+                if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     bindings.animation.insert(target_id);
                 }
             }

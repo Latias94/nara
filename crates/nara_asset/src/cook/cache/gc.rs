@@ -162,11 +162,7 @@ fn is_bundle_filename(name: &str) -> bool {
 
 fn is_staging_filename(name: &str) -> bool {
     name.strip_prefix(STAGING_PREFIX)
-        .is_some_and(|suffix| match suffix.len() {
-            32 => lower_hex(suffix),
-            6 => suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-            _ => false,
-        })
+        .is_some_and(|suffix| suffix.len() == 32 && lower_hex(suffix))
 }
 
 fn lower_hex(name: &str) -> bool {

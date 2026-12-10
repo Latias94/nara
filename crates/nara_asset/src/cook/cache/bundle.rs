@@ -1,7 +1,7 @@
-//! After the manifest, NIC1 stores a little-endian `u32` product count, followed by the
+//! After the manifest, NIC1 v1 stores a little-endian `u32` product count, followed by the
 //! primary and its subproducts. A product record holds its 32-byte reference, `u64` kind,
-//! `u32` dependency count and `u32` byte length with a two-bit compression hint, then its
-//! dependency references and bytes. The high bits are zero for legacy records and `Auto`.
+//! `u32` dependency count and `u32` byte length, then its dependency references and bytes.
+//! The length's top two bits store the compression hint, with zero meaning `Auto`.
 
 use std::io::{self, Write};
 

@@ -37,12 +37,9 @@ fn age_then_capacity_collect_oldest_bundles_with_filename_ties() {
         fs::write(&path, [0; 5]).unwrap();
         set_modified(&path, now - Duration::from_secs(age));
     }
-    let staging = tempfile::Builder::new()
-        .prefix(".nara-cache-")
-        .tempfile_in(&directory)
-        .unwrap();
-    fs::write(staging.path(), [0; 20]).unwrap();
-    set_modified(staging.path(), now - Duration::from_secs(180));
+    let staging = directory.join(format!(".nara-cache-{}", "a".repeat(32)));
+    fs::write(&staging, [0; 20]).unwrap();
+    set_modified(&staging, now - Duration::from_secs(180));
     fs::write(entry(&directory, 'E'), [0; 20]).unwrap();
     fs::write(directory.join("bundle-short.bin"), [0; 20]).unwrap();
     fs::create_dir(entry(&directory, 'd')).unwrap();
@@ -77,7 +74,7 @@ fn age_then_capacity_collect_oldest_bundles_with_filename_ties() {
     assert!(!entry(&directory, 'b').exists());
     assert!(entry(&directory, 'c').is_file());
     assert!(entry(&directory, 'a').is_file());
-    assert!(staging.path().is_file());
+    assert!(staging.is_file());
     assert!(entry(&directory, 'd').is_dir());
 }
 
@@ -181,9 +178,9 @@ fn prune_defers_for_readers_and_reclaims_only_inactive_old_staging() {
         "c".repeat(32),
         "OLD123".into(),
     ];
-    let [active, orphan, recent, legacy] =
+    let [active, orphan, recent, short_suffix] =
         names.map(|suffix| directory.join(format!(".nara-cache-{suffix}")));
-    for path in [&active, &orphan, &recent, &legacy] {
+    for path in [&active, &orphan, &recent, &short_suffix] {
         fs::write(path, b"staging").unwrap();
         if path != &recent {
             set_modified(path, SystemTime::now() - Duration::from_hours(2));
@@ -206,11 +203,11 @@ fn prune_defers_for_readers_and_reclaims_only_inactive_old_staging() {
     assert!(orphan.is_file());
     drop(lock);
     let report = cache.prune(policy).unwrap();
-    assert_eq!(report.removed_entries, 2);
-    assert_eq!(report.skipped_entries, 2);
-    assert_eq!((report.retained_bytes, report.reclaimed_bytes), (14, 14));
+    assert_eq!(report.removed_entries, 1);
+    assert_eq!(report.skipped_entries, 3);
+    assert_eq!((report.retained_bytes, report.reclaimed_bytes), (14, 7));
     assert!(active.is_file() && recent.is_file());
-    assert!(!orphan.exists() && !legacy.exists());
+    assert!(!orphan.exists() && short_suffix.is_file());
     drop(stage_lock);
     assert_eq!(cache.prune(policy).unwrap().removed_entries, 1);
     assert!(!active.exists() && recent.is_file());

@@ -16,15 +16,13 @@ mod tests;
 
 const MAGIC: &[u8; 4] = b"NMAT";
 const VERSION: u16 = 1;
-// The marker encodes a NaN in the old base-color R field, which only accepted finite values.
-const TIER2_LAYOUT: [u8; 4] = [b'T', b'2', 0xc0, 0x7f];
 
 impl Material3dAsset {
-    /// Encodes NMAT v1 with a four-byte Tier-2 layout marker after the little-endian `u16`
-    /// version. The little-endian `f32` factors start with base material values, followed by
-    /// transmission, IOR, volume, subsurface, anisotropy, and height. The vertex-color flag, alpha tag (0 opaque,
-    /// 1 mask followed by a cutoff `f32`, 2 blend), double-sided boolean, and shading model tag
-    /// (0 PBR, 1 unlit) follow the factors.
+    /// Encodes NMAT v1 with a six-byte header (`NMAT` and a little-endian `u16` version)
+    /// immediately followed by little-endian `f32` factors. Base material values come first,
+    /// followed by clearcoat, sheen, transmission, IOR, volume, subsurface, anisotropy, and height.
+    /// The vertex-color flag, alpha tag (0 opaque, 1 mask followed by a cutoff `f32`, 2 blend),
+    /// double-sided boolean, and shading model tag (0 PBR, 1 unlit) follow the factors.
     ///
     /// Fifteen texture options follow in descriptor order. Each starts with a 0/1 presence byte.
     /// A present texture holds a 32-byte product, a UV set tag (0 or 1), three filter tags (min,
@@ -36,7 +34,6 @@ impl Material3dAsset {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
         let mut bytes = header(MAGIC, VERSION);
-        bytes.extend_from_slice(&TIER2_LAYOUT);
         write_floats(
             &mut bytes,
             [r, g, b, a, descriptor.metallic, descriptor.roughness],
@@ -104,9 +101,6 @@ impl Material3dAsset {
     /// texture references.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
-        if reader.array()? != TIER2_LAYOUT {
-            return Err(CookedModelAssetError::IncompatibleMaterialLayout);
-        }
         let [r, g, b, a, metallic, roughness] = reader.floats()?;
         let emissive = Vec3::from_array(reader.floats()?);
         let [normal_scale, occlusion_strength] = reader.floats()?;

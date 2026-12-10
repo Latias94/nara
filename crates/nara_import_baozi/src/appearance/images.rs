@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fmt,
     io::Cursor,
 };
@@ -33,7 +33,6 @@ const MAX_PIXELS: u64 = 16_777_216;
 pub(super) struct Images<'scene> {
     variants: BTreeMap<String, ImageVariants<'scene>>,
     slots: BTreeMap<String, AssetProductRef>,
-    legacy_overrides: BTreeSet<String>,
     names: HashMap<&'scene str, usize>,
     uris: HashMap<&'scene str, usize>,
 }
@@ -163,7 +162,6 @@ impl<'scene> Images<'scene> {
         Self {
             variants: BTreeMap::new(),
             slots: BTreeMap::new(),
-            legacy_overrides: BTreeSet::new(),
             names,
             uris,
         }
@@ -190,29 +188,16 @@ impl<'scene> Images<'scene> {
             ImportError::adapter(ConversionError("image has no source identity".into()))
         })?;
         let key = format!("image:{profile}:{identity}");
-        let ordinal = match (format, source_index, identity.split_once(':')) {
+        let slot = match (format, source_index, identity.split_once(':')) {
             ("gltf", Some(ordinal), Some(("name" | "uri", label))) if !is_slot_label(label) => {
-                Some(format!("gltf:{ordinal}"))
+                format!("image:{profile}:gltf:{ordinal}")
             }
-            _ => None,
+            _ => key.clone(),
         };
-        let slot = ordinal.as_ref().map_or_else(
-            || key.clone(),
-            |ordinal| format!("image:{profile}:{ordinal}"),
-        );
         if let Some(reference) = self.slots.get(&slot) {
             return Ok(*reference);
         }
-        let target = overrides.get(&slot).copied().or_else(|| {
-            if !matches!(profile, ImageProfile::AlphaCoverage { .. }) {
-                return None;
-            }
-            let legacy = format!("image:srgb:{}", ordinal.as_deref().unwrap_or(&identity));
-            let target = overrides.get(&legacy).copied()?;
-            self.legacy_overrides.insert(legacy);
-            Some(target)
-        });
-        let reference = if let Some(target) = target {
+        let reference = if let Some(&target) = overrides.get(&slot) {
             target
         } else {
             let embedded = ctx.named_subproduct(&key)?;
@@ -231,7 +216,7 @@ impl<'scene> Images<'scene> {
     }
 
     pub(super) fn uses_slot(&self, slot: &str) -> bool {
-        self.slots.contains_key(slot) || self.legacy_overrides.contains(slot)
+        self.slots.contains_key(slot)
     }
 
     fn gltf_identity(&self, image: &Image, source_index: Option<u32>) -> Option<String> {

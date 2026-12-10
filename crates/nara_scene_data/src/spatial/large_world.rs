@@ -226,7 +226,7 @@ impl Default for StreamingVolume3d {
 /// Authored grid configuration. A live instance supplies the partition configuration for a world.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "schema", derive(nara_reflect::Schema), schema(
-    id = "nara.WorldPartitionGrid", version = 2, group = "Large World", default, authoring_initial,
+    id = "nara.WorldPartitionGrid", version = 1, group = "Large World", default, authoring_initial,
     validate = Self::validate_schema
 ))]
 pub struct WorldPartitionGridSource {
