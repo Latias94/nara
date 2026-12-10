@@ -27,6 +27,10 @@ pub enum SpatialSet {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
 struct Spatial2dPass(SpatialSet);
 
+/// 3D hierarchy propagation inside each [`SpatialSet`] phase, before floating-origin rebasing.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+pub struct Spatial3dPass(pub SpatialSet);
+
 /// Updates ECS transforms and visibility around simulation and before render extraction.
 #[derive(Default)]
 pub struct SpatialPlugin;
@@ -62,7 +66,9 @@ impl Plugin for Spatial3dPlugin {
         #[cfg(feature = "schema")]
         register_large_world_schemas(app)?;
         install_pass(app, |phase| {
-            propagate_spatial_3d.after(Spatial2dPass(phase))
+            propagate_spatial_3d
+                .in_set(Spatial3dPass(phase))
+                .after(Spatial2dPass(phase))
         })
     }
 

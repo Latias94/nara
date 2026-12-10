@@ -21,7 +21,8 @@ pub use large_world::{
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};
 pub use plugin::{
-    SPATIAL_3D_PLUGIN_ID, SPATIAL_PLUGIN_ID, Spatial3dPlugin, SpatialPlugin, SpatialSet,
+    SPATIAL_3D_PLUGIN_ID, SPATIAL_PLUGIN_ID, Spatial3dPass, Spatial3dPlugin, SpatialPlugin,
+    SpatialSet,
 };
 pub use propagation::{
     SpatialPropagation, SpatialPropagation3d, propagate_spatial, propagate_spatial_3d,

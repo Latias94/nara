@@ -1366,6 +1366,7 @@ impl ToonShrinePipeline {
                 history_reset: true,
                 target: view.target,
                 submission_sequence: 0,
+                world_origin_offset: [0.0; 3],
             },
         })
     }

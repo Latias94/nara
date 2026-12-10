@@ -31,18 +31,7 @@ impl PluginGroup for MinimalPlugins {
 pub struct DefaultPlugins {
     #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
     window: Option<nara_window::Window>,
-    #[cfg(all(
-        feature = "desktop-winit",
-        feature = "render-wgpu",
-        feature = "gamepad",
-        any(
-            windows,
-            target_os = "macos",
-            target_os = "linux",
-            all(target_arch = "wasm32", target_os = "unknown")
-        )
-    ))]
-    gamepad: Option<nara_input::GamepadPlugin>,
+    gamepad: gamepad_slot::Slot,
 }
 
 impl Default for DefaultPlugins {
@@ -59,18 +48,7 @@ impl DefaultPlugins {
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: Some(nara_window::Window::new(title, Default::default())),
-            #[cfg(all(
-                feature = "desktop-winit",
-                feature = "render-wgpu",
-                feature = "gamepad",
-                any(
-                    windows,
-                    target_os = "macos",
-                    target_os = "linux",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            gamepad: cfg!(not(target_os = "linux")).then(nara_input::GamepadPlugin::default),
+            gamepad: gamepad_slot::Slot::default_window(),
         }
     }
 
@@ -79,50 +57,13 @@ impl DefaultPlugins {
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: None,
-            #[cfg(all(
-                feature = "desktop-winit",
-                feature = "render-wgpu",
-                feature = "gamepad",
-                any(
-                    windows,
-                    target_os = "macos",
-                    target_os = "linux",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            gamepad: None,
+            gamepad: gamepad_slot::Slot::none(),
         }
     }
 
     /// Leaves gamepad setup to the caller. Synthetic input remains available.
-    pub const fn without_gamepad(self) -> Self {
-        #[cfg(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            feature = "gamepad",
-            any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                all(target_arch = "wasm32", target_os = "unknown")
-            )
-        ))]
-        {
-            let mut plugins = self;
-            plugins.gamepad = None;
-            plugins
-        }
-        #[cfg(not(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            feature = "gamepad",
-            any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                all(target_arch = "wasm32", target_os = "unknown")
-            )
-        )))]
+    pub const fn without_gamepad(mut self) -> Self {
+        self.gamepad = gamepad_slot::Slot::none();
         self
     }
 
@@ -130,38 +71,9 @@ impl DefaultPlugins {
     /// `gamepad` feature is enabled. Linux requires this opt-in because the evdev worker shuts
     /// down at process exit. Set `force_feedback` to request rumble on supported controllers.
     /// On browser Wasm this selects the ordinary browser gamepad provider.
-    pub const fn with_process_owned_gamepad(self, force_feedback: bool) -> Self {
-        #[cfg(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            feature = "gamepad",
-            any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                all(target_arch = "wasm32", target_os = "unknown")
-            )
-        ))]
-        {
-            let mut plugins = self;
-            plugins.gamepad = Some(nara_input::GamepadPlugin::process_owned(force_feedback));
-            plugins
-        }
-        #[cfg(not(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            feature = "gamepad",
-            any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                all(target_arch = "wasm32", target_os = "unknown")
-            )
-        )))]
-        {
-            let _ = force_feedback;
-            self
-        }
+    pub const fn with_process_owned_gamepad(mut self, force_feedback: bool) -> Self {
+        self.gamepad = gamepad_slot::Slot::process_owned(force_feedback);
+        self
     }
 
     /// Sets the initial width and height for a desktop run.
@@ -196,6 +108,8 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_scene::loc::LocalizationPlugin>()
             .add_default::<nara_scene::table::DataTablePlugin>()
             .add_default::<nara_scene::timeline::TimelinePlugin>();
+        #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
+        let plugins = plugins.add_default::<nara_scene::WorldPartitionPlugin>();
         #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
             .add_default::<nara_scene::animation::AnimationPlugin>()
@@ -263,20 +177,7 @@ impl PluginGroup for DefaultPlugins {
             )
         ))]
         if let Some(window) = self.window {
-            #[cfg(all(
-                feature = "gamepad",
-                any(
-                    windows,
-                    target_os = "macos",
-                    target_os = "linux",
-                    all(target_arch = "wasm32", target_os = "unknown")
-                )
-            ))]
-            let plugins = if let Some(gamepad) = self.gamepad {
-                plugins.add(gamepad)
-            } else {
-                plugins
-            };
+            let plugins = self.gamepad.install(plugins);
             #[cfg(all(feature = "audio", not(feature = "audio-device")))]
             let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
             #[cfg(feature = "audio-device")]
@@ -287,8 +188,131 @@ impl PluginGroup for DefaultPlugins {
             ));
             return desktop::plugins(plugins, window);
         }
+        let _ = self.gamepad;
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
+        plugins
+    }
+}
+
+#[cfg(all(
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    feature = "gamepad",
+    any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
+))]
+mod gamepad_slot {
+    use nara_app::PluginGroupBuilder;
+    use nara_input::GamepadPlugin;
+
+    #[derive(Clone, Debug)]
+    pub(super) struct Slot(Option<GamepadPlugin>);
+
+    impl Slot {
+        pub(super) fn default_window() -> Self {
+            Self(cfg!(not(target_os = "linux")).then(GamepadPlugin::default))
+        }
+        pub(super) const fn none() -> Self {
+            Self(None)
+        }
+        pub(super) const fn process_owned(force_feedback: bool) -> Self {
+            Self(Some(GamepadPlugin::process_owned(force_feedback)))
+        }
+        pub(super) fn install(self, plugins: PluginGroupBuilder) -> PluginGroupBuilder {
+            match self.0 {
+                Some(plugin) => plugins.add(plugin),
+                None => plugins,
+            }
+        }
+    }
+}
+
+#[cfg(not(all(
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    feature = "gamepad",
+    any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        all(target_arch = "wasm32", target_os = "unknown")
+    )
+)))]
+mod gamepad_slot {
+    #[derive(Clone, Debug)]
+    pub(super) struct Slot;
+
+    impl Slot {
+        pub(super) const fn default_window() -> Self {
+            Self
+        }
+        pub(super) const fn none() -> Self {
+            Self
+        }
+        pub(super) const fn process_owned(_force_feedback: bool) -> Self {
+            Self
+        }
+        #[cfg(all(
+            feature = "desktop-winit",
+            feature = "render-wgpu",
+            any(
+                all(target_arch = "wasm32", target_os = "unknown"),
+                target_os = "windows",
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            )
+        ))]
+        pub(super) fn install(
+            self,
+            plugins: nara_app::PluginGroupBuilder,
+        ) -> nara_app::PluginGroupBuilder {
+            plugins
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+mod desktop {
+    use nara_app::PluginGroupBuilder;
+
+    pub(super) fn plugins(
+        plugins: PluginGroupBuilder,
+        window: nara_window::Window,
+    ) -> PluginGroupBuilder {
+        let plugins = plugins
+            .add_definition(nara_window::plugin(Some(window)))
+            .add_default::<nara_render_core::RenderPlugin>()
+            .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
+        #[cfg(feature = "runtime-2d")]
+        let plugins = plugins
+            .add_default::<nara_render_2d::Camera2dPlugin>()
+            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
+        #[cfg(feature = "presentation-2d")]
+        let plugins = plugins
+            .add_default::<nara_render_core::image::ImagePreparePlugin>()
+            .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
         plugins
     }
 }
@@ -338,43 +362,5 @@ mod bridges {
             }
             Ok(())
         }
-    }
-}
-
-#[cfg(all(
-    feature = "desktop-winit",
-    feature = "render-wgpu",
-    any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-mod desktop {
-    use nara_app::PluginGroupBuilder;
-    use nara_render_core::gpu::desktop::DesktopPresentationPlugin;
-
-    pub(super) fn plugins(
-        plugins: PluginGroupBuilder,
-        window: nara_window::Window,
-    ) -> PluginGroupBuilder {
-        let plugins = plugins
-            .add_definition(nara_window::plugin(Some(window)))
-            .add_default::<nara_render_core::RenderPlugin>()
-            .add_default::<DesktopPresentationPlugin>();
-        #[cfg(feature = "runtime-2d")]
-        let plugins = plugins
-            .add_default::<nara_render_2d::Camera2dPlugin>()
-            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
-        #[cfg(feature = "presentation-2d")]
-        let plugins = plugins
-            .add_default::<nara_render_core::image::ImagePreparePlugin>()
-            .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
-        plugins
     }
 }

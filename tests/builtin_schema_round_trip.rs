@@ -34,7 +34,7 @@ use nara::{
         component_registry,
     },
     render_core::RenderViewId,
-    render_data::{CanvasGroup2d, ClipMask2d, Lightmap3dSource, MultiMesh2d},
+    render_data::Lightmap3dSource,
     render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
     render3d::{LodSettings3d, ShadowLodPolicy},
     scene::{
@@ -194,6 +194,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         CameraShake2d,
         CameraShake3d,
         ParticleEmitter2d,
+        GpuParticleEmitter2d,
+        Skeleton2d,
+        Bone2d,
+        MeshSkin2d,
         LodGroup3d,
         LodSettings3d,
         Outline3d,
@@ -264,7 +268,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 97);
+    assert_eq!(ids.len(), 101);
 
     let collider = check_schema::<SpringCollider3d>(&catalog, runtime);
     assert!(collider.authoring_initial_value().is_none());

@@ -11,8 +11,8 @@ use nara_app::{
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Resource,
-    SystemSet, World,
+    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Res, ResMut,
+    Resource, SystemSet, World,
     bevy_ecs::{
         entity::{EntityHashMap, EntityHashSet},
         entity_disabling::Disabled,
@@ -25,6 +25,7 @@ use nara_physics3d::{
     PhysicsInterpolation, PhysicsPose3d, PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_scene::{
+    SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
     animation::{AnimationHydrationSet, AnimationSet},
     spatial::{ChildOf, SpatialSet, Transform3d, propagate_spatial_3d},
 };
@@ -251,6 +252,10 @@ impl Plugin for Ragdoll3dPlugin {
                     .before(AnimationSet::Virtual),
             )?
             .add_systems(
+                WorldOriginRebase,
+                rebase_ragdoll.in_set(WorldOriginRebaseSet),
+            )?
+            .add_systems(
                 CoreStage::PostUpdate,
                 apply_pose
                     .in_set(Ragdoll3dSet::ApplyPose)
@@ -259,6 +264,23 @@ impl Plugin for Ragdoll3dPlugin {
                     .before(PosePostProcessSet::SolveIk),
             )?;
         Ok(())
+    }
+}
+
+fn rebase_ragdoll(
+    event: Res<WorldOriginRebaseEvent>,
+    mut bodies: ResMut<RagdollBodies3d>,
+    mut roots: SpatialRoots3d,
+) {
+    let delta = event.delta;
+    for (&bone, proxy) in &mut bodies.bones {
+        proxy.animated.translation -= delta;
+        if let Some(saved) = &mut proxy.saved
+            && roots.contains(bone)
+        {
+            saved.base.translation -= delta;
+            saved.output.translation -= delta;
+        }
     }
 }
 

@@ -9,8 +9,8 @@ use nara_app::{App, CoreStage, FixedUpdateSet, Plugin, PluginDeclaration, Plugin
 use nara_core::Vec3;
 
 use crate::spatial::{
-    ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, SpatialSet,
-    Transform3d, WorldOriginOffset3d, propagate_spatial_3d,
+    ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, Spatial3dPass,
+    SpatialSet, Transform3d, WorldOriginOffset3d, propagate_spatial_3d,
 };
 
 /// Runs only on an origin change. Subsystems join [`WorldOriginRebaseSet`] in this schedule
@@ -57,14 +57,16 @@ impl Plugin for Spatial3dPlugin {
                 CoreStage::FixedUpdate,
                 rebase_origin
                     .in_set(WorldOriginRebaseSet)
+                    .in_set(SpatialSet::AfterFixed)
                     .in_set(FixedUpdateSet::Finalize)
-                    .after(SpatialSet::AfterFixed),
+                    .after(Spatial3dPass(SpatialSet::AfterFixed)),
             )?
             .add_systems(
                 CoreStage::PostUpdate,
                 rebase_origin
                     .in_set(WorldOriginRebaseSet)
-                    .after(SpatialSet::PostUpdate),
+                    .in_set(SpatialSet::PostUpdate)
+                    .after(Spatial3dPass(SpatialSet::PostUpdate)),
             )?;
         Ok(())
     }

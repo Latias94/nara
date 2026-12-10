@@ -420,6 +420,16 @@ fn simulate(
     }
     let root_translation = world.get::<Transform3d>(root)?.translation.as_dvec3();
     let position = parent.transform_point3(root_translation);
+    let origin_offset = world
+        .get_resource::<nara_scene::WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default()
+        .accumulated_offset;
+    let absolute_position = [
+        position.x + origin_offset[0],
+        position.y + origin_offset[1],
+        position.z + origin_offset[2],
+    ];
     parent.translation = Vec3::ZERO.as_dvec3();
     let parent = parent.as_affine3a();
     if !math::invertible(parent) || !position.is_finite() {
@@ -432,7 +442,7 @@ fn simulate(
             .iter()
             .filter_map(|&entity| world.get::<SpatialDiscontinuity>(entity))
             .fold(0, |stamp, marker| stamp.wrapping_add(marker.generation())),
-        position: position.to_array(),
+        position: absolute_position,
     };
     work.links.clear();
     work.targets.clear();
@@ -473,9 +483,9 @@ fn simulate(
     let frame_shift = history.anchor.map_or(Vec3::ZERO, |previous| {
         let [x, y, z] = previous.position;
         Vec3::new(
-            (x - position.x) as f32,
-            (y - position.y) as f32,
-            (z - position.z) as f32,
+            (x - absolute_position[0]) as f32,
+            (y - absolute_position[1]) as f32,
+            (z - absolute_position[2]) as f32,
         )
     });
     let reset = history.anchor.is_some_and(|previous| {
@@ -542,8 +552,9 @@ fn simulate(
                 .wind
                 .filter(|_| spring.wind_sensitivity != 0.0)
                 .map_or(Vec2::ZERO, |wind| {
-                    let world_anchor = (position + anchor.as_dvec3()).as_vec3();
-                    wind.sample_wind(Vec2::new(world_anchor.x, world_anchor.z), time)
+                    let world_x = (absolute_position[0] + f64::from(anchor.x)) as f32;
+                    let world_z = (absolute_position[2] + f64::from(anchor.z)) as f32;
+                    wind.sample_wind(Vec2::new(world_x, world_z), time)
                 });
             let acceleration = spring.gravity
                 + Vec3::new(wind.x, 0.0, wind.y) * spring.wind_sensitivity

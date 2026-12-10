@@ -294,7 +294,10 @@ pub mod prelude {
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::{
-        Camera2d, Camera2dPlugin, Pickable2d, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
+        Bone2d, Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
+        GpuParticleEmitter2d, GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d,
+        MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, PointerPickEvent2d, RayPick2d,
+        RayPick2dPlugin, Skeleton2d, SkeletonEntity2d, SkinWeight2d,
         animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator},
         camera::{
             CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
@@ -389,11 +392,16 @@ pub mod prelude {
         ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
         Transform2d, Visibility,
     };
-    #[cfg(feature = "scene-3d")]
-    pub use nara_scene::spatial::{
-        Frustum, GlobalTransform3d, MorphWeights3d, Spatial3dPlugin, Transform3d, ViewVisibility,
-    };
     pub use nara_scene::{DespawnAfter, Name, Tags};
+    #[cfg(feature = "scene-3d")]
+    pub use nara_scene::{
+        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
+        WorldOriginRebaseEvent, WorldOriginRebaseSet,
+        spatial::{
+            Frustum, GlobalTransform3d, MorphWeights3d, Spatial3dPlugin, Transform3d,
+            ViewVisibility,
+        },
+    };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
         PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember,
@@ -404,6 +412,12 @@ pub mod prelude {
         SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
         instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
         instantiate_scene_sync, switch_scene_asset_sync, switch_scene_sync,
+    };
+    #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
+    pub use nara_scene::{
+        StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionCell,
+        WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+        WorldPartitionPlugin, WorldPartitionState,
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
