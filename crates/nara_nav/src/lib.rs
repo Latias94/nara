@@ -40,13 +40,19 @@ pub use tiled::{
 };
 
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, CoreStage, FixedUpdateSet, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
+    PluginDeclaration, PluginError, PluginId,
 };
 use nara_asset::{
     AssetAppExt, AssetError, AssetLoadContext, AssetLoadSet, AssetLoader, NpakEntryKind,
 };
-use nara_ecs::IntoScheduleConfigs;
+use nara_ecs::{
+    IntoScheduleConfigs, SystemSet,
+    bevy_ecs::system::{ParamBuilder, ParamSetBuilder, SystemParamBuilder},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+struct SolveNavigation;
 
 /// Registers the cooked asset loader, an initially empty query, and fixed-step navigation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,12 +74,13 @@ impl Plugin for Nav3dPlugin {
             .init_resource::<NavMeshQuery>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                query::refresh_bound_mesh.after(AssetLoadSet::Publish),
+                query::refresh_bound_mesh.after(origin::sync_navigation),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
                 query::refresh_bound_mesh
-                    .before(steering::update)
+                    .after(origin::sync_navigation)
+                    .before(SolveNavigation)
                     .in_set(NavUpdateSet),
             )?;
         if !app.has_plugin(TiledNavMesh3dPlugin::declaration().id) {
@@ -85,18 +92,44 @@ impl Plugin for Nav3dPlugin {
 
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
     use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet};
+    let steering = (
+        ParamBuilder,
+        ParamBuilder,
+        ParamBuilder,
+        ParamSetBuilder((steering::pose::pose_query_builder(), ParamBuilder)),
+        ParamBuilder,
+        ParamBuilder,
+        ParamBuilder,
+    )
+        .build_system(steering::update);
     app.init_resource::<steering::SteeringScratch>()?
+        .init_resource::<origin::ObstacleOrigins>()?
         .add_systems(
             WorldOriginRebase,
-            origin::rebase_navigation.in_set(WorldOriginRebaseSet),
+            (origin::rebase_navigation, origin::rebase_obstacle_origins)
+                .in_set(WorldOriginRebaseSet),
         )?
         .configure_sets(
             CoreStage::FixedUpdate,
             NavUpdateSet.in_set(FixedUpdateSet::Simulate),
         )?
         .add_systems(
+            CoreStage::TaskUpdate,
+            origin::sync_navigation.after(AssetLoadSet::Publish),
+        )?
+        .add_systems(
+            FrameIntent,
+            origin::sync_navigation.after(FrameIntentSet::Collect),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            origin::sync_navigation.after(WorldOriginRebaseSet),
+        )?
+        .add_systems(
             CoreStage::FixedUpdate,
-            steering::update.in_set(NavUpdateSet),
+            (origin::sync_navigation, steering.in_set(SolveNavigation))
+                .chain()
+                .in_set(NavUpdateSet),
         )?;
     Ok(())
 }

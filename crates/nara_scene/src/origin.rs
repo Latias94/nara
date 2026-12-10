@@ -1,20 +1,28 @@
 use bevy_ecs::{
-    entity_disabling::Disabled,
-    prelude::{Entity, Message, Query, Res, Resource, World},
-    query::{Allow, QueryState, With},
+    entity::EntityHashMap,
+    prelude::{Entity, Message, Query, Res, ResMut, Resource, World},
+    query::{Has, QueryState, With},
     schedule::{IntoScheduleConfigs, ScheduleLabel, SystemSet},
     system::{Local, SystemParam},
 };
-use nara_app::{App, CoreStage, FixedUpdateSet, Plugin, PluginDeclaration, PluginError};
+use nara_app::{
+    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
+};
 use nara_core::Vec3;
 
 use crate::spatial::{
     ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, Spatial3dPass,
-    SpatialSet, Transform3d, WorldOriginOffset3d, propagate_spatial_3d,
+    SpatialSet, Transform3d, WorldOriginOffset3d, has_valid_spatial_ancestry_3d,
+    propagate_spatial_3d,
 };
+
+mod schedule;
 
 /// Runs only on an origin change. Subsystems join [`WorldOriginRebaseSet`] in this schedule
 /// and read [`WorldOriginRebaseEvent`] as a resource. ECS global poses have already committed.
+/// Query parameters include disabled entities because their coordinates must stay valid when
+/// they resume simulation.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorldOriginRebase;
 
@@ -32,6 +40,36 @@ pub struct WorldOriginRebaseEvent {
     pub generation: u64,
 }
 
+/// The published poses immediately before and after the origin shift. Available to handlers in
+/// [`WorldOriginRebase`]. Use this for retained positions derived from an entity's hierarchy.
+#[derive(Default, Resource)]
+pub struct WorldOriginRebasePoses3d {
+    translations: EntityHashMap<(Vec3, Vec3)>,
+}
+
+impl WorldOriginRebasePoses3d {
+    /// Moves a cached position by the observed change of the entity's world pose. Keeping the
+    /// small residual from the old pose preserves earlier motion without subtracting two large
+    /// translations in `f32`. Positions without a corresponding pose move by `default_delta`.
+    #[must_use]
+    pub fn translate_position(&self, entity: Entity, position: Vec3, default_delta: Vec3) -> Vec3 {
+        self.translations.get(&entity).map_or_else(
+            || position + default_delta,
+            |&(before, after)| {
+                (position.as_dvec3() - before.as_dvec3() + after.as_dvec3()).as_vec3()
+            },
+        )
+    }
+
+    /// The rounding error of the root's `f32` translation after subtracting `delta`.
+    #[must_use]
+    pub fn root_translation_rounding(&self, root: Entity, delta: Vec3) -> Vec3 {
+        self.translate_position(root, delta, -delta)
+    }
+}
+
+pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d");
+
 /// Installs 3D propagation and the floating origin barrier. Add [`FloatingOrigin3d`] to an
 /// anchor entity to opt into rebasing.
 #[derive(Default)]
@@ -39,17 +77,20 @@ pub struct Spatial3dPlugin;
 
 impl Plugin for Spatial3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
-        nara_scene_data::spatial::Spatial3dPlugin::declaration()
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(SPATIAL_3D_PLUGIN_ID, PluginCategory::Core);
+        &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_scene_data::spatial::Spatial3dPlugin.build(app)?;
         app.init_resource::<WorldOriginOffset3d>()?
             .init_resource::<FloatingOriginSettings3d>()?
+            .init_resource::<WorldOriginRebasePoses3d>()?
             .add_message::<WorldOriginRebaseEvent>()?
             .add_systems(
                 WorldOriginRebase,
-                (shift_roots, propagate_spatial_3d)
+                (shift_roots, propagate_spatial_3d, capture_rebased_positions)
                     .chain()
                     .before(WorldOriginRebaseSet),
             )?
@@ -72,7 +113,8 @@ impl Plugin for Spatial3dPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_scene_data::spatial::Spatial3dPlugin.finish(app)
+        nara_scene_data::spatial::Spatial3dPlugin.finish(app)?;
+        schedule::include_disabled_entities(app.world_mut()?)
     }
 }
 
@@ -88,6 +130,7 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
     }
     let Some((_, position)) = anchors
         .iter(world)
+        .filter(|(entity, _)| has_valid_spatial_ancestry_3d(world, *entity))
         .map(|(entity, pose)| (entity, pose.translation()))
         .filter(|(_, position)| position.is_finite())
         .min_by_key(|(entity, _)| entity.to_bits())
@@ -133,15 +176,10 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
     world.write_message(event);
 }
 
-/// Resolves which local transforms carry the origin translation through the hierarchy.
+/// Resolves which local transforms carry the origin translation in [`WorldOriginRebase`].
 #[derive(SystemParam)]
 pub struct SpatialRoots3d<'w, 's> {
-    hierarchy: Query<
-        'w,
-        's,
-        (Option<&'static ChildOf>, bevy_ecs::query::Has<Transform3d>),
-        Allow<Disabled>,
-    >,
+    hierarchy: Query<'w, 's, (Option<&'static ChildOf>, Has<Transform3d>)>,
     visited: Local<'s, bevy_ecs::entity::EntityHashSet>,
 }
 
@@ -170,12 +208,30 @@ impl SpatialRoots3d<'_, '_> {
 
 fn shift_roots(
     event: Res<WorldOriginRebaseEvent>,
-    mut transforms: Query<(Entity, &mut Transform3d), Allow<Disabled>>,
+    mut poses: ResMut<WorldOriginRebasePoses3d>,
+    mut transforms: Query<(Entity, &mut Transform3d, Option<&GlobalTransform3d>)>,
     mut roots: SpatialRoots3d,
 ) {
-    for (entity, mut transform) in &mut transforms {
+    poses.translations.clear();
+    for (entity, mut transform, global) in &mut transforms {
+        if let Some(global) = global {
+            let before = global.translation();
+            poses.translations.insert(entity, (before, before));
+        }
         if roots.contains(entity) {
             transform.translation -= event.delta;
         }
     }
+}
+
+fn capture_rebased_positions(
+    globals: Query<&GlobalTransform3d>,
+    mut poses: ResMut<WorldOriginRebasePoses3d>,
+) {
+    poses.translations.retain(|&entity, (before, after)| {
+        if let Ok(global) = globals.get(entity) {
+            *after = global.translation();
+        }
+        before.is_finite() && after.is_finite()
+    });
 }

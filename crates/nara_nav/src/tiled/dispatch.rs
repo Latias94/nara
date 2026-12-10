@@ -6,21 +6,24 @@ use std::{
 
 use glam::{DVec3, Vec3Swizzles};
 use nara_app::{
-    App, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
 use nara_core::Vec3;
-use nara_ecs::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With};
+use nara_ecs::{
+    Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
+    bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
+};
 use nara_scene::spatial::Transform3d;
 
 use crate::{
-    Nav3dPlugin, NavMeshQuery, NavObstacle3d,
-    steering::pose::{PoseCache, PoseQuery},
+    Nav3dPlugin, NavMeshQuery, NavObstacle3d, origin,
+    steering::pose::{PoseCache, PoseQuery, pose_query_builder},
 };
 
 use super::{
     NavMeshTile3d, NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d,
-    obstacle::NavTileObstacle, queue::PendingTile,
+    obstacle::{NavTileObstacle, SourceObstacle},
+    queue::PendingTile,
 };
 
 /// Immutable input to a single tile bake. Bounds and obstacles use the baker's original
@@ -163,7 +166,17 @@ impl Plugin for TiledNavMesh3dPlugin {
                 deterministic: self.deterministic,
                 obstacle_epsilon: self.obstacle_change_epsilon,
             })?
-            .add_systems(FrameIntent, dispatch_bakes.after(FrameIntentSet::Collect))?;
+            .add_systems(
+                FrameIntent,
+                (
+                    ParamBuilder,
+                    ParamBuilder,
+                    ParamBuilder,
+                    pose_query_builder(),
+                )
+                    .build_system(dispatch_bakes)
+                    .after(origin::sync_navigation),
+            )?;
         if let Some(baker) = &self.baker {
             app.world_mut()?
                 .resource_mut::<TiledNavMesh3d>()
@@ -208,7 +221,6 @@ struct BakeStamp {
     coord: NavTileCoord,
     entry: PendingTile,
     obstacle_revision: u64,
-    source_to_local: DVec3,
 }
 
 enum BakeTask {
@@ -255,6 +267,7 @@ struct BakeResources<'w> {
     stats: ResMut<'w, TiledNavMeshStats>,
     settings: Res<'w, BakeSettings>,
     focus: Res<'w, NavTileBakeFocus>,
+    origins: Res<'w, origin::ObstacleOrigins>,
 }
 
 fn dispatch_bakes(
@@ -268,11 +281,18 @@ fn dispatch_bakes(
         mut stats,
         settings,
         focus,
+        origins,
     } = resources;
     state.poses.clear();
+    let source_to_local = grid.source_to_local;
     let obstacles = obstacles.iter().filter_map(|(entity, obstacle)| {
         let pose = state.poses.resolve(entity, &poses)?;
-        NavTileObstacle::new(entity, *obstacle, pose.affine)
+        SourceObstacle::new(
+            entity,
+            *obstacle,
+            pose.affine,
+            origins.source_position(pose, source_to_local),
+        )
     });
     grid.track_obstacles(settings.obstacle_epsilon.max(0.0), obstacles);
     state.run_frame(
@@ -296,8 +316,8 @@ impl BakeState {
         let focus = focus
             .0
             .filter(|point| point.is_finite())
-            .map(|point| point.as_dvec3().xz());
-        grid.dirty.advance(grid.config);
+            .map(|point| (point.as_dvec3() - grid.source_to_local).xz());
+        grid.dirty.advance(grid.source_config);
         self.in_flight.retain_mut(|(stamp, task)| {
             if let Some(result) = task.poll() {
                 publish_bake(grid, stats, stamp, result);
@@ -309,7 +329,7 @@ impl BakeState {
         if let Some(baker) = grid.baker.as_ref().map(|baker| Arc::clone(&baker.0)) {
             let slots = settings.max_concurrent.saturating_sub(self.in_flight.len());
             for _ in 0..slots.min(settings.max_dispatches) {
-                let Some((coord, entry)) = grid.dirty.start(grid.config, focus) else {
+                let Some((coord, entry)) = grid.dirty.start(grid.source_config, focus) else {
                     break;
                 };
                 let stamp = BakeStamp {
@@ -317,9 +337,8 @@ impl BakeState {
                     coord,
                     entry,
                     obstacle_revision: grid.obstacles.revision(),
-                    source_to_local: grid.source_to_local,
                 };
-                let Some(bounds) = grid.config.tile_bounds(coord) else {
+                let Some(bounds) = grid.source_config.tile_bounds(coord) else {
                     publish_bake(
                         grid,
                         stats,
@@ -330,20 +349,16 @@ impl BakeState {
                 };
                 let mut obstacles: Vec<_> = grid
                     .obstacles
-                    .intersecting(bounds.expanded(grid.config.tile_border))
+                    .intersecting(bounds.expanded(grid.source_config.tile_border).into())
+                    .filter_map(SourceObstacle::snapshot)
                     .collect();
-                if grid.source_to_local != DVec3::ZERO {
-                    for obstacle in &mut obstacles {
-                        obstacle.translate_origin(-grid.source_to_local);
-                    }
-                }
                 obstacles.sort_unstable_by_key(|obstacle| obstacle.entity);
                 let mut task = spawn(
                     Arc::clone(&baker),
                     coord,
                     NavTileBakeRequest {
-                        bounds: bounds.translated(-grid.source_to_local.xz()),
-                        border_margin: grid.config.tile_border,
+                        bounds,
+                        border_margin: grid.source_config.tile_border,
                         obstacles,
                         generation: entry.generation,
                     },
@@ -384,13 +399,10 @@ fn publish_bake(
         return;
     }
     let generation = stamp.entry.generation;
-    if grid
-        .slots
-        .get(&coord)
-        .is_none_or(|slot| slot.epoch != stamp.entry.epoch)
-    {
+    if !grid.accepts_rebuild(coord, stamp.entry) {
         stats.discarded_stale_bakes += 1;
-        if grid.slots.get(&coord).is_some_and(|slot| slot.loaded)
+        if !grid.slot_matches(coord, stamp.entry)
+            && grid.slots.get(&coord).is_some_and(|slot| slot.loaded)
             && grid.dirty.desired_generation(coord).is_none()
             && let Some(footprint) = grid.obstacle_footprint(coord)
         {
@@ -398,18 +410,15 @@ fn publish_bake(
         }
         return;
     }
-    if !grid.dirty.is_running(coord, generation) {
-        stats.discarded_stale_bakes += 1;
-        return;
-    }
-    let (published, retry) = match result.and_then(|mut tile| {
-        if grid.source_to_local != DVec3::ZERO
-            && let Some(tile) = &mut tile
-        {
-            tile.translate_origin(grid.source_to_local);
-        }
-        grid.publish(coord, tile, generation, stamp.obstacle_revision)
-            .map_err(Into::into)
+    let (published, retry) = match result.and_then(|tile| {
+        grid.publish(
+            coord,
+            tile,
+            DVec3::ZERO,
+            generation,
+            stamp.obstacle_revision,
+        )
+        .map_err(Into::into)
     }) {
         Ok(_) => {
             stats.completed_swaps += 1;
@@ -422,9 +431,8 @@ fn publish_bake(
             (false, retry)
         }
     };
-    let mut entry = stamp.entry;
-    entry.translate_origin((grid.source_to_local - stamp.source_to_local).xz());
-    grid.dirty.finish(coord, grid.config, entry, retry);
+    grid.dirty
+        .finish(coord, grid.source_config, stamp.entry, retry);
     grid.finish_slot(coord, published);
 }
 

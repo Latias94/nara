@@ -53,7 +53,7 @@ const fn link_bytes(axes: usize) -> usize {
 }
 
 impl NavMeshAsset {
-    /// Encodes a 3D product in little-endian NNAV v1.
+    /// Encodes a 3D product in little-endian NNAV v1 using the source coordinates.
     ///
     /// The header is `NNAV` followed by five u32 values (version, dimension, vertex count,
     /// triangle count, link count). The payload is XYZ f32 vertices, u32 index triples, a u8
@@ -63,7 +63,9 @@ impl NavMeshAsset {
     #[must_use]
     pub fn encode_cooked(&self) -> Vec<u8> {
         encode(
-            self.vertices.iter().map(|vertex| vertex.to_array()),
+            self.source_vertices
+                .iter()
+                .map(|vertex| vertex.as_vec3().to_array()),
             &self.triangles,
             &self.triangle_areas,
             &self.area_costs,

@@ -9,9 +9,15 @@ const WEST: NavTileCoord = NavTileCoord::new(0, 0);
 const EAST: NavTileCoord = NavTileCoord::new(1, 0);
 
 fn tile(coord: NavTileCoord, height: f32) -> NavMeshTile3d {
-    let NavTileBounds { min, max } = super::super::NavTileConfig::default()
-        .tile_bounds(coord)
-        .unwrap();
+    tile_in(
+        super::super::NavTileConfig::default()
+            .tile_bounds(coord)
+            .unwrap(),
+        height,
+    )
+}
+
+fn tile_in(NavTileBounds { min, max }: NavTileBounds, height: f32) -> NavMeshTile3d {
     NavMeshTile3d::new(
         NavMeshAsset::new(
             vec![
@@ -97,7 +103,7 @@ fn rebasing_keeps_queued_and_in_flight_bakes_in_the_source_frame() {
     driver.frame(&mut grid, 1);
     let source_bounds = grid.config().tile_bounds(EAST).unwrap();
     let delta = Vec3::new(-50_000.0, -5.0, 13.0);
-    grid.translate_origin(delta.as_dvec3());
+    grid.set_source_to_local(delta.as_dvec3());
     driver.complete(west, Some(tile(WEST, 0.0)));
     driver.frame(&mut grid, 1);
     assert_eq!(driver.jobs[&east].0.bounds, source_bounds);
@@ -163,17 +169,78 @@ fn door(entity: Entity, x: f32) -> NavTileObstacle {
     .unwrap()
 }
 
+fn track(
+    grid: &mut TiledNavMesh3d,
+    epsilon: f32,
+    obstacles: impl IntoIterator<Item = NavTileObstacle>,
+) {
+    grid.track_obstacles(
+        epsilon,
+        obstacles.into_iter().map(|obstacle| {
+            SourceObstacle::new(
+                obstacle.entity,
+                NavObstacle3d {
+                    shape: obstacle.shape,
+                    carve: obstacle.carve,
+                    padding: obstacle.padding,
+                    ..Default::default()
+                },
+                obstacle.world_transform,
+                Vec3::from(obstacle.world_transform.translation).as_dvec3(),
+            )
+            .unwrap()
+        }),
+    );
+}
+
+#[test]
+fn queued_bake_uses_fractional_source_grid_without_inverting_the_local_config() {
+    let config = super::super::NavTileConfig {
+        origin: Vec2::new(0.002, 0.003),
+        ..Default::default()
+    };
+    let mut grid = TiledNavMesh3d::new(config)
+        .unwrap()
+        .with_baker(ShapeBake(0.0));
+    let mut driver = Driver::default();
+    let source_bounds = config.tile_bounds(WEST).unwrap();
+    let generation = grid.mark_dirty(WEST).unwrap();
+    let translation = DVec3::new(-50_000.0, -6.0, -50_000.0);
+    grid.set_source_to_local(translation);
+    assert_ne!(grid.config().origin, config.origin);
+    driver.frame(&mut grid, 1);
+    let request = &driver.jobs[&generation].0;
+    assert_eq!(request.bounds, source_bounds);
+    assert_eq!(
+        request.expanded_bounds(),
+        source_bounds.expanded(config.tile_border)
+    );
+    let strip = NavTileBounds {
+        min: request.bounds.min,
+        max: Vec2::new(source_bounds.min.x + 0.001, source_bounds.max.y),
+    };
+    driver.complete(generation, Some(tile_in(strip, 2.0)));
+    driver.frame(&mut grid, 1);
+    assert_eq!(driver.stats.completed_swaps, 1);
+    assert_eq!(driver.stats.failed_bakes, 0);
+    let point = Vec3::new(0.0025, 2.0, 1.0);
+    let local = (point.as_dvec3() + translation).as_vec3();
+    assert_eq!(grid.find_nearest_point(local + Vec3::Y, 1.01), Some(local));
+    grid.set_source_to_local(DVec3::ZERO);
+    assert_eq!(grid.find_nearest_point(point, 0.0), Some(point));
+}
+
 #[test]
 fn each_completed_snapshot_publishes_before_rebaking_the_latest_moving_obstacle() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
     let entity = nara_ecs::World::new().spawn_empty().id();
-    grid.track_obstacles(0.001, [door(entity, 2.0)].into_iter());
+    track(&mut grid, 0.001, [door(entity, 2.0)]);
     let first = grid.dirty.desired_generation(WEST).unwrap();
     driver.frame(&mut grid, 1);
     for x in 3..=12 {
-        grid.track_obstacles(0.001, [door(entity, x as f32)].into_iter());
+        track(&mut grid, 0.001, [door(entity, x as f32)]);
         driver.frame(&mut grid, 1);
     }
     let latest = grid.dirty.desired_generation(WEST).unwrap();
@@ -223,7 +290,7 @@ fn loading_or_replacing_a_tile_replays_a_static_door_after_an_epoch_conflict() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
     let obstacle = door(nara_ecs::World::new().spawn_empty().id(), 8.0);
-    grid.track_obstacles(0.001, [obstacle].into_iter());
+    track(&mut grid, 0.001, [obstacle]);
     assert_eq!(grid.dirty.queued(), 0);
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
     let old = grid.dirty.desired_generation(WEST).unwrap();
@@ -293,18 +360,18 @@ fn avoidance_only_motion_leaves_the_restoration_ticket_unchanged() {
         carve: false,
         ..door(entity, x)
     };
-    grid.track_obstacles(0.0, [avoidance_only(2.0)].into_iter());
+    track(&mut grid, 0.0, [avoidance_only(2.0)]);
     assert_eq!(grid.dirty.queued(), 0);
-    grid.track_obstacles(0.0, [door(entity, 3.0)].into_iter());
+    track(&mut grid, 0.0, [door(entity, 3.0)]);
     let carved = grid.dirty.desired_generation(WEST).unwrap();
     assert!(
         grid.publish_dirty_tile(WEST, carved, Some(tile(WEST, 0.0)))
             .unwrap()
     );
-    grid.track_obstacles(0.0, [avoidance_only(4.0)].into_iter());
+    track(&mut grid, 0.0, [avoidance_only(4.0)]);
     let restored = grid.dirty.desired_generation(WEST).unwrap();
     assert!(restored > carved);
-    grid.track_obstacles(0.0, [avoidance_only(5.0)].into_iter());
+    track(&mut grid, 0.0, [avoidance_only(5.0)]);
     assert_eq!(grid.dirty.desired_generation(WEST), Some(restored));
 }
 
@@ -330,9 +397,9 @@ fn a_small_rotation_of_a_long_wall_invalidates_its_baked_pose() {
         )
         .unwrap()
     };
-    grid.track_obstacles(0.001, [wall(0.0)].into_iter());
+    track(&mut grid, 0.001, [wall(0.0)]);
     let original = grid.dirty.desired_generation(WEST).unwrap();
-    grid.track_obstacles(0.001, [wall(0.0009)].into_iter());
+    track(&mut grid, 0.001, [wall(0.0009)]);
     assert!(grid.dirty.desired_generation(WEST).unwrap() > original);
 }
 
@@ -352,12 +419,12 @@ fn a_giant_obstacle_only_queues_loaded_coverage_and_footprints_stay_bounded() {
         Affine3A::IDENTITY,
     )
     .unwrap();
-    grid.track_obstacles(0.0, [giant].into_iter());
+    track(&mut grid, 0.0, [giant]);
     assert_eq!(grid.dirty.queued(), 0);
     assert!(grid.slots.is_empty());
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
     for x in 2..=500 {
-        grid.track_obstacles(0.0, [door(entity, 2.0 + x as f32 / 100.0)].into_iter());
+        track(&mut grid, 0.0, [door(entity, 2.0 + x as f32 / 100.0)]);
     }
     assert_eq!(grid.dirty.queued(), 1);
     assert_eq!(
@@ -422,9 +489,9 @@ fn sustained_nearby_requests_yield_to_an_older_distant_tile() {
     grid.mark_dirty(distant).unwrap();
     for _ in 0..8 {
         grid.mark_dirty(WEST).unwrap();
-        grid.dirty.advance(grid.config);
-        let (coord, entry) = grid.dirty.start(grid.config, focus).unwrap();
-        grid.dirty.finish(coord, grid.config, entry, false);
+        grid.dirty.advance(grid.source_config);
+        let (coord, entry) = grid.dirty.start(grid.source_config, focus).unwrap();
+        grid.dirty.finish(coord, grid.source_config, entry, false);
         if coord == distant {
             break;
         }

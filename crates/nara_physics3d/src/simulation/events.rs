@@ -1,6 +1,7 @@
 use std::sync::mpsc;
 
 use bevy_ecs::{
+    message::MessageCursor,
     prelude::{Entity, Message, Messages, Res, ResMut},
     system::SystemParam,
 };
@@ -40,6 +41,7 @@ pub struct ContactPair3d {
 pub struct ContactEvent3d {
     pub a: Entity,
     pub b: Entity,
+    /// World-space point in the current floating-origin basis at the time of reading.
     pub point: Vec3,
     pub normal: Vec3,
     pub penetration: f32,
@@ -233,6 +235,14 @@ pub(crate) struct ContactMessages<'w> {
     contacts: ResMut<'w, Messages<ContactEvent3d>>,
     forces: ResMut<'w, Messages<ContactForceEvent3d>>,
     pub(super) areas: ResMut<'w, Messages<PhysicsAreaEvent3d>>,
+}
+
+impl ContactMessages<'_> {
+    pub(super) fn rebase_points(&mut self, delta: Vec3) {
+        for contact in MessageCursor::default().read_mut(&mut self.contacts) {
+            contact.point += delta;
+        }
+    }
 }
 
 impl RapierEvents {

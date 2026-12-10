@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use glam::DVec3;
 use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
 
@@ -85,7 +86,7 @@ pub struct NavAgent3d {
     pub max_snap_distance: f32,
     path: Option<NavPath3d>,
     next: usize,
-    target: Option<Vec3>,
+    target: Option<DVec3>,
     plan: Option<PlanStamp>,
     corridor: CorridorCursor,
     external_step: Option<(Vec3, CorridorCursor)>,
@@ -159,15 +160,13 @@ impl Default for NavAgent3d {
 impl NavAgent3d {
     pub(crate) fn translate_origin(&mut self, delta: Vec3) {
         if let Some(target) = &mut self.target {
-            *target += delta;
+            *target += delta.as_dvec3();
         }
         if let Some(path) = &mut self.path {
             path.translate_origin(delta);
         }
-        self.corridor.translate_origin(delta);
-        if let Some((position, cursor)) = &mut self.external_step {
+        if let Some((position, _)) = &mut self.external_step {
             *position += delta;
-            cursor.translate_origin(delta);
         }
     }
 
@@ -200,8 +199,8 @@ impl NavAgent3d {
             self.clear_target();
             return;
         }
-        if self.target != Some(target) {
-            self.target = Some(target);
+        if self.target() != Some(target) {
+            self.target = Some(target.as_dvec3());
             self.plan = None;
             self.reset_route();
         }
@@ -216,7 +215,7 @@ impl NavAgent3d {
 
     #[must_use]
     pub fn target(&self) -> Option<Vec3> {
-        self.target
+        self.target.map(DVec3::as_vec3)
     }
 
     /// Whether the current route has waypoints still to traverse.

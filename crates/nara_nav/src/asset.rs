@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use glam::DVec3;
 use nara_asset::AssetProductRef;
 use nara_core::Vec3;
 
@@ -26,7 +27,9 @@ pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
 #[derive(Clone, Debug)]
 pub struct NavMeshAsset {
-    vertices: Arc<[Vec3]>,
+    source_vertices: Arc<[DVec3]>,
+    source_to_local: DVec3,
+    local_vertices: OnceLock<Arc<[Vec3]>>,
     triangles: Arc<[[u32; 3]]>,
     topology: Arc<Topology>,
     surfaces: Arc<OnceLock<SurfaceIndex>>,
@@ -37,7 +40,8 @@ pub struct NavMeshAsset {
 
 impl PartialEq for NavMeshAsset {
     fn eq(&self, other: &Self) -> bool {
-        self.vertices == other.vertices
+        self.source_vertices == other.source_vertices
+            && self.source_to_local == other.source_to_local
             && self.triangles == other.triangles
             && self.triangle_areas == other.triangle_areas
             && self.area_costs == other.area_costs
@@ -100,13 +104,20 @@ pub enum NavMeshError {
 impl NavMeshAsset {
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
-    pub fn new(
-        mut vertices: Vec<Vec3>,
+    pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {
+        Self::from_source_vertices(
+            vertices.into_iter().map(Vec3::as_dvec3).collect(),
+            triangles,
+        )
+    }
+
+    pub(crate) fn from_source_vertices(
+        mut vertices: Vec<DVec3>,
         mut triangles: Vec<[u32; 3]>,
     ) -> Result<Self, NavMeshError> {
         validate_counts(vertices.len(), triangles.len())?;
         for (index, vertex) in vertices.iter_mut().enumerate() {
-            if !vertex.is_finite() || vertex.abs().max_element() > MAX_COORDINATE {
+            if !vertex.is_finite() || vertex.abs().max_element() > f64::from(MAX_COORDINATE) {
                 return Err(NavMeshError::InvalidVertex(index));
             }
             *vertex = vertex.map(|v| if v == 0.0 { 0.0 } else { v });
@@ -115,9 +126,7 @@ impl NavMeshAsset {
             let [Some(&a), Some(&b), Some(&c)] = triangle.map(|i| vertices.get(i as usize)) else {
                 return Err(NavMeshError::InvalidTriangle(index));
             };
-            let area = (b.as_dvec3() - a.as_dvec3())
-                .cross(c.as_dvec3() - a.as_dvec3())
-                .y;
+            let area = (b - a).cross(c - a).y;
             if area.abs() <= f64::from(f32::MIN_POSITIVE) {
                 return Err(NavMeshError::InvalidTriangle(index));
             }
@@ -128,7 +137,9 @@ impl NavMeshAsset {
         let topology = Arc::new(Topology::new(&triangles)?);
         let triangle_areas = vec![NavAreaId::default(); triangles.len()].into();
         Ok(Self {
-            vertices: vertices.into(),
+            source_vertices: vertices.into(),
+            source_to_local: DVec3::ZERO,
+            local_vertices: OnceLock::new(),
             triangles: triangles.into(),
             topology,
             surfaces: Arc::default(),
@@ -158,7 +169,7 @@ impl NavMeshAsset {
                 let link = link
                     .link
                     .validate()
-                    .and_then(|()| link.resolve(self.surface_index()))
+                    .and_then(|()| link.resolve(self.surface_index(), DVec3::ZERO))
                     .map_err(|err| link_error(index, err))?;
                 budget
                     .insert(link.key(), link.incident_faces())
@@ -181,9 +192,15 @@ impl NavMeshAsset {
         self.with_navigation(triangle_areas, area_costs, Vec::new())
     }
 
+    /// Vertices in the current local basis when viewed through an installed query or tile.
     #[must_use]
     pub fn vertices(&self) -> &[Vec3] {
-        &self.vertices
+        self.local_vertices.get_or_init(|| {
+            self.source_vertices
+                .iter()
+                .map(|&point| self.local_point(point))
+                .collect()
+        })
     }
 
     #[must_use]
@@ -203,16 +220,19 @@ impl NavMeshAsset {
         self.area_costs.get(usize::from(area.0)).copied()
     }
 
-    /// Authored off-mesh links in declaration order, with their original unsnapped endpoints.
+    /// Authored off-mesh links in declaration order, with unsnapped endpoints in the same
+    /// coordinate basis as [`Self::vertices`].
     pub fn off_mesh_links(&self) -> impl ExactSizeIterator<Item = OffMeshLink3d> + '_ {
-        self.links.iter().map(|entry| entry.declaration.link)
+        self.links
+            .iter()
+            .map(|entry| entry.local_declaration(self.source_to_local))
     }
 
     /// Walkable edges for visualization. The flag identifies an edge shared by two triangles.
     pub fn edges(&self) -> impl ExactSizeIterator<Item = ([Vec3; 2], bool)> + '_ {
         self.topology.edges.iter().map(|&(vertices, portal)| {
             (
-                vertices.map(|vertex| self.vertices[vertex as usize]),
+                vertices.map(|vertex| self.local_point(self.source_vertices[vertex as usize])),
                 portal,
             )
         })
@@ -226,15 +246,23 @@ impl NavMeshAsset {
         &self.links
     }
 
-    pub(crate) fn translate_origin(&mut self, delta: glam::DVec3) {
-        for vertex in Arc::make_mut(&mut self.vertices) {
-            *vertex = (vertex.as_dvec3() + delta).as_vec3();
+    pub(crate) fn source_vertices(&self) -> &[DVec3] {
+        &self.source_vertices
+    }
+
+    pub(crate) fn source_to_local(&self) -> DVec3 {
+        self.source_to_local
+    }
+
+    pub(crate) fn set_source_to_local(&mut self, translation: DVec3) {
+        if self.source_to_local != translation {
+            self.source_to_local = translation;
+            self.local_vertices = OnceLock::new();
         }
-        for link in Arc::make_mut(&mut self.links) {
-            link.translate_origin(delta);
-        }
-        self.surfaces = Arc::new(OnceLock::new());
-        self.surface_index();
+    }
+
+    pub(crate) fn local_point(&self, point: DVec3) -> Vec3 {
+        (point + self.source_to_local).as_vec3()
     }
 
     pub(crate) fn surface_index(&self) -> &SurfaceIndex {
@@ -339,27 +367,6 @@ impl<const AXES: usize> LinkBudget<AXES> {
                 }
             }
         }
-    }
-}
-
-impl LinkBudget<3> {
-    pub(crate) fn translate_origin(&mut self, delta: glam::DVec3) {
-        self.keys = self
-            .keys
-            .drain()
-            .map(|mut key| {
-                for (_, point) in &mut key.anchors {
-                    let moved = glam::DVec3::from_array(point.map(f64::from_bits)) + delta;
-                    *point = moved
-                        .to_array()
-                        .map(|value| if value == 0.0 { 0 } else { value.to_bits() });
-                }
-                if key.bidirectional {
-                    key.anchors.sort_unstable();
-                }
-                key
-            })
-            .collect();
     }
 }
 

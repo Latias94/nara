@@ -1,15 +1,17 @@
 use bevy_ecs::prelude::World;
 use nara_asset::{
-    AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, LoadState, RuntimeAssetSource,
-    is_runtime_asset_resident, tilemap::TileSetAsset,
+    AssetError, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
+    AssetVersion, Assets, Handle, LoadState, RuntimeAssetSource, is_runtime_asset_resident,
+    tilemap::TileSetAsset,
 };
 use nara_core::AssetId;
 
 use super::super::SceneDependencyValidators;
 use super::{
-    ActivationKind, PendingScene, PreparedScene, SceneAsset, SceneDependencies, SceneError,
-    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
-    ScenePreloadId, SceneValidator, dependencies::load_state, instantiate_pending,
+    ActivationKind, CookedScene, PendingScene, PreparedScene, SceneAsset, SceneDependencies,
+    SceneError, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState,
+    SceneManager, ScenePreloadId, SceneRegistry, SceneValidator, dependencies::load_state,
+    instantiate_pending,
 };
 
 impl SceneLoadProgress {
@@ -45,10 +47,26 @@ impl PreloadStamp {
     }
 }
 
+pub(crate) struct SceneRetryStamp {
+    source_generation: u64,
+    versions: Vec<(AssetHandleId, Option<AssetVersion>)>,
+}
+
+impl SceneRetryStamp {
+    pub(crate) fn changed(&self, server: &AssetServer, states: &AssetStates) -> bool {
+        self.source_generation != server.runtime_source_generation()
+            || self
+                .versions
+                .iter()
+                .any(|&(handle, version)| states.version(handle) != version)
+    }
+}
+
 pub(super) struct Preload {
     scene_id: AssetId,
     progress: SceneLoadProgress,
     request: Option<PendingScene>,
+    failure: Option<SceneRetryStamp>,
 }
 
 impl Preload {
@@ -75,11 +93,17 @@ impl Preload {
         self.progress = match result {
             Ok(state) => SceneLoadProgress::from_load_state(state),
             Err(error) => {
+                let progress = match error {
+                    SceneError::PreloadStale { .. } | SceneError::DependencyChanged { .. } => {
+                        SceneLoadProgress::Stale
+                    }
+                    error => {
+                        self.failure = Some(request.retry_stamp(world));
+                        SceneLoadProgress::Failed(error.to_string())
+                    }
+                };
                 self.request = None;
-                match error {
-                    SceneError::PreloadStale { .. } => SceneLoadProgress::Stale,
-                    error => SceneLoadProgress::Failed(error.to_string()),
-                }
+                progress
             }
         };
     }
@@ -108,6 +132,7 @@ impl SceneManager {
                     options,
                     ..PendingScene::default()
                 }),
+                failure: None,
             },
         );
         preload
@@ -124,6 +149,13 @@ impl SceneManager {
     /// by other callers and can still publish.
     pub fn cancel_preload(&mut self, preload: ScenePreloadId) -> bool {
         self.preloads.remove(&preload).is_some()
+    }
+
+    pub(crate) fn take_failed_preload_inputs(
+        &mut self,
+        preload: ScenePreloadId,
+    ) -> Option<SceneRetryStamp> {
+        self.preloads.remove(&preload)?.failure
     }
 
     /// Consumes a ready preload and queues an additive instance for the next scene update.
@@ -226,7 +258,7 @@ pub(super) fn activate_preload(
     world: &mut World,
     preload: ScenePreloadId,
 ) -> Result<(Option<SceneInstanceId>, SceneInstanceId), SceneError> {
-    let (scene_id, request) = world
+    let (scene_id, mut request) = world
         .resource_mut::<SceneManager>()
         .take_preloaded(preload)?;
     let asset = request.ready_preload(world, scene_id)?.clone();
@@ -236,7 +268,7 @@ pub(super) fn activate_preload(
         None,
         scene_id,
         &asset,
-        request,
+        &mut request,
         ActivationKind::Transition,
     )?;
     Ok((previous, instance))
@@ -248,6 +280,21 @@ pub(super) enum Progress {
 }
 
 impl PendingScene {
+    pub(super) fn retry_stamp(&self, world: &World) -> SceneRetryStamp {
+        let states = world.resource::<AssetStates>();
+        let handles = self.scene.into_iter().map(Handle::id).chain(
+            self.prepared
+                .iter()
+                .flat_map(|(_, dependencies)| dependencies.handles()),
+        );
+        SceneRetryStamp {
+            source_generation: world.resource::<AssetServer>().runtime_source_generation(),
+            versions: handles
+                .map(|handle| (handle, states.version(handle)))
+                .collect(),
+        }
+    }
+
     fn check_preload(&self, world: &World, scene_id: AssetId) -> Result<(), SceneError> {
         self.preload
             .as_ref()
@@ -329,7 +376,27 @@ impl PendingScene {
             .prepared
             .as_mut()
             .expect("scene snapshot before dependency loading");
-        let (loaded, total) = dependencies.advance(world, Some(&mut self.prefetches))?;
+        let (loaded, total) = dependencies
+            .advance(world, Some(&mut self.prefetches))
+            .or_else(|error| {
+                if matches!(
+                    error,
+                    SceneError::Request(
+                        AssetError::WrongRuntimeKind { .. }
+                            | AssetError::WrongRuntimeProductKind { .. }
+                    )
+                ) {
+                    let scene = CookedScene::parse(asset.bytes())?;
+                    world.resource::<SceneRegistry>().prepare_with_policy(
+                        &scene,
+                        scene_id,
+                        world.get_resource::<RuntimeAssetSource>(),
+                        self.preload_source.as_ref(),
+                        self.options.unknown_components,
+                    )?;
+                }
+                Err(error)
+            })?;
         if loaded == total {
             dependencies.validate_ready(world)?;
             self.prefetches = Default::default();

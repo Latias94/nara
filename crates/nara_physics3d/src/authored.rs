@@ -25,7 +25,7 @@ use nara_scene::{
 
 use crate::{
     Collider3d, CompoundCollider3d, RigidBody3d,
-    simulation::{SpatialAncestors, composed_rotation},
+    simulation::{SpatialAncestors, composed_pose},
 };
 
 pub(super) fn register_asset_loaders(app: &mut App) -> Result<(), PluginError> {
@@ -127,14 +127,8 @@ type ColliderSources<'w, 's> = Query<
 
 impl ColliderInputItem<'_, '_> {
     fn residual(&self, ancestors: &SpatialAncestors, visited: &mut EntityHashSet) -> Option<Mat3> {
-        let rotation = composed_rotation(
-            self.entity,
-            self.local.rotation,
-            self.parent,
-            ancestors,
-            visited,
-        )
-        .ok()?;
+        let (rotation, _) =
+            composed_pose(self.entity, self.local, self.parent, ancestors, visited).ok()?;
         Some(
             Mat3::from_quat(rotation.normalize().conjugate())
                 * Mat3::from(self.global.affine().matrix3),

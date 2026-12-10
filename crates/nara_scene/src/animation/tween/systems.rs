@@ -8,7 +8,7 @@ use bevy_ecs::{
 
 use super::{
     ActiveConcurrentTweens, ActiveTweenSequences, ActiveTweens2d, ActiveTweens3d, Tween2d, Tween3d,
-    TweenCore, TweenFinished, TweenRepeat, TweenSequence, Tweens,
+    TweenFinished, TweenRepeat, TweenSequence, Tweens,
 };
 use crate::animation::{AnimationClock, PropertyAnimationError};
 
@@ -42,7 +42,7 @@ pub(super) fn advance_tweens_2d(
         };
         let tracks = tween.core.tracks.clone();
         tween.bypass_change_detection().core.sampling = true;
-        let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
+        let applied = tracks.apply(world, entity, progress);
         let Some(mut tween) = world.get_mut::<Tween2d>(entity) else {
             continue;
         };
@@ -98,7 +98,7 @@ pub(super) fn advance_tweens_3d(
         };
         let tracks = tween.core.tracks.clone();
         tween.bypass_change_detection().core.sampling = true;
-        let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
+        let applied = tracks.apply(world, entity, progress);
         let Some(mut tween) = world.get_mut::<Tween3d>(entity) else {
             continue;
         };
@@ -163,7 +163,7 @@ pub(super) fn advance_concurrent_tweens(
                 slot.core.sampling = true;
                 (elapsed, progress, finished, tracks)
             };
-            let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
+            let applied = tracks.apply(world, entity, progress);
             let Some(mut tweens) = world.get_mut::<Tweens>(entity) else {
                 break;
             };
@@ -299,7 +299,7 @@ pub(super) fn advance_tween_sequences(
                     tracks,
                 )
             };
-            let applied = TweenCore::apply_tracks(&tracks, world, entity, progress);
+            let applied = tracks.apply(world, entity, progress);
             let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
                 break;
             };

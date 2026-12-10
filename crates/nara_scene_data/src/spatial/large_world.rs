@@ -62,12 +62,67 @@ impl WorldOriginOffset3d {
     }
 }
 
+/// A closed box in absolute partition coordinates, independent of the current world origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+pub struct WorldPartitionBounds3d {
+    min: PartitionPoint3d,
+    max: PartitionPoint3d,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
+struct PartitionPoint3d {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl WorldPartitionBounds3d {
+    /// Returns `None` if either endpoint is nonfinite or inverted on any axis.
+    #[must_use]
+    pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<Self> {
+        let [min_x, min_y, min_z] = min;
+        let [max_x, max_y, max_z] = max;
+        let bounds = Self {
+            min: PartitionPoint3d {
+                x: min_x,
+                y: min_y,
+                z: min_z,
+            },
+            max: PartitionPoint3d {
+                x: max_x,
+                y: max_y,
+                z: max_z,
+            },
+        };
+        bounds.is_valid().then_some(bounds)
+    }
+
+    #[must_use]
+    pub const fn min(self) -> [f64; 3] {
+        [self.min.x, self.min.y, self.min.z]
+    }
+
+    #[must_use]
+    pub const fn max(self) -> [f64; 3] {
+        [self.max.x, self.max.y, self.max.z]
+    }
+
+    fn is_valid(self) -> bool {
+        self.min()
+            .into_iter()
+            .zip(self.max())
+            .all(|(min, max)| min.is_finite() && max.is_finite() && min <= max)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldPartitionCell {
     pub coord: [i32; 3],
     pub scene: AssetId,
     /// Absolute bounds. Omit to use the cube at `coord * cell_size`.
-    pub bounds: Option<Aabb3d>,
+    pub bounds: Option<WorldPartitionBounds3d>,
     pub priority: i32,
 }
 
@@ -171,7 +226,7 @@ impl Default for StreamingVolume3d {
 /// Authored grid configuration. A live instance supplies the partition configuration for a world.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "schema", derive(nara_reflect::Schema), schema(
-    id = "nara.WorldPartitionGrid", version = 1, group = "Large World", default, authoring_initial,
+    id = "nara.WorldPartitionGrid", version = 2, group = "Large World", default, authoring_initial,
     validate = Self::validate_schema
 ))]
 pub struct WorldPartitionGridSource {
@@ -189,7 +244,7 @@ pub struct WorldPartitionCellSource {
     pub coord: nara_core::IVec3,
     #[cfg_attr(feature = "schema", schema(asset_demand = deferred))]
     pub scene: AssetId,
-    pub bounds: Option<Aabb3d>,
+    pub bounds: Option<WorldPartitionBounds3d>,
     pub priority: i32,
 }
 
@@ -232,13 +287,22 @@ impl From<&WorldPartitionGridSource> for WorldPartitionGrid {
 #[cfg(feature = "schema")]
 impl WorldPartitionGridSource {
     fn validate_schema(&self) -> Result<(), nara_reflect::ComponentCodecError> {
-        if WorldPartitionGrid::from(self).has_valid_distances() {
-            Ok(())
-        } else {
-            Err(nara_reflect::ComponentCodecError::invalid_field(
+        if !WorldPartitionGrid::from(self).has_valid_distances() {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
                 "unload_radius",
                 "finite radii with 0 <= load_radius < unload_radius and a positive cell_size",
-            ))
+            ));
         }
+        if self
+            .cells
+            .iter()
+            .any(|cell| cell.bounds.is_some_and(|bounds| !bounds.is_valid()))
+        {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "cells",
+                "finite and ordered absolute bounds",
+            ));
+        }
+        Ok(())
     }
 }

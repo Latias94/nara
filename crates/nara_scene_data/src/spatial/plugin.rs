@@ -1,4 +1,5 @@
 use bevy_ecs::{
+    resource::Resource,
     schedule::{IntoScheduleConfigs, ScheduleConfigs, SystemSet},
     system::ScheduleSystem,
 };
@@ -47,7 +48,10 @@ impl Plugin for SpatialPlugin {
     }
 }
 
-pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d");
+pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d.propagation");
+
+#[derive(Resource)]
+struct Spatial3dPassInstalled;
 
 /// Installs the 3D propagation pass in the shared spatial schedule sets.
 #[derive(Default)]
@@ -61,6 +65,9 @@ impl Plugin for Spatial3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        if app.world().contains_resource::<Spatial3dPassInstalled>() {
+            return Ok(());
+        }
         register_spatial_3d(app.world_mut()?);
         crate::lifecycle::install_despawn_systems(app)?;
         #[cfg(feature = "schema")]
@@ -69,7 +76,9 @@ impl Plugin for Spatial3dPlugin {
             propagate_spatial_3d
                 .in_set(Spatial3dPass(phase))
                 .after(Spatial2dPass(phase))
-        })
+        })?;
+        app.insert_resource(Spatial3dPassInstalled)?;
+        Ok(())
     }
 
     #[cfg(feature = "schema")]

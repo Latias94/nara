@@ -1,18 +1,26 @@
 use std::collections::{HashMap, HashSet};
 
+use glam::DVec3;
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
     ChildOf, Entity, Query,
-    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+    bevy_ecs::system::{QueryParamBuilder, SystemParamBuilder},
 };
 use nara_scene::spatial::Transform3d;
 
 pub(crate) type PoseQuery<'w, 's> =
-    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>), Allow<Disabled>>;
+    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>)>;
+
+pub(crate) fn pose_query_builder()
+-> impl SystemParamBuilder<PoseQuery<'static, 'static>> + Send + Sync {
+    QueryParamBuilder::new(crate::origin::include_disabled)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct WorldPose {
     pub(crate) affine: Affine3A,
+    pub(crate) precise_translation: DVec3,
+    pub(crate) root: Option<Entity>,
     pub(super) depth: usize,
 }
 
@@ -20,6 +28,8 @@ impl Default for WorldPose {
     fn default() -> Self {
         Self {
             affine: Affine3A::IDENTITY,
+            precise_translation: DVec3::ZERO,
+            root: None,
             depth: 0,
         }
     }
@@ -65,7 +75,7 @@ impl PoseCache {
         }
         self.visiting.clear();
         for (ancestor, local) in self.chain.drain(..).rev() {
-            result = result.and_then(|parent| combine(parent, local.as_ref()));
+            result = result.and_then(|parent| combine(ancestor, parent, local.as_ref()));
             self.known.insert(ancestor, result);
         }
         result
@@ -84,14 +94,24 @@ impl PoseCache {
     }
 
     pub(super) fn stage(&mut self, entity: Entity, parent: WorldPose, local: &Transform3d) {
-        self.known.insert(entity, combine(parent, Some(local)));
+        self.known
+            .insert(entity, combine(entity, parent, Some(local)));
     }
 }
 
-fn combine(parent: WorldPose, local: Option<&Transform3d>) -> Option<WorldPose> {
+fn combine(entity: Entity, parent: WorldPose, local: Option<&Transform3d>) -> Option<WorldPose> {
     let affine = local.map_or(parent.affine, |local| parent.affine * local.affine());
+    let precise_translation = local.map_or(parent.precise_translation, |local| {
+        parent.precise_translation
+            + parent
+                .affine
+                .transform_vector3(local.translation)
+                .as_dvec3()
+    });
     affine.is_finite().then_some(WorldPose {
         affine,
+        precise_translation,
+        root: parent.root.or(local.map(|_| entity)),
         depth: parent.depth + 1,
     })
 }

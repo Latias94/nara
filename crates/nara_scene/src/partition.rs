@@ -1,15 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref, Tick},
     prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource},
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_asset::{AssetServer, AssetStates};
 use nara_core::{AssetId, Mat3};
 
 use crate::{
     SCENE_PLUGIN_ID, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
     ScenePreloadId, WorldOriginRebaseSet,
+    runtime::SceneRetryStamp,
     spatial::{
         GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, StreamingSource3d, StreamingVolume3d,
         StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionCell, WorldPartitionGrid,
@@ -42,11 +44,29 @@ impl Plugin for WorldPartitionPlugin {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Chunk {
+enum ChunkPhase {
     Preloading(ScenePreloadId),
     Activating(SceneInstanceId),
-    Failed,
+    Backoff {
+        retry_at: u64,
+        inputs: Option<SceneRetryStamp>,
+    },
+}
+
+struct Chunk {
+    phase: ChunkPhase,
+    failures: u8,
+}
+
+impl Chunk {
+    fn back_off(&mut self, frame: u64, inputs: Option<SceneRetryStamp>) {
+        self.failures = self.failures.saturating_add(1);
+        let delay = 2_u64 << self.failures.min(5);
+        self.phase = ChunkPhase::Backoff {
+            retry_at: frame.saturating_add(delay),
+            inputs,
+        };
+    }
 }
 
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
@@ -54,13 +74,14 @@ enum Chunk {
 pub struct WorldPartitionState {
     chunks: BTreeMap<AssetId, Chunk>,
     pinned_volumes: BTreeSet<Entity>,
+    frame: u64,
 }
 
 impl WorldPartitionState {
     #[must_use]
     pub fn instance(&self, scene: AssetId) -> Option<SceneInstanceId> {
-        match self.chunks.get(&scene)? {
-            Chunk::Activating(instance) => Some(*instance),
+        match self.chunks.get(&scene)?.phase {
+            ChunkPhase::Activating(instance) => Some(instance),
             _ => None,
         }
     }
@@ -69,7 +90,7 @@ impl WorldPartitionState {
     pub fn preload_count(&self) -> usize {
         self.chunks
             .values()
-            .filter(|chunk| matches!(chunk, Chunk::Preloading(_)))
+            .filter(|chunk| matches!(chunk.phase, ChunkPhase::Preloading(_)))
             .count()
     }
 }
@@ -104,7 +125,10 @@ fn stream_chunks(
     volumes: Query<(Entity, &StreamingVolume3d, &GlobalTransform3d)>,
     mut manager: ResMut<SceneManager>,
     mut state: ResMut<WorldPartitionState>,
+    (server, asset_states): (Res<AssetServer>, Res<AssetStates>),
 ) {
+    state.frame = state.frame.saturating_add(1);
+    let frame = state.frame;
     let grid = if let Some((entity, source)) = authored.iter().min_by_key(|(id, _)| id.to_bits()) {
         let changed = source.last_changed();
         if last_authored
@@ -206,20 +230,19 @@ fn stream_chunks(
     state.pinned_volumes = pinned_volumes;
     state.chunks.retain(|scene, chunk| {
         if !desired.contains_key(scene) {
-            match *chunk {
-                Chunk::Preloading(preload) => {
+            match chunk.phase {
+                ChunkPhase::Preloading(preload) => {
                     manager.cancel_preload(preload);
                 }
-                Chunk::Activating(instance) => manager.despawn_scene(instance),
-                Chunk::Failed => {}
+                ChunkPhase::Activating(instance) => manager.despawn_scene(instance),
+                ChunkPhase::Backoff { .. } => {}
             }
             return false;
         }
-        match *chunk {
-            Chunk::Preloading(preload) => match manager.preload_progress(preload) {
+        match chunk.phase {
+            ChunkPhase::Preloading(preload) => match manager.preload_progress(preload) {
                 Some(SceneLoadProgress::Failed(_)) => {
-                    manager.cancel_preload(preload);
-                    *chunk = Chunk::Failed;
+                    chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
                 }
                 Some(SceneLoadProgress::Stale) | None => {
                     manager.cancel_preload(preload);
@@ -227,15 +250,15 @@ fn stream_chunks(
                 }
                 _ => {}
             },
-            Chunk::Activating(instance) => match manager.state(instance) {
+            ChunkPhase::Activating(instance) => match manager.state(instance) {
                 Some(SceneLoadState::Failed(_)) => {
-                    manager.despawn_scene(instance);
-                    *chunk = Chunk::Failed;
+                    chunk.back_off(frame, manager.take_failed_activation_inputs(instance));
                 }
+                Some(SceneLoadState::Ready) => chunk.failures = 0,
                 None => return false,
                 _ => {}
             },
-            Chunk::Failed => {}
+            ChunkPhase::Backoff { .. } => {}
         }
         true
     });
@@ -247,15 +270,15 @@ fn stream_chunks(
         if activation_budget == 0 {
             break;
         }
-        if let Some(Chunk::Preloading(preload)) = state.chunks.get(&scene).copied()
+        if let Some(chunk) = state.chunks.get_mut(&scene)
+            && let ChunkPhase::Preloading(preload) = chunk.phase
             && manager.preload_progress(preload) == Some(&SceneLoadProgress::Ready)
         {
+            activation_budget -= 1;
             if let Ok(instance) = manager.add_partition_scene(preload) {
-                state.chunks.insert(scene, Chunk::Activating(instance));
-                activation_budget -= 1;
+                chunk.phase = ChunkPhase::Activating(instance);
             } else {
-                manager.cancel_preload(preload);
-                state.chunks.remove(&scene);
+                chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
             }
         }
     }
@@ -266,10 +289,30 @@ fn stream_chunks(
         if preload_budget == 0 {
             break;
         }
-        state.chunks.entry(scene).or_insert_with(|| {
-            preload_budget -= 1;
-            Chunk::Preloading(manager.preload_scene(scene))
-        });
+        match state.chunks.entry(scene) {
+            Entry::Vacant(entry) => {
+                preload_budget -= 1;
+                entry.insert(Chunk {
+                    phase: ChunkPhase::Preloading(manager.preload_scene(scene)),
+                    failures: 0,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                if let ChunkPhase::Backoff { retry_at, inputs } = &entry.get().phase {
+                    let changed = inputs
+                        .as_ref()
+                        .is_some_and(|inputs| inputs.changed(&server, &asset_states));
+                    if changed || frame >= *retry_at {
+                        preload_budget -= 1;
+                        let chunk = entry.get_mut();
+                        if changed {
+                            chunk.failures = 0;
+                        }
+                        chunk.phase = ChunkPhase::Preloading(manager.preload_scene(scene));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -279,12 +322,7 @@ fn cell_bounds(cell: &WorldPartitionCell, size: f64) -> ([f64; 3], [f64; 3]) {
             let min = cell.coord.map(|coord| f64::from(coord) * size);
             (min, min.map(|origin| origin + size))
         },
-        |bounds| {
-            (
-                bounds.min().to_array().map(f64::from),
-                bounds.max().to_array().map(f64::from),
-            )
-        },
+        |bounds| (bounds.min(), bounds.max()),
     )
 }
 

@@ -32,7 +32,7 @@ pub enum NavRaycastOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Carve {
-    pub(crate) base: Vec3,
+    pub(crate) base: DVec3,
     pub(crate) radius: f32,
     pub(crate) height: f32,
 }
@@ -85,10 +85,10 @@ impl NavMeshQuery {
         else {
             return NavRaycastOutcome::NoSurface;
         };
-        let (t, hit) = surface.trace(origin, end.as_dvec3().xz(), filter);
+        let (t, hit) = surface.trace(origin, (end.as_dvec3() - self.source_to_local).xz(), filter);
         if t < 1.0 {
             NavRaycastOutcome::Hit(NavRaycastHit {
-                point: hit.position.as_vec3(),
+                point: surface.asset.local_point(hit.position),
                 t: t as f32,
                 triangle: hit.triangle,
             })
@@ -114,6 +114,8 @@ impl NavMeshQuery {
         filter: &NavQueryFilter,
     ) -> Option<Vec3> {
         let surface = self.surface.as_ref()?;
+        let local_center = center.as_dvec3();
+        let center = local_center - self.source_to_local;
         let start = surface
             .asset
             .surface_index()
@@ -121,7 +123,6 @@ impl NavMeshQuery {
         if !surface.walkable(start.triangle, filter) {
             return None;
         }
-        let center = center.as_dvec3();
         let radius = f64::from(radius);
         let radius_squared = radius * radius;
         let mut rng = SampleRng(seed);
@@ -169,8 +170,8 @@ impl NavMeshQuery {
         }
         [sample, anchor, start.position]
             .into_iter()
-            .map(DVec3::as_vec3)
-            .find(|point| point.as_dvec3().distance_squared(center) <= radius_squared)
+            .map(|point| surface.asset.local_point(point))
+            .find(|point| point.as_dvec3().distance_squared(local_center) <= radius_squared)
     }
 
     pub(crate) fn constrain_step(
@@ -181,9 +182,12 @@ impl NavMeshQuery {
     ) -> Option<Vec3> {
         let surface = self.surface.as_ref()?;
         let origin = surface.vertical_projection(start.as_dvec3(), filter)?;
-        surface
-            .walkable(origin.triangle, filter)
-            .then(|| surface.trace(origin, end, filter).1.position.as_vec3())
+        surface.walkable(origin.triangle, filter).then(|| {
+            let hit = surface
+                .trace(origin, end - self.source_to_local.xz(), filter)
+                .1;
+            surface.asset.local_point(hit.position)
+        })
     }
 
     pub(crate) fn set_carves(&mut self, carves: Vec<Carve>) -> bool {
@@ -195,7 +199,7 @@ impl NavMeshQuery {
         }
         let mut carved = vec![false; surface.areas.len()];
         for &carve in &carves {
-            let center = carve.base.as_dvec3();
+            let center = carve.base;
             let radius = f64::from(carve.radius);
             let extent = DVec3::new(radius, 0.0, radius);
             let envelope = AABB::from_corners(
@@ -228,12 +232,15 @@ impl NavMeshQuery {
 impl SurfaceQuery {
     pub(super) fn vertical_projection(
         &self,
-        point: DVec3,
+        local_point: DVec3,
         filter: &NavQueryFilter,
     ) -> Option<Projection> {
-        self.asset
-            .surface_index()
-            .vertical_projection(point, |id| self.walkable(id, filter))
+        let source_point = local_point - self.asset.source_to_local();
+        self.asset.surface_index().vertical_projection(
+            source_point,
+            horizontal_rounding(local_point.xz()),
+            |id| self.walkable(id, filter),
+        )
     }
 }
 
@@ -241,20 +248,19 @@ impl SurfaceIndex {
     pub(crate) fn vertical_projection(
         &self,
         point: DVec3,
+        tolerance: DVec2,
         walkable: impl Fn(u32) -> bool,
     ) -> Option<Projection> {
         if !point.is_finite() {
             return None;
         }
-        // Poses and waypoints round to f32 when published. Admit that rounding at an edge.
-        let tolerance = horizontal_rounding(point.xz());
         let envelope = AABB::from_corners(
             [point.x - tolerance.x, f64::MIN, point.z - tolerance.y],
             [point.x + tolerance.x, f64::MAX, point.z + tolerance.y],
         );
         let mut best = None;
         for face in self.0.locate_in_envelope_intersecting(envelope) {
-            let Some(surface) = face.vertical_point(point.xz()) else {
+            let Some(surface) = face.vertical_point(point.xz(), tolerance) else {
                 continue;
             };
             let rank = (
@@ -327,16 +333,13 @@ impl SurfaceQuery {
 }
 
 impl SurfaceTriangle {
-    pub(crate) fn height_rounding(&self, point: DVec3) -> f64 {
+    pub(crate) fn height_rounding(&self, rounding: DVec3) -> f64 {
         let [a, b, c] = self.points;
         let normal = (b - a).cross(c - a);
-        let horizontal = horizontal_rounding(point.xz());
-        normal.xz().abs().dot(horizontal) / normal.y.abs()
-            + point.y.abs().max(1.0) * f64::from(f32::EPSILON)
+        normal.xz().abs().dot(rounding.xz()) / normal.y.abs() + rounding.y
     }
 
-    pub(crate) fn vertical_point(&self, xz: DVec2) -> Option<DVec3> {
-        let tolerance = horizontal_rounding(xz);
+    pub(crate) fn vertical_point(&self, xz: DVec2, tolerance: DVec2) -> Option<DVec3> {
         if self
             .sides()
             .into_iter()
@@ -370,7 +373,7 @@ impl SurfaceTriangle {
     }
 
     fn intersects_carve(&self, carve: Carve) -> bool {
-        let base = carve.base.as_dvec3();
+        let base = carve.base;
         let top = base.y + f64::from(carve.height);
         let radius_squared = f64::from(carve.radius).powi(2);
         if self

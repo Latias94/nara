@@ -235,6 +235,8 @@ impl<'a> CookedRows<'a> {
             entities: Cow::Borrowed(&self.entities),
             by_id: None,
             animation_targets: Arc::clone(&self.animation_targets),
+            #[cfg(feature = "runtime")]
+            implicit_origin_roots: None,
         };
         if !self.animation_targets.validate(|owner| {
             prepared
@@ -269,6 +271,8 @@ pub struct PreparedScene<'a> {
     entities: Cow<'a, [EntityRow]>,
     by_id: Option<BTreeMap<EntityUuid, usize>>,
     animation_targets: Arc<AnimationTargetBindings>,
+    #[cfg(feature = "runtime")]
+    implicit_origin_roots: Option<(crate::WorldOriginOffset3d, Vec<usize>)>,
 }
 
 impl PreparedScene<'_> {
@@ -344,6 +348,61 @@ impl PreparedScene<'_> {
         if !new_column.0.is_empty() {
             self.columns.push(Box::new(new_column));
         }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn rebase_3d_roots(
+        &mut self,
+        world: &mut World,
+        origin: crate::WorldOriginOffset3d,
+    ) {
+        use crate::spatial::Transform3d;
+
+        let transform_id = world.register_component::<Transform3d>();
+        let mut spatial = vec![false; self.entities.len()];
+        for column in &self.columns {
+            let component = column.register_component(world);
+            if component == transform_id
+                || world
+                    .get_required_components_by_id(component)
+                    .is_some_and(|required| required.iter_ids().any(|id| id == transform_id))
+            {
+                column.visit_components(&mut |slot, _| spatial[slot] = true);
+            }
+        }
+        let mut explicit = self
+            .columns
+            .iter_mut()
+            .find_map(|column| column.typed_rows_mut::<Transform3d>())
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut inherits_spatial: Vec<_> = spatial.iter().map(|has| has.then_some(true)).collect();
+        let mut path = Vec::new();
+        let mut implicit = Vec::new();
+        for (slot, _) in spatial.into_iter().enumerate().filter(|(_, has)| *has) {
+            let transform = explicit.next_if(|(index, _)| *index == slot);
+            let mut parent = self.entities[slot].parent;
+            let has_spatial_parent = loop {
+                let Some(index) = parent else { break false };
+                if let Some(inherits) = inherits_spatial[index] {
+                    break inherits;
+                }
+                path.push(index);
+                parent = self.entities[index].parent;
+            };
+            for ancestor in path.drain(..) {
+                inherits_spatial[ancestor] = Some(has_spatial_parent);
+            }
+            if !has_spatial_parent {
+                if let Some((_, transform)) = transform {
+                    rebase_translation(transform, origin);
+                } else {
+                    implicit.push(slot);
+                }
+            }
+        }
+        self.implicit_origin_roots = (!implicit.is_empty()).then_some((origin, implicit));
     }
 
     #[cfg(feature = "runtime")]
@@ -452,12 +511,31 @@ impl PreparedScene<'_> {
         for column in self.columns {
             column.insert(world, &spawned);
         }
+        #[cfg(feature = "runtime")]
+        if let Some((origin, roots)) = self.implicit_origin_roots {
+            for slot in roots {
+                if let Some(mut transform) =
+                    world.get_mut::<crate::spatial::Transform3d>(spawned[slot])
+                {
+                    rebase_translation(&mut transform, origin);
+                }
+            }
+        }
         self.entities
             .iter()
             .map(|row| row.id)
             .zip(spawned)
             .collect()
     }
+}
+
+#[cfg(feature = "runtime")]
+fn rebase_translation(
+    transform: &mut crate::spatial::Transform3d,
+    origin: crate::WorldOriginOffset3d,
+) {
+    transform.translation =
+        origin.world_f64_to_local(transform.translation.to_array().map(f64::from));
 }
 
 /// A read-only view of one decoded entity before it is inserted into a world.

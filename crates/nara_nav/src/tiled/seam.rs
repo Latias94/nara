@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use glam::{DVec3, Vec3Swizzles};
@@ -22,7 +22,8 @@ pub struct NavMeshTile3d {
     pub(super) generation: u64,
     pub(super) obstacle_revision: u64,
     pub(super) blocked: HashSet<u32>,
-    edges: Vec<NavTilePortalEdge>,
+    edges: Vec<BoundaryEdge>,
+    local_edges: OnceLock<Vec<NavTilePortalEdge>>,
     clipped: bool,
     source: Option<SourceSeams>,
     borders: [BorderIndex; 4],
@@ -39,6 +40,12 @@ pub(super) enum SeamSource {
 struct SourceSeams {
     identity: Arc<()>,
     edges: Vec<[Option<SeamSource>; 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoundaryEdge {
+    endpoints: [DVec3; 2],
+    edge: usize,
 }
 
 /// World-space endpoints of a tile boundary edge, in the incident triangle's winding order.
@@ -109,13 +116,14 @@ impl Side {
         }
     }
 
-    fn axes(self, bounds: NavTileBounds) -> (usize, usize, f32) {
-        match self {
+    fn axes(self, bounds: NavTileBounds) -> (usize, usize, f64) {
+        let (axis, tangent, plane) = match self {
             Self::West => (0, 2, bounds.min.x),
             Self::East => (0, 2, bounds.max.x),
             Self::North => (2, 0, bounds.min.y),
             Self::South => (2, 0, bounds.max.y),
-        }
+        };
+        (axis, tangent, f64::from(plane))
     }
 }
 
@@ -129,43 +137,10 @@ impl PortalId {
 }
 
 impl NavMeshTile3d {
-    pub(super) fn translate_origin(&mut self, delta: DVec3) {
-        self.mesh.translate_origin(delta);
-        for edge in &mut self.edges {
-            edge.endpoints = edge
-                .endpoints
-                .map(|point| (point.as_dvec3() + delta).as_vec3());
-        }
-        for (side, border) in Side::ALL.into_iter().zip(&mut self.borders) {
-            let offset = match side {
-                Side::West | Side::East => delta.zy(),
-                Side::North | Side::South => delta.xy(),
-            };
-            *border = RTree::bulk_load(
-                border
-                    .iter()
-                    .map(|entry| {
-                        let translate =
-                            |point| (glam::DVec2::from_array(point) + offset).to_array();
-                        GeomWithData::new(
-                            Rectangle::from_corners(
-                                translate(entry.geom().lower()),
-                                translate(entry.geom().upper()),
-                            ),
-                            entry.data,
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        for portal in self
-            .seams
-            .iter_mut()
-            .flat_map(|side| side.values_mut().flatten())
-        {
-            for point in portal.outgoing.iter_mut().chain(&mut portal.incoming) {
-                *point += delta;
-            }
+    pub(super) fn set_source_to_local(&mut self, translation: DVec3) {
+        if self.mesh.source_to_local() != translation {
+            self.mesh.set_source_to_local(translation);
+            self.local_edges = OnceLock::new();
         }
     }
 
@@ -178,6 +153,7 @@ impl NavMeshTile3d {
             obstacle_revision: 0,
             blocked: HashSet::new(),
             edges: Vec::new(),
+            local_edges: OnceLock::new(),
             clipped: false,
             source: None,
             borders: std::array::from_fn(|_| RTree::new()),
@@ -217,21 +193,49 @@ impl NavMeshTile3d {
 
     #[must_use]
     pub fn outward_edges(&self) -> &[NavTilePortalEdge] {
-        &self.edges
+        self.local_edges.get_or_init(|| {
+            self.edges
+                .iter()
+                .map(|entry| NavTilePortalEdge {
+                    endpoints: entry.endpoints.map(|point| self.mesh.local_point(point)),
+                    edge: entry.edge,
+                })
+                .collect()
+        })
     }
 
+    /// Restore the input grid's rounded seam planes before validating in source space.
     pub(super) fn prepare(
         &mut self,
         coord: NavTileCoord,
         bounds: NavTileBounds,
+        input_bounds: Option<NavTileBounds>,
         tolerance: f32,
+        input_to_source: DVec3,
     ) -> Result<(), NavTileError> {
-        let mut vertices = self.mesh.vertices().to_vec();
-        for vertex in &mut vertices {
-            for (axis, min, max) in [
-                (0, bounds.min.x, bounds.max.x),
-                (2, bounds.min.y, bounds.max.y),
-            ] {
+        let mesh_to_input = self.mesh.source_to_local();
+        let translation = mesh_to_input + input_to_source;
+        let mut vertices = self
+            .mesh
+            .source_vertices()
+            .iter()
+            .map(|point| *point + translation)
+            .collect::<Vec<_>>();
+        let tolerance = f64::from(tolerance);
+        for (&source, vertex) in self.mesh.source_vertices().iter().zip(&mut vertices) {
+            for (dimension, axis) in [0, 2].into_iter().enumerate() {
+                let min = f64::from(bounds.min[dimension]);
+                let max = f64::from(bounds.max[dimension]);
+                if input_to_source[axis] != 0.0
+                    && let Some(input) = input_bounds
+                {
+                    let value = source[axis] + mesh_to_input[axis];
+                    if value == f64::from(input.min[dimension]) {
+                        vertex[axis] = min;
+                    } else if value == f64::from(input.max[dimension]) {
+                        vertex[axis] = max;
+                    }
+                }
                 let clamped = vertex[axis].clamp(min, max);
                 if (clamped - vertex[axis]).abs() > tolerance {
                     return Err(NavTileError::OutsideTile(coord));
@@ -253,13 +257,10 @@ impl NavMeshTile3d {
         if !self.clipped && tolerance > 0.0 {
             vertices = self.snap_edges(bounds, tolerance, vertices);
         }
-        if vertices != self.mesh.vertices() {
-            self.mesh = NavMeshAsset::new(vertices, self.mesh.triangles().to_vec())?
-                .with_navigation(
-                    self.mesh.triangle_areas().to_vec(),
-                    *self.mesh.area_costs(),
-                    Vec::new(),
-                )?;
+        if vertices != self.mesh.source_vertices() {
+            self.mesh =
+                NavMeshAsset::from_source_vertices(vertices, self.mesh.triangles().to_vec())?
+                    .with_areas(self.mesh.triangle_areas().to_vec(), *self.mesh.area_costs())?;
             self.mesh.surface_index();
         }
 
@@ -276,29 +277,29 @@ impl NavMeshTile3d {
             let endpoints = self
                 .mesh
                 .edge(edge)
-                .map(|id| self.mesh.vertices()[id as usize]);
+                .map(|id| self.mesh.source_vertices()[id as usize]);
             for side in Side::ALL {
                 let (axis, tangent, plane) = side.axes(bounds);
                 if endpoints[0][tangent] != endpoints[1][tangent]
                     && endpoints.iter().all(|point| point[axis] == plane)
                 {
-                    let projected =
-                        endpoints.map(|point| [f64::from(point[tangent]), f64::from(point.y)]);
+                    let projected = endpoints.map(|point| [point[tangent], point.y]);
                     indexes[side as usize].push(GeomWithData::new(
                         Rectangle::from_corners(projected[0], projected[1]),
                         edges.len(),
                     ));
-                    edges.push(NavTilePortalEdge { endpoints, edge });
+                    edges.push(BoundaryEdge { endpoints, edge });
                 }
             }
         }
         self.edges = edges;
+        self.local_edges = OnceLock::new();
         self.borders = indexes.map(RTree::bulk_load);
         self.seams = Default::default();
         Ok(())
     }
 
-    fn snap_edges(&self, bounds: NavTileBounds, tolerance: f32, clamped: Vec<Vec3>) -> Vec<Vec3> {
+    fn snap_edges(&self, bounds: NavTileBounds, tolerance: f64, clamped: Vec<DVec3>) -> Vec<DVec3> {
         let mut snapped = clamped.clone();
         for edge in self.boundary_edges() {
             let ids = self.mesh.edge(edge).map(|id| id as usize);
@@ -391,7 +392,7 @@ impl NavMeshTile3d {
         let points = self
             .mesh
             .edge(edge)
-            .map(|id| self.mesh.vertices()[id as usize].as_dvec3());
+            .map(|id| self.mesh.source_vertices()[id as usize]);
         Portal {
             to: FaceId {
                 tile,
@@ -413,14 +414,14 @@ impl NavMeshTile3d {
     }
 }
 
-fn valid_winding(vertices: &[Vec3], face: [u32; 3]) -> bool {
-    let [a, b, c] = face.map(|index| vertices[index as usize].as_dvec3().xz());
+fn valid_winding(vertices: &[DVec3], face: [u32; 3]) -> bool {
+    let [a, b, c] = face.map(|index| vertices[index as usize].xz());
     (b - a).perp_dot(c - a) > f64::from(f32::MIN_POSITIVE)
 }
 
 impl TiledNavMesh3d {
     pub(super) fn restitch(&mut self, coord: NavTileCoord) {
-        let tolerance = f64::from(self.config.portal_height_tolerance);
+        let tolerance = f64::from(self.source_config.portal_height_tolerance);
         for side in Side::ALL {
             let Some(neighbor) = side.neighbor(coord) else {
                 continue;
@@ -478,9 +479,8 @@ fn stitch(
                     {
                         return None;
                     }
-                    let a = from.endpoints.map(Vec3::as_dvec3);
-                    let b = to.endpoints.map(Vec3::as_dvec3);
-                    let (outgoing, incoming) = overlap(a, b, tangent, tolerance)?;
+                    let (outgoing, incoming) =
+                        overlap(from.endpoints, to.endpoints, tangent, tolerance)?;
                     Some((edge.data, candidate.data, outgoing, incoming))
                 }),
         );
@@ -492,7 +492,7 @@ fn stitch(
         forward.entry(from.edge).or_default().push(Portal {
             to: FaceId {
                 tile: neighbor,
-                triangle: to.triangle(),
+                triangle: (to.edge / 3) as u32,
             },
             outgoing,
             incoming,
@@ -500,7 +500,7 @@ fn stitch(
         reverse.entry(to.edge).or_default().push(Portal {
             to: FaceId {
                 tile: coord,
-                triangle: from.triangle(),
+                triangle: (from.edge / 3) as u32,
             },
             outgoing: [incoming[1], incoming[0]],
             incoming: [outgoing[1], outgoing[0]],

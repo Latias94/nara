@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref, Tick},
     entity::{EntityHashMap, EntityHashSet},
-    entity_disabling::Disabled,
+    entity_disabling::DefaultQueryFilters,
     error::warn,
     prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
-    query::{Allow, QueryData},
+    query::{FilteredAccess, QueryData},
+    system::{QueryParamBuilder, SystemParamBuilder},
     world::EntityWorldMut,
 };
 use nara_app::{FixedTime, SpatialDiscontinuity};
@@ -275,15 +276,18 @@ impl PhysicsWorld3d {
             || (edited
                 && (velocity_driven
                     || (body_type.is_dynamic() && mode != PhysicsInterpolation::None)));
-        let pose = match prior_body {
+        let (pose, parented_position) = match prior_body {
             Some(body)
                 if body.body_type() == body_type
                     && (body.is_dynamic() || velocity_driven)
                     && !reposition =>
             {
-                *body.position()
+                (*body.position(), None)
             }
-            _ => input.authored_pose(ancestors, visited)?.native()?,
+            _ => {
+                let (pose, position) = input.authored_pose(ancestors, visited)?;
+                (pose.native()?, position)
+            }
         };
 
         let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
@@ -363,12 +367,14 @@ impl PhysicsWorld3d {
             ),
             collider: None,
             pose: PreviousPhysicsPose3d::new(local),
+            parented_position,
             transform_written: None,
             velocity_written: None,
             sleeping_written: None,
             last_velocity: None,
             sleeping: None,
         });
+        entry.parented_position = parented_position;
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
         entry.pose.snap |= edited || type_changed || input.teleport;
@@ -486,6 +492,8 @@ struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
     pose: PreviousPhysicsPose3d,
+    // The last authored target in the physics basis, with the child offset retained.
+    parented_position: Option<HierarchyPosition>,
     transform_written: Option<Tick>,
     velocity_written: Option<Tick>,
     sleeping_written: Option<Tick>,
@@ -539,19 +547,49 @@ pub(super) struct BodyInput {
 }
 
 pub(super) type SpatialAncestors<'w, 's> =
-    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>), Allow<Disabled>>;
+    Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>)>;
 
-pub(super) fn composed_rotation(
+pub(super) fn spatial_ancestors()
+-> impl SystemParamBuilder<SpatialAncestors<'static, 'static>> + Send + Sync {
+    QueryParamBuilder::new(|builder| {
+        let mut access = FilteredAccess::default();
+        for id in builder
+            .world()
+            .get_resource::<DefaultQueryFilters>()
+            .into_iter()
+            .flat_map(DefaultQueryFilters::disabling_ids)
+        {
+            access.access_mut().add_archetypal(id);
+        }
+        builder.extend_access(access);
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HierarchyPosition {
+    root: Entity,
+    translation: [f64; 3],
+}
+
+impl HierarchyPosition {
+    fn rounded(self) -> Vec3 {
+        Vec3::from_array(self.translation.map(|axis| axis as f32))
+    }
+}
+
+pub(super) fn composed_pose(
     entity: Entity,
-    local: Quat,
+    local: &Transform3d,
     parent: Option<&ChildOf>,
     ancestors: &SpatialAncestors,
     visited: &mut EntityHashSet,
-) -> Result<Quat, PhysicsError> {
-    if !local.is_finite() {
+) -> Result<(Quat, HierarchyPosition), PhysicsError> {
+    if !local.rotation.is_finite() || !local.translation.is_finite() {
         return Err(PhysicsError::InvalidPose);
     }
-    let mut rotation = normalize_rotation(local);
+    let mut rotation = normalize_rotation(local.rotation);
+    let mut translation = local.translation.as_dvec3();
+    let mut root = entity;
     visited.clear();
     visited.insert(entity);
     let mut ancestor = parent.map(ChildOf::parent);
@@ -567,10 +605,19 @@ pub(super) fn composed_rotation(
                 return Err(PhysicsError::InvalidPose);
             }
             rotation = transform.orientation() * rotation;
+            translation = transform.affine().matrix3.as_dmat3() * translation
+                + transform.translation.as_dvec3();
+            root = entity;
         }
         ancestor = parent.map(ChildOf::parent);
     }
-    Ok(rotation)
+    Ok((
+        rotation,
+        HierarchyPosition {
+            root,
+            translation: translation.to_array(),
+        },
+    ))
 }
 
 impl BodyInputItem<'_, '_> {
@@ -578,25 +625,20 @@ impl BodyInputItem<'_, '_> {
         &self,
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
-    ) -> Result<PhysicsPose3d, PhysicsError> {
+    ) -> Result<(PhysicsPose3d, Option<HierarchyPosition>), PhysicsError> {
         let Some(parent) = self.parent else {
-            return Ok(PhysicsPose3d::new(
-                self.local.translation,
-                self.local.rotation,
+            return Ok((
+                PhysicsPose3d::new(self.local.translation, self.local.rotation),
+                None,
             ));
         };
-        if !self.local.translation.is_finite() {
-            return Err(PhysicsError::InvalidPose);
-        }
         // Compose authored orientations so scale, shear, and collapsed visual axes are irrelevant.
-        let rotation = composed_rotation(
-            self.entity,
-            self.local.rotation,
-            Some(parent),
-            ancestors,
-            visited,
-        )?;
-        Ok(PhysicsPose3d::new(self.global.translation(), rotation))
+        let (rotation, position) =
+            composed_pose(self.entity, self.local, Some(parent), ancestors, visited)?;
+        Ok((
+            PhysicsPose3d::new(position.rounded(), rotation),
+            Some(position),
+        ))
     }
 }
 
@@ -756,7 +798,7 @@ pub(super) fn step_physics(
     let areas = physics.active_areas(&area_inputs);
     let dt = time.delta().as_secs_f32();
     physics.native.integration_parameters.dt = dt;
-    physics.apply_areas(&areas, &mut messages.areas);
+    physics.apply_areas(&areas, area_inputs.origin_y(), &mut messages.areas);
     if vehicles.collect(physics, &mut vehicle_inputs) {
         let changed = dirty
             .ordered

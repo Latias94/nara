@@ -59,7 +59,7 @@ impl NavAgent3d {
         dt: f64,
         budget: &mut RepathBudget,
     ) -> Option<Steering> {
-        let target = self.target?;
+        let target = self.target()?;
         if let Some(tiled) = tiled {
             if let Some((expected, cursor)) = self.external_step.take()
                 && waypoint_reached(expected, position)
