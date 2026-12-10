@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import {
   BASELINE_FRAME, EXPOSURE_END_FRAME, LIGHT_STEP_FRAME, adapterEvidence, frameComplete, isExternalRequest,
-  launchOverrides, measureExposure, redactDiagnostics, verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox,
-  verifySteadyEffects, verifyWave11, verifyWave11Pixels, wave11FrameComplete,
+  isTransientProfileRemovalError, launchOverrides, measureExposure, redactDiagnostics, sanitizeReport,
+  verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox, verifySteadyEffects, verifyWave11,
+  verifyWave11Allocations, verifyWave11Pixels, wave11FrameComplete,
   WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME,
 } from "./checks.mjs";
-import { compare } from "./pixels.mjs";
+import { compare, measureStripeDisplacement } from "./pixels.mjs";
 import { installTelemetry } from "./telemetry.mjs";
 
 const wave11Limits = { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
@@ -18,6 +20,7 @@ function page(scenario = "first_game") {
   class GPUBuffer {
     constructor({ label, size, usage }) {
       this.label = label;
+      this.size = size;
       this.usage = usage;
       this.bytes = new ArrayBuffer(size);
       this.reads = 0;
@@ -30,16 +33,20 @@ function page(scenario = "first_game") {
     unmap() {}
     destroy() {}
   }
-  class GPUQueue { submit() {} }
+  class GPUQueue { submit(commands) { Array.from(commands); } }
   class GPUTexture {
-    width = 1;
-    height = 1;
     format = "rgba32float";
     bytes = new ArrayBuffer(16);
+    constructor({ size = [1, 1, 1], mipLevelCount = 1, dimension = "2d" } = {}) {
+      [this.width, this.height, this.depthOrArrayLayers = 1] = size;
+      this.mipLevelCount = mipLevelCount;
+      this.dimension = dimension;
+    }
     createView() { return {}; }
   }
   class GPUCommandEncoder {
     constructor({ label } = {}) { this.label = label; }
+    beginComputePass() { return new GPUComputePassEncoder(); }
     beginRenderPass() { return new GPURenderPassEncoder(); }
     copyBufferToBuffer(source, from, destination, to, size) {
       new Uint8Array(destination.bytes, to, size).set(new Uint8Array(source.bytes, from, size));
@@ -67,7 +74,7 @@ function page(scenario = "first_game") {
     lost = new Promise(() => {});
     addEventListener() {}
     createBuffer(descriptor) { return new GPUBuffer(descriptor); }
-    createTexture() { return new GPUTexture(); }
+    createTexture(descriptor) { return new GPUTexture(descriptor); }
     createBindGroup() { return {}; }
     createCommandEncoder(descriptor) { return new GPUCommandEncoder(descriptor); }
     createComputePipeline({ label }) { return { label }; }
@@ -366,32 +373,132 @@ test("allows HTTP(S) requests to the fixture origin, blob and data, but no WebSo
   }
 });
 
-test("redacts DevTools ports and Windows and POSIX paths in stderr", () => {
+test("redacts DevTools ports on all loopback hosts and Windows and POSIX paths in stderr", () => {
   const windows = String.raw`Q:\Program Files\Browser\profile\trace.log`;
   const mac = ["", "Users", "test-user", "profile", "log.txt"].join("/");
   const linux = ["", "home", "test-user", "profile", "log.txt"].join("/");
   const fileUri = ["file:", "", "", "Q:", "profile", "file.log"].join("/");
   const stderr = `DevTools listening on ws://127.0.0.1:61512/devtools/browser/session\n` +
+    "Seen ws://localhost:61513 and wss://[::1]:61514/devtools\n" +
     `Locked file "${windows}"\nSandbox (${mac})\nRead ${linux}\nRead ${fileUri}\nDevice lost`;
   assert.equal(redactDiagnostics(stderr), `DevTools listening on ws://127.0.0.1:<redacted>/devtools/browser/session\n` +
+    "Seen ws://localhost:<redacted> and wss://[::1]:<redacted>/devtools\n" +
     'Locked file "<redacted-path>"\nSandbox (<redacted-path>)\nRead <redacted-path>\nRead <redacted-path>\nDevice lost');
 });
 
-test("Wave 11 collects presented scene, GPU draws, bound light data and actual 2D indirect args", async () => {
-  const { GPUAdapter, GPUCanvasContext, GPUBufferUsage, api } = page("wave11");
+test("report serialization redacts keys and values without dropping colliding allocation labels", () => {
+  const source = { allocationLabels: { buffers: {
+    [String.raw`Q:\profile\first`]: 1, [String.raw`Q:\profile\second`]: 2, "ws://localhost:61513": 3,
+  } }, errors: [{ "wss://[::1]:61514": "ws://localhost:61513/devtools" }] };
+  assert.deepEqual(JSON.parse(JSON.stringify(sanitizeReport(source))), {
+    allocationLabels: { buffers: { "<redacted-path>": 1, "<redacted-path> (2)": 2, "ws://localhost:<redacted>": 3 } },
+    errors: [{ "wss://[::1]:<redacted>": "ws://localhost:<redacted>/devtools" }],
+  });
+  assert.equal(source.allocationLabels.buffers["ws://localhost:61513"], 3);
+});
+
+test("profile removal retries descriptor exhaustion and existing transient errors only", () => {
+  for (const code of ["EBUSY", "EPERM", "ENOTEMPTY", "EACCES", "EMFILE", "ENFILE"]) {
+    assert.equal(isTransientProfileRemovalError(code), true, code);
+  }
+  for (const code of ["EINVAL", "ENOENT", undefined]) assert.equal(isTransientProfileRemovalError(code), false, code);
+});
+
+async function wave11Canvas() {
+  const browser = page("wave11");
+  const { GPUAdapter, GPUCanvasContext } = browser;
   const device = await new GPUAdapter({ vendor: "nvidia", architecture: "lovelace", isFallbackAdapter: false }).requestDevice();
   const canvas = new GPUCanvasContext();
   canvas.configure({ device });
-  device.createTexture({ label: "gallery texture" });
+  return { ...browser, canvas, device };
+}
+
+function drawTaa(device, encoder, input, previous, current) {
+  const taa = encoder.beginRenderPass({ colorAttachments: [{ view: current }] });
+  taa.setPipeline(device.createRenderPipeline({ fragment: { entryPoint: "fs_taa" } }));
+  taa.setBindGroup(0, device.createBindGroup({ label: "nara_camera_post", entries: [
+    { binding: 1, resource: input }, { binding: 5, resource: previous },
+  ] }));
+  taa.draw(3);
+}
+
+function drawSkin(device, encoder, view) {
+  const skin = encoder.beginRenderPass({ colorAttachments: [{ view }] });
+  skin.setPipeline(device.createRenderPipeline({ vertex: { module: { label: "nara_skin_2d_vertex" } } }));
+  skin.setBindGroup(1, device.createBindGroup({ label: "nara_skin_2d_palette",
+    entries: [{ binding: 0, resource: { buffer: { size: 96 }, offset: 32 } }] }));
+  skin.drawIndexed(42, 1);
+  return skin;
+}
+
+function encodeWave11Work(device, encoder) {
+  const compute = encoder.beginComputePass();
+  compute.setPipeline(device.createComputePipeline({ label: "nara_gpu_particles_2d", compute: { entryPoint: "cs_advance" } }));
+  compute.dispatchWorkgroups(8, 1, 1);
+  const render = drawSkin(device, encoder, device.createTexture({}).createView());
+  render.setPipeline({ label: "nara_sprite_tile" });
+  render.drawIndirect(device.createBuffer({ label: "unrelated indirect", size: 32 }), 0);
+}
+
+test("Wave 11 credits only submitted encoders, even when another encoder was finished", async () => {
+  const { api, device } = await wave11Canvas();
+  api.beginFrame(0, 0);
+  for (const finish of [false, true]) {
+    const discarded = device.createCommandEncoder();
+    encodeWave11Work(device, discarded);
+    if (finish) discarded.finish();
+  }
+  const { gpu } = api.state;
+  const frame = gpu.frames[0];
+  assert.equal(frame.wave11.draws.skin2d, undefined);
+  assert.equal(frame.dispatchZ["nara_gpu_particles_2d:cs_advance"], undefined);
+  assert.equal(frame.indirect.nara_sprite_tile, undefined);
+  const encoder = device.createCommandEncoder();
+  encodeWave11Work(device, encoder);
+  const command = encoder.finish();
+  device.queue.submit((function* () { yield command; })());
+  assert.equal(frame.wave11.draws.skin2d, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(frame.dispatchZ)), { "nara_gpu_particles_2d:cs_advance": [[8, 1, 1]] });
+  assert.equal(frame.indirect.nara_sprite_tile, 1);
+});
+
+test("Wave 11 ignores non-canvas queues and foreign-device command buffers", async () => {
+  const { api, device, GPUAdapter, GPUCanvasContext } = await wave11Canvas();
+  const other = await new GPUAdapter({ isFallbackAdapter: false }).requestDevice();
+  const otherCanvas = new GPUCanvasContext("other");
+  otherCanvas.configure({ device: other });
+  api.beginFrame(0, 0);
+  const deviceEncoder = device.createCommandEncoder();
+  const otherEncoder = other.createCommandEncoder();
+  encodeWave11Work(device, deviceEncoder);
+  encodeWave11Work(other, otherEncoder);
+  const deviceCommand = deviceEncoder.finish();
+  const otherCommand = otherEncoder.finish();
+  other.queue.submit([otherCommand, deviceCommand]);
+  device.queue.submit([otherCommand]);
+  const { gpu } = api.state;
+  const frame = gpu.frames[0];
+  assert.deepEqual(Object.keys(frame.wave11.draws), []);
+  assert.deepEqual(Object.keys(frame.dispatchZ), []);
+  assert.deepEqual(Object.keys(frame.indirect), []);
+  assert.deepEqual(Object.keys(gpu.indirect), []);
+  device.queue.submit([deviceCommand]);
+  assert.equal(frame.wave11.draws.skin2d, 1);
+});
+
+test("Wave 11 collects presented scene, GPU draws, disjoint light uploads and actual 2D indirect args", async () => {
+  const { canvas, device, GPUBufferUsage, api } = await wave11Canvas();
+  const scene = device.createTexture({ label: "gallery texture" });
+  const history = device.createTexture({ size: [1, 1, 2] });
+  const csm = device.createTexture({ size: [1, 1, 3] });
   const intermediate = device.createBuffer({ label: "pooled", size: 448 });
   const indirect = device.createBuffer({ label: "nara_gpu_particles_2d_indirect", size: 32, usage: GPUBufferUsage.INDIRECT });
   assert.ok(indirect.usage & GPUBufferUsage.COPY_SRC, "The readback must have legal copy-source usage");
   const data = new DataView(indirect.bytes);
   data.setUint32(0, 6, true);
-  const taaPipeline = device.createRenderPipeline({ fragment: { entryPoint: "fs_taa" } });
   const fogPipeline = device.createRenderPipeline({ label: "froxel lighting" });
-  const skinPipeline = device.createRenderPipeline({ vertex: { module: { label: "nara_skin_2d_vertex" } } });
-  const scene = {}, history = [{}, {}];
+  const historyLayer = (layer) => history.createView({ dimension: "2d", baseArrayLayer: layer });
+  const sceneView = scene.createView();
   for (const frame of [0, 1]) {
     api.beginFrame(frame, 0);
     canvas.getCurrentTexture();
@@ -410,22 +517,18 @@ test("Wave 11 collects presented scene, GPU draws, bound light data and actual 2
     mapped.setUint32(288 + 44, 3, true);
     [2, 4, 1, 2].forEach((value, word) => mapped.setUint32(432 + 4 * word, value, true));
     upload.unmap();
-    encoder.copyBufferToBuffer(upload, 0, intermediate, 0, 448);
+    encoder.copyBufferToBuffer(upload, 0, intermediate, 0, 432);
+    encoder.copyBufferToBuffer(upload, 432, intermediate, 432, 16);
     const fog = encoder.beginRenderPass({ colorAttachments: [{ view: {} }] });
     fog.setPipeline(fogPipeline);
     fog.setBindGroup(0, device.createBindGroup({ label: "nara_3d_view", entries: [
       { binding: 1, resource: { buffer: intermediate, offset: 0, size: 432 } },
-      { binding: 13, resource: { buffer: intermediate, offset: 432, size: 16 } },
+      { binding: 13, resource: { buffer: intermediate, offset: 432 } },
       { binding: 4, resource: {} }, { binding: 15, resource: {} },
     ] }));
     fog.draw(3, 1);
-    const taa = encoder.beginRenderPass({ colorAttachments: [{ view: history[frame] }] });
-    taa.setPipeline(taaPipeline);
-    taa.setBindGroup(0, device.createBindGroup({ label: "nara_camera_post", entries: [
-      { binding: 1, resource: scene }, { binding: 5, resource: history[frame - 1] ?? scene },
-    ] }));
-    taa.draw(3);
-    const glass = encoder.beginRenderPass({ label: "nara_3d_transparent", colorAttachments: [{ view: scene }] });
+    drawTaa(device, encoder, sceneView, frame ? historyLayer(frame - 1) : sceneView, historyLayer(frame));
+    const glass = encoder.beginRenderPass({ label: "nara_3d_transparent", colorAttachments: [{ view: sceneView }] });
     glass.setPipeline(device.createRenderPipeline({ label: "nara_3d_pbr" }));
     glass.setBindGroup(3, device.createBindGroup({ label: "nara_3d_material_custom",
       layout: { label: "nara_3d_stock_scene_color" }, entries: [{ binding: 2, resource: {} }] }));
@@ -433,15 +536,12 @@ test("Wave 11 collects presented scene, GPU draws, bound light data and actual 2
     const motion = encoder.beginRenderPass({ label: "nara_3d_motion_vectors", colorAttachments: [{ view: {} }] });
     motion.setPipeline(device.createRenderPipeline({ label: "nara_3d_pbr" }));
     motion.drawIndexed(72, 19);
-    for (const view of [{}, {}, {}]) {
+    for (const baseArrayLayer of [0, 1, 2]) {
+      const view = csm.createView({ dimension: "2d", baseArrayLayer });
       encoder.beginRenderPass({ label: "nara_3d_shadow_cascade", colorAttachments: [], depthStencilAttachment: { view } });
     }
     const targetEncoder = device.createCommandEncoder();
-    const skin = targetEncoder.beginRenderPass({ colorAttachments: [{ view: scene }] });
-    skin.setPipeline(skinPipeline);
-    skin.setBindGroup(1, device.createBindGroup({ label: "nara_skin_2d_palette",
-      entries: [{ binding: 0, resource: { buffer: { size: 64 } } }] }));
-    skin.drawIndexed(42, 1);
+    const skin = drawSkin(device, targetEncoder, sceneView);
     skin.setPipeline({ label: "nara_sprite_tile" });
     data.setUint32(4, 100 + frame, true);
     skin.drawIndirect(indirect, 0);
@@ -461,7 +561,7 @@ test("Wave 11 collects presented scene, GPU draws, bound light data and actual 2
   const [first, second] = gpu.frames.map(({ wave11 }) => wave11);
   assert.deepEqual(errors, []);
   assert.deepEqual(gpu.deviceLimits, wave11Limits);
-  assert.deepEqual(gpu.allocations, { buffers: 4, textures: 1, submissionProofBuffers: 2, readbackBuffers: 1 });
+  assert.deepEqual(gpu.allocations, { buffers: 4, textures: 3, submissionProofBuffers: 2, readbackBuffers: 1 });
   assert.equal(second.taa.previous, first.taa.current);
   assert.equal(second.skinJoints, 2);
   assert.equal(second.draws.transmission, 1);
@@ -474,6 +574,69 @@ test("Wave 11 collects presented scene, GPU draws, bound light data and actual 2
   assert.deepEqual(second.particleOutput, { vertices: 6, live: 101 });
   assert.equal(second.scene.origin.generation, 0);
   assert.ok(gpu.frames.every(wave11FrameComplete));
+});
+
+test("Wave 11 rejects TAA aliasing through distinct views of the same subresource", async () => {
+  const { api, device } = await wave11Canvas();
+  const texture = device.createTexture({ size: [4, 4, 2], mipLevelCount: 2 });
+  const view = (baseMipLevel, baseArrayLayer) => texture.createView({ dimension: "2d", baseMipLevel, baseArrayLayer });
+  const previous = view(1, 1);
+  const input = texture.createView({ dimension: "2d", baseMipLevel: 1, baseArrayLayer: 1,
+    mipLevelCount: 1, arrayLayerCount: 1 });
+  assert.notEqual(previous, input);
+  api.beginFrame(0, 0);
+  const encoder = device.createCommandEncoder();
+  drawTaa(device, encoder, input, previous, view(0, 1));
+  device.queue.submit([encoder.finish()]);
+  const { taa } = api.state.gpu.frames[0].wave11;
+  assert.equal(taa.input, taa.previous);
+  assert.notEqual(taa.previous, taa.current);
+  const gpu = wave11Run();
+  gpu.frames[WAVE11_BEFORE_FRAME].wave11.taa.current = taa.previous;
+  gpu.frames[WAVE11_REBASE_FRAME].wave11.taa = taa;
+  assert.throws(() => verifyWave11(gpu), /did not read the preceding history texture/);
+});
+
+test("Wave 11 rejects repeated CSM depth layers across submitted command buffers", async () => {
+  const { api, device } = await wave11Canvas();
+  const texture = device.createTexture({ size: [4, 4, 3] });
+  api.beginFrame(0, 0);
+  const commands = [0, 1, 0].map((baseArrayLayer) => {
+    const encoder = device.createCommandEncoder();
+    const view = texture.createView({ dimension: "2d", baseArrayLayer });
+    encoder.beginRenderPass({ label: "nara_3d_shadow_cascade", colorAttachments: [], depthStencilAttachment: { view } });
+    return encoder.finish();
+  });
+  device.queue.submit(commands);
+  const { csmLayers } = api.state.gpu.frames[0].wave11;
+  assert.equal(csmLayers, 2);
+  const gpu = wave11Run();
+  gpu.frames[WAVE11_REBASE_FRAME].wave11.csmLayers = csmLayers;
+  assert.throws(() => verifyWave11(gpu), /Expected three distinct directional shadow cascades/);
+});
+
+const froxelStages = ["froxel injection", "froxel lighting", "froxel integration", "froxel composite"];
+
+test("Wave 11 records froxel order from submitted commands, not encoder creation order", async () => {
+  const { api, device } = await wave11Canvas();
+  api.beginFrame(0, 0);
+  const commands = [...froxelStages].reverse().map((label) => {
+    const encoder = device.createCommandEncoder();
+    if (label === "froxel injection" || label === "froxel integration") {
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(device.createComputePipeline({ label, compute: { module: { label } } }));
+      pass.dispatchWorkgroups(...(label === "froxel injection" ? [16, 12, 12] : [8, 6, 1]));
+    } else {
+      const pass = encoder.beginRenderPass({ colorAttachments: [] });
+      pass.setPipeline(device.createRenderPipeline({ label }));
+      pass.draw(3);
+    }
+    return encoder.finish();
+  });
+  device.queue.submit(commands.reverse());
+  const { wave11, dispatchZ } = JSON.parse(JSON.stringify(api.state.gpu.frames[0]));
+  assert.deepEqual(wave11.froxelStages, froxelStages);
+  assert.deepEqual(dispatchZ, { "froxel injection": [[16, 12, 12]], "froxel integration": [[8, 6, 1]] });
 });
 
 function wave11Run() {
@@ -500,6 +663,7 @@ function wave11Run() {
         taa: { input: 800, previous: frame % 2 + 1, current: (frame + 1) % 2 + 1 },
         draws: { motionVectors: 1, fs_ssr: 1, fs_taa: 1, fs_sharpen: 1, csm: 9,
           froxelLighting: 1, froxelComposite: 1, transmission: 1, skin2d: 1 },
+        froxelStages: [...froxelStages],
         csmLayers: 3,
         lighting: { clusterWords: 83, clusteredKinds: [1, 3], shadow: true, cookieAtlas: true, records: [
           { kind: 0, cookieIntensity: 0.8, cookieLayer: 1, cookieExtent: [16, 16], radiance: [3, 3, 3] },
@@ -540,7 +704,8 @@ test("Wave 11 rejects false positives for rebase, history, effects, allocations 
     [(record) => { record.wave11.taa.previous = record.wave11.taa.input; }, /did not read the preceding history texture/],
     [(record) => { record.wave11.scene.engineAllocations.buffers = 1; }, /Nara allocated GPU resources/],
     [(record) => { record.wave11.allocations.textures += 1; }, /WebGPU allocated textures/],
-    [(record) => { record.wave11.csmLayers = 2; }, /Expected three encoded directional shadow cascades/],
+    [(record) => { record.wave11.csmLayers = 2; }, /Expected three distinct directional shadow cascades/],
+    [(record) => { record.wave11.froxelStages.splice(1, 2, "froxel integration", "froxel lighting"); }, /Froxel stages out of order/],
     [(record) => { record.wave11.lighting.records.pop(); }, /Missing clustered, shadowed or cookie lighting/],
     [(record) => { record.wave11.instancedDraws.length = 0; }, /No MultiMesh3d pillar batch/],
     [(record) => { record.wave11.skinJoints = 0; }, /Missing two-joint GPU skin palette/],
@@ -559,22 +724,96 @@ test("Wave 11 rejects false positives for rebase, history, effects, allocations 
   assert.throws(() => verifyWave11(shiftedControl), /moved during the refraction control/);
   assert.doesNotThrow(() => verifyDefaultSandbox(launchOverrides({})));
   assert.throws(() => verifyDefaultSandbox(launchOverrides({ NARA_WEBGPU_UNSAFE: "1" })), /requires default browser sandbox/);
-  assert.throws(() => verifyDefaultSandbox(launchOverrides({}), "edge --headless=new --disable-gpu-sandbox"), /prohibited/);
 });
 
-test("Wave 11 pixel checks reject a flash, color displacement, absent refraction or a static 2D panel", () => {
-  const image = (...rows) => ({ width: 1, height: rows.length, channels: 3, data: Buffer.from(rows.flat()) });
-  const warm = [210, 130, 30], cool = [30, 130, 210];
-  const control = image(warm, warm);
-  const same = compare(control, control, 0, 0, 1);
-  const moved = compare(image(cool, warm), control, 0, 0, 1, 0, 1);
-  assert.equal(moved.warmCoolSwapRatio, 1);
-  assert.equal(moved.outlierRatio, 1);
-  const visible = { rebase: same, fullCanvasRebase: same, refraction: moved, outsideCrystal: same,
-    ribbonMotion: moved, ribbonPixels: 2000, particlePixels: 1000 };
+test("Wave 11 requires nonempty browser command-line evidence", () => {
+  const overrides = launchOverrides({});
+  for (const missing of [undefined, null, "", " \t "]) {
+    assert.throws(() => verifyDefaultSandbox(overrides, missing), /Missing browser command line/);
+  }
+  assert.doesNotThrow(() => verifyDefaultSandbox(overrides, "edge --headless=new"));
+});
+
+test("Wave 11 detects any new GPU allocations during the final queue drain", () => {
+  const gpu = wave11Run();
+  assert.doesNotThrow(() => verifyWave11(gpu));
+  for (const kind of Object.keys(gpu.allocations)) {
+    gpu.allocations[kind] += 1;
+    assert.throws(() => verifyWave11Allocations(gpu), /allocated resources after the final frame/, kind);
+    gpu.allocations[kind] -= 1;
+  }
+  assert.doesNotThrow(() => verifyWave11Allocations(gpu));
+});
+
+test("Wave 11 rejects sandbox bypass, disabled GPU compositing and explicit software rendering", () => {
+  for (const flag of ["--no-sandbox", "--disable-gpu-sandbox", "--ignore-gpu-blocklist", "--enable-unsafe-webgpu",
+    "--disable-seccomp-filter-sandbox", "--disable-gpu-compositing", "--use-gl=swiftshader", "--use-angle=swiftshader",
+    '--use-gl="swiftshader"']) {
+    assert.throws(() => verifyDefaultSandbox(launchOverrides({}), `edge --headless=new "${flag}"`), /prohibited/, flag);
+  }
+});
+
+test("a top-only pixel crop compares the remaining rows", () => {
+  const image = (colors) => ({ width: 1, height: colors.length, channels: 3, data: Buffer.from(colors.flat()) });
+  const before = image([[255, 255, 255], [30, 30, 30], [60, 60, 60]]);
+  const after = image([[0, 0, 0], [60, 60, 60], [60, 60, 60]]);
+  assert.equal(compare(after, before, 0, 0, 1, 1).meanAbsoluteRgb, 15);
+});
+
+test("the fixture safely polls readback with missing or partial telemetry state", async () => {
+  const source = await readFile(new URL("./fixtures/common/src/canvas.rs", import.meta.url), "utf8");
+  const inlineJs = source.match(/inline_js = r#"([\s\S]+?)"#/)[1].replace(/^export /gm, "");
+  const requested = (api) => runInNewContext(`${inlineJs}\nframe_requested(7)`, { __nara_e2e: api });
+  for (const api of [undefined, {}, { state: {} }, { state: { gpu: {} } }]) assert.ok(requested(api));
+  assert.ok(!requested({ state: { gpu: { readbackPending: true } } }));
+  assert.ok(!requested({ lastFrame: 6 }));
+});
+
+function stripes(pattern) {
+  const colors = { W: [210, 130, 30], C: [30, 130, 210], ".": [90, 90, 90] };
+  return { width: pattern.length, height: 8, channels: 3,
+    data: Buffer.from([...pattern.repeat(8)].flatMap((stripe) => colors[stripe])) };
+}
+
+function refractionMetrics(neutral, final) {
+  return { ...compare(final, neutral, 0, 0, neutral.width),
+    ...measureStripeDisplacement(neutral, final, 0, 0, neutral.width, neutral.height) };
+}
+
+function wave11Pixels() {
+  const pattern = "....WWWWCCCC...WWWCCCCCCC....WWWW......CCC.......WWCCC........";
+  const neutral = stripes(pattern), shifted = stripes(`...${pattern.slice(0, -3)}`);
+  const same = compare(neutral, neutral, 0, 0, neutral.width);
+  const moved = compare(shifted, neutral, 0, 0, neutral.width);
+  const refraction = refractionMetrics(neutral, shifted);
+  assert.equal(refraction.shiftPixels, 3);
+  return { rebase: same, fullCanvasRebase: same, refraction, outsideCrystal: same,
+    ribbonMotion: moved, ribbonPixels: 2000, particleMotion: moved, particlePixels: 1000 };
+}
+
+test("Wave 11 pixel checks accept a spatial shift and reject a rebase flash or frozen skinning", () => {
+  const visible = wave11Pixels(), same = visible.rebase;
   assert.doesNotThrow(() => verifyWave11Pixels(visible));
-  assert.throws(() => verifyWave11Pixels({ ...visible, rebase: moved }), /rebase visibly changed/);
+  assert.throws(() => verifyWave11Pixels({ ...visible, rebase: visible.ribbonMotion }), /rebase visibly changed/);
   assert.throws(() => verifyWave11Pixels({ ...visible, rebase: { ...same, signedLuma: 0.6 } }), /rebase visibly changed/);
   assert.throws(() => verifyWave11Pixels({ ...visible, refraction: same }), /crystal did not shift/);
-  assert.throws(() => verifyWave11Pixels({ ...visible, ribbonMotion: same }), /Missing visible live 2D/);
+  assert.throws(() => verifyWave11Pixels({ ...visible, ribbonMotion: same }), /Missing visible live 2D skinning/);
+});
+
+test("refraction rejects an in-place color swap even when periodic stripes correlate at a nonzero shift", () => {
+  const neutral = stripes("WWWWCCCC".repeat(8));
+  const swapped = refractionMetrics(neutral, stripes("CCCCWWWW".repeat(8)));
+  assert.equal(swapped.warmCoolSwapRatio, 1);
+  assert.ok(Math.abs(swapped.shiftPixels) >= 2 && swapped.shiftedCorrelation > 0.99);
+  assert.equal(swapped.footprintDelta, 0);
+  const visible = wave11Pixels();
+  assert.throws(() => verifyWave11Pixels({ ...visible, refraction: swapped }), /crystal did not shift/);
+  const flat = refractionMetrics(neutral, stripes("W".repeat(neutral.width)));
+  assert.equal(flat.final.cool, 0);
+  assert.throws(() => verifyWave11Pixels({ ...visible, refraction: flat }), /crystal did not shift/);
+});
+
+test("Wave 11 rejects frozen 2D particles even with a moving ribbon and visible particles", () => {
+  const visible = wave11Pixels();
+  assert.throws(() => verifyWave11Pixels({ ...visible, particleMotion: visible.rebase }), /Missing visible 2D particle motion/);
 });

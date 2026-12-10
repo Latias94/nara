@@ -65,7 +65,7 @@ export function richness(image, left = 0, right = image.width) {
   return { uniqueRgb: colors.size, lumaVariance: rounded(squares / pixels - (sum / pixels) ** 2) };
 }
 
-export function compare(a, b, aStart, bStart, width, top = 0, height = a.height) {
+export function compare(a, b, aStart, bStart, width, top = 0, height = a.height - top) {
   assert.equal(a.height, b.height);
   const channels = [0, 0, 0];
   let absolute = 0, absoluteLuma = 0, signedLuma = 0, outliers = 0, warmer = 0, swaps = 0;
@@ -92,6 +92,55 @@ export function compare(a, b, aStart, bStart, width, top = 0, height = a.height)
     warmerPixelRatio: rounded(warmer / pixels), meanAbsoluteLuma: rounded(absoluteLuma / pixels),
     signedLuma: rounded(signedLuma / pixels), outlierRatio: rounded(outliers / pixels),
     warmCoolSwapRatio: rounded(swaps / pixels) };
+}
+
+function stripeProfile(image, left, top, width, height) {
+  const signed = [], footprint = [];
+  let warm = 0, cool = 0;
+  for (let x = left; x < left + width; x += 1) {
+    let warmColumn = 0, coolColumn = 0;
+    for (let y = top; y < top + height; y += 1) {
+      const index = rgbOffset(image, x, y);
+      const chroma = image.data[index] - image.data[index + 2];
+      if (chroma > 24) warmColumn += 1;
+      if (chroma < -24) coolColumn += 1;
+    }
+    signed.push((warmColumn - coolColumn) / height);
+    footprint.push((warmColumn + coolColumn) / height);
+    warm += warmColumn;
+    cool += coolColumn;
+  }
+  return { signed, footprint, coverage: { warm: rounded(warm / (width * height)), cool: rounded(cool / (width * height)) } };
+}
+
+function centeredUnitProfile(profile) {
+  const mean = profile.reduce((sum, value) => sum + value, 0) / profile.length;
+  const centered = profile.map((value) => value - mean);
+  const norm = Math.hypot(...centered);
+  return norm ? centered.map((value) => value / norm) : centered;
+}
+
+export function measureStripeDisplacement(neutral, final, left, top, width, height) {
+  const before = stripeProfile(neutral, left, top, width, height);
+  const after = stripeProfile(final, left, top, width, height);
+  const margin = Math.min(16, Math.floor(width / 4));
+  const reference = centeredUnitProfile(before.signed.slice(margin, width - margin));
+  const correlate = (shift) => {
+    const sample = centeredUnitProfile(after.signed.slice(margin + shift, width - margin + shift));
+    return reference.reduce((sum, value, index) => sum + value * sample[index], 0);
+  };
+  const zeroLagCorrelation = correlate(0);
+  let shiftPixels = 0, shiftedCorrelation = zeroLagCorrelation;
+  for (let shift = -margin; shift <= margin; shift += 1) {
+    const score = correlate(shift);
+    if (score > shiftedCorrelation) {
+      shiftPixels = shift;
+      shiftedCorrelation = score;
+    }
+  }
+  const footprintDelta = before.footprint.reduce((sum, value, index) => sum + Math.abs(value - after.footprint[index]), 0) / width;
+  return { shiftPixels, zeroLagCorrelation: rounded(zeroLagCorrelation), shiftedCorrelation: rounded(shiftedCorrelation),
+    footprintDelta: rounded(footprintDelta), neutral: before.coverage, final: after.coverage };
 }
 
 export function countPixels(image, left, top, right, bottom, matches) {

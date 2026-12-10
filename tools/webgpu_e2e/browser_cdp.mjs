@@ -10,12 +10,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import {
   BASELINE_FRAME, EXPOSURE_END_FRAME, GRADED_FRAME, adapterEvidence, frameComplete, isExternalRequest,
-  launchOverrides, measureExposure, redactDiagnostics, verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox,
-  verifySteadyEffects, verifyWave11, verifyWave11Pixels, wave11FrameComplete,
+  isTransientProfileRemovalError, launchOverrides, measureExposure, redactDiagnostics, sanitizeReport,
+  verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox, verifySteadyEffects, verifyWave11, verifyWave11Allocations,
+  verifyWave11Pixels, wave11FrameComplete,
   WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME, WAVE11_REPORT_VERSION,
 } from "./checks.mjs";
 import { installTelemetry } from "./telemetry.mjs";
-import { compare, countPixels, decodePng, firstGamePixels, richness } from "./pixels.mjs";
+import { compare, countPixels, decodePng, firstGamePixels, measureStripeDisplacement, richness } from "./pixels.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -330,15 +331,19 @@ async function qualifyWave11({ evaluate, sample, wait, screenshot }, filename, r
   const final = await capture(WAVE11_FINAL_FRAME, filename);
 
   const gallery = WIDTH * 3 / 4;
+  const particleLeft = gallery + 52, particleRight = WIDTH - 52, particleTop = 385, particleBottom = 630;
   const pixelChecks = {
     rebase: compare(after, before, 0, 0, gallery),
     fullCanvasRebase: compare(after, before, 0, 0, WIDTH),
-    refraction: compare(final, neutral, 384, 384, 192, 176, 292),
+    refraction: { ...compare(final, neutral, 384, 384, 192, 176, 292),
+      ...measureStripeDisplacement(neutral, final, 392, 292, 176, 94) },
     outsideCrystal: compare(final, neutral, 0, 0, 240),
     ribbonMotion: compare(final, after, gallery + 30, gallery + 30, 260, 52, 260),
     ribbonPixels: countPixels(final, gallery, 40, WIDTH, 330,
       (red, green, blue) => red >= 170 && red > green + 28 && red > blue + 60),
-    particlePixels: countPixels(final, gallery + 52, 385, WIDTH - 52, 630,
+    particleMotion: compare(final, after, particleLeft, particleLeft, particleRight - particleLeft,
+      particleTop, particleBottom - particleTop),
+    particlePixels: countPixels(final, particleLeft, particleTop, particleRight, particleBottom,
       (red, green, blue) => blue >= 125 && (blue > red + 35 || green > red + 40)),
   };
   Object.assign(report.wave11, { pixelChecks, screenshots: {
@@ -498,6 +503,7 @@ async function qualify(page, args, report) {
   assert.ok(report.requests.some((request) => /^\/packs\/.+\.npak$/.test(request.path)), "No streamed boot pack");
   const queueTarget = (await sample()).gpu.submitted;
   await wait((state) => state.gpu.completed >= queueTarget, "GPU completion through screenshot capture");
+  if (wave11) verifyWave11Allocations((await sample()).gpu);
 }
 
 async function run(args) {
@@ -566,8 +572,7 @@ async function run(args) {
             await deadline(rm(resolved, { recursive: true, force: true }), 5000, "browser profile removal");
             return;
           } catch (error) {
-            const transient = ["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(error.code);
-            if (!transient || performance.now() >= removeEnd) throw error;
+            if (!isTransientProfileRemovalError(error.code) || performance.now() >= removeEnd) throw error;
             await sleep(250);
           }
         }
@@ -576,7 +581,7 @@ async function run(args) {
       report.networkRequests = report.networkRequestUrls.length;
       if (report.externalRequests.length) failure ??= new Error("Browser requested URLs outside the fixture origin");
       if (report.errors.length) failure ??= new Error(report.errors[0].message);
-      if (report.state?.errors.length) failure ??= new Error(report.state.errors[0].message);
+      if (report.state?.errors?.length) failure ??= new Error(report.state.errors[0].message);
       if (cleanupErrors.length) {
         report.cleanupErrors = cleanupErrors;
         failure ??= new Error(cleanupErrors.join("\n"));
@@ -585,8 +590,7 @@ async function run(args) {
       if (failure) report.failure = failure.message;
       if (child) report.browserStderr = child.stderr();
       await mkdir(path.dirname(reportFile), { recursive: true });
-      const sanitize = (_, value) => typeof value === "string" ? redactDiagnostics(value) : value;
-      await writeFile(reportFile, `${JSON.stringify(report, sanitize, 2)}\n`);
+      await writeFile(reportFile, `${JSON.stringify(sanitizeReport(report), null, 2)}\n`);
     }
   }
   if (failure) throw failure;

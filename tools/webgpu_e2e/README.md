@@ -80,9 +80,11 @@ raw stderr log are created in the scratch directory used by the run.
   Both use the same hardware device with a `16` sampled texture / `16` sampler /
   `8` storage buffer per-stage limit and `4` bind groups. The harness checks actual
   velocity, SSR, TAA, CSM, transmission and skinned draws, the eight-sample Halton
-  sequence, and consecutive TAA history texture bindings. It also checks the local
-  fog upload, froxel inject/light/integrate/composite sequence, cookie atlas entry,
-  and clustered point and area light indices. The fixture selects direct 3D draws
+  sequence, consecutive TAA history subresources, and three distinct shadow layers.
+  GPU receipts only come from command buffers submitted on the canvas device. The
+  harness also checks the local fog upload, cookie atlas entry, and clustered point
+  and area light indices. The audit gate verifies froxel injection, lighting,
+  integration, and composite in that submitted execution order. The fixture selects direct 3D draws
   so the MultiMesh3d indexed instance count is visible without involving indirect
   3D culling. The harness enables copy-source usage on the 2D indirect buffer and
   reads the same args that the 2D draw consumed in that GPU submission.
@@ -91,12 +93,15 @@ raw stderr log are created in the scratch directory used by the run.
   pose, preserved jitter and TAA history, no camera cut, and at most one mean absolute
   RGB and luma level of change in the 3D viewport. The 2D panel continues to animate.
   Frame 72 uses an IOR of 1.0. The final frame uses 1.55 with the same 3D pose and
-  jitter sample. The crystal must visibly move the warm and cool background bars,
-  while the guard region outside it remains unchanged within tolerance.
+  jitter sample. The crystal must move both warm and cool bars horizontally, and
+  a color swap at fixed bar positions fails. The guard region outside it must stay
+  unchanged within tolerance. The lower 2D panel must also show particle motion
+  between the rebase and final frames.
 - The versioned `wave11` report section summarizes the binding budget, GPU draw
   counts, particle and instance ranges, rebase and pixel statistics. The 65 steady
   frames must allocate no new render buffers or textures according to both Nara's
-  counters and browser `GPUDevice` calls. `totalBuffers` still includes the mandatory
+  counters and browser `GPUDevice` calls. The harness rechecks browser allocations after
+  draining the queue. `totalBuffers` still includes the mandatory
   4-byte engine submission-proof buffer created on each frame. The harness allocates
   a single particle readback buffer during warmup and reuses it after that.
 
