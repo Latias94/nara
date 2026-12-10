@@ -21,7 +21,7 @@ use nara_render_core::{
     gpu::{
         GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GraphPass, PersistentPipelineCache,
         RenderPassContext, RenderViewPass, View3dMetadata, ViewGraph, WgpuRenderError,
-        begin_color_pass, premultiplied_clear_color,
+        begin_color_pass, begin_raster_pass, depth_attachment, premultiplied_clear_color,
     },
     material::{Material3dShaderAsset, PsoManifest},
 };
@@ -170,10 +170,7 @@ pub struct Gpu3dPass {
     features_extracted_for_submission: bool,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
-    after_opaque: Vec<Box<dyn RenderFeature3d>>,
-    before_transparent: Vec<Box<dyn RenderFeature3d>>,
-    opaque_composite: Vec<Box<dyn RenderFeature3d>>,
-    after_transparent: Vec<Box<dyn RenderFeature3d>>,
+    features: [Vec<Box<dyn RenderFeature3d>>; 4],
 }
 
 #[derive(Default)]
@@ -368,15 +365,6 @@ impl Gpu3dPass {
         self.driven.reset_history(target, view);
     }
 
-    #[cfg(all(test, not(target_family = "wasm")))]
-    fn cull_test_buffers(
-        &self,
-        target: RenderTarget,
-        view: RenderViewId,
-    ) -> Option<(&wgpu::Buffer, &wgpu::Buffer, usize, usize)> {
-        self.driven.test_buffers(target, view)
-    }
-
     fn publish_submitted_target(&mut self, world: &World, frame: &RenderFramePacket) {
         self.view_jitters.lock().finish(frame, true);
         self.motion.history.finish(frame, true);
@@ -427,22 +415,11 @@ impl Gpu3dPass {
     /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
     /// after `Render3dPlugin` registers it. A custom host can configure its pass before registration.
     pub fn register_feature(&mut self, stage: RenderFeature3dStage, feature: impl RenderFeature3d) {
-        match stage {
-            RenderFeature3dStage::AfterOpaque => &mut self.after_opaque,
-            RenderFeature3dStage::BeforeTransparent => &mut self.before_transparent,
-            RenderFeature3dStage::OpaqueComposite => &mut self.opaque_composite,
-            RenderFeature3dStage::AfterTransparent => &mut self.after_transparent,
-        }
-        .push(Box::new(feature));
+        self.features[stage as usize].push(Box::new(feature));
     }
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {
-        [
-            &self.after_opaque,
-            &self.before_transparent,
-            &self.opaque_composite,
-            &self.after_transparent,
-        ]
+        self.features.each_ref().map(Vec::as_slice)
     }
 
     fn feature_csm_requested(&self, view: &ExtractedView) -> bool {
@@ -450,11 +427,7 @@ impl Gpu3dPass {
     }
 
     fn features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {
-        self.after_opaque
-            .iter_mut()
-            .chain(&mut self.before_transparent)
-            .chain(&mut self.opaque_composite)
-            .chain(&mut self.after_transparent)
+        self.features.iter_mut().flatten()
     }
 
     fn clear_feature_caches(&mut self) {
@@ -498,6 +471,12 @@ impl Gpu3dPass {
     }
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+        if !self.extraction_started && frame.presentation_stamp().submission_id.is_none() {
+            *self.material_requests.get_mut() = MaterialRequests::default();
+            self.lod_views.capture(world, &[frame], false);
+            self.extract_probe_lods(world, &[frame]);
+            self.scene.instances.begin_extraction();
+        }
         self.uploaded = None;
         self.selected_for_target = false;
         self.shared_plans.get_mut().clear();
@@ -531,8 +510,7 @@ impl Gpu3dPass {
         self.scene.capture_probes(world, &self.draws);
         let decal_frusta = frame.views().iter().filter_map(|view| {
             let batches = self.draws.view(view.id).ok()?;
-            let after_opaque = self
-                .after_opaque
+            let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
                 .iter()
                 .any(|feature| feature.is_active_for_view(view));
             if !batches.has_decal_receivers(after_opaque) {
@@ -566,12 +544,7 @@ impl Gpu3dPass {
         self.draws.capture_features(
             &self.scene,
             frame.views(),
-            [
-                &self.after_opaque,
-                &self.before_transparent,
-                &self.opaque_composite,
-                &self.after_transparent,
-            ],
+            self.features.each_ref().map(Vec::as_slice),
             (resolution, publish_csm),
         )
     }
@@ -665,9 +638,7 @@ impl RenderViewPass for Gpu3dPass {
     fn begin_frame(&mut self) {
         if !std::mem::take(&mut self.extraction_started) {
             self.target_captures.clear();
-            self.lod_views.clear();
             self.lightmap_views.get_mut().clear();
-            self.scene.instances.begin_extraction();
         }
         self.frame = self.frame.saturating_add(1);
         self.features_extracted_for_submission = false;
@@ -752,10 +723,6 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        if self.lod_views.is_empty() {
-            self.lod_views.capture(world, &[frame], false);
-            self.extract_probe_lods(world, &[frame]);
-        }
         self.publish_csm = false;
         self.prepare_target(
             world,
@@ -795,11 +762,9 @@ impl RenderViewPass for Gpu3dPass {
             self.target_captures.stamp = Some(stamp);
         }
         self.capture_draws(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
-        if self
-            .before_transparent
+        if self.features[1..]
             .iter()
-            .chain(&self.opaque_composite)
-            .chain(&self.after_transparent)
+            .flatten()
             .any(|feature| feature.needs_scene_lighting())
         {
             // Lighting-only views can also sample masked casters' frame images via shadows.
@@ -1089,14 +1054,8 @@ impl RenderViewPass for Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized");
-        let shared_plan = if matches!(
-            step,
-            schedule::SHARED_PREPARE
-                | schedule::OPAQUE
-                | schedule::BEFORE_TRANSPARENT
-                | schedule::OPAQUE_COMPOSITE
-                | schedule::AFTER_TRANSPARENT
-        ) {
+        let stage = schedule::feature_stage(step);
+        let shared_plan = if stage.is_some() || step == schedule::SHARED_PREPARE {
             let cached = self.shared_plans.borrow().get(&view.id).cloned();
             if let Some(plan) = cached {
                 plan
@@ -1112,21 +1071,13 @@ impl RenderViewPass for Gpu3dPass {
         } else {
             schedule::SharedPlan::default()
         };
-        let scratch_count = match step {
-            schedule::OPAQUE => {
-                schedule::scratch_count(&self.after_opaque, view, active_cascades.is_some())
-            }
-            schedule::BEFORE_TRANSPARENT => {
-                schedule::scratch_count(&self.before_transparent, view, active_cascades.is_some())
-            }
-            schedule::OPAQUE_COMPOSITE => {
-                schedule::scratch_count(&self.opaque_composite, view, active_cascades.is_some())
-            }
-            schedule::AFTER_TRANSPARENT => {
-                schedule::scratch_count(&self.after_transparent, view, active_cascades.is_some())
-            }
-            _ => 0,
-        };
+        let scratch_count = stage.map_or(0, |stage| {
+            schedule::scratch_count(
+                &self.features[stage as usize],
+                view,
+                active_cascades.is_some(),
+            )
+        });
         let cloud_shadow =
             schedule::cloud_projection(self.feature_stages(), view, active_cascades.is_some()).map(
                 |projection| projection.with_default_direction(feature_lighting.sun_direction),
@@ -1166,14 +1117,8 @@ impl RenderViewPass for Gpu3dPass {
                 shared: &shared_textures,
                 scene_lighting_layout: None,
             };
-            let stages = [
-                &mut self.after_opaque,
-                &mut self.before_transparent,
-                &mut self.opaque_composite,
-                &mut self.after_transparent,
-            ];
             for (stage, index) in shared_plan.order {
-                stages[stage][index].prepare_shared_textures(&feature_view, &mut gpu)?;
+                self.features[stage][index].prepare_shared_textures(&feature_view, &mut gpu)?;
             }
             return Ok(());
         }
@@ -1182,23 +1127,17 @@ impl RenderViewPass for Gpu3dPass {
                 "nara_3d_before_transparent",
                 before,
                 !composite.active && !transparent && !after_transparent,
-                &mut self.before_transparent,
             )),
             schedule::OPAQUE_COMPOSITE => Some((
                 "nara_3d_opaque_composite",
                 composite,
                 !transparent && !after_transparent,
-                &mut self.opaque_composite,
             )),
-            schedule::AFTER_TRANSPARENT => Some((
-                "nara_3d_after_transparent",
-                after,
-                true,
-                &mut self.after_transparent,
-            )),
+            schedule::AFTER_TRANSPARENT => Some(("nara_3d_after_transparent", after, true)),
             _ => None,
         };
-        if let Some((label, needs, final_color, features)) = late_stage {
+        if let Some(((label, needs, final_color), stage)) = late_stage.zip(stage) {
+            let features = &mut self.features[stage as usize];
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let scene_lighting = if needs.scene_lighting {
                 let bindings = gpu
@@ -1401,29 +1340,19 @@ impl RenderViewPass for Gpu3dPass {
                     |view: &ExtractedView| {
                         self.publish_csm
                             || feature_csm_requested(
-                                [
-                                    &self.after_opaque,
-                                    &self.before_transparent,
-                                    &self.opaque_composite,
-                                    &self.after_transparent,
-                                ],
+                                self.features.each_ref().map(Vec::as_slice),
                                 view,
                             )
                     },
                     |view, has_csm| {
                         schedule::cloud_projection(
-                            [
-                                &self.after_opaque,
-                                &self.before_transparent,
-                                &self.opaque_composite,
-                                &self.after_transparent,
-                            ],
+                            self.features.each_ref().map(Vec::as_slice),
                             view,
                             has_csm,
                         )
                     },
                     |view| {
-                        self.opaque_composite
+                        self.features[RenderFeature3dStage::OpaqueComposite as usize]
                             .iter()
                             .filter(|feature| feature.is_active_for_view(view))
                             .find_map(|feature| feature.froxel_fog_range(view))
@@ -1475,12 +1404,7 @@ impl RenderViewPass for Gpu3dPass {
             seed_prior,
             frame: self.frame,
         };
-        let mut phases = [
-            &mut self.after_opaque[..],
-            &mut self.before_transparent[..],
-            &mut self.opaque_composite[..],
-            &mut self.after_transparent[..],
-        ];
+        let mut phases = self.features.each_mut().map(Vec::as_mut_slice);
         match step {
             schedule::REFLECTANCE => gpu.record_reflectance(context, record, pass),
             schedule::MOTION | schedule::MOTION_LOAD => {
@@ -1519,7 +1443,7 @@ impl RenderViewPass for Gpu3dPass {
                 gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
             }
             schedule::OPAQUE => {
-                gpu.record_opaque(context, record, pass, feature_base, &mut self.after_opaque)?;
+                gpu.record_opaque(context, record, pass, feature_base, phases[0])?;
 
                 self.mesh_presentation.record(
                     context.frame,
@@ -1739,30 +1663,6 @@ impl DeviceData {
     fn command(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        index: usize,
-        pass: DrawPass,
-        scene_color: Option<&wgpu::TextureView>,
-        indirect: bool,
-    ) -> Result<DrawCommand, WgpuRenderError> {
-        self.command_for(
-            context,
-            (
-                record.scene,
-                record.pool,
-                record.frame,
-                record.batches.shading == crate::CameraShading3d::Wireframe,
-            ),
-            index,
-            pass,
-            (scene_color, None),
-            indirect,
-        )
-    }
-
-    fn command_for(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
         (scene, pool, frame, wireframe): (&Scene, Option<&MeshPool>, u64, bool),
         index: usize,
         pass: DrawPass,
@@ -1842,25 +1742,6 @@ impl DeviceData {
         record: ViewRecord<'_>,
         batches: &[DrawBatch],
         pass: DrawPass,
-        scene_color: Option<&wgpu::TextureView>,
-        recovery: bool,
-    ) -> Result<(), WgpuRenderError> {
-        self.prepare_color_commands(
-            context,
-            record,
-            batches,
-            pass,
-            (scene_color, None),
-            recovery,
-        )
-    }
-
-    fn prepare_color_commands(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        batches: &[DrawBatch],
-        pass: DrawPass,
         scene_color: SceneColorViews<'_>,
         recovery: bool,
     ) -> Result<(), WgpuRenderError> {
@@ -1873,14 +1754,9 @@ impl DeviceData {
             .filter(|batch| !recovery || batch.indirect.is_some())
         {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let command = self.command_for(
+            let command = self.command(
                 context,
-                (
-                    record.scene,
-                    record.pool,
-                    record.frame,
-                    record.batches.shading == crate::CameraShading3d::Wireframe,
-                ),
+                record.mesh_draw_context(),
                 batch.draw,
                 pass,
                 scene_color,
@@ -1988,7 +1864,34 @@ struct ViewRecord<'a> {
     frame: u64,
 }
 
+impl<'a> ViewRecord<'a> {
+    fn mesh_draw_context(self) -> (&'a Scene, Option<&'a MeshPool>, u64, bool) {
+        (
+            self.scene,
+            self.pool,
+            self.frame,
+            self.batches.shading == crate::CameraShading3d::Wireframe,
+        )
+    }
+}
+
 type FeatureSlice<'a> = &'a mut [Box<dyn RenderFeature3d>];
+
+fn dispatch_compute(
+    encoder: &mut wgpu::CommandEncoder,
+    label: Option<&str>,
+    pipeline: &wgpu::ComputePipeline,
+    group: &wgpu::BindGroup,
+    [width, height, depth]: [u32; 3],
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label,
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.dispatch_workgroups(width, height, depth);
+}
 
 fn feature_csm_requested(stages: [&[Box<dyn RenderFeature3d>]; 4], view: &ExtractedView) -> bool {
     stages.into_iter().enumerate().any(|(stage, features)| {
@@ -2041,18 +1944,12 @@ fn begin_depth_pass_with_load<'a>(
     depth: &wgpu::TextureView,
     load: wgpu::LoadOp<f32>,
 ) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-            view: depth,
-            depth_ops: Some(wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            }),
-            stencil_ops: None,
-        }),
-        ..Default::default()
-    })
+    begin_raster_pass(
+        encoder,
+        label,
+        &[],
+        Some(depth_attachment(depth, Some(load), wgpu::StoreOp::Store)),
+    )
 }
 
 #[derive(Clone, Copy)]

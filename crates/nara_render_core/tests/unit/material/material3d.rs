@@ -28,21 +28,15 @@ fn material(source: &str) -> Result<CompiledMaterial3d, Material3dShaderError> {
 }
 
 #[test]
-fn rejects_legacy_vertex_output_with_a_displacement_diagnostic() {
-    let error = material(
+fn naga_rejects_an_invalid_vertex_displacement_return_type() {
+    let result = material(
         r"
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplaceOutput {
-    return VertexDisplaceOutput(input.world_position, input.world_normal, input.world_tangent);
+fn vertex_displace(input: VertexDisplaceInput) -> vec3f {
+    return input.world_position;
 }
 ",
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("vertex_displace"), "{error}");
-    assert!(
-        error.contains("VertexDisplacement(world_offset, world_normal, world_tangent)"),
-        "{error}"
     );
+    assert!(matches!(result, Err(Material3dShaderError::Invalid(_))));
 }
 
 #[test]

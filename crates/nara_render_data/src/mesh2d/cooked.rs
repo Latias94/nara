@@ -7,16 +7,16 @@ use super::{
 
 const MAGIC: &[u8; 4] = b"NMS2";
 pub(super) const VERSION: u16 = 1;
-pub(super) const SKINNED_VERSION: u16 = 2;
-const HEADER_BYTES: usize = 14;
+const FLAG_SKINNED: u16 = 1;
+const HEADER_BYTES: usize = 16;
 const VERTEX_BYTES: usize = 32;
 const WEIGHT_BYTES: usize = 24;
 
 impl Mesh2dAsset {
-    /// Writes NMS2 v1 as magic, `u16` version, `u32` vertex and index counts, vertices
-    /// (XY, UV, RGBA as eight `f32`s), and `u32` indices. Weighted geometry uses v2 and
-    /// appends four `u16` joint indices and four `f32` weights per vertex. All numbers are
-    /// little-endian.
+    /// Writes NMS2 v1 as magic, `u16` version, `u16` flags, `u32` vertex and index counts,
+    /// vertices (XY, UV, RGBA as eight `f32`s), and `u32` indices. When flags bit 0 is set,
+    /// four `u16` joint indices and four `f32` weights per vertex follow the indices.
+    /// All numbers are little-endian.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Mesh2dError> {
         let skin = self.skin_weights();
         let mut bytes = Vec::new();
@@ -26,12 +26,9 @@ impl Mesh2dAsset {
             skin.is_some(),
         ))?;
         bytes.extend_from_slice(MAGIC);
-        let version = if skin.is_some() {
-            SKINNED_VERSION
-        } else {
-            VERSION
-        };
-        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let flags = if skin.is_some() { FLAG_SKINNED } else { 0 };
+        bytes.extend_from_slice(&flags.to_le_bytes());
         bytes.extend_from_slice(&(self.vertices().len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(self.indices().len() as u32).to_le_bytes());
         for vertex in self.vertices() {
@@ -61,6 +58,7 @@ impl Mesh2dAsset {
         Ok(bytes)
     }
 
+    /// Validates and loads an NMS2 v1 payload.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, Mesh2dError> {
         let (header, body) = bytes
             .split_first_chunk::<HEADER_BYTES>()
@@ -69,13 +67,16 @@ impl Mesh2dAsset {
             return Err(Mesh2dError::InvalidCooked("incorrect magic"));
         }
         let version = u16::from_le_bytes([header[4], header[5]]);
-        let skinned = match version {
-            VERSION => false,
-            SKINNED_VERSION => true,
-            _ => return Err(Mesh2dError::UnsupportedVersion(version)),
-        };
+        if version != VERSION {
+            return Err(Mesh2dError::UnsupportedVersion(version));
+        }
+        let flags = u16::from_le_bytes([header[6], header[7]]);
+        if flags & !FLAG_SKINNED != 0 {
+            return Err(Mesh2dError::InvalidCooked("unsupported mesh flags"));
+        }
+        let skinned = flags & FLAG_SKINNED != 0;
         let [vertex_count, index_count] = std::array::from_fn(|index| {
-            let offset = 6 + index * 4;
+            let offset = 8 + index * 4;
             u32::from_le_bytes(
                 header[offset..offset + 4]
                     .try_into()
@@ -150,6 +151,7 @@ fn decode_weight(weight: &[u8; WEIGHT_BYTES]) -> SkinWeight2d {
 }
 
 fn payload_len(vertices: usize, indices: usize, skinned: bool) -> usize {
-    let stride = VERTEX_BYTES + usize::from(skinned) * WEIGHT_BYTES;
-    HEADER_BYTES + vertices * stride + indices * size_of::<u32>()
+    let geometry = vertices * VERTEX_BYTES + indices * size_of::<u32>();
+    let weights = usize::from(skinned) * vertices * WEIGHT_BYTES;
+    HEADER_BYTES + geometry + weights
 }

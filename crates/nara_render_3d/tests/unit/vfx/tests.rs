@@ -7,6 +7,13 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Spatial3dPlugin, Visibility};
 
 use super::*;
+use crate::gpu::VfxQueries;
+
+impl VfxScene {
+    fn capture(&mut self, world: &World, layers: RenderLayers) {
+        self.capture_with_queries(world, layers, &mut VfxQueries::default());
+    }
+}
 
 fn emitter() -> ParticleEmitter3d {
     ParticleEmitter3d::new(ParticleSettings3d {

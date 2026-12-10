@@ -525,22 +525,6 @@ impl GpuDriven {
                 .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
         })
     }
-
-    #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) fn test_buffers(
-        &self,
-        target: RenderTarget,
-        id: RenderViewId,
-    ) -> Option<(&wgpu::Buffer, &wgpu::Buffer, usize, usize)> {
-        let entry = self.views.get(&(target, id))?;
-        let buffers = entry.buffers.as_ref()?;
-        Some((
-            &buffers.arguments,
-            &buffers.flags,
-            entry.argument_count as usize,
-            entry.instance_count as usize,
-        ))
-    }
 }
 
 #[derive(Clone, Copy)]

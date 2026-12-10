@@ -21,6 +21,7 @@ use nara_asset::{
 use nara_render_2d::material::{
     SpriteMaterialBindingAsset, SpriteMaterialLoader, register_wesl_importers,
 };
+use nara_render_core::shader::wesl_library_fingerprint;
 
 const MATERIAL: &str = "0193a100-1111-7000-8000-000000000021";
 const SHADER: &str = "0193a100-1111-7000-8000-000000000022";
@@ -31,6 +32,16 @@ const ENTRY: &str = "import package::tuning::gain;\n\
     fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {\n\
         return sampled * tint * gain() * 0.5;\n\
     }";
+
+#[test]
+fn sprite_wesl_importer_uses_the_v1_cache_identity() {
+    let mut importers = ImporterRegistry::new();
+    register_wesl_importers(&mut importers).unwrap();
+    assert_eq!(
+        importers.get(WESL_SHADER_IMPORTER).unwrap().version(),
+        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()),
+    );
+}
 
 fn fixture(assets: &Path, name: &str, id: &str, importer: &str, source: &str) {
     fs::write(assets.join(name), source).unwrap();

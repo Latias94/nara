@@ -1,6 +1,9 @@
 use nara_render_core::{
     ViewLoadOp,
-    gpu::{GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError},
+    gpu::{
+        GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError, begin_raster_pass,
+        color_attachment, depth_attachment,
+    },
 };
 
 use crate::{
@@ -55,7 +58,7 @@ impl DeviceData {
                 record.samples,
                 record.batches.shading == CameraShading3d::Wireframe,
             ),
-            None,
+            (None, None),
             recovery,
         )?;
         let mut features = features.map(|(base, features)| {
@@ -169,7 +172,7 @@ impl DeviceData {
             record,
             batches,
             DrawPass::Outline(record.samples),
-            scene_color,
+            (scene_color, None),
             false,
         )?;
         let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
@@ -639,7 +642,7 @@ impl DeviceData {
         } else {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
-        self.prepare_color_commands(context, record, batches, draw_pass, scene_color, false)?;
+        self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
         if let Some((features, view, graph)) = &mut features {
             prepare_features(context, view, features, *graph, None)?;
         }
@@ -934,31 +937,25 @@ impl<'a> ColorAttachments<'a> {
         encoder: &'encoder mut wgpu::CommandEncoder,
         label: &str,
     ) -> wgpu::RenderPass<'encoder> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: self.color.view,
-                depth_slice: None,
-                resolve_target: self.resolve,
-                ops: wgpu::Operations {
-                    load: self.load,
-                    store: if self.resolve.is_some() && !self.preserve_color {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.depth,
-                depth_ops: self.depth_write.then_some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        })
+        let store = if self.preserve_color {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
+        begin_raster_pass(
+            encoder,
+            label,
+            &[color_attachment(
+                self.color.view,
+                self.load,
+                self.resolve.map(|view| (view, store)),
+            )],
+            Some(depth_attachment(
+                self.depth,
+                self.depth_write.then_some(wgpu::LoadOp::Load),
+                wgpu::StoreOp::Store,
+            )),
+        )
     }
 }
 

@@ -29,7 +29,24 @@ use crate::{
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
-use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
+use super::{GpuDriven, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
+
+impl GpuDriven {
+    fn test_buffers(
+        &self,
+        target: RenderTarget,
+        id: RenderViewId,
+    ) -> Option<(&wgpu::Buffer, &wgpu::Buffer, usize, usize)> {
+        let entry = self.views.get(&(target, id))?;
+        let buffers = entry.buffers.as_ref()?;
+        Some((
+            &buffers.arguments,
+            &buffers.flags,
+            entry.argument_count as usize,
+            entry.instance_count as usize,
+        ))
+    }
+}
 
 const PROJECTION: Projection3d = Projection3d::Orthographic {
     viewport_height: 6.0,
@@ -844,7 +861,8 @@ impl Probe {
             .passes_mut()
             .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
             .unwrap()
-            .cull_test_buffers(view.target, view.id)
+            .driven
+            .test_buffers(view.target, view.id)
             .expect("view has culling buffers");
         let args_bytes = 2 * args_per_region * size_of::<DrawIndexedIndirectArgs>();
         let flags_bytes = candidates * size_of::<u32>();

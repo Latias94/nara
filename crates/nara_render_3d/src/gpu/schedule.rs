@@ -59,6 +59,16 @@ pub(super) const OPAQUE_COMPOSITE: u8 = 41;
 pub(super) const PROBE_CAPTURE: u8 = 43;
 const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
 
+pub(super) fn feature_stage(step: u8) -> Option<RenderFeature3dStage> {
+    match step {
+        OPAQUE => Some(RenderFeature3dStage::AfterOpaque),
+        BEFORE_TRANSPARENT => Some(RenderFeature3dStage::BeforeTransparent),
+        OPAQUE_COMPOSITE => Some(RenderFeature3dStage::OpaqueComposite),
+        AFTER_TRANSPARENT => Some(RenderFeature3dStage::AfterTransparent),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct SharedPlan {
     outputs: Vec<(&'static str, PooledTextureDescriptor, bool)>,
@@ -293,9 +303,9 @@ pub(super) fn plan(
         .into_iter()
         .any(|features| super::raster::feature_uses_directional_cookies(features, view, has_csm));
     renderer.plan_lightmaps(batches, directional_cookies);
-    let [opaque, before, composite, after] = renderer
-        .feature_stages()
-        .map(|features| StageNeeds::new(features, view, has_csm));
+    let feature_stages = renderer.feature_stages();
+    let [opaque, before, composite, after] =
+        feature_stages.map(|features| StageNeeds::new(features, view, has_csm));
     let needs_gtao = needs_gtao(
         batches,
         settings,
@@ -567,7 +577,7 @@ pub(super) fn plan(
     let mut opaque_inputs = reads[..read_count].to_vec();
     opaque_inputs.extend_from_slice(&shared);
     let opaque_reads =
-        with_feature_scratch(graph, view, &renderer.after_opaque, has_csm, &opaque_inputs);
+        with_feature_scratch(graph, view, feature_stages[0], has_csm, &opaque_inputs);
     graph.add_pass(
         PassId("3d.opaque_sky"),
         OPAQUE,
@@ -700,91 +710,101 @@ pub(super) fn plan(
     if !transmission_depth {
         outlines(graph, raster_depth)?;
     }
-    if before.active {
-        let feature_depth = before.opaque_depth.then(|| {
-            let snapshot = graph.transient(
-                "3d.before_transparent_opaque_depth",
-                depth_descriptor(extent, MsaaSamples::Off, true),
-            );
-            if multisampled {
-                graph.add_pass(
-                    PassId("3d.before_transparent_depth_resolve"),
-                    DEPTH_RESOLVE,
-                    &[raster_depth],
-                    &[snapshot],
-                );
-            } else {
-                graph.add_pass(
-                    PassId("3d.before_transparent_depth_copy"),
-                    DEPTH_COPY,
-                    &[raster_depth],
-                    &[snapshot],
-                );
+    let plan_feature_layer = |graph: &mut ViewGraph<'_>,
+                              (stage, step, name): (RenderFeature3dStage, u8, &'static str),
+                              needs: StageNeeds,
+                              final_color: bool,
+                              (color, depth): (ResourceId, ResourceId),
+                              shared: &mut Vec<ResourceId>| {
+        let read_only = stage == RenderFeature3dStage::OpaqueComposite;
+        let mut inputs = vec![depth, color];
+        if !read_only {
+            inputs.extend(feature_scene_color.filter(|_| needs.scene_color));
+            if needs.opaque_depth {
+                let (target, resolve, copy) = if step == BEFORE_TRANSPARENT {
+                    (
+                        "3d.before_transparent_opaque_depth",
+                        "3d.before_transparent_depth_resolve",
+                        "3d.before_transparent_depth_copy",
+                    )
+                } else {
+                    (
+                        "3d.feature_opaque_depth",
+                        "3d.feature_depth_resolve",
+                        "3d.feature_depth_copy",
+                    )
+                };
+                let snapshot =
+                    graph.transient(target, depth_descriptor(extent, MsaaSamples::Off, true));
+                let (name, step) = if multisampled {
+                    (resolve, DEPTH_RESOLVE)
+                } else {
+                    (copy, DEPTH_COPY)
+                };
+                graph.add_pass(PassId(name), step, &[depth], &[snapshot]);
+                inputs.push(snapshot);
             }
-            snapshot
-        });
-        let color = graph.next_version(mesh_color);
-        let resolves = multisampled && !composite.active && !transparent && !after_transparent;
-        scene_color = if resolves {
-            graph.next_version(prior_scene)
-        } else {
-            color
-        };
-        let next_depth = graph.next_version(raster_depth);
-        let writes = [
-            color,
-            if resolves { scene_color } else { next_depth },
-            next_depth,
-        ];
-        let mut stage_inputs = vec![raster_depth, mesh_color];
-        stage_inputs.extend(feature_scene_color.filter(|_| before.scene_color));
-        stage_inputs.extend(feature_depth);
-        stage_inputs.extend(csm.filter(|_| before.cascades || before.scene_lighting));
-        if before.scene_lighting {
-            stage_inputs.extend([atlas, ao].into_iter().flatten());
         }
-        stage_inputs.extend_from_slice(&shared);
-        let stage_reads = with_feature_scratch(
-            graph,
-            view,
-            &renderer.before_transparent,
-            has_csm,
-            &stage_inputs,
-        );
-        graph.add_pass(
-            PassId("3d.before_transparent"),
-            BEFORE_TRANSPARENT,
-            &stage_reads,
-            &writes[..2 + usize::from(resolves)],
-        );
-        mesh_color = color;
-        raster_depth = next_depth;
-    }
-    if composite.active {
-        let color = graph.next_version(mesh_color);
-        let resolves = multisampled && !transparent && !after_transparent;
-        scene_color = if resolves {
-            graph.next_version(prior_scene)
+        let color = graph.next_version(color);
+        let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
+        let next_depth = if read_only {
+            depth
         } else {
-            color
+            graph.next_version(depth)
         };
-        let mut writes = vec![color];
-        writes.extend(resolves.then_some(scene_color));
-        let mut inputs = vec![raster_depth, mesh_color];
-        inputs.extend(csm.filter(|_| composite.cascades || composite.scene_lighting));
-        if composite.scene_lighting {
+        inputs.extend(csm.filter(|_| needs.cascades || needs.scene_lighting));
+        if needs.scene_lighting {
             inputs.extend([atlas, ao].into_iter().flatten());
         }
-        inputs.extend_from_slice(&shared);
-        let reads = with_feature_scratch(graph, view, &renderer.opaque_composite, has_csm, &inputs);
-        shared_plan.write_composite(graph, &mut shared, &mut writes);
-        graph.add_pass(
-            PassId("3d.opaque_composite"),
-            OPAQUE_COMPOSITE,
-            &reads,
-            &writes,
+        inputs.extend_from_slice(shared);
+        let reads = with_feature_scratch(
+            graph,
+            view,
+            feature_stages[stage as usize],
+            has_csm,
+            &inputs,
         );
-        mesh_color = color;
+        let mut writes = vec![color];
+        writes.extend(resolved);
+        if read_only {
+            shared_plan.write_composite(graph, shared, &mut writes);
+        } else {
+            writes.push(next_depth);
+        }
+        graph.add_pass(PassId(name), step, &reads, &writes);
+        (color, next_depth, resolved.unwrap_or(color))
+    };
+    let ends_before_transparency = !transparent && !after_transparent;
+    for (stage, needs, final_color) in [
+        (
+            (
+                RenderFeature3dStage::BeforeTransparent,
+                BEFORE_TRANSPARENT,
+                "3d.before_transparent",
+            ),
+            before,
+            !composite.active && ends_before_transparency,
+        ),
+        (
+            (
+                RenderFeature3dStage::OpaqueComposite,
+                OPAQUE_COMPOSITE,
+                "3d.opaque_composite",
+            ),
+            composite,
+            ends_before_transparency,
+        ),
+    ] {
+        if needs.active {
+            (mesh_color, raster_depth, scene_color) = plan_feature_layer(
+                graph,
+                stage,
+                needs,
+                final_color,
+                (mesh_color, raster_depth),
+                &mut shared,
+            );
+        }
     }
     if transparent {
         let color = graph.next_version(mesh_color);
@@ -835,66 +855,18 @@ pub(super) fn plan(
     if after_transparent {
         // VFX reads the attached depth as a texture. Close that read-only pass before
         // granting writable depth to features.
-        let feature_depth = after.opaque_depth.then(|| {
-            let snapshot = graph.transient(
-                "3d.feature_opaque_depth",
-                depth_descriptor(extent, MsaaSamples::Off, true),
-            );
-            if multisampled {
-                graph.add_pass(
-                    PassId("3d.feature_depth_resolve"),
-                    DEPTH_RESOLVE,
-                    &[raster_depth],
-                    &[snapshot],
-                );
-            } else {
-                graph.add_pass(
-                    PassId("3d.feature_depth_copy"),
-                    DEPTH_COPY,
-                    &[raster_depth],
-                    &[snapshot],
-                );
-            }
-            snapshot
-        });
-        let color = graph.next_version(mesh_color);
-        scene_color = if multisampled {
-            graph.next_version(prior_scene)
-        } else {
-            color
-        };
-        let next_depth = graph.next_version(raster_depth);
-        let writes = [
-            color,
-            if multisampled {
-                scene_color
-            } else {
-                next_depth
-            },
-            next_depth,
-        ];
-        let mut after_inputs = vec![raster_depth, mesh_color];
-        after_inputs.extend(feature_scene_color.filter(|_| after.scene_color));
-        after_inputs.extend(feature_depth);
-        after_inputs.extend(csm.filter(|_| after.cascades || after.scene_lighting));
-        if after.scene_lighting {
-            after_inputs.extend([atlas, ao].into_iter().flatten());
-        }
-        after_inputs.extend_from_slice(&shared);
-        let after_reads = with_feature_scratch(
+        (_, raster_depth, scene_color) = plan_feature_layer(
             graph,
-            view,
-            &renderer.after_transparent,
-            has_csm,
-            &after_inputs,
+            (
+                RenderFeature3dStage::AfterTransparent,
+                AFTER_TRANSPARENT,
+                "3d.after_transparent",
+            ),
+            after,
+            true,
+            (mesh_color, raster_depth),
+            &mut shared,
         );
-        graph.add_pass(
-            PassId("3d.after_transparent"),
-            AFTER_TRANSPARENT,
-            &after_reads,
-            &writes[..2 + usize::from(multisampled)],
-        );
-        raster_depth = next_depth;
     }
     graph.set_scene_color(scene_color);
 

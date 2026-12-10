@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(not(target_family = "wasm"))]
+impl CullBuffers {
+    pub(in crate::gpu::gpu_driven) fn static_uploads(&self) -> (usize, usize) {
+        (self.bounds_upload.writes, self.templates_upload.writes)
+    }
+}
+
 #[test]
 fn alternating_workloads_preserve_both_cull_buffer_high_water_marks() {
     let fit = |capacity: Capacities, instances, arguments| {

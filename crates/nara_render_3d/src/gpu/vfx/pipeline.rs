@@ -2,14 +2,18 @@ use std::mem::size_of;
 
 use crate::shader::builtin::{PBR_VFX, PBR_VFX_MSAA};
 use nara_render_core::gpu::{
-    RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+    RenderPipelineCache, WgpuRenderError, bind_group, buffer_binding, sampler_binding,
+    sampler_layout_entry, texture_binding, texture_layout_entry,
 };
 
 use super::blend_state;
 use crate::vfx::VfxBlendMode;
 
 use super::{
-    super::{mesh::Vertex, pipeline::DEPTH_FORMAT},
+    super::{
+        mesh::Vertex,
+        pipeline::{DEPTH_FORMAT, RasterPipeline, depth_state},
+    },
     geometry::{Instance, ViewUniform},
 };
 
@@ -105,43 +109,31 @@ impl Pipelines {
                 } else {
                     ("vs_vfx_quad", 1)
                 };
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("nara_3d_vfx"),
+                let pipeline = RasterPipeline {
+                    vertex: (&variant.shader, entry),
                     layout: Some(&variant.layout),
-                    vertex: wgpu::VertexState {
-                        module: &variant.shader,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        buffers: &buffers[..buffer_count],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &variant.shader,
-                        entry_point: Some("fs_vfx"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: key.format,
-                            blend: Some(blend_state(key.blend)),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
+                    buffers: &buffers[..buffer_count],
                     primitive: wgpu::PrimitiveState {
                         topology: key.mesh.unwrap_or(wgpu::PrimitiveTopology::TriangleList),
                         ..Default::default()
                     },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(false),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: key.samples,
-                        ..Default::default()
-                    },
-                    multiview_mask: None,
-                    cache: None,
-                });
+                    depth: Some(depth_state(
+                        DEPTH_FORMAT,
+                        false,
+                        wgpu::CompareFunction::GreaterEqual,
+                    )),
+                    samples: key.samples,
+                    ..RasterPipeline::fullscreen(
+                        "nara_3d_vfx",
+                        &variant.shader,
+                        "fs_vfx",
+                        &[Some(wgpu::ColorTargetState {
+                            blend: Some(blend_state(key.blend)),
+                            ..key.format.into()
+                        })],
+                    )
+                }
+                .create(device);
                 Ok((pipeline, ()))
             })
             .map(|(pipeline, ())| pipeline)
@@ -153,24 +145,15 @@ impl Pipelines {
         buffer: &wgpu::Buffer,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_vfx_view"),
-            layout: &self.variants[usize::from(depth.texture().sample_count() > 1)].view,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer,
-                        offset: 0,
-                        size: uniform_size(),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
+        bind_group(
+            device,
+            "nara_3d_vfx_view",
+            &self.variants[usize::from(depth.texture().sample_count() > 1)].view,
+            &[
+                buffer_binding(0, buffer, 0, uniform_size()),
+                texture_binding(1, depth),
             ],
-        })
+        )
     }
 
     pub(super) fn image_group(
@@ -179,20 +162,12 @@ impl Pipelines {
         texture: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_vfx_image"),
-            layout: &self.image,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(texture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
+        bind_group(
+            device,
+            "nara_3d_vfx_image",
+            &self.image,
+            &[texture_binding(0, texture), sampler_binding(1, sampler)],
+        )
     }
 }
 

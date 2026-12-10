@@ -9,7 +9,10 @@ use nara_core::{Mat4, Vec3, Vec4};
 use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, RenderViewId,
-    gpu::{GraphPass, RenderPassContext, WgpuRenderError},
+    gpu::{
+        GraphPass, RenderPassContext, WgpuRenderError, begin_raster_pass, bind_group,
+        color_attachment, depth_attachment, texture_binding,
+    },
 };
 
 use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext, WorldWind3d};
@@ -19,7 +22,7 @@ use super::{
     custom_bindings::PreparedResourceKey,
     frame::{Binding, append, append_storage, nonempty},
     instances::{DrawData, InstanceTable},
-    pipeline::{DEPTH_FORMAT, Pipelines},
+    pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
     scene::{Camera, Matrix, ViewSettings},
     set_viewport,
 };
@@ -448,13 +451,7 @@ impl MotionBindings {
             cached.used = frame;
             return cached.group.clone();
         }
-        let group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries,
-            });
+        let group = bind_group(context.device, label, layout, entries);
         if label == "nara_3d_motion_geometry" {
             context.record_geometry_bind_group_creation();
         } else {
@@ -536,8 +533,8 @@ impl MotionPipelines {
             context,
             Fullscreen::Resolve,
             &[
-                texture_entry(0, graph.read(0)?.target.view),
-                texture_entry(1, graph.read(1)?.target.view),
+                texture_binding(0, graph.read(0)?.target.view),
+                texture_binding(1, graph.read(1)?.target.view),
             ],
             [graph.read_residency(0), graph.read_residency(1)],
             frame,
@@ -617,7 +614,7 @@ impl DeviceData {
                     record.samples,
                     record.batches.shading == CameraShading3d::Wireframe,
                 ),
-                scene_color,
+                (scene_color, None),
                 false,
             )?;
             Some(self.motion.groups.group(
@@ -648,7 +645,7 @@ impl DeviceData {
             mode,
             &[
                 upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                texture_entry(binding, depth),
+                texture_binding(binding, depth),
             ],
             [Some(upload.residency), graph.read_residency(0)],
             record.frame,
@@ -688,33 +685,12 @@ fn begin_motion<'a>(
     } else {
         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
     };
-    context
-        .encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nara_3d_motion_vectors"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: velocity,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
-                view,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        })
-}
-
-fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
+    begin_raster_pass(
+        context.encoder,
+        "nara_3d_motion_vectors",
+        &[color_attachment(velocity, load, None)],
+        depth.map(|view| depth_attachment(view, None, wgpu::StoreOp::Store)),
+    )
 }
 
 fn draw_fullscreen(
@@ -743,34 +719,16 @@ fn fullscreen_pipeline(
     } else {
         "vs_fullscreen"
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nara_3d_motion_fullscreen"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: &[Some(FORMAT.into())],
-        }),
-        primitive: Default::default(),
-        depth_stencil: samples.map(|_| wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples.unwrap_or(MsaaSamples::Off).count(),
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache: None,
-    })
+    RasterPipeline {
+        vertex: (shader, vertex),
+        depth: samples.map(|_| depth_state(DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
+        samples: samples.unwrap_or(MsaaSamples::Off).count(),
+        ..RasterPipeline::fullscreen(
+            "nara_3d_motion_fullscreen",
+            shader,
+            fragment,
+            &[Some(FORMAT.into())],
+        )
+    }
+    .create(device)
 }

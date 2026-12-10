@@ -23,25 +23,7 @@ pub(super) fn buffer_layout(
     }
 }
 
-pub(in crate::gpu) fn binding(
-    binding: u32,
-    resource: wgpu::BindingResource<'_>,
-) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry { binding, resource }
-}
-
-pub(in crate::gpu) fn bind_group(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::BindGroupLayout,
-    entries: &[wgpu::BindGroupEntry<'_>],
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries,
-    })
-}
+pub(in crate::gpu) use crate::gpu::{bind_group, binding};
 
 pub(super) struct Layouts {
     textures: wgpu::BindGroupLayout,
@@ -294,27 +276,12 @@ pub(in crate::gpu) fn create_fullscreen_pipeline(
     (fragment, fragment_entry): (&wgpu::ShaderModule, &str),
     target: wgpu::ColorTargetState,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
+    crate::gpu::RasterPipeline {
+        vertex: (vertex, vertex_entry),
         layout,
-        vertex: wgpu::VertexState {
-            module: vertex,
-            entry_point: Some(vertex_entry),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: fragment,
-            entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
-            targets: &[Some(target)],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+        ..crate::gpu::RasterPipeline::fullscreen(label, fragment, fragment_entry, &[Some(target)])
+    }
+    .create(device)
 }
 
 impl FullscreenPipeline {

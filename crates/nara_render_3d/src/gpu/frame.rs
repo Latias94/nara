@@ -6,7 +6,10 @@ use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
-    gpu::{RenderPassContext, WgpuRenderError},
+    gpu::{
+        RenderPassContext, WgpuRenderError, bind_group, binding, buffer_binding, sampler_binding,
+        texture_binding,
+    },
 };
 use nara_scene::spatial::Frustum;
 
@@ -107,14 +110,11 @@ impl InstanceBuffer {
         table.dirty.clear();
         Ok(buffer)
     }
-
-    #[cfg(test)]
-    pub(super) fn resident_size(&self) -> u64 {
-        self.resident
-            .as_ref()
-            .map_or(0, |(_, buffer)| buffer.size())
-    }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/frame_tests.rs"]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct GeometryBindings {
@@ -176,30 +176,20 @@ impl GeometryBindings {
             address_mode_v: AddressMode::Repeat,
             ..SamplerDescriptor::LINEAR_CLAMP
         });
-        let group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_geometry"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: draws.as_entire_binding(),
-                    },
-                    joints.entry(1, buffer),
-                    instances.entry(2, buffer),
-                    surfaces.entry(3, buffer),
-                    morph.entry(4, buffer),
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(wind.noise),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Sampler(&wind_sampler),
-                    },
-                ],
-            });
+        let group = bind_group(
+            context.device,
+            "nara_3d_geometry",
+            layout,
+            &[
+                binding(0, draws.as_entire_binding()),
+                joints.entry(1, buffer),
+                instances.entry(2, buffer),
+                surfaces.entry(3, buffer),
+                morph.entry(4, buffer),
+                texture_binding(5, wind.noise),
+                sampler_binding(6, &wind_sampler),
+            ],
+        );
         context.record_geometry_bind_group_creation();
         if residency.strong_count() != 0 && wind.noise_residency.strong_count() != 0 {
             self.entries.push(GeometryBinding {
@@ -541,22 +531,14 @@ impl FrameData {
             .values_mut()
             .filter(|view| view.first_cascade.is_some() || view.lighting.atlas.is_some())
         {
-            bindings.shadow_camera = Some(context.device.create_bind_group(
-                &wgpu::BindGroupDescriptor {
-                    label: Some("nara_3d_shadow_camera"),
-                    layout: &pipelines.shadow_camera_layout,
-                    entries: &[
-                        bindings.main.entry(0, &buffer),
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &buffer,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
-                            }),
-                        },
-                    ],
-                },
+            bindings.shadow_camera = Some(bind_group(
+                context.device,
+                "nara_3d_shadow_camera",
+                &pipelines.shadow_camera_layout,
+                &[
+                    bindings.main.entry(0, &buffer),
+                    buffer_binding(6, &buffer, 0, wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE)),
+                ],
             ));
         }
         Ok(Self {
@@ -611,56 +593,40 @@ impl FrameData {
         let stock = [
             view.main.entry(0, &self.buffer),
             view.lighting.data.entry(1, &self.buffer),
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(shadow_map),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::Sampler(&pipeline.shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(local_atlas),
-            },
+            texture_binding(4, shadow_map),
+            sampler_binding(5, &pipeline.shadow_sampler),
+            texture_binding(7, local_atlas),
             view.lighting.tiles.entry(8, &self.buffer),
             irradiance,
             specular,
             brdf,
             ibl_sampler,
             view.cluster_words.entry(13, &self.buffer),
-            wgpu::BindGroupEntry {
-                binding: 15,
-                resource: wgpu::BindingResource::TextureView(lightmaps),
-            },
-            wgpu::BindGroupEntry {
-                binding: 16,
-                resource: probes.resource(),
-            },
+            texture_binding(15, lightmaps),
+            binding(16, probes.resource()),
             froxel_lut_entry(21, froxel_lut),
             view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
         ];
         let mut entries =
             std::array::from_fn::<_, 17, _>(|index| stock[index.min(stock.len() - 1)].clone());
         let mut count = stock.len();
-        for (binding, view) in [(14, ambient_visibility), (17, cloud_shadow)] {
+        for (slot, view) in [(14, ambient_visibility), (17, cloud_shadow)] {
             if let Some(view) = view {
-                entries[count] = wgpu::BindGroupEntry {
-                    binding,
-                    resource: wgpu::BindingResource::TextureView(view),
-                };
+                entries[count] = texture_binding(slot, view);
                 count += 1;
             }
         }
-        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_view"),
-            layout: match (cloud_shadow, ambient_visibility) {
-                (None, _) => &pipeline.view_layout,
-                (Some(_), Some(_)) => &pipeline.full_view_layout,
-                (Some(_), None) => &pipeline.transmission_view_layout,
-            },
-            entries: &entries[..count],
-        }))
+        let layout = match (cloud_shadow, ambient_visibility) {
+            (None, _) => &pipeline.view_layout,
+            (Some(_), Some(_)) => &pipeline.full_view_layout,
+            (Some(_), None) => &pipeline.transmission_view_layout,
+        };
+        Ok(bind_group(
+            device,
+            "nara_3d_view",
+            layout,
+            &entries[..count],
+        ))
     }
 
     pub(super) fn sky_view(
@@ -679,29 +645,19 @@ impl FrameData {
             ..SamplerDescriptor::LINEAR_CLAMP
         });
         let [_, specular, _, ibl_sampler] = ibl.entries();
-        Ok(context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_sky_view"),
-                layout: &pipeline.sky_view_layout,
-                entries: &[
-                    main.entry(0, &self.buffer),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&sky),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    specular,
-                    ibl_sampler,
-                    wgpu::BindGroupEntry {
-                        binding: 16,
-                        resource: probes.resource(),
-                    },
-                ],
-            }))
+        Ok(bind_group(
+            context.device,
+            "nara_3d_sky_view",
+            &pipeline.sky_view_layout,
+            &[
+                main.entry(0, &self.buffer),
+                texture_binding(2, &sky),
+                sampler_binding(3, &sampler),
+                specular,
+                ibl_sampler,
+                binding(16, probes.resource()),
+            ],
+        ))
     }
 
     pub(super) fn atmospheric_sky_view(
@@ -714,11 +670,12 @@ impl FrameData {
         let sky = view
             .atmosphere
             .ok_or(WgpuRenderError::InvalidTarget("missing camera atmosphere"))?;
-        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_atmospheric_sky_view"),
+        Ok(bind_group(
+            device,
+            "nara_3d_atmospheric_sky_view",
             layout,
-            entries: &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
-        }))
+            &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
+        ))
     }
 
     pub(super) fn uniform_view(
@@ -727,11 +684,12 @@ impl FrameData {
         layout: &wgpu::BindGroupLayout,
         id: RenderViewId,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_view_uniform"),
+        Ok(bind_group(
+            device,
+            "nara_3d_view_uniform",
             layout,
-            entries: &[self.view_bindings(id)?.main.entry(0, &self.buffer)],
-        }))
+            &[self.view_uniform_entry(id)?],
+        ))
     }
 
     pub(super) fn unlit_view(
@@ -742,15 +700,16 @@ impl FrameData {
         froxel_lut: &wgpu::TextureView,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
-        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_3d_unlit_view"),
+        Ok(bind_group(
+            device,
+            "nara_3d_unlit_view",
             layout,
-            entries: &[
+            &[
                 view.main.entry(0, &self.buffer),
                 froxel_lut_entry(21, froxel_lut),
                 view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
             ],
-        }))
+        ))
     }
 
     pub(super) fn view_uniform_entry(
@@ -856,10 +815,7 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn entry(self, binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-        wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::Buffer(self.buffer(buffer)),
-        }
+        buffer_binding(binding, buffer, self.offset, Some(self.size))
     }
 
     fn buffer(self, buffer: &wgpu::Buffer) -> wgpu::BufferBinding<'_> {

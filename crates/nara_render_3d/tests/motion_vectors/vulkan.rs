@@ -1073,7 +1073,7 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn abi_v3_displacement_uses_the_previous_submitted_time() {
+fn displacement_uses_the_previous_submitted_time() {
     const SHADER: &str = r"
 fn nara_motion_authored_offset(seconds: f32) -> vec3f {
     return vec3f(12.0 * seconds, 0.0, 0.0);
@@ -1121,7 +1121,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn abi_v3_displacement_replays_previous_draw_index_and_rejects_changed_bindings() {
+fn displacement_replays_previous_draw_index_and_rejects_changed_bindings() {
     const SHADER: &str = r"
 struct MotionParameters { offset: vec4f }
 @group(3) @binding(0) var<uniform> material_parameters: MotionParameters;

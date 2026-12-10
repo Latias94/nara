@@ -200,7 +200,8 @@ fn arm_asset() -> Mesh2dAsset {
             indices.extend([i, i + 2, i + 1, i + 1, i + 2, i + 3]);
         }
     }
-    Mesh2dAsset::new_skinned(vertices, indices, weights).unwrap()
+    let mesh = Mesh2dAsset::new_skinned(vertices, indices, weights).unwrap();
+    Mesh2dAsset::from_cooked(&mesh.encode_cooked().unwrap()).unwrap()
 }
 
 fn spawn_arm(

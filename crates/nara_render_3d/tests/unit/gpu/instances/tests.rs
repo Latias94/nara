@@ -14,6 +14,14 @@ use crate::{material::MaterialParameters, model_scene::share};
 
 use super::*;
 
+impl InstanceTable {
+    fn authored_slot(&self, entity: Entity) -> Option<usize> {
+        self.slots
+            .get(&InstanceKey(entity, Variant::Authored, None))
+            .copied()
+    }
+}
+
 fn triangle(attributes: MeshAttributes) -> MeshAsset {
     MeshAsset::new(
         vec![Vec3::ZERO, Vec3::X, Vec3::Y],

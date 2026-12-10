@@ -88,7 +88,7 @@ impl AssetImporter for PostProcessWeslImporter {
 }
 
 #[cfg(feature = "material-3d")]
-/// Registers the project importer for `.3d.wesl` and `.3d.wgsl` material hook products.
+/// Registers the `.3d.wesl` and `.3d.wgsl` importer for NM3S v1 products using hook ABI v1.
 pub fn register_material_3d_wesl_importer(
     importers: &mut ImporterRegistry,
 ) -> Result<(), ImportError> {

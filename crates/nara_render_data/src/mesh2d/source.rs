@@ -9,11 +9,12 @@ use serde::{Deserialize, Deserializer, de};
 
 use super::{
     MAX_MESH2D_INDICES, MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError, Mesh2dVertex, SkinWeight2d,
-    cooked::{SKINNED_VERSION, VERSION},
+    cooked::VERSION,
 };
 
 pub const MAX_MESH2D_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
+/// An authored v1 mesh with optional per-vertex skin weights.
 #[derive(Debug, Deserialize)]
 #[serde(rename = "Mesh2d", deny_unknown_fields)]
 pub struct Mesh2dSourceDocument {
@@ -41,7 +42,7 @@ impl Mesh2dSourceDocument {
 
     pub fn into_asset(self) -> Result<Mesh2dAsset, Mesh2dError> {
         self.validate_version()?;
-        if self.version == SKINNED_VERSION {
+        if !self.skin_weights.is_empty() {
             Mesh2dAsset::new_skinned(self.vertices, self.indices, self.skin_weights)
         } else {
             Mesh2dAsset::new(self.vertices, self.indices)
@@ -50,11 +51,7 @@ impl Mesh2dSourceDocument {
 
     fn validate_version(&self) -> Result<(), Mesh2dError> {
         match self.version {
-            VERSION if self.skin_weights.is_empty() => Ok(()),
-            VERSION => Err(Mesh2dError::InvalidGeometry(
-                "skin weights require mesh version 2",
-            )),
-            SKINNED_VERSION => Ok(()),
+            VERSION => Ok(()),
             version => Err(Mesh2dError::UnsupportedVersion(version)),
         }
     }
@@ -69,7 +66,7 @@ impl Mesh2dAsset {
 pub fn register_mesh2d_importer(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
     registry.register_limited_path_independent_adapter_with_extensions(
         MESH_2D_IMPORTER,
-        "nara.mesh2d.nms2.v2",
+        "nara.mesh2d.nms2.v1",
         MAX_MESH2D_SOURCE_BYTES,
         MESH_2D_EXTENSIONS,
         |bytes, context| {

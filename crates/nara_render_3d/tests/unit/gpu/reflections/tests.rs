@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::super::readback::{read_image, wait_for_submission};
-use super::Probe;
+use super::ReflectionExtractor;
 
 #[test]
 fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
@@ -59,7 +59,7 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
         .unwrap();
     let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
     let mut probes = Vec::new();
-    Probe::capture(&world, &[frustum], &mut probes);
+    ReflectionExtractor::default().capture(&world, std::iter::once(&frustum), &mut probes);
     assert_eq!(
         probes
             .iter()

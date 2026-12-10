@@ -24,16 +24,6 @@ pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, us
     })
 }
 
-pub(super) fn return_type(mut signature: &str) -> Option<&str> {
-    loop {
-        match next_token(&mut signature)? {
-            "{" => return None,
-            "-" if next_token(&mut signature)? == ">" => return next_token(&mut signature),
-            _ => {}
-        }
-    }
-}
-
 fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {
     loop {
         *source = source.trim_start_matches(|c: char| {

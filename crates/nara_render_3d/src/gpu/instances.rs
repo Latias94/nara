@@ -294,13 +294,6 @@ impl InstanceTable {
         !draw.lod_group || self.lods.shows_probe(probe, draw.entity, draw.variant)
     }
 
-    #[cfg(test)]
-    fn authored_slot(&self, entity: Entity) -> Option<usize> {
-        self.slots
-            .get(&InstanceKey(entity, Variant::Authored, None))
-            .copied()
-    }
-
     pub(super) fn sync(&mut self, world: &World, views: &LodViews) -> bool {
         let now = world.read_change_tick();
         let stamp = (world.id(), now);
