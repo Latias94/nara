@@ -109,7 +109,8 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_scene::table::DataTablePlugin>()
             .add_default::<nara_scene::timeline::TimelinePlugin>();
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
-        let plugins = plugins.add_default::<nara_scene::WorldPartitionPlugin>();
+        let plugins =
+            plugins.add_default::<bridges::Conditional<nara_scene::WorldPartitionPlugin>>();
         #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
             .add_default::<nara_scene::animation::AnimationPlugin>()
@@ -186,7 +187,19 @@ impl PluginGroup for DefaultPlugins {
                 [],
                 nara_audio::AudioPlugin::device,
             ));
-            return desktop::plugins(plugins, window);
+            let plugins = plugins
+                .add_definition(nara_window::plugin(Some(window)))
+                .add_default::<nara_render_core::RenderPlugin>()
+                .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
+            #[cfg(feature = "runtime-2d")]
+            let plugins = plugins
+                .add_default::<nara_render_2d::Camera2dPlugin>()
+                .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
+            #[cfg(feature = "presentation-2d")]
+            let plugins = plugins
+                .add_default::<nara_render_core::image::ImagePreparePlugin>()
+                .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
+            return plugins;
         }
         let _ = self.gamepad;
         #[cfg(feature = "audio")]
@@ -280,64 +293,41 @@ mod gamepad_slot {
     }
 }
 
-#[cfg(all(
-    feature = "desktop-winit",
-    feature = "render-wgpu",
-    any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
+#[cfg(any(
+    all(feature = "scene-3d", feature = "scene-cooked"),
+    all(feature = "render-3d", feature = "physics-3d")
 ))]
-mod desktop {
-    use nara_app::PluginGroupBuilder;
-
-    pub(super) fn plugins(
-        plugins: PluginGroupBuilder,
-        window: nara_window::Window,
-    ) -> PluginGroupBuilder {
-        let plugins = plugins
-            .add_definition(nara_window::plugin(Some(window)))
-            .add_default::<nara_render_core::RenderPlugin>()
-            .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
-        #[cfg(feature = "runtime-2d")]
-        let plugins = plugins
-            .add_default::<nara_render_2d::Camera2dPlugin>()
-            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
-        #[cfg(feature = "presentation-2d")]
-        let plugins = plugins
-            .add_default::<nara_render_core::image::ImagePreparePlugin>()
-            .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
-        plugins
-    }
-}
-
-#[cfg(all(feature = "render-3d", feature = "physics-3d"))]
 mod bridges {
     use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError};
-    use nara_gameplay_3d::{RAGDOLL_3D_PLUGIN_ID, Ragdoll3dPlugin};
 
     pub(super) trait DefaultBridge: Plugin {
         const DEFAULT_DECLARATION: PluginDeclaration;
     }
 
-    impl DefaultBridge for Ragdoll3dPlugin {
-        const DEFAULT_DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(RAGDOLL_3D_PLUGIN_ID, PluginCategory::Runtime);
+    macro_rules! bridge {
+        ($ty:ty, $id:expr) => {
+            impl DefaultBridge for $ty {
+                const DEFAULT_DECLARATION: PluginDeclaration =
+                    PluginDeclaration::new($id, PluginCategory::Runtime);
+            }
+        };
     }
 
-    #[cfg(feature = "audio")]
-    impl DefaultBridge for nara_gameplay_3d::AudioOcclusion3dPlugin {
-        const DEFAULT_DECLARATION: PluginDeclaration = PluginDeclaration::new(
-            nara_gameplay_3d::AUDIO_OCCLUSION_3D_PLUGIN_ID,
-            PluginCategory::Runtime,
-        );
-    }
+    #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
+    bridge!(
+        nara_scene::WorldPartitionPlugin,
+        nara_app::PluginId::new("nara.scene.world-partition")
+    );
+    #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+    bridge!(
+        nara_gameplay_3d::Ragdoll3dPlugin,
+        nara_gameplay_3d::RAGDOLL_3D_PLUGIN_ID
+    );
+    #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
+    bridge!(
+        nara_gameplay_3d::AudioOcclusion3dPlugin,
+        nara_gameplay_3d::AUDIO_OCCLUSION_3D_PLUGIN_ID
+    );
 
     #[derive(Default)]
     pub(super) struct Conditional<P>(P);
@@ -348,7 +338,6 @@ mod bridges {
         }
 
         fn build(&self, app: &mut App) -> Result<(), PluginError> {
-            // The occlusion probe schema is needed for synchronous scene loads during setup.
             self.0.finish(app)
         }
 

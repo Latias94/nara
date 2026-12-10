@@ -153,6 +153,29 @@ mod audio_occlusion_tests {
             }))
         );
     }
+
+    #[test]
+    fn full_3d_can_disable_scene_plugin_without_failing_world_partition() {
+        use nara::scene::{SCENE_PLUGIN_ID, ScenePlugin, WorldPartitionGrid, WorldPartitionPlugin};
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless().build().disable::<ScenePlugin>())
+            .unwrap();
+        assert!(!app.has_plugin(SCENE_PLUGIN_ID));
+        assert!(!app.world().contains_resource::<WorldPartitionGrid>());
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+
+        let mut standalone = App::new();
+        assert!(matches!(
+            standalone
+                .add_plugins((Spatial3dPlugin, WorldPartitionPlugin))
+                .err(),
+            Some(AddPluginsError::Plan(PluginPlanError::MissingPlugin {
+                required,
+                ..
+            })) if required == SCENE_PLUGIN_ID
+        ));
+    }
 }
 
 #[cfg(all(

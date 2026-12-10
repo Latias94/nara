@@ -803,7 +803,9 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
             .unwrap()
             .reset()
     });
+    runner.warm_up_again(1);
     let restarted = runner.step(dt).unwrap();
+    assert_eq!(restarted.report.work.created_buffer_calls, 5);
     assert_eq!(runner.readback_primary(&restarted).unwrap(), initial);
     assert_eq!(particle_allocations(&runner).len(), 5);
     drop(restarted);
@@ -811,7 +813,9 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
         world.entity_mut(entity).remove::<GpuParticleEmitter2d>();
         world.entity_mut(entity).insert(emitter);
     });
+    runner.warm_up_again(1);
     let reattached = runner.step(dt).unwrap();
+    assert_eq!(reattached.report.work.created_buffer_calls, 5);
     assert_eq!(runner.readback_primary(&reattached).unwrap(), initial);
     assert_eq!(particle_allocations(&runner).len(), 5);
     drop(reattached);

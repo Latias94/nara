@@ -33,7 +33,7 @@ use nara_project::workflow::{
 };
 use nara_reflect::ComponentRegistryPlugin;
 use nara_scene::{
-    SceneAssetLoader, SceneError, SceneManager, ScenePlugin,
+    SceneAssetLoader, SceneManager, ScenePlugin,
     animation::{KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack},
     components::{Mesh3dSource, ModelScene3dSource, PointLight, Transform3d},
     cooked::CookedScene,
@@ -204,10 +204,13 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     update_until(&mut app, "3D prefab edit notification", |_| {
         watcher.take_changed().unwrap()
     });
-    let candidate = load(&source, scene, SceneAssetLoader::default());
+    let conflict = prepare_asset_product(&source, scene, &SceneAssetLoader::default())
+        .err()
+        .expect("conflicting expected kinds must fail scene decode")
+        .to_string();
     assert!(
-        matches!(switch_scene_asset_sync(app.world_mut().unwrap(), scene.source_id(), candidate.value()),
-        Err(SceneError::Scene3dAssetKindMismatch { reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Model, .. }) if reference == panel)
+        conflict.contains("conflicting expected kinds Mesh and Model"),
+        "unexpected conflict error: {conflict}"
     );
     assert_eq!(
         app.world().resource::<SceneManager>().main_instance(),
@@ -220,6 +223,31 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     assert!(
         matches!(cook_project(root, ProjectTrust::Untrusted, || false, |_| {}),
         Err(DeliveryError::WrongProductKind { reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Model, .. }) if reference == panel)
+    );
+
+    let wrong_kind = prefab.replace(
+        &format!(r#""nara.ModelScene3dSource": (model: "{glb}"),"#),
+        &format!(r#""nara.Mesh3dSource": (mesh: "{glb}"),"#),
+    );
+    fs::write(&prefab_path, &wrong_kind).unwrap();
+    update_until(&mut app, "3D prefab wrong-kind edit notification", |_| {
+        watcher.take_changed().unwrap()
+    });
+    let mismatch = prepare_asset_product(&source, scene, &SceneAssetLoader::default())
+        .err()
+        .expect("wrong product kind must fail scene decode")
+        .to_string();
+    assert!(
+        mismatch.contains("has kind Model; expected Mesh"),
+        "unexpected kind mismatch error: {mismatch}"
+    );
+    assert_eq!(
+        app.world().resource::<SceneManager>().main_instance(),
+        Some(instance)
+    );
+    assert_eq!(
+        app.world().get::<PointLight>(entity).unwrap().intensity,
+        6.0
     );
 
     let mesh_text = format!("product:{glb}/{}", mesh.product().as_subproduct().unwrap());
