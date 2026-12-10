@@ -66,9 +66,10 @@ pub struct GpuParticleEmitter2d {
     pub z_order: f32,
     /// Effective layers can be overridden by a [`crate::RenderLayers`] component.
     pub layers: RenderLayerMask,
+    /// Seeds subsequent births. Editing this does not reset existing particles.
     pub seed: u32,
     /// Simulate and draw in emitter space, including gravity and particle size.
-    /// In world space, the emitter's affine transform is applied at spawn.
+    /// World-space particles inherit the authored affine transform at birth, independent of view parallax.
     pub local_space: bool,
 }
 

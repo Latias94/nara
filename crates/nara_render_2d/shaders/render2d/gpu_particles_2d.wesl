@@ -1,9 +1,9 @@
-import package::render2d::vertex_output::VertexOutput;
+import package::render2d::atlas::atlas_texel_centers;
 
 struct Particle {
-    position: vec2f,
+    displacement: vec2f,
     velocity: vec2f,
-    origin: vec2f,
+    birth_origin: vec2f,
     age: f32,
     lifetime: f32,
 };
@@ -51,14 +51,14 @@ fn cs_advance(
         particle.age += dt;
         dead = u32(particle.age >= particle.lifetime);
         if dead == 0u {
-            let offset = particle.position - particle.origin;
+            let offset = particle.displacement;
             let scale = max(abs(offset.x), abs(offset.y));
             var radial = vec2f(0.0);
             if scale > 0.0 { radial = normalize(offset / scale); }
             let tangent = vec2f(-radial.y, radial.x);
             let acceleration = sim.gravity_drag_dt.xy + radial * sim.direction_forces.z + tangent * sim.direction_forces.w;
             particle.velocity = (particle.velocity + acceleration * dt) / (1.0 + sim.gravity_drag_dt.z * dt);
-            particle.position += particle.velocity * dt;
+            particle.displacement += particle.velocity * dt;
         }
         particles[id.x] = particle;
     }
@@ -122,10 +122,13 @@ fn spawn(birth: u32) -> Particle {
     }
     let angle = sim.direction_forces.x + (random(&seed) - 0.5) * sim.direction_forces.y;
     let speed = mix(sim.speed_lifetime.x, sim.speed_lifetime.y, random(&seed));
-    let lifetime = mix(sim.speed_lifetime.z, sim.speed_lifetime.w, random(&seed));
+    let lifetime = clamp(
+        mix(sim.speed_lifetime.z, sim.speed_lifetime.w, random(&seed)),
+        sim.speed_lifetime.z, sim.speed_lifetime.w,
+    );
     let axes = mat2x2f(sim.spawn_axes.xy, sim.spawn_axes.zw);
     let origin = sim.origin_shape.xy;
-    return Particle(origin + axes * offset, axes * (vec2f(cos(angle), sin(angle)) * speed), origin, 0.0, lifetime);
+    return Particle(axes * offset, axes * (vec2f(cos(angle), sin(angle)) * speed), origin, 0.0, lifetime);
 }
 
 @compute @workgroup_size(64)
@@ -145,17 +148,27 @@ fn cs_compact(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) g
 struct ParticleView {
     clip_axes: vec4f,
     clip_origin_sizes: vec4f,
+    camera_origin: vec4f,
     start_color: vec4f,
     end_color: vec4f,
     uv_rect: vec4f,
 };
 
+struct ParticleOutput {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+    @location(1) uv: vec2f,
+    @location(2) @interpolate(flat) uv_rect: vec4f,
+};
+
+@group(0) @binding(0) var particle_texture: texture_2d<f32>;
+@group(0) @binding(1) var particle_sampler: sampler;
 @group(1) @binding(0) var<storage, read> draw_particles: array<Particle>;
 @group(1) @binding(1) var<storage, read> draw_alive: array<u32>;
 @group(2) @binding(0) var<uniform> particle_view: ParticleView;
 
 @vertex
-fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOutput {
+fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> ParticleOutput {
     let corners = array<vec2f, 6>(
         vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
         vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
@@ -164,11 +177,37 @@ fn vs_particle(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let particle = draw_particles[draw_alive[instance]];
     let progress = clamp(particle.age / particle.lifetime, 0.0, 1.0);
     let half_size = 0.5 * mix(particle_view.clip_origin_sizes.z, particle_view.clip_origin_sizes.w, progress);
-    let local = particle.position + corner * half_size;
+    let relative_center = (particle.birth_origin - particle_view.camera_origin.xy) + particle.displacement;
     let clip = mat2x2f(particle_view.clip_axes.xy, particle_view.clip_axes.zw);
-    var output: VertexOutput;
-    output.position = vec4f(particle_view.clip_origin_sizes.xy + clip * local, 0.0, 1.0);
+    let clip_center = particle_view.clip_origin_sizes.xy + clip * relative_center;
+    var output: ParticleOutput;
+    output.position = vec4f(clip_center + clip * (corner * half_size), 0.0, 1.0);
     output.color = mix(particle_view.start_color, particle_view.end_color, progress);
-    output.uv = particle_view.uv_rect.xy + vec2f(corner.x + 1.0, 1.0 - corner.y) * 0.5 * particle_view.uv_rect.zw;
+    let uv_rect = particle_view.uv_rect;
+    let local_uv = vec2f(corner.x + 1.0, 1.0 - corner.y) * 0.5;
+    output.uv = mix(uv_rect.xy, uv_rect.zw, local_uv);
+    output.uv_rect = uv_rect;
     return output;
+}
+
+fn sample_particle(input: ParticleOutput) -> vec4f {
+    let dx = dpdx(input.uv);
+    let dy = dpdy(input.uv);
+    if any(input.uv_rect != vec4f(0.0, 0.0, 1.0, 1.0)) {
+        let extent = vec2f(textureDimensions(particle_texture));
+        let centers = atlas_texel_centers(input.uv_rect, extent);
+        let position = clamp(input.uv * extent - 0.5, centers.xy, centers.zw);
+        return textureSampleLevel(particle_texture, particle_sampler, (position + 0.5) / extent, 0.0);
+    }
+    return textureSampleGrad(particle_texture, particle_sampler, input.uv, dx, dy);
+}
+
+@fragment
+fn fs_opaque(input: ParticleOutput) -> @location(0) vec4f {
+    return vec4f(sample_particle(input).rgb * input.color.rgb, 1.0);
+}
+
+@fragment
+fn fs_main(input: ParticleOutput) -> @location(0) vec4f {
+    return sample_particle(input) * input.color;
 }

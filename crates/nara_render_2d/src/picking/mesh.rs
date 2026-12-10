@@ -56,18 +56,12 @@ pub(crate) fn pick_mesh(
     // Read optional components directly so unregistered layer overrides still use the default.
     let mut query =
         world.try_query_filtered::<(Entity, &Mesh2d, &GlobalTransform2d), With<Pickable2d>>()?;
+    let pose = world_palette(world);
     query
         .iter(world)
         .filter_map(|(entity, mesh, global)| {
             let item = (entity, mesh, global, world.get(entity), world.get(entity));
-            hit_order(
-                meshes,
-                item,
-                position,
-                layers,
-                &translation,
-                |entity, host, mesh| world_palette(world, entity, host, mesh),
-            )
+            hit_order(meshes, item, position, layers, &translation, &pose)
         })
         .max_by(
             |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
@@ -133,17 +127,20 @@ pub(crate) fn hit(
         let index = index as usize;
         let position = mesh.vertices()[index].position;
         skin.map_or(position, |(weights, palette)| {
-            let weights = weights[index];
-            let total = weights.weights.iter().sum::<f32>();
-            weights
-                .joints
-                .into_iter()
-                .zip(weights.weights)
-                .filter(|&(_, weight)| weight > 0.0)
-                .map(|(joint, weight)| {
-                    palette[usize::from(joint)].transform_point2(position) * (weight / total)
-                })
-                .sum()
+            let skin = weights[index];
+            let [first, second, third, fourth] = skin.weights;
+            let total = ((first + second) + third) + fourth;
+            let [mut axis_x, mut axis_y, mut translation] = [Vec2::ZERO; 3];
+            for (joint, weight) in skin.joints.into_iter().zip(skin.weights) {
+                let normalized = weight / total;
+                if normalized > 0.0 {
+                    let transform = palette[usize::from(joint)];
+                    axis_x += transform.matrix2.x_axis * normalized;
+                    axis_y += transform.matrix2.y_axis * normalized;
+                    translation += transform.translation * normalized;
+                }
+            }
+            (axis_x * position.x + axis_y * position.y) + translation
         })
         .as_dvec2()
     };

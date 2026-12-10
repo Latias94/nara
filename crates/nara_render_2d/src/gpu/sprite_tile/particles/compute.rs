@@ -1,7 +1,4 @@
-use std::{
-    cell::{Cell, OnceCell},
-    rc::Rc,
-};
+use std::{cell::OnceCell, rc::Rc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Vec2};
@@ -39,7 +36,6 @@ pub(super) struct EmitterGpu {
     pub(super) indirect: ComputeBuffer,
     pub(super) params: ComputeBuffer,
     pub(super) graph: GpuComputeGraph,
-    pub(super) last_step: Cell<Option<u64>>,
     draw_binding: OnceCell<wgpu::BindGroup>,
 }
 
@@ -116,7 +112,6 @@ impl EmitterGpu {
             indirect,
             params,
             graph,
-            last_step: Cell::default(),
             draw_binding: OnceCell::new(),
         }))
     }
@@ -213,6 +208,22 @@ impl SimulationParams {
             ],
             modes: [shape, u32::from(value.one_shot), 0, 0],
         }
+    }
+
+    pub(super) fn dt(&self) -> f32 {
+        self.gravity_drag_dt[3]
+    }
+
+    pub(super) fn bursts(&self) -> bool {
+        self.counts[3] != 0
+    }
+
+    pub(super) fn emits_continuously(&self) -> bool {
+        self.modes[1] == 0 && self.emission[0] > 0.0
+    }
+
+    pub(super) fn maximum_lifetime(&self) -> f32 {
+        self.speed_lifetime[3]
     }
 }
 

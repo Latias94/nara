@@ -254,11 +254,16 @@ impl GeometryQueue {
                 {
                     continue;
                 }
-                let shift = self
-                    .parallax
-                    .world_placement(world, emitter.entity, mapping)
-                    .map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
-                let Some(uniform) = ParticleViewUniform::project(emitter, mapping, shift) else {
+                let presented_origin = if emitter.settings.local_space {
+                    self.parallax
+                        .world_placement(world, emitter.entity, mapping)
+                        .map(|pose| pose.presented)
+                } else {
+                    None
+                };
+                let Some(uniform) =
+                    ParticleViewUniform::project(emitter, mapping, presented_origin)
+                else {
                     continue;
                 };
                 if let Some(canvas) = &mut canvas {
@@ -564,7 +569,8 @@ impl MeshInstance {
         if let Some(palette) = &mesh.palette {
             let mut deformed_min = Vec2::splat(f32::INFINITY).as_dvec2();
             let mut deformed_max = -deformed_min;
-            for pose in palette.iter().map(Affine2::as_daffine2) {
+            for &joint in mesh.geometry.required_joints() {
+                let pose = palette[usize::from(joint)].as_daffine2();
                 let x = pose.matrix2.x_axis;
                 let y = pose.matrix2.y_axis;
                 deformed_min = deformed_min.min(

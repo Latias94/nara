@@ -9,11 +9,13 @@ use std::{f32::consts::FRAC_PI_2, path::PathBuf, time::Duration};
 use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Affine2, Color, RenderLayerMask, Vec2};
-use nara_ecs::{Entity, World};
+use nara_ecs::{Component, Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_render_2d::{
     Bone2d, Camera2d, Camera2dPlugin, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
     GpuParticleEmitterState2d, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RayPick2d,
     RenderLayers, Skeleton2d, SkinWeight2d,
+    camera::ParallaxLayer2d,
+    gpu::SpriteTilePass,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d},
     material::AlphaMode2d,
     mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dVertex},
@@ -23,8 +25,13 @@ use nara_render_2d::{
 };
 use nara_render_core::{
     Extent2d, NormalizedViewport, PostProcessMode, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget,
-    gpu::{OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput},
+    RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget, ViewDimension,
+    gpu::{
+        GpuContext, OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError,
+        RenderFrameOutput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
+        readback_rgba8, render_offscreen_frame,
+    },
+    graph::PassId,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
 use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
@@ -230,6 +237,216 @@ fn spawn_arm(
     (host, elbow)
 }
 
+fn weighted_triangle(
+    positions: [Vec2; 3],
+    uv: [Vec2; 3],
+    weights: [SkinWeight2d; 3],
+) -> Mesh2dAsset {
+    let vertices = positions
+        .into_iter()
+        .zip(uv)
+        .map(|(position, uv)| Mesh2dVertex {
+            position,
+            uv,
+            color: [1.0; 4],
+        })
+        .collect();
+    Mesh2dAsset::new_skinned(vertices, vec![0, 1, 2], weights.to_vec()).unwrap()
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn skinned_pick_matches_raster_at_cancelling_bone_translations() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(target, Color::BLACK));
+    let weight = SkinWeight2d {
+        joints: [0, 1, 0, 0],
+        weights: [0.5, 0.5, 0.0, 0.0],
+    };
+    let mesh = add_asset(
+        world,
+        weighted_triangle(
+            [
+                Vec2::new(1.0, -1.0),
+                Vec2::new(3.0, -1.0),
+                Vec2::new(1.0, 1.0),
+            ],
+            [Vec2::ZERO; 3],
+            [weight; 3],
+        ),
+    )
+    .unwrap();
+    let positive = world
+        .spawn((Bone2d::default(), Transform2d::from_xy(16_777_216.0, 0.0)))
+        .id();
+    let negative = world
+        .spawn((Bone2d::default(), Transform2d::from_xy(-16_777_216.0, 0.0)))
+        .id();
+    let host = world
+        .spawn((
+            Mesh2d::new(mesh),
+            MeshSkin2d::default(),
+            Skeleton2d {
+                joints: vec![positive.into(), negative.into()],
+            },
+            Pickable2d,
+        ))
+        .id();
+    let mut runner = runner(app, target);
+    let output = runner.step(STEP).unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+    for (position, expected) in [
+        (Vec2::new(0.85, 0.0), None),
+        (Vec2::new(1.15, 0.0), Some(host)),
+    ] {
+        assert_eq!(at(&pixels, position) != BLACK, expected.is_some());
+        assert_mesh_pick(&runner, &output, target, position, expected);
+    }
+    drop(output);
+    runner.finish().unwrap();
+}
+
+#[derive(Component)]
+struct DisabledRig;
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn weighted_joint_disabling_matches_picking_and_ignores_missing_palette_holes() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<DisabledRig>();
+    world.spawn(camera(target, Color::BLACK));
+    let mesh = add_asset(
+        world,
+        weighted_triangle(
+            [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::Y],
+            [Vec2::ZERO; 3],
+            [SkinWeight2d {
+                joints: [2, 0, u16::MAX, 1],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            }; 3],
+        ),
+    )
+    .unwrap();
+    let unused = world.spawn(Bone2d::default()).id();
+    let weighted = world.spawn(Bone2d::default()).id();
+    let host = world
+        .spawn((
+            Mesh2d::new(mesh),
+            MeshSkin2d::default(),
+            Skeleton2d {
+                joints: vec![unused.into(), unused.into(), weighted.into()],
+            },
+            Pickable2d,
+        ))
+        .id();
+    let mut runner = runner(app, target);
+    let check = |runner: &mut OffscreenRunner, expected: Option<Entity>| {
+        let output = runner.step(STEP).unwrap();
+        let pixels = runner.readback_primary(&output).unwrap();
+        assert_eq!(at(&pixels, Vec2::ZERO) != BLACK, expected.is_some());
+        assert_mesh_pick(runner, &output, target, Vec2::ZERO, expected);
+    };
+    check(&mut runner, Some(host));
+    edit(&mut runner, |world| {
+        world.entity_mut(weighted).insert(DisabledRig);
+    });
+    check(&mut runner, None);
+    edit(&mut runner, |world| {
+        world.entity_mut(weighted).remove::<DisabledRig>();
+        world.entity_mut(weighted).insert(Disabled);
+        world.despawn(unused);
+    });
+    check(&mut runner, Some(host));
+    edit(&mut runner, |world| {
+        world.despawn(weighted);
+    });
+    check(&mut runner, None);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        camera(target, Color::BLACK),
+        Lighting2d {
+            ambient: Color::rgb(0.02, 0.02, 0.02),
+        },
+    ));
+    let positions = [Vec2::ZERO, Vec2::new(3.0, 0.0), Vec2::new(-2.0, 1.5)];
+    let weights = [
+        SkinWeight2d::rigid(0),
+        SkinWeight2d::rigid(1),
+        SkinWeight2d::rigid(0),
+    ];
+    let normal_uv = [Vec2::Y, Vec2::ONE, Vec2::ZERO];
+    let mirrored_uv = [Vec2::ZERO, Vec2::X, Vec2::Y];
+    let collinear_uv = [Vec2::ZERO, Vec2::new(1.0, 0.3), Vec2::new(0.5, 0.15)];
+    let [standard, mirrored, degenerate] = [normal_uv, mirrored_uv, collinear_uv]
+        .map(|uv| add_asset(world, weighted_triangle(positions, uv, weights)).unwrap());
+    let along_u = texture(world, &[[255, 128, 128, 255]]);
+    let against_v = texture(world, &[[128, 255, 128, 255]]);
+    let stationary = world.spawn(Bone2d::default()).id();
+    let shifted = world
+        .spawn((Bone2d::default(), Transform2d::from_xy(-3.0, 3.0)))
+        .id();
+    let host = world
+        .spawn((
+            Mesh2d::new(standard),
+            MeshSkin2d {
+                normal_map_handle: Some(along_u),
+                ..Default::default()
+            },
+            Skeleton2d {
+                joints: vec![stationary.into(), shifted.into()],
+            },
+        ))
+        .id();
+    let sample = Vec2::new(-0.65, 1.45);
+    let light = world
+        .spawn((
+            PointLight2d {
+                color: Color::WHITE,
+                intensity: 2.9,
+                radius: 4.0,
+            },
+            Transform2d::from_translation(sample + Vec2::Y),
+        ))
+        .id();
+    let mut runner = runner(app, target);
+    for (mesh, normal, light_offset, bright) in [
+        (standard, along_u, Vec2::Y, true),
+        (standard, against_v, -Vec2::X, true),
+        (mirrored, against_v, -Vec2::X, false),
+        (degenerate, along_u, Vec2::X, true),
+    ] {
+        edit(&mut runner, |world| {
+            world.get_mut::<Mesh2d>(host).unwrap().mesh = mesh;
+            world.get_mut::<MeshSkin2d>(host).unwrap().normal_map_handle = Some(normal);
+            world.get_mut::<Transform2d>(light).unwrap().translation = sample + light_offset;
+        });
+        runner.warm_up_again(1);
+        let output = runner.step(STEP).unwrap();
+        let rendered = at(&runner.readback_primary(&output).unwrap(), sample);
+        assert!(
+            if bright {
+                rendered[0] > 185
+            } else {
+                rendered[0] < 80
+            },
+            "expected bright={bright} with light at {light_offset}, got {rendered:?}"
+        );
+        if light_offset == Vec2::Y {
+            capture(&runner, &output, "skeleton2d_translation_shear.png");
+        }
+    }
+    runner.finish().unwrap();
+}
+
 #[test]
 #[ignore = "requires a native Vulkan GPU"]
 fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
@@ -415,12 +632,11 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
 }
 
 fn particle_allocations(runner: &OffscreenRunner) -> Vec<(String, u64, u64)> {
-    let report = runner
-        .renderer()
-        .context()
-        .device()
-        .generate_allocator_report()
-        .unwrap();
+    particle_allocations_on(runner.renderer().context())
+}
+
+fn particle_allocations_on(gpu: &GpuContext) -> Vec<(String, u64, u64)> {
+    let report = gpu.device().generate_allocator_report().unwrap();
     let mut allocations: Vec<_> = report
         .allocations
         .into_iter()
@@ -501,6 +717,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     drop(birth);
     let same_frame = runner.render_current().unwrap();
     assert_eq!(runner.readback_primary(&same_frame).unwrap(), initial);
+    let draw_only_writes = same_frame.report.work.issued_buffer_write_calls;
     drop(same_frame);
 
     let mut fallen = Vec::new();
@@ -531,16 +748,56 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     assert_eq!(runner.readback_primary(&paused).unwrap(), fallen);
     drop(paused);
     edit(&mut runner, |world| {
+        world.get_mut::<GpuParticleEmitter2d>(entity).unwrap().seed += 1;
+    });
+    let reseeded = runner.step(dt).unwrap();
+    assert_eq!(runner.readback_primary(&reseeded).unwrap(), fallen);
+    assert_eq!(particle_allocations(&runner), allocations);
+    drop(reseeded);
+    edit(&mut runner, |world| {
+        world
+            .get_mut::<GpuParticleEmitter2d>(entity)
+            .unwrap()
+            .playing = true;
+        world.entity_mut(entity).insert(Disabled);
+    });
+    let disabled = runner.step_frames(9, dt).unwrap();
+    assert_eq!(runner.readback_primary(&disabled).unwrap(), empty);
+    assert_eq!(particle_allocations(&runner), allocations);
+    drop(disabled);
+    edit(&mut runner, |world| {
+        world.entity_mut(entity).remove::<Disabled>();
+        world
+            .get_mut::<GpuParticleEmitter2d>(entity)
+            .unwrap()
+            .playing = false;
+    });
+    let enabled = runner.step(dt).unwrap();
+    assert_eq!(runner.readback_primary(&enabled).unwrap(), fallen);
+    assert_eq!(particle_allocations(&runner), allocations);
+    drop(enabled);
+    edit(&mut runner, |world| {
         world
             .get_mut::<GpuParticleEmitter2d>(entity)
             .unwrap()
             .playing = true
     });
+    let resumed = runner.step(dt).unwrap();
+    assert_ne!(runner.readback_primary(&resumed).unwrap(), empty);
+    drop(resumed);
     let expired = runner.step_frames(10, dt).unwrap();
     assert_eq!(runner.readback_primary(&expired).unwrap(), empty);
     drop(expired);
+    let drained = runner.step(dt).unwrap();
+    assert_eq!(
+        drained.report.work.issued_buffer_write_calls,
+        draw_only_writes
+    );
+    assert_eq!(runner.readback_primary(&drained).unwrap(), empty);
+    drop(drained);
 
     edit(&mut runner, |world| {
+        world.get_mut::<GpuParticleEmitter2d>(entity).unwrap().seed = emitter.seed;
         world
             .get_mut::<GpuParticleEmitterState2d>(entity)
             .unwrap()
@@ -604,6 +861,10 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
                 inverted: false,
             },
             Transform2d::from_translation(origin),
+            ParallaxLayer2d {
+                offset: origin,
+                factor: Vec2::ZERO,
+            },
             RenderLayers::layer(0),
         ))
         .id();
@@ -660,6 +921,10 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
                 ..single
             },
             Transform2d::from_translation(right_origin),
+            ParallaxLayer2d {
+                offset: right_origin,
+                factor: Vec2::splat(0.5),
+            },
         ))
         .id();
 
@@ -677,7 +942,11 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
         local_color[0].abs_diff(188) <= 2 && local_color[1] == 0 && local_color[2] < 8,
         "atlas and canvas {local_color:?}"
     );
-    assert_ne!(left(&pixels, -0.65, 0.0), BLACK);
+    let atlas_edge = left(&pixels, -0.65, 0.0);
+    assert!(
+        atlas_edge[0].abs_diff(188) <= 2 && atlas_edge[2] == 0,
+        "atlas edge must not sample the blue tile: {atlas_edge:?}"
+    );
     assert_eq!(left(&pixels, -0.42, 0.0), BLACK);
     assert_eq!(left(&pixels, -0.57, 1.43), BLACK);
     assert_eq!(left(&pixels, right_origin.x, 0.0), BLACK);
@@ -700,6 +969,11 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
             .unwrap()
             .translation
             .x = 2.0;
+        world
+            .get_mut::<ParallaxLayer2d>(world_space)
+            .unwrap()
+            .offset
+            .x = 3.0;
     });
     let aged = runner.step_frames(5, Duration::from_millis(100)).unwrap();
     assert_no_allocations(&aged);
@@ -719,7 +993,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     drop(aged);
 
     edit(&mut runner, |world| {
-        world.get_mut::<Transform2d>(group).unwrap().translation.x += 1.5
+        world.get_mut::<ParallaxLayer2d>(group).unwrap().offset.x += 1.5
     });
     let moved = runner.step(Duration::ZERO).unwrap();
     assert_no_allocations(&moved);
@@ -729,9 +1003,222 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
         left(&pixels, 0.75, 0.0)[0] > 125,
         "local-space particles move with the mask"
     );
+    capture(&runner, &moved, "gpu_particles_atlas_parallax.png");
     drop(moved);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
+}
+
+fn single_particle() -> GpuParticleEmitter2d {
+    GpuParticleEmitter2d {
+        max_particles: 1,
+        burst_count: 1,
+        one_shot: true,
+        lifetime_min: 1.0,
+        lifetime_max: 1.0,
+        speed_min: 2.0,
+        speed_max: 2.0,
+        direction: Vec2::X,
+        spread_radians: 0.0,
+        gravity: Vec2::ZERO,
+        start_size: 0.17,
+        end_size: 0.17,
+        start_color: Color::WHITE,
+        end_color: Color::WHITE,
+        alpha_mode: AlphaMode2d::Opaque,
+        ..Default::default()
+    }
+}
+
+const REJECT_PARTICLES: PassId = PassId("audit.reject_particle_submission");
+
+struct RejectParticleSubmission;
+
+impl RenderPass for RejectParticleSubmission {
+    fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        Err(WgpuRenderError::InvalidTarget(
+            "reject after recording particles",
+        ))
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_encoder() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(target, Color::BLACK));
+    let burst = world.spawn(single_particle()).id();
+    world.spawn((
+        GpuParticleEmitter2d {
+            max_particles: 8,
+            burst_count: 0,
+            one_shot: false,
+            emission_rate: 4.0,
+            lifetime_min: 0.55,
+            lifetime_max: 0.55,
+            ..single_particle()
+        },
+        Transform2d::from_xy(0.0, 1.0),
+    ));
+    let mut runner = runner(app, target);
+    let dt = Duration::from_millis(125);
+    runner.runtime_mut().drive(dt).unwrap();
+    edit(&mut runner, |world| {
+        world.get_mut::<Transform2d>(burst).unwrap().translation.x = 2.0;
+    });
+    runner.runtime_mut().drive(dt).unwrap();
+    drop(runner.render_current().unwrap());
+    let resumed = runner.step(dt).unwrap();
+    let pixels = runner.readback_primary(&resumed).unwrap();
+    assert_eq!(
+        at(&pixels, Vec2::new(0.5, 0.0)),
+        [255; 4],
+        "first step's burst has aged twice"
+    );
+    assert_eq!(
+        at(&pixels, Vec2::new(0.25, 1.0)),
+        [255; 4],
+        "fractional births replay in order"
+    );
+    assert_eq!(at(&pixels, Vec2::ZERO), BLACK);
+    drop(resumed);
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .register_overlay(REJECT_PARTICLES, RejectParticleSubmission)
+        .unwrap();
+    assert!(matches!(
+        runner.step(dt),
+        Err(OffscreenRunnerError::Gpu(WgpuRenderError::InvalidTarget(
+            "reject after recording particles"
+        )))
+    ));
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .remove_overlay(REJECT_PARTICLES)
+        .unwrap();
+    let retried = runner.step(dt).unwrap();
+    let pixels = runner.readback_primary(&retried).unwrap();
+    assert_eq!(
+        at(&pixels, Vec2::new(1.0, 0.0)),
+        [255; 4],
+        "rejected step still owed"
+    );
+    assert_eq!(at(&pixels, Vec2::new(0.75, 0.0)), BLACK);
+    assert_eq!(
+        at(&pixels, Vec2::new(0.25, 1.0)),
+        [255; 4],
+        "birth on rejected step replayed"
+    );
+    drop(retried);
+    let again = runner.render_current().unwrap();
+    assert_eq!(runner.readback_primary(&again).unwrap(), pixels);
+    drop(again);
+    runner.runtime_mut().drive(dt).unwrap();
+    runner.runtime_mut().drive(dt).unwrap();
+    let resumed_while_paused = runner.step(Duration::ZERO).unwrap();
+    let pixels = runner.readback_primary(&resumed_while_paused).unwrap();
+    assert_eq!(at(&pixels, Vec2::new(1.5, 0.0)), [255; 4]);
+    assert_eq!(at(&pixels, Vec2::new(0.75, 1.0)), [255; 4]);
+    assert_eq!(
+        at(&pixels, Vec2::new(1.25, 1.0)),
+        BLACK,
+        "oldest birth expired during the skipped steps"
+    );
+    capture(&runner, &resumed_while_paused, "gpu_particles_replayed.png");
+    drop(resumed_while_paused);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn gpu_particle_sub_ulp_quad_and_motion_survive_a_far_away_camera() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    let origin = Transform2d::from_xy(16_777_216.0, -16_777_216.0);
+    world.spawn((camera(target, Color::BLACK), origin));
+    world.spawn((
+        GpuParticleEmitter2d {
+            start_size: 0.4,
+            end_size: 0.4,
+            ..single_particle()
+        },
+        origin,
+    ));
+    let mut runner = runner(app, target);
+    drop(runner.step(Duration::ZERO).unwrap());
+    let dt = Duration::from_millis(125);
+    let birth = runner.step(dt).unwrap();
+    let initial = runner.readback_primary(&birth).unwrap();
+    assert_eq!(at(&initial, Vec2::new(-0.1, 0.0)), [255; 4]);
+    assert_eq!(at(&initial, Vec2::new(0.4, 0.0)), BLACK);
+    drop(birth);
+    let moved = runner.step(dt).unwrap();
+    let pixels = runner.readback_primary(&moved).unwrap();
+    assert_eq!(at(&pixels, Vec2::new(-0.1, 0.0)), BLACK);
+    assert_eq!(at(&pixels, Vec2::new(0.4, 0.0)), [255; 4]);
+    capture(&runner, &moved, "gpu_particle_camera_relative.png");
+    drop(moved);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn gpu_particle_devices_share_a_world_without_owning_each_others_residency() {
+    let (mut app, target) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(target, Color::BLACK));
+    world.spawn(single_particle());
+    let mut primary = runner(app, target);
+    let mut secondary =
+        Renderer::new(OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap());
+    SpriteTilePass::register(secondary.passes_mut()).unwrap();
+    let submit_secondary = |runner: &OffscreenRunner, renderer: &mut Renderer, index| {
+        let runtime = runner.runtime();
+        render_offscreen_frame(
+            renderer,
+            runtime.world(),
+            index,
+            runtime.generation().into(),
+        )
+        .unwrap()
+    };
+    drop(primary.step(Duration::ZERO).unwrap());
+    drop(submit_secondary(&primary, &mut secondary, 1));
+    let dt = Duration::from_millis(125);
+    for (index, x) in [(2, 0.0), (3, 0.25)] {
+        let first = primary.step(dt).unwrap();
+        let first_pixels = primary.readback_primary(&first).unwrap();
+        assert_eq!(at(&first_pixels, Vec2::new(x, 0.0)), [255; 4]);
+        let second = submit_secondary(&primary, &mut secondary, index);
+        let second_pixels = readback_rgba8(
+            secondary.context(),
+            second.images[0].1.native_texture().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second_pixels, first_pixels);
+    }
+    assert_eq!(particle_allocations(&primary).len(), 5);
+    assert_eq!(particle_allocations_on(secondary.context()).len(), 5);
+    let removed = secondary
+        .passes_mut()
+        .remove_view_pass(ViewDimension::TwoD)
+        .unwrap();
+    secondary.check_errors().unwrap();
+    assert!(particle_allocations_on(secondary.context()).is_empty());
+    drop(removed);
+    let still_running = primary.step(dt).unwrap();
+    assert_eq!(
+        at(
+            &primary.readback_primary(&still_running).unwrap(),
+            Vec2::new(0.5, 0.0)
+        ),
+        [255; 4]
+    );
+    drop(still_running);
+    primary.finish().unwrap();
 }
 
 #[test]

@@ -1,12 +1,20 @@
-use std::{cell::RefCell, collections::HashMap, future::Future, rc::Rc, sync::Arc};
+use std::{
+    cell::{Ref, RefCell},
+    collections::{HashMap, hash_map::Entry},
+    future::Future,
+    rc::{Rc, Weak as OwnerRef},
+    sync::{Arc, Weak as ResetRef},
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_core::{Affine2, Color, Vec2};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, NonSendMut, Query, World};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, World, bevy_ecs::world::WorldId,
+};
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewMapping2d,
-    gpu::{ComputeShader, GpuContext, GpuEpoch, RenderPassContext, WgpuRenderError},
+    gpu::{ComputeShader, GpuContext, RenderPassContext, WgpuRenderError},
     image::PreparedImageSnapshot,
     runtime_integration::RenderExtractSet,
 };
@@ -24,6 +32,9 @@ use super::{
 use compute::{EmitterGpu, LABEL, SimulationParams, nonnegative};
 
 mod compute;
+mod playback;
+
+use playback::{Playback, RecordedSteps};
 
 /// Live playback state installed with `SpriteRenderPlugin` on each GPU emitter.
 #[derive(Default, Component)]
@@ -41,7 +52,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         app,
         SPRITE_RENDER_PLUGIN_ID,
     )?;
-    app.world_mut()?.init_non_send::<PreparedParticles>();
+    app.world_mut()?.init_non_send::<ParticleExtraction>();
     app.add_systems(
         CoreStage::Extract,
         prepare_emitters.after(RenderExtractSet::Views),
@@ -49,58 +60,95 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
+type DeviceOwner = Rc<RefCell<DeviceParticles>>;
+type EmitterPlayback = Rc<RefCell<Playback>>;
+type EmitterSlots<T> = HashMap<Entity, EmitterSlot<T>>;
+
 #[derive(Default)]
-pub(super) struct PreparedParticles {
-    requested: RefCell<Option<GpuContext>>,
-    current: Option<DeviceParticles>,
+struct ParticleExtraction {
+    devices: RefCell<Vec<OwnerRef<RefCell<DeviceParticles>>>>,
+    startup: EmitterSlots<Playback>,
+    last_frame: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct ParticleDevice(Option<(WorldId, DeviceOwner)>);
+
+impl ParticleDevice {
+    pub(super) fn attach(&mut self, world: &World, gpu: &GpuContext) {
+        let Some(extraction) = world.get_non_send::<ParticleExtraction>() else {
+            self.0 = None;
+            return;
+        };
+        if self.0.as_ref().is_some_and(|(id, owner)| {
+            *id == world.id() && owner.borrow().gpu.epoch() == gpu.epoch()
+        }) {
+            return;
+        }
+        let owner = Rc::new(RefCell::new(DeviceParticles {
+            gpu: gpu.clone(),
+            shaders: None,
+            residents: HashMap::new(),
+            emitters: Vec::new(),
+            error: None,
+        }));
+        extraction.devices.borrow_mut().push(Rc::downgrade(&owner));
+        self.0 = Some((world.id(), owner));
+    }
+
+    pub(super) fn prepared(&self) -> Option<Ref<'_, DeviceParticles>> {
+        self.0.as_ref().map(|(_, owner)| owner.borrow())
+    }
+}
+
+pub(super) struct DeviceParticles {
+    gpu: GpuContext,
+    shaders: Option<Job<Rc<[ComputeShader; 3]>>>,
+    residents: EmitterSlots<Resident>,
     pub(super) emitters: Vec<ExtractedEmitter>,
     pub(super) error: Option<WgpuRenderError>,
 }
 
-impl PreparedParticles {
-    pub(super) fn request_device(world: &World, gpu: &GpuContext) {
-        if let Some(prepared) = world.get_non_send::<Self>() {
-            let mut requested = prepared.requested.borrow_mut();
-            if requested
-                .as_ref()
-                .is_none_or(|current| current.epoch() != gpu.epoch())
-            {
-                *requested = Some(gpu.clone());
-            }
-        }
-    }
-
-    pub(super) fn for_device(world: &World, epoch: GpuEpoch) -> Option<&Self> {
-        world.get_non_send::<Self>().filter(|prepared| {
-            prepared
-                .current
-                .as_ref()
-                .is_some_and(|current| current.epoch == epoch)
-        })
-    }
-}
-
-struct DeviceParticles {
-    epoch: GpuEpoch,
-    shaders: Job<Rc<[ComputeShader; 3]>>,
-    residents: HashMap<Entity, EmitterSlot>,
-}
-
-struct EmitterSlot {
-    reset: Arc<()>,
+struct EmitterSlot<T> {
+    reset: ResetRef<()>,
     capacity: u32,
-    seed: u32,
     local_space: bool,
-    ready: Job<Rc<EmitterGpu>>,
+    value: T,
 }
 
-impl EmitterSlot {
+impl<T> EmitterSlot<T> {
     fn matches(&self, value: &GpuParticleEmitter2d, state: &GpuParticleEmitterState2d) -> bool {
-        Arc::ptr_eq(&self.reset, &state.0)
+        self.reset.as_ptr() == Arc::as_ptr(&state.0)
             && self.capacity == value.capacity()
-            && self.seed == value.seed
             && self.local_space == value.local_space
     }
+
+    fn get_or_insert<'slots>(
+        slots: &'slots mut EmitterSlots<T>,
+        entity: Entity,
+        settings: &GpuParticleEmitter2d,
+        state: &GpuParticleEmitterState2d,
+        create: impl FnOnce() -> T,
+    ) -> &'slots mut T {
+        let slot = match slots.entry(entity) {
+            Entry::Occupied(entry) if entry.get().matches(settings, state) => entry.into_mut(),
+            entry => entry
+                .insert_entry(Self {
+                    reset: Arc::downgrade(&state.0),
+                    capacity: settings.capacity(),
+                    local_space: settings.local_space,
+                    value: create(),
+                })
+                .into_mut(),
+        };
+        &mut slot.value
+    }
+}
+
+#[derive(Default)]
+struct Resident {
+    playback: EmitterPlayback,
+    ready: Option<Job<Rc<EmitterGpu>>>,
 }
 
 #[derive(Clone)]
@@ -112,6 +160,7 @@ pub(super) struct ExtractedEmitter {
     pub(super) layers: RenderLayers,
     /// None while hidden, clipped by an invalid region, or waiting for a texture.
     pub(super) image: Option<Option<PreparedImageSnapshot>>,
+    playback: EmitterPlayback,
     gpu: Rc<EmitterGpu>,
 }
 
@@ -129,106 +178,153 @@ type Emitters<'w, 's> = Query<
 >;
 
 fn prepare_emitters(
-    mut prepared: NonSendMut<PreparedParticles>,
+    mut extraction: NonSendMut<ParticleExtraction>,
+    time: Res<VirtualTime>,
     emitters: Emitters,
     assets: SubtreeAssets,
 ) {
-    let prepared = &mut *prepared;
-    prepared.emitters.clear();
-    prepared.error = None;
-    let Some(gpu) = prepared
-        .requested
-        .get_mut()
-        .as_ref()
-        .filter(|gpu| !gpu.is_lost())
-    else {
-        prepared.current = None;
-        return;
+    let ParticleExtraction {
+        devices,
+        startup,
+        last_frame,
+    } = &mut *extraction;
+    let step = if last_frame.is_none_or(|previous| previous < time.frame) {
+        *last_frame = Some(time.frame);
+        (!time.delta.is_zero()).then_some(*time)
+    } else {
+        None
     };
-    if prepared
-        .current
-        .as_ref()
-        .is_some_and(|current| current.epoch != gpu.epoch())
-    {
-        prepared.current = None;
+    let devices = devices.get_mut();
+    devices.retain(|owner| owner.strong_count() != 0);
+    startup.retain(|_, slot| slot.reset.strong_count() != 0);
+    if devices.is_empty() {
+        for (entity, settings, state, global, ..) in &emitters {
+            let affine = global.affine();
+            if settings.capacity() == 0 {
+                startup.remove(&entity);
+            } else if let Some(time) = step.filter(|_| settings.playing && affine.is_finite()) {
+                EmitterSlot::get_or_insert(startup, entity, settings, state, Playback::default)
+                    .enqueue(time, *settings, affine);
+            }
+        }
+    } else {
+        for owner in devices.iter().filter_map(OwnerRef::upgrade) {
+            owner
+                .borrow_mut()
+                .prepare(&emitters, &assets, startup, step);
+        }
+        startup.clear();
     }
-    if let Some(current) = &mut prepared.current {
-        current.residents.retain(|&entity, slot| {
-            emitters
-                .get(entity)
-                .is_ok_and(|(_, value, state, ..)| slot.matches(value, state))
-        });
-    }
-    if emitters.is_empty() {
-        return;
-    }
+}
 
-    // ComputeGraph creates resources under its own GPU boundary. This system runs outside the
-    // renderer's submission boundary, and polls browser validation futures on the owner thread.
-    let current = prepared.current.get_or_insert_with(|| DeviceParticles {
-        epoch: gpu.epoch(),
-        shaders: Job::new(compute::compile(gpu.clone())),
-        residents: HashMap::new(),
-    });
-    let shaders = match current.shaders.poll(gpu) {
-        Some(Ok(shaders)) => shaders,
-        Some(Err(WgpuRenderError::GpuBoundaryBusy)) => {
-            prepared.current = None;
+impl DeviceParticles {
+    fn prepare(
+        &mut self,
+        emitters: &Emitters<'_, '_>,
+        assets: &SubtreeAssets<'_>,
+        startup: &EmitterSlots<Playback>,
+        step: Option<VirtualTime>,
+    ) {
+        self.emitters.clear();
+        self.error = None;
+        self.residents
+            .retain(|_, slot| slot.reset.strong_count() != 0);
+        if self.gpu.is_lost() {
+            self.residents.clear();
+            self.shaders = None;
             return;
         }
-        Some(Err(error)) => {
-            prepared.error = Some(error.clone());
-            return;
-        }
-        None => return,
-    };
-    for (entity, value, state, global, layers, visibility) in &emitters {
-        let capacity = value.capacity();
-        let affine = global.affine();
-        if capacity == 0 || !affine.is_finite() {
-            continue;
-        }
-        let slot = current
-            .residents
-            .entry(entity)
-            .or_insert_with(|| EmitterSlot {
-                reset: Arc::clone(&state.0),
-                capacity,
-                seed: value.seed,
-                local_space: value.local_space,
-                ready: Job::new(EmitterGpu::create(
-                    gpu.clone(),
-                    Rc::clone(shaders),
-                    capacity,
-                )),
+        for (&entity, staged) in startup {
+            self.residents.entry(entity).or_insert_with(|| EmitterSlot {
+                reset: staged.reset.clone(),
+                capacity: staged.capacity,
+                local_space: staged.local_space,
+                value: Resident {
+                    playback: Rc::new(RefCell::new(staged.value.clone())),
+                    ready: None,
+                },
             });
-        let ready = match slot.ready.poll(gpu) {
-            Some(Ok(ready)) => Rc::clone(ready),
+        }
+        if emitters.is_empty() {
+            return;
+        }
+        let gpu = &self.gpu;
+        let shaders = self
+            .shaders
+            .get_or_insert_with(|| Job::new(compute::compile(gpu.clone())))
+            .poll(gpu);
+        let shaders = match shaders {
+            Some(Ok(shaders)) => Some(Rc::clone(shaders)),
             Some(Err(WgpuRenderError::GpuBoundaryBusy)) => {
-                current.residents.remove(&entity);
-                continue;
+                self.shaders = None;
+                None
             }
             Some(Err(error)) => {
-                prepared.error = Some(error.clone());
+                self.error = Some(error.clone());
+                None
+            }
+            None => None,
+        };
+        for (entity, settings, state, global, layers, visibility) in emitters {
+            let capacity = settings.capacity();
+            if capacity == 0 {
+                self.residents.remove(&entity);
                 continue;
             }
-            None => continue,
-        };
-        let z = global.z() + value.z_order;
-        let image = (visibility.is_none_or(|visibility| visibility.get())
-            && z.is_finite()
-            && value.uv_rect.is_valid_uv())
-        .then(|| assets.image(value.texture_handle, value.texture))
-        .flatten();
-        prepared.emitters.push(ExtractedEmitter {
-            entity,
-            settings: *value,
-            affine,
-            z,
-            layers: layers.copied().unwrap_or_else(|| value.layers.into()),
-            image,
-            gpu: ready,
-        });
+            let slot = EmitterSlot::get_or_insert(
+                &mut self.residents,
+                entity,
+                settings,
+                state,
+                Resident::default,
+            );
+            let affine = global.affine();
+            if !affine.is_finite() {
+                continue;
+            }
+            if let Some(time) = step.filter(|_| settings.playing) {
+                slot.playback.borrow_mut().enqueue(time, *settings, affine);
+            }
+            let Some(shaders) = &shaders else { continue };
+            let ready = slot
+                .ready
+                .get_or_insert_with(|| {
+                    Job::new(EmitterGpu::create(
+                        gpu.clone(),
+                        Rc::clone(shaders),
+                        capacity,
+                    ))
+                })
+                .poll(gpu);
+            let ready = match ready {
+                Some(Ok(ready)) => Rc::clone(ready),
+                Some(Err(WgpuRenderError::GpuBoundaryBusy)) => {
+                    slot.ready = None;
+                    continue;
+                }
+                Some(Err(error)) => {
+                    self.error = Some(error.clone());
+                    continue;
+                }
+                None => continue,
+            };
+            let z = global.z() + settings.z_order;
+            let image = (visibility.is_none_or(|visibility| visibility.get())
+                && z.is_finite()
+                && settings.uv_rect.is_valid_uv())
+            .then(|| assets.image(settings.texture_handle, settings.texture))
+            .flatten();
+            self.emitters.push(ExtractedEmitter {
+                entity,
+                settings: *settings,
+                affine,
+                z,
+                layers: layers.copied().unwrap_or_else(|| settings.layers.into()),
+                image,
+                playback: Rc::clone(&slot.playback),
+                gpu: ready,
+            });
+        }
     }
 }
 
@@ -261,7 +357,8 @@ impl<T> Job<T> {
 #[derive(Default)]
 pub(super) struct SimulationFrame {
     target: Option<(RenderTarget, RenderPresentationStamp)>,
-    advanced: Vec<(Rc<EmitterGpu>, u64)>,
+    advanced: Vec<(EmitterPlayback, RecordedSteps)>,
+    uniforms: Vec<SimulationParams>,
 }
 
 impl SimulationFrame {
@@ -271,27 +368,49 @@ impl SimulationFrame {
         emitters: &[ExtractedEmitter],
         time: VirtualTime,
     ) -> Result<(), WgpuRenderError> {
-        let dt = time.delta_seconds();
-        if self.target.is_some() || dt == 0.0 {
+        if self.target.is_some() {
             return Ok(());
         }
         let gpu = ctx.gpu_context();
-        for emitter in emitters {
+        for emitter in emitters.iter().filter(|emitter| emitter.settings.playing) {
             let resident = &emitter.gpu;
-            if !emitter.settings.playing
-                || resident
-                    .last_step
-                    .get()
-                    .is_some_and(|last| last >= time.frame)
-            {
-                continue;
+            self.uniforms.clear();
+            let recorded = emitter
+                .playback
+                .borrow()
+                .plan(time.frame, &mut self.uniforms);
+            match self.uniforms.as_slice() {
+                [] => {}
+                [params] => {
+                    ctx.write_buffer(resident.params.buffer(), 0, bytemuck::bytes_of(params));
+                    resident.graph.record_into(gpu, ctx.encoder)?;
+                }
+                replay => {
+                    let uniforms = ctx.upload_buffer(
+                        "nara_particle_replay_uniforms",
+                        wgpu::BufferUsages::COPY_SRC,
+                        bytemuck::cast_slice(replay),
+                    )?;
+                    let stride = size_of::<SimulationParams>() as u64;
+                    for index in 0..replay.len() as u64 {
+                        ctx.encoder.copy_buffer_to_buffer(
+                            &uniforms,
+                            index * stride,
+                            resident.params.buffer(),
+                            0,
+                            stride,
+                        );
+                        resident.graph.record_into(gpu, ctx.encoder)?;
+                    }
+                }
             }
-            let params = SimulationParams::new(emitter.settings, emitter.affine, dt);
-            ctx.write_buffer(resident.params.buffer(), 0, bytemuck::bytes_of(&params));
-            resident.graph.record_into(gpu, ctx.encoder)?;
-            self.advanced.push((Rc::clone(resident), time.frame));
+            if let Some(recorded) = recorded {
+                self.advanced.push((Rc::clone(&emitter.playback), recorded));
+            }
         }
-        self.target = Some(super::pick_key(ctx.frame));
+        if !self.advanced.is_empty() {
+            self.target = Some(super::pick_key(ctx.frame));
+        }
         Ok(())
     }
 
@@ -302,10 +421,12 @@ impl SimulationFrame {
     }
 
     pub(super) fn finish(&mut self, submitted: bool) {
-        for (resident, frame) in self.advanced.drain(..) {
-            if submitted {
-                resident.last_step.set(Some(frame));
+        if submitted {
+            for (playback, recorded) in self.advanced.drain(..) {
+                playback.borrow_mut().commit(recorded);
             }
+        } else {
+            self.advanced.clear();
         }
         self.target = None;
     }
@@ -316,6 +437,7 @@ impl SimulationFrame {
 pub(super) struct ParticleViewUniform {
     clip_axes: [f32; 4],
     clip_origin_sizes: [f32; 4],
+    camera_origin: [f32; 4],
     start_color: [f32; 4],
     end_color: [f32; 4],
     uv_rect: [f32; 4],
@@ -325,24 +447,35 @@ impl ParticleViewUniform {
     pub(super) fn project(
         emitter: &ExtractedEmitter,
         mapping: ViewMapping2d,
-        shift: Vec2,
+        presented_origin: Option<Vec2>,
     ) -> Option<Self> {
         let settings = emitter.settings;
-        let affine = if settings.local_space {
-            emitter.affine
+        let camera = mapping.clip_to_world(Vec2::ZERO);
+        let (affine, origin, camera) = if settings.local_space {
+            let relative = presented_origin
+                .unwrap_or(emitter.affine.translation)
+                .as_dvec2()
+                - camera.as_dvec2();
+            let view_x = mapping.world_vector_to_clip(Vec2::X).as_dvec2();
+            let view_y = mapping.world_vector_to_clip(Vec2::Y).as_dvec2();
+            (
+                emitter.affine,
+                (view_x * relative.x + view_y * relative.y).as_vec2(),
+                Vec2::ZERO,
+            )
         } else {
-            Affine2::IDENTITY
+            (Affine2::IDENTITY, Vec2::ZERO, camera)
         };
         let x = mapping.world_vector_to_clip(affine.matrix2.x_axis);
         let y = mapping.world_vector_to_clip(affine.matrix2.y_axis);
-        let origin = mapping.world_to_clip(affine.translation + shift);
-        if !x.is_finite() || !y.is_finite() || !origin.is_finite() {
+        if !x.is_finite() || !y.is_finite() || !origin.is_finite() || !camera.is_finite() {
             return None;
         }
         let rgba = |color: Color| {
             [color.r, color.g, color.b, color.a].map(|value| nonnegative(value).min(65_504.0))
         };
         let uv = settings.uv_rect;
+        let uv_max = uv.max();
         Some(Self {
             clip_axes: [x.x, x.y, y.x, y.y],
             clip_origin_sizes: [
@@ -351,9 +484,10 @@ impl ParticleViewUniform {
                 nonnegative(settings.start_size),
                 nonnegative(settings.end_size),
             ],
+            camera_origin: [camera.x, camera.y, 0.0, 0.0],
             start_color: rgba(settings.start_color),
             end_color: rgba(settings.end_color),
-            uv_rect: [uv.min.x, uv.min.y, uv.size.x, uv.size.y],
+            uv_rect: [uv.min.x, uv.min.y, uv_max.x, uv_max.y],
         })
     }
 }

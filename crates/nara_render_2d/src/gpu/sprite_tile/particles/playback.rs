@@ -1,0 +1,127 @@
+use std::collections::VecDeque;
+
+use nara_app::VirtualTime;
+use nara_core::Affine2;
+use nara_render_data::GpuParticleEmitter2d;
+
+use super::compute::SimulationParams;
+
+const MAX_STEPS_PER_SUBMISSION: usize = 32;
+
+#[derive(Clone, Default)]
+pub(super) struct Playback {
+    pending: VecDeque<StepRun>,
+    simulated: Simulated,
+}
+
+#[derive(Clone)]
+struct StepRun {
+    first_frame: u64,
+    steps: u64,
+    params: SimulationParams,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Simulated {
+    started: bool,
+    youngest_age: f32,
+    lifetime_bound: f32,
+}
+
+pub(super) struct RecordedSteps {
+    steps: u64,
+    simulated: Simulated,
+}
+
+impl Simulated {
+    fn needs_dispatch(self, params: &SimulationParams) -> bool {
+        !self.started || self.youngest_age < self.lifetime_bound || params.emits_continuously()
+    }
+
+    fn dispatch(&mut self, params: &SimulationParams) {
+        self.youngest_age += params.dt();
+        if params.emits_continuously() || (!self.started && params.bursts()) {
+            let surviving_bound = if self.youngest_age < self.lifetime_bound {
+                self.lifetime_bound
+            } else {
+                0.0
+            };
+            self.lifetime_bound = surviving_bound.max(params.maximum_lifetime());
+            self.youngest_age = 0.0;
+        }
+        self.started = true;
+    }
+}
+
+impl Playback {
+    pub(super) fn enqueue(
+        &mut self,
+        time: VirtualTime,
+        settings: GpuParticleEmitter2d,
+        affine: Affine2,
+    ) {
+        let params = SimulationParams::new(settings, affine, time.delta_seconds());
+        if self.pending.is_empty() && !self.simulated.needs_dispatch(&params) {
+            return;
+        }
+        if let Some(run) = self.pending.back_mut()
+            && run.first_frame.checked_add(run.steps) == Some(time.frame)
+            && bytemuck::bytes_of(&run.params) == bytemuck::bytes_of(&params)
+        {
+            run.steps += 1;
+        } else {
+            self.pending.push_back(StepRun {
+                first_frame: time.frame,
+                steps: 1,
+                params,
+            });
+        }
+    }
+
+    pub(super) fn plan(
+        &self,
+        through_frame: u64,
+        uniforms: &mut Vec<SimulationParams>,
+    ) -> Option<RecordedSteps> {
+        let mut simulated = self.simulated;
+        let mut steps = 0;
+        for run in &self.pending {
+            let Some(frame_distance) = through_frame.checked_sub(run.first_frame) else {
+                break;
+            };
+            let mut remaining = run.steps.min(frame_distance.saturating_add(1));
+            while remaining != 0 && simulated.needs_dispatch(&run.params) {
+                if uniforms.len() == MAX_STEPS_PER_SUBMISSION {
+                    return Some(RecordedSteps { steps, simulated });
+                }
+                uniforms.push(run.params);
+                simulated.dispatch(&run.params);
+                remaining -= 1;
+                steps += 1;
+            }
+            steps += remaining;
+        }
+        (steps != 0).then_some(RecordedSteps { steps, simulated })
+    }
+
+    pub(super) fn commit(&mut self, recorded: RecordedSteps) {
+        self.simulated = recorded.simulated;
+        let mut steps = recorded.steps;
+        while steps != 0 {
+            let Some(run) = self.pending.front_mut() else {
+                break;
+            };
+            if steps < run.steps {
+                run.first_frame += steps;
+                run.steps -= steps;
+                break;
+            }
+            steps -= run.steps;
+            self.pending.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/gpu/sprite_tile/particle_playback.rs"]
+mod tests;
