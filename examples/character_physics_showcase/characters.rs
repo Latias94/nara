@@ -20,6 +20,7 @@ const SHOULDER: Vec3 = Vec3::new(0.42, 2.66, 0.0);
 const SCARF_ANCHOR: Vec3 = Vec3::new(-0.31, 2.97, 0.25);
 const SCARF_LINKS: usize = 6;
 const SCARF_SEGMENT: f32 = 0.355;
+const TORSO_CENTER: Vec3 = Vec3::new(-0.045, 2.56, 0.07);
 pub(crate) const TORSO_RADIUS: f32 = 0.36;
 // A swept joint needs room for the ribbon's width and for the span between joints.
 pub(crate) const SCARF_RADIUS: f32 = 0.285;
@@ -32,7 +33,7 @@ pub(crate) struct PoseLab {
     pub(crate) scarf: [Entity; SCARF_LINKS + 1],
     pub(crate) torso: Entity,
     pub(crate) ribbon: Entity,
-    pub(crate) controls: Option<[Entity; 3]>,
+    pub(crate) controls: Option<[Entity; 4]>,
 }
 
 pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> DemoResult<PoseLab> {
@@ -120,14 +121,13 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
         Finish::Alloy,
         pose(Vec3::Y * 2.00, Vec3::new(0.47, 0.29, 0.47), Quat::IDENTITY),
     );
-    let torso_center = Vec3::new(-0.045, 2.56, 0.07);
     let torso = world
         .spawn((
             SpringCollider3d::Sphere {
                 offset: Vec3::ZERO,
                 radius: TORSO_RADIUS,
             },
-            Transform3d::from_translation(torso_center),
+            Transform3d::from_translation(TORSO_CENTER),
             ChildOf(robot),
         ))
         .id();
@@ -303,7 +303,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
     }
     world.spawn(FabrikIk3d {
         target_entity: Some(beacon.into()),
-        pole: Some(IkPole3d::WorldPosition(ROBOT + Vec3::new(1.0, 4.75, -0.9))),
+        pole: Some(IkPole3d::WorldPosition(arm_pole())),
         ..FabrikIk3d::new(arm, Vec3::ZERO)
     });
     world.spawn(WorldWind3d {
@@ -323,6 +323,7 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
             free[1],
             free[SCARF_LINKS],
             scarf_chain(world, robot, torso, 0.0)[SCARF_LINKS],
+            scarf_chain(world, robot, beacon, 0.0)[SCARF_LINKS],
         ]
     });
     Ok(PoseLab {
@@ -335,9 +336,17 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
     })
 }
 
+pub(crate) fn shoulder_mount() -> Vec3 {
+    ROBOT + SHOULDER
+}
+
+pub(crate) fn arm_pole() -> Vec3 {
+    shoulder_mount() + Vec3::new(5.0, 2.0, -1.15)
+}
+
 fn beacon_position(time: f32) -> Vec3 {
     let (s, c) = (time * 1.42).sin_cos();
-    ROBOT + SHOULDER + Vec3::new(1.52 + 0.15 * c, 0.20 + 0.40 * s, 0.40 + 0.30 * c)
+    shoulder_mount() + Vec3::new(1.52 + 0.15 * c, 0.20 + 0.40 * s, 0.40 + 0.30 * c)
 }
 
 pub(crate) fn orbit_beacon(
@@ -351,6 +360,14 @@ pub(crate) fn orbit_beacon(
 
 fn scarf_step() -> Vec3 {
     Vec3::new(-0.29, -0.94, 0.13).normalize() * SCARF_SEGMENT
+}
+
+pub(crate) fn scarf_bind_tip() -> Vec3 {
+    ROBOT + SCARF_ANCHOR + scarf_step() * SCARF_LINKS as f32
+}
+
+pub(crate) fn scarf_max_reach() -> f32 {
+    TORSO_CENTER.distance(SCARF_ANCHOR) + SCARF_LINKS as f32 * SCARF_SEGMENT + 0.18
 }
 
 fn scarf_chain(
@@ -471,37 +488,40 @@ fn attach_ribbon(
 
 pub(crate) const BONE_COUNT: usize = 15;
 const DUMMY: Vec3 = Vec3::new(-6.00, 0.55, 4.47);
+const DUMMY_DAMPING: Damping3d = Damping3d {
+    linear: 0.85,
+    angular: 2.9,
+};
+const DUMMY_MATERIAL: PhysicsMaterial3d = PhysicsMaterial3d {
+    friction: 0.86,
+    restitution: 0.0,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Dummy {
     pub(crate) root: Entity,
     pub(crate) bones: [Entity; BONE_COUNT],
     pub(crate) supports: [Entity; 3],
+    pub(crate) bind_pose: [PhysicsPose3d; BONE_COUNT],
 }
 
 #[derive(Default, Component)]
 pub(crate) struct DummyMotion {
     seconds: f32,
     hold_ticks: u8,
+    pending_release: Option<[Entity; BONE_COUNT]>,
 }
 
 impl Dummy {
+    pub(crate) fn proxy_bodies(self, world: &World) -> Option<[Entity; BONE_COUNT]> {
+        proxy_bodies(world.resource::<RagdollBodies3d>(), self.bones)
+    }
+
     pub(crate) fn release(self, world: &mut World) {
-        let proxies = world.resource::<RagdollBodies3d>();
-        let bodies = self.bones.map(|bone| proxies.body(bone));
-        for body in bodies.into_iter().flatten() {
-            world.entity_mut(body).insert((
-                Damping3d {
-                    linear: 0.85,
-                    angular: 2.9,
-                },
-                PhysicsMaterial3d {
-                    friction: 0.86,
-                    restitution: 0.0,
-                },
-            ));
-        }
-        world.get_mut::<Ragdoll3d>(self.root).unwrap().mode = RagdollMode::Physical;
+        world
+            .get_mut::<DummyMotion>(self.root)
+            .unwrap()
+            .pending_release = Some(self.bones);
     }
 
     pub(crate) fn reset(self, world: &mut World) {
@@ -510,8 +530,8 @@ impl Dummy {
             dummy_pose(0.0),
             Teleport3d,
             DummyMotion {
-                seconds: 0.0,
                 hold_ticks: 3,
+                ..Default::default()
             },
         ));
     }
@@ -526,15 +546,34 @@ fn dummy_pose(seconds: f32) -> Transform3d {
     )
 }
 
-pub(crate) fn dummy_bind_hip() -> Vec3 {
-    dummy_pose(0.0).transform_point(Vec3::Y * 1.31)
+fn proxy_bodies(
+    proxies: &RagdollBodies3d,
+    mut bones: [Entity; BONE_COUNT],
+) -> Option<[Entity; BONE_COUNT]> {
+    for bone in &mut bones {
+        *bone = proxies.body(*bone)?;
+    }
+    Some(bones)
 }
 
 pub(crate) fn animate_dummy(
+    mut commands: Commands,
     time: Res<FixedTime>,
-    mut rigs: Query<(&Ragdoll3d, &mut DummyMotion, &mut Transform3d)>,
+    proxies: Res<RagdollBodies3d>,
+    mut rigs: Query<(&mut Ragdoll3d, &mut DummyMotion, &mut Transform3d)>,
 ) {
-    for (rig, mut motion, mut transform) in &mut rigs {
+    for (mut rig, mut motion, mut transform) in &mut rigs {
+        if let Some(bones) = motion.pending_release
+            && let Some(bodies) = proxy_bodies(&proxies, bones)
+        {
+            for body in bodies {
+                commands
+                    .entity(body)
+                    .insert((DUMMY_DAMPING, DUMMY_MATERIAL));
+            }
+            rig.mode = RagdollMode::Physical;
+            motion.pending_release = None;
+        }
         if rig.mode == RagdollMode::Kinematic {
             if motion.hold_ticks > 0 {
                 motion.hold_ticks -= 1;
@@ -598,13 +637,14 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
         Finish::Ink,
         Quat::IDENTITY,
     )?;
+    let bind_root = dummy_pose(0.0);
     let root = world
         .spawn((
             Name::new("Articulated impact dummy"),
             Ragdoll3d::default(),
             RigidBody3d::Kinematic,
             DummyMotion::default(),
-            dummy_pose(0.0),
+            bind_root,
         ))
         .id();
     let chest = Vec3::new(0.0, 1.77, 0.0);
@@ -800,5 +840,52 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
         root,
         bones,
         supports,
+        bind_pose: std::array::from_fn(|index| {
+            PhysicsPose3d::new(
+                bind_root.transform_point(spec[index].center),
+                bind_root.orientation(),
+            )
+        }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nara::{
+        ecs::IntoScheduleConfigs, gameplay3d::Ragdoll3dPlugin, physics3d::Physics3dPlugin,
+        scene::spatial::Spatial3dPlugin,
+    };
+
+    use super::*;
+    use crate::STEP;
+
+    #[test]
+    fn early_release_configures_all_proxies_before_switching_to_physical() -> DemoResult {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, Physics3dPlugin, Ragdoll3dPlugin))?;
+        app.insert_resource(FixedTime::new(STEP)?)?;
+        app.add_systems(FixedUpdate, animate_dummy.in_set(FixedUpdateSet::Prepare))?;
+        let world = app.world_mut()?;
+        let dummy = spawn_dummy(world, &Kit::new()?)?;
+        assert!(dummy.proxy_bodies(world).is_none());
+        dummy.release(world);
+
+        app.step_fixed(STEP)?;
+        let bodies = dummy
+            .proxy_bodies(app.world())
+            .ok_or("first tick did not initialize ragdoll proxies")?;
+        assert!(bodies.iter().all(|body| {
+            app.world().get::<RigidBody3d>(*body) == Some(&RigidBody3d::Kinematic)
+        }));
+
+        app.step_fixed(STEP)?;
+        assert_eq!(dummy.proxy_bodies(app.world()), Some(bodies));
+        for body in bodies {
+            let world = app.world();
+            assert_eq!(world.get::<RigidBody3d>(body), Some(&RigidBody3d::Dynamic));
+            assert_eq!(world.get::<Damping3d>(body), Some(&DUMMY_DAMPING));
+            assert_eq!(world.get::<PhysicsMaterial3d>(body), Some(&DUMMY_MATERIAL));
+        }
+        Ok(())
+    }
 }

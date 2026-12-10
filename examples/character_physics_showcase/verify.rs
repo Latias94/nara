@@ -1,8 +1,10 @@
-use std::{fs, path::Path, sync::mpsc, time::Duration};
+use std::{collections::HashSet, fs, path::Path, sync::mpsc, time::Duration};
 
 use nara::{
+    audio::AudioOutput,
     core::Mat4,
-    gameplay3d::RagdollBodies3d,
+    ecs::IntoScheduleConfigs,
+    gameplay3d::Ragdoll3dSet,
     nav::{TiledNavMeshStats, TiledNavRaycastOutcome},
     prelude::*,
     render_core::RenderFrameTarget,
@@ -30,6 +32,7 @@ const DROP: u64 = 45;
 const RELEASE: u64 = 88;
 const UNBLOCK: u64 = 134;
 const STEER: u64 = 156;
+const STEERING: f32 = 0.38;
 const BRAKE: u64 = 212;
 const REST_WINDOW: u64 = 484;
 const RESET: u64 = REST_WINDOW + 44;
@@ -73,7 +76,25 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
     )?;
     let image = builder.primary_image();
     let arena = setup(builder.app_mut(), RenderTarget::Image(image.image()), true)?;
+    builder.app_mut().init_resource::<RagdollHandoff>()?;
+    builder.app_mut().add_systems(
+        FixedUpdate,
+        capture_ragdoll_handoff
+            .in_set(Physics3dSet::Step)
+            .after(Ragdoll3dSet::PrepareBodies)
+            .before(Physics3dSet::SimulateBodies),
+    )?;
     let mut runner = builder.start()?;
+    let mixer = runner
+        .runtime()
+        .world()
+        .get_resource::<AudioMixer>()
+        .ok_or("headless verifier has no audio mixer")?;
+    let output = mixer.output();
+    if output != AudioOutput::Mock {
+        return Err(format!("headless verifier requires the mock mixer, got {output:?}").into());
+    }
+    println!("Audio output {output:?}");
     let mut captures = Vec::new();
     let mut allocated = (0, 0);
     let mut steps = 0;
@@ -107,7 +128,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
                         }
                         RELEASE => arena.dummy.release(world),
                         UNBLOCK => arena.audio.toggle_listener(world),
-                        STEER => set_drive(world, arena.buggy, 0.69, 0.38, 0.0),
+                        STEER => set_drive(world, arena.buggy, 0.69, STEERING, 0.0),
                         BRAKE => set_drive(world, arena.buggy, 0.0, 0.0, 0.83),
                         RESET => arena.dummy.reset(world),
                         _ => {}
@@ -128,22 +149,24 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
             allocated.0 += output.report.work.created_buffer_calls;
             allocated.1 += output.report.work.created_texture_calls;
         }
-        pose.sample(world, arena.pose);
+        pose.sample(world, arena.pose, frame)?;
+        if frame == 1 {
+            nav = Some(NavProof::new(world)?);
+        }
         if frame == DROP - 1 {
-            nav = Some(NavProof::new(world, arena.court)?);
             vehicle = Some(VehicleProof::new(world, arena.buggy));
         }
         if frame == RELEASE - 1 {
             ragdoll = Some(RagdollProof::new(world, arena.dummy)?);
         }
         if let Some(proof) = &mut nav {
-            proof.sample(world, arena.court, frame);
+            proof.sample(world, arena.court, frame)?;
         }
         if let Some(proof) = &mut vehicle {
             proof.sample(world, arena.buggy, frame);
         }
         if let Some(proof) = &mut ragdoll {
-            proof.sample(world, arena.dummy, frame);
+            proof.sample(world, arena.dummy, frame)?;
         }
         if frame >= DROP - 1 {
             audio.sample(world, arena.audio, frame)?;
@@ -157,7 +180,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
     pose.verify(&mut checks);
     ragdoll
         .ok_or("missing ragdoll samples")?
-        .verify(world, arena.dummy, &mut checks);
+        .verify(world, arena.dummy, &mut checks)?;
     vehicle
         .ok_or("missing vehicle samples")?
         .verify(&mut checks);
@@ -230,6 +253,8 @@ struct PoseProof {
     target_travel: f32,
     ik_error: f32,
     length_error: f32,
+    shoulder_error: f32,
+    elbow_pole_bend: Option<f32>,
     spring_clearance: Option<f32>,
     cloth_clearance: Option<f32>,
     palette: Vec<Mat4>,
@@ -237,26 +262,56 @@ struct PoseProof {
     free_clearance: Option<f32>,
     contact_deflection: f32,
     wind_deflection: f32,
+    free_deflection: f32,
+    free_wind_deflection: f32,
+    scarf_reach: f32,
 }
 
 impl PoseProof {
-    fn sample(&mut self, world: &World, rig: characters::PoseLab) {
-        let joints = rig.arm.map(|e| position(world, e));
-        let target = position(world, rig.beacon);
-        self.target_travel = self
-            .target_travel
-            .max(target.distance(*self.first_target.get_or_insert(target)));
-        self.ik_error = self.ik_error.max(joints[3].distance(target));
-        for (edge, length) in joints.windows(2).zip(characters::ARM_LENGTHS) {
-            self.length_error = self
-                .length_error
-                .max((edge[0].distance(edge[1]) - length).abs());
+    fn sample(&mut self, world: &World, rig: characters::PoseLab, frame: u64) -> DemoResult {
+        let joints = rig.arm.map(|joint| position(world, joint));
+        if !joints.iter().all(|joint| joint.is_finite()) {
+            return Err(format!("frame {frame}: non-finite FABRIK joint position").into());
         }
+        let target = position(world, rig.beacon);
+        let tip_error = joints[3].distance(target);
+        if !tip_error.is_finite() {
+            return Err(format!("frame {frame}: non-finite FABRIK tip error").into());
+        }
+        self.ik_error = self.ik_error.max(tip_error);
+        for (edge, length) in joints.windows(2).zip(characters::ARM_LENGTHS) {
+            let length_error = (edge[0].distance(edge[1]) - length).abs();
+            if !length_error.is_finite() {
+                return Err(format!("frame {frame}: non-finite FABRIK link error").into());
+            }
+            self.length_error = self.length_error.max(length_error);
+        }
+        let [shoulder, elbow, _, tip] = joints;
+        let bend_axis = (tip - shoulder).normalize_or_zero();
+        let pole = characters::arm_pole() - shoulder;
+        let pole_direction = (pole - bend_axis * pole.dot(bend_axis)).normalize_or_zero();
+        let elbow_pole_bend = (elbow - shoulder).dot(pole_direction);
+        let shoulder_error = shoulder.distance(characters::shoulder_mount());
+        let target_travel = target.distance(*self.first_target.get_or_insert(target));
+        if !shoulder_error.is_finite() || !elbow_pole_bend.is_finite() || !target_travel.is_finite()
+        {
+            return Err(format!("frame {frame}: non-finite FABRIK anchor or bend metric").into());
+        }
+        self.target_travel = self.target_travel.max(target_travel);
+        self.shoulder_error = self.shoulder_error.max(shoulder_error);
+        self.elbow_pole_bend = Some(
+            self.elbow_pole_bend
+                .map_or(elbow_pole_bend, |old| old.min(elbow_pole_bend)),
+        );
         let torso = position(world, rig.torso);
         let inflated_radius = characters::SCARF_RADIUS + characters::TORSO_RADIUS;
-        let signed = |e| position(world, e).distance(torso) - inflated_radius;
         for &joint in &rig.scarf[1..] {
-            let distance = signed(joint);
+            let reach = position(world, joint).distance(torso);
+            if !reach.is_finite() {
+                return Err(format!("frame {frame}: non-finite spring joint reach").into());
+            }
+            self.scarf_reach = self.scarf_reach.max(reach);
+            let distance = reach - inflated_radius;
             self.spring_clearance = Some(
                 self.spring_clearance
                     .map_or(distance, |old| old.min(distance)),
@@ -277,7 +332,13 @@ impl PoseProof {
                     sum + self.palette[usize::from(joint)].transform_point3(*point) * weight
                 },
             );
-            self.deformed.push(deformed - torso);
+            let offset = deformed - torso;
+            let reach = offset.length();
+            if !reach.is_finite() {
+                return Err(format!("frame {frame}: non-finite skinned scarf reach").into());
+            }
+            self.scarf_reach = self.scarf_reach.max(reach);
+            self.deformed.push(offset);
         }
         for triangle in mesh.draw_triangles() {
             let [a, b, c] = triangle.map(|i| self.deformed[i as usize]);
@@ -292,29 +353,56 @@ impl PoseProof {
                     .map_or(clearance_bound, |old| old.min(clearance_bound)),
             );
         }
-        let [free_first, free_tip, still_tip] = rig.controls.unwrap();
-        let free = signed(free_first);
-        self.free_clearance = Some(self.free_clearance.map_or(free, |old| old.min(free)));
+        let [free_first, free_tip, still_tip, free_still_tip] =
+            rig.controls.ok_or("missing scarf controls")?;
+        let free = position(world, free_first).distance(torso) - inflated_radius;
+        let free_tip = position(world, free_tip);
         let tip = position(world, rig.scarf[rig.scarf.len() - 1]);
-        self.contact_deflection = self
-            .contact_deflection
-            .max(tip.distance(position(world, free_tip)));
-        self.wind_deflection = self
-            .wind_deflection
-            .max(tip.distance(position(world, still_tip)));
+        let contact_deflection = tip.distance(free_tip);
+        let wind_deflection = tip.distance(position(world, still_tip));
+        let free_deflection = free_tip.distance(characters::scarf_bind_tip());
+        let free_wind_deflection = free_tip.distance(position(world, free_still_tip));
+        if ![
+            free,
+            contact_deflection,
+            wind_deflection,
+            free_deflection,
+            free_wind_deflection,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+        {
+            return Err(format!("frame {frame}: non-finite scarf control metric").into());
+        }
+        self.free_clearance = Some(self.free_clearance.map_or(free, |old| old.min(free)));
+        self.contact_deflection = self.contact_deflection.max(contact_deflection);
+        self.wind_deflection = self.wind_deflection.max(wind_deflection);
+        self.free_deflection = self.free_deflection.max(free_deflection);
+        self.free_wind_deflection = self.free_wind_deflection.max(free_wind_deflection);
+        Ok(())
     }
 
     fn verify(&self, checks: &mut Checks) {
         let clearance = self.spring_clearance.unwrap_or(f32::NAN);
         let cloth = self.cloth_clearance.unwrap_or(f32::NAN);
         let free = self.free_clearance.unwrap_or(f32::NAN);
+        let elbow = self.elbow_pole_bend.unwrap_or(f32::NAN);
+        let reach_limit = characters::scarf_max_reach();
         println!(
-            "FABRIK | target excursion {:.6} m | max tip error {:.8} m | max link error {:.8} m",
-            self.target_travel, self.ik_error, self.length_error
+            "FABRIK | target excursion {:.6} m | max tip/link/mount error {:.8}/{:.8}/{:.8} m | min elbow bend toward pole {elbow:+.6} m",
+            self.target_travel, self.ik_error, self.length_error, self.shoulder_error
         );
         println!(
-            "Spring | max wind deflection {:.6} m | max collider deflection {:.6} m | min padded joint clearance {clearance:+.8} m | skinned surface clearance ≥ {cloth:+.6} m | no-collider joint clearance {free:+.6} m",
-            self.wind_deflection, self.contact_deflection
+            "Spring | max wind/collider deflection {:.6}/{:.6} m | free tip from bind/no wind {:.6}/{:.6} m | max reach {:.6}/{reach_limit:.6} m | min padded joint clearance {clearance:+.8} m | skinned surface clearance ≥ {cloth:+.6} m | no-collider joint clearance {free:+.6} m",
+            self.wind_deflection,
+            self.contact_deflection,
+            self.free_deflection,
+            self.free_wind_deflection,
+            self.scarf_reach
+        );
+        checks.require(
+            self.shoulder_error < 0.000_1 && elbow > 0.05,
+            "FABRIK shoulder stays mounted and elbow bends toward its pole",
         );
         checks.require(
             self.target_travel > 0.66 && self.ik_error < 0.001 && self.length_error < 0.000_1,
@@ -325,21 +413,52 @@ impl PoseProof {
                 && cloth >= 0.0
                 && free < -0.015
                 && self.contact_deflection > 0.06
-                && self.wind_deflection > 0.16,
+                && self.wind_deflection > 0.16
+                && self.free_deflection > 0.16
+                && self.free_wind_deflection > 0.16
+                && self.scarf_reach <= reach_limit,
             "spring wind, collider deflection, and clearance",
         );
     }
 }
 
+#[derive(Default, Resource)]
+struct RagdollHandoff(Option<[Velocity3d; characters::BONE_COUNT]>);
+
+fn capture_ragdoll_handoff(world: &mut World) {
+    if world.resource::<FixedTime>().tick() == RELEASE {
+        let dummy = world.resource::<crate::Arena>().dummy;
+        let velocities = dummy
+            .proxy_bodies(world)
+            .and_then(|bodies| ragdoll_velocities(world, bodies));
+        world.resource_mut::<RagdollHandoff>().0 = velocities;
+    }
+}
+
+fn ragdoll_velocities(
+    world: &World,
+    bodies: [Entity; characters::BONE_COUNT],
+) -> Option<[Velocity3d; characters::BONE_COUNT]> {
+    let mut velocities = [Velocity3d::default(); characters::BONE_COUNT];
+    for (velocity, body) in velocities.iter_mut().zip(bodies) {
+        *velocity = *world.get::<Velocity3d>(body)?;
+    }
+    Some(velocities)
+}
+
 struct RagdollProof {
     bodies: [Entity; characters::BONE_COUNT],
     start: [Vec3; characters::BONE_COUNT],
-    before: Velocity3d,
-    after: Velocity3d,
+    before: [Velocity3d; characters::BONE_COUNT],
+    min_linear_in: f32,
+    min_angular_in: f32,
+    handoff_linear_error: f32,
+    handoff_angular_error: f32,
     hip_drop: f32,
     head_drop: f32,
     wrist_drop: f32,
     contacts: u16,
+    distinct_bodies: usize,
     joints: usize,
     was_dynamic: bool,
     was_kinematic: bool,
@@ -350,29 +469,30 @@ struct RagdollProof {
     rest_spin: f32,
     reset_speed: f32,
     reset_spin: f32,
-    reset_hip_error: f32,
     reset_pose_error: f32,
+    reset_rotation_error: f32,
     reset_consumed: bool,
 }
 
 impl RagdollProof {
     fn new(world: &World, rig: characters::Dummy) -> DemoResult<Self> {
-        let proxies = world.resource::<RagdollBodies3d>();
-        let mut bodies = rig.bones;
-        for body in &mut bodies {
-            *body = proxies.body(*body).ok_or("missing ragdoll proxy")?;
-        }
+        let bodies = rig
+            .proxy_bodies(world)
+            .ok_or("missing pre-release ragdoll proxy")?;
         Ok(Self {
             bodies,
             start: rig.bones.map(|bone| position(world, bone)),
-            before: *world
-                .get::<Velocity3d>(bodies[0])
-                .ok_or("missing proxy velocity")?,
-            after: Velocity3d::default(),
+            before: ragdoll_velocities(world, bodies)
+                .ok_or("missing pre-release proxy velocity")?,
+            min_linear_in: f32::INFINITY,
+            min_angular_in: f32::INFINITY,
+            handoff_linear_error: 0.0,
+            handoff_angular_error: 0.0,
             hip_drop: 0.0,
             head_drop: 0.0,
             wrist_drop: 0.0,
             contacts: 0,
+            distinct_bodies: 0,
             joints: 0,
             was_dynamic: false,
             was_kinematic: bodies
@@ -385,23 +505,55 @@ impl RagdollProof {
             rest_spin: 0.0,
             reset_speed: 0.0,
             reset_spin: 0.0,
-            reset_hip_error: f32::INFINITY,
-            reset_pose_error: 0.0,
+            reset_pose_error: f32::INFINITY,
+            reset_rotation_error: f32::INFINITY,
             reset_consumed: false,
         })
     }
 
-    fn sample(&mut self, world: &World, rig: characters::Dummy, frame: u64) {
+    fn sample(&mut self, world: &World, rig: characters::Dummy, frame: u64) -> DemoResult {
         let physics = world.resource::<PhysicsWorld3d>();
         let joints = rig.bones.map(|bone| position(world, bone));
-        let velocity = |bone| *world.get::<Velocity3d>(bone).unwrap();
         if frame == RELEASE {
-            self.after = velocity(self.bodies[0]);
+            if rig
+                .proxy_bodies(world)
+                .ok_or("missing released ragdoll proxy")?
+                != self.bodies
+            {
+                return Err("ragdoll release replaced a proxy".into());
+            }
+            let after = world
+                .resource::<RagdollHandoff>()
+                .0
+                .ok_or("missing prepared ragdoll handoff velocities")?;
+            for (index, (before, after)) in self.before.into_iter().zip(after).enumerate() {
+                let linear_speed = before.linear.length();
+                let angular_speed = before.angular.length();
+                let linear_error = before.linear.distance(after.linear);
+                let angular_error = before.angular.distance(after.angular);
+                if ![linear_speed, angular_speed, linear_error, angular_error]
+                    .into_iter()
+                    .all(f32::is_finite)
+                {
+                    return Err(format!("non-finite ragdoll handoff on bone {index}").into());
+                }
+                self.min_linear_in = self.min_linear_in.min(linear_speed);
+                self.min_angular_in = self.min_angular_in.min(angular_speed);
+                self.handoff_linear_error = self.handoff_linear_error.max(linear_error);
+                self.handoff_angular_error = self.handoff_angular_error.max(angular_error);
+            }
+            self.distinct_bodies = self
+                .bodies
+                .into_iter()
+                .filter(|&body| physics.body_pose(body).is_some())
+                .collect::<HashSet<_>>()
+                .len();
             self.joints = self
                 .bodies
-                .iter()
-                .filter(|&&bone| physics.contains_joint(bone))
-                .count();
+                .into_iter()
+                .filter(|&body| physics.contains_joint(body))
+                .collect::<HashSet<_>>()
+                .len();
             self.was_dynamic = self
                 .bodies
                 .iter()
@@ -426,57 +578,89 @@ impl RagdollProof {
             }
         }
         if (REST_WINDOW..RESET).contains(&frame) {
-            let pose = std::array::from_fn(|i| {
-                (
-                    joints[i],
-                    physics.body_pose(self.bodies[i]).unwrap().rotation,
-                )
-            });
+            let mut pose = [(Vec3::ZERO, Quat::IDENTITY); characters::BONE_COUNT];
+            for ((sample, point), body) in pose.iter_mut().zip(joints).zip(self.bodies) {
+                let proxy = physics
+                    .body_pose(body)
+                    .ok_or("missing resting ragdoll proxy pose")?;
+                *sample = (point, proxy.rotation);
+            }
+            let velocities =
+                ragdoll_velocities(world, self.bodies).ok_or("missing resting proxy velocity")?;
             let start = self.rest_start.get_or_insert(pose);
-            for ((&bone, (point, rotation)), &(first, initial_rotation)) in
-                self.bodies.iter().zip(pose).zip(start.iter())
+            for (((point, rotation), &(first, initial_rotation)), velocity) in
+                pose.into_iter().zip(start.iter()).zip(velocities)
             {
-                let v = velocity(bone);
                 self.rest_drift = self.rest_drift.max(point.distance(first));
                 self.rest_rotation = self
                     .rest_rotation
                     .max(rotation.angle_between(initial_rotation));
-                self.rest_speed = self.rest_speed.max(v.linear.length());
-                self.rest_spin = self.rest_spin.max(v.angular.length());
+                self.rest_speed = self.rest_speed.max(velocity.linear.length());
+                self.rest_spin = self.rest_spin.max(velocity.angular.length());
             }
         }
         if frame == RESET {
             self.reset_consumed = world.get::<Teleport3d>(rig.root).is_none();
-            self.reset_hip_error = joints[0].distance(characters::dummy_bind_hip());
-            for (&bone, point) in self.bodies.iter().zip(joints) {
-                let proxy = physics.body_pose(bone).unwrap();
-                let v = velocity(bone);
-                self.reset_pose_error =
-                    self.reset_pose_error.max(proxy.translation.distance(point));
-                self.reset_speed = self.reset_speed.max(v.linear.length());
-                self.reset_spin = self.reset_spin.max(v.angular.length());
+            self.reset_pose_error = 0.0;
+            self.reset_rotation_error = 0.0;
+            for ((bone, body), bind) in rig.bones.into_iter().zip(self.bodies).zip(rig.bind_pose) {
+                let proxy = physics
+                    .body_pose(body)
+                    .ok_or("missing previous ragdoll proxy pose on reset")?;
+                let (_, rotation, point) = world
+                    .get::<GlobalTransform3d>(bone)
+                    .and_then(GlobalTransform3d::to_scale_rotation_translation)
+                    .ok_or("invalid visual ragdoll transform on reset")?;
+                let velocity = world
+                    .get::<Velocity3d>(body)
+                    .ok_or("missing previous proxy velocity on reset")?;
+                let position_error = proxy.translation.distance(bind.translation);
+                let visual_error = point.distance(bind.translation);
+                let rotation_error = proxy.rotation.angle_between(bind.rotation);
+                let visual_rotation_error = rotation.angle_between(bind.rotation);
+                let speed = velocity.linear.length();
+                let spin = velocity.angular.length();
+                if ![
+                    position_error,
+                    visual_error,
+                    rotation_error,
+                    visual_rotation_error,
+                    speed,
+                    spin,
+                ]
+                .into_iter()
+                .all(f32::is_finite)
+                {
+                    return Err(format!("non-finite ragdoll reset on bone {bone:?}").into());
+                }
+                self.reset_pose_error = self.reset_pose_error.max(position_error).max(visual_error);
+                self.reset_rotation_error = self
+                    .reset_rotation_error
+                    .max(rotation_error)
+                    .max(visual_rotation_error);
+                self.reset_speed = self.reset_speed.max(speed);
+                self.reset_spin = self.reset_spin.max(spin);
             }
         }
+        Ok(())
     }
 
-    fn verify(&self, world: &World, rig: characters::Dummy, checks: &mut Checks) {
-        let flat = |v: Vec3| Vec2::new(v.x, v.z);
-        let before = flat(self.before.linear);
-        let after = flat(self.after.linear);
-        let handoff_error = before.distance(after);
-        let proxies = world.resource::<RagdollBodies3d>();
-        let reused = rig.bones.into_iter().zip(self.bodies).all(|(joint, body)| {
-            proxies.body(joint) == Some(body)
-                && world.get::<RigidBody3d>(body) == Some(&RigidBody3d::Kinematic)
-        });
+    fn verify(&self, world: &World, rig: characters::Dummy, checks: &mut Checks) -> DemoResult {
+        let reset_bodies = rig
+            .proxy_bodies(world)
+            .ok_or("missing reset ragdoll proxy")?;
+        let reused = reset_bodies == self.bodies
+            && reset_bodies
+                .into_iter()
+                .all(|body| world.get::<RigidBody3d>(body) == Some(&RigidBody3d::Kinematic));
         println!(
-            "Ragdoll | {} bodies, {} joints | hip XZ velocity {:?} → {:?} m/s (error {handoff_error:.6}) | yaw velocity {:+.6} → {:+.6} rad/s",
-            self.bodies.len(),
+            "Ragdoll | {} distinct bodies, {} distinct joints | minimum inherited speed {:.6} m/s, spin {:.6} rad/s | max handoff error {:.8} m/s, {:.8} rad/s",
+            self.distinct_bodies,
             self.joints,
-            before.to_array(),
-            after.to_array(),
-            self.before.angular.y,
-            self.after.angular.y
+            self.min_linear_in,
+            self.min_angular_in,
+            self.handoff_linear_error,
+            self.handoff_angular_error
         );
         println!(
             "Ragdoll | hip/head/wrist drop {:.6}/{:.6}/{:.6} m | {} bodies made plinth contact | {}-frame rest drift {:.6} m / {:.5}°, speed {:.6} m/s, spin {:.6} rad/s",
@@ -491,19 +675,22 @@ impl RagdollProof {
             self.rest_spin
         );
         println!(
-            "Ragdoll reset | hip/proxy pose errors {:.7}/{:.7} m | max speed {:.7} m/s | max spin {:.7} rad/s",
-            self.reset_hip_error, self.reset_pose_error, self.reset_speed, self.reset_spin
+            "Ragdoll reset | all-bone max bind error {:.7} m / {:.7} rad | max speed {:.7} m/s | max spin {:.7} rad/s",
+            self.reset_pose_error, self.reset_rotation_error, self.reset_speed, self.reset_spin
         );
         checks.require(
-            self.was_kinematic && self.was_dynamic && self.joints + 1 == self.bodies.len(),
+            self.was_kinematic
+                && self.was_dynamic
+                && self.distinct_bodies == 15
+                && self.joints == 14,
             "all ragdoll bodies and joints switch to physical",
         );
         checks.require(
-            before.length() > 0.24
-                && handoff_error < 0.10
-                && self.before.angular.y.abs() > 0.04
-                && (self.before.angular.y - self.after.angular.y).abs() < 0.10,
-            "ragdoll inherits moving pose velocity",
+            self.min_linear_in > 0.24
+                && self.min_angular_in > 0.04
+                && self.handoff_linear_error < 0.000_1
+                && self.handoff_angular_error < 0.000_1,
+            "all ragdoll bones inherit linear and angular pose velocity",
         );
         checks.require(
             self.hip_drop > 0.70
@@ -523,41 +710,52 @@ impl RagdollProof {
         checks.require(
             reused
                 && self.reset_consumed
-                && self.reset_hip_error < 0.001
                 && self.reset_pose_error < 0.001
+                && self.reset_rotation_error < 0.001
                 && self.reset_speed < 0.001
                 && self.reset_spin < 0.001,
-            "ragdoll teleport clears motion and reuses proxies",
+            "ragdoll teleport restores every bind pose, clears motion and reuses proxies",
         );
+        Ok(())
     }
 }
 
 struct VehicleProof {
     start: Transform3d,
+    steer_heading: Vec3,
     forward: f32,
     yaw: f32,
     pitch: f32,
     compression: f32,
     min_compression: f32,
     ackermann_gap: f32,
+    steering_angles: [f32; 2],
+    wrong_steering: bool,
     ground_mask: u8,
     four_on_road: u32,
     on_a_ramp: u32,
+    three_on_ramp: u32,
+    four_on_ramp: u32,
 }
 
 impl VehicleProof {
     fn new(world: &World, buggy: vehicle::Buggy) -> Self {
         Self {
             start: *world.get::<Transform3d>(buggy.chassis).unwrap(),
+            steer_heading: Vec3::ZERO,
             forward: 0.0,
             yaw: 0.0,
             pitch: 0.0,
             compression: 0.0,
             min_compression: f32::INFINITY,
             ackermann_gap: 0.0,
+            steering_angles: [0.0; 2],
+            wrong_steering: false,
             ground_mask: 0,
             four_on_road: 0,
             on_a_ramp: 0,
+            three_on_ramp: 0,
+            four_on_ramp: 0,
         }
     }
 
@@ -571,26 +769,40 @@ impl VehicleProof {
         self.forward = self
             .forward
             .max((pose.translation - self.start.translation).dot(initial));
-        self.yaw = self.yaw.max(
-            Vec2::new(initial.x, initial.z)
-                .angle_to(Vec2::new(heading.x, heading.z))
-                .abs(),
-        );
+        if frame == STEER - 1 {
+            self.steer_heading = heading;
+        }
         self.pitch = self.pitch.max(heading.y.abs().asin());
         let wheels = buggy
             .wheels
             .map(|e| *world.get::<VehicleWheelState3d>(e).unwrap());
         let [left, right, _, _] = wheels;
-        if left.contact.is_some()
-            && right.contact.is_some()
-            && left.steering_angle > right.steering_angle
-        {
-            self.ackermann_gap = self
-                .ackermann_gap
-                .max(left.steering_angle - right.steering_angle);
+        if (STEER..BRAKE).contains(&frame) {
+            let start = self.steer_heading;
+            self.yaw = start
+                .cross(heading)
+                .y
+                .atan2(start.x * heading.x + start.z * heading.z);
+            if left.contact.is_some() && right.contact.is_some() {
+                let sign = STEERING.signum();
+                let [inner, outer] = if STEERING > 0.0 {
+                    [left.steering_angle, right.steering_angle]
+                } else {
+                    [right.steering_angle, left.steering_angle]
+                };
+                let signed_gap = (inner - outer) * sign;
+                self.wrong_steering |= !(inner.is_finite()
+                    && outer.is_finite()
+                    && signed_gap > 0.0
+                    && outer * sign > 0.0);
+                if signed_gap > self.ackermann_gap {
+                    self.ackermann_gap = signed_gap;
+                    self.steering_angles = [inner, outer];
+                }
+            }
         }
         let mut on_road = 0;
-        let mut on_a_ramp = false;
+        let mut on_ramp = 0;
         for (i, wheel) in wheels.iter().enumerate() {
             if let Some(contact) = wheel
                 .contact
@@ -601,28 +813,36 @@ impl VehicleProof {
                 let compressed = vehicle::REST_LENGTH - wheel.suspension_length;
                 self.compression = self.compression.max(compressed);
                 self.min_compression = self.min_compression.min(compressed);
-                on_a_ramp |= contact.normal.x.abs() > 0.09;
+                on_ramp += u32::from(contact.normal.x.abs() > 0.09);
             }
         }
         self.four_on_road += u32::from(on_road == 4);
-        self.on_a_ramp += u32::from(on_a_ramp);
+        self.on_a_ramp += u32::from(on_ramp > 0);
+        self.three_on_ramp += u32::from(on_ramp >= 3);
+        self.four_on_ramp += u32::from(on_ramp == 4);
     }
 
     fn verify(&self, checks: &mut Checks) {
         println!(
-            "Vehicle | forward {:.6} m | yaw {:.5}° | pitch {:.5}° | compression [{:.6}, {:.6}] m | inner/outer steering gap {:.5}° | {} wheels loaded, {} frames with 4 on course, {} frames on ramp",
+            "Vehicle | forward {:.6} m | signed yaw {:+.5}° | pitch {:.5}° | compression [{:.6}, {:.6}] m | signed inner/outer steer {:+.5}/{:+.5}° | {} wheels loaded, {} frames with 4 on course | ramp frames ≥1/≥3/4 wheels {}/{}/{}",
             self.forward,
             self.yaw.to_degrees(),
             self.pitch.to_degrees(),
             self.min_compression,
             self.compression,
-            self.ackermann_gap.to_degrees(),
+            self.steering_angles[0].to_degrees(),
+            self.steering_angles[1].to_degrees(),
             self.ground_mask.count_ones(),
             self.four_on_road,
-            self.on_a_ramp
+            self.on_a_ramp,
+            self.three_on_ramp,
+            self.four_on_ramp
         );
         checks.require(
-            self.forward > 7.0 && self.yaw > 0.14 && self.ackermann_gap > 0.009,
+            self.forward > 7.0
+                && self.yaw * STEERING.signum() > 0.14
+                && !self.wrong_steering
+                && self.ackermann_gap > 0.009,
             "buggy drives and turns with signed Ackermann steering",
         );
         checks.require(
@@ -631,7 +851,8 @@ impl VehicleProof {
                 && self.compression - self.min_compression > 0.025
                 && self.ground_mask == 0b1111
                 && self.four_on_road > 50
-                && self.on_a_ramp > 24,
+                && self.on_a_ramp > 24
+                && self.three_on_ramp > 0,
             "four damped wheels bear load over the ramp",
         );
     }
@@ -640,7 +861,9 @@ impl VehicleProof {
 struct NavProof {
     direct: NavPath3d,
     revisions: Vec<(NavTileCoord, u64)>,
-    start_movement: f32,
+    pre_drop_position: Vec3,
+    pre_drop_path: Vec<Vec3>,
+    pre_drop_lane_error: f32,
     last: Vec3,
     length: f32,
     max_detour: f32,
@@ -648,11 +871,18 @@ struct NavProof {
     min_clearance: f32,
     landed: Option<u64>,
     arrived: Option<u64>,
-    replanned: bool,
+    replanned: Option<NavDetour>,
+}
+
+struct NavDetour {
+    frame: u64,
+    waypoints: usize,
+    waypoint_deviation: f32,
+    bypass_clearance: f32,
 }
 
 impl NavProof {
-    fn new(world: &World, court: navigation::Court) -> DemoResult<Self> {
+    fn new(world: &World) -> DemoResult<Self> {
         let grid = world.resource::<TiledNavMesh3d>();
         let direct = grid
             .find_path(navigation::START, navigation::GOAL, 0.04)
@@ -662,47 +892,111 @@ impl NavProof {
         {
             return Err("courtyard must begin with a clear multi-tile straight route".into());
         }
-        let at = position(world, court.agent);
         Ok(Self {
             direct,
             revisions: grid
                 .tiles()
                 .map(|(coord, tile)| (coord, tile.generation()))
                 .collect(),
-            start_movement: at.distance(navigation::START),
-            last: at,
-            length: at.distance(navigation::START),
+            pre_drop_position: navigation::START,
+            pre_drop_path: Vec::new(),
+            pre_drop_lane_error: 0.0,
+            last: navigation::START,
+            length: 0.0,
             max_detour: 0.0,
             barrier_drop: 0.0,
             min_clearance: f32::INFINITY,
             landed: None,
             arrived: None,
-            replanned: false,
+            replanned: None,
         })
     }
 
-    fn sample(&mut self, world: &World, court: navigation::Court, frame: u64) {
+    fn sample(&mut self, world: &World, court: navigation::Court, frame: u64) -> DemoResult {
         let point = position(world, court.agent);
         let barrier = position(world, court.barrier);
+        let agent = world.get::<NavAgent3d>(court.agent).unwrap();
+        let path = agent.remaining();
+        if !point.is_finite() || !barrier.is_finite() || !path.iter().all(|point| point.is_finite())
+        {
+            return Err(
+                format!("frame {frame}: non-finite navigation position or waypoint").into(),
+            );
+        }
+        let reaches_goal = path
+            .last()
+            .is_some_and(|goal| goal.distance(navigation::GOAL) < 0.04);
+        if frame < DROP {
+            let lane_error = std::iter::once(&point)
+                .chain(path)
+                .fold(0.0_f32, |max, point| {
+                    max.max((point.z - navigation::START.z).abs())
+                });
+            self.pre_drop_lane_error = self.pre_drop_lane_error.max(lane_error);
+            if lane_error > 0.04
+                || !reaches_goal
+                || agent.is_partial()
+                || agent.tile_corridor() != self.direct.tile_corridor()
+            {
+                return Err(format!(
+                    "frame {frame}: rover is not following its pre-drop straight corridor"
+                )
+                .into());
+            }
+            if frame == DROP - 1 {
+                self.pre_drop_position = point;
+                self.pre_drop_path = path.to_vec();
+            }
+        }
         self.length += self.last.distance(point);
         self.last = point;
         self.barrier_drop = self.barrier_drop.max(navigation::BARRIER_UP.y - barrier.y);
         self.max_detour = self.max_detour.max((point.z - navigation::START.z).abs());
-        let agent = world.get::<NavAgent3d>(court.agent).unwrap();
         if world.get::<NavObstacle3d>(court.barrier).unwrap().enabled {
-            self.landed.get_or_insert(frame);
+            let landed = *self.landed.get_or_insert(frame);
             let border = (point - barrier).abs() - navigation::BARRIER_HALF;
             let border = Vec2::new(border.x, border.z);
             let distance = border.max(Vec2::ZERO).length() + border.max_element().min(0.0);
             self.min_clearance = self.min_clearance.min(distance);
             let grid = world.resource::<TiledNavMesh3d>();
-            self.replanned |= agent.remaining().len() > 1
+            if self.replanned.is_none()
+                && frame > landed
+                && path.len() > self.pre_drop_path.len()
                 && !agent.is_partial()
-                && !grid.is_path_current(&self.direct);
+                && reaches_goal
+                && !agent.tile_corridor().is_empty()
+                && agent.tile_corridor().iter().all(|revision| {
+                    grid.tile_generation(revision.coord) == Some(revision.generation)
+                })
+            {
+                let waypoint_deviation = path.iter().fold(0.0_f32, |max, waypoint| {
+                    max.max((waypoint.z - self.pre_drop_position.z).abs())
+                });
+                let bypass_clearance = std::iter::once(point)
+                    .chain(path.iter().copied())
+                    .zip(path.iter().copied())
+                    .find(|(from, to)| from.x < barrier.x && barrier.x <= to.x)
+                    .map(|(from, to)| {
+                        let crossing = from.lerp(to, (barrier.x - from.x) / (to.x - from.x));
+                        (crossing.z - barrier.z).abs() - navigation::BARRIER_HALF.z
+                    });
+                if let Some(bypass_clearance) = bypass_clearance
+                    && waypoint_deviation > 1.1
+                    && bypass_clearance > 0.28
+                {
+                    self.replanned = Some(NavDetour {
+                        frame,
+                        waypoints: path.len(),
+                        waypoint_deviation,
+                        bypass_clearance,
+                    });
+                }
+            }
         }
         if agent.is_finished() && !agent.is_partial() && point.distance(navigation::GOAL) < 0.04 {
             self.arrived.get_or_insert(frame);
         }
+        Ok(())
     }
 
     fn verify(&self, world: &World, court: navigation::Court, checks: &mut Checks) {
@@ -718,15 +1012,23 @@ impl NavProof {
             TiledNavRaycastOutcome::Hit(_)
         );
         let error = position(world, court.agent).distance(navigation::GOAL);
+        let initial_walk = self.pre_drop_position.x - navigation::START.x;
         println!(
-            "Nav | {} tiles, {changed} revised, {} swaps, {} failed | barrier fell {:.6} m (landed {:?}) | initial walk {:.6} m",
+            "Nav | {} tiles, {changed} revised, {} swaps, {} failed | barrier fell {:.6} m (landed {:?}) | pre-drop walk {initial_walk:.6} m, lane error {:.6} m, {} remaining waypoints",
             grid.tile_count(),
             stats.completed_swaps,
             stats.failed_bakes,
             self.barrier_drop,
             self.landed,
-            self.start_movement
+            self.pre_drop_lane_error,
+            self.pre_drop_path.len()
         );
+        if let Some(detour) = &self.replanned {
+            println!(
+                "Nav replan | frame {}, {} waypoints | max waypoint deviation {:.6} m | planned clearance at barrier center {:.6} m",
+                detour.frame, detour.waypoints, detour.waypoint_deviation, detour.bypass_clearance
+            );
+        }
         println!(
             "Nav | walk {:.6} m vs direct {:.6} m | lateral detour {:.6} m | wall clearance {:.6} m | goal error {error:.7} m (arrived {:?})",
             self.length,
@@ -738,7 +1040,9 @@ impl NavProof {
         checks.require(
             self.landed.is_some()
                 && self.barrier_drop > 2.3
-                && self.start_movement > 1.0
+                && initial_walk > 1.0
+                && self.pre_drop_position.x < navigation::BARRIER_UP.x - navigation::BARRIER_HALF.x
+                && !self.pre_drop_path.is_empty()
                 && self.direct.tile_corridor().len() >= 4,
             "moving agent encounters a Rapier-landed barrier",
         );
@@ -753,7 +1057,7 @@ impl NavProof {
             "dirty tiles rebuild and invalidate direct route",
         );
         checks.require(
-            self.replanned
+            self.replanned.is_some()
                 && self.arrived.is_some()
                 && self.length > navigation::START.distance(navigation::GOAL) + 0.26
                 && self.max_detour > 1.1
@@ -779,8 +1083,11 @@ struct AudioProof {
     blocked: AudioSample,
     release: AudioSample,
     recovered: AudioSample,
-    previous: f32,
+    previous: Option<AudioSample>,
     non_monotonic: bool,
+    non_monotonic_mix: bool,
+    changing_attack_frames: u32,
+    changing_release_frames: u32,
     wrong_ray: bool,
 }
 
@@ -821,12 +1128,26 @@ impl AudioProof {
         };
         let blocked = (DROP..UNBLOCK).contains(&frame);
         self.wrong_ray |= blocked != reading.wall_hit.is_some();
-        self.non_monotonic |= if blocked {
-            factor < self.previous
-        } else {
-            factor > self.previous
-        };
-        self.previous = factor;
+        if ![reading.factor, reading.gain, reading.cutoff]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(format!("frame {frame}: non-finite audio occlusion sample").into());
+        }
+        if let Some(previous) = self.previous.replace(reading) {
+            let direction = if blocked { 1.0 } else { -1.0 };
+            self.non_monotonic |= (factor - previous.factor) * direction < 0.0;
+            let gain_step = (previous.gain - reading.gain) * direction;
+            let cutoff_step = (previous.cutoff - reading.cutoff) * direction;
+            self.non_monotonic_mix |= gain_step < -0.000_001 || cutoff_step < -0.01;
+            if gain_step > 0.000_001 && cutoff_step > 0.01 {
+                if blocked {
+                    self.changing_attack_frames += 1;
+                } else {
+                    self.changing_release_frames += 1;
+                }
+            }
+        }
         match frame {
             f if f == DROP - 1 => self.clear = reading,
             DROP => self.attack = reading,
@@ -847,7 +1168,7 @@ impl AudioProof {
             self.recovered,
         ];
         println!(
-            "Audio | occlusion {:.6} → {:.6} → {:.6} → {:.6} → {:.6} | wall hit at {:.6} m | gain {:.6} → {:.6} → {:.6} | cutoff {:.2} → {:.2} → {:.2} Hz",
+            "Audio | occlusion {:.6} → {:.6} → {:.6} → {:.6} → {:.6} | wall hit at {:.6} m | gain {:.6} → {:.6} → {:.6} | cutoff {:.2} → {:.2} → {:.2} Hz | gain and cutoff changed together on {}/{} attack/release frames",
             c.factor,
             a.factor,
             b.factor,
@@ -859,7 +1180,9 @@ impl AudioProof {
             e.gain,
             c.cutoff,
             b.cutoff,
-            e.cutoff
+            e.cutoff,
+            self.changing_attack_frames,
+            self.changing_release_frames
         );
         checks.require(
             !self.wrong_ray
@@ -872,7 +1195,10 @@ impl AudioProof {
             "Rapier wall ray and smooth occlusion attack and release",
         );
         checks.require(
-            c.gain > 0.99
+            !self.non_monotonic_mix
+                && self.changing_attack_frames > 1
+                && self.changing_release_frames > 1
+                && c.gain > 0.99
                 && (0.099..0.102).contains(&b.gain)
                 && e.gain > 0.99
                 && c.cutoff > 19_999.0

@@ -308,7 +308,7 @@ required-features = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui
 [[example]]
 name = "character_physics_showcase"
 path = "examples/character_physics_showcase/main.rs"
-required-features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "audio", "presentation-ui", "gpu-timestamps", "debug-hud"]
+required-features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "audio"]
 
 [[example]]
 name = "external_ui_smoke"
