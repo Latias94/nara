@@ -4,9 +4,9 @@ extern readonly mode: String
 extern readonly stats: String
 extern readonly toggles: String
 
-extern readonly core_status: String
-extern readonly light_count: String
-extern readonly rtt_status: String
+extern readonly exhibit: String
+extern readonly materials: String
+extern readonly feed: String
 
 style (.overlay) {
     position: "absolute"
@@ -40,6 +40,19 @@ style (.hud-title) { font-size: 15px; font-weight: 700; color: #7be6ff }
 style (.hud-line) { font-size: 12px; color: #d7eaf6 }
 style (.hud-sub) { font-size: 11px; color: #95b7cc }
 
+style (.gallery-title) {
+    position: "absolute"
+    width: 350px
+    inset-start: 276px
+    inset-top: 40px
+    flex-direction: "column"
+    gap: 3px
+    pointer-filter: "ignore-tree"
+}
+
+style (.gallery-wordmark) { font-size: 25px; font-weight: 700; color: #e6f3fc }
+style (.gallery-caption) { font-size: 12px; color: #b5ccd9 }
+
 style (.hint-bar) {
     padding: 8px
     padding-left: 12px
@@ -58,18 +71,18 @@ style (.terminal) {
     inset-start: 0px
     inset-top: 0px
     padding: 18px
-    gap: 8px
+    gap: 7px
     flex-direction: "column"
     justify-content: "center"
     bg: #08121cf2
-    border-width: 2
-    border-color: #49d6ff
-    radius: 10
+    border-width: 1
+    border-color: #49839a
+    radius: 5
 }
 
-style (.term-header) { font-size: 22px; font-weight: 700; color: #62e8ff }
-style (.term-row) { font-size: 16px; color: #e5f5ff }
-style (.term-accent) { font-size: 16px; font-weight: 700; color: #ffbf5e }
+style (.term-header) { font-size: 25px; font-weight: 700; color: #def2fb }
+style (.term-row) { font-size: 14px; color: #98b7cb }
+style (.term-accent) { font-size: 15px; font-weight: 700; color: #ffc77d }
 
 template FoundryHud {
     box {
@@ -85,19 +98,26 @@ template FoundryHud {
             class: "hint-bar"
             text {
                 class: "hud-sub"
-                value: "WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L 128-Lights   F3 GPU Pass HUD"
+                value: "WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L Orbit Lights   F3 GPU Pass HUD"
             }
         }
+    }
+}
+
+template GalleryTitle {
+    box {
+        class: "gallery-title"
+        text("NEON FOUNDRY") { class: "gallery-wordmark" }
+        text(toggles) { class: "gallery-caption" }
     }
 }
 
 template ReactorTelemetry {
     box {
         class: "terminal"
-        text("REACTOR BAY 01") { class: "term-header" }
-        text(core_status) { class: "term-accent" }
-        text(light_count) { class: "term-row" }
-        text(rtt_status) { class: "term-row" }
-        text("PIPELINE DEPTH-TESTED 3D UI") { class: "term-row" }
+        text("LIGHT & MATTER") { class: "term-header" }
+        text(exhibit) { class: "term-accent" }
+        text(materials) { class: "term-row" }
+        text(feed) { class: "term-row" }
     }
 }

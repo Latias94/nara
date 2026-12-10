@@ -45,6 +45,10 @@ impl FoundryPrewarm {
         let mut entries = vec![
             stock,
             PsoManifestEntry {
+                uses_scene_color: true,
+                ..stock
+            },
+            PsoManifestEntry {
                 alpha: PsoAlphaMode::Blend,
                 double_sided: true,
                 passes: mesh,

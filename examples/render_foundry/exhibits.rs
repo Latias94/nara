@@ -63,7 +63,7 @@ pub fn spawn_material_exhibits(
         ));
     }
 
-    let lens_position = Vec3::new(1.23, 1.58, 2.18);
+    let lens_position = Vec3::new(-3.24, 1.28, -2.75);
     world.spawn((
         Name::new("OpaquePlasmaPrism"),
         Mesh3d(prism_mesh()?),
@@ -72,7 +72,9 @@ pub fn spawn_material_exhibits(
             .roughness(0.15),
         prism,
         NotShadowCaster,
-        Transform3d::from_translation(lens_position).with_rotation(Quat::from_rotation_y(-0.46)),
+        Transform3d::from_translation(lens_position)
+            .with_rotation(Quat::from_rotation_y(-0.46))
+            .with_scale(Vec3::splat(0.84)),
     ));
     world.spawn((
         Name::new("PrismSocket"),
@@ -255,10 +257,39 @@ fn prism_mesh() -> Result<Arc<MeshAsset>, MeshAssetError> {
         (-0.43, -0.36),
         (-0.64, -0.18),
     ];
-    let rings = [(-1.16, 0.42), (-0.75, 1.0), (0.76, 1.0), (1.24, 0.16)];
+    cut_prism(
+        &profile,
+        [(-1.16, 0.42), (-0.75, 1.0), (0.76, 1.0), (1.24, 0.16)],
+        0.10,
+    )
+}
+
+pub fn crystal_mesh() -> Result<Arc<MeshAsset>, MeshAssetError> {
+    let profile = [
+        (-0.66, 0.20),
+        (-0.42, 0.46),
+        (0.32, 0.49),
+        (0.67, 0.26),
+        (0.61, -0.23),
+        (0.35, -0.48),
+        (-0.38, -0.42),
+        (-0.66, -0.20),
+    ];
+    cut_prism(
+        &profile,
+        [(-1.05, 0.28), (-0.60, 1.0), (0.64, 0.94), (1.12, 0.34)],
+        0.19,
+    )
+}
+
+fn cut_prism(
+    profile: &[(f32, f32)],
+    rings: [(f32, f32); 4],
+    lean: f32,
+) -> Result<Arc<MeshAsset>, MeshAssetError> {
     let position = |(y, scale): (f32, f32), side: usize| {
         let (x, z) = profile[side % profile.len()];
-        Vec3::new(scale * x + y * 0.10, y, scale * z)
+        Vec3::new(scale * x + y * lean, y, scale * z)
     };
     let mut mesh = MeshParts::default();
     for ring in rings.windows(2) {

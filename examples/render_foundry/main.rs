@@ -1,10 +1,10 @@
-//! Neon Foundry v2 exercises Nara's three WESL material tiers, per-view LOD, and startup PSOs
-//! alongside the L2 shared depth/normal effect, L3 render features and live RTT feed, and L4
-//! `--custom-pipeline` RenderViewPass replacement.
+//! Neon Foundry exhibits native Tier-2 PBR, volumetric lighting, and instanced architecture
+//! alongside the WESL material tiers, live RTT feed, and `--custom-pipeline` Toon renderer.
 
 mod custom_pipeline;
 mod exhibits;
 mod extensions;
+mod gallery;
 mod materials;
 mod prewarm;
 mod runner;
@@ -47,8 +47,10 @@ fn parse_args() -> Result<Mode, Box<dyn Error>> {
             "--verify" => verify = true,
             "--bench" => bench = true,
             "--custom-pipeline" => custom_pipeline = true,
-            "--out-dir" => {
-                let value = args.next().ok_or("--out-dir requires a directory path")?;
+            "--output-dir" | "--out-dir" => {
+                let value = args
+                    .next()
+                    .ok_or("--output-dir requires a directory path")?;
                 out_dir = Some(PathBuf::from(value));
             }
             "--frames" => {
@@ -68,7 +70,7 @@ fn parse_args() -> Result<Mode, Box<dyn Error>> {
                     "Neon Foundry v2\n\
                      Usage:\n\
                        render_foundry [--custom-pipeline]\n\
-                       render_foundry --verify [--out-dir <dir>]\n\
+                       render_foundry --verify [--output-dir <dir>]\n\
                        render_foundry --bench [--frames <N>] [--resolution WxH] [--custom-pipeline]"
                 );
                 std::process::exit(0);
@@ -93,7 +95,7 @@ fn parse_args() -> Result<Mode, Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     match parse_args()? {
-        Mode::Verify { out_dir } => runner::run_verify(out_dir),
+        Mode::Verify { out_dir } => runner::run_verify(out_dir.as_deref()),
         Mode::Bench {
             extent,
             frames,
