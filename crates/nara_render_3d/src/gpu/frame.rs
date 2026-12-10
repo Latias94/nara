@@ -13,6 +13,7 @@ use nara_scene::spatial::Frustum;
 use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
+    fog::froxel_lut_entry,
     ibl::IblBindings,
     instances::{DrawData, InstanceTable},
     lighting::{LightData, ViewLights},
@@ -210,7 +211,6 @@ impl GeometryBindings {
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
-    pub(super) residency: Weak<()>,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) geometry: wgpu::BindGroup,
@@ -218,12 +218,23 @@ pub(super) struct FrameData {
 
 struct ViewBindings {
     main: Binding,
+    surface: Binding,
     shadow_camera: Option<wgpu::BindGroup>,
     atmosphere: Option<Binding>,
     cluster_words: Binding,
     first_cascade: Option<usize>,
     lighting: LightBindings,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct SurfaceView {
+    world_to_view_normal: [[f32; 4]; 3],
+    fog_range: [f32; 4],
+    viewport: [f32; 4],
+}
+
+pub(super) const SURFACE_VIEW_BINDING: u32 = 22;
 
 #[derive(Clone)]
 struct LightBindings {
@@ -280,12 +291,13 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, wind, csm_consumer, cloud_projection): (
+        (draws, geometry, wind, csm_consumer, cloud_projection, froxel_range): (
             &wgpu::Buffer,
             &mut GeometryBindings,
             crate::WorldWind3dView<'_>,
             impl Fn(&nara_render_core::ExtractedView) -> bool,
             impl Fn(&nara_render_core::ExtractedView, bool) -> Option<crate::CloudShadowProjection>,
+            impl Fn(&nara_render_core::ExtractedView) -> [f32; 4],
         ),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
@@ -350,6 +362,19 @@ impl FrameData {
             };
             let mut data = scene.view_data(view, camera);
             data.set_scene_color_viewport(view.viewport, extent);
+            let surface = SurfaceView {
+                world_to_view_normal: camera
+                    .world_to_view_normal()
+                    .to_cols_array_2d()
+                    .map(|axis| Vec3::from_array(axis).extend(0.0).to_array()),
+                fog_range: froxel_range(view),
+                viewport: [
+                    view.viewport.physical_x as f32,
+                    view.viewport.physical_y as f32,
+                    view.viewport.physical_width as f32,
+                    view.viewport.physical_height as f32,
+                ],
+            };
             let clip = camera.relative_clip(origin);
             let temporal = camera.prepare_temporal(context, view, extent, settings);
             let jitter = crate::ViewJitter3d::sample(
@@ -469,6 +494,7 @@ impl FrameData {
                 view.id,
                 ViewBindings {
                     main,
+                    surface: append(bytes, bytemuck::bytes_of(&surface), uniform_alignment)?,
                     shadow_camera: None,
                     atmosphere,
                     cluster_words,
@@ -496,7 +522,7 @@ impl FrameData {
             context,
             &pipelines.geometry_layout,
             draws,
-            (&buffer, residency.clone()),
+            (&buffer, residency),
             [joints, instances, surfaces, morph],
             &wind,
         );
@@ -524,7 +550,6 @@ impl FrameData {
         }
         Ok(Self {
             buffer,
-            residency,
             views,
             shadow_views,
             geometry,
@@ -548,7 +573,7 @@ impl FrameData {
         device: &wgpu::Device,
         pipeline: &Pipelines,
         id: RenderViewId,
-        [shadow_map, local_atlas]: [&wgpu::TextureView; 2],
+        [shadow_map, local_atlas, froxel_lut]: [&wgpu::TextureView; 3],
         (ibl, ambient_visibility, lightmaps, probes, cloud_shadow): (
             &IblBindings,
             &wgpu::TextureView,
@@ -592,13 +617,15 @@ impl FrameData {
                 binding: 16,
                 resource: probes.resource(),
             },
+            froxel_lut_entry(21, froxel_lut),
+            view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
         ];
         let full = cloud_shadow.map(|view| wgpu::BindGroupEntry {
             binding: 17,
             resource: wgpu::BindingResource::TextureView(view),
         });
         let mut entries =
-            std::array::from_fn::<_, 15, _>(|index| stock[index.min(stock.len() - 1)].clone());
+            std::array::from_fn::<_, 17, _>(|index| stock[index.min(stock.len() - 1)].clone());
         if let Some(full) = full {
             entries[stock.len()] = full;
         }
@@ -681,6 +708,25 @@ impl FrameData {
             label: Some("nara_3d_view_uniform"),
             layout,
             entries: &[self.view_bindings(id)?.main.entry(0, &self.buffer)],
+        }))
+    }
+
+    pub(super) fn unlit_view(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        id: RenderViewId,
+        froxel_lut: &wgpu::TextureView,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let view = self.view_bindings(id)?;
+        Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nara_3d_unlit_view"),
+            layout,
+            entries: &[
+                view.main.entry(0, &self.buffer),
+                froxel_lut_entry(21, froxel_lut),
+                view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
+            ],
         }))
     }
 

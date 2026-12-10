@@ -268,6 +268,12 @@ fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
         Water3d,
         VolumetricClouds3d,
         VolumetricGodrays3d,
+        VolumetricFog3d,
+        FogVolume3d,
+        TaaSettings,
+        MotionBlurSettings,
+        DepthOfFieldSettings,
+        SsrSettings,
         WorldInteractor3d,
         WaterFloater3d,
         Terrain3dSource,
@@ -294,6 +300,42 @@ fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
         .unwrap()[&entity(1)];
     assert!(world.get::<CameraBrain3d>(live).is_some());
     assert!(world.get::<WaterFloater3d>(live).is_some());
+    assert!(world.get::<VolumetricFog3d>(live).is_some());
+    assert!(world.get::<FogVolume3d>(live).is_some());
+    assert!(world.get::<TaaSettings>(live).is_some());
+    assert!(world.get::<MotionBlurSettings>(live).is_some());
+    assert!(world.get::<DepthOfFieldSettings>(live).is_some());
+    assert!(world.get::<SsrSettings>(live).is_some());
+}
+
+#[test]
+fn temporal_camera_and_froxel_components_round_trip_through_scene_codecs() {
+    round_trip(TaaSettings {
+        blend_factor: 0.72,
+        ..Default::default()
+    });
+    round_trip(MotionBlurSettings {
+        sample_count: 16,
+        ..Default::default()
+    });
+    round_trip(DepthOfFieldSettings {
+        focus_distance: 12.0,
+        ..Default::default()
+    });
+    round_trip(SsrSettings {
+        max_steps: 32,
+        ..Default::default()
+    });
+    round_trip(VolumetricFog3d {
+        grid_dimensions: FogGridDimensions([39, 30, 24]),
+        ..Default::default()
+    });
+    round_trip(FogVolume3d {
+        shape: FogVolumeShape3d::Ellipsoid,
+        blend_mode: FogVolumeBlend3d::Override,
+        anisotropy_override: Some(0.45),
+        ..Default::default()
+    });
 }
 
 macro_rules! schema_test {

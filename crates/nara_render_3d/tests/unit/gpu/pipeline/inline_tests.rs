@@ -84,6 +84,43 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     }
 }
 
+#[test]
+fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
+    let hooks =
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }";
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let custom = Material3d::from_wgsl_with_options(
+            hooks,
+            crate::Material3dOptions {
+                tier,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stock = (tier == MaterialLayoutTier::FullPbr).then_some(PBR);
+        let sources = [fallback_source(tier), custom.shader().source()]
+            .into_iter()
+            .chain(stock);
+        for base in sources {
+            let (prefix, source) = ReplayShader::reflectance(tier, base);
+            let module = parse_wgsl(&source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
+            validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
+            for entry in ["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"] {
+                assert!(
+                    module
+                        .entry_points
+                        .iter()
+                        .any(|function| function.name == format!("{prefix}{entry}"))
+                );
+            }
+        }
+    }
+}
+
 fn assert_pbr_entry_budget(
     module: &naga::Module,
     entry: &naga::EntryPoint,

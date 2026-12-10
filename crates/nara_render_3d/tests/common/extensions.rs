@@ -293,6 +293,7 @@ const SHARED_PROBE: &str = r"
     @fragment fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let pixel = vec2i(position.xy);
         let n = textureLoad(normals, pixel, 0);
+        if n.w != 0.0 && n.w != 1.0 { return vec4f(1.0, 0.0, 1.0, 1.0); }
         if pixel.y % 2 == 0 { return vec4f(textureLoad(depth, pixel, 0), n.w, 0.0, 1.0); }
         return vec4f((n.xyz * 0.5 + 0.5) * n.w, 1.0);
     }

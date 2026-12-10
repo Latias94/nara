@@ -146,7 +146,7 @@ struct DeviceKernel {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     secondary: Option<wgpu::RenderPipeline>,
-    bindings: BindingCache<[wgpu::TextureView; 4], wgpu::BindGroup>,
+    bindings: BindingCache<[wgpu::TextureView; 5], wgpu::BindGroup>,
 }
 
 const UNIFORM_SIZE: Option<wgpu::BufferSize> =
@@ -186,6 +186,7 @@ impl DeviceKernel {
                 },
                 texture_layout_entry(4),
                 texture_layout_entry(5),
+                texture_layout_entry(6),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -238,7 +239,7 @@ impl CameraDraw<'_> {
         context: &mut RenderPassContext<'_>,
         secondary: bool,
         (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
-        textures: [&wgpu::TextureView; 4],
+        textures: [&wgpu::TextureView; 5],
     ) {
         let device = &mut self.device;
         let group = device
@@ -263,6 +264,7 @@ impl CameraDraw<'_> {
                         binding(3, wgpu::BindingResource::TextureView(textures[1])),
                         binding(4, wgpu::BindingResource::TextureView(textures[2])),
                         binding(5, wgpu::BindingResource::TextureView(textures[3])),
+                        binding(6, wgpu::BindingResource::TextureView(textures[4])),
                     ],
                 )
             });

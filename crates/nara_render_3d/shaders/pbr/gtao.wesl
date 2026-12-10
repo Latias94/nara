@@ -1,6 +1,5 @@
 import package::core::math::{PI, unit};
 import package::post::fullscreen::fullscreen_position;
-import package::post::normal_msaa::closest_reflectance;
 
 const SLICE_COUNT: u32 = 4u;
 const STEP_COUNT: u32 = 6u;
@@ -117,13 +116,6 @@ fn reconstruct_normal(pixel: vec2i) -> vec3f {
 fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     let normal = reconstruct_normal(vec2i(fragment.xy));
     return vec4f(normal, select(1.0, 0.0, all(normal == vec3f(0.0))));
-}
-
-@fragment
-fn fs_view_normal_msaa(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(fragment.xy);
-    let normal = reconstruct_normal(pixel);
-    return vec4f(normal, select(closest_reflectance(pixel), 0.0, all(normal == vec3f(0.0))));
 }
 
 fn horizon_sample(

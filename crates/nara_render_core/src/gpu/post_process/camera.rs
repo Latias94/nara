@@ -3,6 +3,7 @@
 mod kernel;
 
 use nara_ecs::{Component, World};
+use nara_render_data::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 
 use crate::{
     Extent2d, RenderFramePacket, RenderViewId, ViewDimension,
@@ -11,101 +12,6 @@ use crate::{
 
 use super::{PostProcessPass, PostProcessViewScope, SceneComposite};
 use kernel::{CameraUniform, Kernel, NativeKernel};
-
-/// Enables temporal antialiasing on a 3D camera with resolved depth and motion vectors.
-#[derive(Clone, Copy, Debug, Component, PartialEq)]
-pub struct TaaSettings {
-    /// History weight before luminance and motion rejection, in `0..=0.99`.
-    pub blend_factor: f32,
-    /// Standard deviations retained by the YCoCg neighborhood clip, in `0..=4`.
-    pub variance_gamma: f32,
-    /// RCAS strength in `0..=1`. Zero disables sharpening.
-    pub sharpen_strength: f32,
-}
-
-impl Default for TaaSettings {
-    fn default() -> Self {
-        Self {
-            blend_factor: 0.90,
-            variance_gamma: 1.25,
-            sharpen_strength: 0.25,
-        }
-    }
-}
-
-/// Enables depth-aware motion blur on a 3D camera.
-#[derive(Clone, Copy, Debug, Component, PartialEq)]
-pub struct MotionBlurSettings {
-    /// Shutter duration as a multiple of the time between rendered frames.
-    pub shutter_scale: f32,
-    /// Maximum tail length in physical pixels, capped at 64.
-    pub max_blur_px: f32,
-    /// Maximum samples along the motion vector, clamped to `2..=32`.
-    pub sample_count: u32,
-    /// Minimum shutter-scaled displacement in physical pixels.
-    pub velocity_threshold: f32,
-}
-
-impl Default for MotionBlurSettings {
-    fn default() -> Self {
-        Self {
-            shutter_scale: 0.5,
-            max_blur_px: 24.0,
-            sample_count: 12,
-            velocity_threshold: 0.5,
-        }
-    }
-}
-
-/// Enables signed thin-lens depth of field on a 3D camera, using one world unit as a meter.
-#[derive(Clone, Copy, Debug, Component, PartialEq)]
-pub struct DepthOfFieldSettings {
-    /// Distance to the focal plane along the camera axis, in meters.
-    pub focus_distance: f32,
-    pub aperture_f_stop: f32,
-    /// Lens focal length in millimeters. Sensor width is 36 mm.
-    pub focal_length_mm: f32,
-    /// Maximum circle-of-confusion radius in physical pixels, capped at 48.
-    pub max_blur_px: f32,
-}
-
-impl Default for DepthOfFieldSettings {
-    fn default() -> Self {
-        Self {
-            focus_distance: 5.0,
-            aperture_f_stop: 2.8,
-            focal_length_mm: 50.0,
-            max_blur_px: 16.0,
-        }
-    }
-}
-
-/// Enables screen-space reflections on visible opaque and masked PBR surfaces.
-#[derive(Clone, Copy, Debug, Component, PartialEq)]
-pub struct SsrSettings {
-    /// Ray steps before binary refinement, clamped to `1..=128`.
-    pub max_steps: u32,
-    /// Maximum view-axis separation accepted at a hit, in world units.
-    pub thickness: f32,
-    /// Ray length in world units.
-    pub max_distance: f32,
-    /// Surface roughness above which SSR contributes no light.
-    pub roughness_cutoff: f32,
-    /// Multiplier on reflected HDR radiance.
-    pub intensity: f32,
-}
-
-impl Default for SsrSettings {
-    fn default() -> Self {
-        Self {
-            max_steps: 64,
-            thickness: 0.18,
-            max_distance: 25.0,
-            roughness_cutoff: 0.65,
-            intensity: 1.0,
-        }
-    }
-}
 
 struct ViewEffect<S, const N: usize> {
     labels: [&'static str; N],
@@ -122,14 +28,18 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
         }
     }
 
-    fn view_scope(world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+    fn view_scope(
+        world: &World,
+        frame: &RenderFramePacket,
+        active: impl Fn(&S) -> bool,
+    ) -> PostProcessViewScope {
         PostProcessViewScope::Views(
             frame
                 .views()
                 .iter()
                 .filter(|view| {
                     view.dimension() == ViewDimension::ThreeD
-                        && world.get::<S>(view.camera_entity).is_some()
+                        && world.get::<S>(view.camera_entity).is_some_and(&active)
                 })
                 .map(|view| view.id)
                 .collect(),
@@ -156,7 +66,7 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
 
 // Each effect follows the same graph lifecycle. Its record method owns the effect-specific work.
 macro_rules! camera_pass {
-    ($(#[$doc:meta])* $name:ident, $settings:ident, $count:literal, $kernel:ident,
+    ($(#[$doc:meta])* $name:ident, $settings:ident, $active:expr, $count:literal, $kernel:ident,
         $labels:pat, $inputs:expr $(, $plan:item)?) => {
         $(#[$doc])*
         pub struct $name(ViewEffect<$settings, $count>);
@@ -170,7 +80,7 @@ macro_rules! camera_pass {
 
         impl PostProcessPass for $name {
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
-                ViewEffect::<$settings, $count>::view_scope(world, frame)
+                ViewEffect::<$settings, $count>::view_scope(world, frame, $active)
             }
 
             fn required_view_transients(&self) -> &[&'static str] {
@@ -207,7 +117,7 @@ macro_rules! camera_pass {
 
 camera_pass!(
     /// Reprojects viewport-local HDR history before tone mapping. The labels are depth and velocity.
-    TaaPass, TaaSettings, 2, Taa, [depth, velocity], [depth, velocity]
+    TaaPass, TaaSettings, |_| true, 2, Taa, [depth, velocity], [depth, velocity]
 );
 
 impl TaaPass {
@@ -254,13 +164,19 @@ impl TaaPass {
             context,
             false,
             (&current, [0, 0, extent.width, extent.height]),
-            [scene, depth, velocity, previous.as_ref().unwrap_or(scene)],
+            [
+                scene,
+                depth,
+                velocity,
+                previous.as_ref().unwrap_or(scene),
+                scene,
+            ],
         );
         kernel.draw(
             context,
             true,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [&current, depth, velocity, scene],
+            [&current, depth, velocity, scene, scene],
         );
         Ok(())
     }
@@ -270,7 +186,7 @@ const MIN_TILE_SIZE: u32 = 16;
 
 camera_pass!(
     /// Gathers shutter-weighted motion before tone mapping. The labels are depth and velocity.
-    MotionBlurPass, MotionBlurSettings, 2, MotionBlur, [depth, velocity], [depth, velocity],
+    MotionBlurPass, MotionBlurSettings, |_| true, 2, MotionBlur, [depth, velocity], [depth, velocity],
     fn plan(
         &self,
         _world: &World,
@@ -326,13 +242,13 @@ impl MotionBlurPass {
                     view.viewport.physical_height.div_ceil(tile_size),
                 ],
             ),
-            [scene, depth, velocity, scene],
+            [scene, depth, velocity, scene, scene],
         );
         kernel.draw(
             context,
             false,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [scene, depth, velocity, tiles],
+            [scene, depth, velocity, tiles, scene],
         );
         Ok(())
     }
@@ -340,7 +256,7 @@ impl MotionBlurPass {
 
 camera_pass!(
     /// Gathers near- and far-field HDR bokeh before tone mapping. The label is resolved depth.
-    DepthOfFieldPass, DepthOfFieldSettings, 1, DepthOfField, [depth], [depth]
+    DepthOfFieldPass, DepthOfFieldSettings, |_| true, 1, DepthOfField, [depth], [depth]
 );
 
 impl DepthOfFieldPass {
@@ -368,15 +284,15 @@ impl DepthOfFieldPass {
             context,
             false,
             (graph.write(0)?.target.view, uniform.scissor()),
-            [scene, graph.read(1)?.target.view, scene, scene],
+            [scene, graph.read(1)?.target.view, scene, scene, scene],
         );
         Ok(())
     }
 }
 
 camera_pass!(
-    /// Adds PBR reflections before tone mapping. The labels are resolved depth and normals.
-    SsrPass, SsrSettings, 2, Ssr, [depth, normal], [depth, normal]
+    /// Replaces environment specular on SSR hits. The labels are depth, normal/roughness, F0/weight, and environment specular.
+    SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels
 );
 
 impl SsrPass {
@@ -391,9 +307,6 @@ impl SsrPass {
         let cutoff = bounded(settings.roughness_cutoff, 0.0, 1.0);
         let intensity = bounded(settings.intensity, 0.0, 8.0);
         let distance = bounded(settings.max_distance, 0.0, 1e5);
-        if cutoff == 0.0 || intensity == 0.0 || distance == 0.0 {
-            return Ok(());
-        }
         let uniform = CameraUniform::new(
             view,
             [
@@ -413,7 +326,8 @@ impl SsrPass {
                 scene,
                 graph.read(1)?.target.view,
                 graph.read(2)?.target.view,
-                scene,
+                graph.read(3)?.target.view,
+                graph.read(4)?.target.view,
             ],
         );
         Ok(())

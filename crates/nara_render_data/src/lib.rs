@@ -25,10 +25,12 @@ mod model_instance;
 mod multi_mesh_2d;
 mod particles;
 mod pose3d;
+mod post_process3d;
 mod projection3d;
 mod skin3d;
 mod sprite;
 pub mod virtual_camera3d;
+mod volumetric_fog3d;
 pub mod wind3d;
 pub mod world3d;
 mod world_ui;
@@ -54,8 +56,12 @@ pub use multi_mesh_2d::{
     Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
 };
 pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
+pub use post_process3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 pub use projection3d::Projection3d;
 pub use skin3d::{MeshSkin3d, MeshSkinError};
+pub use volumetric_fog3d::{
+    FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
 pub struct VfxSimulationSet;
 
@@ -117,6 +123,12 @@ macro_rules! render_components {
             Outline3d,
             ProceduralSky,
             GtaoSettings,
+            DepthOfFieldSettings,
+            MotionBlurSettings,
+            SsrSettings,
+            TaaSettings,
+            VolumetricFog3d,
+            FogVolume3d,
             EnvironmentSettings3d,
             OrbitCamera3d,
             SpringArm3d,

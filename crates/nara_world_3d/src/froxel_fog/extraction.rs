@@ -9,7 +9,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
-use crate::gpu::{Surface, SurfaceExtraction, finite};
+use crate::gpu::{Surface, SurfaceExtraction};
 
 type FogQuery = (Entity, &'static VolumetricFog3d);
 
@@ -25,6 +25,18 @@ pub(super) struct FogView {
     pub settings: VolumetricFog3d,
     pub layers: RenderLayers,
     pub volumes: Vec<GpuFogVolume>,
+}
+
+impl FogView {
+    pub(super) fn range(&self) -> [f32; 4] {
+        let VolumetricFog3d {
+            near_plane: near,
+            max_distance: far,
+            depth_distribution,
+            ..
+        } = self.settings;
+        [near, far, depth_distribution, ((far - near) / near).ln_1p()]
+    }
 }
 
 #[repr(C)]
@@ -64,29 +76,40 @@ impl FogExtraction {
                     })
                     .map(|(_, fog)| fog.sanitized())
             });
-            let settings = atmosphere.unwrap_or_else(|| VolumetricFog3d {
+            let mut settings = atmosphere.unwrap_or_else(|| VolumetricFog3d {
                 base_density: 0.0,
                 ..Default::default()
             });
-            self.volume_candidates.clear();
-            if !self.surfaces.surfaces.is_empty() {
-                let bounds = view
-                    .mapping_3d()
-                    .and_then(|mapping| ViewBounds::new(world, view, mapping));
-                if let Some(bounds) = bounds {
-                    self.volume_candidates
-                        .extend(self.surfaces.surfaces.iter().filter_map(|surface| {
-                            let mask = world
-                                .get::<RenderLayers>(surface.entity)
-                                .copied()
-                                .unwrap_or_default();
-                            if !layers.intersects(mask) {
-                                return None;
-                            }
-                            bounds.volume(surface, settings)
-                        }));
-                }
+            let bounds = view.mapping_3d().and_then(|mapping| {
+                ViewBounds::new(
+                    world,
+                    view,
+                    mapping,
+                    TemporalJitter3d::for_view(world, frame, view),
+                )
+            });
+            let Some(bounds) = bounds else {
+                self.views.remove(&view.id);
+                continue;
+            };
+            settings.near_plane = settings.near_plane.max(bounds.near);
+            settings.max_distance = settings.max_distance.min(bounds.far);
+            if settings.near_plane >= settings.max_distance {
+                self.views.remove(&view.id);
+                continue;
             }
+            self.volume_candidates.clear();
+            self.volume_candidates
+                .extend(self.surfaces.surfaces.iter().filter_map(|surface| {
+                    let mask = world
+                        .get::<RenderLayers>(surface.entity)
+                        .copied()
+                        .unwrap_or_default();
+                    if !layers.intersects(mask) {
+                        return None;
+                    }
+                    bounds.volume(surface, settings)
+                }));
             self.volume_candidates
                 .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             self.volume_candidates.truncate(MAX_FOG_VOLUMES);
@@ -122,10 +145,17 @@ struct ViewBounds {
     origin: Vec3,
     forward: Vec3,
     clip: Frustum,
+    near: f32,
+    far: f32,
 }
 
 impl ViewBounds {
-    fn new(world: &World, view: &ExtractedView, mapping: ViewMapping3d) -> Option<Self> {
+    fn new(
+        world: &World,
+        view: &ExtractedView,
+        mapping: ViewMapping3d,
+        jitter: Option<TemporalJitter3d>,
+    ) -> Option<Self> {
         let world_clip = mapping.world_to_clip_matrix();
         let eye = mapping.clip_to_world_matrix().z_axis;
         let origin = mapping.camera_world_position().or_else(|| {
@@ -141,14 +171,27 @@ impl ViewBounds {
         let clip = mapping.relative_world_to_clip_matrix().unwrap_or_else(|| {
             let mut clip = world_clip;
             clip.w_axis = (world_clip.as_dmat4() * origin.as_dvec3().extend(1.0)).as_vec4();
+            if eye.w != 0.0 {
+                clip.w_axis.x = 0.0;
+                clip.w_axis.y = 0.0;
+                clip.w_axis.w = 0.0;
+            }
             clip
         });
-        let forward = (clip.row(3) - clip.row(2)).truncate().try_normalize()?;
+        // Use the same reverse-Z planes as the light clusters. Froxels share those
+        // clusters, so their sample centers must stay inside the camera depth range.
+        let near_plane = (clip.row(3) - clip.row(2)).as_dvec4();
+        let forward = near_plane.truncate().try_normalize()?;
+        let near = -near_plane.w / near_plane.truncate().dot(forward);
+        let far_plane = clip.row(2).as_dvec4();
+        let far_scale = -far_plane.truncate().dot(forward);
+        let far = if far_scale > 0.0 {
+            far_plane.w / far_scale
+        } else {
+            f64::INFINITY
+        };
         // Allow the extreme Halton offsets while culling from the stable view projection.
-        let scale = world
-            .get::<TemporalJitter3d>(view.camera_entity)
-            .filter(|jitter| jitter.enabled)
-            .map_or(0.0, |jitter| finite(jitter.scale, 0.0).abs());
+        let scale = jitter.map_or(0.0, |jitter| jitter.finite_scale().abs());
         let padded = Mat4::from_scale(Vec3::new(
             (1.0 + scale / view.viewport.physical_width as f32).recip(),
             (1.0 + scale / view.viewport.physical_height as f32).recip(),
@@ -156,8 +199,10 @@ impl ViewBounds {
         )) * clip;
         Some(Self {
             origin,
-            forward,
+            forward: forward.as_vec3(),
             clip: Frustum::from_clip_matrix(padded)?,
+            near: near as f32,
+            far: far as f32,
         })
     }
 

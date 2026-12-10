@@ -22,10 +22,7 @@ pub use clouds::{VolumetricClouds3d, VolumetricCloudsFeature3d};
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
 pub use foliage::{FoliageFeature3d, FoliageField3d};
-pub use froxel_fog::{
-    FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, MAX_FOG_VOLUMES, VolumetricFog3d,
-    VolumetricFogFeature3d,
-};
+pub use froxel_fog::{MAX_FOG_VOLUMES, VolumetricFogFeature3d};
 pub use godrays::{VolumetricGodrays3d, VolumetricGodraysFeature3d};
 pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use interactors::{
@@ -33,6 +30,10 @@ pub use interactors::{
     WorldInteractorState3d,
 };
 pub use nara_render_data::WaterFloater3d;
+pub use nara_render_data::{
+    DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
+    MotionBlurSettings, SsrSettings, TaaSettings, VolumetricFog3d,
+};
 pub use nara_render_data::{FoliageField3dSource, Terrain3dSource};
 pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
 pub use trees::{GeneratedTreeLods, ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
@@ -45,7 +46,6 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_asset::AssetAppExt;
 use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID, RenderFeature3dStage};
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
-use nara_scene::register_builtin_scene_component;
 
 pub const WORLD_3D_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d");
 
@@ -73,12 +73,6 @@ impl Plugin for World3dPlugin {
 
         app.register_asset_loader(Heightfield3dLoader)?
             .init_resource::<WaterPlanarReflections>()?;
-        register_builtin_scene_component::<VolumetricFog3d>(app).map_err(|error| {
-            PluginError::component_registration(WORLD_3D_PLUGIN_ID, "nara.VolumetricFog3d", error)
-        })?;
-        register_builtin_scene_component::<FogVolume3d>(app).map_err(|error| {
-            PluginError::component_registration(WORLD_3D_PLUGIN_ID, "nara.FogVolume3d", error)
-        })?;
         #[cfg(feature = "physics")]
         {
             collider::install(app)?;
@@ -114,7 +108,7 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
         VolumetricGodraysFeature3d::default(),
     );
     pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
+        RenderFeature3dStage::OpaqueComposite,
         VolumetricFogFeature3d::default(),
     );
 }

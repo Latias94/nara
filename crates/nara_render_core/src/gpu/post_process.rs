@@ -26,10 +26,9 @@ use effects_2d::{nonnegative, unit};
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 
 #[cfg(feature = "scene-3d")]
-pub use camera::{
-    DepthOfFieldPass, DepthOfFieldSettings, MotionBlurPass, MotionBlurSettings, SsrPass,
-    SsrSettings, TaaPass, TaaSettings,
-};
+pub use crate::scene3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
+#[cfg(feature = "scene-3d")]
+pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
 pub use custom::CustomPostProcess;
 pub use effects::{ColorGrading, Fxaa, LutDomain, SelectionOutline, Vignette};
 pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
@@ -40,6 +39,9 @@ pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
 /// world canvas is magnified and letterboxed only after the full effect chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostProcessStage {
+    /// Runs once after each selected view and its overlays, before the next view draws.
+    /// Requires a view scope and reads attachments produced by that view.
+    AfterView,
     /// Reads scene radiance after the views and view overlays, before bloom and tone mapping.
     BeforeToneMapping,
     /// Reads scene radiance with bloom already added, before vignette, exposure and tone mapping.
@@ -104,8 +106,8 @@ pub trait PostProcessPass: Any {
     }
 
     /// Names required attachments published by views of this target. If a target does not
-    /// produce every attachment, the effect is omitted. All invocations read the latest
-    /// target-wide versions from read index 1 onward in this order.
+    /// produce every attachment, the effect is omitted. `AfterView` reads the selected view's
+    /// versions. Other stages read the latest target-wide versions. Bindings start at read index 1.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
     }

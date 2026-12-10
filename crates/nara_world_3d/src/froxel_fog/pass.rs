@@ -1,13 +1,15 @@
 use std::{collections::HashMap, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Vec3, Vec4};
+use nara_core::Vec4;
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    CLOUD_SHADOW_LABEL, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dView,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderTarget, RenderViewId,
+    Extent2d, ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget,
+    RenderViewId,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
@@ -15,24 +17,22 @@ use nara_render_data::RenderLayers;
 use super::{
     MAX_FOG_VOLUMES, VolumetricFog3d,
     extraction::{FogExtraction, FogView, GpuFogVolume},
-    tint,
 };
 use crate::{
     gpu::{
-        PipelineKey, VolumeView, buffer_layout, compute_pipeline, rebase_previous_raster_clip,
-        sampler_entry, sampler_layout, shader_module, storage_image_layout, texture_entry,
-        texture_layout, uniform_buffer,
+        PipelineKey, VolumeView, buffer_layout, compute_pipeline, finite,
+        rebase_previous_raster_clip, sampler_entry, sampler_layout, shader_module,
+        storage_image_layout, texture_entry, texture_layout, uniform_buffer,
     },
-    shader::builtin::{FROXEL_APPLY, FROXEL_INJECT, FROXEL_LIGHT, FROXEL_TEMPORAL_INTEGRATE},
+    shader::builtin::{
+        FROXEL_APPLY, FROXEL_APPLY_MSAA, FROXEL_INJECT, FROXEL_LIGHT, FROXEL_TEMPORAL_INTEGRATE,
+    },
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const HISTORY_SLOT: &str = "world3d.froxel_scattering";
 const COMPUTE: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
 const FILTERABLE: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
-const MAX_IDLE_TARGET_CAPTURES: u32 = 16;
-
 type ViewKey = (RenderViewId, RenderTarget);
 
 /// Height fog and local media lit through the stock 3D view's lights and shadows.
@@ -41,30 +41,83 @@ pub struct VolumetricFogFeature3d {
     extraction: FogExtraction,
     gpu: Option<FogGpu>,
     world: Option<WorldId>,
+    retired: Vec<ViewKey>,
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.extraction.capture(world, frame);
-        if let Some(gpu) = &mut self.gpu {
-            if self.world == Some(world.id()) {
-                let target = frame.temporal_target();
-                gpu.views.retain(|&(id, owner), entry| {
-                    if target == owner {
-                        entry.idle = 0;
-                        return self.extraction.views.contains_key(&id);
-                    }
-                    // Other destinations may be prepared separately. Drop migrated and
-                    // despawned cameras immediately, and age out unused destinations.
-                    entry.idle += 1;
-                    entry.idle <= MAX_IDLE_TARGET_CAPTURES
-                        && world.get_entity(entry.camera).is_ok()
-                        && !frame.views().iter().any(|view| view.id == id)
-                });
-            } else {
-                gpu.views.clear();
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.retired.clear();
+        if let Some(gpu) = &self.gpu {
+            for (&key, targets) in &gpu.views {
+                if let Some(resources) = &targets.committed
+                    && (resources.world != world.id()
+                        || world.get_entity(resources.camera).is_err()
+                        || (complete
+                            && !frames.iter().any(|frame| {
+                                frame.temporal_target() == key.1
+                                    && frame.views().iter().any(|view| view.id == key.0)
+                            })))
+                {
+                    self.retired.push(key);
+                }
             }
         }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            if submitted {
+                for key in &self.retired {
+                    // A new world or a replacement view can record the same key this frame.
+                    if let Some(targets) = gpu.views.get_mut(key) {
+                        targets.committed = None;
+                    }
+                }
+                gpu.views.retain(|_, targets| targets.latest().is_some());
+            } else {
+                gpu.views.retain(|_, targets| targets.finish(None));
+            }
+        }
+        self.retired.clear();
+    }
+
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if let Some(gpu) = &mut self.gpu {
+            let retired = submitted
+                && frame
+                    .image_registration()
+                    .is_some_and(|image| !image.is_live());
+            let stamp = (submitted && !retired).then(|| frame.presentation_stamp());
+            gpu.views.retain(|&(id, target), targets| {
+                if target == frame.temporal_target() {
+                    !retired && targets.finish(stamp)
+                } else {
+                    // A migrated view retires its previous destination only when it submits.
+                    stamp.is_none() || !frame.views().iter().any(|view| view.id == id)
+                }
+            });
+        }
+    }
+
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.views.retain(|&(_, target), targets| {
+                targets
+                    .committed
+                    .as_ref()
+                    .and_then(|resources| resources.last_sample)
+                    .is_none_or(|(stamp, _)| !retired(target, stamp))
+            });
+        }
+    }
+
+    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.extraction.capture(world, frame);
         self.world = Some(world.id());
     }
 
@@ -72,8 +125,24 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         self.extraction.views.contains_key(&view.id)
     }
 
-    fn needs_opaque_depth(&self) -> bool {
-        true
+    fn shared_texture_outputs(
+        &self,
+        view: &ExtractedView,
+    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+        self.extraction
+            .views
+            .get(&view.id)
+            .map_or_else(Vec::new, |fog| {
+                let [width, height, slices] = fog.settings.grid_dimensions.0;
+                vec![(
+                    Render3dShared::FROXEL_FOG_LABEL,
+                    volume_descriptor(width, height, slices),
+                )]
+            })
+    }
+
+    fn froxel_fog_range(&self, view: &ExtractedView) -> Option<[f32; 4]> {
+        self.extraction.views.get(&view.id).map(FogView::range)
     }
 
     fn needs_scene_lighting(&self) -> bool {
@@ -94,7 +163,8 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .views
             .get(&view.id)?
             .settings
-            .grid_dimensions;
+            .grid_dimensions
+            .0;
         let columns = atlas_columns(width, slices);
         let extent = Extent2d::new(width * columns, height * slices.div_ceil(columns))?;
         Some(PooledTextureDescriptor::target(extent, FORMAT))
@@ -112,12 +182,22 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "missing extracted froxel fog view",
                 ))?;
-        let (Some(depth), Some(lights), Some(atlas), Some(lighting_layout)) = (
-            view.opaque_depth,
+        let (
+            Some(depth),
+            Some(lights),
+            Some(atlas),
+            Some(lighting_layout),
+            Some((integrated, residency)),
+            Some(world),
+        ) = (
+            view.raster_depth,
             view.scene_lighting_group,
             gpu.scratch_texture(),
             gpu.scene_lighting_layout().cloned(),
-        ) else {
+            gpu.shared_texture(Render3dShared::FROXEL_FOG_LABEL),
+            self.world,
+        )
+        else {
             return Err(WgpuRenderError::InvalidTarget(
                 "missing froxel fog attachments",
             ));
@@ -133,38 +213,37 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             upload,
         } = state;
         let key = (view.view.id, view.temporal.target);
-        let [width, height, slices] = fog.settings.grid_dimensions;
-        let resources = views
-            .entry(key)
-            .or_insert_with(|| FogTargets::new(gpu, pipelines, fog, view));
-        if resources.dimensions != fog.settings.grid_dimensions
-            || resources.camera != view.view.camera_entity
-        {
-            *resources = FogTargets::new(gpu, pipelines, fog, view);
-        }
+        let [width, height, slices] = fog.settings.grid_dimensions.0;
+        let targets = views.entry(key).or_default();
+        let resources = match &mut targets.committed {
+            Some(resources)
+                if resources.world == world
+                    && resources.camera == view.view.camera_entity
+                    && resources.dimensions == fog.settings.grid_dimensions.0 =>
+            {
+                resources
+            }
+            _ => targets
+                .replacement
+                .insert(FogTargets::new(gpu, pipelines, fog, view, world)),
+        };
 
         let cloud = view.shared_texture(CLOUD_SHADOW_LABEL);
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
-        let history = gpu.acquire_persistent_texture(
-            view.view.id,
-            HISTORY_SLOT,
-            volume_descriptor(width, height, slices),
-            view.temporal.history_reset,
-        )?;
-        let previous = resources.last_sample.filter(|sample| {
-            history.history_valid
-                && !view.temporal.history_reset
-                && sample.sequence.checked_add(1) == Some(view.temporal.submission_sequence)
-                && sample.settings == fog.settings
-                && sample.layers == fog.layers
-        });
-        // The shader skips the previous read when history is absent. Bind a sampled volume
-        // distinct from both write destinations to keep WebGPU's usage scope valid.
-        let previous_texture = TextureBinding::new(
-            history.prev.unwrap_or(&resources.medium),
-            history.prev_residency,
-        );
-        let current_texture = TextureBinding::new(history.current, Some(history.current_residency));
+        let integrated = TextureBinding::new(integrated, Some(residency));
+        let previous = resources
+            .last_sample
+            .map(|(_, sample)| sample)
+            .filter(|sample| {
+                !view.temporal.history_reset
+                    && sample.sequence.checked_add(1) == Some(view.temporal.submission_sequence)
+                    && sample.settings == fog.settings
+                    && sample.layers == fog.layers
+            });
+        let previous_texture =
+            TextureBinding::new(&resources.history[1 - resources.history_write], None);
+        let current_texture =
+            TextureBinding::new(&resources.history[resources.history_write], None);
         let parameters = FogParameters::new(view, fog, previous, cloud.is_some())?;
         resources.upload(gpu, upload, &parameters, &fog.volumes)?;
 
@@ -187,8 +266,13 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         });
         let integrate = cached_group(
             &mut resources.integrate,
-            [atlas.clone(), previous_texture, current_texture],
-            |[atlas, previous, current]| {
+            [
+                atlas.clone(),
+                previous_texture,
+                current_texture,
+                integrated.clone(),
+            ],
+            |[atlas, previous, current, integrated]| {
                 make_group(
                     device,
                     "froxel integration",
@@ -199,26 +283,40 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                         texture_entry(2, &previous.view),
                         sampler_entry(3, &pipelines.linear),
                         texture_entry(4, &current.view),
-                        texture_entry(5, &resources.integrated),
+                        texture_entry(5, &integrated.view),
                     ],
                 )
             },
         );
-        let depth = TextureBinding::new(depth, view.opaque_depth_residency.clone());
-        resources.composite = Some(cached_group(&mut resources.apply, [depth], |[depth]| {
-            make_group(
+        let variant = usize::from(view.sample_count > 1);
+        let (apply_layout, composite_layout, composite_shader) = &pipelines.apply[variant];
+        let depth = TextureBinding::new(depth, view.raster_depth_residency.clone());
+        resources.composite = Some(cached_group(
+            &mut resources.apply,
+            [depth, integrated],
+            |[depth, integrated]| {
+                make_group(
+                    device,
+                    "froxel composite",
+                    apply_layout,
+                    &[
+                        bound_buffer(0, &resources.uniform),
+                        texture_entry(1, &depth.view),
+                        texture_entry(2, &integrated.view),
+                    ],
+                )
+            },
+        ));
+        let pipeline_key = PipelineKey::from(view);
+        pipelines.composites.entry(pipeline_key).or_insert_with(|| {
+            pipeline_key.create(
                 device,
                 "froxel composite",
-                &pipelines.apply_layout,
-                &[
-                    bound_buffer(0, &resources.uniform),
-                    texture_entry(1, &depth.view),
-                    texture_entry(2, &resources.integrated),
-                    sampler_entry(3, &pipelines.linear),
-                ],
+                composite_shader,
+                composite_layout,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
-        }));
-        pipelines.prepare_composite(device, view.into());
+        });
 
         dispatch(
             gpu,
@@ -256,7 +354,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             [width.div_ceil(8), height.div_ceil(8), 1],
         );
         gpu.record_draw_calls(2);
-        resources.last_sample = Some(HistorySample {
+        resources.pending_sample = Some(HistorySample {
             settings: fog.settings,
             layers: fog.layers,
             sequence: view.temporal.submission_sequence,
@@ -273,18 +371,18 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         let key = (view.view.id, view.temporal.target);
         let (pipeline, group) = self
             .gpu
-            .as_ref()
+            .as_mut()
             .and_then(|gpu| {
                 Some((
                     gpu.pipelines.composites.get(&view.into())?,
-                    gpu.views.get(&key)?.composite.as_ref()?,
+                    gpu.views.get_mut(&key)?.latest()?.composite.take()?,
                 ))
             })
             .ok_or(WgpuRenderError::InvalidTarget(
                 "froxel fog was not prepared",
             ))?;
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
+        pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
         Ok(())
     }
@@ -324,7 +422,7 @@ impl FogParameters {
         has_cloud_texture: bool,
     ) -> Result<Self, WgpuRenderError> {
         let settings = fog.settings;
-        let [width, height, slices] = settings.grid_dimensions;
+        let [width, height, slices] = settings.grid_dimensions.0;
         let origin = VolumeView::origin(view);
         let clip = view.raster_relative_world_to_clip;
         let clip_to_relative = clip.inverse();
@@ -366,12 +464,7 @@ impl FogParameters {
                 .extend(prev_axis.as_dvec3().dot(origin_delta) as f32)
                 .to_array(),
             origin_exposure: origin.extend(view.fog_uniform[4][3]).to_array(),
-            distance: [
-                settings.near_plane,
-                settings.max_distance,
-                settings.depth_distribution,
-                (settings.max_distance / settings.near_plane).ln(),
-            ],
+            distance: fog.range(),
             density: [
                 settings.base_density,
                 settings.height_falloff,
@@ -383,10 +476,16 @@ impl FogParameters {
                 .ambient_inscatter
                 .extend(settings.sky_coupling)
                 .to_array(),
-            sky_horizon: tint(view.lighting.sky_horizon, Vec3::ZERO)
+            sky_horizon: view
+                .lighting
+                .sky_horizon
+                .map(|value| finite(value, 0.0).max(0.0))
                 .extend(0.0)
                 .to_array(),
-            sky_zenith: tint(view.lighting.sky_zenith, Vec3::ZERO)
+            sky_zenith: view
+                .lighting
+                .sky_zenith
+                .map(|value| finite(value, 0.0).max(0.0))
                 .extend(0.0)
                 .to_array(),
             emissive: settings.emissive_color.extend(0.0).to_array(),
@@ -414,7 +513,7 @@ struct HistorySample {
 
 struct FogGpu {
     pipelines: FogPipelines,
-    views: HashMap<ViewKey, FogTargets>,
+    views: HashMap<ViewKey, ViewResources>,
     upload: Vec<u8>,
 }
 
@@ -431,20 +530,53 @@ impl FogGpu {
     }
 }
 
+#[derive(Default)]
+struct ViewResources {
+    committed: Option<FogTargets>,
+    replacement: Option<FogTargets>,
+}
+
+impl ViewResources {
+    fn latest(&mut self) -> Option<&mut FogTargets> {
+        self.replacement.as_mut().or(self.committed.as_mut())
+    }
+
+    fn finish(&mut self, submitted: Option<RenderPresentationStamp>) -> bool {
+        let replacement = self.replacement.take();
+        if submitted.is_some() && replacement.is_some() {
+            self.committed = replacement;
+        }
+        let Some(resources) = &mut self.committed else {
+            return false;
+        };
+        let sample = resources.pending_sample.take();
+        resources.composite = None;
+        if let Some(stamp) = submitted {
+            resources.last_sample = sample.map(|sample| (stamp, sample));
+            resources.history_write ^= 1;
+        }
+        resources.last_sample.is_some()
+    }
+}
+
 struct FogTargets {
+    world: WorldId,
     camera: Entity,
-    idle: u32,
     dimensions: [u32; 3],
     uniform: wgpu::Buffer,
     volumes: wgpu::Buffer,
     medium: wgpu::TextureView,
-    integrated: wgpu::TextureView,
+    // The command buffer holds its bindings through completion. Retiring this view drops both
+    // history volumes instead of holding them in the general-purpose idle texture pool.
+    history: [wgpu::TextureView; 2],
+    history_write: usize,
     inject: wgpu::BindGroup,
     light: Vec<CachedGroup<1>>,
-    integrate: Vec<CachedGroup<3>>,
-    apply: Vec<CachedGroup<1>>,
+    integrate: Vec<CachedGroup<4>>,
+    apply: Vec<CachedGroup<2>>,
     composite: Option<wgpu::BindGroup>,
-    last_sample: Option<HistorySample>,
+    last_sample: Option<(RenderPresentationStamp, HistorySample)>,
+    pending_sample: Option<HistorySample>,
 }
 
 impl FogTargets {
@@ -453,8 +585,9 @@ impl FogTargets {
         pipelines: &FogPipelines,
         fog: &FogView,
         view: &RenderFeature3dView<'_>,
+        world: WorldId,
     ) -> Self {
-        let dimensions = fog.settings.grid_dimensions;
+        let dimensions = fog.settings.grid_dimensions.0;
         let [width, height, slices] = dimensions;
         let uniform = uniform_buffer::<FogParameters>(gpu, "froxel parameters");
         let volumes = gpu.create_buffer(&wgpu::BufferDescriptor {
@@ -464,7 +597,8 @@ impl FogTargets {
             mapped_at_creation: false,
         });
         let medium = make_volume(gpu, "froxel media", width, height, 2 * slices);
-        let integrated = make_volume(gpu, "froxel integrated scattering", width, height, slices);
+        let history =
+            std::array::from_fn(|_| make_volume(gpu, "froxel history", width, height, slices));
         let inject = make_group(
             gpu.device(),
             "froxel injection",
@@ -476,19 +610,21 @@ impl FogTargets {
             ],
         );
         Self {
+            world,
             camera: view.view.camera_entity,
-            idle: 0,
             dimensions,
             uniform,
             volumes,
             medium,
-            integrated,
+            history,
+            history_write: 0,
             inject,
             light: Vec::new(),
             integrate: Vec::new(),
             apply: Vec::new(),
             composite: None,
             last_sample: None,
+            pending_sample: None,
         }
     }
 
@@ -525,9 +661,11 @@ struct FogPipelines {
     inject_layout: wgpu::BindGroupLayout,
     light_layout: wgpu::BindGroupLayout,
     integrate_layout: wgpu::BindGroupLayout,
-    apply_layout: wgpu::BindGroupLayout,
-    composite_layout: wgpu::PipelineLayout,
-    composite_shader: wgpu::ShaderModule,
+    apply: [(
+        wgpu::BindGroupLayout,
+        wgpu::PipelineLayout,
+        wgpu::ShaderModule,
+    ); 2],
     inject: wgpu::ComputePipeline,
     light: wgpu::RenderPipeline,
     integrate: wgpu::ComputePipeline,
@@ -599,17 +737,7 @@ impl FogPipelines {
                 storage(5),
             ],
         );
-        let apply_layout = layout(
-            "froxel composite",
-            &[
-                uniform(FRAGMENT),
-                texture_layout(1, FRAGMENT, TextureSampleType::Depth, D2),
-                sample(2, FRAGMENT, D3),
-                linear(FRAGMENT),
-            ],
-        );
-
-        let pipeline_layout = |label, bind_group_layouts: &[_]| {
+        let pipeline_layout = |label, bind_group_layouts: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts,
@@ -656,8 +784,38 @@ impl FogPipelines {
             multiview_mask: None,
             cache: None,
         });
-        let composite_layout = pipeline_layout("froxel composite", &[Some(&apply_layout)]);
-        let composite_shader = shader_module(device, "froxel composite", FROXEL_APPLY);
+        let apply =
+            [(false, FROXEL_APPLY), (true, FROXEL_APPLY_MSAA)].map(|(multisampled, source)| {
+                let group = layout(
+                    "froxel composite",
+                    &[
+                        uniform(FRAGMENT),
+                        wgpu::BindGroupLayoutEntry {
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: TextureSampleType::Depth,
+                                view_dimension: D2,
+                                multisampled,
+                            },
+                            ..texture_layout(1, FRAGMENT, TextureSampleType::Depth, D2)
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            visibility: FRAGMENT,
+                            ty: wgpu::BindingType::StorageTexture {
+                                access: wgpu::StorageTextureAccess::ReadOnly,
+                                format: FORMAT,
+                                view_dimension: D3,
+                            },
+                            ..storage(2)
+                        },
+                    ],
+                );
+                let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
+                (
+                    group,
+                    pipeline,
+                    shader_module(device, "froxel composite", source),
+                )
+            });
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("froxel trilinear clamp"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -668,9 +826,7 @@ impl FogPipelines {
             inject_layout,
             light_layout,
             integrate_layout,
-            apply_layout,
-            composite_layout,
-            composite_shader,
+            apply,
             inject,
             light,
             integrate,
@@ -678,30 +834,6 @@ impl FogPipelines {
             linear,
             white,
         }
-    }
-
-    fn prepare_composite(&mut self, device: &wgpu::Device, key: PipelineKey) {
-        self.composites.entry(key).or_insert_with(|| {
-            key.create(
-                device,
-                "froxel composite",
-                &self.composite_shader,
-                &self.composite_layout,
-                Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::SrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    // Alpha carries transmittance for RGB blending. Preserve target coverage.
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-            )
-        });
     }
 }
 

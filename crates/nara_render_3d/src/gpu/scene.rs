@@ -288,11 +288,7 @@ impl Scene {
                         .chain(world.get::<crate::CameraCut3d>(view.camera_entity).copied())
                         .map(crate::CameraCut3d::revision)
                         .max(),
-                    jitter: camera
-                        .and(world.get::<crate::TemporalJitter3d>(view.camera_entity))
-                        .copied()
-                        .or_else(|| taa.then(crate::TemporalJitter3d::default))
-                        .filter(|jitter| jitter.enabled),
+                    jitter: crate::TemporalJitter3d::for_view(world, frame, view),
                     motion_vectors: taa
                         || motion_blur
                         || camera
@@ -302,7 +298,7 @@ impl Scene {
                         && shading == CameraShading3d::Lit
                         && world
                             .get::<crate::SsrSettings>(view.camera_entity)
-                            .is_some(),
+                            .is_some_and(crate::SsrSettings::is_active),
                     auto_exposure: world
                         .get::<crate::AutoExposure3d>(view.camera_entity)
                         .copied()
@@ -715,9 +711,9 @@ impl Camera {
             })
     }
 
-    pub(super) fn post_projection(self) -> Mat4 {
+    pub(super) fn post_projection(self, settings: Option<&ViewSettings>) -> Mat4 {
         self.mapping.view_to_clip_matrix().unwrap_or_else(|| {
-            let origin = self.position(None);
+            let origin = self.relative_origin(settings);
             self.relative_clip(origin) * Mat4::from_mat3(self.world_to_view_normal().transpose())
         })
     }

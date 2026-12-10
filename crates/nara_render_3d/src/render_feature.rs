@@ -28,11 +28,20 @@ impl Render3dShared {
     /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
     /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
     /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
-    /// Alpha is zero for background and one for a geometric normal without PBR data.
-    /// With SSR enabled, opaque and masked PBR surfaces encode alpha as `1024 + r + 32 * f`,
-    /// where `r` is perceptual roughness and `f` is the square root of luminance F0, each
-    /// quantized to `0..=31`. The 4× producer uses the same closest sample as depth.
+    /// Alpha is zero for background and one for a geometric normal.
     pub const NORMAL_LABEL: &str = "3d.normal";
+
+    /// SSR-only `Rgba16Float` shading normal (view-space XYZ) and perceptual roughness (A).
+    /// Zero-length normals denote surfaces without SSR. A 4× view uses the closest depth sample.
+    pub const SSR_SURFACE_LABEL: &str = "3d.ssr.surface";
+    /// SSR-only `Rgba16Float` RGB Fresnel F0 and material reflection weight (A).
+    pub const SSR_F0_LABEL: &str = "3d.ssr.f0";
+    /// SSR-only `Rgba16Float` RGB environment specular in exposed scene units.
+    pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
+
+    /// `Rgba16Float` 3D LUT of cumulative in-scattering (RGB) and optical depth (A).
+    /// The `OpaqueComposite` producer fills it before transparent shading.
+    pub const FROXEL_FOG_LABEL: &str = "3d.froxel_fog";
 
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
     /// Produced when a shadow-casting directional light and shadow casters are active.
@@ -89,7 +98,7 @@ impl CloudShadowProjection {
 
 pub(crate) type SharedTexture<'a> = (&'static str, &'a wgpu::TextureView, Weak<()>);
 
-fn shared_texture<'a>(
+pub(crate) fn shared_texture<'a>(
     textures: &[SharedTexture<'a>],
     label: &'static str,
 ) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
@@ -111,6 +120,9 @@ pub enum RenderFeature3dStage {
     /// refractive water can read the finalized opaque scene color and depth while writing their own
     /// depth for foreground transparent draws and VFX to test against.
     BeforeTransparent,
+    /// Composites opaque color after all depth-writing stages and before transparents.
+    /// The per-sample depth attachment is read-only and may be sampled directly.
+    OpaqueComposite,
     /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
     /// The pass loads the same color and depth attachments at the camera's sample count.
     AfterTransparent,
@@ -210,6 +222,10 @@ pub struct RenderFeature3dView<'a> {
     /// feature requests [`RenderFeature3d::needs_opaque_depth`]. Includes prior `AfterOpaque` draws
     /// (and `BeforeTransparent` depth writes when observed from `AfterTransparent`).
     pub opaque_depth: Option<&'a wgpu::TextureView>,
+    /// Opaque depth at the raster sample count, available in `OpaqueComposite`.
+    pub raster_depth: Option<&'a wgpu::TextureView>,
+    pub raster_depth_residency: Option<Weak<()>>,
+    pub(crate) froxel_range: [f32; 4],
     /// Active directional CSM shadow map and projection data when a feature requests
     /// [`RenderFeature3d::needs_shadow_cascades`] and a shadow-casting directional light exists.
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
@@ -370,6 +386,30 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// Stages frame-wide resource retirement against the admitted destination set.
+    fn begin_frame_extraction(
+        &mut self,
+        _world: &World,
+        _frames: &[&RenderFramePacket],
+        _complete: bool,
+    ) {
+    }
+
+    fn finish_frame_extraction(&mut self, _submitted: bool) {}
+
+    /// Commits or discards results recorded for this destination.
+    fn finish_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
+
+    /// Releases submitted resources for outputs whose presentation lifetime has ended.
+    fn retire_targets(
+        &mut self,
+        _retired: &dyn Fn(
+            nara_render_core::RenderTarget,
+            nara_render_core::RenderPresentationStamp,
+        ) -> bool,
+    ) {
+    }
+
     /// The answer must remain stable from extraction through recording.
     fn is_active_for_view(&self, _view: &ExtractedView) -> bool {
         true
@@ -386,7 +426,8 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         None
     }
 
-    /// Declares outputs written by `prepare_shared_textures`. Labels must have a single producer per view.
+    /// Declares outputs written by `prepare_shared_textures`, or by `prepare` in `OpaqueComposite`.
+    /// Labels must have a single producer per view.
     fn shared_texture_outputs(
         &self,
         _view: &ExtractedView,
@@ -397,6 +438,11 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Names inputs consumed during preparation or color recording. Absent producers yield `None`.
     fn shared_texture_inputs(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// View-axis near, far, slice exponent, and log(far / near) of the froxel LUT.
+    fn froxel_fog_range(&self, _view: &ExtractedView) -> Option<[f32; 4]> {
+        None
     }
 
     fn cloud_shadow_projection(&self, _view: &ExtractedView) -> Option<CloudShadowProjection> {
@@ -467,7 +513,7 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         false
     }
 
-    /// Requests the stock PBR view bindings for `BeforeTransparent` or `AfterTransparent`.
+    /// Requests the stock PBR view bindings for a color stage after opaque shading.
     fn needs_scene_lighting(&self) -> bool {
         false
     }

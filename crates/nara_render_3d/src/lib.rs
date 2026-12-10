@@ -54,7 +54,12 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use motion::{MotionVectors3d, TemporalJitter3d, ViewJitter3d, ViewJitters3d, halton_2_3};
-pub use nara_render_core::gpu::ViewTemporalContext;
+pub use nara_render_core::{
+    gpu::ViewTemporalContext,
+    scene3d::{
+        FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
+    },
+};
 pub use nara_render_data::{
     CameraShake3d, GtaoSettings, MaterialInstanceData3d, OrbitCamera3d, RenderLayers, SpringArm3d,
     SpringArmSweep3d,

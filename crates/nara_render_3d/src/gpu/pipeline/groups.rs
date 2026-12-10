@@ -744,7 +744,12 @@ impl Pipelines {
         };
         let mut replay_shaders = ReplayShaders::default();
         for pass in missing {
-            let replay = replay_shaders.for_pass(&self.device, pass, Some(replay_source));
+            let replay = replay_shaders.for_pass(
+                &self.device,
+                pass,
+                group.material.tier,
+                Some(replay_source),
+            );
             let pipeline =
                 self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), replay);
             group.passes.insert(pass, (pipeline, layout.clone()));
@@ -775,7 +780,12 @@ impl Pipelines {
                 let source = shader.source();
                 let shader = create_shader(&compiler.device, &shader);
                 for pass in missing {
-                    let replay = replay_shaders.for_pass(&compiler.device, pass, Some(source));
+                    let replay = replay_shaders.for_pass(
+                        &compiler.device,
+                        pass,
+                        group.material.tier,
+                        Some(source),
+                    );
                     let pipeline = compiler.create(pass, &shader, layout.as_ref(), replay);
                     group.passes.insert(pass, (pipeline, layout.clone()));
                 }

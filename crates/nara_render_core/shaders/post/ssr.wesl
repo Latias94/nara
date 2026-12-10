@@ -1,6 +1,5 @@
-import package::post::camera_inputs::{aux_at, camera, depth_at, interleaved_gradient_noise,
-    linear_depth, scene_at, scene_sample};
-import package::post::surface_reflectance::unpack_reflectance;
+import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, interleaved_gradient_noise,
+    linear_depth, scene_at, scene_sample, scratch, specular_environment_buffer};
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
     return ndc * vec2f(0.5, -0.5) + 0.5;
@@ -31,20 +30,18 @@ fn gap(ray: RaySegment, t: f32) -> f32 {
 fn reflect_scene(pixel: vec2f) -> vec4f {
     let scene = scene_at(vec2i(pixel));
     let z = depth_at(vec2i(pixel));
-    let packed = aux_at(vec2i(pixel));
-    if z <= 0.0 || packed.w < 1024.0 || dot(packed.xyz, packed.xyz) < 0.5 {
-        return scene;
-    }
-    let material = unpack_reflectance(packed.w);
+    let surface = aux_at(vec2i(pixel));
     let cutoff = camera.parameters.w;
-    if material.x >= cutoff {
+    if z <= 0.0 || dot(surface.xyz, surface.xyz) < 0.5 || surface.w >= cutoff {
         return scene;
     }
+    let texel = clamp_pixel(vec2i(pixel));
+    let material = textureLoad(scratch, texel, 0);
 
     let uv = (pixel - camera.viewport.xy) / camera.viewport.zw;
     let pos = camera.inverse_projection * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
     let origin = pos.xyz / pos.w;
-    let normal = normalize(packed.xyz);
+    let normal = normalize(surface.xyz);
     let incident = select(vec3f(0.0, 0.0, -1.0), normalize(origin), camera.projection[2].w != 0.0);
     let direction = reflect(incident, normal);
     let thickness = camera.parameters.y;
@@ -106,13 +103,16 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
                 let hit_uv = mix(ray.uv_start, ray.uv_end, hi);
                 let edges = min(hit_uv, 1.0 - hit_uv);
                 let edge_fade = smoothstep(0.0, 0.08, min(edges.x, edges.y));
-                let gloss = 1.0 - smoothstep(0.0, cutoff, material.x);
+                let gloss = 1.0 - smoothstep(0.0, cutoff, surface.w);
                 let no_v = clamp(dot(-incident, normal), 0.0, 1.0);
-                let fresnel = material.y + (1.0 - material.y) * pow(1.0 - no_v, 5.0);
+                let fresnel = material.rgb + (1.0 - material.rgb) * pow(1.0 - no_v, 5.0);
                 let confidence = 1.0 - smoothstep(0.65 * thickness, thickness, separation);
-                let contribution = scene_sample(raster_pixel(hit_uv)).rgb * fresnel * gloss
-                    * edge_fade * confidence * camera.extra.x * scene.a;
-                return vec4f(min(scene.rgb + contribution, vec3f(65504.0)), scene.a);
+                let intensity = camera.extra.x;
+                let weight = edge_fade * gloss * confidence * min(intensity, 1.0);
+                let environment = textureLoad(specular_environment_buffer, texel, 0).rgb;
+                let reflected = scene_sample(raster_pixel(hit_uv)).rgb * fresnel * (material.a * max(intensity, 1.0));
+                let color = scene.rgb + (reflected - environment) * (weight * scene.a);
+                return vec4f(clamp(color, vec3f(0.0), vec3f(65504.0)), scene.a);
             }
         }
         before = after;
