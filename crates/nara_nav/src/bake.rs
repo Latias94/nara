@@ -68,17 +68,19 @@ impl Default for NavBakeSettings {
 pub struct NavBakeGeometry {
     vertices: Vec<Vec3A>,
     indices: Vec<UVec3>,
+    areas: BakeAreas,
 }
 
-#[derive(Deserialize)]
+/// An authored area box. Later regions override earlier regions where they overlap.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NavRegion {
-    min: [f32; 3],
-    max: [f32; 3],
-    area: u8,
+pub struct NavBakeRegion {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub area: u8,
 }
 
-impl NavRegion {
+impl NavBakeRegion {
     fn volume(&self, index: usize) -> Result<ConvexVolume, NavBakeError> {
         let min = Vec3::from_array(self.min);
         let max = Vec3::from_array(self.max);
@@ -107,6 +109,21 @@ impl NavRegion {
             max_y: max.y,
             area,
         })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BakeAreas {
+    regions: Vec<NavBakeRegion>,
+    costs: [f32; AREA_COUNT],
+}
+
+impl Default for BakeAreas {
+    fn default() -> Self {
+        Self {
+            regions: Vec::new(),
+            costs: DEFAULT_AREA_COSTS,
+        }
     }
 }
 
@@ -154,6 +171,24 @@ pub enum NavBakeError {
 }
 
 impl NavBakeGeometry {
+    /// Sets the annotations shared by standalone and tiled bakes of this geometry.
+    pub fn with_areas(
+        mut self,
+        regions: Vec<NavBakeRegion>,
+        costs: [f32; AREA_COUNT],
+    ) -> Result<Self, NavBakeError> {
+        for (index, region) in regions.iter().enumerate() {
+            region.volume(index)?;
+        }
+        for (index, &cost) in costs.iter().enumerate() {
+            if !crate::query::valid_cost(cost) {
+                return Err(NavMeshError::InvalidAreaCost(NavAreaId(index as u8)).into());
+            }
+        }
+        self.areas = BakeAreas { regions, costs };
+        Ok(self)
+    }
+
     /// Appends a centered terrain grid through its world transform, using the same cell
     /// diagonal as heightfield sampling and physics. Reflected transforms preserve winding.
     pub fn extend_heightfield(
@@ -293,17 +328,25 @@ impl NavBakeGeometry {
 
     /// Generates an NNAV-ready walkable surface. Run this on a worker for large dynamic bakes.
     pub fn bake(self, settings: NavBakeSettings) -> Result<NavMeshAsset, NavBakeError> {
-        self.bake_with_navigation(settings, &[], DEFAULT_AREA_COSTS, Vec::new())
+        self.bake_with_navigation(settings, Vec::new())
     }
 
     pub(super) fn build_polygons(
         self,
         settings: NavBakeSettings,
-        regions: &[ConvexVolume],
     ) -> Result<PolygonNavmesh, NavBakeError> {
         if self.indices.is_empty() {
             return Err(NavBakeError::Empty);
         }
+        let (lower, upper) = self
+            .indices
+            .iter()
+            .flat_map(|face| face.to_array())
+            .map(|index| self.vertices[index as usize])
+            .fold(
+                (Vec3A::splat(f32::INFINITY), Vec3A::splat(f32::NEG_INFINITY)),
+                |(lower, upper), vertex| (lower.min(vertex), upper.max(vertex)),
+            );
         let mut mesh = TriMesh {
             area_types: vec![AreaType::NOT_WALKABLE; self.indices.len()],
             vertices: self
@@ -317,24 +360,31 @@ impl NavBakeGeometry {
                 .map(|triangle| triangle.to_array().into())
                 .collect(),
         };
-        let config = settings.config(mesh.compute_aabb().ok_or(NavBakeError::Empty)?)?;
+        let config = settings.config(
+            Aabb3d {
+                min: lower.to_array().into(),
+                max: upper.to_array().into(),
+            },
+            false,
+        )?;
         mesh.mark_walkable_triangles(config.walkable_slope_angle);
-        build_polygons(mesh, config, regions, |_| {})
+        let volumes = self
+            .areas
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| region.volume(index))
+            .collect::<Result<Vec<_>, _>>()?;
+        build_polygons(mesh, config, &volumes, |_| {})
     }
 
     fn bake_with_navigation(
         self,
         settings: NavBakeSettings,
-        regions: &[NavRegion],
-        area_costs: [f32; AREA_COUNT],
         links: Vec<LinkDeclaration>,
     ) -> Result<NavMeshAsset, NavBakeError> {
-        let volumes = regions
-            .iter()
-            .enumerate()
-            .map(|(index, region)| region.volume(index))
-            .collect::<Result<Vec<_>, _>>()?;
-        let polygons = self.build_polygons(settings, &volumes)?;
+        let area_costs = self.areas.costs;
+        let polygons = self.build_polygons(settings)?;
         polygon_asset(polygons, area_costs, links)
     }
 }
@@ -447,7 +497,7 @@ fn bake_faces(
 }
 
 impl NavBakeSettings {
-    fn config(self, bounds: Aabb3d) -> Result<Config, NavBakeError> {
+    fn config(self, bounds: Aabb3d, tiled: bool) -> Result<Config, NavBakeError> {
         let Self {
             agent_radius,
             agent_height,
@@ -492,6 +542,13 @@ impl NavBakeSettings {
         let [width, depth] = [config.width, config.height].map(u32::from);
         if width < 2 || depth < 2 {
             return Err(NavBakeError::Empty);
+        }
+        if tiled {
+            let cell = f64::from(config.cell_height);
+            config.aabb.min.y = ((f64::from(config.aabb.min.y) / cell).floor() * cell) as f32;
+            // The bake context can contain only a few columns of a continuous region.
+            // Erosion still enforces agent clearance before the tiles are stitched.
+            config.min_region_area = 0;
         }
         config.aabb.max.y += agent_height + config.cell_height;
         let height = (config.aabb.max.y - config.aabb.min.y) / config.cell_height;

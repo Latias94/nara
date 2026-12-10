@@ -2,6 +2,8 @@ use glam::DVec2;
 use nara_ecs::Entity;
 use rstar::{AABB, RTree, RTreeObject};
 
+use crate::tiled::shape::WorldShape;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Intent {
     pub(crate) desired: DVec2,
@@ -43,6 +45,35 @@ pub(crate) fn solve(
     waypoint_speed: f64,
     dt: f64,
     crowd: &RTree<Body>,
+) -> DVec2 {
+    solve_with_shapes(body, preferred, speed, waypoint_speed, dt, crowd, None)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapeBody {
+    pub(super) entity: Entity,
+    pub(super) shape: WorldShape,
+    pub(super) velocity: DVec2,
+    pub(super) bounds: AABB<[f64; 2]>,
+    pub(super) height: [f64; 2],
+}
+
+impl RTreeObject for ShapeBody {
+    type Envelope = AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        self.bounds
+    }
+}
+
+pub(super) fn solve_with_shapes(
+    body: Body,
+    preferred: DVec2,
+    speed: f64,
+    waypoint_speed: f64,
+    dt: f64,
+    crowd: &RTree<Body>,
+    shapes: Option<&RTree<ShapeBody>>,
 ) -> DVec2 {
     let Some(intent) = body.intent else {
         return preferred;
@@ -113,8 +144,54 @@ pub(crate) fn solve(
             direction: line.direction,
         });
     }
+    let mut slide = DVec2::ZERO;
+    if let Some(shapes) = shapes {
+        // A pulled route can turn at the next corner. Predicting straight beyond that
+        // waypoint can hold the agent back from an otherwise clear approach to it.
+        let horizon = intent.time_horizon.max(dt);
+        let preferred_speed = preferred.length();
+        let horizon = if preferred_speed > 0.0 {
+            (waypoint_speed * dt / preferred_speed).clamp(dt, horizon)
+        } else {
+            horizon
+        };
+        let mut nearby: Vec<_> = shapes
+            .locate_in_envelope_intersecting(envelope)
+            .filter(|other| {
+                other.entity != body.entity
+                    && body
+                        .height_span
+                        .is_none_or(|[base, top]| base < other.height[1] && other.height[0] < top)
+            })
+            .collect();
+        nearby.sort_unstable_by_key(|other| other.entity);
+        for other in nearby {
+            let (outward, clearance) = other.shape.horizontal_clearance(body.position);
+            if clearance > intent.neighbor_distance.max(body.radius) {
+                continue;
+            }
+            let gap = clearance - body.radius;
+            let horizon = if gap < 0.0 { dt } else { horizon };
+            let line = Line {
+                point: other.velocity - outward * (gap / horizon),
+                direction: -counterclockwise(outward),
+            };
+            lines.push(line);
+            let blocked_speed = line.violation(preferred).min(speed);
+            if gap >= 0.0 && blocked_speed > slide.length() {
+                let relative = preferred - other.velocity;
+                let center = other.shape.horizontal_center() - body.position;
+                let side = if relative.perp_dot(center) > 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                slide = line.direction * (side * blocked_speed);
+            }
+        }
+    }
     let right = counterclockwise(forward);
-    let objective = preferred + right * (speed * 0.2 * passing_bias);
+    let objective = preferred + right * (speed * 0.2 * passing_bias) + slide;
     if waypoint_speed < speed {
         // Limit ordinary steps at a waypoint. If the smaller speed disc conflicts with an
         // avoidance constraint, solve at full speed so the agent can still move out of danger.

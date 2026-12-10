@@ -19,8 +19,8 @@ use nara_scene::{
 use serde::Deserialize;
 
 use super::{
-    NavAreaPolygon2d, NavBake2dInput, NavBake2dSettings, NavBakeGeometry, NavBakeSettings,
-    NavRegion, bake_nav_mesh_2d,
+    NavAreaPolygon2d, NavBake2dInput, NavBake2dSettings, NavBakeGeometry, NavBakeRegion,
+    NavBakeSettings, bake_nav_mesh_2d,
 };
 use crate::{
     NavAreaId, NavMeshAsset, NavMeshError, NavQueryError, OffMeshLink2d, OffMeshLink3d,
@@ -242,10 +242,10 @@ fn bake_3d(
         .map_err(ImportError::adapter)?;
     }
     geometry
+        .with_areas(recipe.regions, area_costs)
+        .map_err(ImportError::adapter)?
         .bake_with_navigation(
             recipe.settings.unwrap_or_default(),
-            &recipe.regions,
-            area_costs,
             recipe
                 .off_mesh_links
                 .into_iter()
@@ -338,7 +338,7 @@ struct Recipe {
     #[serde(default)]
     area_costs: BTreeMap<u8, f32>,
     #[serde(default)]
-    regions: Vec<NavRegion>,
+    regions: Vec<NavBakeRegion>,
     #[serde(default)]
     off_mesh_links: Vec<OffMeshLinkSource<3>>,
 }

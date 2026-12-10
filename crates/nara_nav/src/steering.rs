@@ -3,6 +3,7 @@ use std::sync::Arc;
 use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
 
+use crate::tiled::query::{CorridorCursor, SearchWatch};
 use crate::{NavAreaMask, NavPath3d};
 
 pub(crate) mod orca;
@@ -28,7 +29,7 @@ pub struct NavObstacle3d {
     pub enabled: bool,
     /// Centered, local-space shape used by tiled navigation.
     pub shape: crate::NavObstacleShape3d,
-    /// Additional world-space expansion around the shape when tracking dirty tiles.
+    /// Additional world-space expansion around the tiled obstacle shape.
     pub padding: f32,
 }
 
@@ -86,6 +87,8 @@ pub struct NavAgent3d {
     next: usize,
     target: Option<Vec3>,
     plan: Option<PlanStamp>,
+    corridor: CorridorCursor,
+    external_step: Option<(Vec3, CorridorCursor)>,
     partial: bool,
     unreachable: bool,
     traversing_link: bool,
@@ -94,14 +97,31 @@ pub struct NavAgent3d {
 }
 
 #[derive(Debug)]
-struct PlanStamp {
+enum PlanStamp {
+    Standalone(StandalonePlan),
+    Tiled(TiledPlan),
+}
+
+#[derive(Debug)]
+struct StandalonePlan {
     revision: Arc<()>,
     surface_revision: Arc<()>,
-    tiled: bool,
     has_mesh: bool,
     area_mask: NavAreaMask,
     max_snap_distance: f32,
     auto_repath: bool,
+}
+
+#[derive(Debug)]
+struct TiledPlan {
+    identity: Arc<()>,
+    filter_revision: Arc<()>,
+    surface_revision: u64,
+    area_mask: NavAreaMask,
+    max_snap_distance: f32,
+    auto_repath: bool,
+    watch: SearchWatch,
+    needs_search: bool,
 }
 
 impl Default for NavAgent3d {
@@ -125,6 +145,8 @@ impl Default for NavAgent3d {
             next: 0,
             target: None,
             plan: None,
+            corridor: CorridorCursor::default(),
+            external_step: None,
             partial: false,
             unreachable: false,
             traversing_link: false,
@@ -232,6 +254,8 @@ impl NavAgent3d {
 
     fn reset_route(&mut self) {
         self.path = None;
+        self.corridor = CorridorCursor::default();
+        self.external_step = None;
         self.next = 0;
         self.partial = false;
         self.unreachable = false;

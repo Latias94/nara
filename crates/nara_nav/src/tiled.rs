@@ -1,25 +1,32 @@
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nara_ecs::Resource;
+use rstar::RTree;
 
 use crate::{NavMeshAsset, NavPath3d, NavQueryFilter};
 
 mod dispatch;
 pub(crate) mod grid;
 mod obstacle;
-mod query;
+pub(crate) mod query;
+mod queue;
 mod seam;
+pub(crate) mod shape;
 
 pub use dispatch::{
     NavTileBakeError, NavTileBakeFocus, NavTileBakeRequest, NavTileBaker, TiledNavMesh3dPlugin,
     TiledNavMeshStats,
 };
 pub use grid::{NavTileBounds, NavTileConfig, NavTileCoord, NavTileError};
-pub use obstacle::{DirtyNavTiles, NavObstacleShape3d, NavTileObstacle};
+pub use obstacle::{NavObstacleShape3d, NavTileObstacle};
 pub use query::{TiledNavRaycastHit, TiledNavRaycastOutcome};
+pub use queue::DirtyNavTiles;
 pub use seam::{NavMeshTile3d, NavTilePortalEdge};
 
 /// An installed tile revision captured by a path corridor.
@@ -35,12 +42,32 @@ pub struct NavTileRevision {
 pub struct TiledNavMesh3d {
     config: NavTileConfig,
     tiles: HashMap<NavTileCoord, NavMeshTile3d>,
-    generations: HashMap<NavTileCoord, u64>,
+    slots: HashMap<NavTileCoord, TileSlot>,
+    coverage: RTree<[f64; 2]>,
+    dirty: DirtyNavTiles,
+    obstacles: obstacle::ObstacleTracking,
+    baker: Option<dispatch::BakeSource>,
     minimum_area_costs: [BTreeMap<u32, usize>; crate::query::AREA_COUNT],
     filter: NavQueryFilter,
     identity: Arc<()>,
     filter_revision: Arc<()>,
-    surface_revision: Arc<()>,
+    surface_revision: u64,
+    surface_changes: VecDeque<(u64, NavTileCoord)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileSlot {
+    epoch: u64,
+    loaded: bool,
+}
+
+fn next_version(coord: NavTileCoord) -> Result<u64, NavTileError> {
+    static VERSION: AtomicU64 = AtomicU64::new(1);
+    VERSION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
+            version.checked_add(1)
+        })
+        .map_err(|_| NavTileError::GenerationExhausted(coord))
 }
 
 impl Default for TiledNavMesh3d {
@@ -59,12 +86,17 @@ impl TiledNavMesh3d {
         Self {
             config,
             tiles: HashMap::new(),
-            generations: HashMap::new(),
+            slots: HashMap::new(),
+            coverage: RTree::new(),
+            dirty: DirtyNavTiles::default(),
+            obstacles: obstacle::ObstacleTracking::default(),
+            baker: None,
             minimum_area_costs: std::array::from_fn(|_| BTreeMap::new()),
             filter: NavQueryFilter::default(),
             identity: Arc::new(()),
             filter_revision: Arc::new(()),
-            surface_revision: Arc::new(()),
+            surface_revision: 0,
+            surface_changes: VecDeque::new(),
         }
     }
 
@@ -72,8 +104,8 @@ impl TiledNavMesh3d {
     /// Authored off-mesh links belong to the standalone [`crate::NavMeshQuery`].
     pub fn from_mesh(config: NavTileConfig, mesh: &NavMeshAsset) -> Result<Self, NavTileError> {
         let mut grid = Self::new(config)?;
-        for (coord, mesh) in grid::split_mesh(config, mesh)? {
-            grid.insert_tile(coord, NavMeshTile3d::new(mesh))?;
+        for (coord, tile) in grid::split_mesh(config, mesh)? {
+            grid.insert_tile(coord, tile)?;
         }
         Ok(grid)
     }
@@ -93,6 +125,11 @@ impl TiledNavMesh3d {
         self.tiles.get(&coord)
     }
 
+    /// Iterates over the currently published, nonempty tiles in unspecified order.
+    pub fn tiles(&self) -> impl Iterator<Item = (NavTileCoord, &NavMeshTile3d)> {
+        self.tiles.iter().map(|(&coord, tile)| (coord, tile))
+    }
+
     /// The currently published generation. Absent and empty tiles return `None`.
     #[must_use]
     pub fn tile_generation(&self, coord: NavTileCoord) -> Option<u64> {
@@ -106,13 +143,71 @@ impl TiledNavMesh3d {
         coord: NavTileCoord,
         tile: NavMeshTile3d,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
-        self.publish(coord, Some(tile), 0)
+        let epoch = next_version(coord)?;
+        let previous = self.publish(coord, Some(tile), epoch, 0)?;
+        self.dirty.cancel(coord, self.config);
+        self.set_slot(
+            coord,
+            TileSlot {
+                epoch,
+                loaded: true,
+            },
+        );
+        if let Some(footprint) = self.obstacle_footprint(coord) {
+            self.queue_tile(coord, Some(footprint))?;
+        }
+        Ok(previous)
     }
 
     /// Removes a published tile and its connections to its neighbors.
     pub fn remove_tile(&mut self, coord: NavTileCoord) -> Option<NavMeshTile3d> {
-        self.tiles.get(&coord)?;
-        self.publish(coord, None, 0).ok().flatten()
+        self.dirty.cancel(coord, self.config);
+        self.remove_slot(coord);
+        self.publish(coord, None, 0, 0).ok().flatten()
+    }
+
+    /// Binds a baker to this scene. A replacement grid carries its own source.
+    #[must_use]
+    pub fn with_baker(mut self, baker: impl NavTileBaker) -> Self {
+        self.baker = Some(dispatch::BakeSource(Arc::new(baker)));
+        self
+    }
+
+    #[must_use]
+    pub fn dirty_tiles(&self) -> &DirtyNavTiles {
+        &self.dirty
+    }
+
+    /// Requests a bake and returns a generation newer than the current publication.
+    /// An explicit request can bake a coordinate whose base tile has yet to be loaded.
+    pub fn mark_dirty(&mut self, coord: NavTileCoord) -> Result<u64, NavTileError> {
+        if self.config.tile_bounds(coord).is_none() {
+            return Err(NavTileError::InvalidBounds(coord));
+        }
+        self.queue_tile(coord, None)
+    }
+
+    /// Publishes a streamed rebuild for a pending generation using the active obstacle state
+    /// for that ticket. A stale completion returns false.
+    pub fn publish_dirty_tile(
+        &mut self,
+        coord: NavTileCoord,
+        generation: u64,
+        tile: Option<NavMeshTile3d>,
+    ) -> Result<bool, NavTileError> {
+        if !self.dirty.pending(coord).is_some_and(|entry| {
+            entry.generation == generation
+                && self
+                    .slots
+                    .get(&coord)
+                    .is_some_and(|slot| slot.epoch == entry.epoch)
+        }) {
+            return Ok(false);
+        }
+        self.publish(coord, tile, generation, self.obstacles.revision())?;
+        self.dirty.cancel(coord, self.config);
+        self.finish_slot(coord, true);
+        Ok(true)
     }
 
     #[must_use]
@@ -127,47 +222,131 @@ impl TiledNavMesh3d {
         }
     }
 
-    /// Validates the corridor against this grid's published tiles. Pending bakes preserve the
-    /// current surface until they publish. Seams inherit the revisions of their two tiles.
+    /// Checks the corridor's published revisions and pending obstacle coverage. Seams inherit
+    /// the revisions of their two tiles.
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath3d) -> bool {
-        path.belongs_to(&self.identity)
-            && path
-                .tile_corridor()
-                .iter()
-                .all(|stamp| self.tile_generation(stamp.coord) == Some(stamp.generation))
+        self.remaining_is_open(
+            path,
+            query::CorridorCursor::default(),
+            &NavQueryFilter::default(),
+        )
     }
 
     pub(crate) fn filter_revision(&self) -> &Arc<()> {
         &self.filter_revision
     }
 
-    pub(crate) fn surface_revision(&self) -> &Arc<()> {
-        &self.surface_revision
+    pub(crate) fn identity(&self) -> &Arc<()> {
+        &self.identity
     }
 
-    fn revision_at(&self, coord: NavTileCoord) -> u64 {
-        self.generations.get(&coord).copied().unwrap_or(0)
+    pub(crate) fn surface_revision(&self) -> u64 {
+        self.surface_revision
+    }
+
+    pub(crate) fn changed_since(
+        &self,
+        revision: u64,
+        relevant: impl Fn(NavTileCoord) -> bool,
+    ) -> bool {
+        self.surface_revision != revision
+            && (self
+                .surface_changes
+                .front()
+                .is_some_and(|(first, _)| revision < first - 1)
+                || self
+                    .surface_changes
+                    .iter()
+                    .rev()
+                    .take_while(|(when, _)| *when > revision)
+                    .any(|&(_, coord)| relevant(coord)))
+    }
+
+    fn queue_tile(
+        &mut self,
+        coord: NavTileCoord,
+        footprint: Option<NavTileBounds>,
+    ) -> Result<u64, NavTileError> {
+        let generation = next_version(coord)?;
+        let epoch = if let Some(slot) = self.slots.get(&coord) {
+            slot.epoch
+        } else {
+            self.set_slot(
+                coord,
+                TileSlot {
+                    epoch: generation,
+                    loaded: false,
+                },
+            );
+            generation
+        };
+        self.dirty
+            .mark(coord, self.config, epoch, generation, footprint);
+        Ok(generation)
+    }
+
+    fn set_slot(&mut self, coord: NavTileCoord, slot: TileSlot) {
+        if self.slots.insert(coord, slot).is_none() {
+            self.coverage.insert(coord.index_point());
+        }
+    }
+
+    fn remove_slot(&mut self, coord: NavTileCoord) {
+        if self.slots.remove(&coord).is_some() {
+            self.coverage.remove(&coord.index_point());
+        }
+    }
+
+    fn finish_slot(&mut self, coord: NavTileCoord, published: bool) {
+        if let Some(slot) = self.slots.get(&coord).copied() {
+            // A successful empty bake can still have source coverage under a door.
+            if self.tiles.contains_key(&coord)
+                || ((slot.loaded || published) && self.obstacle_footprint(coord).is_some())
+            {
+                self.set_slot(
+                    coord,
+                    TileSlot {
+                        loaded: true,
+                        ..slot
+                    },
+                );
+            } else if self.dirty.desired_generation(coord).is_none() {
+                self.remove_slot(coord);
+            }
+        }
+    }
+
+    fn obstacle_footprint(&self, coord: NavTileCoord) -> Option<NavTileBounds> {
+        let bounds = self
+            .config
+            .tile_bounds(coord)?
+            .expanded(self.config.tile_border);
+        self.obstacles
+            .intersecting(bounds)
+            .map(|obstacle| obstacle.xz_bounds())
+            .reduce(|a, b| NavTileBounds {
+                min: a.min.min(b.min),
+                max: a.max.max(b.max),
+            })
     }
 
     fn publish(
         &mut self,
         coord: NavTileCoord,
         mut tile: Option<NavMeshTile3d>,
-        desired: u64,
+        generation: u64,
+        obstacle_revision: u64,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
         let bounds = self
             .config
             .tile_bounds(coord)
             .ok_or(NavTileError::InvalidBounds(coord))?;
-        let generation = self
-            .revision_at(coord)
-            .checked_add(1)
-            .ok_or(NavTileError::GenerationExhausted(coord))?
-            .max(desired);
         if let Some(tile) = &mut tile {
             tile.prepare(coord, bounds, self.config.portal_edge_tolerance)?;
             tile.generation = generation;
+            tile.obstacle_revision = obstacle_revision;
+            tile.blocked = self.obstacle_cover(bounds, tile);
             self.adjust_costs(tile, true);
         }
         let previous = match tile {
@@ -177,16 +356,33 @@ impl TiledNavMesh3d {
         if let Some(tile) = &previous {
             self.adjust_costs(tile, false);
         }
-        self.generations.insert(coord, generation);
         if previous.is_some() || self.tiles.contains_key(&coord) {
             self.restitch(coord);
-            self.surface_revision = Arc::new(());
+            self.record_surface_change(coord);
         }
         Ok(previous)
     }
 
+    fn record_surface_change(&mut self, coord: NavTileCoord) {
+        const HISTORY_SIZE: usize = 256;
+        self.surface_revision += 1;
+        if self.surface_changes.len() == HISTORY_SIZE {
+            self.surface_changes.pop_front();
+        }
+        self.surface_changes
+            .push_back((self.surface_revision, coord));
+    }
+
     fn adjust_costs(&mut self, tile: &NavMeshTile3d, add: bool) {
+        let used = tile
+            .mesh
+            .triangle_areas()
+            .iter()
+            .fold(0_u64, |used, area| used | (1 << area.0));
         for (index, &cost) in tile.mesh.area_costs().iter().enumerate() {
+            if used & (1 << index) == 0 {
+                continue;
+            }
             let counts = &mut self.minimum_area_costs[index];
             if add {
                 *counts.entry(cost.to_bits()).or_default() += 1;

@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
@@ -18,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    DirtyNavTiles, NavMeshTile3d, NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d,
-    obstacle::{NavTileObstacle, ObstacleTracking},
+    NavMeshTile3d, NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d,
+    obstacle::NavTileObstacle, queue::PendingTile,
 };
 
 /// Immutable input to a single tile bake. XZ bounds describe the published tile interior.
@@ -46,13 +47,22 @@ pub trait NavTileBaker: Send + Sync + 'static {
         coord: NavTileCoord,
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError>;
+
+    /// Clearance above a surface that pending obstacles can block before a bake publishes.
+    fn obstacle_clearance_height(&self) -> f32 {
+        0.0
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavTileBakeError {
+    /// The current request cannot be rebuilt. A subsequent edit can submit a new request.
     #[error("navigation tile bake failed: {0}")]
     Failed(String),
+    /// A transient error. Dispatch retries the request with bounded exponential backoff.
+    #[error("navigation tile bake can be retried: {0}")]
+    Retryable(String),
     #[error("navigation tile baker panicked")]
     Panicked,
     #[error(transparent)]
@@ -80,14 +90,14 @@ pub struct TiledNavMeshStats {
 pub struct NavTileBakeFocus(pub Option<Vec3>);
 
 /// Installs tiled navigation and one bounded bake pass per frame, including exact fixed-step
-/// frames. Insert a [`TiledNavMesh3d`] for a custom grid and call [`Self::with_baker`] to re-bake.
+/// frames. Each installed [`TiledNavMesh3d`] carries its own bake source.
 #[derive(Clone)]
 pub struct TiledNavMesh3dPlugin {
     pub max_concurrent_bakes: usize,
     pub max_dispatches_per_frame: usize,
     /// Runs each dispatched bake inline. Wasm always uses this mode.
     pub deterministic: bool,
-    /// Absolute world-affine tolerance for transform changes, in scene units or matrix entries.
+    /// Maximum world-space obstacle displacement to coalesce, in scene units.
     pub obstacle_change_epsilon: f32,
     baker: Option<Arc<dyn NavTileBaker>>,
 }
@@ -105,6 +115,8 @@ impl Default for TiledNavMesh3dPlugin {
 }
 
 impl TiledNavMesh3dPlugin {
+    /// Binds a baker to the grid installed during plugin setup. A later grid can supply its own
+    /// source with [`TiledNavMesh3d::with_baker`].
     #[must_use]
     pub fn with_baker(mut self, baker: impl NavTileBaker) -> Self {
         self.baker = Some(Arc::new(baker));
@@ -142,11 +154,21 @@ impl Plugin for TiledNavMesh3dPlugin {
         )?;
         app.init_resource::<TiledNavMesh3d>()?
             .init_resource::<NavMeshQuery>()?
-            .init_resource::<DirtyNavTiles>()?
             .init_resource::<TiledNavMeshStats>()?
             .init_resource::<NavTileBakeFocus>()?
-            .insert_resource(BakeSettings(self.clone()))?
+            .insert_resource(BakeSettings {
+                max_concurrent: self.max_concurrent_bakes,
+                max_dispatches: self.max_dispatches_per_frame,
+                deterministic: self.deterministic,
+                obstacle_epsilon: self.obstacle_change_epsilon,
+            })?
             .add_systems(FrameIntent, dispatch_bakes.after(FrameIntentSet::Collect))?;
+        if let Some(baker) = &self.baker {
+            app.world_mut()?
+                .resource_mut::<TiledNavMesh3d>()
+                .baker
+                .get_or_insert_with(|| BakeSource(Arc::clone(baker)));
+        }
         if !app.has_plugin(Nav3dPlugin::declaration().id) {
             crate::install_steering(app)?;
         }
@@ -155,31 +177,79 @@ impl Plugin for TiledNavMesh3dPlugin {
 }
 
 #[derive(Resource)]
-struct BakeSettings(TiledNavMesh3dPlugin);
+struct BakeSettings {
+    max_concurrent: usize,
+    max_dispatches: usize,
+    deterministic: bool,
+    obstacle_epsilon: f32,
+}
+
+pub(super) struct BakeSource(pub(super) Arc<dyn NavTileBaker>);
+
+impl fmt::Debug for BakeSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("BakeSource").finish_non_exhaustive()
+    }
+}
 
 #[derive(Default)]
 struct BakeState {
-    grid: Option<Arc<()>>,
-    tracking: ObstacleTracking,
     poses: PoseCache,
-    #[cfg(not(target_arch = "wasm32"))]
-    in_flight: Vec<(BakeStamp, nara_app::tasks::Task<BakeResult>)>,
+    in_flight: Vec<(BakeStamp, BakeTask)>,
 }
 
 type BakeResult = Result<Option<NavMeshTile3d>, NavTileBakeError>;
+#[cfg(test)]
+type DeferredResult = Arc<std::sync::Mutex<Option<BakeResult>>>;
 
 struct BakeStamp {
     grid: Arc<()>,
     coord: NavTileCoord,
-    generation: u64,
-    base_generation: u64,
-    footprints: Vec<NavTileBounds>,
+    entry: PendingTile,
+    obstacle_revision: u64,
+}
+
+enum BakeTask {
+    Ready(Option<Box<BakeResult>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Async(nara_app::tasks::Task<BakeResult>),
+    #[cfg(test)]
+    Deferred(DeferredResult),
+}
+
+impl BakeTask {
+    fn spawn(
+        baker: Arc<dyn NavTileBaker>,
+        coord: NavTileCoord,
+        request: NavTileBakeRequest,
+        deterministic: bool,
+    ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !deterministic {
+            return Self::Async(
+                nara_app::tasks::async_compute_pool()
+                    .spawn(async move { run_bake(&*baker, coord, request) }),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = deterministic;
+        Self::Ready(Some(Box::new(run_bake(&*baker, coord, request))))
+    }
+
+    fn poll(&mut self) -> Option<BakeResult> {
+        match self {
+            Self::Ready(result) => result.take().map(|result| *result),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Async(task) => nara_app::tasks::block_on(nara_app::tasks::poll_once(task)),
+            #[cfg(test)]
+            Self::Deferred(result) => result.lock().unwrap().take(),
+        }
+    }
 }
 
 #[derive(nara_ecs::SystemParam)]
 struct BakeResources<'w> {
     grid: ResMut<'w, TiledNavMesh3d>,
-    dirty: ResMut<'w, DirtyNavTiles>,
     stats: ResMut<'w, TiledNavMeshStats>,
     settings: Res<'w, BakeSettings>,
     focus: Res<'w, NavTileBakeFocus>,
@@ -193,142 +263,96 @@ fn dispatch_bakes(
 ) {
     let BakeResources {
         mut grid,
-        mut dirty,
         mut stats,
         settings,
         focus,
     } = resources;
-    let settings = &settings.0;
-    let state = &mut *state;
-    if !state
-        .grid
-        .as_ref()
-        .is_some_and(|identity| Arc::ptr_eq(identity, &grid.identity))
-    {
-        state.grid = Some(Arc::clone(&grid.identity));
-        state.tracking = ObstacleTracking::default();
-    }
     state.poses.clear();
     let obstacles = obstacles.iter().filter_map(|(entity, obstacle)| {
         let pose = state.poses.resolve(entity, &poses)?;
         NavTileObstacle::new(entity, *obstacle, pose.affine)
     });
-    state.tracking.update(
-        &grid,
-        &mut dirty,
-        settings.obstacle_change_epsilon.max(0.0),
-        obstacles,
+    grid.track_obstacles(settings.obstacle_epsilon.max(0.0), obstacles);
+    state.run_frame(
+        &mut grid,
+        &mut stats,
+        &settings,
+        *focus,
+        |baker, coord, request| BakeTask::spawn(baker, coord, request, settings.deterministic),
     );
+}
 
-    // A failed bake joins the queue for the next frame, including failures from polled tasks.
-    let dispatch_before = dirty.next_sequence();
-    #[cfg(not(target_arch = "wasm32"))]
-    state.in_flight.retain_mut(|(stamp, task)| {
-        let Some(result) = nara_app::tasks::block_on(nara_app::tasks::poll_once(task)) else {
-            return true;
-        };
-        publish_bake(&mut grid, &mut dirty, &mut stats, stamp, result);
-        false
-    });
-
-    if let Some(baker) = &settings.baker {
-        let slots = settings
-            .max_concurrent_bakes
-            .saturating_sub(in_flight(state));
-        for _ in 0..slots.min(settings.max_dispatches_per_frame) {
-            let Some(coord) = next_tile(&grid, &dirty, *focus, dispatch_before) else {
-                break;
-            };
-            let base_generation = grid.revision_at(coord);
-            let (generation, footprints) = dirty.dispatch(coord, base_generation);
-            let mut stamp = BakeStamp {
-                grid: Arc::clone(&grid.identity),
-                coord,
-                generation,
-                base_generation,
-                footprints,
-            };
-            let Some(bounds) = grid.config.tile_bounds(coord) else {
-                publish_bake(
-                    &mut grid,
-                    &mut dirty,
-                    &mut stats,
-                    &mut stamp,
-                    Err(NavTileError::InvalidBounds(coord).into()),
-                );
-                continue;
-            };
-            let expanded = bounds.expanded(grid.config.tile_border);
-            let request = NavTileBakeRequest {
-                bounds,
-                border_margin: grid.config.tile_border,
-                obstacles: state
-                    .tracking
-                    .active
-                    .values()
-                    .copied()
-                    .filter(|obstacle| {
-                        expanded.min.cmple(obstacle.max.xz()).all()
-                            && obstacle.min.xz().cmple(expanded.max).all()
-                    })
-                    .collect(),
-                generation,
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if !settings.deterministic {
-                let baker = Arc::clone(baker);
-                let task = nara_app::tasks::io_pool()
-                    .spawn(async move { run_bake(&*baker, coord, request) });
-                state.in_flight.push((stamp, task));
-                continue;
+impl BakeState {
+    fn run_frame(
+        &mut self,
+        grid: &mut TiledNavMesh3d,
+        stats: &mut TiledNavMeshStats,
+        settings: &BakeSettings,
+        focus: NavTileBakeFocus,
+        mut spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
+    ) {
+        let focus = focus
+            .0
+            .filter(|point| point.is_finite())
+            .map(|point| point.as_dvec3().xz());
+        grid.dirty.advance(grid.config);
+        self.in_flight.retain_mut(|(stamp, task)| {
+            if let Some(result) = task.poll() {
+                publish_bake(grid, stats, stamp, result);
+                false
+            } else {
+                true
             }
-            let result = run_bake(&**baker, coord, request);
-            publish_bake(&mut grid, &mut dirty, &mut stats, &mut stamp, result);
+        });
+        if let Some(baker) = grid.baker.as_ref().map(|baker| Arc::clone(&baker.0)) {
+            let slots = settings.max_concurrent.saturating_sub(self.in_flight.len());
+            for _ in 0..slots.min(settings.max_dispatches) {
+                let Some((coord, entry)) = grid.dirty.start(grid.config, focus) else {
+                    break;
+                };
+                let stamp = BakeStamp {
+                    grid: Arc::clone(&grid.identity),
+                    coord,
+                    entry,
+                    obstacle_revision: grid.obstacles.revision(),
+                };
+                let Some(bounds) = grid.config.tile_bounds(coord) else {
+                    publish_bake(
+                        grid,
+                        stats,
+                        &stamp,
+                        Err(NavTileError::InvalidBounds(coord).into()),
+                    );
+                    continue;
+                };
+                let mut obstacles: Vec<_> = grid
+                    .obstacles
+                    .intersecting(bounds.expanded(grid.config.tile_border))
+                    .collect();
+                obstacles.sort_unstable_by_key(|obstacle| obstacle.entity);
+                let mut task = spawn(
+                    Arc::clone(&baker),
+                    coord,
+                    NavTileBakeRequest {
+                        bounds,
+                        border_margin: grid.config.tile_border,
+                        obstacles,
+                        generation: entry.generation,
+                    },
+                );
+                if matches!(task, BakeTask::Ready(_)) {
+                    if let Some(result) = task.poll() {
+                        publish_bake(grid, stats, &stamp, result);
+                    }
+                } else {
+                    self.in_flight.push((stamp, task));
+                }
+            }
         }
+        stats.active_tiles = grid.tile_count();
+        stats.dirty_queue_len = grid.dirty.queued();
+        stats.in_flight_bakes = self.in_flight.len();
     }
-    stats.active_tiles = grid.tile_count();
-    stats.dirty_queue_len = dirty.queued();
-    stats.in_flight_bakes = in_flight(state);
-}
-
-fn in_flight(state: &BakeState) -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        state.in_flight.len()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = state;
-        0
-    }
-}
-
-fn next_tile(
-    grid: &TiledNavMesh3d,
-    dirty: &DirtyNavTiles,
-    focus: NavTileBakeFocus,
-    dispatch_before: u64,
-) -> Option<NavTileCoord> {
-    let focus = focus
-        .0
-        .filter(|point| point.is_finite())
-        .map(|point| point.as_dvec3().xz());
-    let distance = |coord| {
-        focus
-            .and_then(|point| {
-                let bounds = grid.config.tile_bounds(coord)?;
-                let center = bounds.min.as_dvec2().midpoint(bounds.max.as_dvec2());
-                Some(center.distance_squared(point))
-            })
-            .unwrap_or(0.0)
-    };
-    dirty
-        .pending
-        .iter()
-        .filter(|(_, entry)| entry.sequence < dispatch_before)
-        .map(|(&coord, entry)| (distance(coord), entry.sequence, coord))
-        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)))
-        .map(|(_, _, coord)| coord)
 }
 
 fn run_bake(
@@ -342,31 +366,52 @@ fn run_bake(
 
 fn publish_bake(
     grid: &mut TiledNavMesh3d,
-    dirty: &mut DirtyNavTiles,
     stats: &mut TiledNavMeshStats,
-    stamp: &mut BakeStamp,
+    stamp: &BakeStamp,
     result: BakeResult,
 ) {
-    let BakeStamp {
-        coord,
-        generation,
-        base_generation,
-        grid: ref identity,
-        ..
-    } = *stamp;
-    if !Arc::ptr_eq(identity, &grid.identity)
-        || dirty.desired_generation(coord) != Some(generation)
-        || grid.revision_at(coord) != base_generation
-    {
+    let coord = stamp.coord;
+    if !Arc::ptr_eq(&stamp.grid, &grid.identity) {
         stats.discarded_stale_bakes += 1;
         return;
     }
-    match result.and_then(|tile| grid.publish(coord, tile, generation).map_err(Into::into)) {
-        Ok(_) => stats.completed_swaps += 1,
+    let generation = stamp.entry.generation;
+    if grid
+        .slots
+        .get(&coord)
+        .is_none_or(|slot| slot.epoch != stamp.entry.epoch)
+    {
+        stats.discarded_stale_bakes += 1;
+        if grid.slots.get(&coord).is_some_and(|slot| slot.loaded)
+            && grid.dirty.desired_generation(coord).is_none()
+            && let Some(footprint) = grid.obstacle_footprint(coord)
+        {
+            let _ = grid.queue_tile(coord, Some(footprint));
+        }
+        return;
+    }
+    if !grid.dirty.is_running(coord, generation) {
+        stats.discarded_stale_bakes += 1;
+        return;
+    }
+    let (published, retry) = match result.and_then(|tile| {
+        grid.publish(coord, tile, generation, stamp.obstacle_revision)
+            .map_err(Into::into)
+    }) {
+        Ok(_) => {
+            stats.completed_swaps += 1;
+            (true, false)
+        }
         Err(error) => {
+            let retry = matches!(error, NavTileBakeError::Retryable(_));
             stats.failed_bakes += 1;
             stats.last_failure = Some((coord, generation, error));
-            dirty.retry(coord, generation, std::mem::take(&mut stamp.footprints));
+            (false, retry)
         }
-    }
+    };
+    grid.dirty.finish(coord, grid.config, stamp.entry, retry);
+    grid.finish_slot(coord, published);
 }
+
+#[cfg(test)]
+mod tests;

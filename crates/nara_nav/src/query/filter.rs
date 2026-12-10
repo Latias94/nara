@@ -96,6 +96,17 @@ impl NavQueryFilter {
             .map(|area| self.cost(area, cooked))
             .fold(f64::INFINITY, f64::min)
     }
+
+    pub(crate) fn minimum_present_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
+        cooked
+            .iter()
+            .enumerate()
+            .filter(|&(index, cost)| {
+                cost.is_finite() && self.area_mask.contains(NavAreaId(index as u8))
+            })
+            .map(|(index, _)| self.cost(NavAreaId(index as u8), cooked))
+            .fold(f64::INFINITY, f64::min)
+    }
 }
 
 /// A world-space crossing between two mesh locations, for example a jump or ladder.
