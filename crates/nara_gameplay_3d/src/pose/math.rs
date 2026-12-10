@@ -5,6 +5,17 @@ pub(super) fn invertible(affine: Affine3A) -> bool {
     affine.is_finite() && affine.as_daffine3().matrix3.determinant() != 0.0
 }
 
+/// Upper bound on the stretch of a unit vector from the largest absolute row sum of AᵀA.
+pub(super) fn maximum_stretch(axes: Mat3) -> f64 {
+    let axes = axes.as_dmat3();
+    let gram = axes.transpose() * axes;
+    [gram.x_axis, gram.y_axis, gram.z_axis]
+        .into_iter()
+        .map(|column| column.abs().element_sum())
+        .fold(0.0_f64, f64::max)
+        .sqrt()
+}
+
 /// A proper rotation from an affine basis, including the shear produced by scaled ancestors.
 /// Orthogonalize X then Y, using the same signed-X convention as the scene TRS decomposition.
 pub(super) fn rotation(affine: Affine3A) -> Option<Quat> {

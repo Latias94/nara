@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::{App, SpatialDiscontinuity};
-use nara_core::{Quat, Vec2, Vec3};
+use nara_core::{Affine3A, Quat, Vec2, Vec3};
 use nara_ecs::Entity;
 use nara_gameplay_3d::pose::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PosePostProcessPlugin,
@@ -99,6 +99,71 @@ fn fabrik_stretches_toward_an_unreachable_target_and_respects_per_link_cones() {
             assert!(position(&app, joints[3]).abs_diff_eq(Vec3::Y * 3.0, 1e-5));
         }
     }
+}
+
+#[test]
+fn fabrik_reaches_beyond_the_incoming_lengths_under_nonuniform_scale() {
+    for scale in [Vec3::new(1.0, 4.0, 1.0), Vec3::new(1.0, 1.0, 4.0)] {
+        let mut app = app();
+        let joints = chain(&mut app, Transform3d::from_scale(scale), 3);
+        let target = Vec3::X * 3.0;
+        app.world_mut()
+            .unwrap()
+            .spawn(FabrikIk3d::new(joints.iter().copied(), target));
+        tick(&mut app);
+        let actual = position(&app, joints[2]);
+        assert!(actual.distance(target) < 1e-3, "{scale:?}: {actual:?}");
+    }
+}
+
+#[test]
+fn fabrik_preserves_entity_offsets_at_large_world_coordinates() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::from_xyz(0.25, 0.0, 0.0), 3);
+    let world = app.world_mut().unwrap();
+    let origin = world.spawn(Transform3d::from_xyz(1e8, 0.0, 0.0)).id();
+    world.entity_mut(joints[0]).insert(ChildOf(origin));
+    let offset = Vec3::new(0.6, 1.0, 0.2);
+    let mut ik = FabrikIk3d::new(joints.iter().copied(), Vec3::ZERO);
+    ik.target_entity = Some(origin.into());
+    ik.target_offset = offset;
+    world.spawn(ik);
+    tick(&mut app);
+
+    let world = app.world();
+    let relative_tip =
+        joints
+            .iter()
+            .enumerate()
+            .fold(Affine3A::IDENTITY, |parent, (index, &joint)| {
+                let mut local = *world.get::<Transform3d>(joint).unwrap();
+                if index == 0 {
+                    local.translation = Vec3::ZERO;
+                }
+                parent * local.affine()
+            });
+    let actual = Vec3::from(relative_tip.translation);
+    assert!(
+        actual.distance(offset - Vec3::X * 0.25) < 1e-3,
+        "{actual:?}"
+    );
+}
+
+#[test]
+fn fabrik_finishes_a_locked_chain_with_an_unbounded_authored_budget() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::IDENTITY, 4);
+    let mut ik = FabrikIk3d::new(joints.iter().copied(), Vec3::Y);
+    ik.swing_limits = vec![Some(0.0); 3];
+    ik.max_iterations = u32::MAX;
+    app.world_mut().unwrap().spawn(ik);
+    tick(&mut app);
+    assert_eq!(position(&app, joints[3]), Vec3::X * 3.0);
+    assert!(
+        joints
+            .iter()
+            .all(|&joint| orientation(&app, joint) == Quat::IDENTITY)
+    );
 }
 
 #[test]
@@ -201,6 +266,56 @@ fn fabrik_reads_the_socket_pose_produced_by_another_constraint() {
     assert!(position(&app, joints[3]).distance(target) < 1e-3);
 }
 
+#[test]
+fn chain_solvers_release_socket_owned_tips_and_relays_until_the_socket_is_removed() {
+    for spring in [false, true] {
+        for relay in [false, true] {
+            let mut app = app();
+            let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+            let world = app.world_mut().unwrap();
+            let socket = if relay {
+                let relay = world
+                    .spawn((Transform3d::IDENTITY, ChildOf(joints[0])))
+                    .id();
+                world.entity_mut(joints[1]).insert(ChildOf(relay));
+                relay
+            } else {
+                joints[1]
+            };
+            let source = world
+                .spawn(Transform3d::from_translation(if relay {
+                    Vec3::ZERO
+                } else {
+                    Vec3::X
+                }))
+                .id();
+            world
+                .entity_mut(socket)
+                .insert(BoneSocket::new(BoneSocketTarget::Entity(source.into())));
+            if spring {
+                world.spawn(SpringBone3d::new(joints.iter().copied()));
+            } else {
+                world.spawn(FabrikIk3d::new(joints.iter().copied(), Vec3::Y));
+            }
+            for _ in 0..3 {
+                tick(&mut app);
+                assert_eq!(
+                    orientation(&app, joints[0]),
+                    Quat::IDENTITY,
+                    "spring={spring} relay={relay}"
+                );
+                assert!(position(&app, joints[1]).abs_diff_eq(Vec3::X, 1e-5));
+            }
+            app.world_mut()
+                .unwrap()
+                .entity_mut(socket)
+                .remove::<BoneSocket>();
+            tick(&mut app);
+            assert_ne!(orientation(&app, joints[0]), Quat::IDENTITY);
+        }
+    }
+}
+
 fn spring_trace(wind: bool) -> Vec<[u32; 3]> {
     let mut app = app();
     let joints = chain(&mut app, Transform3d::IDENTITY, 4);
@@ -239,6 +354,203 @@ fn springs_droop_in_gravity_deflect_with_world_wind_and_replay_bit_exactly() {
     assert!(normal_tip.y < -0.25, "{normal_tip:?}");
     assert!(normal_tip.z.abs() < 1e-6);
     assert!(windy_tip.z > 0.25, "{windy_tip:?}");
+}
+
+#[test]
+fn springs_droop_at_y_50_000() {
+    let droop = |height| {
+        let mut app = app();
+        let joints = chain(&mut app, Transform3d::from_xyz(0.0, height, 0.0), 2);
+        app.world_mut()
+            .unwrap()
+            .spawn(SpringBone3d::new(joints.iter().copied()));
+        tick(&mut app);
+        let first = (orientation(&app, joints[0]) * Vec3::X).y;
+        assert!(first < -0.0005, "height {height}: first-step droop {first}");
+        for _ in 0..60 {
+            tick(&mut app);
+        }
+        position(&app, joints[1]).y - height
+    };
+    let near = droop(0.0);
+    let far = droop(50_000.0);
+    assert!(far < -0.15 && (far - near).abs() < 0.004, "{near} vs {far}");
+}
+
+#[test]
+fn springs_sample_moving_socket_ancestors_of_roots_and_colliders_before_solving() {
+    for socket_moves_root in [false, true] {
+        let mut app = app();
+        let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+        let world = app.world_mut().unwrap();
+        let source = world
+            .spawn(Transform3d::from_translation(Vec3::Y * 4.0))
+            .id();
+        let upstream = world
+            .spawn(BoneSocket::new(BoneSocketTarget::Entity(source.into())))
+            .id();
+        let socket = world
+            .spawn(BoneSocket::new(BoneSocketTarget::Entity(upstream.into())))
+            .id();
+        let relay = world.spawn(ChildOf(socket)).id();
+        let collider = world
+            .spawn((
+                SpringCollider3d::Sphere {
+                    offset: Vec3::ZERO,
+                    radius: 0.3,
+                },
+                Transform3d::from_translation(Vec3::X),
+            ))
+            .id();
+        let attached = if socket_moves_root {
+            joints[0]
+        } else {
+            collider
+        };
+        world.entity_mut(attached).insert(ChildOf(relay));
+        world.spawn(SpringBone3d {
+            gravity: Vec3::ZERO,
+            colliders: vec![collider.into()],
+            ..SpringBone3d::new(joints.iter().copied())
+        });
+        tick(&mut app);
+        assert_eq!(
+            orientation(&app, joints[0]),
+            Quat::IDENTITY,
+            "socket_moves_root={socket_moves_root}"
+        );
+
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(source)
+            .unwrap()
+            .translation = Vec3::ZERO;
+        tick(&mut app);
+        let tip = position(&app, joints[1]);
+        assert!(
+            tip.distance(Vec3::X) >= 0.31999,
+            "socket_moves_root={socket_moves_root}: {tip:?}"
+        );
+    }
+}
+
+#[test]
+fn springs_test_world_clearance_under_a_nonuniform_bone_parent() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn(Transform3d::from_scale(Vec3::new(10.0, 1.0, 1.0)))
+        .id();
+    world.entity_mut(joints[0]).insert(ChildOf(parent));
+    let sphere = world
+        .spawn((
+            SpringCollider3d::Sphere {
+                offset: Vec3::ZERO,
+                radius: 0.5,
+            },
+            Transform3d::from_xyz(8.0, 0.0, 0.0),
+        ))
+        .id();
+    world.spawn(SpringBone3d {
+        gravity: Vec3::ZERO,
+        ..SpringBone3d::new(joints.iter().copied())
+    });
+    tick(&mut app);
+    assert_eq!(position(&app, joints[1]), Vec3::X * 10.0);
+    assert_eq!(orientation(&app, joints[0]), Quat::IDENTITY);
+
+    let center = Vec3::X * 10.0;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(sphere)
+        .unwrap()
+        .translation = center;
+    tick(&mut app);
+    let tip = position(&app, joints[1]);
+    assert!(tip.distance(center) >= 0.51999, "{tip:?}");
+    assert!((Vec3::new(tip.x / 10.0, tip.y, tip.z).length() - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn springs_find_a_feasible_tangent_when_a_contact_push_hits_the_cone_limit() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+    let world = app.world_mut().unwrap();
+    let center = Quat::from_rotation_z(25.0_f32.to_radians()) * Vec3::X;
+    let limit = 30.0_f32.to_radians();
+    world.spawn((
+        Transform3d::from_translation(center),
+        SpringCollider3d::Sphere {
+            offset: Vec3::ZERO,
+            radius: 0.2,
+        },
+    ));
+    world.spawn(SpringBone3d {
+        gravity: Vec3::Y * 20_000.0,
+        stiffness: 0.0,
+        radius: 0.0,
+        max_angle: limit,
+        ..SpringBone3d::new(joints.iter().copied())
+    });
+    app.update_with_delta(Duration::from_secs_f64(1.0 / 120.0))
+        .unwrap();
+    let tip = position(&app, joints[1]);
+    assert!(tip.distance(center) >= 0.19999, "{tip:?}");
+    assert!(tip.x >= limit.cos() - 1e-5, "{tip:?}");
+    assert!(
+        (tip.length() - 1.0).abs() < 1e-5 && tip.z.abs() > 0.1,
+        "{tip:?}"
+    );
+}
+
+#[test]
+fn springs_refine_clearance_when_the_feasible_cone_arc_is_narrow() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+    let world = app.world_mut().unwrap();
+    let limit = 30.0_f32.to_radians();
+    let center = Quat::from_rotation_x(22.5_f32.to_radians())
+        * (Quat::from_rotation_z(25.0_f32.to_radians()) * Vec3::X);
+    let radius = 0.923;
+    world.spawn((
+        Transform3d::from_translation(center),
+        SpringCollider3d::Sphere {
+            offset: Vec3::ZERO,
+            radius,
+        },
+    ));
+    world.spawn(SpringBone3d {
+        gravity: Vec3::Y * 20_000.0,
+        stiffness: 0.0,
+        radius: 0.0,
+        max_angle: limit,
+        ..SpringBone3d::new(joints.iter().copied())
+    });
+    app.update_with_delta(Duration::from_secs_f64(1.0 / 120.0))
+        .unwrap();
+    let tip = position(&app, joints[1]);
+    assert!(tip.distance(center) >= radius - 1e-5, "{tip:?}");
+    assert!(tip.x >= limit.cos() - 1e-5, "{tip:?}");
+}
+
+#[test]
+fn springs_drop_history_when_removed_and_reinserted_between_solves() {
+    let mut app = app();
+    let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+    let spring = SpringBone3d::new(joints.iter().copied());
+    let owner = app.world_mut().unwrap().spawn(spring.clone()).id();
+    tick(&mut app);
+    let initial = orientation(&app, joints[0]);
+    for _ in 0..24 {
+        tick(&mut app);
+    }
+    assert!(position(&app, joints[1]).y < -0.1);
+
+    let mut owner = app.world_mut().unwrap().entity_mut(owner);
+    owner.remove::<SpringBone3d>().insert(spring);
+    tick(&mut app);
+    assert_eq!(orientation(&app, joints[0]), initial);
 }
 
 #[test]

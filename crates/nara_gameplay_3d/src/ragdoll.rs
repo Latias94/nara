@@ -1,10 +1,13 @@
 //! Fixed-step rigid body simulation for the live joint entities of a 3D skeleton.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId,
+    PluginError, PluginId, SpatialDiscontinuity,
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
@@ -17,16 +20,16 @@ use nara_ecs::{
     },
 };
 use nara_physics3d::{
-    Collider3d, ColliderOffset3d, CollisionGroups3d, Joint3d, JointKind3d, MassProperties3d,
-    PHYSICS_3D_PLUGIN_ID, Physics3dSet, PhysicsInterpolation, PhysicsPose3d, PhysicsWorld3d,
-    RigidBody3d, Velocity3d,
+    CharacterController3d, CharacterMotor3d, Collider3d, ColliderOffset3d, CollisionGroups3d,
+    Joint3d, JointKind3d, MassProperties3d, PHYSICS_3D_PLUGIN_ID, Physics3dSet, PhysicsBodyOwner3d,
+    PhysicsInterpolation, PhysicsPose3d, PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_scene::{
     animation::{AnimationHydrationSet, AnimationSet},
     spatial::{ChildOf, SpatialSet, Transform3d, propagate_spatial_3d},
 };
 
-use crate::pose::PosePostProcessSet;
+use crate::{pose::PosePostProcessSet, retarget::AnimationRetargetSet};
 
 /// Chooses how animation and the physics simulation drive the skeleton.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -176,8 +179,10 @@ impl RagdollBodies3d {
             if let Some(mut local) = world.get_mut::<Transform3d>(bone) {
                 // Preserve writes made since the previous pose pass, independently per channel.
                 let mut base = *local;
-                if base.translation == saved.output.translation {
-                    base.translation = saved.base.translation;
+                for axis in 0..3 {
+                    if base.translation[axis] == saved.output.translation[axis] {
+                        base.translation[axis] = saved.base.translation[axis];
+                    }
                 }
                 if base.rotation == saved.output.rotation {
                     base.rotation = saved.base.rotation;
@@ -198,7 +203,7 @@ pub const RAGDOLL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.gameplay.ragdoll-
 pub enum Ragdoll3dSet {
     /// Restores animation inputs before fixed or virtual animation. Undo later pose constraints first.
     RestorePose,
-    /// Reconciles proxy bodies and joints after fixed animation and ahead of the physics step.
+    /// Reconciles proxies after fixed animation and character motion, before body synchronization.
     PrepareBodies,
     /// Publishes physics poses during fixed finalization and again in PostUpdate, before IK.
     ApplyPose,
@@ -228,9 +233,10 @@ impl Plugin for Ragdoll3dPlugin {
                         .before(AnimationSet::Fixed),
                     prepare_bodies
                         .in_set(Ragdoll3dSet::PrepareBodies)
-                        .after(FixedUpdateSet::Prepare)
-                        .after(SpatialSet::BeforeFixed)
-                        .before(FixedUpdateSet::Simulate),
+                        .in_set(Physics3dSet::Step)
+                        .after(AnimationRetargetSet)
+                        .after(Physics3dSet::DriveCharacters)
+                        .before(Physics3dSet::SimulateBodies),
                     apply_pose
                         .in_set(Ragdoll3dSet::ApplyPose)
                         .in_set(FixedUpdateSet::Finalize)
@@ -266,6 +272,7 @@ struct BoneProxy {
     entity: Entity,
     owner: Entity,
     animated: PhysicsPose3d,
+    discontinuity: u64,
     kinematic_velocity: Option<Velocity3d>,
     auto_joint: Option<(Entity, [PhysicsPose3d; 2])>,
     saved: Option<SavedPose>,
@@ -277,6 +284,7 @@ impl BoneProxy {
             .spawn((
                 input.kind,
                 pose_transform(input.animated),
+                PhysicsBodyOwner3d(input.body_owner),
                 Collider3d::from(input.spec.shape),
                 ColliderOffset3d(input.spec.collider_offset),
                 input.groups,
@@ -289,6 +297,7 @@ impl BoneProxy {
             entity,
             owner: input.spec.ragdoll,
             animated: input.animated,
+            discontinuity: input.discontinuity,
             kinematic_velocity: (input.kind == RigidBody3d::Kinematic).then(Velocity3d::default),
             auto_joint: None,
             saved: None,
@@ -296,36 +305,51 @@ impl BoneProxy {
     }
 
     fn synchronize(&mut self, world: &mut World, input: &BodyInput, dt: f32) {
+        let previous = world
+            .resource::<PhysicsWorld3d>()
+            .body_pose(self.entity)
+            .unwrap_or(self.animated);
         let Ok(mut proxy) = world.get_entity_mut(self.entity) else {
             return;
         };
         let kinematic = input.kind == RigidBody3d::Kinematic;
-        let velocity = self
-            .kinematic_velocity
-            .map_or_else(Velocity3d::default, |last| {
-                if !kinematic && same_pose(self.animated, input.animated) {
-                    // A mode change between animation samples should inherit the last completed motion.
-                    last
-                } else {
-                    pose_velocity(
-                        self.animated,
-                        input.animated,
-                        input.spec.collider_offset.translation,
-                        dt,
-                    )
-                }
-            });
+        let snapped = self.discontinuity != input.discontinuity;
+        let continuous = self.kinematic_velocity.filter(|_| !snapped);
+        let velocity = continuous.map_or_else(Velocity3d::default, |last| {
+            if !kinematic && same_pose(self.animated, input.animated) {
+                // A mode change between animation samples inherits the last completed motion.
+                last
+            } else {
+                pose_velocity(
+                    previous,
+                    input.animated,
+                    input.spec.collider_offset.translation,
+                    dt,
+                )
+            }
+        });
         if kinematic || self.kinematic_velocity.is_some() {
-            update_component(&mut proxy, pose_transform(input.animated));
+            // The dynamic step consumes the current animation delta from the committed pose.
+            let start = if !kinematic && continuous.is_some() {
+                previous
+            } else {
+                input.animated
+            };
+            update_component(&mut proxy, pose_transform(start));
             update_component(&mut proxy, velocity);
+            if kinematic && snapped {
+                proxy.insert(Teleport3d);
+            }
         }
         update_component(&mut proxy, input.kind);
+        update_component(&mut proxy, PhysicsBodyOwner3d(input.body_owner));
         update_component(&mut proxy, Collider3d::from(input.spec.shape));
         update_component(&mut proxy, ColliderOffset3d(input.spec.collider_offset));
         update_component(&mut proxy, MassProperties3d::mass(input.spec.mass));
         update_component(&mut proxy, input.groups);
         self.kinematic_velocity = kinematic.then_some(velocity);
         self.animated = input.animated;
+        self.discontinuity = input.discontinuity;
     }
 
     fn synchronize_joint(&mut self, world: &mut World, parent: Option<JointParent>) {
@@ -409,6 +433,8 @@ struct BodyInput {
     bone: Entity,
     spec: PhysicalBone3d,
     animated: PhysicsPose3d,
+    body_owner: Entity,
+    discontinuity: u64,
     kind: RigidBody3d,
     groups: CollisionGroups3d,
 }
@@ -423,6 +449,7 @@ struct JointParent {
 struct BodyWork {
     inputs: Vec<BodyInput>,
     hierarchy: Hierarchy,
+    rig_hierarchy: Hierarchy,
 }
 
 type ActiveBones = QueryState<(Entity, &'static PhysicalBone3d, &'static Transform3d)>;
@@ -439,16 +466,35 @@ fn prepare_bodies(world: &mut World, query: &mut ActiveBones, mut work: Local<Bo
         }
         let Some(animated) = work
             .hierarchy
-            .frame(|entity| world.get::<Transform3d>(entity).copied())
+            .frame(|_, entity| world.get::<Transform3d>(entity).copied())
             .and_then(|parent| parent.world_pose(local))
         else {
             continue;
         };
+        let separate_rig = !work.hierarchy.visited.contains(&spec.ragdoll)
+            && work.rig_hierarchy.collect(world, spec.ragdoll).is_some();
+        let lineage = work
+            .rig_hierarchy
+            .lineage(spec.ragdoll)
+            .filter(|entity| separate_rig && !work.hierarchy.visited.contains(entity))
+            .chain(work.hierarchy.lineage(bone));
+        let body_owner = lineage
+            .clone()
+            .find(|&entity| {
+                (world.get::<CharacterMotor3d>(entity).is_some()
+                    || world.get::<CharacterController3d>(entity).is_some())
+                    && world.get::<ChildOf>(entity).is_none()
+                    && world.get::<Disabled>(entity).is_none()
+            })
+            .unwrap_or(spec.ragdoll);
+        let discontinuity = discontinuity_stamp(world, lineage);
         let groups = owner.collision_groups;
         work.inputs.push(BodyInput {
             bone,
             spec,
             animated,
+            body_owner,
+            discontinuity,
             kind: if owner.mode.weight() > 0.0 {
                 RigidBody3d::Dynamic
             } else {
@@ -502,6 +548,22 @@ fn prepare_bodies(world: &mut World, query: &mut ActiveBones, mut work: Local<Bo
     });
 }
 
+fn discontinuity_stamp(world: &World, lineage: impl Iterator<Item = Entity>) -> u64 {
+    let mut stamp = DefaultHasher::new();
+    for entity in lineage {
+        let generation = world
+            .get::<SpatialDiscontinuity>(entity)
+            .map_or(0, SpatialDiscontinuity::generation);
+        // Physics replaces an accepted Teleport3d with one generation increment this tick.
+        let pending = u64::from(world.get::<Teleport3d>(entity).is_some());
+        let generation = generation.saturating_add(pending);
+        if generation != 0 {
+            (entity, generation).hash(&mut stamp);
+        }
+    }
+    stamp.finish()
+}
+
 fn enabled_owner(world: &World, spec: PhysicalBone3d) -> Option<&Ragdoll3d> {
     let owner = world.get::<Ragdoll3d>(spec.ragdoll)?;
     (spec.enabled && owner.enabled && world.get::<Disabled>(spec.ragdoll).is_none())
@@ -509,11 +571,18 @@ fn enabled_owner(world: &World, spec: PhysicalBone3d) -> Option<&Ragdoll3d> {
 }
 
 fn restore_pose(world: &mut World) {
-    world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| bodies.restore(world));
+    restore_base_pose(world);
+}
+
+pub(crate) fn restore_base_pose(world: &mut World) -> bool {
+    world
+        .try_resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| bodies.restore(world))
+        .unwrap_or(false)
 }
 
 struct PoseInput {
     bone: Entity,
+    owner: Entity,
     depth: usize,
     physical: PhysicsPose3d,
     weight: f32,
@@ -523,7 +592,7 @@ struct PoseInput {
 struct PoseWork {
     hierarchy: Hierarchy,
     inputs: Vec<PoseInput>,
-    physical_locals: EntityHashMap<Transform3d>,
+    physical_locals: EntityHashMap<(Entity, Transform3d)>,
 }
 
 fn apply_pose(world: &mut World, mut work: Local<PoseWork>) -> Result<(), BevyError> {
@@ -552,6 +621,7 @@ fn apply_pose(world: &mut World, mut work: Local<PoseWork>) -> Result<(), BevyEr
             {
                 work.inputs.push(PoseInput {
                     bone,
+                    owner: proxy.owner,
                     depth,
                     physical,
                     weight,
@@ -565,24 +635,37 @@ fn apply_pose(world: &mut World, mut work: Local<PoseWork>) -> Result<(), BevyEr
             let Some(&base) = world.get::<Transform3d>(input.bone) else {
                 continue;
             };
-            // Build the full physics pose parent first, then blend in local space. Using a
-            // partly blended parent here would apply some of its displacement again to the child.
             if work.hierarchy.collect(world, input.bone).is_none() {
                 continue;
             }
+            // Within one rig, blend between two local skeletons. Across rigs, the other rig's
+            // actual output is the frame into which this rig needs to place its bodies.
+            let shared_ancestors = work
+                .hierarchy
+                .ancestors
+                .iter()
+                .take_while(|entity| {
+                    work.physical_locals
+                        .get(*entity)
+                        .is_none_or(|(owner, _)| *owner == input.owner)
+                })
+                .count();
             let Some(physical) = work
                 .hierarchy
-                .frame(|ancestor| {
-                    work.physical_locals
-                        .get(&ancestor)
-                        .or_else(|| world.get::<Transform3d>(ancestor))
-                        .copied()
+                .frame(|depth, ancestor| {
+                    if depth < shared_ancestors
+                        && let Some((_, pose)) = work.physical_locals.get(&ancestor)
+                    {
+                        return Some(*pose);
+                    }
+                    world.get::<Transform3d>(ancestor).copied()
                 })
                 .and_then(|parent| parent.local_pose(input.physical, base.scale))
             else {
                 continue;
             };
-            work.physical_locals.insert(input.bone, physical);
+            work.physical_locals
+                .insert(input.bone, (input.owner, physical));
             let output = if input.weight == 1.0 {
                 physical
             } else {
@@ -640,14 +723,20 @@ impl Hierarchy {
         Some(self.ancestors.len())
     }
 
-    fn frame(&self, local: impl Fn(Entity) -> Option<Transform3d>) -> Option<ParentFrame> {
+    fn lineage(&self, entity: Entity) -> impl Iterator<Item = Entity> + Clone + '_ {
+        std::iter::once(entity).chain(self.ancestors.iter().copied())
+    }
+
+    fn frame(&self, local: impl Fn(usize, Entity) -> Option<Transform3d>) -> Option<ParentFrame> {
         let mut affine = Affine3A::IDENTITY;
         let mut rotation = Quat::IDENTITY;
         for transform in self
             .ancestors
             .iter()
+            .copied()
+            .enumerate()
             .rev()
-            .filter_map(|&entity| local(entity))
+            .filter_map(|(depth, entity)| local(depth, entity))
         {
             if !transform.rotation.is_finite() {
                 return None;

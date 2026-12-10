@@ -197,23 +197,38 @@ impl PhysicsWorld3d {
         delta: Duration,
         filter: PhysicsQueryFilter3d,
     ) -> Result<CharacterMovement3d, PhysicsError> {
-        let Some(mass) = character.push_mass.filter(|_| !delta.is_zero()) else {
-            return self.move_character(character, pose, displacement, delta, filter);
-        };
+        self.move_character_and_push_matching(character, pose, displacement, delta, filter, |_| {
+            true
+        })
+    }
+
+    pub(super) fn move_character_and_push_matching(
+        &mut self,
+        character: &CharacterController3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+        delta: Duration,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<CharacterMovement3d, PhysicsError> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         let seconds = delta.as_secs_f32();
-        if !(displacement / seconds).length_squared().is_finite() {
+        let mass = character.push_mass.filter(|_| !delta.is_zero());
+        if mass.is_some() && !(displacement / seconds).length_squared().is_finite() {
             return Err(PhysicsError::InvalidDisplacement);
         }
         let mut hits = Vec::new();
-        let movement = self.with_queries(filter, |queries| {
+        let movement = self.with_queries_matching(filter, &include, |queries| {
             character.sweep(queries, pose, native_vector(displacement), seconds, |hit| {
-                hits.push(hit)
+                if mass.is_some() {
+                    hits.push(hit);
+                }
             })
         })?;
-        if !hits.is_empty() {
-            let predicate =
-                |_, collider: &Collider| filter.includes(collider) && !collider.is_sensor();
+        if let Some(mass) = mass.filter(|_| !hits.is_empty()) {
+            let predicate = |_, collider: &Collider| {
+                filter.includes(collider, &include) && !collider.is_sensor()
+            };
             let native = &mut self.native;
             let mut queries = native.broad_phase.as_query_pipeline_mut(
                 native.narrow_phase.query_dispatcher(),

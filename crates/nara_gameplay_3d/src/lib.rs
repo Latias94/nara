@@ -38,8 +38,8 @@ pub use ragdoll::{
     Ragdoll3dPlugin, Ragdoll3dSet, RagdollBodies3d, RagdollMode,
 };
 pub use retarget::{
-    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetError,
-    AnimationRetargetMap, AnimationRetargetPlugin, AnimationRetargetSet, AnimationRetargetSource,
-    BoneRetargetRule, BoundAnimationRetargetMap, HumanoidBone, RetargetRootMotion, RetargetTwist,
-    SkeletalAnimationClip,
+    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetBindFailed,
+    AnimationRetargetClock, AnimationRetargetError, AnimationRetargetMap, AnimationRetargetPlugin,
+    AnimationRetargetSet, AnimationRetargetSource, BoneRetargetRule, BoundAnimationRetargetMap,
+    HumanoidBone, RetargetRootMotion, RetargetTwist, SkeletalAnimationClip,
 };

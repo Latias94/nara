@@ -1,4 +1,7 @@
-use nara_asset::model::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology};
+use nara_asset::{
+    Asset, AssetProductRef, AssetServer, Assets, Handle,
+    model::{Indices, Material3dAsset, MaterialAlphaMode, MeshAsset, MeshTopology},
+};
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Component, Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
 use nara_render_core::PresentedRay3d;
@@ -7,10 +10,11 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
 use nara_render_core::scene3d::{PresentedMeshDraw, PresentedMeshes3d, StandardMaterial};
-use nara_render_data::{LodGroup3d, Mesh3d};
+use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d};
 
 /// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
 /// Direct world rays use the authored mesh and its propagated world transform.
+/// Visible `MultiMesh3d` instances report their host entity.
 /// Both modes use bind-pose positions without skinning or morph deformation.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pickable3d {
@@ -33,9 +37,22 @@ type MeshInstance = (
     Has<LodGroup3d>,
 );
 
+type MultiMeshHost = (
+    Entity,
+    &'static MultiMesh3d,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+    Option<&'static StandardMaterial>,
+    Option<&'static RenderLayers>,
+);
+
 #[derive(SystemParam)]
 pub(super) struct MeshPicker<'w, 's> {
     meshes: Query<'w, 's, MeshInstance>,
+    multi_meshes: Query<'w, 's, MultiMeshHost>,
+    mesh_assets: Option<Res<'w, Assets<MeshAsset>>>,
+    material_assets: Option<Res<'w, Assets<Material3dAsset>>>,
+    asset_server: Option<Res<'w, AssetServer>>,
     pickable: Query<'w, 's, (Entity, &'static Pickable3d)>,
     entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
@@ -128,7 +145,8 @@ impl MeshPicker<'_, '_> {
         self.closest(
             ray,
             max_distance,
-            self.authored(layers, depth, presented.is_some()),
+            self.authored(layers, depth, presented.is_some())
+                .chain(self.authored_instances(layers, depth)),
         )
     }
 
@@ -163,6 +181,69 @@ impl MeshPicker<'_, '_> {
                 })
             },
         )
+    }
+
+    fn authored_instances(
+        &self,
+        layers: Option<RenderLayers>,
+        depth: bool,
+    ) -> impl Iterator<Item = Candidate<'_>> {
+        self.multi_meshes
+            .iter()
+            .filter_map(
+                move |(entity, multi, global, visibility, standard, render_layers)| {
+                    let instances = multi.visible_instances();
+                    if !visibility.get()
+                        || instances.is_empty()
+                        || layers.is_some_and(|layers| {
+                            !render_layers
+                                .copied()
+                                .unwrap_or(RenderLayers(multi.layers))
+                                .intersects(layers)
+                        })
+                    {
+                        return None;
+                    }
+                    let mesh = self.resident_asset(
+                        self.mesh_assets.as_deref(),
+                        multi.mesh,
+                        multi.mesh_source,
+                    )?;
+                    let material = self
+                        .resident_asset(
+                            self.material_assets.as_deref(),
+                            multi.material,
+                            multi.material_source,
+                        )
+                        .or_else(|| standard.map(|material| material.0.as_ref()))
+                        .map(Material3dAsset::descriptor);
+                    let surface = self.surface(
+                        entity,
+                        depth,
+                        material.map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                        material.is_some_and(|material| material.double_sided),
+                    )?;
+                    let parent = global.affine();
+                    Some(instances.iter().map(move |instance| Candidate {
+                        entity,
+                        mesh,
+                        transform: parent * instance.transform,
+                        surface,
+                    }))
+                },
+            )
+            .flatten()
+    }
+
+    fn resident_asset<'a, T: Asset>(
+        &self,
+        assets: Option<&'a Assets<T>>,
+        handle: Option<Handle<T>>,
+        source: Option<AssetProductRef>,
+    ) -> Option<&'a T> {
+        let assets = assets?;
+        let handle = handle.or_else(|| self.asset_server.as_ref()?.get_product_handle(source?))?;
+        assets.get(handle)
     }
 
     fn surface(

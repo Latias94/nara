@@ -23,7 +23,8 @@ const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime);
 
 /// Gameplay audio player updates in fixed-step finalization, after [`SpatialSet::AfterFixed`].
-/// Order systems that supply obstruction factors before this set to apply them in the same step.
+/// Realtime audio player updates in [`CoreStage::Last`] use the latest propagated poses.
+/// Order obstruction producers before this set in the relevant schedule.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
 pub struct AudioSpatialSet;
 
@@ -109,7 +110,11 @@ impl Plugin for AudioPlugin {
         )?;
         app.add_systems(
             CoreStage::Last,
-            (advance_realtime_clock, update_realtime_players).chain(),
+            (
+                advance_realtime_clock,
+                update_realtime_players.in_set(AudioSpatialSet),
+            )
+                .chain(),
         )?;
         Ok(())
     }

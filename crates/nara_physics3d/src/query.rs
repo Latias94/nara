@@ -25,9 +25,15 @@ pub struct PhysicsQueryFilter3d {
 }
 
 impl PhysicsQueryFilter3d {
-    pub(super) fn includes(self, collider: &Collider) -> bool {
-        let entity = Some(Entity::from_bits(collider.user_data as u64));
-        self.exclude != entity && !self.exclude_entities.contains(&entity)
+    pub(super) fn includes(
+        self,
+        collider: &Collider,
+        include: impl FnOnce(Entity) -> bool,
+    ) -> bool {
+        let entity = Entity::from_bits(collider.user_data as u64);
+        self.exclude != Some(entity)
+            && !self.exclude_entities.contains(&Some(entity))
+            && include(entity)
     }
 
     pub(super) fn native<'a>(
@@ -93,8 +99,20 @@ impl PhysicsWorld3d {
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
     ) -> Result<bool, PhysicsError> {
+        self.intersects_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
+    }
+
+    /// Tests a solid ray while also selecting colliders by their ECS entity.
+    pub fn intersects_ray_with_predicate(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<bool, PhysicsError> {
         let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.with_queries(filter, |query| {
+        Ok(self.with_queries_matching(filter, include, |query| {
             query
                 .cast_ray(&ray, max_distance.next_up(), true)
                 .is_some_and(|(_, distance)| distance <= max_distance)
@@ -198,16 +216,9 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<ShapeHit3d>, PhysicsError> {
-        let predicate = |handle, collider: &Collider| {
-            filter.includes(collider) && self.collider_entity(handle).is_some_and(&include)
-        };
-        self.sweep(
-            self.native
-                .query_pipeline_with_filter(filter.native(&predicate)),
-            shape,
-            pose,
-            displacement,
-        )
+        self.with_queries_matching(filter, include, |query| {
+            self.sweep(query, shape, pose, displacement)
+        })
     }
 
     fn sweep(
@@ -262,7 +273,16 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         run: impl FnOnce(QueryPipeline<'_>) -> T,
     ) -> T {
-        let predicate = |_, collider: &Collider| filter.includes(collider);
+        self.with_queries_matching(filter, |_| true, run)
+    }
+
+    pub(super) fn with_queries_matching<T>(
+        &self,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+        run: impl FnOnce(QueryPipeline<'_>) -> T,
+    ) -> T {
+        let predicate = |_, collider: &Collider| filter.includes(collider, &include);
         run(self
             .native
             .query_pipeline_with_filter(filter.native(&predicate)))

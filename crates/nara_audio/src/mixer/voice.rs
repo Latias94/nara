@@ -5,7 +5,7 @@ use std::sync::{
 
 use kira::{
     Frame, PlaySoundError, Tween,
-    effect::{Effect, EffectBuilder},
+    effect::Effect,
     info::Info,
     sound::{Sound, SoundData},
     track::TrackHandle,
@@ -144,7 +144,7 @@ pub(crate) struct RoutedVoice<H> {
     pub(crate) handle: H,
     pause_gate: PauseGate,
     status: Arc<VoiceStatus>,
-    filter: Option<FilterControl>,
+    filter: Option<FilterHandle>,
     send_bus: Option<VoiceSendBus>,
     send_control: Option<VoiceSendControl>,
 }
@@ -174,11 +174,8 @@ impl<H> RoutedVoice<H> {
 
     pub(crate) fn set_occlusion(&mut self, low_pass: OcclusionLowPass, fade: Tween) {
         if let Some(filter) = &mut self.filter {
-            filter.handle.set_cutoff(low_pass.cutoff_hz, fade);
-            filter.handle.set_mix(f32::from(low_pass.enabled), fade);
-            if low_pass.enabled {
-                filter.engaged.store(true, Ordering::Release);
-            }
+            filter.set_cutoff(low_pass.cutoff_hz, fade);
+            filter.set_mix(f32::from(low_pass.enabled), fade);
         }
     }
 
@@ -209,11 +206,6 @@ impl<H> RoutedVoice<H> {
 
 fn has_wet_send(levels: &SpatialSendLevels) -> bool {
     levels.iter().any(|send| send.level > 0.0)
-}
-
-struct FilterControl {
-    handle: FilterHandle,
-    engaged: Arc<AtomicBool>,
 }
 
 /// Kira retires `Sound`s at callback boundaries. Keep a bounded set of replaceable slots on each
@@ -294,22 +286,18 @@ impl VoiceSlots {
             pending_send_tap: OwnedSlot::new(),
         });
         // The player can gain an occlusion component after starting. Build its filter once.
-        let (effect, filter) = if let Some(low_pass) = config.occlusion {
-            let (effect, handle) = FilterBuilder {
-                mode: FilterMode::LowPass,
-                cutoff: low_pass.cutoff_hz,
-                resonance: 0.0,
-                mix: f32::from(low_pass.enabled),
-            }
-            .build();
-            let engaged = Arc::new(AtomicBool::new(low_pass.enabled));
-            (
-                Some((effect, engaged.clone())),
-                Some(FilterControl { handle, engaged }),
-            )
-        } else {
-            (None, None)
-        };
+        let (effect, filter) = config
+            .occlusion
+            .map(|low_pass| {
+                FilterBuilder {
+                    mode: FilterMode::LowPass,
+                    cutoff: low_pass.cutoff_hz,
+                    resonance: 0.0,
+                    mix: f32::from(low_pass.enabled),
+                }
+                .build_occlusion()
+            })
+            .unzip();
         let send_bus = config.spatial_sends.and(self.send_bus.as_ref());
         let (send_control, send_tap) = send_bus
             .zip(config.spatial_sends.filter(has_wet_send))
@@ -399,7 +387,7 @@ impl Sound for SlotSound {
 
 struct RoutedSound {
     sound: Box<dyn Sound>,
-    effect: Option<(Box<dyn Effect>, Arc<AtomicBool>)>,
+    effect: Option<Box<dyn Effect>>,
     status: Arc<VoiceStatus>,
     pause_gate: PauseGate,
     audible: Arc<AtomicBool>,
@@ -415,9 +403,7 @@ impl RoutedSound {
                 .clock
                 .skips(self.status.realtime.load(Ordering::Relaxed));
         self.sound.on_start_processing();
-        if let Some((effect, engaged)) = &mut self.effect
-            && engaged.load(Ordering::Acquire)
-        {
+        if let Some(effect) = &mut self.effect {
             effect.on_start_processing();
         }
         if self.send_tap.is_none() && self.status.active() {
@@ -441,9 +427,7 @@ impl RoutedSound {
             out.fill(Frame::ZERO);
         } else {
             self.sound.process(out, dt, info);
-            if let Some((effect, engaged)) = &mut self.effect
-                && engaged.load(Ordering::Acquire)
-            {
+            if let Some(effect) = &mut self.effect {
                 effect.process(out, dt, info);
             }
             if self.audible.load(Ordering::Relaxed) {

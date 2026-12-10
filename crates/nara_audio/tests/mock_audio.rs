@@ -1083,6 +1083,36 @@ fn spatial_occlusion_filters_only_one_voice_on_a_shared_bus_and_recovers_clear_a
 }
 
 #[test]
+fn spatial_occlusion_crossfades_keep_a_correlated_signal_at_unity_gain() {
+    let (mut world, mut schedule) = runtime();
+    let clip = add_tone(&mut world, 1_000);
+    world.spawn((AudioListener3d, GlobalTransform3d::IDENTITY));
+    let emitter = spawn_spatial_voice(&mut world, clip, Vec3::ZERO);
+    world.entity_mut(emitter).insert(AudioOcclusion3d {
+        max_gain_attenuation_db: 0.0,
+        ..Default::default()
+    });
+    schedule.run(&mut world);
+    advance(&mut world, &mut schedule, 20);
+    let clear = meter(&world, &AudioBusId::SFX).peak_left;
+    assert!(clear > 0.1);
+
+    for factor in [1.0, 0.0, 1.0] {
+        world
+            .get_mut::<AudioOcclusion3d>(emitter)
+            .unwrap()
+            .occlusion_factor = factor;
+        schedule.run(&mut world);
+        for _ in 0..20 {
+            advance(&mut world, &mut schedule, 1);
+            let ratio = meter(&world, &AudioBusId::SFX).peak_left / clear;
+            assert!(ratio <= 1.01, "factor {factor}, peak ratio {ratio}");
+        }
+        assert_level(meter(&world, &AudioBusId::SFX).peak_left, clear);
+    }
+}
+
+#[test]
 fn spatial_occlusion_applies_decibels_independently_of_filtering() {
     let (mut world, mut schedule) = runtime();
     let clip = add_clip(&mut world, alternating_tone_wav(1_000));

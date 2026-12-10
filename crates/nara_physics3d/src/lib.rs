@@ -24,7 +24,7 @@ mod simulation;
 pub mod stateless;
 pub mod vehicle;
 
-use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
+use bevy_ecs::prelude::{Component, Entity, IntoScheduleConfigs, SystemSet};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
@@ -82,8 +82,12 @@ const PHYSICS_3D_DECLARATION: PluginDeclaration =
 pub enum Physics3dSet {
     /// Restores authoritative local poses before fixed-step gameplay prepares motion.
     RestoreTransforms,
-    /// Synchronizes ECS inputs, steps physics, and publishes poses, velocities, and events.
+    /// Drive, synchronize, simulate, and publish fixed-step results.
     Step,
+    /// Commits the character motors' root transforms using the latest committed colliders.
+    DriveCharacters,
+    /// Synchronizes ECS bodies, steps Rapier, and publishes poses, velocities, and events.
+    SimulateBodies,
 }
 
 /// Installs [`PhysicsWorld3d`] and shared [`CollisionEvent`] messages for fixed simulation.
@@ -109,6 +113,9 @@ impl Plugin for Physics3dPlugin {
                 (
                     Physics3dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
                     Physics3dSet::Step.in_set(PhysicsStep::ThreeD),
+                    (Physics3dSet::DriveCharacters, Physics3dSet::SimulateBodies)
+                        .chain()
+                        .in_set(Physics3dSet::Step),
                 ),
             )?
             .add_systems(
@@ -127,18 +134,21 @@ impl Plugin for Physics3dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    authored::hydrate_bodies,
-                    motor::drive_characters,
-                    propagate_physics_spatial,
-                    authored::hydrate_colliders,
-                    simulation::collect_body_edits,
-                    simulation::step_physics,
-                    simulation::write_back_dynamic_state,
-                    vehicle::write_wheel_visuals,
-                    propagate_physics_spatial,
-                )
-                    .chain()
-                    .in_set(Physics3dSet::Step),
+                    (authored::hydrate_bodies, motor::drive_characters)
+                        .chain()
+                        .in_set(Physics3dSet::DriveCharacters),
+                    (
+                        propagate_physics_spatial,
+                        authored::hydrate_colliders,
+                        simulation::collect_body_edits,
+                        simulation::step_physics,
+                        simulation::write_back_dynamic_state,
+                        vehicle::write_wheel_visuals,
+                        propagate_physics_spatial,
+                    )
+                        .chain()
+                        .in_set(Physics3dSet::SimulateBodies),
+                ),
             )?;
         let world = app.world_mut()?;
         register_spatial_3d(world);
@@ -230,6 +240,11 @@ pub enum RigidBody3d {
     /// enabled, edits to the local pose also request immediate placement.
     Dynamic,
 }
+
+/// Associates a separate body entity with the character or rig that owns it.
+/// The automatic character motor excludes bodies tagged with its own entity.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicsBodyOwner3d(pub Entity);
 
 /// Use the authored [`Transform3d`] as an immediate pose once, before the next physics step.
 ///

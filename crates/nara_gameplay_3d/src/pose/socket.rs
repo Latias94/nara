@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use nara_core::Affine3A;
 use nara_ecs::{
     DetectChanges, DetectChangesMut, Entity, World,
-    bevy_ecs::{change_detection::Tick, error::BevyError},
+    bevy_ecs::{change_detection::Tick, entity_disabling::Disabled, error::BevyError},
 };
 use nara_scene::spatial::{
     ChildOf, Children, GlobalTransform3d, Transform3d, Visibility, propagate_spatial_3d,
@@ -15,6 +14,10 @@ use nara_render_data::{MeshSkin3d, ModelInstance3d};
 use super::{PoseState, hierarchy_path, math, parent_affine, propagate};
 
 pub use nara_render_data::{BoneSocket, BoneSocketTarget};
+
+pub(super) fn owns_pose(world: &World, entity: Entity) -> bool {
+    world.get::<BoneSocket>(entity).is_some() && world.get::<Disabled>(entity).is_none()
+}
 
 pub(super) fn resolve_target(world: &World, owner: Entity, socket: &BoneSocket) -> Option<Entity> {
     let joint = match &socket.target {
@@ -100,13 +103,8 @@ impl SocketPoses {
         self.paths.contains_key(&entity)
     }
 
-    pub(super) fn override_affine(&self, entity: Entity) -> Option<Affine3A> {
-        Some(
-            self.paths
-                .get(&entity)?
-                .iter()
-                .fold(Affine3A::IDENTITY, |affine, local| affine * local.affine()),
-        )
+    pub(super) fn override_path(&self, entity: Entity) -> Option<&[Transform3d]> {
+        self.paths.get(&entity).map(Vec::as_slice)
     }
 
     pub(super) fn reset(&mut self, world: &mut World) -> bool {

@@ -7,8 +7,8 @@ use nara_core::Vec3;
 use nara_scene::spatial::{ChildOf, Transform3d};
 
 use crate::{
-    CharacterController3d, CharacterMovement3d, CollisionGroups3d, PhysicsError, PhysicsPose3d,
-    PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
+    CharacterController3d, CharacterMovement3d, CollisionGroups3d, PhysicsBodyOwner3d,
+    PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
 };
 
 /// Opts a controller on a root entity into automatic movement. Set the world-space velocity
@@ -20,7 +20,7 @@ use crate::{
 pub struct CharacterMotor3d {
     /// World-space scene units per second. The motor integrates it over the fixed delta.
     pub velocity: Vec3,
-    /// The motor excludes its own body and inherits its collision groups when none are supplied.
+    /// The motor excludes its body and owned proxies. It inherits its body's groups by default.
     pub filter: PhysicsQueryFilter3d,
 }
 
@@ -48,6 +48,7 @@ pub(super) fn drive_characters(
     mut physics: ResMut<PhysicsWorld3d>,
     entities: Query<Entity, bevy_ecs::query::With<CharacterMotor3d>>,
     mut characters: Query<MotorInput>,
+    owners: Query<&PhysicsBodyOwner3d>,
     mut ordered: Local<Vec<Entity>>,
 ) {
     ordered.extend(entities.iter());
@@ -70,12 +71,13 @@ pub(super) fn drive_characters(
                 .controller
                 .ok_or(PhysicsError::InvalidCharacterBody)
                 .and_then(|controller| {
-                    physics.move_character_and_push(
+                    physics.move_character_and_push_matching(
                         controller,
                         base,
                         displacement,
                         time.delta(),
                         filter,
+                        |candidate| !owners.get(candidate).is_ok_and(|owner| owner.0 == entity),
                     )
                 })
         };
