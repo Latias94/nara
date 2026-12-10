@@ -114,6 +114,35 @@ fn round_trip<T: Schema + Default>(edited: T) {
 }
 
 #[test]
+fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
+    round_trip(Skeleton2d {
+        joints: vec![entity(4).into(), entity(3).into()],
+    });
+    round_trip(Bone2d::new(nara_core::Affine2::from_angle_translation(
+        0.45,
+        Vec2::new(-2.0, 0.5),
+    )));
+    round_trip(MeshSkin2d {
+        skeleton: Some(entity(5).into()),
+        normal_map: Some(AssetProductRef::primary(heightfield())),
+        normal_scale: 0.75,
+        ..Default::default()
+    });
+    round_trip(GpuParticleEmitter2d {
+        max_particles: 65_001,
+        shape: GpuParticleSpawnShape2d::Circle {
+            radius: 3.0,
+            ring_only: true,
+        },
+        seed: 99,
+        layers: RenderLayerMask::layer(63),
+        texture: Some(AssetProductRef::primary(heightfield())),
+        local_space: true,
+        ..Default::default()
+    });
+}
+
+#[test]
 fn terrain_source_requires_four_splat_layers() {
     for count in [0, 3, 5] {
         let source = Terrain3dSource {

@@ -9,6 +9,7 @@ use nara_reflect::Schema;
 use nara_scene::spatial::Transform2d;
 
 use crate::AlphaMode2d;
+pub use crate::SkinWeight2d;
 
 mod cooked;
 mod procedural;
@@ -56,29 +57,71 @@ struct Geometry {
     indices: Vec<u32>,
     bounds_min: Vec2,
     bounds_max: Vec2,
+    skin: Option<SkinWeights>,
+}
+
+#[derive(Debug, PartialEq)]
+struct SkinWeights {
+    vertices: Vec<SkinWeight2d>,
+    joint_count: usize,
 }
 
 impl Mesh2dAsset {
     pub fn new(vertices: Vec<Mesh2dVertex>, indices: Vec<u32>) -> Result<Self, Mesh2dError> {
+        Self::build(vertices, indices, None)
+    }
+
+    /// Builds weighted geometry with one set of influences per vertex. Nonzero weights must
+    /// be finite, nonnegative and sum to one within `1e-4`.
+    pub fn new_skinned(
+        vertices: Vec<Mesh2dVertex>,
+        indices: Vec<u32>,
+        skin_weights: Vec<SkinWeight2d>,
+    ) -> Result<Self, Mesh2dError> {
+        Self::build(vertices, indices, Some(skin_weights))
+    }
+
+    fn build(
+        vertices: Vec<Mesh2dVertex>,
+        indices: Vec<u32>,
+        skin_weights: Option<Vec<SkinWeight2d>>,
+    ) -> Result<Self, Mesh2dError> {
         validate_counts(vertices.len(), indices.len())?;
         let bounds = validate_geometry(
             vertices.iter().copied(),
             indices.iter().copied(),
             vertices.len(),
         )?;
-        Ok(Self::from_validated(vertices, indices, bounds))
+        let skin = skin_weights
+            .map(|weights| {
+                if weights.len() != vertices.len() {
+                    return Err(Mesh2dError::SkinWeightCount {
+                        vertices: vertices.len(),
+                        weights: weights.len(),
+                    });
+                }
+                let joint_count = validate_weights(weights.iter().copied())?;
+                Ok(SkinWeights {
+                    vertices: weights,
+                    joint_count,
+                })
+            })
+            .transpose()?;
+        Ok(Self::from_validated(vertices, indices, bounds, skin))
     }
 
     fn from_validated(
         vertices: Vec<Mesh2dVertex>,
         indices: Vec<u32>,
         (bounds_min, bounds_max): (Vec2, Vec2),
+        skin: Option<SkinWeights>,
     ) -> Self {
         Self(Arc::new(Geometry {
             vertices,
             indices,
             bounds_min,
             bounds_max,
+            skin,
         }))
     }
 
@@ -90,6 +133,17 @@ impl Mesh2dAsset {
     #[must_use]
     pub fn indices(&self) -> &[u32] {
         &self.0.indices
+    }
+
+    #[must_use]
+    pub fn skin_weights(&self) -> Option<&[SkinWeight2d]> {
+        self.0.skin.as_ref().map(|skin| skin.vertices.as_slice())
+    }
+
+    /// One past the largest joint index with nonzero weight. Unskinned meshes return zero.
+    #[must_use]
+    pub fn required_joint_count(&self) -> usize {
+        self.0.skin.as_ref().map_or(0, |skin| skin.joint_count)
     }
 
     #[must_use]
@@ -133,6 +187,10 @@ pub enum Mesh2dError {
     NonFiniteVertex { index: usize },
     #[error("mesh index {index} is outside the vertex list")]
     InvalidIndex { index: u32 },
+    #[error("mesh has {weights} sets of skin weights for {vertices} vertices")]
+    SkinWeightCount { vertices: usize, weights: usize },
+    #[error("mesh vertex {vertex} has invalid skin weights")]
+    InvalidSkinWeight { vertex: usize },
     #[error("invalid procedural mesh: {0}")]
     InvalidGeometry(&'static str),
     #[error("invalid cooked mesh: {0}")]
@@ -153,6 +211,25 @@ pub enum Mesh2dError {
     #[cfg(all(feature = "runtime", not(feature = "authoring")))]
     #[error("loading mesh source requires the 'authoring' feature")]
     SourceDisabled,
+}
+
+fn validate_weights(weights: impl IntoIterator<Item = SkinWeight2d>) -> Result<usize, Mesh2dError> {
+    let mut joint_count = 0;
+    for (vertex, skin) in weights.into_iter().enumerate() {
+        let sum: f32 = skin.weights.iter().sum();
+        if !sum.is_finite()
+            || (sum - 1.0).abs() > 1e-4
+            || skin.weights.iter().any(|&weight| weight < 0.0)
+        {
+            return Err(Mesh2dError::InvalidSkinWeight { vertex });
+        }
+        for (joint, weight) in skin.joints.into_iter().zip(skin.weights) {
+            if weight > 0.0 {
+                joint_count = joint_count.max(usize::from(joint) + 1);
+            }
+        }
+    }
+    Ok(joint_count)
 }
 
 fn validate_counts(vertex_count: usize, index_count: usize) -> Result<(), Mesh2dError> {

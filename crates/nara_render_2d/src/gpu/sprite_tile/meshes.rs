@@ -14,11 +14,11 @@ use crate::{
     camera::{CameraLayers2d, parallax::ParallaxScratch},
     material::SamplerDescriptor,
     mesh2d::{
-        Mesh2dAsset,
+        Mesh2dAsset, Mesh2dVertex,
         extract::{ExtractedMesh2d, ExtractedMeshes2d},
     },
     picking::hierarchy_root,
-    sprite::{PainterOrder, Sprite},
+    sprite::{PainterOrder, Sprite, sanitize_normal_scale},
     sprite_render::{
         NormalMapState,
         batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
@@ -32,32 +32,14 @@ use crate::{
 use nara_render_data::{AlphaMode2d, RenderLayers};
 
 use super::{
-    Draw, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource, NativeScene, Projection,
-    ViewLighting, append_uniform, canvas::CanvasViews, multi_mesh::MultiMeshUniform,
+    Draw, DrawGeometry, DrawPipelineKey, DrawPipelines, DrawPosition, DrawSource, NativeScene,
+    Projection, ViewLighting, append_uniform,
+    canvas::CanvasViews,
+    geometry::normal_encoding,
+    multi_mesh::MultiMeshUniform,
+    particles::{ExtractedEmitter, ParticleViewUniform},
+    skin::SkinnedVertex,
 };
-
-// Adapts indexed mesh attributes to the stock sprite fragment interface.
-pub(super) const VERTEX_SHADER: &str = r"
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
-    @location(1) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(
-    @location(0) position: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) x: vec2<f32>,
-    @location(4) y: vec2<f32>,
-    @location(5) origin: vec2<f32>,
-    @location(6) tint: vec4<f32>,
-) -> VertexOutput {
-    let clip = x * position.x + y * position.y + origin;
-    return VertexOutput(vec4(clip, 0.0, 1.0), color * tint, uv);
-}
-";
 
 #[derive(Clone, Copy)]
 enum Geometry {
@@ -68,6 +50,10 @@ enum Geometry {
     MultiMesh {
         source: usize,
         uniform: MultiMeshUniform,
+    },
+    Particles {
+        source: usize,
+        uniform: ParticleViewUniform,
     },
 }
 
@@ -91,16 +77,17 @@ struct MeshView {
 
 /// Retains the per-view queues, ordering scratch and packed instance data across targets.
 #[derive(Default)]
-pub(super) struct MeshQueue {
+pub(super) struct GeometryQueue {
     views: Vec<MeshView>,
     mesh_sources: Vec<ExtractedMesh2d>,
     multi_mesh_sources: Vec<ExtractedMultiMesh2d>,
+    pub(super) particles: Vec<ExtractedEmitter>,
     hierarchy: HierarchyOrders,
     parallax: ParallaxScratch,
     transforms: Vec<MeshInstance>,
 }
 
-impl MeshQueue {
+impl GeometryQueue {
     pub(super) fn clear(&mut self) {
         for view in &mut self.views {
             view.draws.clear();
@@ -108,6 +95,7 @@ impl MeshQueue {
         }
         self.mesh_sources.clear();
         self.multi_mesh_sources.clear();
+        self.particles.clear();
         self.hierarchy.clear();
         self.transforms.clear();
     }
@@ -136,6 +124,7 @@ impl MeshQueue {
             geometry: mesh.geometry.clone(),
             affine: mesh.affine,
             layers: mesh.layers,
+            palette: mesh.palette.clone(),
         })
     }
 
@@ -145,15 +134,17 @@ impl MeshQueue {
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
+        particles: &[ExtractedEmitter],
     ) {
         self.clear();
+        self.particles.extend_from_slice(particles);
         let meshes = world
             .get_resource::<ExtractedMeshes2d>()
             .map_or(&[][..], |meshes| meshes.0.as_slice());
         let multi_meshes = world
             .get_resource::<ExtractedSubtrees>()
             .map_or(&[][..], |extracted| extracted.multi_meshes.as_slice());
-        if meshes.is_empty() && multi_meshes.is_empty() {
+        if meshes.is_empty() && multi_meshes.is_empty() && particles.is_empty() {
             return;
         }
         let camera_layers = world.get_resource::<CameraLayers2d>();
@@ -201,7 +192,7 @@ impl MeshQueue {
                     order,
                     unlit: mesh.unlit,
                     alpha_mode: mesh.instance.alpha_mode,
-                    normal_candidate: false,
+                    normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
                 });
@@ -242,6 +233,45 @@ impl MeshQueue {
                     unlit: mesh.unlit,
                     alpha_mode: mesh.mesh.blend_mode,
                     normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
+                    before: DrawPosition(usize::MAX, 0),
+                    uniform_offset: None,
+                });
+            }
+            for (source, emitter) in particles
+                .iter()
+                .enumerate()
+                .filter(|(_, emitter)| layers.intersects(emitter.layers) && emitter.image.is_some())
+            {
+                let order = PainterOrder {
+                    layer: 0,
+                    z: emitter.z,
+                    sort_key: 0,
+                    sort_y: 0.0,
+                };
+                if canvas
+                    .as_mut()
+                    .is_some_and(|canvas| !canvas.candidate(emitter.entity, order))
+                {
+                    continue;
+                }
+                let shift = self
+                    .parallax
+                    .world_placement(world, emitter.entity, mapping)
+                    .map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
+                let Some(uniform) = ParticleViewUniform::project(emitter, mapping, shift) else {
+                    continue;
+                };
+                if let Some(canvas) = &mut canvas {
+                    canvas.draw(emitter.entity);
+                }
+                hierarchy.capture(world, emitter.entity);
+                queued.draws.push(QueuedGeometry {
+                    geometry: Geometry::Particles { source, uniform },
+                    order,
+                    entity: emitter.entity,
+                    unlit: true,
+                    alpha_mode: emitter.settings.alpha_mode,
+                    normal_candidate: false,
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
                 });
@@ -335,12 +365,15 @@ impl MeshQueue {
         alignment: usize,
     ) -> Result<(), WgpuRenderError> {
         for draw in self.views.iter_mut().flat_map(|view| &mut view.draws) {
-            if let Geometry::MultiMesh { uniform, .. } = &draw.geometry {
-                let offset = append_uniform(bytes, alignment, bytemuck::bytes_of(uniform))?;
-                draw.uniform_offset = Some(u32::try_from(offset).map_err(|_| {
-                    WgpuRenderError::Capacity("MultiMesh2d uniform offset exceeds WGPU limits")
-                })?);
-            }
+            let uniform = match &draw.geometry {
+                Geometry::Mesh { .. } => continue,
+                Geometry::MultiMesh { uniform, .. } => bytemuck::bytes_of(uniform),
+                Geometry::Particles { uniform, .. } => bytemuck::bytes_of(uniform),
+            };
+            let offset = append_uniform(bytes, alignment, uniform)?;
+            draw.uniform_offset = Some(u32::try_from(offset).map_err(|_| {
+                WgpuRenderError::Capacity("2D geometry uniform offset exceeds WGPU limits")
+            })?);
         }
         Ok(())
     }
@@ -356,7 +389,7 @@ impl MeshQueue {
                 .flat_map(|view| &view.draws)
                 .filter_map(|draw| match draw.geometry {
                     Geometry::Mesh { transform, .. } => Some(transform),
-                    Geometry::MultiMesh { .. } => None,
+                    Geometry::MultiMesh { .. } | Geometry::Particles { .. } => None,
                 }),
         );
         (!self.transforms.is_empty())
@@ -408,6 +441,15 @@ impl MeshQueue {
                     uniform,
                     index,
                 )
+            }
+            Geometry::Particles { source, .. } => {
+                let uniform =
+                    uniforms
+                        .zip(draw.uniform_offset)
+                        .ok_or(WgpuRenderError::Capacity(
+                            "missing GPU particle view uniforms",
+                        ))?;
+                native.prepare_particles(ctx, &self.particles[source], lighting, uniform, index)
             }
         }
     }
@@ -504,6 +546,9 @@ pub(super) struct MeshInstance {
     y: [f32; 2],
     origin: [f32; 2],
     tint: [f32; 4],
+    world_axes: [f32; 4],
+    normal_scale: f32,
+    normal_encoding: u32,
 }
 
 impl MeshInstance {
@@ -514,8 +559,25 @@ impl MeshInstance {
         if !x.is_finite() || !y.is_finite() || !origin.is_finite() {
             return None;
         }
-        let min = mesh.geometry.bounds_min().as_dvec2();
-        let max = mesh.geometry.bounds_max().as_dvec2();
+        let mut min = mesh.geometry.bounds_min().as_dvec2();
+        let mut max = mesh.geometry.bounds_max().as_dvec2();
+        if let Some(palette) = &mesh.palette {
+            let mut deformed_min = Vec2::splat(f32::INFINITY).as_dvec2();
+            let mut deformed_max = -deformed_min;
+            for pose in palette.iter().map(Affine2::as_daffine2) {
+                let x = pose.matrix2.x_axis;
+                let y = pose.matrix2.y_axis;
+                deformed_min = deformed_min.min(
+                    (x * min.x).min(x * max.x) + (y * min.y).min(y * max.y) + pose.translation,
+                );
+                deformed_max = deformed_max.max(
+                    (x * min.x).max(x * max.x) + (y * min.y).max(y * max.y) + pose.translation,
+                );
+            }
+            // A blend with positive, normalized weights stays inside the union's bounds.
+            min = deformed_min;
+            max = deformed_max;
+        }
         let x = x.as_dvec2();
         let y = y.as_dvec2();
         let origin = origin.as_dvec2();
@@ -538,16 +600,29 @@ impl MeshInstance {
             y: y.as_vec2().to_array(),
             origin: origin.as_vec2().to_array(),
             tint: mesh.instance.tint_channels(),
+            world_axes: affine.matrix2.to_cols_array(),
+            normal_scale: sanitize_normal_scale(mesh.normal_scale),
+            normal_encoding: normal_encoding(&mesh.normal),
         })
     }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
+pub(super) struct Vertex {
     position: [f32; 2],
     uv: [f32; 2],
     color: [f32; 4],
+}
+
+impl From<Mesh2dVertex> for Vertex {
+    fn from(vertex: Mesh2dVertex) -> Self {
+        Self {
+            position: vertex.position.to_array(),
+            uv: vertex.uv.to_array(),
+            color: vertex.color,
+        }
+    }
 }
 
 pub(super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
@@ -607,8 +682,10 @@ impl MeshBuffers2d {
             cached.last_used = frame;
             return Ok(cached.buffers.clone());
         }
+        let skin = mesh.geometry.skin_weights();
+        let stride = skin.map_or(size_of::<Vertex>(), |_| size_of::<SkinnedVertex>());
         let limit = ctx.device.limits().max_buffer_size;
-        if (mesh.geometry.vertices().len() as u64 * size_of::<Vertex>() as u64)
+        if (mesh.geometry.vertices().len() as u64 * stride as u64)
             .max(mesh.geometry.indices().len() as u64 * 4)
             > limit
         {
@@ -616,23 +693,23 @@ impl MeshBuffers2d {
                 "2D mesh geometry exceeds the device buffer limit",
             ));
         }
-        let vertices: Vec<_> = mesh
-            .geometry
-            .vertices()
-            .iter()
-            .map(|vertex| Vertex {
-                position: vertex.position.to_array(),
-                uv: vertex.uv.to_array(),
-                color: vertex.color,
-            })
-            .collect();
+        let label = "nara_mesh2d_vertices";
+        let usage = wgpu::BufferUsages::VERTEX;
+        let vertices = if let Some(weights) = skin {
+            let vertices = SkinnedVertex::pack(&mesh.geometry, weights);
+            upload(ctx, label, usage, bytemuck::cast_slice(&vertices))
+        } else {
+            let vertices: Vec<_> = mesh
+                .geometry
+                .vertices()
+                .iter()
+                .copied()
+                .map(Vertex::from)
+                .collect();
+            upload(ctx, label, usage, bytemuck::cast_slice(&vertices))
+        };
         let buffers = MeshBuffers {
-            vertices: upload(
-                ctx,
-                "nara_mesh2d_vertices",
-                wgpu::BufferUsages::VERTEX,
-                bytemuck::cast_slice(&vertices),
-            ),
+            vertices,
             indices: upload(
                 ctx,
                 "nara_mesh2d_indices",
@@ -676,13 +753,21 @@ impl NativeScene {
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
         let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
+        let projection = if mesh.palette.is_some() {
+            Projection::SkinnedMesh
+        } else {
+            Projection::Mesh
+        };
+        let normal_mapped =
+            lighting.snapshot.is_some() && !matches!(mesh.normal, NormalMapState::Absent);
         let mut key = DrawPipelineKey::new(
             lighting.draw_target(ctx.target.format),
             mesh.instance.alpha_mode,
-            Projection::Mesh,
-            mesh.unlit,
+            projection,
+            mesh.unlit || normal_mapped,
         );
-        key.flat_lit = lighting.forward() && !mesh.unlit;
+        key.normal_mapped = normal_mapped;
+        key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
         key.stencil = lighting.stencil;
         let DrawPipelines { color, coverage } =
             self.pipelines
@@ -693,28 +778,42 @@ impl NativeScene {
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
+        let view_binding = mesh
+            .palette
+            .as_deref()
+            .map(|palette| {
+                self.palettes.bind(
+                    ctx,
+                    self.pipelines.skin_layout(ctx.device),
+                    mesh.entity,
+                    palette,
+                    self.frame,
+                )
+            })
+            .transpose()?;
+        let normal_map = (key.normal_mapped || key.flat_lit)
+            .then(|| self.textures.normal_view(ctx, &mesh.normal))
+            .transpose()?;
         Ok(Draw {
             source: DrawSource::Aux(mesh_index),
             pipeline: color,
             coverage_pipeline: coverage,
-            unlit: mesh.unlit,
-            projection: Projection::Mesh,
-            buffer: buffers.vertices,
+            unlit: mesh.unlit || key.normal_mapped,
+            projection,
             instances: instance_index..instance_index + 1,
-            indexed: Some(Indices {
-                buffer: buffers.indices,
-                count: mesh.geometry.indices().len() as u32,
-                transforms: transforms.clone(),
-            }),
+            geometry: DrawGeometry::Indexed {
+                vertices: buffers.vertices,
+                indices: Indices {
+                    buffer: buffers.indices,
+                    count: mesh.geometry.indices().len() as u32,
+                    transforms: transforms.clone(),
+                },
+            },
             texture,
             material: None,
-            normal_map: key.flat_lit.then(|| {
-                self.textures
-                    .flat_normal(nara_render_core::image::ImageColorSpace::Linear)
-                    .clone()
-            }),
+            normal_map,
             normal_binding: None,
-            view_binding: None,
+            view_binding,
             view_uniform_offset: None,
             immediates: None,
         })

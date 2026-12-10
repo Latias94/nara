@@ -137,8 +137,14 @@ fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
     if magnitude > 0.0 {
         tangent_normal = normalize(scaled / magnitude);
     }
-    let tangent = input.normal_basis.xy;
-    let bitangent = vec2(-tangent.y, tangent.x) * input.normal_basis.z;
+    var tangent = input.normal_basis.xy;
+    var handedness = input.normal_basis.z;
+    @if(SKINNED) {
+        let length_squared = dot(tangent, tangent);
+        tangent = select(vec2(1.0, 0.0), tangent * inverseSqrt(max(length_squared, 1e-12)), length_squared > 1e-12);
+        handedness = select(1.0, -1.0, handedness < 0.0);
+    }
+    let bitangent = vec2(-tangent.y, tangent.x) * handedness;
     let world_normal = vec3(tangent * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
     let color = nara_normal_material_color(input);
     let lit = color.rgb * nara_2d_illumination(input.position.xy, world_normal);

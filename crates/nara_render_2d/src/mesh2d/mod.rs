@@ -11,11 +11,13 @@ use nara_render_data::AlphaMode2d;
 pub use nara_render_data::mesh2d::{
     Mesh2dAsset, Mesh2dError, Mesh2dLoader, Mesh2dSource, Mesh2dVertex,
 };
+pub use nara_render_data::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
 
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
 #[cfg(feature = "image-runtime")]
 pub(crate) mod hydration;
+pub(crate) mod skin;
 #[cfg(feature = "image-runtime")]
 pub use hydration::{
     MESH_2D_SOURCE_HYDRATION_PLUGIN_ID, Mesh2dSourceHydrationPlugin, Mesh2dSourceHydrationSet,

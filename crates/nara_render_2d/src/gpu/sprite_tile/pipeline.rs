@@ -3,8 +3,9 @@ use std::task::{Poll, Waker};
 
 use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
-    MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX, SPRITE_QUAD, SPRITE_QUAD_FORWARD,
-    SPRITE_QUAD_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
+    GPU_PARTICLES_2D, MESH_VERTEX_2D, MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX,
+    SKIN_NORMAL_VERTEX_2D, SKIN_VERTEX_2D, SPRITE_QUAD, SPRITE_QUAD_FORWARD, SPRITE_QUAD_NORMAL,
+    SPRITE_QUAD_SKIN_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
 use crate::sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{
@@ -17,6 +18,7 @@ use super::{
     TILE_VIEW_BYTES,
     geometry::{normal_vertex_layout, trail_vertex_layout, vertex_layout},
     multi_mesh::{MULTI_MESH_UNIFORM_BYTES, MULTI_MESH_VERTEX_BUFFERS},
+    particles::ParticleViewUniform,
     promotion::ValidationState,
     view_uniform::VIEW_UNIFORM_BYTES,
 };
@@ -29,6 +31,8 @@ pub(super) enum Projection {
     Clip,
     Trail,
     Mesh,
+    SkinnedMesh,
+    Particles,
     MultiMesh,
     TileUniform,
     TileImmediate,
@@ -56,7 +60,11 @@ impl Projection {
     }
 
     pub(super) fn needs_view_uniform(self, custom_material: bool) -> bool {
-        custom_material || matches!(self, Self::TileUniform | Self::MultiMesh)
+        custom_material
+            || matches!(
+                self,
+                Self::TileUniform | Self::MultiMesh | Self::SkinnedMesh | Self::Particles
+            )
     }
 }
 
@@ -167,12 +175,18 @@ pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
     pub(super) multi_mesh_layout: Option<wgpu::BindGroupLayout>,
     pub(super) normal_layout: Option<wgpu::BindGroupLayout>,
+    pub(super) particle_view_layout: Option<wgpu::BindGroupLayout>,
+    particle_draw_layout: Option<wgpu::BindGroupLayout>,
+    skin_layout: Option<wgpu::BindGroupLayout>,
     tile_vertex: Option<wgpu::ShaderModule>,
     trail_vertex: Option<wgpu::ShaderModule>,
     mesh_vertex: Option<wgpu::ShaderModule>,
+    skin_vertex: [Option<wgpu::ShaderModule>; 2],
+    particle_vertex: Option<wgpu::ShaderModule>,
     multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: Option<wgpu::ShaderModule>,
+    skin_normal_shader: Option<wgpu::ShaderModule>,
     forward_shader: Option<wgpu::ShaderModule>,
     stock: Option<RenderPipelineCache<(PipelineKey, bool)>>,
     custom: HashMap<CustomPipelineKey, CustomPipelineEntry>,
@@ -331,9 +345,15 @@ impl Pipelines {
     ) -> Result<DrawPipelines, WgpuRenderError> {
         let (color, coverage) = draw.targets();
         let shader = if draw.normal_mapped {
-            self.normal_shader.get_or_insert_with(|| {
-                create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL)
-            })
+            if draw.projection == Projection::SkinnedMesh {
+                self.skin_normal_shader.get_or_insert_with(|| {
+                    create_shader(device, "nara_skin_2d_normal", SPRITE_QUAD_SKIN_NORMAL)
+                })
+            } else {
+                self.normal_shader.get_or_insert_with(|| {
+                    create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL)
+                })
+            }
         } else if draw.flat_lit {
             self.forward_shader.get_or_insert_with(|| {
                 create_shader(device, "nara_sprite_forward", SPRITE_QUAD_FORWARD)
@@ -344,6 +364,8 @@ impl Pipelines {
         }
         .clone();
         let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
+        let particles = (draw.projection == Projection::Particles)
+            .then(|| self.particle_draw_layout(device).clone());
         let (view, vertex) = self.stock_inputs(device, draw, false);
         let (view, vertex) = (view.cloned(), vertex.cloned());
         let entries = self
@@ -363,7 +385,7 @@ impl Pipelines {
                         device,
                         draw.projection,
                         texture_layout,
-                        None,
+                        particles.as_ref(),
                         view.as_ref(),
                         normal.as_ref(),
                     );
@@ -399,7 +421,24 @@ impl Pipelines {
         custom: bool,
     ) -> (Option<&wgpu::BindGroupLayout>, Option<&wgpu::ShaderModule>) {
         let projection = draw.projection;
-        let view_layout = if projection == Projection::MultiMesh {
+        let view_layout = if projection == Projection::SkinnedMesh {
+            Some(
+                &*self
+                    .skin_layout
+                    .get_or_insert_with(|| super::skin::layout(device)),
+            )
+        } else if projection == Projection::Particles {
+            Some(&*self.particle_view_layout.get_or_insert_with(|| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("nara_gpu_particles_2d_view"),
+                    entries: &[uniform_layout_entry(
+                        size_of::<ParticleViewUniform>() as u64,
+                        wgpu::ShaderStages::VERTEX,
+                        true,
+                    )],
+                })
+            }))
+        } else if projection == Projection::MultiMesh {
             Some(&*self.multi_mesh_layout.get_or_insert_with(|| {
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("nara_multi_mesh_2d_view"),
@@ -431,7 +470,20 @@ impl Pipelines {
                 create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D)
             })),
             Projection::Mesh => Some(&*self.mesh_vertex.get_or_insert_with(|| {
-                create_shader(device, "nara_mesh2d_vertex", super::meshes::VERTEX_SHADER)
+                create_shader(device, "nara_mesh2d_vertex", MESH_VERTEX_2D)
+            })),
+            Projection::SkinnedMesh => Some(
+                &*self.skin_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(|| {
+                    let source = if draw.normal_mapped {
+                        SKIN_NORMAL_VERTEX_2D
+                    } else {
+                        SKIN_VERTEX_2D
+                    };
+                    create_shader(device, "nara_skin_2d_vertex", source)
+                }),
+            ),
+            Projection::Particles => Some(&*self.particle_vertex.get_or_insert_with(|| {
+                create_shader(device, "nara_gpu_particles_2d_vertex", GPU_PARTICLES_2D)
             })),
             Projection::MultiMesh => Some(
                 &*self.multi_mesh_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(
@@ -452,6 +504,16 @@ impl Pipelines {
             ),
         };
         (view_layout, vertex)
+    }
+
+    pub(super) fn skin_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.skin_layout
+            .get_or_insert_with(|| super::skin::layout(device))
+    }
+
+    pub(super) fn particle_draw_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.particle_draw_layout
+            .get_or_insert_with(|| super::particles::draw_layout(device))
     }
 }
 
@@ -513,13 +575,19 @@ fn create_pipeline(
         vertex: wgpu::VertexState {
             module: vertex.unwrap_or(shader),
             entry_point: Some(match key.projection {
-                Projection::Clip | Projection::Trail | Projection::Mesh => "vs_main",
+                Projection::Clip
+                | Projection::Trail
+                | Projection::Mesh
+                | Projection::SkinnedMesh => "vs_main",
                 Projection::TileImmediate | Projection::TileUniform => "vs_tile",
                 Projection::MultiMesh => "vs_multi_mesh",
+                Projection::Particles => "vs_particle",
             }),
             compilation_options: Default::default(),
             buffers: match key.projection {
                 Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
+                Projection::SkinnedMesh => &super::skin::VERTEX_BUFFERS,
+                Projection::Particles => &[],
                 Projection::MultiMesh => &MULTI_MESH_VERTEX_BUFFERS,
                 Projection::Trail => &trail_buffer,
                 _ => &quad_buffer,

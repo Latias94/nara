@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use nara_asset::{AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets};
+use nara_asset::{AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets, Handle};
 use nara_ecs::{
     Commands, Entity, Has, IntoScheduleConfigs, Local, Or, Query, Res, ResMut, Resource,
     SystemParam, With,
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
-use nara_render_data::{CanvasGroup2d, ClipMask2d, MultiMesh2d, RenderLayers, Unlit2d};
+use nara_render_data::{
+    CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, MeshSkin2d, MultiMesh2d, RenderLayers, Unlit2d,
+};
 use nara_scene::{
     SceneUpdateSet,
     spatial::{GlobalTransform2d, InheritedVisibility},
@@ -21,7 +23,7 @@ use super::NormalMapState;
 pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
     app.init_resource::<ExtractedSubtrees>()?.add_systems(
         nara_app::CoreStage::TaskUpdate,
-        request_multi_mesh_images
+        request_draw_images
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
     )?;
@@ -34,9 +36,16 @@ struct ImageRequest {
     seen: bool,
 }
 
-fn request_multi_mesh_images(
+#[derive(SystemParam)]
+struct DrawImageSources<'w, 's> {
+    meshes: Query<'w, 's, (Entity, &'static MultiMesh2d)>,
+    skins: Query<'w, 's, (Entity, &'static MeshSkin2d)>,
+    emitters: Query<'w, 's, (Entity, &'static GpuParticleEmitter2d)>,
+}
+
+fn request_draw_images(
     mut commands: Commands,
-    meshes: Query<(Entity, &MultiMesh2d)>,
+    sources: DrawImageSources,
     server: Option<ResMut<AssetServer>>,
     images: Option<Res<Assets<ImageAsset>>>,
     states: Option<Res<AssetStates>>,
@@ -45,31 +54,34 @@ fn request_multi_mesh_images(
     let (Some(mut server), Some(images), Some(states)) = (server, images, states) else {
         return;
     };
-    for (entity, mesh) in &meshes {
-        for reference in [
-            mesh.texture
-                .is_none()
-                .then_some(mesh.texture_source)
-                .flatten(),
-            mesh.normal_map
-                .is_none()
-                .then_some(mesh.normal_map_source)
-                .flatten(),
+    let mesh_requests = sources.meshes.iter().flat_map(|(entity, mesh)| {
+        [
+            (entity, mesh.texture, mesh.texture_source),
+            (entity, mesh.normal_map, mesh.normal_map_source),
         ]
-        .into_iter()
-        .flatten()
-        {
-            let request = requests.entry(reference).or_default();
-            if !std::mem::replace(&mut request.seen, true) {
-                ready_product(
-                    reference,
-                    &mut request.asset,
-                    &mut server,
-                    &states,
-                    &images,
-                    &mut commands.entity(entity),
-                );
-            }
+    });
+    let skin_requests = sources
+        .skins
+        .iter()
+        .map(|(entity, skin)| (entity, skin.normal_map_handle, skin.normal_map));
+    let particle_requests = sources
+        .emitters
+        .iter()
+        .map(|(entity, emitter)| (entity, emitter.texture_handle, emitter.texture));
+    for (entity, handle, reference) in mesh_requests.chain(skin_requests).chain(particle_requests) {
+        let (None, Some(reference)) = (handle, reference) else {
+            continue;
+        };
+        let request = requests.entry(reference).or_default();
+        if !std::mem::replace(&mut request.seen, true) {
+            ready_product(
+                reference,
+                &mut request.asset,
+                &mut server,
+                &states,
+                &images,
+                &mut commands.entity(entity),
+            );
         }
     }
     requests.retain(|_, request| std::mem::take(&mut request.seen));
@@ -113,10 +125,37 @@ type SubtreeEffects<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-pub(super) struct SubtreeAssets<'w> {
+pub(crate) struct SubtreeAssets<'w> {
     server: Option<Res<'w, AssetServer>>,
     images: Option<Res<'w, Assets<ImageAsset>>>,
     states: Option<Res<'w, AssetStates>>,
+}
+
+impl SubtreeAssets<'_> {
+    pub(crate) fn image(
+        &self,
+        handle: Option<Handle<ImageAsset>>,
+        product: Option<AssetProductRef>,
+    ) -> Option<Option<PreparedImageSnapshot>> {
+        if handle.is_none() && product.is_none() {
+            return Some(None);
+        }
+        let handle = handle.or_else(|| self.server.as_ref()?.get_product_handle(product?))?;
+        PreparedImageSnapshot::capture(handle, self.images.as_deref()?, self.states.as_deref()?)
+            .map(Some)
+    }
+
+    pub(crate) fn normal(
+        &self,
+        handle: Option<Handle<ImageAsset>>,
+        product: Option<AssetProductRef>,
+    ) -> NormalMapState {
+        match self.image(handle, product) {
+            Some(None) => NormalMapState::Absent,
+            Some(Some(image)) => NormalMapState::Ready(image),
+            None => NormalMapState::Pending,
+        }
+    }
 }
 
 pub(super) fn extract_subtrees(
@@ -128,15 +167,6 @@ pub(super) fn extract_subtrees(
     extracted.has_effects = !effects.is_empty();
     extracted.has_groups = effects.iter().any(|group| group);
     extracted.multi_meshes.clear();
-    let capture = |handle| {
-        PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)
-    };
-    let resolve = |product| {
-        assets
-            .server
-            .as_ref()?
-            .get_product_handle::<ImageAsset>(product)
-    };
     for (entity, mesh, global, visibility, layers, unlit) in &meshes {
         if visibility.is_some_and(|visibility| !visibility.get())
             || mesh.instances.as_slice().is_empty()
@@ -146,26 +176,14 @@ pub(super) fn extract_subtrees(
         {
             continue;
         }
-        let texture = if mesh.texture.is_some() || mesh.texture_source.is_some() {
-            let Some(image) = mesh
-                .texture
-                .or_else(|| mesh.texture_source.and_then(resolve))
-                .and_then(capture)
-            else {
-                continue;
-            };
-            Some(image)
-        } else {
-            None
+        let Some(texture) = assets.image(mesh.texture, mesh.texture_source) else {
+            continue;
         };
         let unlit = unlit || !mesh.lit;
-        let normal = if unlit || (mesh.normal_map.is_none() && mesh.normal_map_source.is_none()) {
+        let normal = if unlit {
             NormalMapState::Absent
         } else {
-            mesh.normal_map
-                .or_else(|| mesh.normal_map_source.and_then(resolve))
-                .and_then(capture)
-                .map_or(NormalMapState::Pending, NormalMapState::Ready)
+            assets.normal(mesh.normal_map, mesh.normal_map_source)
         };
         extracted.multi_meshes.push(ExtractedMultiMesh2d {
             entity,

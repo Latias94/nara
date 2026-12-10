@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range, sync::Arc};
 
+use nara_app::VirtualTime;
 use nara_asset::Handle;
 use nara_core::Vec2;
 use nara_ecs::World;
@@ -32,8 +33,11 @@ use super::lighting::{LightingLayers, PreparedLighting, SOURCE_FORMAT, ShadowGri
 pub use canvas::MAX_CANVAS_GROUP_DEPTH;
 use canvas::{CanvasCommands, CanvasComposite, CanvasViews, STENCIL_FORMAT};
 use geometry::{BatchGeometry, FrameGeometry, TileBuffers};
-use meshes::{Indices, MeshBuffers2d, MeshQueue};
+use meshes::{GeometryQueue, Indices, MeshBuffers2d};
 use multi_mesh::MultiMeshBuffers;
+pub use particles::GpuParticleEmitterState2d;
+pub(crate) use particles::install as install_gpu_particles;
+use particles::{PreparedParticles, SimulationFrame};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
 use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials};
 pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
@@ -44,8 +48,10 @@ mod canvas;
 mod geometry;
 mod meshes;
 mod multi_mesh;
+mod particles;
 mod pipeline;
 mod promotion;
+mod skin;
 mod textures;
 mod view_uniform;
 
@@ -65,7 +71,10 @@ pub struct SpriteTilePass {
     lighting: LightPass2d,
     frame: u64,
     sprites: SpriteBatches,
-    meshes: MeshQueue,
+    auxiliary: GeometryQueue,
+    particle_simulation: SimulationFrame,
+    particle_time: VirtualTime,
+    particle_error: Option<WgpuRenderError>,
     canvas: CanvasViews,
     uniform_bytes: Vec<u8>,
     custom_batches: Vec<Vec<usize>>,
@@ -92,7 +101,7 @@ impl SpriteTilePass {
     fn clear_capture(&mut self) {
         self.clear_prepared();
         self.sprites = SpriteBatches::default();
-        self.meshes.clear();
+        self.auxiliary.clear();
         self.canvas.clear();
         self.custom_batches.clear();
         self.draw_owners = DrawOwners::default();
@@ -160,11 +169,13 @@ impl SpriteTilePass {
     fn prepare_draws(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         let packet = ctx.frame;
         let views = packet.views();
+        self.particle_simulation
+            .record(ctx, &self.auxiliary.particles, self.particle_time)?;
         if self.prepared.len() < views.len() {
             self.prepared
                 .resize_with(views.len(), PreparedView::default);
         }
-        if self.meshes.is_empty()
+        if self.auxiliary.is_empty()
             && self
                 .sprites
                 .as_slice()
@@ -249,7 +260,7 @@ impl SpriteTilePass {
             native.tile_projection,
             alignment,
         )?;
-        self.meshes
+        self.auxiliary
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.canvas
             .pack_uniforms(uniform_bytes, alignment as usize)?;
@@ -291,7 +302,7 @@ impl SpriteTilePass {
             .transpose()?;
         let mut chunks = HashMap::new();
 
-        let mesh_transforms = self.meshes.prepare_transforms(ctx)?;
+        let mesh_transforms = self.auxiliary.prepare_transforms(ctx)?;
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
             .iter()
@@ -304,7 +315,7 @@ impl SpriteTilePass {
             };
             let target = lighting.draw_target(ctx.target.format);
             let prepared = &mut self.prepared[index];
-            let mut meshes = self.meshes.for_view(index).iter().enumerate().peekable();
+            let mut meshes = self.auxiliary.for_view(index).iter().enumerate().peekable();
             // Write directly into the retained draw vector. A sprite-only view has no
             // intermediate draw or merge allocation, even in a frame with meshes elsewhere.
             for draw in geometry.batches {
@@ -369,7 +380,7 @@ impl SpriteTilePass {
                         start = mesh.before;
                         sprite.source = DrawSource::Sprite(start);
                     }
-                    prepared.draws.push(self.meshes.prepare_draw(
+                    prepared.draws.push(self.auxiliary.prepare_draw(
                         native,
                         ctx,
                         (mesh_index, mesh),
@@ -381,7 +392,7 @@ impl SpriteTilePass {
                 prepared.draws.push(sprite);
             }
             for (mesh_index, mesh) in meshes {
-                prepared.draws.push(self.meshes.prepare_draw(
+                prepared.draws.push(self.auxiliary.prepare_draw(
                     native,
                     ctx,
                     (mesh_index, mesh),
@@ -423,6 +434,23 @@ impl RenderViewPass for SpriteTilePass {
         if let Some(native) = self.native.get_mut() {
             native.materials.retain(world, frames, complete, self.frame);
             native.tiles.prune_hidden(world);
+            PreparedParticles::request_device(world, &native.gpu);
+        }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.particle_simulation.finish(submitted);
+        if !self.auxiliary.particles.is_empty() {
+            // Extraction owns emitter residency. Release recording references even if this
+            // renderer does not receive another view after an emitter is removed.
+            self.clear_prepared();
+            self.auxiliary.particles.clear();
+        }
+    }
+
+    fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if !submitted {
+            self.particle_simulation.discard_target(frame);
         }
     }
 
@@ -436,6 +464,7 @@ impl RenderViewPass for SpriteTilePass {
             native.pipelines.prune(self.frame);
             native.tiles.prune(self.frame);
             native.meshes.prune(self.frame);
+            native.palettes.prune(self.frame);
             native.multi_meshes.prune(self.frame);
             native.multi_mesh_uniforms.prune(self.frame);
             native.textures.prune(self.frame);
@@ -447,6 +476,7 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn abort_frame(&mut self) {
+        self.particle_simulation.finish(false);
         self.clear_capture();
         self.planned_lighting.clear();
         self.lighting.abort_frame();
@@ -463,8 +493,24 @@ impl RenderViewPass for SpriteTilePass {
             batches.for_packet(world, frame)
         });
         self.canvas.capture(world, frame, &self.sprites);
-        self.meshes
-            .capture(world, frame, &self.sprites, &mut self.canvas);
+        let particles = self
+            .native
+            .get_mut()
+            .as_ref()
+            .and_then(|native| PreparedParticles::for_device(world, native.gpu.epoch()));
+        self.particle_time = frame
+            .captured_time()
+            .map(|captured| captured.virtual_time())
+            .or_else(|| world.get_resource::<VirtualTime>().copied())
+            .unwrap_or_default();
+        self.particle_error = particles.and_then(|particles| particles.error.clone());
+        self.auxiliary.capture(
+            world,
+            frame,
+            &self.sprites,
+            &mut self.canvas,
+            particles.map_or(&[], |particles| particles.emitters.as_slice()),
+        );
         self.custom_batches.clear();
         self.custom_batches
             .resize_with(frame.views().len(), Vec::new);
@@ -508,7 +554,7 @@ impl RenderViewPass for SpriteTilePass {
         }
         if capture_lighting {
             for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
-                for mesh in self.meshes.for_view(index) {
+                for mesh in self.auxiliary.for_view(index) {
                     lighting.has_lit |= !mesh.unlit;
                     lighting.has_unlit |= mesh.unlit;
                     lighting.has_additive |= mesh.alpha_mode == AlphaMode2d::Additive;
@@ -559,6 +605,9 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+        if let Some(error) = &self.particle_error {
+            return Err(error.clone());
+        }
         let previous = graph.scene_color();
         let seed_prior = matches!(view.load, ViewLoadOp::Load)
             || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
@@ -821,7 +870,7 @@ impl RenderViewPass for SpriteTilePass {
                 index,
                 &view,
                 &self.sprites,
-                self.meshes.for_view(index),
+                self.auxiliary.for_view(index),
                 view_draws,
             );
             let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), self.frame);
@@ -873,9 +922,9 @@ impl RenderViewPass for SpriteTilePass {
                     target.set_producer_live(Arc::downgrade(live));
                     target
                 });
-            if let Some(picks) = target.pick_list(view.id, self.meshes.layers(index)) {
+            if let Some(picks) = target.pick_list(view.id, self.auxiliary.layers(index)) {
                 let append = |draws: &[Draw], picks: &mut Vec<PresentedPick2d>| {
-                    capture_draw_picks(draws, &self.sprites, &self.meshes, index, picks);
+                    capture_draw_picks(draws, &self.sprites, &self.auxiliary, index, picks);
                 };
                 if let Some(canvas) = canvas {
                     view_draws
@@ -907,6 +956,7 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn clear_caches(&mut self) {
+        self.particle_simulation.finish(false);
         self.clear_capture();
         self.pick_epoch = None;
         self.planned_lighting.clear();
@@ -1061,7 +1111,7 @@ impl SpriteBatch {
 fn capture_draw_picks(
     draws: &[Draw],
     sprites: &SpriteBatches,
-    meshes: &MeshQueue,
+    meshes: &GeometryQueue,
     view: usize,
     picks: &mut Vec<PresentedPick2d>,
 ) {
@@ -1104,6 +1154,7 @@ struct NativeScene {
     diagnostics: MaterialDrawDiagnostics2d,
     tiles: TileBuffers,
     meshes: MeshBuffers2d,
+    palettes: skin::PaletteBuffers,
     multi_meshes: MultiMeshBuffers,
     multi_mesh_uniforms: UniformBindings,
     tile_projection: Projection,
@@ -1131,6 +1182,7 @@ impl NativeScene {
             diagnostics: MaterialDrawDiagnostics2d::default(),
             tiles: TileBuffers::default(),
             meshes: MeshBuffers2d::default(),
+            palettes: skin::PaletteBuffers::default(),
             multi_meshes: MultiMeshBuffers::default(),
             multi_mesh_uniforms: UniformBindings::default(),
             tile_projection: Projection::for_tiles(device),
@@ -1335,9 +1387,8 @@ impl NativeScene {
             // layer, just like unlit color, to preserve order under alpha and additive blends.
             unlit: batch.unlit || key.normal_mapped,
             projection: key.projection,
-            buffer: buffer.clone(),
+            geometry: DrawGeometry::Quads(buffer.clone()),
             instances: geometry.instances.clone(),
-            indexed: None,
             texture,
             material,
             normal_map,
@@ -1452,15 +1503,27 @@ enum DrawSource {
 }
 
 #[derive(Clone)]
+enum DrawGeometry {
+    Quads(wgpu::Buffer),
+    Indexed {
+        vertices: wgpu::Buffer,
+        indices: Indices,
+    },
+    Indirect {
+        args: wgpu::Buffer,
+        binding: wgpu::BindGroup,
+    },
+}
+
+#[derive(Clone)]
 struct Draw {
     source: DrawSource,
     pipeline: wgpu::RenderPipeline,
     coverage_pipeline: Option<wgpu::RenderPipeline>,
     unlit: bool,
     projection: Projection,
-    buffer: wgpu::Buffer,
+    geometry: DrawGeometry,
     instances: Range<u32>,
-    indexed: Option<Indices>,
     texture: wgpu::BindGroup,
     material: Option<wgpu::BindGroup>,
     normal_map: Option<wgpu::TextureView>,
@@ -1602,6 +1665,9 @@ fn draw_run(
         if let Some(material) = &draw.material {
             pass.set_bind_group(1, material, &[]);
         }
+        if let DrawGeometry::Indirect { binding, .. } = &draw.geometry {
+            pass.set_bind_group(1, binding, &[]);
+        }
         if draw.projection.needs_view_uniform(draw.material.is_some())
             && let Some(view) = draw
                 .view_binding
@@ -1613,13 +1679,18 @@ fn draw_run(
         if let Some(normal) = &draw.normal_binding {
             pass.set_bind_group(3, normal, &[]);
         }
-        pass.set_vertex_buffer(0, draw.buffer.slice(..));
-        if let Some(indexed) = &draw.indexed {
-            pass.set_vertex_buffer(1, indexed.transforms.slice(..));
-            pass.set_index_buffer(indexed.buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..indexed.count, 0, draw.instances.clone());
-        } else {
-            pass.draw(0..6, draw.instances.clone());
+        match &draw.geometry {
+            DrawGeometry::Quads(buffer) => {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..6, draw.instances.clone());
+            }
+            DrawGeometry::Indexed { vertices, indices } => {
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.set_vertex_buffer(1, indices.transforms.slice(..));
+                pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..indices.count, 0, draw.instances.clone());
+            }
+            DrawGeometry::Indirect { args, .. } => pass.draw_indirect(args, 0),
         }
     }
 }

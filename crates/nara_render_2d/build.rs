@@ -6,9 +6,31 @@ use nara_shader_build::build::{
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-const FLAT: &[(&str, bool)] = &[("NORMAL_LIGHTING", false), ("FORWARD_LIGHTING", false)];
-const NORMAL: &[(&str, bool)] = &[("NORMAL_LIGHTING", true), ("FORWARD_LIGHTING", false)];
-const FORWARD: &[(&str, bool)] = &[("NORMAL_LIGHTING", false), ("FORWARD_LIGHTING", true)];
+const FLAT: &[(&str, bool)] = &[
+    ("NORMAL_LIGHTING", false),
+    ("FORWARD_LIGHTING", false),
+    ("SKINNED", false),
+];
+const NORMAL: &[(&str, bool)] = &[
+    ("NORMAL_LIGHTING", true),
+    ("FORWARD_LIGHTING", false),
+    ("SKINNED", false),
+];
+const FORWARD: &[(&str, bool)] = &[
+    ("NORMAL_LIGHTING", false),
+    ("FORWARD_LIGHTING", true),
+    ("SKINNED", false),
+];
+const SKIN: &[(&str, bool)] = &[
+    ("NORMAL_LIGHTING", false),
+    ("FORWARD_LIGHTING", false),
+    ("SKINNED", true),
+];
+const SKIN_NORMAL: &[(&str, bool)] = &[
+    ("NORMAL_LIGHTING", true),
+    ("FORWARD_LIGHTING", false),
+    ("SKINNED", true),
+];
 
 const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     BuiltinShader {
@@ -24,6 +46,7 @@ const SHADERS: &[BuiltinShader] = &[
     stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
     stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
     stock("CLIP_MASK_2D", "render2d::clip_mask"),
+    stock("GPU_PARTICLES_2D", "render2d::gpu_particles_2d"),
     stock("SPRITE_QUAD", "render2d::quad"),
     BuiltinShader {
         features: FORWARD,
@@ -38,6 +61,19 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Default,
     },
     stock("MULTI_MESH_VERTEX", "render2d::multi_mesh_vertex"),
+    stock("MESH_VERTEX_2D", "render2d::mesh_vertex"),
+    BuiltinShader {
+        features: SKIN,
+        ..BuiltinShader::stock("SKIN_VERTEX_2D", "render2d::mesh_vertex")
+    },
+    BuiltinShader {
+        features: SKIN_NORMAL,
+        ..BuiltinShader::stock("SKIN_NORMAL_VERTEX_2D", "render2d::mesh_vertex")
+    },
+    BuiltinShader {
+        features: SKIN_NORMAL,
+        ..BuiltinShader::stock("SPRITE_QUAD_SKIN_NORMAL", "render2d::quad")
+    },
     BuiltinShader {
         features: NORMAL,
         ..BuiltinShader::stock("MULTI_MESH_NORMAL_VERTEX", "render2d::multi_mesh_vertex")
@@ -67,7 +103,11 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::tile_vertex",
         hooks: &[],
         hook_metadata: HookMetadata::None,
-        features: &[("TILE_IMMEDIATE", false), ("NORMAL_LIGHTING", false)],
+        features: &[
+            ("TILE_IMMEDIATE", false),
+            ("NORMAL_LIGHTING", false),
+            ("SKINNED", false),
+        ],
         capabilities: BuiltinCapabilities::Empty,
     },
     BuiltinShader {
@@ -75,7 +115,11 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::tile_vertex",
         hooks: &[],
         hook_metadata: HookMetadata::None,
-        features: &[("TILE_IMMEDIATE", true), ("NORMAL_LIGHTING", false)],
+        features: &[
+            ("TILE_IMMEDIATE", true),
+            ("NORMAL_LIGHTING", false),
+            ("SKINNED", false),
+        ],
         capabilities: BuiltinCapabilities::Immediates,
     },
 ];
