@@ -15,7 +15,7 @@ use nara_render_core::{
 use nara_render_data::RenderLayers;
 use nara_scene::{
     components::EnvironmentMapSource,
-    spatial::{Children, GlobalTransform3d},
+    spatial::{Children, GlobalTransform3d, WorldOriginOffset3d},
 };
 
 use crate::{
@@ -124,6 +124,7 @@ pub(super) struct CapturedScene {
     pub(super) view_order: Vec<RenderViewId>,
     lights: HashMap<RenderLayers, ViewLights>,
     pub(super) shadow_config: ShadowConfig3d,
+    pub(super) world_origin: WorldOriginOffset3d,
 }
 
 impl CapturedScene {
@@ -242,6 +243,10 @@ impl Scene {
         submission_views: &LodViews,
     ) {
         self.target.clear();
+        self.target.world_origin = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
         self.environments.take();
         self.probes.clear();
         self.irradiance_probes.clear();
@@ -423,9 +428,11 @@ impl Scene {
         };
         let mut fog = ViewFog::default();
         if settings.shading == CameraShading3d::Lit
-            && let Some(source) = settings.fog
+            && let Some(mut source) = settings.fog
         {
             let toward_sun = self.lighting(settings.layers).sun_direction();
+            source.base_height =
+                (f64::from(source.base_height) - self.world_origin.accumulated_offset[1]) as f32;
             fog = ViewFog::new(source, camera.near_center, toward_sun);
         }
         fog.with_exposure(if settings.auto_exposure.is_some() {

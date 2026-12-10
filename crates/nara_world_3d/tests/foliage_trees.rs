@@ -769,7 +769,7 @@ mod gpu {
             })
             .collect();
         let source = Heightfield3dAsset::from_fn(samples, samples, size, 2.0, |x, _| {
-            (x + 2.0).clamp(0.0, 1.0) - 0.4
+            ((x + 3.0) * 0.5).clamp(0.0, 1.0) - 0.4
         })
         .unwrap();
         let field = Arc::new(source.clone().with_splat_weights(weights).unwrap());
@@ -826,7 +826,8 @@ mod gpu {
             let upland = sample(Vec3::new(2.0, 1.2, -8.0), Vec3::new(9.0, 1.2, -2.0));
             let submerged = sample(Vec3::new(-10.0, -0.8, -8.0), Vec3::new(-4.0, -0.8, -2.0));
             let bare = sample(Vec3::new(2.0, 1.2, 3.5), Vec3::new(9.0, 1.2, 7.0));
-            let steep = sample(Vec3::new(-1.35, 0.5, -8.0), Vec3::new(-1.10, 1.0, -3.0));
+            // Sample above the elevation cutoff and beyond the reach of blades rooted on the flat.
+            let steep = sample(Vec3::new(-1.95, 0.25, -8.0), Vec3::new(-1.6, 0.6, -3.0));
             let lush = upland.iter().copied().filter(|&pixel| green(pixel)).count();
             assert!(
                 lush > upland.len() / 16,

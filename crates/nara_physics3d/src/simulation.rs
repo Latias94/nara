@@ -43,6 +43,8 @@ mod events;
 
 use areas::{AreaInputs, AreaState};
 mod interpolation;
+mod origin;
+pub(crate) use origin::rebase_physics;
 
 pub(crate) use events::advance_contact_events;
 pub use events::{ContactEvent3d, ContactForceEvent3d, ContactPair3d};
@@ -60,6 +62,7 @@ pub struct PhysicsWorld3d {
     areas: AreaState,
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
+    active_contacts: HashMap<(Entity, Entity, bool), ContactPair3d>,
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,

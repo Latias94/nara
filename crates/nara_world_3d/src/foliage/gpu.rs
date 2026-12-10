@@ -76,7 +76,8 @@ impl FoliageUniform {
         let distance = finite(field.view_distance, 85.0).clamp(0.1, 100_000.0);
         // At most 1024 cells per axis, including the partial cells at both ends.
         let spacing = finite(field.spacing, 0.30).max(0.01).max(distance / 511.0);
-        let camera = view.camera_position;
+        let camera = view.raster_origin();
+        let world_camera = view.temporal.world_position_f64(camera);
         let transform = surface.world_from_local;
         let size = terrain.size();
 
@@ -100,7 +101,7 @@ impl FoliageUniform {
                     * f64::from(size.y)
                     * 0.5;
             GridAxis::new(
-                axis.dot(camera.as_dvec3()),
+                axis.dot(world_camera),
                 axis.dot(eye_from_field),
                 extent,
                 f64::from(spacing),
@@ -118,7 +119,7 @@ impl FoliageUniform {
         let frequency = finite(field.wind_gust_scale, 0.42).clamp(0.0, 16.0);
         let gust_direction = direction * 0.63 + Vec2::new(-direction.y, direction.x) * 0.84;
         let spatial_phase = |axis: Vec2| {
-            (f64::from(axis.x) * f64::from(camera.x) + f64::from(axis.y) * f64::from(camera.z))
+            (f64::from(axis.x) * world_camera.x + f64::from(axis.y) * world_camera.z)
                 * f64::from(frequency)
         };
         let phase = f64::from(finite(field.wind_speed, 1.8)) * elapsed;
@@ -128,7 +129,7 @@ impl FoliageUniform {
         let (world_wind, wind_tile) = if field.use_world_wind {
             let wind = view.wind.params;
             let time = f64::from(view.wind.time_seconds);
-            let uv = (Vec2::new(camera.x, camera.z).as_dvec2()
+            let uv = (view.temporal.world_xz_f64(camera)
                 - wind.direction.as_dvec2() * (f64::from(wind.speed) * time))
                 / f64::from(wind.noise_scale);
             let phase = (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32
@@ -152,14 +153,11 @@ impl FoliageUniform {
         };
         let minimum_height = finite(field.blade_height_min, 0.38).clamp(0.01, 64.0);
 
-        // Rebase the clip transform in f64 before the shader adds centimeter-scale offsets.
-        let eye = camera.extend(1.0).as_dvec4();
         let [row_x, row_y, row_z, row_w] = view
-            .view_proj
+            .raster_relative_world_to_clip
             .transpose()
             .to_cols_array_2d()
-            .map(Vec4::from_array)
-            .map(|row| row.truncate().extend(row.as_dvec4().dot(eye) as f32));
+            .map(Vec4::from_array);
         let mut relative_view = view.clone();
         relative_view.view_proj = Mat4::from_cols(row_x, row_y, row_z, row_w).transpose();
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
@@ -220,7 +218,8 @@ impl FoliageUniform {
                 size.x,
                 size.y,
                 terrain.height_scale(),
-                finite(field.min_elevation, 0.35),
+                (f64::from(finite(field.min_elevation, 0.35))
+                    - view.temporal.world_origin_offset[1]) as f32,
             ],
             splat_grid: [
                 splats.columns() as f32,

@@ -22,6 +22,11 @@ use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_fe
 
 const VIEW_WIDTH: usize = 96;
 const HEIGHT: usize = 80;
+const PROJECTION: Projection3d = Projection3d::Perspective {
+    fov_y: 0.8,
+    near: 0.1,
+    far: None,
+};
 
 struct Offscreen {
     gpu: GpuContext,
@@ -55,11 +60,6 @@ impl Offscreen {
         )
         .unwrap()
         .with_post_process_mode(PostProcessMode::Disabled);
-        let projection = Projection3d::Perspective {
-            fov_y: 0.8,
-            near: 0.1,
-            far: None,
-        };
         let clear = Color::rgb(0.008, 0.012, 0.027);
         let mut views = ExtractedViews::default();
         for (index, (camera, pose)) in cameras.into_iter().zip(poses).enumerate() {
@@ -76,7 +76,7 @@ impl Offscreen {
                 target: RenderTarget::Image(image.image()),
                 order: index as i32,
                 viewport,
-                mapping: projection
+                mapping: PROJECTION
                     .view_mapping(pose.affine().into(), viewport)
                     .unwrap()
                     .into(),
@@ -93,6 +93,20 @@ impl Offscreen {
             image,
             views,
         }
+    }
+
+    fn set_poses(&mut self, poses: [Transform3d; 2]) {
+        let mut views = ExtractedViews::default();
+        for (&view, pose) in self.views.as_slice().iter().zip(poses) {
+            views.push(ExtractedView {
+                mapping: PROJECTION
+                    .view_mapping(pose.affine().into(), view.viewport)
+                    .unwrap()
+                    .into(),
+                ..view
+            });
+        }
+        self.views = views;
     }
 
     fn draw(&mut self, world: &World) -> Frame {
@@ -348,4 +362,146 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
+    use std::sync::Arc;
+
+    use nara_app::App;
+    use nara_scene::{
+        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, spatial::Spatial3dPlugin,
+    };
+    use nara_world_3d::{
+        FogGridDimensions, FoliageField3d, Heightfield3dAsset, OceanSpectrumConfig, Terrain3d,
+        VolumetricFog3d, Water3d, WaterWaveModel,
+    };
+
+    let base = Vec3::new(48_000.0, 14_000.0, 0.0);
+    assert_eq!(base.length(), 50_000.0);
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(base)));
+    world.insert_resource(WorldWindState3d(WorldWind3d {
+        direction: Vec2::new(0.6, 0.8),
+        speed: 9.0,
+        turbulence: 0.65,
+        ..Default::default()
+    }));
+    let day = AtmosphericSky3d::noon();
+    sun(world, day.sun_direction);
+    let poses = [
+        Transform3d::looking_to(
+            base + Vec3::new(0.0, 4.0, 16.0),
+            Vec3::new(0.0, 0.45, -1.0),
+            Vec3::Y,
+        )
+        .unwrap(),
+        Transform3d::looking_to(
+            base + Vec3::new(0.0, 9.0, 16.0),
+            Vec3::new(0.0, -0.42, -1.0),
+            Vec3::Y,
+        )
+        .unwrap(),
+    ];
+    let cameras = poses.map(|pose| world.spawn((Camera3d::default(), day, pose)).id());
+    let mut render = Offscreen::new(cameras, poses);
+    assert_eq!(
+        render.gpu.adapter().get_info().backend,
+        wgpu::Backend::Vulkan
+    );
+    let clear = render.draw(world);
+
+    let ground = Arc::new(
+        Heightfield3dAsset::from_fn(33, 33, Vec2::new(23.5, 64.0), 1.0, |x, z| {
+            0.35 * (x * 0.4).cos() + 0.25 * (z * 0.25).sin()
+        })
+        .unwrap(),
+    );
+    let mut terrain = Terrain3d::new(Arc::clone(&ground));
+    terrain.layers[0].base_color = Color::rgb(0.28, 0.19, 0.09);
+    let mut grass = FoliageField3d::new(ground);
+    grass.min_elevation = base.y + 0.3;
+    grass.spacing = 0.5;
+    grass.view_distance = 55.0;
+    world.spawn((
+        terrain,
+        grass,
+        Transform3d::from_translation(base + Vec3::new(-12.0, 1.0, -10.0)),
+    ));
+    world.spawn((
+        Water3d {
+            infinite_ocean: true,
+            wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                resolution: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Transform3d::from_translation(base),
+    ));
+    world.spawn(VolumetricClouds3d {
+        base_altitude: base.y + 200.0,
+        layer_thickness: 120.0,
+        coverage: 0.86,
+        shadow_extent: 512.0,
+        cloud_scale: 1.0 / 640.0,
+        weather_scale: 1.0 / 1800.0,
+        ..Default::default()
+    });
+    world.spawn(VolumetricFog3d {
+        base_height: base.y + 2.0,
+        max_distance: 100.0,
+        grid_dimensions: FogGridDimensions([32, 24, 32]),
+        ..Default::default()
+    });
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 0..5 {
+        render.draw_at(app.world(), generation, index);
+    }
+    let (control, control_work) = render.draw_at(app.world(), generation, 5);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 0..4 {
+        render.draw_at(app.world(), generation, index);
+    }
+    let (before, _) = render.draw_at(app.world(), generation, 4);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FloatingOriginSettings3d>()
+        .enabled = true;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let offset = world.resource::<WorldOriginOffset3d>();
+    assert_eq!(offset.last_delta, base);
+    assert_eq!(offset.generation, 1);
+    render.set_poses(cameras.map(|camera| *world.get::<Transform3d>(camera).unwrap()));
+    let (after, work) = render.draw_at(world, generation, 5);
+    let deltas = [0, 1].map(|view| mean_rgb_delta(&control, view, &after, view, 0..HEIGHT));
+    eprintln!(
+        "50 km rebase mean sRGB channel error: sky {:.6}/255, surfaces {:.6}/255",
+        deltas[0], deltas[1]
+    );
+    for (capture, frame) in [
+        ("before", &before),
+        ("control", &control),
+        ("after", &after),
+    ] {
+        frame.capture(&format!("origin-50km-{capture}"));
+    }
+    assert_eq!(
+        work.created_buffer_calls, control_work.created_buffer_calls,
+        "{work:?} vs {control_work:?}"
+    );
+    assert_eq!(
+        work.created_texture_calls, control_work.created_texture_calls,
+        "{work:?} vs {control_work:?}"
+    );
+    assert!(mean_rgb_delta(&clear, 0, &control, 0, 0..HEIGHT) > 2.0);
+    assert!(mean_rgb_delta(&clear, 1, &control, 1, 0..HEIGHT) > 8.0);
+    assert!(deltas.into_iter().all(|delta| delta < 0.5), "{deltas:?}");
 }

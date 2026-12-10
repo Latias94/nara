@@ -162,8 +162,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         let extent = volume_extent(view.view, rays.resolution_scale);
         let phase =
             VolumeView::advected_phase(view, Vec2::ZERO, 0.0, f64::from(rays.dust_scale), 256.0);
-        let vertical_phase = (f64::from(VolumeView::origin(view).y) * f64::from(rays.dust_scale))
-            .rem_euclid(256.0) as f32;
+        let vertical_phase = (view.temporal.world_position_f64(VolumeView::origin(view)).y
+            * f64::from(rays.dust_scale))
+        .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {
             view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
             csm: cascades.into(),

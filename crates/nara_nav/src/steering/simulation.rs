@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use glam::{DVec3, Vec3Swizzles};
 use nara_app::{FixedTime, RealTime};
 use nara_core::Vec3;
-use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, With};
+use nara_ecs::{DetectChangesMut, Entity, ParamSet, Query, Res, ResMut, Resource, With};
 use nara_scene::spatial::Transform3d;
 use rstar::{AABB, RTree};
 
@@ -51,12 +51,21 @@ struct Motion {
     corridor: Option<CorridorCursor>,
 }
 
-#[derive(Default)]
+#[derive(Default, Resource)]
 pub(crate) struct SteeringScratch {
     previous: HashMap<Entity, Vec3>,
     current: HashMap<Entity, Vec3>,
     poses: PoseCache,
     budget: RepathBudget,
+}
+
+impl SteeringScratch {
+    pub(crate) fn translate_origin(&mut self, delta: Vec3) {
+        for previous in self.previous.values_mut() {
+            *previous += delta;
+        }
+        self.poses.clear();
+    }
 }
 
 pub(crate) fn update(
@@ -66,7 +75,7 @@ pub(crate) fn update(
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
-    mut scratch: Local<SteeringScratch>,
+    mut scratch: ResMut<SteeringScratch>,
 ) {
     let dt = time.delta().as_secs_f64();
     if dt <= 0.0 {

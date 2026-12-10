@@ -10,6 +10,7 @@ use kira::{
     Panning, PlaybackRate, Tween,
     sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle},
 };
+use nara_app::{FixedTime, RealTime};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
 
@@ -24,7 +25,7 @@ use crate::{
     select_audio_listener_3d,
     spatial::{
         ListenerPose2d, ListenerPose3d, OcclusionLowPass, ResolvedReverbZone, SpatialMix,
-        resolve_reverb_zones, reverb_sends, world_position,
+        origin::DopplerHistory, resolve_reverb_zones, reverb_sends, world_position,
     },
 };
 
@@ -534,6 +535,7 @@ pub struct AudioFinished {
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
     world.init_resource::<AudioDopplerSettings>();
+    world.init_resource::<DopplerHistory>();
     world.insert_resource(mixer);
 }
 
@@ -582,11 +584,15 @@ pub struct AudioPlayerUpdate<'w, 's> {
     zones: Query<'w, 's, ReverbZoneQuery>,
     resolved_zones: Local<'s, Vec<ResolvedReverbZone>>,
     doppler: Res<'w, AudioDopplerSettings>,
+    position_history: ResMut<'w, DopplerHistory>,
     players: Query<'w, 's, PlayerQuery>,
 }
 
 impl AudioPlayerUpdate<'_, '_> {
-    fn run(&mut self, clock: Option<AudioClockMode>) {
+    fn run(&mut self, clock: Option<AudioClockMode>, seconds: f32) {
+        let mut samples = clock
+            .filter(|_| seconds > 0.0)
+            .map(|clock| self.position_history.for_clock(clock));
         let listener = self
             .listeners
             .iter()
@@ -602,7 +608,10 @@ impl AudioPlayerUpdate<'_, '_> {
         )
         .and_then(|(entity, global)| {
             let (_, _, velocity) = self.listeners_3d.get(entity).ok()?;
-            ListenerPose3d::from_global(global, velocity)
+            let estimated = samples
+                .as_mut()
+                .and_then(|history| history.sample(entity, global.translation(), seconds));
+            ListenerPose3d::from_global(global, velocity.or(estimated.as_ref()))
         });
         let zones_active = self.mixer.has_reverb_sends();
         let mut zones_resolved = false;
@@ -626,6 +635,15 @@ impl AudioPlayerUpdate<'_, '_> {
             if clock.is_some_and(|mode| player.clock_mode != mode) {
                 continue;
             }
+            let estimated = spatial_3d
+                .filter(|spatial| spatial.doppler_factor > 0.0)
+                .and(global_3d)
+                .and_then(|pose| {
+                    samples
+                        .as_mut()?
+                        .sample(entity, pose.translation(), seconds)
+                });
+            let velocity = velocity.or(estimated.as_ref());
             let settings = |mixer: &AudioMixer| {
                 let attenuation = attenuation.copied().unwrap_or_default();
                 let spatial = if let Some(spatial_3d) = spatial_3d {
@@ -688,13 +706,16 @@ impl AudioPlayerUpdate<'_, '_> {
                 }
             }
         }
+        if let Some(samples) = samples {
+            samples.commit();
+        }
     }
 }
 
 /// Submits commands and observes natural completion for all players when scheduled directly.
 /// Run after scene propagation and any mock audio clock advance.
 pub fn update_audio_players(mut players: AudioPlayerUpdate) {
-    players.run(None);
+    players.run(None, 0.0);
 }
 
 pub(super) fn sync_player_clocks(
@@ -707,12 +728,12 @@ pub(super) fn sync_player_clocks(
     }
 }
 
-pub(super) fn update_gameplay_players(mut players: AudioPlayerUpdate) {
-    players.run(Some(AudioClockMode::Gameplay));
+pub(super) fn update_gameplay_players(time: Res<FixedTime>, mut players: AudioPlayerUpdate) {
+    players.run(Some(AudioClockMode::Gameplay), time.delta().as_secs_f32());
 }
 
-pub(super) fn update_realtime_players(mut players: AudioPlayerUpdate) {
-    players.run(Some(AudioClockMode::Realtime));
+pub(super) fn update_realtime_players(time: Res<RealTime>, mut players: AudioPlayerUpdate) {
+    players.run(Some(AudioClockMode::Realtime), time.delta.as_secs_f32());
 }
 
 #[cfg(test)]
@@ -760,6 +781,99 @@ mod tests {
             send_track: "room".into(),
             wet_level: 1.0,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeated_origin_changes_preserve_pitch_attenuation_and_reverb_on_both_clocks() {
+        use nara_app::{App, FixedTime};
+        use nara_scene::{
+            FloatingOrigin3d, WorldOriginOffset3d,
+            spatial::{Spatial3dPlugin, Transform3d},
+        };
+
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, crate::AudioPlugin::mock()))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(room_mixer());
+        let clip = allocate_anonymous_handle().unwrap();
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(clip, impulse());
+        let anchor = world.spawn(FloatingOrigin3d).id();
+        world.spawn((
+            AudioListener3d,
+            Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+            AudioVelocity3d(Vec3::ZERO),
+        ));
+        world.spawn((room_zone(), Transform3d::from_xyz(50_003.0, 0.0, 0.0)));
+        let players = [AudioClockMode::Gameplay, AudioClockMode::Realtime].map(|clock| {
+            world
+                .spawn((
+                    AudioPlayer {
+                        looping: true,
+                        ..AudioPlayer::new(clip).with_clock_mode(clock)
+                    },
+                    SpatialAudio3d {
+                        doppler_factor: 1.0,
+                        ..Default::default()
+                    },
+                    Transform3d::from_xyz(50_004.0, 0.0, 0.0),
+                ))
+                .id()
+        });
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let settings = |app: &App, entity| {
+            app.world()
+                .get::<AudioPlayback>(entity)
+                .unwrap()
+                .voice
+                .as_ref()
+                .unwrap()
+                .settings
+        };
+        app.update_with_delta(step).unwrap();
+        let initial = players.map(|entity| settings(&app, entity));
+        for voice in initial {
+            assert_eq!(voice.pitch, 1.0);
+            assert!((voice.gain - 2.0 / 3.0).abs() < 1e-6);
+            assert!(voice.spatial_sends != SpatialSendLevels::default());
+        }
+        for delta in [10_000.0, 15_000.0, 25_000.0] {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform3d>(anchor)
+                .unwrap()
+                .translation
+                .x = delta;
+            app.update_with_delta(step).unwrap();
+            for (player, before) in players.into_iter().zip(initial) {
+                let after = settings(&app, player);
+                assert_eq!(after.pitch, before.pitch);
+                assert_eq!(after.pan, before.pan);
+                assert_eq!(after.gain, before.gain);
+                assert!(after.spatial_sends == before.spatial_sends);
+            }
+        }
+        assert_eq!(
+            app.world()
+                .resource::<WorldOriginOffset3d>()
+                .accumulated_offset,
+            [50_000.0, 0.0, 0.0]
+        );
+        // Real movement still changes pitch, so uniform rebases cannot pass by disabling Doppler.
+        for player in players {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Transform3d>(player)
+                .unwrap()
+                .translation
+                .x -= 0.5;
+        }
+        app.update_with_delta(step).unwrap();
+        for player in players {
+            assert!(settings(&app, player).pitch > 1.05);
         }
     }
 

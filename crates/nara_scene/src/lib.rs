@@ -44,7 +44,21 @@ pub use components::{
 };
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use nara_scene_data::components;
-pub use nara_scene_data::spatial;
+mod origin;
+pub mod spatial {
+    pub use crate::origin::Spatial3dPlugin;
+    pub use nara_scene_data::spatial::*;
+}
+pub use origin::{SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet};
+pub use spatial::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+#[cfg(feature = "runtime")]
+mod partition;
+#[cfg(feature = "runtime")]
+pub use partition::{WorldPartitionPlugin, WorldPartitionState};
+pub use spatial::{
+    StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionCell,
+    WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+};
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod timeline;
 

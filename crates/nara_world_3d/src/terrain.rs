@@ -87,6 +87,7 @@ impl Terrain3d {
 struct TerrainUniform {
     view: ViewUniform,
     world_from_local: [[f32; 4]; 4],
+    clip_from_local: [[f32; 4]; 4],
     normal_from_local: [[f32; 4]; 3],
     grid: [u32; 4],
     terrain: [f32; 4],
@@ -506,9 +507,7 @@ impl TerrainFeature3d {
                 if !mask.intersects(surface.component.render_layers) {
                     return None;
                 }
-                let local_eye = surface
-                    .local_from_world
-                    .transform_point3(view.camera_position);
+                let local_eye = Vec3::from_array(surface.local_eye(view).map(|axis| axis as f32));
                 local_eye.is_finite().then_some((index, surface, local_eye))
             })
             .peekable();
@@ -534,9 +533,13 @@ impl TerrainFeature3d {
             let (textures, texture_masks) = state
                 .textures
                 .views(gpu, shade.then_some(&self.textures[index]))?;
+            let world_from_local = Mat4::from(surface.world_from_local);
+            let mut relative = world_from_local;
+            relative.w_axis -= view.raster_origin().extend(0.0);
             let uniform = TerrainUniform {
                 view: view_uniform,
-                world_from_local: Mat4::from(surface.world_from_local).to_cols_array_2d(),
+                world_from_local: world_from_local.to_cols_array_2d(),
+                clip_from_local: (view.raster_relative_world_to_clip * relative).to_cols_array_2d(),
                 normal_from_local: padded_mat3(
                     Mat3::from(surface.local_from_world.matrix3).transpose(),
                 ),

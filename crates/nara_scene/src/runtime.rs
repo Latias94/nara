@@ -567,6 +567,10 @@ impl Plugin for ScenePlugin {
             .and_then(|app| app.ensure_schema::<AudioReverbZone3d>())
             .and_then(|app| app.ensure_schema::<AudioVelocity3d>())
             .and_then(|app| app.ensure_schema::<SpatialAudio3d>())
+            .and_then(|app| app.ensure_schema::<crate::spatial::FloatingOrigin3d>())
+            .and_then(|app| app.ensure_schema::<crate::spatial::StreamingSource3d>())
+            .and_then(|app| app.ensure_schema::<crate::spatial::StreamingVolume3d>())
+            .and_then(|app| app.ensure_schema::<crate::spatial::WorldPartitionGridSource>())
             .and_then(|app| app.register_schema::<PrefabOrigin>())
             .and_then(|app| app.register_schema::<PrefabMember>())
             .map_err(|error| PluginError::SetupFailed {

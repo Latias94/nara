@@ -11,7 +11,7 @@ mod planner;
 pub(crate) use planner::nonnegative;
 pub(crate) mod pose;
 mod simulation;
-pub(crate) use simulation::update;
+pub(crate) use simulation::{SteeringScratch, update};
 
 /// Runs the carve, planning, avoidance, and motion phases in `FixedUpdateSet::Simulate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
@@ -157,6 +157,20 @@ impl Default for NavAgent3d {
 }
 
 impl NavAgent3d {
+    pub(crate) fn translate_origin(&mut self, delta: Vec3) {
+        if let Some(target) = &mut self.target {
+            *target += delta;
+        }
+        if let Some(path) = &mut self.path {
+            path.translate_origin(delta);
+        }
+        self.corridor.translate_origin(delta);
+        if let Some((position, cursor)) = &mut self.external_step {
+            *position += delta;
+            cursor.translate_origin(delta);
+        }
+    }
+
     #[must_use]
     pub fn autonomous(target: Vec3) -> Self {
         let mut agent = Self::default();

@@ -89,6 +89,33 @@ fn out_of_order_publications_preserve_the_load_epoch_with_two_slots() {
 }
 
 #[test]
+fn rebasing_keeps_queued_and_in_flight_bakes_in_the_source_frame() {
+    let mut driver = Driver::default();
+    let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
+    let west = grid.mark_dirty(WEST).unwrap();
+    let east = grid.mark_dirty(EAST).unwrap();
+    driver.frame(&mut grid, 1);
+    let source_bounds = grid.config().tile_bounds(EAST).unwrap();
+    let delta = Vec3::new(-50_000.0, -5.0, 13.0);
+    grid.translate_origin(delta.as_dvec3());
+    driver.complete(west, Some(tile(WEST, 0.0)));
+    driver.frame(&mut grid, 1);
+    assert_eq!(driver.jobs[&east].0.bounds, source_bounds);
+    driver.complete(east, Some(tile(EAST, 0.0)));
+    driver.frame(&mut grid, 1);
+    let start = Vec3::new(2.0, 0.0, 4.0) + delta;
+    let end = Vec3::new(30.0, 0.0, 4.0) + delta;
+    assert_eq!(
+        grid.find_path(start, end, 0.01).unwrap().points(),
+        &[start, end]
+    );
+    assert_eq!(driver.stats.completed_swaps, 2);
+    assert_eq!(driver.stats.discarded_stale_bakes, 0);
+    assert_eq!(driver.stats.failed_bakes, 0);
+    assert_eq!(driver.stats.dirty_queue_len, 0);
+}
+
+#[test]
 fn queued_and_in_flight_requests_cannot_resurrect_unloaded_tiles_or_cross_scenes() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));

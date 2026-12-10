@@ -226,6 +226,17 @@ impl NavMeshAsset {
         &self.links
     }
 
+    pub(crate) fn translate_origin(&mut self, delta: glam::DVec3) {
+        for vertex in Arc::make_mut(&mut self.vertices) {
+            *vertex = (vertex.as_dvec3() + delta).as_vec3();
+        }
+        for link in Arc::make_mut(&mut self.links) {
+            link.translate_origin(delta);
+        }
+        self.surfaces = Arc::new(OnceLock::new());
+        self.surface_index();
+    }
+
     pub(crate) fn surface_index(&self) -> &SurfaceIndex {
         self.surfaces.get_or_init(|| SurfaceIndex::new(self))
     }
@@ -328,6 +339,27 @@ impl<const AXES: usize> LinkBudget<AXES> {
                 }
             }
         }
+    }
+}
+
+impl LinkBudget<3> {
+    pub(crate) fn translate_origin(&mut self, delta: glam::DVec3) {
+        self.keys = self
+            .keys
+            .drain()
+            .map(|mut key| {
+                for (_, point) in &mut key.anchors {
+                    let moved = glam::DVec3::from_array(point.map(f64::from_bits)) + delta;
+                    *point = moved
+                        .to_array()
+                        .map(|value| if value == 0.0 { 0 } else { value.to_bits() });
+                }
+                if key.bidirectional {
+                    key.anchors.sort_unstable();
+                }
+                key
+            })
+            .collect();
     }
 }
 

@@ -129,6 +129,46 @@ impl PortalId {
 }
 
 impl NavMeshTile3d {
+    pub(super) fn translate_origin(&mut self, delta: DVec3) {
+        self.mesh.translate_origin(delta);
+        for edge in &mut self.edges {
+            edge.endpoints = edge
+                .endpoints
+                .map(|point| (point.as_dvec3() + delta).as_vec3());
+        }
+        for (side, border) in Side::ALL.into_iter().zip(&mut self.borders) {
+            let offset = match side {
+                Side::West | Side::East => delta.zy(),
+                Side::North | Side::South => delta.xy(),
+            };
+            *border = RTree::bulk_load(
+                border
+                    .iter()
+                    .map(|entry| {
+                        let translate =
+                            |point| (glam::DVec2::from_array(point) + offset).to_array();
+                        GeomWithData::new(
+                            Rectangle::from_corners(
+                                translate(entry.geom().lower()),
+                                translate(entry.geom().upper()),
+                            ),
+                            entry.data,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        for portal in self
+            .seams
+            .iter_mut()
+            .flat_map(|side| side.values_mut().flatten())
+        {
+            for point in portal.outgoing.iter_mut().chain(&mut portal.incoming) {
+                *point += delta;
+            }
+        }
+    }
+
     #[must_use]
     pub fn new(mesh: NavMeshAsset) -> Self {
         mesh.surface_index();

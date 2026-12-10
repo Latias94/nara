@@ -1287,3 +1287,122 @@ fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
         "agent stopped at {position:?}"
     );
 }
+
+#[test]
+fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::Spatial3dPlugin};
+
+    struct CountingBaker {
+        mesh: NavMeshAsset,
+        calls: Arc<AtomicUsize>,
+    }
+    impl NavTileBaker for CountingBaker {
+        fn bake(
+            &self,
+            coord: NavTileCoord,
+            request: NavTileBakeRequest,
+        ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(coord, NavTileCoord::new(1, 0));
+            assert_eq!(request.bounds.min, Vec2::new(50_004.0, 0.0));
+            assert_eq!(request.obstacles.len(), 1);
+            Ok(Some(NavMeshTile3d::new(self.mesh.clone())))
+        }
+    }
+
+    let base = 50_000.0;
+    let nav_config = NavTileConfig {
+        origin: Vec2::new(base, 0.0),
+        ..config()
+    };
+    let mesh = rectangle(point(base, 0.0), point(base + 12.0, 4.0));
+    let nav = TiledNavMesh3d::from_mesh(nav_config, &mesh).unwrap();
+    let from = point(base + 1.0, 1.0);
+    let to = point(base + 10.0, 1.0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut app = App::new();
+    app.insert_resource(nav).unwrap();
+    app.add_plugin(
+        TiledNavMesh3dPlugin::default()
+            .with_deterministic_bakes(true)
+            .with_baker(CountingBaker {
+                mesh: rectangle(point(base + 4.0, 0.0), point(base + 8.0, 4.0)),
+                calls: Arc::clone(&calls),
+            }),
+    )
+    .unwrap();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(NavMeshQuery::new(Arc::new(mesh)).unwrap());
+    let anchor = world.spawn(FloatingOrigin3d).id();
+    world.spawn((
+        NavObstacle3d {
+            carve: true,
+            shape: NavObstacleShape3d::Sphere { radius: 0.25 },
+            ..Default::default()
+        },
+        Transform3d::from_translation(point(base + 5.0, 3.0)),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let agent = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(from),
+            NavAgent3d::autonomous(to).with_auto_repath(false),
+        ))
+        .id();
+    step(&mut app);
+    let initial = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(initial.has_path());
+    let corridor = initial.tile_corridor().to_vec();
+    let swaps = app.world().resource::<TiledNavMeshStats>().completed_swaps;
+    let mut accumulated = 0.0;
+    for delta in [10_000.0, 15_000.0, 25_000.0] {
+        accumulated += delta;
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(anchor)
+            .unwrap()
+            .translation
+            .x = delta;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let agent = app.world().get::<NavAgent3d>(agent).unwrap();
+        let goal = to - Vec3::X * accumulated;
+        assert_eq!(agent.target(), Some(goal));
+        assert_eq!(agent.tile_corridor(), corridor);
+        assert_eq!(agent.remaining().last(), Some(&goal));
+        let start = from - Vec3::X * accumulated;
+        assert_eq!(
+            grid(&app).raycast(start, goal),
+            TiledNavRaycastOutcome::Clear
+        );
+        assert_eq!(
+            app.world().resource::<NavMeshQuery>().project(goal, 0.01),
+            Some(goal)
+        );
+    }
+    for _ in 0..300 {
+        step(&mut app);
+        if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {
+            break;
+        }
+    }
+    let world = app.world();
+    let position = world.get::<Transform3d>(agent).unwrap().translation;
+    assert!(
+        position.distance(point(10.0, 1.0)) < 0.25,
+        "arrival at {position:?}"
+    );
+    assert!(world.get::<NavAgent3d>(agent).unwrap().is_finished());
+    assert_eq!(
+        world.resource::<WorldOriginOffset3d>().accumulated_offset,
+        [50_000.0, 0.0, 0.0]
+    );
+    let stats = world.resource::<TiledNavMeshStats>();
+    assert_eq!(stats.dirty_queue_len, 0);
+    assert_eq!(stats.completed_swaps, swaps);
+    assert_eq!(stats.failed_bakes, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

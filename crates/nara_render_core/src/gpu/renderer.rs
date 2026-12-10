@@ -897,6 +897,12 @@ impl Renderer {
         });
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
+        #[cfg(feature = "scene-3d")]
+        {
+            self.resources.world_origin_offset = world
+                .get_resource::<nara_scene::WorldOriginOffset3d>()
+                .map_or([0.0; 3], |origin| origin.accumulated_offset);
+        }
         self.resources.begin_frame(context.epoch());
         self.passes.begin_frame();
         self.post_process.begin_frame();

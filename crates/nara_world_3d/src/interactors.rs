@@ -4,13 +4,16 @@ use bytemuck::Zeroable;
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::{
-    DetectChanges, Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, Resource,
+    DetectChanges, Entity, IntoScheduleConfigs, IntoSystem, Local, Query, Res, ResMut, Resource,
     SystemSet, World, bevy_ecs::change_detection::Tick,
 };
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::ExtractedView;
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, SpatialSet};
+use nara_scene::{
+    WorldOriginOffset3d, WorldOriginRebaseSet,
+    spatial::{GlobalTransform3d, SpatialSet},
+};
 
 pub use nara_render_data::world3d::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
@@ -329,7 +332,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             extract_world_interactors
                 .pipe(clear_velocity_resets)
                 .in_set(WorldInteractorExtractSet)
-                .after(SpatialSet::PostUpdate),
+                .after(SpatialSet::PostUpdate)
+                .after(WorldOriginRebaseSet),
         )?;
     Ok(())
 }
@@ -338,6 +342,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 /// [`WorldInteractorExtractSet`].
 pub fn extract_world_interactors(
     time: Res<VirtualTime>,
+    origin: Option<Res<WorldOriginOffset3d>>,
+    mut previous_origin: Local<WorldOriginOffset3d>,
     interactors: Query<(
         Entity,
         &WorldInteractor3d,
@@ -351,17 +357,46 @@ pub fn extract_world_interactors(
         layers.tagged.clear();
         &mut layers.tagged
     });
-    state.extract(
-        time.delta_seconds(),
-        interactors
-            .iter()
-            .map(|(entity, interactor, transform, mask)| {
-                if let Some((&mask, tagged)) = mask.zip(tagged.as_deref_mut()) {
-                    tagged.insert(entity, mask);
+    let origin = origin.as_deref().copied().unwrap_or_default();
+    let previous_origin = std::mem::replace(&mut *previous_origin, origin);
+    let dt = time.delta_seconds();
+    let samples = interactors
+        .iter()
+        .map(|(entity, interactor, transform, mask)| {
+            if let Some((&mask, tagged)) = mask.zip(tagged.as_deref_mut()) {
+                tagged.insert(entity, mask);
+            }
+            (entity, interactor, transform)
+        });
+    if dt > 0.0 && origin.accumulated_offset != previous_origin.accumulated_offset {
+        let previous: HashMap<_, _> = state
+            .samples()
+            .map(|(entity, row)| {
+                let world =
+                    previous_origin.local_to_world_f64(Vec3::from_slice(&row.position_radius));
+                (entity, origin.world_f64_to_local(world))
+            })
+            .collect();
+        let corrected: Vec<_> = samples
+            .map(|(entity, &interactor, transform)| {
+                let mut interactor = interactor;
+                if !interactor.reset_velocity && interactor.velocity_override.is_none() {
+                    interactor.velocity_override = previous
+                        .get(&entity)
+                        .map(|&last| (transform.translation() - last) / dt);
                 }
                 (entity, interactor, transform)
-            }),
-    );
+            })
+            .collect();
+        state.extract(
+            dt,
+            corrected
+                .iter()
+                .map(|(entity, interactor, transform)| (*entity, interactor, *transform)),
+        );
+    } else {
+        state.extract(dt, samples);
+    }
     if let Some(mut layers) = layers {
         layers.state_tick = Some(state.last_changed());
     }

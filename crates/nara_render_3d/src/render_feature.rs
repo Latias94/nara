@@ -270,6 +270,15 @@ pub struct RenderFeature3dView<'a> {
 }
 
 impl<'a> RenderFeature3dView<'a> {
+    /// Local origin of `raster_relative_world_to_clip`.
+    #[must_use]
+    pub fn raster_origin(&self) -> Vec3 {
+        self.view
+            .mapping_3d()
+            .and_then(nara_render_core::ViewMapping3d::camera_world_position)
+            .unwrap_or(self.camera_position)
+    }
+
     /// Returns a declared shared texture and its graph allocation's residency token.
     ///
     /// Callers caching bind groups across frames MUST compare the returned token with their cached

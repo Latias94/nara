@@ -64,6 +64,7 @@ struct Observations {
     reject_frame: bool,
     write_history: bool,
     history_valid: Option<bool>,
+    capture_color: bool,
 }
 
 struct Probe {
@@ -155,6 +156,22 @@ impl PostProcessPass for Probe {
                 texture.size(),
             );
         }
+        if observed.capture_color {
+            let color = graph.read(0)?.texture.unwrap();
+            assert_eq!(color.format(), wgpu::TextureFormat::Rgba16Float);
+            context.encoder.copy_texture_to_buffer(
+                color.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 2 * u64::from(self.row) * u64::from(EXTENT.height),
+                        bytes_per_row: Some(2 * self.row),
+                        rows_per_image: None,
+                    },
+                },
+                color.size(),
+            );
+        }
         drop(begin_color_pass(
             context.encoder,
             context.target.view,
@@ -185,7 +202,7 @@ impl Fixture {
         let row = (EXTENT.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("test motion readback"),
-            size: 2 * u64::from(row) * u64::from(EXTENT.height),
+            size: 4 * u64::from(row) * u64::from(EXTENT.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -319,7 +336,8 @@ impl Harness {
             .unwrap()
             .unwrap();
         let data = slice.get_mapped_range().unwrap();
-        let (velocity, depth) = data.split_at((self.row * EXTENT.height) as usize);
+        let (velocity, tail) = data.split_at((self.row * EXTENT.height) as usize);
+        let (depth, color) = tail.split_at(velocity.len());
         let texels = |plane: &[u8]| -> Vec<[u8; 4]> {
             plane
                 .chunks_exact(self.row as usize)
@@ -337,9 +355,27 @@ impl Harness {
             .map(|[r0, r1, g0, g1]| Vec2::new(half([r0, r1]), half([g0, g1])))
             .collect();
         let depth = texels(depth).into_iter().map(f32::from_le_bytes).collect();
+        let color = self.observations.borrow().capture_color.then(|| {
+            color
+                .chunks_exact(2 * self.row as usize)
+                .flat_map(|row| row[..EXTENT.width as usize * 8].as_chunks::<8>().0)
+                .map(|&[r0, r1, g0, g1, b0, b1, a0, a1]| {
+                    [
+                        half([r0, r1]),
+                        half([g0, g1]),
+                        half([b0, b1]),
+                        half([a0, a1]),
+                    ]
+                })
+                .collect()
+        });
         drop(data);
         self.buffer.unmap();
-        Pixels { velocity, depth }
+        Pixels {
+            velocity,
+            depth,
+            color,
+        }
     }
 }
 
@@ -359,6 +395,7 @@ fn half(bytes: [u8; 2]) -> f32 {
 struct Pixels {
     velocity: Vec<Vec2>,
     depth: Vec<f32>,
+    color: Option<Vec<[f32; 4]>>,
 }
 
 impl Pixels {
@@ -430,6 +467,181 @@ fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity
             StandardMaterial::default(),
         ))
         .id()
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
+    use nara_core::Color;
+    use nara_render_3d::{AmbientLight, DirectionalLight, GpuParticleEmitter3d, TaaSettings};
+    use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+
+    let base = Vec3::X * 10_000.0;
+    let render = |rebase: bool| {
+        let mut fixture = Fixture::new();
+        fixture.observations.borrow_mut().capture_color = true;
+        let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
+        let world = fixture.world();
+        world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+        world
+            .entity_mut(camera)
+            .insert((FloatingOrigin3d, TaaSettings::default()));
+        world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.4,
+        });
+        world.spawn((
+            DirectionalLight {
+                intensity: 2.0,
+                ..Default::default()
+            },
+            Transform3d::IDENTITY,
+        ));
+        let cube = geometry::cuboid(Vec3::ONE).unwrap();
+        let wall = spawn_mesh(world, Arc::clone(&cube), base + Vec3::NEG_Z * 4.0);
+        world
+            .entity_mut(wall)
+            .insert(StandardMaterial::matte(Color::rgb(0.1, 0.4, 0.9), 0.65));
+        let mesh = nara_asset::allocate_anonymous_handle().unwrap();
+        world
+            .get_resource_or_init::<nara_asset::Assets<MeshAsset>>()
+            .insert(mesh, (*cube).clone());
+        world.spawn((
+            MultiMesh3d::new(
+                mesh,
+                MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(-1.5, 0.0, -4.0)),
+                    ..Default::default()
+                }])
+                .unwrap(),
+            ),
+            Transform3d::from_translation(base),
+        ));
+        let red = Color::rgb(1.0, 0.03, 0.01);
+        world.spawn((
+            GpuParticleEmitter3d {
+                max_particles: 16,
+                spawn_rate: 0.0,
+                burst_queue: 1,
+                lifetime_range: Vec2::splat(10.0),
+                initial_velocity: Vec3::ZERO,
+                velocity_spread: Vec3::ZERO,
+                gravity: Vec3::ZERO,
+                start_size: 0.7,
+                end_size: 0.7,
+                start_color: red,
+                end_color: red,
+                ..Default::default()
+            },
+            Transform3d::from_translation(base + Vec3::new(1.5, 0.0, -3.0)),
+        ));
+        let mut harness = fixture.start();
+        for _ in 0..10 {
+            harness.frame();
+        }
+        let previous = harness.observe(camera);
+        let before = harness.readback();
+        harness.change(|world| world.resource_mut::<FloatingOriginSettings3d>().enabled = rebase);
+        let frame = harness.frame();
+        let current = harness.observe(camera);
+        let temporal = current.metadata.temporal;
+        assert!(!temporal.history_reset);
+        assert_eq!(
+            temporal.frame_index,
+            previous.metadata.temporal.frame_index + 1
+        );
+        assert_eq!(
+            current.jitter.unwrap().previous_pixels,
+            previous.jitter.unwrap().current_pixels
+        );
+        assert_eq!(temporal.prev_origin, if rebase { Vec3::ZERO } else { base });
+        assert_eq!(
+            temporal.prev_world_to_clip,
+            current.view.mapping_3d().unwrap().world_to_clip_matrix()
+        );
+        assert_eq!(
+            harness
+                .runner
+                .runtime()
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            u64::from(rebase)
+        );
+        assert!(
+            frame
+                .report
+                .pass_ids(harness.target())
+                .contains(&PassId("nara.3d.taa"))
+        );
+        let work = frame.report.work;
+        assert_eq!(work.created_buffer_calls, 0, "{work:?}");
+        assert_eq!(work.created_texture_calls, 0, "{work:?}");
+        assert_eq!(work.created_geometry_bind_group_calls, 0, "{work:?}");
+        assert_eq!(work.created_post_process_bind_group_calls, 0, "{work:?}");
+        (before, harness.readback())
+    };
+
+    let (_, control) = render(false);
+    let (before, after) = render(true);
+    for x in [28, 64] {
+        assert!(after.at(x, 48).1 > 0.0, "opaque mesh at x={x}");
+    }
+    let max_motion = after
+        .velocity
+        .iter()
+        .map(|v| v.abs().max_element())
+        .fold(0.0, f32::max);
+    assert!(after.velocity.iter().all(|v| v.is_finite()));
+    assert!(max_motion < 1e-6, "maximum UV velocity {max_motion}");
+
+    let rgb = |pixels: &Pixels, x: usize, y: usize| {
+        pixels.color.as_ref().unwrap()[y * EXTENT.width as usize + x]
+    };
+    let lit = rgb(&after, 64, 48);
+    assert!(lit[2] > 0.15 && lit[2] > lit[0] * 2.0, "lit cube: {lit:?}");
+    let particle = rgb(&after, 100, 48);
+    assert!(
+        particle[0] > 0.25 && particle[0] > particle[2] * 4.0,
+        "live particle: {particle:?}"
+    );
+    let max_color = control
+        .color
+        .as_ref()
+        .unwrap()
+        .iter()
+        .zip(after.color.as_ref().unwrap())
+        .flat_map(|(a, b)| (0..3).map(|ch| (a[ch] - b[ch]).abs()))
+        .fold(0.0, f32::max);
+    eprintln!(
+        "10 km rebase: max UV motion {max_motion:.8}, max linear RGB difference {max_color:.8}"
+    );
+    assert!(max_color < 0.002);
+
+    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+        for (label, pixels) in [
+            ("before", &before),
+            ("after", &after),
+            ("control", &control),
+        ] {
+            let rgba: Vec<_> = pixels
+                .color
+                .as_ref()
+                .unwrap()
+                .iter()
+                .flat_map(|pixel| {
+                    [0, 1, 2]
+                        .map(|ch| (255.0 * pixel[ch].clamp(0.0, 1.0).powf(1.0 / 2.2)).round() as u8)
+                        .into_iter()
+                        .chain([255])
+                })
+                .collect();
+            let path =
+                std::path::PathBuf::from(&directory).join(format!("origin-10km-{label}.png"));
+            write_rgba8_png(path, EXTENT.width, EXTENT.height, &rgba).unwrap();
+        }
+    }
+    after.capture("origin-10km-motion", MsaaSamples::Off);
 }
 
 #[test]

@@ -109,6 +109,10 @@ impl CookedRegistry {
             .register::<Spline3d>()?
             .register::<Transform2d>()?
             .register::<Transform3d>()?
+            .register::<crate::spatial::FloatingOrigin3d>()?
+            .register::<crate::spatial::StreamingSource3d>()?
+            .register::<crate::spatial::StreamingVolume3d>()?
+            .register::<crate::spatial::WorldPartitionGridSource>()?
             .register::<MorphWeights3d>()?
             .register::<Visibility>()?
             .register::<SpriteSource>()?

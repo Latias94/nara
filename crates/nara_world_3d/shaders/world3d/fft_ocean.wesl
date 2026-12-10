@@ -217,6 +217,7 @@ struct FoamUniform {
     region: vec4f, // Local origin and inverse extent.
     previous_region: vec4f,
     patch_inv: vec4f, // Inverse ocean patch sizes and decay rate.
+    band_phase: array<vec4f, 3>,
     drift_time: vec4f, // Local drift, temporal delta and wake clock.
     layers: vec4u, // Current layer, previous layer + 1, FFT enabled and interactor count.
 }
@@ -245,11 +246,11 @@ fn update_foam(@builtin(global_invocation_id) id: vec3u) {
         var jacobian = 1.0;
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
             let weight = cascade_weight(trail.patch_inv.xyz, resolution, cascade, 0.0, footprint);
-            let sample_uv = ocean_uv(xz, trail.patch_inv[cascade], resolution);
+            let sample_uv = ocean_uv(xz, trail.patch_inv[cascade], resolution, trail.band_phase[cascade].xy);
             jacobian += (textureSampleLevel(trail_normal, trail_sampler, sample_uv, cascade, 0.0).w - 1.0) * weight;
         }
         let orbit = textureSampleLevel(trail_displacement, trail_sampler,
-            ocean_uv(xz, trail.patch_inv.x, resolution), 0, 0.0).xz;
+            ocean_uv(xz, trail.patch_inv.x, resolution, trail.band_phase[0].xy), 0, 0.0).xz;
         drift += clamp(orbit * 0.4, vec2f(-2.0), vec2f(2.0));
         crest = crest_coverage(jacobian, trail.up.w);
     }

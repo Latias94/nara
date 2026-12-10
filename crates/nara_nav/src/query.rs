@@ -41,6 +41,16 @@ pub struct NavPath3d {
 }
 
 impl NavPath3d {
+    /// Convert a retained path into the new local coordinate basis after a world rebase.
+    pub fn translate_origin(&mut self, translation: Vec3) {
+        for point in &mut self.points {
+            *point += translation;
+        }
+        if let Some(corridor) = &mut self.tiled {
+            corridor.translate_origin(translation.as_dvec3());
+        }
+    }
+
     #[must_use]
     pub fn points(&self) -> &[Vec3] {
         &self.points
@@ -119,6 +129,7 @@ pub enum NavReachability<P = NavPath3d> {
 pub struct NavMeshQuery {
     surface: Option<SurfaceQuery>,
     binding: Option<AssetBinding>,
+    source_to_local: DVec3,
     filter: NavQueryFilter,
     revision: Arc<()>,
     carve_revision: Arc<()>,
@@ -135,6 +146,17 @@ struct SurfaceQuery {
 }
 
 impl NavMeshQuery {
+    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
+        self.source_to_local += delta;
+        if let Some(surface) = &mut self.surface {
+            Arc::make_mut(&mut surface.asset).translate_origin(delta);
+            surface.links.translate_origin(delta);
+            for carve in &mut surface.carves {
+                carve.base = (carve.base.as_dvec3() + delta).as_vec3();
+            }
+        }
+    }
+
     pub fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavMeshError> {
         Ok(Self {
             surface: Some(SurfaceQuery::new(asset)?),
@@ -493,6 +515,14 @@ pub(crate) struct ResolvedLink {
 }
 
 impl ResolvedLink {
+    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
+        let link = &mut self.declaration.link;
+        link.start = (link.start.as_dvec3() + delta).as_vec3();
+        link.end = (link.end.as_dvec3() + delta).as_vec3();
+        self.start.position += delta;
+        self.end.position += delta;
+    }
+
     pub(crate) fn key(self) -> LinkKey<3> {
         let link = self.declaration.link;
         LinkKey::new(

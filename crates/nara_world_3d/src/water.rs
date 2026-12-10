@@ -117,7 +117,14 @@ struct WaterUniform {
     scene_bounds: [f32; 4],
     attachment: [f32; 4],
     geometry: [f32; 4],
+    relative_from_local: [[f32; 4]; 4],
+    raster_relative_clip: [[f32; 4]; 4],
     phase: [f32; 4],
+    band_phase: [[f32; 4]; 3],
+    ring_anchors: [[f32; 4]; CLIPMAP_RINGS as usize],
+    shore_phase: [f32; 4],
+    caustic_phase: [f32; 4],
+    detail_phase: [f32; 4],
     shallow: [f32; 4],
     deep: [f32; 4],
     absorption: [f32; 4],
@@ -613,10 +620,9 @@ impl WaterGpu {
         {
             for draw in pending.iter_mut() {
                 if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
-                    tile.entity == draw.entity
-                        && tile.world_from_local == draw.foam.world_from_local
+                    tile.entity == draw.entity && tile.world_from_local == draw.absolute_transform
                 }) {
-                    draw.foam.previous_region = tile.region;
+                    draw.foam.previous_region = relative_region(tile.region, draw.anchor);
                     draw.foam.layers[1] = index as u32 + 1;
                     // Reset crest foam channel if switching between Gerstner and FFT while keeping wake trail.
                     let is_fft = (draw.foam.layers[2] & 1) != 0;
@@ -646,8 +652,8 @@ impl WaterGpu {
         frame.tiles.clear();
         frame.tiles.extend(pending.iter().map(|draw| FoamTile {
             entity: draw.entity,
-            world_from_local: draw.foam.world_from_local,
-            region: draw.foam.region,
+            world_from_local: draw.absolute_transform,
+            region: draw.absolute_foam_region,
             is_fft: (draw.foam.layers[2] & 1) != 0,
         }));
         Ok(targets)
@@ -855,6 +861,7 @@ struct FoamUniform {
     region: [f32; 4],
     previous_region: [f32; 4],
     patch_inv: [f32; 4],
+    band_phase: [[f32; 4]; 3],
     drift_time: [f32; 4],
     layers: [u32; 4],
 }
@@ -923,8 +930,8 @@ struct FoamTargets {
 
 struct FoamTile {
     entity: Entity,
-    world_from_local: [[f32; 4]; 4],
-    region: [f32; 4],
+    world_from_local: [[f64; 4]; 4],
+    region: [f64; 4],
     is_fft: bool,
 }
 
@@ -934,17 +941,45 @@ struct FoamFrame {
     tiles: Vec<FoamTile>,
 }
 
-fn foam_region(water: Water3d, eye: Vec2) -> [f32; 4] {
-    let (extent, center) = if water.infinite_ocean {
-        (Vec2::splat(FOAM_REACH), eye)
+fn foam_region(water: Water3d, eye: [f64; 2]) -> [f64; 4] {
+    let extent = if water.infinite_ocean {
+        Vec2::splat(FOAM_REACH)
     } else {
-        let extent = water.size.clamp(Vec2::splat(0.01), Vec2::splat(FOAM_REACH));
-        let limit = ((water.size - extent) * 0.5).max(Vec2::ZERO);
-        (extent, eye.clamp(-limit, limit))
+        water.size.clamp(Vec2::splat(0.01), Vec2::splat(FOAM_REACH))
     };
-    let step = extent / FOAM_SIZE as f32;
-    let origin = (center / step).floor() * step - extent * 0.5;
-    [origin.x, origin.y, extent.x.recip(), extent.y.recip()]
+    let limit = if water.infinite_ocean {
+        [f64::INFINITY; 2]
+    } else {
+        ((water.size - extent) * 0.5)
+            .max(Vec2::ZERO)
+            .as_dvec2()
+            .to_array()
+    };
+    let [x, z] = std::array::from_fn(|i| {
+        let width = f64::from(extent[i]);
+        let step = width / f64::from(FOAM_SIZE);
+        let center = eye[i].clamp(-limit[i], limit[i]);
+        (center / step).floor() * step - width * 0.5
+    });
+    [
+        x,
+        z,
+        f64::from(extent.x).recip(),
+        f64::from(extent.y).recip(),
+    ]
+}
+
+fn relative_region([x, z, inv_x, inv_z]: [f64; 4], anchor: [f64; 2]) -> [f32; 4] {
+    [
+        (x - anchor[0]) as f32,
+        (z - anchor[1]) as f32,
+        inv_x as f32,
+        inv_z as f32,
+    ]
+}
+
+fn periodic_phase(radians: f64) -> f32 {
+    radians.rem_euclid(std::f64::consts::TAU) as f32
 }
 
 struct WaterBindings {
@@ -1048,6 +1083,9 @@ struct PendingWater {
     grid: GridKey,
     uniform: WaterUniform,
     foam: FoamUniform,
+    anchor: [f64; 2],
+    absolute_foam_region: [f64; 4],
+    absolute_transform: [[f64; 4]; 4],
     wakes: WorldInteractorSelection,
     reflection: Option<wgpu::TextureView>,
     spectrum: Option<OceanSpectrumConfig>,
@@ -1266,15 +1304,35 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 Vec2::ZERO
             } * 0.035;
-            let eye = horizontal(
-                surface
-                    .local_from_world
-                    .transform_point3(view.camera_position),
-            );
-            let eye = eye.map(|coordinate| finite(coordinate, 0.0));
+            // The authored water surface is the phase anchor in absolute world space.
+            // Keep its eye-relative lattice in f64 until each periodic GPU phase is reduced.
+            let [x, _, z] = surface.local_eye(view);
+            let eye = [x, z].map(|axis| if axis.is_finite() { axis } else { 0.0 });
+            let anchor = if grid.clipmap { eye } else { [0.0; 2] };
+            let [x, z] = anchor;
+            let phase_at = |a: f32, b: f32| x * f64::from(a) + z * f64::from(b);
+            let band_phase = patches.to_array().map(|inverse| {
+                let cycle = |axis: f64| (axis * f64::from(inverse)).rem_euclid(1.0) as f32;
+                [cycle(x), cycle(z), 0.0, 0.0]
+            });
             let step = CLIPMAP_DIAMETER / grid.resolution as f32;
             let reach = CLIPMAP_DIAMETER * 0.5 * (1 << (CLIPMAP_RINGS - 1)) as f32;
-            let world_from_local = Mat4::from(surface.world_from_local).to_cols_array_2d();
+            let mut anchored = Mat4::from(surface.world_from_local).as_dmat4();
+            let mut absolute_transform = anchored.to_cols_array_2d();
+            let center = Vec3::from(surface.world_from_local.translation);
+            absolute_transform[3] = view
+                .temporal
+                .world_position_f64(center)
+                .extend(1.0)
+                .to_array();
+            let mut anchor_position = center.as_dvec3();
+            anchor_position.x = x;
+            anchor_position.y = 0.0;
+            anchor_position.z = z;
+            anchored.w_axis = anchored * anchor_position.extend(1.0);
+            let world_from_local = anchored.as_mat4().to_cols_array_2d();
+            anchored.w_axis -= view.raster_origin().as_dvec3().extend(0.0);
+            let relative_from_local = anchored.as_mat4().to_cols_array_2d();
             let normal_from_local = Mat3::from(surface.local_from_world.matrix3).transpose();
             let up = normal_from_local.y_axis.normalize_or(Vec3::Y);
             let wakes = select_layered_interactors(
@@ -1286,7 +1344,8 @@ impl RenderFeature3d for WaterFeature3d {
                 |row| wake_affects_surface(row, surface, up),
             );
             let interactor_count = wakes.rows().len() as u32;
-            let region = foam_region(water, eye);
+            let absolute_foam_region = foam_region(water, eye);
+            let region = relative_region(absolute_foam_region, anchor);
             let threshold = spectrum.map_or(0.0, |config| config.foam_threshold);
             let fft = u32::from(spectrum.is_some());
             let layer = self.pending.len() as u32;
@@ -1305,11 +1364,47 @@ impl RenderFeature3d for WaterFeature3d {
                 scene_bounds: view.scene_color_bounds.to_array(),
                 attachment: [width, height, width.recip(), height.recip()],
                 geometry: [size.x, size.y, grid.resolution as f32, waves.amplitude],
+                relative_from_local,
+                raster_relative_clip: view.raster_relative_world_to_clip.to_cols_array_2d(),
                 phase: [
-                    waves.phase[0],
-                    waves.phase[1],
-                    waves.phase[2],
+                    periodic_phase(
+                        f64::from(waves.phase[0]) - f64::from(waves.frequency) * phase_at(0.8, 0.6),
+                    ),
+                    periodic_phase(
+                        f64::from(waves.phase[1])
+                            - f64::from(waves.frequency * 1.91) * phase_at(-0.6, 0.8),
+                    ),
+                    periodic_phase(
+                        f64::from(waves.phase[2])
+                            - f64::from(waves.frequency * 3.23) * phase_at(0.28, -0.96),
+                    ),
                     waves.frequency,
+                ],
+                band_phase,
+                ring_anchors: std::array::from_fn(|ring| {
+                    let step = f64::from(step) * f64::from(1_u32 << ring);
+                    let [fx, fz] = eye.map(|axis| (axis / step).floor());
+                    [
+                        (fx * step - x) as f32,
+                        (fz * step - z) as f32,
+                        fx.rem_euclid(2.0) as f32,
+                        fz.rem_euclid(2.0) as f32,
+                    ]
+                }),
+                shore_phase: [
+                    phase_at(0.72, 0.51),
+                    phase_at(8.1, 5.3),
+                    phase_at(0.0, 6.7),
+                    phase_at(13.4, -9.7),
+                ]
+                .map(periodic_phase),
+                caustic_phase: [x, z, phase_at(1.0, 0.32), phase_at(-0.44, 0.96)]
+                    .map(|value| periodic_phase(4.0 * value)),
+                detail_phase: [
+                    periodic_phase(phase_at(4.6, 0.0)),
+                    periodic_phase(4.0 * phase_at(0.62, -0.74)),
+                    waves.phase[0],
+                    0.0,
                 ],
                 shallow: rgb(water.shallow_color)
                     .min(Vec3::ONE)
@@ -1341,7 +1436,7 @@ impl RenderFeature3d for WaterFeature3d {
                     spectrum.map_or(0.0, |config| config.caustic_strength),
                     spectrum.map_or(0.0, |config| config.resolution as f32),
                 ],
-                clipmap: [eye.x, eye.y, step, reach],
+                clipmap: [(eye[0] - x) as f32, (eye[1] - z) as f32, step, reach],
                 foam_region: region,
                 control: [
                     fft,
@@ -1364,6 +1459,7 @@ impl RenderFeature3d for WaterFeature3d {
                 patch_inv: patches
                     .extend(finite(water.foam_decay_rate, 0.85).clamp(0.0, 32.0))
                     .to_array(),
+                band_phase,
                 drift_time: [drift.x, drift.y, delta, seconds],
                 layers: [layer, 0, fft, interactor_count],
             };
@@ -1372,6 +1468,9 @@ impl RenderFeature3d for WaterFeature3d {
                 grid,
                 uniform,
                 foam,
+                anchor,
+                absolute_foam_region,
+                absolute_transform,
                 wakes,
                 reflection: reflection.map(|(view, _)| view.clone()),
                 spectrum,

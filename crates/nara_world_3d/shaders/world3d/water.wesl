@@ -24,7 +24,14 @@ struct Water {
     scene_bounds: vec4f,
     attachment: vec4f, // Dimensions and inverse dimensions.
     geometry: vec4f, // XZ size, subdivisions, amplitude.
-    phase: vec4f, // Three phases and the base wave number.
+    relative_from_local: mat4x4f,
+    raster_relative_clip: mat4x4f,
+    phase: vec4f, // Three phases at the lattice anchor and the base wave number.
+    band_phase: array<vec4f, 3>,
+    ring_anchors: array<vec4f, 10>,
+    shore_phase: vec4f,
+    caustic_phase: vec4f,
+    detail_phase: vec4f,
     shallow: vec4f,
     deep: vec4f,
     absorption: vec4f,
@@ -277,8 +284,8 @@ fn water_wake(world: vec3f, up: vec3f) -> Wake {
     return result;
 }
 
-fn ocean_uv(xz: vec2f, inverse_patch: f32, resolution: f32) -> vec2f {
-    return xz * inverse_patch + 0.5 / resolution;
+fn ocean_uv(xz: vec2f, inverse_patch: f32, resolution: f32, phase: vec2f) -> vec2f {
+    return xz * inverse_patch + phase + 0.5 / resolution;
 }
 
 fn cascade_weight(inverse_patch: vec3f, resolution: f32, cascade: u32, distance: f32, footprint: f32) -> f32 {
@@ -300,9 +307,7 @@ fn crest_coverage(jacobian: f32, threshold: f32) -> f32 {
 
 fn clipmap_vertex(grid: vec2f, divisions: f32, ring: u32) -> vec2f {
     let step = surface.clipmap.z * f32(1u << ring);
-    let eye = surface.clipmap.xy;
-    let fine_anchor = floor(eye / step);
-    let center = fine_anchor * step;
+    let center = surface.ring_anchors[ring].xy;
     let radius = max(abs(grid.x), abs(grid.y));
     let outer = 0.5 * divisions;
     let point = grid * step;
@@ -313,9 +318,7 @@ fn clipmap_vertex(grid: vec2f, divisions: f32, ring: u32) -> vec2f {
     }
     // Snap only odd world-space lattice vertices toward their preceding even neighbor so
     // adjacent vertices remain strictly monotonic across all four anchor parities (zero flips).
-    let coarse = 2.0 * step;
-    let parity = fine_anchor - floor(eye / coarse) * 2.0;
-    let shifted = grid + parity;
+    let shifted = grid + surface.ring_anchors[ring].zw;
     let odd = shifted - floor(shifted * 0.5) * 2.0;
     let morph = smoothstep(outer - 4.0, outer, radius);
     return center + (grid - odd * morph) * step;
@@ -350,7 +353,7 @@ fn horizon_fade(distance: f32) -> f32 {
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
             let weight = cascade_weight(surface.ocean.xyz, surface.wave.w, cascade, distance, spacing);
             if weight > 0.0 {
-                let uv = ocean_uv(xz, surface.ocean[cascade], surface.wave.w);
+                let uv = ocean_uv(xz, surface.ocean[cascade], surface.wave.w, surface.band_phase[cascade].xy);
                 displacement += textureSampleLevel(ocean_displacement, ocean_sampler, uv, cascade, 0.0).xyz * weight;
             }
         }
@@ -367,7 +370,8 @@ fn horizon_fade(distance: f32) -> f32 {
     let wake_height = water_wake(base, up).height;
     let delta = (surface.world_from_local * vec4f(displacement, 0.0)).xyz + up * wake_height;
     let world = base + delta * horizon;
-    return WaterVertex(surface.view.view_proj * vec4f(world, 1.0), world, xz, dot(delta, up) * horizon);
+    let relative = (surface.relative_from_local * vec4f(xz.x, 0.0, xz.y, 1.0)).xyz + delta * horizon;
+    return WaterVertex(surface.raster_relative_clip * vec4f(relative, 1.0), world, xz, dot(delta, up) * horizon);
 }
 
 fn wave_normal(xz: vec2f, up: vec3f, weight: f32) -> vec3f {
@@ -608,11 +612,11 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel:
     }
     let local = transpose(surface.normal_from_local) * (surface_point - surface.world_from_local[3].xyz);
     let p = local.xz * 4.0 + normal.xz * (1.5 + column);
-    let t = surface.phase.x;
+    let t = surface.detail_phase.z;
     // Three moving wavefronts form intersecting bright filaments on the bottom.
-    let a = sin(dot(p, vec2f(1.0, 0.32)) + sin(p.y - t) + t);
-    let b = cos(dot(p, vec2f(-0.44, 0.96)) + cos(p.x + t) - 2.0 * t);
-    let c = sin(dot(p, vec2f(0.62, -0.74)) + t);
+    let a = sin(dot(p, vec2f(1.0, 0.32)) + surface.caustic_phase.z + sin(p.y + surface.caustic_phase.y - t) + t);
+    let b = cos(dot(p, vec2f(-0.44, 0.96)) + surface.caustic_phase.w + cos(p.x + surface.caustic_phase.x + t) - 2.0 * t);
+    let c = sin(dot(p, vec2f(0.62, -0.74)) + surface.detail_phase.y + t);
     let ridge = 1.0 - smoothstep(0.035, 0.5, abs((a + b + c) / 3.0));
     let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
     let focus = ridge * ridge * (0.6 + 0.4 * clamp(normal.w, 0.0, 1.0));
@@ -625,14 +629,14 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let seconds = surface.wave.y;
     // Depth contours trace the contact line. Advection and phase offsets break up the fronts.
     let uv = xz - vec2f(0.22, -0.13) * seconds;
-    let swell = sin(dot(uv, vec2f(0.72, 0.51))) * 0.24;
+    let swell = sin(dot(uv, vec2f(0.72, 0.51)) + surface.shore_phase.x) * 0.24;
     let phase = 2.9 * edge - 0.81 * seconds + swell;
     let filter_width = 2.9 * column_width / max(surface.foam.w, 0.001);
     let waves = 1.0 - smoothstep(0.035, 0.13 + min(filter_width, 0.16), abs(fract(phase) - 0.5));
     let ripple = waves * (1.0 - smoothstep(0.10, 0.55, filter_width)) *
         (1.0 - smoothstep(0.4, 2.5, edge));
-    let lace = 0.5 + 0.5 * sin(dot(uv, vec2f(8.1, 5.3)) + 1.4 * sin(uv.y * 6.7));
-    let cells = 0.5 + 0.5 * cos(dot(uv, vec2f(13.4, -9.7)) + sin(uv.x * 4.6));
+    let lace = 0.5 + 0.5 * sin(dot(uv, vec2f(8.1, 5.3)) + surface.shore_phase.y + 1.4 * sin(uv.y * 6.7 + surface.shore_phase.z));
+    let cells = 0.5 + 0.5 * cos(dot(uv, vec2f(13.4, -9.7)) + surface.shore_phase.w + sin(uv.x * 4.6 + surface.detail_phase.x));
     let details = mix(0.45, smoothstep(0.27, 0.74, max(lace, cells * 0.76)),
         1.0 - smoothstep(0.10, 0.38, footprint));
     let fringe = 1.0 - smoothstep(0.02, 0.55 + swell * 0.3, edge);
@@ -661,7 +665,7 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         for (var cascade = 0u; cascade < 3u; cascade += 1u) {
             let weight = cascade_weight(surface.ocean.xyz, surface.wave.w, cascade, distance, footprint);
             if weight > 0.0 {
-                let uv = ocean_uv(input.xz, surface.ocean[cascade], surface.wave.w);
+                let uv = ocean_uv(input.xz, surface.ocean[cascade], surface.wave.w, surface.band_phase[cascade].xy);
                 let sample = textureSampleLevel(ocean_normal, ocean_sampler, uv, cascade, 0.0);
                 slope += sample.xz * (weight / max(0.22, sample.y));
                 jacobian += weight * (sample.w - 1.0);

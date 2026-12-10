@@ -154,3 +154,177 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
             .all(|event| !event.started)
     );
 }
+
+#[test]
+fn repeated_rebases_keep_sleep_velocity_and_contact_without_edge_events() {
+    use nara_physics3d::{
+        GravityScale3d, Joint3d, JointKind3d, PhysicsInterpolation, Sleeping3d, Velocity3d,
+    };
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::Spatial3dPlugin};
+
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, Physics3dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let start = 50_000.0;
+    let anchor = world.spawn(FloatingOrigin3d).id();
+    let floor = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(10.0, 0.5, 10.0),
+            },
+            Transform3d::from_xyz(start, -0.5, 0.0),
+        ))
+        .id();
+    let ball = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform3d::from_xyz(start, 0.5, 0.0),
+            Sleeping3d::default(),
+        ))
+        .id();
+    let sensor = world
+        .spawn((
+            Sensor3d,
+            Collider3d::Sphere { radius: 1.0 },
+            Transform3d::from_xyz(start, 5.0, 0.0),
+        ))
+        .id();
+    let sensed = world
+        .spawn((
+            RigidBody3d::Kinematic,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform3d::from_xyz(start, 5.0, 0.25),
+        ))
+        .id();
+    let velocity = Velocity3d {
+        linear: Vec3::Z * 4.0,
+        angular: Vec3::X * 2.0,
+    };
+    let moving = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.25 },
+            Transform3d::from_xyz(start, 8.0, 0.0),
+            GravityScale3d(0.0),
+            velocity,
+            PhysicsInterpolation::Interpolate,
+        ))
+        .id();
+    let pivot = world
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform3d::from_xyz(start, 12.0, 0.0),
+        ))
+        .id();
+    let tethered = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform3d::from_xyz(start, 12.0, 0.0),
+            GravityScale3d(0.0),
+            Sleeping3d::default(),
+        ))
+        .id();
+    world.spawn(Joint3d::new(pivot, tethered, JointKind3d::Fixed));
+    for _ in 0..120 {
+        app.step_fixed(step).unwrap();
+    }
+    assert!(app.world().get::<Sleeping3d>(ball).unwrap().sleeping);
+    assert!(app.world().get::<Sleeping3d>(tethered).unwrap().sleeping);
+    let mut contacts = app
+        .world()
+        .resource::<Messages<ContactEvent3d>>()
+        .get_cursor_current();
+    let mut sensors = app
+        .world()
+        .resource::<Messages<SensorEvent>>()
+        .get_cursor_current();
+    let mut collisions = app
+        .world()
+        .resource::<Messages<CollisionEvent>>()
+        .get_cursor_current();
+    for delta in [10_000.0, 15_000.0, 25_000.0] {
+        let previous = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(moving)
+            .unwrap();
+        let previous_velocity = *app.world().get::<Velocity3d>(moving).unwrap();
+        assert_eq!(previous_velocity.linear, velocity.linear);
+        assert!(
+            (previous_velocity.angular - velocity.angular).length() < 1e-3,
+            "unexpected pre-rebase angular drift: {previous_velocity:?}"
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(anchor)
+            .unwrap()
+            .translation
+            .x = delta;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let physics = world.resource::<PhysicsWorld3d>();
+        let pose = physics.body_pose(moving).unwrap();
+        assert_eq!(pose.translation, previous.translation - Vec3::X * delta);
+        assert_eq!(pose.rotation, previous.rotation);
+        assert_eq!(world.get::<Velocity3d>(moving), Some(&previous_velocity));
+        assert_eq!(physics.contacts_with(ball).len(), 1);
+        assert_eq!(physics.contacts_with(sensed).len(), 1);
+        assert!(physics.contacts_with(sensed)[0].is_sensor);
+        assert!(physics.contacts_with(tethered).is_empty());
+        assert_eq!(physics.body_pose(tethered), physics.body_pose(pivot));
+        let offset = world.resource::<WorldOriginOffset3d>();
+        assert_eq!(
+            offset.local_to_world_f64(physics.body_pose(floor).unwrap().translation),
+            [50_000.0, -0.5, 0.0]
+        );
+        assert!(
+            physics.contacts_with(ball)[0].point.x.abs()
+                <= (50_000.0 - offset.accumulated_offset[0]) as f32 + 0.01
+        );
+        app.step_fixed(step).unwrap();
+        let world = app.world();
+        assert!(world.get::<Sleeping3d>(ball).unwrap().sleeping);
+        assert!(world.get::<Sleeping3d>(tethered).unwrap().sleeping);
+        let stepped_velocity = *world.get::<Velocity3d>(moving).unwrap();
+        assert_eq!(stepped_velocity.linear, previous_velocity.linear);
+        assert!(
+            (stepped_velocity.angular - previous_velocity.angular).length() < 1e-4,
+            "unexpected post-rebase angular jump: {stepped_velocity:?} vs {previous_velocity:?}"
+        );
+        let physics = world.resource::<PhysicsWorld3d>();
+        assert_eq!(physics.contacts_with(ball).len(), 1);
+        assert_eq!(physics.contacts_with(sensed).len(), 1);
+        assert_eq!(
+            contacts
+                .read(world.resource::<Messages<ContactEvent3d>>())
+                .count(),
+            0
+        );
+        assert_eq!(
+            sensors
+                .read(world.resource::<Messages<SensorEvent>>())
+                .count(),
+            0
+        );
+        assert_eq!(
+            collisions
+                .read(world.resource::<Messages<CollisionEvent>>())
+                .count(),
+            0
+        );
+        assert!(
+            physics.contacts_with(sensed)[0].a == sensor
+                || physics.contacts_with(sensed)[0].b == sensor
+        );
+    }
+    assert_eq!(
+        app.world()
+            .resource::<WorldOriginOffset3d>()
+            .accumulated_offset,
+        [50_000.0, 0.0, 0.0]
+    );
+}

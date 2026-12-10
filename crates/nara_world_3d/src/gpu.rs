@@ -35,6 +35,14 @@ pub(crate) struct Surface<T> {
     pub(crate) local_from_world: Affine3A,
 }
 
+impl<T> Surface<T> {
+    pub(crate) fn local_eye(&self, view: &RenderFeature3dView<'_>) -> [f64; 3] {
+        let eye = view.raster_origin().as_dvec3();
+        let center = Vec3::from(self.world_from_local.translation).as_dvec3();
+        (Mat3::from(self.local_from_world.matrix3).as_dmat3() * (eye - center)).to_array()
+    }
+}
+
 type SurfaceQuery<T> = (
     Entity,
     &'static T,
@@ -263,6 +271,9 @@ pub(crate) fn shadow_view<'a>(
 ) -> RenderFeature3dView<'a> {
     let mut view = cascade.camera.clone();
     view.view_proj = cascade.world_to_clip;
+    let mut clip = cascade.world_to_clip;
+    clip.w_axis = (clip.as_dmat4() * view.raster_origin().as_dvec3().extend(1.0)).as_vec4();
+    view.raster_relative_world_to_clip = clip;
     view.viewport.physical_width = cascade.resolution;
     view.viewport.physical_height = cascade.resolution;
     view
@@ -997,10 +1008,7 @@ pub(crate) fn rebase_previous_raster_clip(
 
 impl VolumeView {
     pub(crate) fn origin(view: &RenderFeature3dView<'_>) -> Vec3 {
-        view.view
-            .mapping_3d()
-            .and_then(nara_render_core::ViewMapping3d::camera_world_position)
-            .unwrap_or(view.camera_position)
+        view.raster_origin()
     }
 
     pub(crate) fn new(
@@ -1062,8 +1070,7 @@ impl VolumeView {
         period: f64,
     ) -> Vec2 {
         let wind = view.wind.params;
-        let position = Self::origin(view);
-        let offset = Vec2::new(position.x, position.z).as_dvec2()
+        let offset = view.temporal.world_xz_f64(Self::origin(view))
             - local_wind.as_dvec2() * local_elapsed
             - wind.direction.as_dvec2()
                 * (f64::from(wind.speed) * f64::from(view.wind.time_seconds));

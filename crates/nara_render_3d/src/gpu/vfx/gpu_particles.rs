@@ -445,7 +445,7 @@ impl EmitterGpu {
             storage: Storage {
                 particles: buffer(context, slots * 32, storage),
                 alive: buffer(context, slots * 4, storage),
-                indirect: buffer(context, 48, storage | wgpu::BufferUsages::INDIRECT),
+                indirect: buffer(context, 96, storage | wgpu::BufferUsages::INDIRECT),
                 ranks: buffer(context, (slots + groups) * 4, storage),
             },
         }
@@ -563,12 +563,16 @@ struct Params {
     froxel_range: [f32; 4],
     camera_origin: [f32; 4],
     depth_axis: [f32; 4],
+    origin_high: [f32; 4],
+    origin_low: [f32; 4],
+    wind_phase: [f32; 4],
 }
 
 impl Params {
     fn new(view: &RenderFeature3dView<'_>, emitter: &Emitter, time: VirtualTime) -> Self {
         let settings = emitter.settings;
-        let inverse = view.inv_view_proj;
+        let clip = view.raster_relative_world_to_clip;
+        let inverse = clip.inverse();
         let center = inverse.project_point3(Vec3::Z);
         let right = (inverse.project_point3(Vec3::X + Vec3::Z) - center).normalize_or(Vec3::X);
         let up = (inverse.project_point3(Vec3::Y + Vec3::Z) - center).normalize_or(Vec3::Y);
@@ -595,8 +599,14 @@ impl Params {
                 )
             }
         };
+        let [x, y, z] = view.temporal.world_origin_offset;
+        let origin = [x, y, z, 0.0];
+        let origin_high = origin.map(|axis| axis as f32);
+        let origin_low = std::array::from_fn(|i| (origin[i] - f64::from(origin_high[i])) as f32);
+        let wind_phase = [z, x, y, 0.0]
+            .map(|axis| (axis * f64::from(0.61_f32)).rem_euclid(std::f64::consts::TAU) as f32);
         Self {
-            view_proj: view.view_proj.to_cols_array_2d(),
+            view_proj: clip.to_cols_array_2d(),
             inv_view_proj: inverse.to_cols_array_2d(),
             emitter: Mat4::from(emitter.transform.affine()).to_cols_array_2d(),
             rotation: emitter.transform.rotation().to_array(),
@@ -650,7 +660,10 @@ impl Params {
                 u32::from(settings.blend == VfxBlendMode::Additive),
             ],
             froxel_range: view.froxel_range,
-            camera_origin: view.camera_position.extend(0.0).to_array(),
+            camera_origin: view.raster_origin().extend(0.0).to_array(),
+            origin_high,
+            origin_low,
+            wind_phase,
             depth_axis: (view.raster_relative_world_to_clip.row(3)
                 - view.raster_relative_world_to_clip.row(2))
             .truncate()

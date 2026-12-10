@@ -33,7 +33,7 @@ use nara_core::{Quat, Vec3, Vec4};
 use nara_physics::{PhysicsStep, install_collision_events};
 use nara_reflect::Schema;
 use nara_scene::{
-    SpatialSet,
+    SpatialSet, WorldOriginRebase, WorldOriginRebaseSet,
     spatial::{SpatialPropagation3d, Transform3d, propagate_spatial_3d, register_spatial_3d},
 };
 use rapier3d::math::{Pose, Rotation, Vector};
@@ -105,6 +105,10 @@ impl Plugin for Physics3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         install_collision_events(app)?;
         app.init_resource::<PhysicsWorld3d>()?
+            .add_systems(
+                WorldOriginRebase,
+                simulation::rebase_physics.in_set(WorldOriginRebaseSet),
+            )?
             .init_resource::<bevy_ecs::message::Messages<ContactEvent3d>>()?
             .init_resource::<bevy_ecs::message::Messages<ContactForceEvent3d>>()?
             .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent3d>>()?

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use glam::Vec3Swizzles;
+use glam::{DVec3, Vec3Swizzles};
 use nara_app::{
     App, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
@@ -23,7 +23,8 @@ use super::{
     obstacle::NavTileObstacle, queue::PendingTile,
 };
 
-/// Immutable input to a single tile bake. XZ bounds describe the published tile interior.
+/// Immutable input to a single tile bake. Bounds and obstacles use the baker's original
+/// coordinate frame so static source geometry and in-flight jobs survive origin changes.
 #[derive(Clone, Debug)]
 pub struct NavTileBakeRequest {
     pub bounds: NavTileBounds,
@@ -207,6 +208,7 @@ struct BakeStamp {
     coord: NavTileCoord,
     entry: PendingTile,
     obstacle_revision: u64,
+    source_to_local: DVec3,
 }
 
 enum BakeTask {
@@ -315,6 +317,7 @@ impl BakeState {
                     coord,
                     entry,
                     obstacle_revision: grid.obstacles.revision(),
+                    source_to_local: grid.source_to_local,
                 };
                 let Some(bounds) = grid.config.tile_bounds(coord) else {
                     publish_bake(
@@ -329,12 +332,17 @@ impl BakeState {
                     .obstacles
                     .intersecting(bounds.expanded(grid.config.tile_border))
                     .collect();
+                if grid.source_to_local != DVec3::ZERO {
+                    for obstacle in &mut obstacles {
+                        obstacle.translate_origin(-grid.source_to_local);
+                    }
+                }
                 obstacles.sort_unstable_by_key(|obstacle| obstacle.entity);
                 let mut task = spawn(
                     Arc::clone(&baker),
                     coord,
                     NavTileBakeRequest {
-                        bounds,
+                        bounds: bounds.translated(-grid.source_to_local.xz()),
                         border_margin: grid.config.tile_border,
                         obstacles,
                         generation: entry.generation,
@@ -394,7 +402,12 @@ fn publish_bake(
         stats.discarded_stale_bakes += 1;
         return;
     }
-    let (published, retry) = match result.and_then(|tile| {
+    let (published, retry) = match result.and_then(|mut tile| {
+        if grid.source_to_local != DVec3::ZERO
+            && let Some(tile) = &mut tile
+        {
+            tile.translate_origin(grid.source_to_local);
+        }
         grid.publish(coord, tile, generation, stamp.obstacle_revision)
             .map_err(Into::into)
     }) {
@@ -409,7 +422,9 @@ fn publish_bake(
             (false, retry)
         }
     };
-    grid.dirty.finish(coord, grid.config, stamp.entry, retry);
+    let mut entry = stamp.entry;
+    entry.translate_origin((grid.source_to_local - stamp.source_to_local).xz());
+    grid.dirty.finish(coord, grid.config, entry, retry);
     grid.finish_slot(coord, published);
 }
 

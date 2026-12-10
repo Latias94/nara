@@ -3,8 +3,14 @@
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
-use nara_ecs::{Component, IntoScheduleConfigs, Query, Res};
-use nara_scene::spatial::{GlobalTransform3d, SpatialSet, Transform3d};
+use nara_ecs::{
+    Component, IntoScheduleConfigs, Query, Res,
+    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+};
+use nara_scene::{
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    spatial::{GlobalTransform3d, SpatialSet, Transform3d},
+};
 
 mod curve;
 mod decal;
@@ -80,13 +86,28 @@ impl Default for Billboard3d {
 pub use nara_render_data::VfxSimulationSet;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(
-        CoreStage::PostUpdate,
-        (advance_particles, record_trails, gpu_particles::advance)
-            .after(SpatialSet::PostUpdate)
-            .in_set(VfxSimulationSet),
-    )?;
+    app.add_systems(WorldOriginRebase, rebase_vfx.in_set(WorldOriginRebaseSet))?
+        .add_systems(
+            CoreStage::PostUpdate,
+            (advance_particles, record_trails, gpu_particles::advance)
+                .after(SpatialSet::PostUpdate)
+                .after(WorldOriginRebaseSet)
+                .in_set(VfxSimulationSet),
+        )?;
     Ok(())
+}
+
+fn rebase_vfx(
+    event: Res<WorldOriginRebaseEvent>,
+    mut emitters: Query<&mut ParticleEmitter3d, Allow<Disabled>>,
+    mut trails: Query<&mut Trail3d, Allow<Disabled>>,
+) {
+    for mut emitter in &mut emitters {
+        emitter.translate_origin(-event.delta);
+    }
+    for mut trail in &mut trails {
+        trail.translate_origin(-event.delta);
+    }
 }
 
 fn advance_particles(

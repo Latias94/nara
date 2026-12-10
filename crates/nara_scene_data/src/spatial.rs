@@ -2,6 +2,7 @@
 
 mod audio3d;
 mod frustum;
+mod large_world;
 mod morph_weights3d;
 mod plugin;
 mod propagation;
@@ -12,6 +13,11 @@ pub use audio3d::{
 };
 pub use bevy_ecs::hierarchy::{ChildOf, Children};
 pub use frustum::{Frustum, ViewVisibility};
+pub use large_world::{
+    FloatingOrigin3d, FloatingOriginSettings3d, StreamingSource3d, StreamingVolume3d,
+    StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionCell, WorldPartitionCellSource,
+    WorldPartitionGrid, WorldPartitionGridSource,
+};
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};
 pub use plugin::{

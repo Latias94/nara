@@ -22,6 +22,9 @@ struct Params {
     froxel_range: vec4f,
     camera_origin: vec4f,
     depth_axis: vec4f,
+    origin_high: vec4f,
+    origin_low: vec4f,
+    wind_phase: vec4f,
 }
 
 struct Particle {
@@ -42,6 +45,9 @@ struct Indirect {
     sim_dt: f32,
     _pad0: u32,
     _pad1: u32,
+    origin_high: vec4f,
+    origin_low: vec4f,
+    rebase_delta: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -57,6 +63,11 @@ struct Indirect {
 @compute @workgroup_size(1)
 fn cs_begin() {
     let initialized = args.vertex_count == 6u;
+    // The basis lives with the particle storage. Multiple views see the same commit, and
+    // an encoder discarded before submission leaves both particles and their basis intact.
+    args.rebase_delta = (p.origin_high - args.origin_high) + (p.origin_low - args.origin_low);
+    args.origin_high = p.origin_high;
+    args.origin_low = p.origin_low;
     args.run = u32(!initialized || args.frame != p.counts.w);
     if args.run == 0u { return; }
     // On first initialization consume total accumulated emissions (preserving pre-render bursts).
@@ -148,12 +159,12 @@ fn spawn(index: u32) -> Particle {
     return Particle(vec4f((p.emitter * vec4f(offset, 1.0)).xyz, 0.0), vec4f(velocity, lifetime));
 }
 
-fn project(world: vec3f) -> vec4f { return p.view_proj * vec4f(world, 1.0); }
+fn project(world: vec3f) -> vec4f { return p.view_proj * vec4f(world - p.camera_origin.xyz, 1.0); }
 
 fn unproject(pixel: vec2f, depth: f32) -> vec3f {
     let uv = (pixel - p.viewport.xy) / p.viewport.zw;
     let world = p.inv_view_proj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), depth, 1.0);
-    return world.xyz / world.w;
+    return world.xyz / world.w + p.camera_origin.xyz;
 }
 
 fn sample_pixel(clip: vec4f) -> vec2f {
@@ -212,7 +223,14 @@ fn collide(old: vec3f, particle: Particle) -> Particle {
 
 @compute @workgroup_size(64)
 fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
-    if id.x >= p.counts.x || args.run == 0u { return; }
+    if id.x >= p.counts.x { return; }
+    if args.run == 0u {
+        if any(args.rebase_delta.xyz != vec3f(0.0)) && id.x < atomicLoad(&args.instance_count) {
+            let index = alive[id.x];
+            particles[index].position_age -= vec4f(args.rebase_delta.xyz, 0.0);
+        }
+        return;
+    }
     var particle = particles[id.x];
     let total_dt = args.sim_dt;
     let age = particle.position_age.w + total_dt;
@@ -223,13 +241,14 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
         }
         particle = spawn(id.x);
     } else {
+        particle.position_age -= vec4f(args.rebase_delta.xyz, 0.0);
         let steps = clamp(u32(ceil(total_dt / 0.0333333)), 1u, 16u);
         let dt = total_dt / f32(steps);
         var cur_age = particle.position_age.w;
         for (var s = 0u; s < steps; s += 1u) {
             let old = particle.position_age.xyz;
             cur_age += dt;
-            let wind = sin(old.zxy * 0.61 + vec3f(p.time_wind.y) * vec3f(0.81, 1.13, 0.94));
+            let wind = sin(old.zxy * 0.61 + p.wind_phase.xyz + vec3f(p.time_wind.y) * vec3f(0.81, 1.13, 0.94));
             let velocity = (particle.velocity_life.xyz + (p.gravity_drag.xyz + wind * p.time_wind.z) * dt) * exp(-p.gravity_drag.w * dt);
             particle = Particle(vec4f(old + velocity * dt, cur_age), vec4f(velocity, particle.velocity_life.w));
             if p.collision.x > 0.0 { particle = collide(old, particle); }

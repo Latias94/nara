@@ -136,6 +136,17 @@ impl SceneManager {
         self.queue_preloaded(preload, false, None)
     }
 
+    pub(crate) fn add_partition_scene(
+        &mut self,
+        preload: ScenePreloadId,
+    ) -> Result<SceneInstanceId, SceneError> {
+        let (scene_id, mut request) = self.take_preloaded(preload)?;
+        let instance = self.reserve_instance(scene_id);
+        request.authored_world_space = true;
+        self.pending.insert(instance, request);
+        Ok(instance)
+    }
+
     /// Consumes a ready preload and queues a replacement for the main scene. Like
     /// [`Self::switch_scene`], this preserves the current main scene until validation succeeds.
     /// Reports activation failures through the returned instance's [`Self::state`].

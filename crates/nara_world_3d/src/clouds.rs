@@ -13,7 +13,7 @@ use nara_render_core::{
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
@@ -61,6 +61,7 @@ impl CloudUniform {
         atmosphere: Option<&DayNightSample>,
     ) -> Self {
         let origin = VolumeView::origin(view);
+        let altitude = view.temporal.world_position_f64(origin).y as f32;
         let lighting = view.lighting;
         let sky_irradiance =
             lighting.ambient_color * 0.45 + lighting.sky_zenith.lerp(lighting.sky_horizon, 0.20);
@@ -83,7 +84,7 @@ impl CloudUniform {
         );
         let tangent = |height: f32| (height * (2.0 * clouds.planet_radius + height)).sqrt();
         let top = (clouds.base_altitude + clouds.layer_thickness).max(0.0);
-        let distance = (1.25 * (tangent(origin.y.max(0.0)) + tangent(top))).max(20_000.0);
+        let distance = (1.25 * (tangent(altitude.max(0.0)) + tangent(top))).max(20_000.0);
         // A small isotropic term approximates light scattered back into the layer.
         let ambient = sky_irradiance + 0.05 * (sun_radiance + moon_radiance);
         let phase = |frequency| {
@@ -135,7 +136,7 @@ impl CloudUniform {
                 clouds.silver_lining,
             ],
             shadow,
-            steps: [clouds.ray_steps, clouds.light_steps, 0, 0],
+            steps: [clouds.ray_steps, clouds.light_steps, altitude.to_bits(), 0],
         }
     }
 }
@@ -390,6 +391,7 @@ pub struct VolumetricCloudsFeature3d {
     config: Option<VolumetricClouds3d>,
     atmospheres: VolumeAtmospheres,
     shadow_lights: CloudShadowLights,
+    origin: WorldOriginOffset3d,
     elapsed: f64,
     gpu: Option<CloudGpu>,
 }
@@ -444,10 +446,14 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 mapping.ray(Vec2::ZERO).map(|ray| ray.origin())
             }
         })?;
-        let center = Vec2::new(position.x, position.z).as_dvec2();
+        let [x, _, z] = self.origin.local_to_world_f64(position);
+        let [offset_x, _, offset_z] = self.origin.accumulated_offset;
         let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
-        let origin_xz =
-            ((center / texel).round() * texel - f64::from(clouds.shadow_extent) * 0.5).as_vec2();
+        let corner = |coordinate: f64, offset| {
+            ((coordinate / texel).round() * texel - offset - f64::from(clouds.shadow_extent) * 0.5)
+                as f32
+        };
+        let origin_xz = Vec2::new(corner(x, offset_x), corner(z, offset_z));
         Some(CloudShadowProjection {
             origin_xz,
             inv_extent: clouds.shadow_extent.recip(),
@@ -486,6 +492,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.origin = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
         self.config = self
             .query
             .first_enabled(world, |clouds| clouds.enabled)

@@ -547,4 +547,5 @@ fn sample_mirrored_pose(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/animation/graph/root_motion/tests.rs"]
 mod tests;

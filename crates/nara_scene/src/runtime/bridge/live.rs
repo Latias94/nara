@@ -889,4 +889,5 @@ pub fn execute_live_bridge_postcard_observed(
 mod decode;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/runtime/bridge/live/tests.rs"]
 mod tests;

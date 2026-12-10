@@ -43,6 +43,9 @@ impl NavMeshQuery {
 
         let mut candidate = Self::new(Arc::new(asset.clone()))?;
         candidate.filter = self.filter.clone();
+        if self.source_to_local != glam::DVec3::ZERO {
+            candidate.translate_origin(self.source_to_local);
+        }
         if let Some(surface) = &self.surface {
             candidate.set_carves(surface.carves.clone());
         }

@@ -217,6 +217,17 @@ impl ParticleEmitter3d {
         &self.particles
     }
 
+    pub(super) fn translate_origin(&mut self, delta: Vec3) {
+        if let Some(position) = &mut self.previous_origin {
+            *position += delta;
+        }
+        for particle in &mut self.particles {
+            if matches!(particle.space, ParticleSpace::World(_)) {
+                particle.position += delta;
+            }
+        }
+    }
+
     pub(super) fn advance(&mut self, transform: Affine3A, delta: f64) {
         if self.paused {
             return;
