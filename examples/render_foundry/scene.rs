@@ -4,7 +4,7 @@ use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
-    ecs::{IntoScheduleConfigs, With, Without, bevy_ecs::error::Result as SystemResult},
+    ecs::{IntoScheduleConfigs, Or, With, Without, bevy_ecs::error::Result as SystemResult},
     prelude::*,
     render_core::{
         Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension, graph::PassId,
@@ -77,6 +77,8 @@ pub struct FoundryHudState {
     pub exhibit: String,
     pub materials: String,
     pub feed: String,
+    punctual_lights: usize,
+    area_lights: usize,
 }
 
 impl UiBindable for FoundryHudState {
@@ -113,6 +115,26 @@ impl FoundryHudState {
             "PSO compiled {}  |  Cache hits {}",
             counts.compiled, counts.cache_hits
         );
+    }
+
+    fn update_stats(&mut self, config: &FoundryConfig) {
+        self.stats = if config.custom_pipeline {
+            "Custom RenderViewPass  |  Depth + normal ink".to_owned()
+        } else {
+            format!(
+                "{} Punctual + {} Area | Orbits: {} | MSAA: {} | GTAO: {} | Bloom: {}",
+                self.punctual_lights,
+                self.area_lights,
+                if config.lights_animated {
+                    "LIVE"
+                } else {
+                    "PAUSED"
+                },
+                if config.msaa_x4 { "4x" } else { "Off" },
+                if config.gtao_enabled { "ON" } else { "OFF" },
+                if config.bloom_enabled { "ON" } else { "OFF" },
+            )
+        };
     }
 }
 
@@ -938,17 +960,21 @@ pub fn setup_foundry(
         },
     ));
 
-    let initial_hud = FoundryHudState {
+    let punctual_lights = world
+        .query_filtered::<Entity, Or<(With<PointLight>, With<SpotLight>)>>()
+        .iter(world)
+        .count();
+    let area_lights = world
+        .query_filtered::<Entity, With<AreaLight3d>>()
+        .iter(world)
+        .count();
+    let mut initial_hud = FoundryHudState {
         mode: if custom_pipeline {
             "NEON FOUNDRY v2  /  L4 CUSTOM TOON".to_owned()
         } else {
             "NEON FOUNDRY v2  /  PRODUCTION PBR".to_owned()
         },
-        stats: if custom_pipeline {
-            "Custom RenderViewPass  |  Depth + normal ink".to_owned()
-        } else {
-            "Tier-2 specimens  |  192 instanced obsidian tiles".to_owned()
-        },
+        stats: String::new(),
         toggles: if custom_pipeline {
             "Rim light  /  AgX  /  WorldSpace3d UI".to_owned()
         } else {
@@ -969,7 +995,10 @@ pub fn setup_foundry(
         } else {
             "LIVE GALLERY FEED".to_owned()
         },
+        punctual_lights,
+        area_lights,
     };
+    initial_hud.update_stats(world.resource::<FoundryConfig>());
 
     app.insert_resource(initial_hud)?
         .bind_ui_resource::<FoundryHudState>(hud_id, "")?
@@ -1148,17 +1177,7 @@ fn handle_toggles(
     }
 
     if dirty {
-        hud.stats = format!(
-            "128 Clustered Lights ({}) | MSAA: {} | GTAO: {} | Bloom: {}",
-            if config.lights_animated {
-                "LIVE"
-            } else {
-                "PAUSED"
-            },
-            if config.msaa_x4 { "4x" } else { "Off" },
-            if config.gtao_enabled { "ON" } else { "OFF" },
-            if config.bloom_enabled { "ON" } else { "OFF" },
-        );
+        hud.update_stats(&config);
         hud.toggles = format!(
             "EdgeScan: {} | Forcefield: {} | Scanner: {} | RTT Monitor: {}",
             if config.edge_scan_enabled {

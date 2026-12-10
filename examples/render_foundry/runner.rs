@@ -6,7 +6,9 @@ use std::{error::Error, fs, path::Path, time::Duration};
 use nara::{
     prelude::*,
     render_core::{RenderFrameTarget, ViewDimension, graph::PassId},
-    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, RenderReport, write_rgba8_png},
+    render_wgpu::{
+        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, RenderReport, write_rgba8_png,
+    },
     render3d::Gpu3dPass,
 };
 
@@ -56,11 +58,10 @@ pub fn run_bench(
 }
 
 struct Capture {
+    name: &'static str,
     extent: Extent2d,
     pixels: Vec<[u8; 4]>,
 }
-
-type Captures = Vec<(&'static str, Capture)>;
 
 enum Mode<'a> {
     Verify(Option<&'a Path>),
@@ -72,7 +73,7 @@ fn run_offscreen_session(
     measured_frames: u64,
     custom_pipeline: bool,
     mode: Mode<'_>,
-) -> Result<Captures, Box<dyn Error>> {
+) -> Result<Vec<Capture>, Box<dyn Error>> {
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     let mut app = App::new();
@@ -92,6 +93,10 @@ fn run_offscreen_session(
         custom_pipeline,
         false,
     )?;
+    if matches!(mode, Mode::Verify(_)) && handles.gallery.is_some() {
+        let hud = builder.app_mut().world_mut()?.resource::<FoundryHudState>();
+        println!("HUD: {}", hud.stats);
+    }
 
     let mut runner = builder.start_with(|renderer, app| -> Result<(), Box<dyn Error>> {
         if let Some(inventory) = &handles.prewarm {
@@ -131,20 +136,22 @@ fn run_offscreen_session(
         } else {
             "foundry_pbr.png"
         };
-        captures.push((name, capture(&runner, &output, main_packet)?));
+        captures.push(capture(&runner, &output, main_packet, name)?);
         if !custom_pipeline {
             if !matches!(output.images.as_slice(), [(first, _), (second, _)]
                 if *first == handles.rtt_packet && *second == main_packet)
             {
                 return Err("expected the security feed to render before its monitor".into());
             }
-            captures.push((
+            captures.push(capture(
+                &runner,
+                &output,
+                handles.rtt_packet,
                 "foundry_rtt.png",
-                capture(&runner, &output, handles.rtt_packet)?,
-            ));
+            )?);
         }
-        for (name, capture) in &captures {
-            save_capture(out_dir, name, capture)?;
+        for capture in &captures {
+            save_capture(out_dir, capture)?;
         }
     }
     drop(output);
@@ -185,20 +192,25 @@ fn run_offscreen_session(
         idle_mb
     );
     if let Mode::Verify(out_dir) = mode {
-        let (Some(cpu), Some(gpu)) = (summary.cpu, summary.gpu) else {
-            return Err("missing steady Foundry timings".into());
+        let cpu = summary.cpu.ok_or("missing steady Foundry CPU timings")?;
+        let gpu_p95 = if let Some(gpu) = summary.gpu {
+            format!("{:.3} ms", gpu.p95.as_secs_f64() * 1_000.0)
+        } else {
+            println!(
+                "Note: GPU timestamp queries unavailable. Continuing visual and allocation verification."
+            );
+            "unavailable".to_owned()
         };
         println!(
-            "Steady frames: {} | CPU p95 {:.3} ms | GPU p95 {:.3} ms | 0 buffers / 0 textures",
+            "Steady frames: {} | CPU p95 {:.3} ms | GPU p95 {gpu_p95} | 0 buffers / 0 textures",
             cpu.samples,
             cpu.p95.as_secs_f64() * 1_000.0,
-            gpu.p95.as_secs_f64() * 1_000.0
         );
         if let Some(gallery) = handles.gallery {
             verify_gallery(
                 &mut runner,
                 main_packet,
-                &captures[0].1,
+                &captures[0],
                 &gallery,
                 last_instances,
                 out_dir,
@@ -213,23 +225,32 @@ fn run_offscreen_session(
 
 fn capture(
     runner: &OffscreenRunner,
-    frame: &nara::render_wgpu::RenderFrameOutput,
+    frame: &RenderFrameOutput,
     image: RenderImagePacket,
+    name: &'static str,
 ) -> Result<Capture, Box<dyn Error>> {
     let bytes = runner.readback_target(frame, image.image())?;
-    Ok(Capture {
-        extent: image.extent(),
+    let extent = image.extent();
+    let expected = extent.width as usize * extent.height as usize * 4;
+    if bytes.len() != expected {
+        return Err(format!(
+            "{name}: expected {expected} RGBA8 bytes, read {}",
+            bytes.len()
+        )
+        .into());
+    }
+    let capture = Capture {
+        name,
+        extent,
         pixels: bytes.as_chunks::<4>().0.to_vec(),
-    })
+    };
+    verify_visual_richness(&capture)?;
+    Ok(capture)
 }
 
-fn save_capture(
-    out_dir: Option<&Path>,
-    name: &str,
-    capture: &Capture,
-) -> Result<(), Box<dyn Error>> {
+fn save_capture(out_dir: Option<&Path>, capture: &Capture) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = out_dir {
-        let path = dir.join(name);
+        let path = dir.join(capture.name);
         write_rgba8_png(
             &path,
             capture.extent.width,
@@ -261,8 +282,9 @@ fn variant<C: Component + Clone>(
     runner: &mut OffscreenRunner,
     image: RenderImagePacket,
     entity: Entity,
+    name: &'static str,
     edit: impl FnOnce(C) -> Result<C, Box<dyn Error>>,
-) -> Result<(Capture, usize), Box<dyn Error>> {
+) -> Result<(Capture, RenderReport), Box<dyn Error>> {
     let original = runner
         .runtime()
         .world()
@@ -273,15 +295,13 @@ fn variant<C: Component + Clone>(
     const WARMUP: u64 = 16;
     runner.warm_up_again(WARMUP);
     let output = runner.step_frames(WARMUP + STEADY_FRAMES, Duration::ZERO)?;
-    let pixels = capture(runner, &output, image)?;
-    let instances = output
-        .report
-        .world_instances(RenderFrameTarget::Image(image));
-    drop(output);
+    let pixels = capture(runner, &output, image, name)?;
+    let RenderFrameOutput { report, images } = output;
+    drop(images);
     set_component(runner, entity, original)?;
     runner.warm_up_again(WARMUP);
     runner.step_frames(WARMUP, Duration::ZERO)?;
-    Ok((pixels, instances))
+    Ok((pixels, report))
 }
 
 fn verify_gallery(
@@ -299,11 +319,18 @@ fn verify_gallery(
         .ok_or("missing gallery MultiMesh3d")?
         .visible_instances()
         .len();
-    let (uninstanced, remaining) =
-        variant(runner, image, gallery.floor, |mut mesh: MultiMesh3d| {
+    let (uninstanced, report) = variant(
+        runner,
+        image,
+        gallery.floor,
+        "obsidian tiles off",
+        |mut mesh: MultiMesh3d| {
             mesh.visible_count = Some(0);
             Ok(mesh)
-        })?;
+        },
+    )?;
+    let target = RenderFrameTarget::Image(image);
+    let remaining = report.world_instances(target);
     let drawn_tiles = rendered_instances.saturating_sub(remaining);
     if instance_count < 128 || !(128..=instance_count).contains(&drawn_tiles) {
         return Err(format!(
@@ -319,51 +346,107 @@ fn verify_gallery(
         runner,
         image,
         gallery.camera,
+        "foundry_ssr_off.png",
         |mut settings: SsrSettings| {
             settings.intensity = 0.0;
             Ok(settings)
         },
     )?;
-    let (no_refraction, _) = variant(runner, image, gallery.crystal, |glass: StandardMaterial| {
-        let mut descriptor = glass.0.descriptor().clone();
-        descriptor.ior = 1.0;
-        material(descriptor)
-    })?;
-    let (no_absorption, _) = variant(runner, image, gallery.crystal, |glass: StandardMaterial| {
-        let mut descriptor = glass.0.descriptor().clone();
-        descriptor.attenuation_distance = f32::INFINITY;
-        material(descriptor)
-    })?;
+    let (no_refraction, _) = variant(
+        runner,
+        image,
+        gallery.crystal,
+        "foundry_refraction_off.png",
+        |glass: StandardMaterial| {
+            let mut descriptor = glass.0.descriptor().clone();
+            descriptor.ior = 1.0;
+            material(descriptor)
+        },
+    )?;
+    let (no_absorption, _) = variant(
+        runner,
+        image,
+        gallery.crystal,
+        "crystal absorption off",
+        |glass: StandardMaterial| {
+            let mut descriptor = glass.0.descriptor().clone();
+            descriptor.attenuation_distance = f32::INFINITY;
+            material(descriptor)
+        },
+    )?;
     let (no_fog, _) = variant(
         runner,
         image,
         gallery.atmosphere,
+        "foundry_fog_off.png",
         |mut fog: VolumetricFog3d| {
             fog.extinction_scale = 0.0;
             Ok(fog)
         },
     )?;
-    let (no_shaft, _) = variant(runner, image, gallery.shaft, |mut volume: FogVolume3d| {
-        volume.density = 0.0;
-        Ok(volume)
-    })?;
-    let (no_cookie, _) = variant(runner, image, gallery.gobo, |mut cookie: LightCookie3d| {
-        cookie.intensity = 0.0;
-        Ok(cookie)
-    })?;
-    let (no_softbox, _) = variant(runner, image, gallery.softbox, |mut light: AreaLight3d| {
-        light.intensity = 0.0;
-        Ok(light)
-    })?;
-    for (name, variant) in [
-        ("foundry_ssr_off.png", &no_ssr),
-        ("foundry_refraction_off.png", &no_refraction),
-        ("foundry_fog_off.png", &no_fog),
-        ("foundry_shaft_off.png", &no_shaft),
-        ("foundry_cookie_off.png", &no_cookie),
-        ("foundry_softbox_off.png", &no_softbox),
+    let (no_shaft, _) = variant(
+        runner,
+        image,
+        gallery.shaft,
+        "foundry_shaft_off.png",
+        |mut volume: FogVolume3d| {
+            volume.density = 0.0;
+            Ok(volume)
+        },
+    )?;
+    let (no_cookie, _) = variant(
+        runner,
+        image,
+        gallery.gobo,
+        "foundry_cookie_off.png",
+        |mut cookie: LightCookie3d| {
+            cookie.intensity = 0.0;
+            Ok(cookie)
+        },
+    )?;
+    let (no_softbox, _) = variant(
+        runner,
+        image,
+        gallery.softbox,
+        "foundry_softbox_off.png",
+        |mut light: AreaLight3d| {
+            light.intensity = 0.0;
+            Ok(light)
+        },
+    )?;
+    let (_, shield_report) = variant(
+        runner,
+        image,
+        gallery.crystal,
+        "shield blend without crystal transmission",
+        |glass: StandardMaterial| {
+            let mut descriptor = glass.0.descriptor().clone();
+            descriptor.transmission_factor = 0.0;
+            material(descriptor)
+        },
+    )?;
+    verify_pass_order(
+        &shield_report,
+        target,
+        &[
+            "3d.scene_color_opaque",
+            "3d.opaque_composite",
+            "3d.transparent",
+            "3d.after_transparent",
+        ],
+    )?;
+    println!(
+        "Shield blend: 3d.transparent recorded after opaque composition and before after-transparent effects"
+    );
+    for capture in [
+        &no_ssr,
+        &no_refraction,
+        &no_fog,
+        &no_shaft,
+        &no_cookie,
+        &no_softbox,
     ] {
-        save_capture(out_dir, name, variant)?;
+        save_capture(out_dir, capture)?;
     }
     for (effect, variant, bounds, minimum_mae, minimum_changed) in [
         (
@@ -519,31 +602,39 @@ fn verify_graph(
     .into_iter()
     .take(if custom_pipeline { 1 } else { 2 })
     {
-        let target = RenderFrameTarget::Image(packet);
-        if !report.includes_target(target) {
-            return Err("missing Foundry render target in the final frame".into());
-        }
-        let pass_ids = report.pass_ids(target);
-        let mut recorded = pass_ids.iter();
-        for &required in passes {
-            if !recorded.any(|pass| pass.0 == required) {
-                return Err(format!(
-                    "{:?}: expected ordered pass {required} in {pass_ids:?}",
-                    target.logical_id(),
-                )
-                .into());
-            }
+        verify_pass_order(report, RenderFrameTarget::Image(packet), passes)?;
+    }
+    Ok(())
+}
+
+fn verify_pass_order(
+    report: &RenderReport,
+    target: RenderFrameTarget,
+    passes: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    if !report.includes_target(target) {
+        return Err("missing Foundry render target in the final frame".into());
+    }
+    let pass_ids = report.pass_ids(target);
+    let mut recorded = pass_ids.iter();
+    for &required in passes {
+        if !recorded.any(|pass| pass.0 == required) {
+            return Err(format!(
+                "{:?}: expected ordered pass {required} in {pass_ids:?}",
+                target.logical_id(),
+            )
+            .into());
         }
     }
     Ok(())
 }
 
-fn verify_captures(captures: [&(&str, Capture); 3]) -> Result<(), Box<dyn Error>> {
+fn verify_captures(captures: [&Capture; 3]) -> Result<(), Box<dyn Error>> {
     // Compare a normalized grid so an identical view at another resolution also fails.
     const GRID: u32 = 32;
     let mut fingerprints: Vec<(&str, Vec<[u8; 4]>)> = Vec::new();
-    for (name, capture) in captures {
-        verify_visual_richness(name, capture)?;
+    for capture in captures {
+        let name = capture.name;
         let sample = (0..GRID)
             .flat_map(|y| (0..GRID).map(move |x| (x, y)))
             .map(|(x, y)| {
@@ -567,11 +658,9 @@ fn verify_captures(captures: [&(&str, Capture); 3]) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-fn verify_visual_richness(label: &str, capture: &Capture) -> Result<(), Box<dyn Error>> {
+fn verify_visual_richness(capture: &Capture) -> Result<(), Box<dyn Error>> {
+    let label = capture.name;
     let pixels = &capture.pixels;
-    if pixels.len() != capture.extent.width as usize * capture.extent.height as usize {
-        return Err(format!("{label}: incomplete pixel buffer").into());
-    }
     let bright = pixels
         .iter()
         .filter(|p| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]) > 90)

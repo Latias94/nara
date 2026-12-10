@@ -28,6 +28,7 @@ const ALLOC_LIMITS: RuntimeBudgetLimits = RuntimeBudgetLimits {
     resident_asset_bytes: None,
 };
 const CPU_P95_BUDGET_MS: f64 = 250.0;
+const GPU_TIMING_TOLERANCE_MS: f64 = 0.05;
 const BUDGET_EVENT: &str = "nara.runtime_budget";
 const CPU_FRAME: &str = "archipelago.frame";
 const REBASE_FRAME: &str = "archipelago.rebase_frame";
@@ -248,6 +249,7 @@ fn verify_trace(bytes: &[u8]) -> DemoResult {
         cpu_samples.push(Duration::from_micros(end - cpu.ts));
 
         let mut seen = [false; REQUIRED_PASSES.len()];
+        let mut max_pass_us = 0;
         while events.peek().is_some_and(|event| event.cat == "gpu") {
             let gpu = events.next().ok_or("missing GPU span")?;
             let duration = gpu.dur.ok_or("missing GPU span duration")?;
@@ -267,6 +269,7 @@ fn verify_trace(bytes: &[u8]) -> DemoResult {
             for (label, seen) in REQUIRED_PASSES.into_iter().zip(&mut seen) {
                 *seen |= label == gpu.name && duration > 0;
             }
+            max_pass_us = max_pass_us.max(duration);
             gpu_spans += 1;
         }
         if !seen.into_iter().all(|present| present) {
@@ -284,6 +287,13 @@ fn verify_trace(bytes: &[u8]) -> DemoResult {
             .gpu_frame_ms
             .filter(|ms| ms.is_finite() && *ms > 0.0 && *ms <= budget.cpu_frame_ms)
             .ok_or("invalid GPU frame duration in budget counter")?;
+        let max_pass_ms = max_pass_us as f64 / 1000.0;
+        if gpu_ms + GPU_TIMING_TOLERANCE_MS < max_pass_ms {
+            return Err(format!(
+                "trace frame {frame}: GPU total {gpu_ms:.3} ms is shorter than its longest pass {max_pass_ms:.3} ms"
+            )
+            .into());
+        }
         if counter.pid != cpu.pid
             || counter.tid != cpu.tid
             || counter.ts != end

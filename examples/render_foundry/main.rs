@@ -50,6 +50,7 @@ fn parse_args() -> Result<Mode, Box<dyn Error>> {
             "--output-dir" | "--out-dir" => {
                 let value = args
                     .next()
+                    .filter(|value| !value.starts_with("--"))
                     .ok_or("--output-dir requires a directory path")?;
                 out_dir = Some(PathBuf::from(value));
             }
