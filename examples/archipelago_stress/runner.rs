@@ -9,20 +9,23 @@ use std::{
 use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{GpuContext, OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png},
+    render_wgpu::{
+        GpuContext, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, write_rgba8_png,
+    },
     world3d::{Water3d, WaterFloater3d, WorldInteractorState3d},
 };
 
 use crate::{
     DemoResult,
     scene::{self, Ocean, Preset, SceneHandles},
+    verification::{verify_origin_rebase, verify_temporal_shimmer},
 };
 
-const WARMUP_FRAMES: u64 = 30;
-const VERIFY_FRAMES: u64 = 8;
-const GPU_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WARMUP_FRAMES: u64 = 30;
+pub const VERIFY_FRAMES: u64 = 8;
+pub const GPU_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn run_verify(out_dir: &Path) -> DemoResult {
+pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     let start = Instant::now();
     let extent = Extent2d::new(1280, 720).expect("valid 720p extent");
     let glb = scene::export_tree()?;
@@ -36,7 +39,9 @@ pub fn run_verify(out_dir: &Path) -> DemoResult {
         glb.len()
     );
     let gpu = request_gpu(extent)?;
-    fs::create_dir_all(out_dir)?;
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir)?;
+    }
 
     let cases = [
         (Preset::Dawn, Ocean::Fft, "archipelago_dawn.png"),
@@ -52,13 +57,11 @@ pub fn run_verify(out_dir: &Path) -> DemoResult {
     let mut captures = Vec::with_capacity(cases.len());
     for (preset, ocean, filename) in cases {
         let start_case = Instant::now();
-        let image = offscreen_session(&gpu, extent, VERIFY_FRAMES, preset, ocean, true)?;
+        let image = offscreen_session(&gpu, extent, preset, ocean, Session::Verify(out_dir))?;
         verify_image(filename, &image)?;
-        let path = out_dir.join(filename);
-        write_rgba8_png(&path, extent.width, extent.height, &image)?;
+        save_capture(out_dir, filename, extent, &image)?;
         println!(
-            "Saved {} ({:.3} s)",
-            path.display(),
+            "Capture verified in {:.3} s",
             start_case.elapsed().as_secs_f64()
         );
         captures.push(image);
@@ -70,6 +73,7 @@ pub fn run_verify(out_dir: &Path) -> DemoResult {
         1.5,
         0.035,
     )?;
+    verify_origin_rebase(&gpu, extent, out_dir)?;
     verify_difference(
         "Noon FFT vs starry night",
         &captures[1],
@@ -86,7 +90,7 @@ pub fn run_verify(out_dir: &Path) -> DemoResult {
 
 pub fn run_bench(extent: Extent2d, frames: u64, preset: Preset, ocean: Ocean) -> DemoResult {
     let gpu = request_gpu(extent)?;
-    offscreen_session(&gpu, extent, frames, preset, ocean, false)?;
+    offscreen_session(&gpu, extent, preset, ocean, Session::Bench(frames))?;
     Ok(())
 }
 
@@ -108,26 +112,39 @@ fn request_gpu(extent: Extent2d) -> DemoResult<GpuContext> {
     Ok(gpu)
 }
 
-fn offscreen_session(
+enum Session<'a> {
+    Verify(Option<&'a Path>),
+    Bench(u64),
+}
+
+pub fn save_capture(
+    out_dir: Option<&Path>,
+    filename: &str,
+    extent: Extent2d,
+    pixels: &[u8],
+) -> DemoResult {
+    if let Some(dir) = out_dir {
+        let path = dir.join(filename);
+        write_rgba8_png(&path, extent.width, extent.height, pixels)?;
+        println!("Saved {}", path.display());
+    }
+    Ok(())
+}
+
+pub fn offscreen_scene(
     gpu: &GpuContext,
     extent: Extent2d,
-    measured_frames: u64,
     preset: Preset,
     ocean: Ocean,
-    capture: bool,
-) -> DemoResult<Vec<u8>> {
-    let total_frames = WARMUP_FRAMES
-        .checked_add(measured_frames)
-        .ok_or("frame count overflows with warmup")?;
-    let label = format!("{} / {}", preset.label(), ocean.label());
-    println!("\n{label} | warmup {WARMUP_FRAMES}, measure {measured_frames}");
+    diagnostics: bool,
+) -> DemoResult<(OffscreenRunnerBuilder, SceneHandles)> {
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
         gpu_timeout: GPU_TIMEOUT,
-        diagnostics: !capture,
+        diagnostics,
         ..Default::default()
     };
     let mut builder = OffscreenRunner::builder(gpu.clone(), app, extent, config)?;
@@ -139,6 +156,31 @@ fn offscreen_session(
         ocean,
         false,
     )?;
+    Ok((builder, scene))
+}
+
+fn offscreen_session(
+    gpu: &GpuContext,
+    extent: Extent2d,
+    preset: Preset,
+    ocean: Ocean,
+    session: Session<'_>,
+) -> DemoResult<Vec<u8>> {
+    let measured_frames = match session {
+        Session::Verify(_) => VERIFY_FRAMES,
+        Session::Bench(frames) => frames,
+    };
+    let total_frames = WARMUP_FRAMES
+        .checked_add(measured_frames)
+        .ok_or("frame count overflows with warmup")?;
+    println!(
+        "\n{} / {} | warmup {WARMUP_FRAMES}, measure {measured_frames}",
+        preset.label(),
+        ocean.label()
+    );
+    let capture = matches!(session, Session::Verify(_));
+    let (builder, scene) = offscreen_scene(gpu, extent, preset, ocean, !capture)?;
+    let image = builder.primary_image();
     let mut runner = builder.start()?;
     let boat_start = hull_position(runner.runtime().world(), scene.sailboat)?;
     let skiff_start = hull_position(runner.runtime().world(), scene.skiff)?;
@@ -158,9 +200,10 @@ fn offscreen_session(
 
     println!("{}", runner.timing_summary());
     println!("Steady allocations: 0 buffer calls, 0 texture calls ({measured_frames} frames)");
-    if capture {
+    if let Session::Verify(out_dir) = session {
         verify_boats(runner.runtime().world(), &scene, boat_start, skiff_start)?;
         if preset == Preset::Noon && matches!(ocean, Ocean::Fft) {
+            verify_temporal_shimmer(&mut runner, image, &scene, out_dir)?;
             verify_live_transitions(&mut runner, &scene, &pixels)?;
         }
         if preset == Preset::Noon {

@@ -6,12 +6,15 @@ use std::{
 };
 
 use nara::{
-    asset::model::{MeshAsset, MeshAssetError, MeshAttributes},
-    ecs::{DetectChangesMut, IntoScheduleConfigs},
+    asset::{
+        add_asset,
+        model::{MeshAsset, MeshAssetError, MeshAttributes},
+    },
+    core::{Affine3A, Vec4},
+    ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
     prelude::*,
-    render_core::graph::PassId,
     render_wgpu::{
-        Bloom2d, Fxaa, PostProcess2d, PostProcessStage, RenderPassRegistry,
+        Bloom2d, PostProcess2d,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::{geometry, vfx::VfxSimulationSet},
@@ -148,13 +151,48 @@ struct SailRig;
 struct SprayAnchor;
 
 #[derive(Resource)]
-struct Island(Arc<Heightfield3dAsset>);
+struct Island {
+    heightfield: Arc<Heightfield3dAsset>,
+    world_position: [f64; 3],
+}
+
+impl Island {
+    fn local_center(&self, origin: &WorldOriginOffset3d) -> Vec3 {
+        origin.world_f64_to_local(self.world_position)
+    }
+}
 
 pub struct SceneHandles {
+    pub camera: Entity,
     pub sailboat: Entity,
     pub skiff: Entity,
     pub terrain: Entity,
     pub water: Entity,
+    pub rocks: Entity,
+}
+
+pub const REBASE_METRES: f32 = 50_000.0;
+pub const TAA_SAMPLES: u32 = 8;
+pub const TAA: TaaSettings = TaaSettings {
+    blend_factor: 0.92,
+    variance_gamma: 1.25,
+    sharpen_strength: 0.17,
+};
+
+pub fn place_far_from_origin(world: &mut World) {
+    let translation = Vec3::X * REBASE_METRES;
+    world.resource_mut::<Island>().world_position = translation.as_dvec3().to_array();
+    for mut pose in world
+        .query_filtered::<&mut Transform3d, Without<ChildOf>>()
+        .iter_mut(world)
+    {
+        pose.translation += translation;
+    }
+    world.insert_resource(FloatingOriginSettings3d {
+        enabled: false,
+        grid_snap: REBASE_METRES,
+        ..Default::default()
+    });
 }
 
 pub fn setup(
@@ -165,46 +203,43 @@ pub fn setup(
     interactive: bool,
 ) -> DemoResult<SceneHandles> {
     let field = Arc::new(build_heightfield()?);
-    app.insert_resource(Island(Arc::clone(&field)))?
-        .insert_resource(WorldWindState3d(WorldWind3d {
-            direction: Vec2::new(0.84, 0.54).normalize(),
-            speed: 11.0,
-            gust_strength: 0.42,
-            ..Default::default()
-        }))?
-        .insert_resource(ShadowConfig3d {
-            shadow_distance: 210.0,
-            cascade_resolution: 2048,
-            softness: 1.35,
-            ..Default::default()
-        })?
-        .insert_resource(HdrSettings {
-            tone_mapping: ToneMapping::AgX,
-            bloom: BloomMode::MipChain,
-        })?
-        .insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
-                threshold: 1.5,
-                intensity: 0.14,
-                radius: 6.0,
-            }),
-            ..Default::default()
-        })?;
+    app.insert_resource(Island {
+        heightfield: Arc::clone(&field),
+        world_position: [0.0; 3],
+    })?
+    .insert_resource(WorldWindState3d(WorldWind3d {
+        direction: Vec2::new(0.84, 0.54).normalize(),
+        speed: 11.0,
+        gust_strength: 0.42,
+        ..Default::default()
+    }))?
+    .insert_resource(ShadowConfig3d {
+        shadow_distance: 210.0,
+        cascade_resolution: 2048,
+        softness: 1.35,
+        ..Default::default()
+    })?
+    .insert_resource(HdrSettings {
+        tone_mapping: ToneMapping::AgX,
+        bloom: BloomMode::MipChain,
+    })?
+    .insert_resource(PostProcess2d {
+        bloom: Some(Bloom2d {
+            threshold: 1.5,
+            intensity: 0.14,
+            radius: 6.0,
+        }),
+        ..Default::default()
+    })?;
 
     let world = app.world_mut()?;
-    world
-        .non_send_mut::<RenderPassRegistry>()
-        .register_post_process(
-            PassId("archipelago.fxaa"),
-            PostProcessStage::AfterToneMapping,
-            Fxaa::default(),
-        )?;
-    spawn_atmosphere(world, target, preset, interactive)?;
+    let camera = spawn_atmosphere(world, target, preset, interactive)?;
     let terrain = spawn_terrain(world, &field);
     spawn_trees(world, &field)?;
     let props = Primitives::new()?;
     spawn_lighthouse(world, &field, &props)?;
-    spawn_coastal_details(world, &field, &props)?;
+    spawn_coastal_details(world, &props);
+    let rocks = spawn_basalt(world, &field)?;
     spawn_explorer(world, &field, &props)?;
 
     let ocean = Water3d {
@@ -246,10 +281,12 @@ pub fn setup(
         app.add_systems(PreUpdate, controls)?;
     }
     Ok(SceneHandles {
+        camera,
         sailboat,
         skiff,
         terrain,
         water,
+        rocks,
     })
 }
 
@@ -258,7 +295,7 @@ fn spawn_atmosphere(
     target: RenderTarget,
     preset: Preset,
     interactive: bool,
-) -> DemoResult {
+) -> DemoResult<Entity> {
     world.spawn((
         Name::new("Solar light"),
         DayNightSunLight,
@@ -331,52 +368,61 @@ fn spawn_atmosphere(
             },
         ));
     }
-    world.spawn((
-        Name::new("Archipelago camera"),
-        eye,
-        preset,
-        Camera3d::default().with_target(target),
-        CameraBrain3d::default(),
-        DayNightCycle3d {
-            time_of_day_hours: preset.hour(),
-            paused: !interactive,
-            day_length_seconds: 240.0,
-            latitude_deg: 17.5,
-            day_of_year: 218.0,
-            lunar_day: 14.3,
-            ..Default::default()
-        },
-        AtmosphericSky3d {
-            star_intensity: 1.5,
-            milky_way_intensity: 1.4,
-            cirrus_coverage: 0.30,
-            ibl_update_interval_frames: 4,
-            turbidity: 0.78,
-            mie_scattering: 0.019,
-            horizon_haze: 0.16,
-            moon_intensity: 0.16,
-            ground_albedo: Color::rgb(0.032, 0.16, 0.25),
-            ..Default::default()
-        },
-        AutoExposure3d {
-            max_ev: 5.7,
-            adaptation_speed_up: 5.5,
-            adaptation_speed_down: 4.0,
-            exposure_compensation_ev: 0.12,
-            low_light_bias_ev: -2.6,
-            low_percentile: 0.16,
-            high_percentile: 0.87,
-            ..Default::default()
-        },
-        Fog3d {
-            mode: FogMode3d::Exponential { density: 0.00115 },
-            height_falloff: 0.038,
-            sun_scattering: Color::rgb(0.016, 0.010, 0.007),
-            ..Default::default()
-        },
-        GtaoSettings::default(),
-    ));
-    Ok(())
+    let camera = world
+        .spawn((
+            Name::new("Archipelago camera"),
+            eye,
+            preset,
+            Camera3d::default().with_target(target),
+            CameraBrain3d::default(),
+            FloatingOrigin3d,
+            MotionVectors3d { enabled: true },
+            TemporalJitter3d {
+                sample_count: TAA_SAMPLES,
+                ..Default::default()
+            },
+            TAA,
+            DayNightCycle3d {
+                time_of_day_hours: preset.hour(),
+                paused: !interactive,
+                day_length_seconds: 240.0,
+                latitude_deg: 17.5,
+                day_of_year: 218.0,
+                lunar_day: 14.3,
+                ..Default::default()
+            },
+            AtmosphericSky3d {
+                star_intensity: 1.5,
+                milky_way_intensity: 1.4,
+                cirrus_coverage: 0.30,
+                ibl_update_interval_frames: 4,
+                turbidity: 0.78,
+                mie_scattering: 0.019,
+                horizon_haze: 0.16,
+                moon_intensity: 0.16,
+                ground_albedo: Color::rgb(0.032, 0.16, 0.25),
+                ..Default::default()
+            },
+            AutoExposure3d {
+                max_ev: 5.7,
+                adaptation_speed_up: 5.5,
+                adaptation_speed_down: 4.0,
+                exposure_compensation_ev: 0.12,
+                low_light_bias_ev: -2.6,
+                low_percentile: 0.16,
+                high_percentile: 0.87,
+                ..Default::default()
+            },
+            Fog3d {
+                mode: FogMode3d::Exponential { density: 0.00115 },
+                height_falloff: 0.038,
+                sun_scattering: Color::rgb(0.016, 0.010, 0.007),
+                ..Default::default()
+            },
+            GtaoSettings::default(),
+        ))
+        .id();
+    Ok(camera)
 }
 
 fn controls(
@@ -1015,11 +1061,7 @@ const PIER_X: f32 = 5.0;
 const PIER_CENTER_Z: f32 = 38.9;
 const SKIFF_MOORING: Vec3 = Vec3::new(8.15, 0.0, 34.5);
 
-fn spawn_coastal_details(
-    world: &mut World,
-    field: &Heightfield3dAsset,
-    props: &Primitives,
-) -> DemoResult {
+fn spawn_coastal_details(world: &mut World, props: &Primitives) {
     let dock = world
         .spawn((
             Name::new("Cove landing"),
@@ -1105,46 +1147,105 @@ fn spawn_coastal_details(
             Vec3::new(0.45, 0.19, 0.45),
         );
     }
+}
 
-    let shoreline = world
-        .spawn((
-            Name::new("Basalt talus and reef rock"),
-            Transform3d::IDENTITY,
-        ))
-        .id();
-    let basalt = [
-        matte([0.085, 0.075, 0.070], 0.92),
-        matte([0.13, 0.119, 0.103], 0.93),
-        matte([0.16, 0.156, 0.118], 0.91),
-    ];
-    for (center, spread, count) in [
-        (Vec2::new(-51.0, 22.0), Vec2::new(18.0, 18.0), 31),
-        (Vec2::new(28.0, -34.0), Vec2::new(22.0, 18.0), 31),
-        (Vec2::new(52.0, 36.0), Vec2::new(16.0, 8.0), 13),
+fn spawn_basalt(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<Entity> {
+    let mesh = add_asset(world, basalt_mesh()?)?;
+    let mut rng = DeterministicRng::from_seed(8_535);
+    let mut instances = Vec::with_capacity(384);
+    for (center, spread, elevations, count) in [
+        (
+            Vec2::new(-49.0, 23.0),
+            Vec2::new(23.0, 18.0),
+            -1.2..=24.0,
+            104,
+        ),
+        (
+            Vec2::new(26.0, -34.0),
+            Vec2::new(24.0, 22.0),
+            -1.5..=10.0,
+            108,
+        ),
+        (
+            Vec2::new(53.0, 35.5),
+            Vec2::new(17.0, 12.0),
+            -0.55..=5.0,
+            100,
+        ),
+        (Vec2::new(8.0, 42.0), Vec2::new(15.0, 12.0), -0.38..=4.0, 72),
     ] {
-        for _ in 0..count {
-            let p = center + spread * Vec2::new(rng.range_f32(-1.0, 1.0), rng.range_f32(-1.0, 1.0));
-            let y = field
-                .sample_height(p.x, p.y)
-                .ok_or("coast detail outside heightfield")?;
-            if (-3.5..35.0).contains(&y) {
-                let size = rng.range_f32(0.9, 4.1);
-                let rock = part(
-                    world,
-                    shoreline,
-                    &props.stone,
-                    &basalt[rng.next_u32_bounded(3) as usize],
-                    Vec3::new(p.x, y - size * 0.15, p.y),
-                    Vec3::new(1.32, 0.81, 0.76) * size,
-                );
-                if let Some(mut pose) = world.get_mut::<Transform3d>(rock) {
-                    pose.rotation = Quat::from_rotation_y(rng.range_f32(0.0, TAU))
-                        * Quat::from_rotation_z(rng.range_f32(-0.36, 0.36));
-                }
+        let start = instances.len();
+        for _ in 0..count * 36 {
+            if instances.len() == start + count {
+                break;
             }
+            let offset = Vec2::new(rng.range_f32(-1.0, 1.0), rng.range_f32(-1.0, 1.0));
+            let point = center + spread * offset;
+            let Some(height) = field.sample_height(point.x, point.y) else {
+                continue;
+            };
+            if !elevations.contains(&height) {
+                continue;
+            }
+            let at_dock = (point.x - PIER_X).abs() < 2.0 && (point.y - PIER_CENTER_Z).abs() < 7.8;
+            if at_dock {
+                continue;
+            }
+            let size = 0.36 + 3.8 * rng.range_f32(0.0, 1.0).powi(3);
+            let scale = Vec3::new(
+                rng.range_f32(0.87, 1.57),
+                rng.range_f32(0.62, 1.02),
+                rng.range_f32(0.65, 1.25),
+            ) * size;
+            let rotation = Quat::from_rotation_y(rng.range_f32(0.0, TAU))
+                * Quat::from_rotation_z(rng.range_f32(-0.36, 0.36));
+            let translation = Vec3::new(point.x, height - size * 0.13, point.y);
+            let tint = rng.range_f32(0.53, 1.0);
+            instances.push(MultiMesh3dInstance {
+                transform: Affine3A::from_scale_rotation_translation(scale, rotation, translation),
+                color: Vec4::new(tint, tint * rng.range_f32(0.88, 1.0), tint * 0.93, 1.0),
+                ..Default::default()
+            });
+        }
+        if instances.len() != start + count {
+            return Err(format!("could not place {count} basalt fragments near {center}").into());
         }
     }
-    Ok(())
+    Ok(world
+        .spawn((
+            Name::new("Instanced basalt talus and reef debris"),
+            MultiMesh3d::new(mesh, MultiMesh3dInstances::new(instances)?),
+            matte([0.095, 0.088, 0.079], 0.83),
+        ))
+        .id())
+}
+
+fn basalt_mesh() -> DemoResult<MeshAsset> {
+    let source = geometry::icosphere(0.5, 1)?;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let indices: Vec<_> = source.indices().iter().collect();
+    for face in indices.chunks_exact(3) {
+        let corner = |index: u32| {
+            let point = source.positions()[index as usize];
+            let warp = 1.0 + 0.24 * (point.dot(Vec3::new(10.1, -8.7, 13.7))).sin();
+            (point * warp).with_y((point.y * warp).clamp(-0.36, 0.38))
+        };
+        let corners = [corner(face[0]), corner(face[1]), corner(face[2])];
+        let [first, second, third] = corners;
+        let normal = (second - first).cross(third - first).normalize_or(Vec3::Y);
+        positions.extend(corners);
+        normals.extend(corners.map(|point| normal.lerp(point.normalize(), 0.24).normalize()));
+    }
+    let indices = (0..positions.len() as u32).collect();
+    Ok(MeshAsset::new(
+        positions,
+        indices,
+        MeshAttributes {
+            normals: Some(normals),
+            ..Default::default()
+        },
+    )?)
 }
 
 fn explorer_path(seconds: f32) -> (Vec2, f32) {
@@ -1260,6 +1361,7 @@ fn spawn_explorer(world: &mut World, field: &Heightfield3dAsset, props: &Primiti
 fn animate_explorer(
     time: Res<VirtualTime>,
     island: Res<Island>,
+    origin: Res<WorldOriginOffset3d>,
     mut explorer: Query<&mut Transform3d, nara::ecs::With<Explorer>>,
     mut legs: Query<(&ExplorerLeg, &mut Transform3d), nara::ecs::Without<Explorer>>,
 ) {
@@ -1267,9 +1369,10 @@ fn animate_explorer(
     let (p, yaw) = explorer_path(seconds);
     let stride = (seconds * 11.0).sin();
     if let Ok(mut pose) = explorer.single_mut()
-        && let Some(y) = island.0.sample_height(p.x, p.y)
+        && let Some(y) = island.heightfield.sample_height(p.x, p.y)
     {
-        pose.translation = Vec3::new(p.x, y + 0.045 * stride.abs(), p.y);
+        pose.translation =
+            island.local_center(&origin) + Vec3::new(p.x, y + 0.045 * stride.abs(), p.y);
         pose.rotation = Quat::from_rotation_y(yaw);
     }
     for (leg, mut pose) in &mut legs {
@@ -1566,13 +1669,16 @@ fn spawn_boat(world: &mut World, water: Water3d, route: Route) -> Entity {
 
 fn steer_boats(
     time: Res<FixedTime>,
+    island: Res<Island>,
+    origin: Res<WorldOriginOffset3d>,
     mut boats: Query<(&Boat, &Transform3d, &Velocity3d, &mut ExternalForce3d)>,
 ) {
     let seconds = time.elapsed().as_secs_f32();
+    let center = island.local_center(&origin);
     for (boat, pose, velocity, mut drive) in &mut boats {
         let (target, course_velocity, heading) = boat.route.target(seconds);
         let horizontal = Vec3::new(1.0, 0.0, 1.0);
-        let correction = (target - pose.translation) * horizontal;
+        let correction = (center + target - pose.translation) * horizontal;
         let desired = (course_velocity + correction * 1.38).clamp_length_max(6.4);
         let slow = if matches!(boat.route, Route::Moored) {
             0.63
@@ -1590,6 +1696,8 @@ fn steer_boats(
 }
 
 fn follow_boats(
+    island: Res<Island>,
+    origin: Res<WorldOriginOffset3d>,
     mut hulls: Query<(&Velocity3d, &mut WorldInteractor3d), nara::ecs::With<Boat>>,
     boat_poses: Query<&Transform3d, nara::ecs::With<Boat>>,
     mut lines: Query<(&MooringLine, &mut Transform3d), nara::ecs::Without<Boat>>,
@@ -1597,7 +1705,7 @@ fn follow_boats(
     for (velocity, mut wake) in &mut hulls {
         wake.velocity_override = Some(velocity.linear);
     }
-    let anchor = Vec3::new(PIER_X + 1.42, 1.43, 35.40);
+    let anchor = island.local_center(&origin) + Vec3::new(PIER_X + 1.42, 1.43, 35.40);
     for (line, mut pose) in &mut lines {
         if let Ok(boat) = boat_poses.get(line.0) {
             let cleat = boat.translation + boat.rotation * Vec3::new(-0.57, 0.33, 0.43);

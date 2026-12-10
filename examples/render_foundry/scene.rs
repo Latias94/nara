@@ -32,13 +32,14 @@ use crate::{
     custom_pipeline::{ToonCustomPipeline, install_stock_features},
     exhibits::{REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits},
     extensions::{FoundryConfig, TacticalEdgePostProcess},
+    gallery::{self, Gallery},
     materials::{AnimatedDisplay, FoundryMaterials},
     prewarm::{FoundryPrewarm, PsoCounts},
 };
 
 pub const CLUSTER_POINT_LIGHT_COUNT: usize = 122;
-pub const RTT_WIDTH: u32 = 960;
-pub const RTT_HEIGHT: u32 = 540;
+pub const RTT_WIDTH: u32 = 1280;
+pub const RTT_HEIGHT: u32 = 720;
 const DISPLAY_LAYER: RenderLayers = RenderLayers::layer(1);
 
 #[derive(Component)]
@@ -73,29 +74,23 @@ pub struct FoundryHudState {
     pub mode: String,
     pub stats: String,
     pub toggles: String,
-    pub core_status: String,
-    pub light_count: String,
-    pub rtt_status: String,
+    pub exhibit: String,
+    pub materials: String,
+    pub feed: String,
 }
 
 impl UiBindable for FoundryHudState {
-    const FIELDS: &'static [&'static str] = &[
-        "mode",
-        "stats",
-        "toggles",
-        "core_status",
-        "light_count",
-        "rtt_status",
-    ];
+    const FIELDS: &'static [&'static str] =
+        &["mode", "stats", "toggles", "exhibit", "materials", "feed"];
 
     fn ui_field(&self, field: &str) -> Option<UiValue> {
         let value = match field {
             "mode" => self.mode.as_str(),
             "stats" => self.stats.as_str(),
             "toggles" => self.toggles.as_str(),
-            "core_status" => self.core_status.as_str(),
-            "light_count" => self.light_count.as_str(),
-            "rtt_status" => self.rtt_status.as_str(),
+            "exhibit" => self.exhibit.as_str(),
+            "materials" => self.materials.as_str(),
+            "feed" => self.feed.as_str(),
             _ => return None,
         };
         Some(UiValue::Str(value.into()))
@@ -109,16 +104,13 @@ impl UiBindable for FoundryHudState {
 pub struct FoundryHandles {
     pub rtt_packet: RenderImagePacket,
     pub prewarm: Option<FoundryPrewarm>,
+    pub gallery: Option<Gallery>,
 }
 
 impl FoundryHudState {
     pub fn report_prewarm(&mut self, counts: PsoCounts) {
         self.stats = format!(
             "PSO compiled {}  |  Cache hits {}",
-            counts.compiled, counts.cache_hits
-        );
-        self.core_status = format!(
-            "PSO {} COMPILED / {} HITS",
             counts.compiled, counts.cache_hits
         );
     }
@@ -200,7 +192,7 @@ pub fn setup_foundry(
         .insert_resource(PostProcess2d {
             bloom: Some(Bloom2d {
                 threshold: 1.05,
-                intensity: 0.31,
+                intensity: 0.23,
                 radius: 8.0,
             }),
             ..Default::default()
@@ -274,9 +266,11 @@ pub fn setup_foundry(
     let drone_mesh = geometry::icosphere(0.16, 2)?;
     let translucent_shield = geometry::cylinder(1.58, 0.32, 48)?;
 
-    let floor_mat = StandardMaterial::from_color(Color::rgb(0.060, 0.082, 0.112))
-        .metallic(0.40)
-        .roughness(0.57);
+    let floor_mat = if custom_pipeline {
+        StandardMaterial::matte(Color::rgb(0.060, 0.082, 0.112), 0.57).metallic(0.40)
+    } else {
+        StandardMaterial::matte(Color::rgb(0.021, 0.028, 0.036), 0.82)
+    };
     let wall_mat = StandardMaterial::from_color(Color::rgb(0.035, 0.046, 0.071))
         .metallic(0.32)
         .roughness(0.71);
@@ -306,8 +300,7 @@ pub fn setup_foundry(
         .alpha_mode(MaterialAlphaMode::Blend)
         .double_sided(true);
 
-    // Showcase material gallery (clearcoat car paint, velvet sheen, chrome, brushed copper).
-    let gallery_materials = [
+    let mut gallery_materials = [
         StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.84, 0.12, 0.14),
             metallic: 0.15,
@@ -329,6 +322,10 @@ pub fn setup_foundry(
             .metallic(0.95)
             .roughness(0.24),
     ];
+    if !custom_pipeline {
+        gallery_materials[2] = gallery::jade()?;
+        gallery_materials[3] = gallery::brushed_copper()?;
+    }
 
     let cool_env = make_environment_cubemap(false)?;
     let warm_env = make_environment_cubemap(true)?;
@@ -378,6 +375,7 @@ pub fn setup_foundry(
     if interactive {
         main_cam.insert(FlyCamera3d::default().with_speed(7.5));
     }
+    let main_camera = main_cam.id();
 
     // Secondary Security Camera targeting the same-frame RTT image (`BaseColorRenderImage`).
     if !custom_pipeline {
@@ -404,7 +402,7 @@ pub fn setup_foundry(
         Name::new("FoundryFloor"),
         Mesh3d(floor_mesh),
         floor_mat,
-        Transform3d::IDENTITY,
+        Transform3d::from_xyz(0.0, if custom_pipeline { 0.0 } else { -0.045 }, 0.0),
     ));
     world.spawn((
         Name::new("BackBulkhead"),
@@ -547,7 +545,18 @@ pub fn setup_foundry(
         ));
     }
 
-    // PBR material gallery (Clearcoat, Sheen, Chrome, Copper) along the foreground arc.
+    let gallery = if custom_pipeline {
+        None
+    } else {
+        Some(gallery::spawn(
+            world,
+            main_camera,
+            DISPLAY_LAYER,
+            &bezel_mat,
+        )?)
+    };
+
+    // The older Clearcoat and Sheen specimens flank the native Tier-2 pieces.
     let gallery_positions = [
         Vec3::new(-3.54, 0.78, 1.83),
         Vec3::new(-2.26, 0.79, 2.72),
@@ -632,7 +641,7 @@ pub fn setup_foundry(
         Transform3d::from_translation(Vec3::new(3.0, 2.5, 0.0)),
     ));
 
-    // Lighting: AmbientLight + 1 shadow-casting DirectionalLight + 4 shadow-casting SpotLights + 2 shadow-casting PointLights + 122 Clustered PointLights = 128 local lights.
+    // Base reactor lighting shared by the production and custom renderers.
     world.spawn((
         Name::new("FoundryAmbientLight"),
         AmbientLight {
@@ -734,7 +743,7 @@ pub fn setup_foundry(
             2 => Color::rgb(0.62, 0.35, 1.0),
             _ => Color::rgb(0.22, 1.0, 0.68),
         };
-        let base_intensity = if tier == 0 { 2.2 } else { 1.65 };
+        let base_intensity = if tier == 0 { 1.40 } else { 1.15 };
         let (s, c) = base_angle.sin_cos();
         world.spawn((
             Name::new("ClusteredRingLight"),
@@ -756,30 +765,30 @@ pub fn setup_foundry(
         ));
     }
 
-    // 3D Decals projected onto the floor around the reactor pad.
+    // Inlaid reactor markings leave the foreground stone open for reflections.
     let decal_specs = [
         (
             Vec3::new(0.0, 0.02, 0.0),
-            Vec3::new(2.5, 2.5, 0.35),
-            Color::rgba(0.18, 0.85, 1.0, 0.32),
+            Vec3::new(1.82, 1.82, 0.35),
+            Color::rgba(0.18, 0.85, 1.0, 0.12),
             DecalCoverage3d::Ellipse { feather: 0.18 },
         ),
         (
             Vec3::new(-2.8, 0.02, 1.8),
-            Vec3::new(0.95, 0.95, 0.25),
-            Color::rgba(1.0, 0.62, 0.14, 0.42),
+            Vec3::new(0.74, 0.14, 0.25),
+            Color::rgba(1.0, 0.62, 0.14, 0.22),
             DecalCoverage3d::Box { feather: 0.12 },
         ),
         (
             Vec3::new(2.8, 0.02, 1.8),
-            Vec3::new(0.95, 0.95, 0.25),
-            Color::rgba(1.0, 0.62, 0.14, 0.42),
+            Vec3::new(0.74, 0.14, 0.25),
+            Color::rgba(1.0, 0.62, 0.14, 0.22),
             DecalCoverage3d::Box { feather: 0.12 },
         ),
         (
             Vec3::new(0.0, 0.02, 3.7),
-            Vec3::new(1.8, 0.45, 0.25),
-            Color::rgba(0.24, 0.92, 0.72, 0.38),
+            Vec3::new(1.25, 0.045, 0.25),
+            Color::rgba(0.24, 0.92, 0.72, 0.24),
             DecalCoverage3d::Box { feather: 0.15 },
         ),
     ];
@@ -883,7 +892,14 @@ pub fn setup_foundry(
 
     // The retained telemetry document follows a depth-tested WorldUi3d entity.
     let templates = parse_blueprint(include_str!("foundry.fret"))?;
-    let hud_doc = UiDocument::new(templates.clone(), "FoundryHud")?;
+    let hud_doc = UiDocument::new(
+        templates.clone(),
+        if interactive {
+            "FoundryHud"
+        } else {
+            "GalleryTitle"
+        },
+    )?;
     let world_doc = UiDocument::new(templates, "ReactorTelemetry")?;
 
     let (hud_id, world_ui_id) = {
@@ -931,23 +947,27 @@ pub fn setup_foundry(
         stats: if custom_pipeline {
             "Custom RenderViewPass  |  Depth + normal ink".to_owned()
         } else {
-            "Startup PSO manifest  |  128 clustered lights".to_owned()
+            "Tier-2 specimens  |  192 instanced obsidian tiles".to_owned()
         },
         toggles: if custom_pipeline {
             "Rim light  /  AgX  /  WorldSpace3d UI".to_owned()
         } else {
-            "FullPbr  /  LeanPbr  /  UnlitCustom  |  MSAA 4x + GTAO".to_owned()
+            "Transmission  /  Brushed copper  /  Jade".to_owned()
         },
-        core_status: if custom_pipeline {
-            "RENDERER: L4 CUSTOM TOON".to_owned()
+        exhibit: if custom_pipeline {
+            "02   /   CUSTOM TOON".to_owned()
         } else {
-            "PLASMA CONTAINMENT ONLINE".to_owned()
+            "01   /   EMERALD  ·  IOR 1.51".to_owned()
         },
-        light_count: "ACTIVE LOCAL LIGHTS: 128".to_owned(),
-        rtt_status: if custom_pipeline {
-            "SHARED DEPTH/NORMAL: ACTIVE".to_owned()
+        materials: if custom_pipeline {
+            "RIM LIGHT & DEPTH INK".to_owned()
         } else {
-            format!("LOD SECURITY FEED  {RTT_WIDTH} x {RTT_HEIGHT}")
+            "BRUSHED COPPER  /  JADE".to_owned()
+        },
+        feed: if custom_pipeline {
+            "CUSTOM GALLERY VIEW".to_owned()
+        } else {
+            "LIVE GALLERY FEED".to_owned()
         },
     };
 
@@ -962,6 +982,7 @@ pub fn setup_foundry(
     Ok(FoundryHandles {
         rtt_packet,
         prewarm,
+        gallery,
     })
 }
 
@@ -1116,7 +1137,7 @@ fn handle_toggles(
         config.bloom_enabled = !config.bloom_enabled;
         post.bloom = config.bloom_enabled.then_some(Bloom2d {
             threshold: 1.05,
-            intensity: 0.31,
+            intensity: 0.23,
             radius: 8.0,
         });
         dirty = true;

@@ -8,6 +8,8 @@
 
 mod runner;
 mod scene;
+mod trace;
+mod verification;
 
 use std::{env, error::Error, ffi::OsString, path::PathBuf};
 
@@ -23,12 +25,13 @@ archipelago_stress — Tropical Archipelago
 Usage:
   archipelago_stress [--preset dawn|noon|sunset|night] [--ocean fft|gerstner]
   archipelago_stress --export-tree-glb PATH
-  archipelago_stress --verify [--out-dir DIR]
+  archipelago_stress --verify [--output-dir DIR]
   archipelago_stress --bench [--frames N] [--resolution WxH] [--preset PRESET] [--ocean MODEL]
   archipelago_stress --help
 
-Default scene: noon, FFT ocean. Verification writes five 1280x720 PNGs to archipelago_captures
-unless --out-dir is supplied. Bench defaults to 120 measured frames at 1920x1080.
+Default scene: noon, FFT ocean. Verification measures TAA shimmer, tests a live 50 km rebase,
+and writes PNGs and a Perfetto trace with --output-dir. Otherwise the trace is checked in a
+temporary directory and no captures are retained. Bench defaults to 120 frames at 1920x1080.
 --export-tree-glb writes a Sakura GLB without a window and can be combined with either headless mode.
 
 Controls:
@@ -47,7 +50,7 @@ Clean-room attribution (conceptual references only):
 enum Mode {
     Interactive,
     Export,
-    Verify(PathBuf),
+    Verify(Option<PathBuf>),
     Bench { extent: Extent2d, frames: u64 },
     Help,
 }
@@ -84,7 +87,9 @@ fn parse_cli() -> DemoResult<Cli> {
             }
             Some("--verify") => verify = true,
             Some("--bench") => bench = true,
-            Some("--out-dir") => out_dir = Some(value(&mut args, "--out-dir")?.into()),
+            Some("--output-dir" | "--out-dir") => {
+                out_dir = Some(value(&mut args, "--output-dir")?.into());
+            }
             Some("--export-tree-glb") => {
                 cli.export_path = Some(value(&mut args, "--export-tree-glb")?.into());
             }
@@ -130,13 +135,13 @@ fn parse_cli() -> DemoResult<Cli> {
         return Err("choose either --verify or --bench".into());
     }
     if out_dir.is_some() && !verify {
-        return Err("--out-dir requires --verify".into());
+        return Err("--output-dir requires --verify".into());
     }
     if (frames.is_some() || extent.is_some()) && !bench {
         return Err("--frames and --resolution require --bench".into());
     }
     cli.mode = if verify {
-        Mode::Verify(out_dir.unwrap_or_else(|| "archipelago_captures".into()))
+        Mode::Verify(out_dir)
     } else if bench {
         Mode::Bench {
             extent: extent.unwrap_or_else(|| Extent2d::new(1920, 1080).expect("valid 1080p")),
@@ -168,7 +173,7 @@ fn main() -> DemoResult {
 
     match cli.mode {
         Mode::Help | Mode::Export => Ok(()),
-        Mode::Verify(out_dir) => runner::run_verify(&out_dir),
+        Mode::Verify(out_dir) => runner::run_verify(out_dir.as_deref()),
         Mode::Bench { extent, frames } => runner::run_bench(extent, frames, cli.preset, cli.ocean),
         Mode::Interactive => {
             let mut app = App::new();
