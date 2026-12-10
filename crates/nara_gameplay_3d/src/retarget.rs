@@ -13,8 +13,8 @@ use nara_scene::spatial::Transform3d;
 
 pub use clip::SkeletalAnimationClip;
 pub use runtime::{
-    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetPlugin,
-    AnimationRetargetSet, AnimationRetargetSource,
+    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetBindFailed,
+    AnimationRetargetClock, AnimationRetargetPlugin, AnimationRetargetSet, AnimationRetargetSource,
 };
 
 /// A semantic humanoid joint. Each rig supplies its own names for these slots.
@@ -246,14 +246,15 @@ impl AnimationRetargetMap {
     }
 
     /// Resolves names and precomputes the bind frames for repeated sampling of these rigs.
-    /// Mapped names must resolve uniquely. Bind locals require finite nonsingular TRS.
+    /// Mapped names must resolve uniquely. Required bind locals and their ancestors must be
+    /// finite nonsingular TRS.
     pub fn bind(
         &self,
         source: &SkeletonAsset,
         target: &SkeletonAsset,
     ) -> Result<BoundAnimationRetargetMap, AnimationRetargetError> {
-        let source = BindSkeleton::new(source, "source")?;
-        let target = BindSkeleton::new(target, "target")?;
+        let mut source = BindSkeleton::new(source, "source");
+        let mut target = BindSkeleton::new(target, "target");
         let mask = self
             .mask
             .as_ref()
@@ -297,26 +298,23 @@ impl AnimationRetargetMap {
                 )
             }
         };
+        mapped.retain(|(rule, _, _)| {
+            mask.as_ref()
+                .is_none_or(|mask| mask.contains(rule.target.as_str()))
+        });
         let root_motion = translation_pair
+            .filter(|&(_, root)| mapped.iter().any(|&(_, _, target)| target == root))
             .map(|(source_joint, target_joint)| {
                 let (source_hips, target_hips) = hips.unwrap_or((source_joint, target_joint));
-                let source_height = hip_height(
-                    source.frames[source_hips].affine.translation.y,
-                    source_override,
-                    "source",
-                )?;
-                let target_height = hip_height(
-                    target.frames[target_hips].affine.translation.y,
-                    target_override,
-                    "target",
-                )?;
+                let source_height = source.hip_height(source_hips, source_override)?;
+                let target_height = target.hip_height(target_hips, target_override)?;
                 let ratio = source_height
                     .zip(target_height)
                     .map_or(1.0, |(source, target)| target / source);
                 let source_parent =
-                    Mat3::from(source.parent_frame(source_joint).affine.matrix3).as_dmat3();
+                    Mat3::from(source.parent_frame(source_joint)?.affine.matrix3).as_dmat3();
                 let target_parent =
-                    Mat3::from(target.parent_frame(target_joint).affine.matrix3).as_dmat3();
+                    Mat3::from(target.parent_frame(target_joint)?.affine.matrix3).as_dmat3();
                 if !source_parent.is_finite()
                     || !target_parent.is_finite()
                     || target_parent.determinant() == 0.0
@@ -330,8 +328,14 @@ impl AnimationRetargetMap {
                 Ok((
                     target_joint,
                     RootTranslation {
-                        source_rest: source.locals[source_joint].translation,
-                        target_rest: target.locals[target_joint].translation,
+                        source_rest: source.joints[source_joint]
+                            .local_transform
+                            .translation
+                            .into(),
+                        target_rest: target.joints[target_joint]
+                            .local_transform
+                            .translation
+                            .into(),
                         basis,
                     },
                 ))
@@ -340,12 +344,6 @@ impl AnimationRetargetMap {
 
         let mut rules = Vec::with_capacity(mapped.len());
         for (rule, source_joint, target_joint) in mapped {
-            if mask
-                .as_ref()
-                .is_some_and(|mask| !mask.contains(rule.target.as_str()))
-            {
-                continue;
-            }
             let twist = rule
                 .twist
                 .map(|twist| {
@@ -359,15 +357,20 @@ impl AnimationRetargetMap {
                         .ok_or_else(|| AnimationRetargetError::InvalidTwist(rule.target.clone()))
                 })
                 .transpose()?;
-            // C expresses the source's bind axes in the target joint's bind frame.
-            let basis = target.frames[target_joint].rotation.conjugate()
-                * source.frames[source_joint].rotation;
+            let source_bind = source.joint_bind(source_joint)?;
+            let target_bind = target.joint_bind(target_joint)?;
+            // Express the source's bind axes in the target joint's bind frame.
+            let basis = target_bind
+                .frame
+                .axes
+                .inverse()
+                .compose(source_bind.frame.axes);
             rules.push(BoundBone {
                 source: source_joint,
                 target: target_joint,
-                source_bind: source.locals[source_joint].rotation,
-                target_bind: target.locals[target_joint].rotation,
-                basis: basis.normalize(),
+                source_bind: source_bind.local_axes,
+                target_bind: target_bind.local_axes,
+                basis,
                 twist,
                 root: root_motion
                     .filter(|(index, _)| *index == target_joint)
@@ -376,8 +379,8 @@ impl AnimationRetargetMap {
         }
 
         Ok(BoundAnimationRetargetMap {
-            source_len: source.locals.len(),
-            target_len: target.locals.len(),
+            source_len: source.joints.len(),
+            target_len: target.joints.len(),
             rules,
         })
     }
@@ -414,11 +417,11 @@ impl BoundAnimationRetargetMap {
         let outputs = self
             .rules
             .iter()
-            .map(|rule| rule.sample(source[rule.source]))
+            .map(|rule| rule.sample(source[rule.source], BindFrame::IDENTITY))
             .collect::<Result<Vec<_>, _>>()?;
         for (rule, output) in self.rules.iter().zip(outputs) {
             let target = &mut target[rule.target];
-            target.rotation = output.rotation;
+            target.rotation = output.axes.rotation_for_scale(target.scale);
             if let Some(translation) = output.translation {
                 target.translation = translation;
             }
@@ -427,7 +430,7 @@ impl BoundAnimationRetargetMap {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AnimationRetargetError {
     #[error("{skeleton} skeleton has no joint named '{name}'")]
@@ -477,65 +480,116 @@ struct BindSkeleton<'a> {
     name: &'static str,
     joints: &'a [SkeletonJoint],
     names: BTreeMap<&'a str, Option<usize>>,
-    locals: Vec<Transform3d>,
-    frames: Vec<BindFrame>,
+    binds: Vec<Option<JointBind>>,
+    path: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct JointBind {
+    local_axes: JointAxes,
+    frame: BindFrame,
 }
 
 #[derive(Clone, Copy)]
 struct BindFrame {
     affine: Affine3A,
-    rotation: Quat,
+    axes: JointAxes,
 }
 
 impl BindFrame {
     const IDENTITY: Self = Self {
         affine: Affine3A::IDENTITY,
-        rotation: Quat::IDENTITY,
+        axes: JointAxes::IDENTITY,
     };
+
+    fn compose(self, child: Self) -> Self {
+        Self {
+            affine: self.affine * child.affine,
+            axes: self.axes.compose(child.axes),
+        }
+    }
+}
+
+/// Orthonormal axes represented as a proper rotation followed by an optional X reflection.
+/// Scale magnitudes affect positions, while these axes carry the handedness of the pose.
+#[derive(Clone, Copy, Debug)]
+struct JointAxes {
+    rotation: Quat,
+    reflected: bool,
+}
+
+impl JointAxes {
+    const IDENTITY: Self = Self {
+        rotation: Quat::IDENTITY,
+        reflected: false,
+    };
+
+    fn from_local(local: Transform3d) -> Self {
+        let scale = local.scale;
+        Self {
+            rotation: local.orientation() * scale_sign_rotation(scale),
+            reflected: (scale.x < 0.0) ^ (scale.y < 0.0) ^ (scale.z < 0.0),
+        }
+    }
+
+    fn rotation_for_scale(self, scale: Vec3) -> Quat {
+        (self.rotation * scale_sign_rotation(scale).conjugate()).normalize()
+    }
+
+    fn compose(self, child: Self) -> Self {
+        Self {
+            rotation: (self.rotation * self.reflect_rotation(child.rotation)).normalize(),
+            reflected: self.reflected ^ child.reflected,
+        }
+    }
+
+    fn inverse(self) -> Self {
+        Self {
+            rotation: self.reflect_rotation(self.rotation.conjugate()),
+            reflected: self.reflected,
+        }
+    }
+
+    fn reflect_rotation(self, rotation: Quat) -> Quat {
+        if self.reflected {
+            Quat::from_xyzw(rotation.x, -rotation.y, -rotation.z, rotation.w)
+        } else {
+            rotation
+        }
+    }
+
+    fn convert_delta(self, rotation: Quat) -> Quat {
+        self.rotation * self.reflect_rotation(rotation) * self.rotation.conjugate()
+    }
+}
+
+fn scale_sign_rotation(scale: Vec3) -> Quat {
+    // Match affine decomposition by moving any odd sign to X and folding paired signs into rotation.
+    match (scale.y < 0.0, scale.z < 0.0) {
+        (false, false) => Quat::IDENTITY,
+        (true, true) => Quat::from_xyzw(1.0, 0.0, 0.0, 0.0),
+        (false, true) => Quat::from_xyzw(0.0, 1.0, 0.0, 0.0),
+        (true, false) => Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+    }
 }
 
 impl<'a> BindSkeleton<'a> {
-    fn new(
-        skeleton: &'a SkeletonAsset,
-        name: &'static str,
-    ) -> Result<Self, AnimationRetargetError> {
+    fn new(skeleton: &'a SkeletonAsset, name: &'static str) -> Self {
         let joints = skeleton.joints();
-        let locals = rest_locals(skeleton, name)?;
         let mut names = BTreeMap::new();
-        let mut frames = vec![BindFrame::IDENTITY; joints.len()];
-        let mut computed = vec![false; joints.len()];
-        let mut path = Vec::new();
         for (index, joint) in joints.iter().enumerate() {
             names
                 .entry(joint.name.as_str())
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(index));
-            let mut cursor = Some(index);
-            let mut frame = loop {
-                let Some(index) = cursor else {
-                    break BindFrame::IDENTITY;
-                };
-                if computed[index] {
-                    break frames[index];
-                }
-                path.push(index);
-                cursor = joints[index].parent.map(|parent| parent as usize);
-            };
-            // SkeletonAsset validates acyclicity while preserving arbitrary palette order.
-            while let Some(index) = path.pop() {
-                frame.affine *= joints[index].local_transform;
-                frame.rotation = (frame.rotation * locals[index].rotation).normalize();
-                frames[index] = frame;
-                computed[index] = true;
-            }
         }
-        Ok(Self {
+        Self {
             name,
             joints,
             names,
-            locals,
-            frames,
-        })
+            binds: vec![None; joints.len()],
+            path: Vec::new(),
+        }
     }
 
     fn joint_index(&self, name: &str) -> Result<usize, AnimationRetargetError> {
@@ -552,10 +606,61 @@ impl<'a> BindSkeleton<'a> {
         }
     }
 
-    fn parent_frame(&self, joint: usize) -> BindFrame {
+    fn joint_bind(&mut self, joint: usize) -> Result<JointBind, AnimationRetargetError> {
+        let mut cursor = Some(joint);
+        let mut bind = loop {
+            let Some(index) = cursor else {
+                break JointBind {
+                    local_axes: JointAxes::IDENTITY,
+                    frame: BindFrame::IDENTITY,
+                };
+            };
+            if let Some(bind) = self.binds[index] {
+                break bind;
+            }
+            self.path.push(index);
+            cursor = self.joints[index].parent.map(|parent| parent as usize);
+        };
+        // SkeletonAsset validates acyclicity while preserving arbitrary palette order.
+        while let Some(index) = self.path.pop() {
+            let joint = &self.joints[index];
+            let local_axes = JointAxes::from_local(bind_local(joint, self.name, index)?);
+            bind = JointBind {
+                local_axes,
+                frame: bind.frame.compose(BindFrame {
+                    affine: joint.local_transform,
+                    axes: local_axes,
+                }),
+            };
+            self.binds[index] = Some(bind);
+        }
+        Ok(bind)
+    }
+
+    fn parent_frame(&mut self, joint: usize) -> Result<BindFrame, AnimationRetargetError> {
         self.joints[joint]
             .parent
-            .map_or(BindFrame::IDENTITY, |parent| self.frames[parent as usize])
+            .map_or(Ok(BindFrame::IDENTITY), |parent| {
+                Ok(self.joint_bind(parent as usize)?.frame)
+            })
+    }
+
+    fn hip_height(
+        &mut self,
+        joint: usize,
+        override_value: Option<f32>,
+    ) -> Result<Option<f64>, AnimationRetargetError> {
+        let height = match override_value {
+            Some(height) => height,
+            None => self.joint_bind(joint)?.frame.affine.translation.y,
+        };
+        if height.is_finite() && height > 0.0 {
+            Ok(Some(f64::from(height)))
+        } else if override_value.is_some() {
+            Err(AnimationRetargetError::InvalidHipHeight(self.name))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -567,30 +672,21 @@ fn rest_locals(
         .joints()
         .iter()
         .enumerate()
-        .map(|(index, joint)| {
-            Transform3d::try_from_affine(joint.local_transform)
-                .filter(|local| !local.scale.to_array().contains(&0.0))
-                .ok_or(AnimationRetargetError::InvalidBind {
-                    skeleton: name,
-                    joint: index,
-                })
-        })
+        .map(|(index, joint)| bind_local(joint, name, index))
         .collect()
 }
 
-fn hip_height(
-    measured: f32,
-    override_value: Option<f32>,
+fn bind_local(
+    joint: &SkeletonJoint,
     skeleton: &'static str,
-) -> Result<Option<f64>, AnimationRetargetError> {
-    let height = override_value.unwrap_or(measured);
-    if height.is_finite() && height > 0.0 {
-        Ok(Some(f64::from(height)))
-    } else if override_value.is_some() {
-        Err(AnimationRetargetError::InvalidHipHeight(skeleton))
-    } else {
-        Ok(None)
-    }
+    index: usize,
+) -> Result<Transform3d, AnimationRetargetError> {
+    Transform3d::try_from_affine(joint.local_transform)
+        .filter(|local| !local.scale.to_array().contains(&0.0))
+        .ok_or(AnimationRetargetError::InvalidBind {
+            skeleton,
+            joint: index,
+        })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -604,37 +700,49 @@ struct RootTranslation {
 struct BoundBone {
     source: usize,
     target: usize,
-    source_bind: Quat,
-    target_bind: Quat,
-    basis: Quat,
+    source_bind: JointAxes,
+    target_bind: JointAxes,
+    basis: JointAxes,
     twist: Option<RetargetTwist>,
     root: Option<RootTranslation>,
 }
 
 struct BoneSample {
-    rotation: Quat,
+    axes: JointAxes,
     translation: Option<Vec3>,
 }
 
 impl BoundBone {
-    fn sample(self, source: Transform3d) -> Result<BoneSample, AnimationRetargetError> {
-        if !source.rotation.is_finite() {
+    fn sample(
+        self,
+        source: Transform3d,
+        relay: BindFrame,
+    ) -> Result<BoneSample, AnimationRetargetError> {
+        if !source.rotation.is_finite() || !source.scale.is_finite() {
             return Err(AnimationRetargetError::InvalidPose(self.source));
         }
-        let source_delta = self.source_bind.conjugate() * source.orientation();
-        let mut target_delta = (self.basis * source_delta * self.basis.conjugate()).normalize();
+        let animated = relay.axes.compose(JointAxes::from_local(source));
+        let source_delta = self.source_bind.inverse().compose(animated).rotation;
+        let mut target_delta = self.basis.convert_delta(source_delta).normalize();
         if let Some(twist) = self.twist.filter(|twist| twist.weight < 1.0) {
             target_delta = compensate_twist(target_delta, twist);
         }
         let translation = self.root.map(|root| {
-            let displacement = source.translation.as_dvec3() - root.source_rest.as_dvec3();
+            let source = relay
+                .affine
+                .as_daffine3()
+                .transform_point3(source.translation.as_dvec3());
+            let displacement = source - root.source_rest.as_dvec3();
             (root.target_rest.as_dvec3() + root.basis.as_dmat3() * displacement).as_vec3()
         });
         if translation.is_some_and(|translation| !translation.is_finite()) {
             return Err(AnimationRetargetError::InvalidPose(self.source));
         }
         Ok(BoneSample {
-            rotation: (self.target_bind * target_delta).normalize(),
+            axes: self.target_bind.compose(JointAxes {
+                rotation: target_delta,
+                reflected: false,
+            }),
             translation,
         })
     }

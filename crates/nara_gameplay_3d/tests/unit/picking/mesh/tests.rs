@@ -4,7 +4,8 @@ use nara_asset::model::{
     Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
     MeshTopology, SubMeshRange,
 };
-use nara_core::{Quat, Ray3d, Vec3};
+use nara_asset::{Assets, allocate_anonymous_handle};
+use nara_core::{Affine3A, Quat, Ray3d, Vec3};
 use nara_ecs::{ChildOf, Entity, Schedule, World, bevy_ecs::system::SystemState};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{
@@ -14,7 +15,9 @@ use nara_scene::spatial::{
 
 use super::{MeshPicker, Pickable3d, RayPickHit3d};
 use nara_render_core::scene3d::StandardMaterial;
-use nara_render_data::Mesh3d;
+use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+use crate::picking::{RayPick3d, RayPickQuery3d};
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
     Mesh3d(Arc::new(
@@ -83,6 +86,53 @@ fn requires_opt_in_mesh_global_and_propagated_visibility() {
     let hit = cast(&mut world, forward(Vec3::ZERO), 10.0).unwrap();
     assert_eq!(hit.entity, visible);
     assert_eq!(hit.distance, 5.0);
+}
+
+#[test]
+fn world_ray_picks_the_visible_multimesh_instances_in_host_space() {
+    let mut world = World::new();
+    let mesh = allocate_anonymous_handle().unwrap();
+    let mut assets = Assets::default();
+    assets.insert(mesh, (*plane().0).clone());
+    world.insert_resource(assets);
+    let instances = MultiMesh3dInstances::new([3.0, 5.0, 1.0].map(|z| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::new(1.0, 0.0, z)),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut multi = MultiMesh3d::new(mesh, instances);
+    multi.visible_count = Some(2);
+    let host = world
+        .spawn((
+            multi,
+            Transform3d::from_xyz(3.0, 4.0, 2.0)
+                .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
+                .with_scale(Vec3::new(2.0, 1.0, 1.0)),
+            Pickable3d::Triangles,
+        ))
+        .id();
+    propagate(&mut world);
+
+    let mut picker = SystemState::<RayPickQuery3d>::new(&mut world);
+    let ray = forward(Vec3::new(3.0, 6.0, 0.0));
+    let hit = picker
+        .get(&world)
+        .unwrap()
+        .cast(ray, RayPick3d::default())
+        .unwrap();
+    assert_eq!(hit.entity, host);
+    assert_eq!(hit.point, Vec3::new(3.0, 6.0, 5.0));
+    assert_eq!(hit.distance, 5.0);
+    assert_eq!(hit.normal, Vec3::NEG_Z);
+
+    world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = Some(0);
+    assert!(
+        picker
+            .get(&world)
+            .unwrap()
+            .cast(ray, RayPick3d::default())
+            .is_none()
+    );
 }
 
 #[test]

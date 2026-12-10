@@ -1,8 +1,8 @@
-use nara_core::{Affine3A, Quat, Vec3};
+use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_scene::spatial::{ChildOf, Transform3d};
 
-use super::{BoneSocket, math};
+use super::{math, socket};
 
 #[derive(Clone, Copy)]
 pub(super) struct BoneLink {
@@ -18,7 +18,8 @@ impl BoneLink {
         if entity == child
             || world.get::<Disabled>(entity).is_some()
             || world.get::<Disabled>(child).is_some()
-            || world.get::<BoneSocket>(entity).is_some()
+            || socket::owns_pose(world, entity)
+            || socket::owns_pose(world, child)
         {
             return None;
         }
@@ -42,6 +43,9 @@ impl BoneLink {
                     relay,
                 });
             }
+            if socket::owns_pose(world, node) {
+                return None;
+            }
             if let Some(local) = world.get::<Transform3d>(node) {
                 relay = local.affine() * relay;
             }
@@ -54,6 +58,11 @@ impl BoneLink {
     pub(super) fn base_vector(self) -> Vec3 {
         self.local.orientation()
             * (self.local.scale * self.relay.transform_point3(self.child_translation))
+    }
+
+    pub(super) fn maximum_stretch(self) -> f64 {
+        let axes = Mat3::from_diagonal(self.local.scale) * Mat3::from(self.relay.matrix3);
+        math::maximum_stretch(axes)
     }
 
     pub(super) fn aim(self, direction: Vec3, limit: f32) -> Quat {

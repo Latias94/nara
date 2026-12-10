@@ -9,7 +9,10 @@ mod solver;
 
 use std::f32::consts::FRAC_PI_2;
 
-use bevy_ecs::component::Component;
+use bevy_ecs::{
+    change_detection::DetectChangesMut, component::Component, lifecycle::HookContext,
+    world::DeferredWorld,
+};
 use nara_core::Vec3;
 use nara_reflect::{ComponentCodecError, Schema};
 use nara_scene::spatial::Transform3d;
@@ -72,10 +75,11 @@ impl RaycastVehicle3d {
 
 /// Suspension and tire configuration on one visual-only, direct child of a chassis.
 ///
-/// Positions and lengths use unscaled chassis coordinates. The solver writes the wheel center
-/// and the `+X` axle's rotation to this entity. Put mesh-specific orientation on a child mesh.
+/// Positions and lengths use unscaled chassis coordinates. The solver aligns the wheel center,
+/// the `+X` axle, and the projected `+Y` spoke in world space. The mesh still inherits the chassis
+/// scale, so non-uniform scale can shear it. Put mesh-specific orientation on a child mesh.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[component(summary_tick)]
+#[component(summary_tick, on_remove = reset_wheel_state)]
 #[require(Transform3d, VehicleWheelState3d)]
 #[schema(
     id = "nara.VehicleWheel3d",
@@ -90,7 +94,8 @@ pub struct VehicleWheel3d {
     pub mount: Vec3,
     /// Wheels on opposite sides with the same axle ID share anti-roll load.
     pub axle: u16,
-    /// Steer using the mean longitudinal position of the non-steering wheels as the pivot.
+    /// Steer around the mean longitudinal position of the non-steering wheels. Wheels behind
+    /// the pivot steer in the opposite direction to achieve the same chassis turn.
     /// Layouts with no non-steering wheels use parallel steering.
     pub steerable: bool,
     #[schema(range(min_exclusive = 0.0))]
@@ -190,6 +195,12 @@ impl VehicleWheel3d {
             ));
         }
         Ok(())
+    }
+}
+
+fn reset_wheel_state(mut world: DeferredWorld<'_>, context: HookContext) {
+    if let Some(mut state) = world.get_mut::<VehicleWheelState3d>(context.entity) {
+        state.set_if_neq(VehicleWheelState3d::default());
     }
 }
 

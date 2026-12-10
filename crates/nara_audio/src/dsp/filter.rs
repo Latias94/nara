@@ -52,13 +52,16 @@ impl FilterHandle {
     }
 }
 
-impl EffectBuilder for FilterBuilder {
-    type Handle = FilterHandle;
+impl FilterBuilder {
+    pub(crate) fn build_occlusion(self) -> (Box<dyn Effect>, FilterHandle) {
+        let (effect, handle) = self.build_filter::<true>();
+        (Box::new(effect), handle)
+    }
 
-    fn build(self) -> (Box<dyn Effect>, Self::Handle) {
+    fn build_filter<const OCCLUSION: bool>(self) -> (Filter<OCCLUSION>, FilterHandle) {
         let (writer, commands) = command_writers_and_readers();
         (
-            Box::new(Filter {
+            Filter {
                 commands,
                 mode: self.mode,
                 cutoff: Parameter::new(self.cutoff.into(), self.cutoff),
@@ -66,13 +69,22 @@ impl EffectBuilder for FilterBuilder {
                 mix: Parameter::new(f64::from(self.mix).into(), f64::from(self.mix)),
                 integrator_one: Frame::ZERO,
                 integrator_two: Frame::ZERO,
-            }),
+            },
             FilterHandle(writer),
         )
     }
 }
 
-struct Filter {
+impl EffectBuilder for FilterBuilder {
+    type Handle = FilterHandle;
+
+    fn build(self) -> (Box<dyn Effect>, Self::Handle) {
+        let (effect, handle) = self.build_filter::<false>();
+        (Box::new(effect), handle)
+    }
+}
+
+struct Filter<const OCCLUSION: bool> {
     commands: CommandReaders,
     mode: FilterMode,
     cutoff: Parameter,
@@ -82,7 +94,7 @@ struct Filter {
     integrator_two: Frame,
 }
 
-impl Effect for Filter {
+impl<const OCCLUSION: bool> Effect for Filter<OCCLUSION> {
     fn on_start_processing(&mut self) {
         if let Some(mode) = self.commands.mode.read() {
             self.mode = mode;
@@ -94,9 +106,12 @@ impl Effect for Filter {
 
     fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info) {
         let len = input.len() as f64;
+        self.mix.update(dt * len, info);
+        if OCCLUSION && self.mix.previous_value() == 0.0 && self.mix.value() == 0.0 {
+            return;
+        }
         self.cutoff.update(dt * len, info);
         self.resonance.update(dt * len, info);
-        self.mix.update(dt * len, info);
 
         // The same topology-preserving state-variable filter used by Kira, with the
         // frequency capped before computing the tangent, including during live sweeps.
@@ -121,7 +136,66 @@ impl Effect for Filter {
                 FilterMode::HighPass => dry - band * k as f32 - low,
             };
             let mix = self.mix.interpolated_value(t) as f32;
-            *frame = sanitize_frame(wet * mix.sqrt() + dry * (1.0 - mix).sqrt());
+            *frame = sanitize_frame(if OCCLUSION {
+                // The bypass and low-pass outputs are correlated, especially below cutoff.
+                wet * mix + dry * (1.0 - mix)
+            } else {
+                wet * mix.sqrt() + dry * (1.0 - mix).sqrt()
+            });
         }
+        if OCCLUSION && self.mix.value() == 0.0 {
+            // Drop history from before the bypass interval so the next fade starts fresh.
+            self.integrator_one = Frame::ZERO;
+            self.integrator_two = Frame::ZERO;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kira::info::MockInfoBuilder;
+
+    use super::*;
+
+    #[test]
+    fn occlusion_filter_disengages_after_fading_and_reuses_its_handle() {
+        let (mut effect, mut handle) = FilterBuilder {
+            mode: FilterMode::LowPass,
+            cutoff: 1_000.0,
+            resonance: 0.0,
+            mix: 1.0,
+        }
+        .build_filter::<true>();
+        let info = MockInfoBuilder::new().build();
+        let dt = 1.0 / 48_000.0;
+        let fade = Tween {
+            duration: Duration::from_millis(2),
+            ..Default::default()
+        };
+        let dry = Frame::from_mono(0.5);
+
+        effect.process(&mut [dry; 48], dt, &info);
+        handle.set_mix(0.0, fade);
+        effect.on_start_processing();
+        effect.process(&mut [dry; 48], dt, &info);
+        assert!(effect.mix.value() > 0.0 && effect.mix.value() < 1.0);
+        assert_ne!(effect.integrator_two, Frame::ZERO);
+
+        effect.process(&mut [dry; 48], dt, &info);
+        let mut block = [Frame::from_mono(-0.5); 48];
+        let clear = block;
+        effect.process(&mut block, dt, &info);
+        assert_eq!(effect.mix.value(), 0.0);
+        assert_eq!(block, clear);
+        assert_eq!(effect.integrator_one, Frame::ZERO);
+        assert_eq!(effect.integrator_two, Frame::ZERO);
+
+        handle.set_mix(1.0, fade);
+        effect.on_start_processing();
+        effect.process(&mut block, dt, &info);
+        assert_ne!(block, clear);
+        assert_ne!(effect.integrator_two, Frame::ZERO);
     }
 }

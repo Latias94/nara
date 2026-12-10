@@ -1,10 +1,13 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::{
+    collections::BTreeSet,
+    f32::consts::{FRAC_PI_2, PI, TAU},
+};
 
 use nara_app::{SpatialDiscontinuity, VirtualTime};
 use nara_core::{Affine3A, Mat3, Quat, Vec2, Vec3};
 use nara_ecs::{
     Component, Entity, Local, World,
-    bevy_ecs::{entity::EntityHashMap, query::QueryState},
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader, query::QueryState},
 };
 use nara_reflect::Schema;
 use nara_render_data::{PoseEntity3d, WorldWind3d, WorldWindState3d};
@@ -14,7 +17,7 @@ use super::{
     PoseState,
     chain::{BoneLink, cone_direction, perpendicular},
     hierarchy_into, math, set_rotation,
-    socket::SocketPoses,
+    socket::{self, SocketPoses},
 };
 
 /// World-space Verlet secondary motion layered over the post-IK pose.
@@ -88,6 +91,7 @@ pub enum SpringCollider3d {
 
 #[derive(Clone, Copy)]
 struct Collider {
+    origin: Vec3,
     start: Vec3,
     end: Vec3,
     radius: f32,
@@ -99,64 +103,145 @@ impl Collider {
             SpringCollider3d::Sphere { offset, radius } => (offset, offset, radius),
             SpringCollider3d::Capsule { start, end, radius } => (start, end, radius),
         };
-        let start = global.transform_point(start);
-        let end = global.transform_point(end);
-        let radius = radius * maximum_stretch(global.affine());
-        (start.is_finite() && end.is_finite() && radius.is_finite() && radius > 0.0)
-            .then_some(Self { start, end, radius })
+        let affine = global.affine();
+        let origin = global.translation();
+        let start = affine.transform_vector3(start);
+        let end = affine.transform_vector3(end);
+        let radius = (f64::from(radius) * math::maximum_stretch(affine.matrix3.into())) as f32;
+        (origin.is_finite()
+            && start.is_finite()
+            && end.is_finite()
+            && radius.is_finite()
+            && radius > 0.0)
+            .then_some(Self {
+                origin,
+                start,
+                end,
+                radius,
+            })
     }
 
-    fn transformed(self, inverse: Affine3A, radius_scale: f32, bone_radius: f32) -> Self {
-        Self {
-            start: inverse.transform_point3(self.start),
-            end: inverse.transform_point3(self.end),
-            radius: (self.radius + bone_radius) * radius_scale,
-        }
-    }
-
-    fn project(self, direction: Vec3, anchor: Vec3, length: f32) -> Vec3 {
-        let tip = anchor + direction * length;
+    fn clearance(self, tip: Vec3, radius: f32) -> f32 {
+        let tip = tip - self.origin;
         let segment = self.end - self.start;
         let fraction = segment.try_normalize().map_or(0.0, |axis| {
             ((tip - self.start).dot(axis) / segment.length()).clamp(0.0, 1.0)
         });
-        let center = self.start + segment * fraction;
-        if !self.radius.is_finite() || tip.distance_squared(center) >= self.radius * self.radius {
-            return direction;
-        }
-        let toward = center - anchor;
-        let Some(normal) = toward.try_normalize() else {
-            return direction;
-        };
-        // Project onto the intersection of the link's reach sphere and the contact sphere.
-        // A radial push followed by re-normalizing the link can fall straight back inside.
-        let distance = f64::from(toward.length());
-        let link = f64::from(length);
-        let radius = f64::from(self.radius) + link.max(distance) * 1e-6;
-        let cosine = ((link * link + distance * distance - radius * radius)
-            / (2.0 * link * distance))
-            .clamp(-1.0, 1.0) as f32;
-        let tangent = perpendicular(normal, direction);
-        let tangent = if tangent.length_squared() > 1e-12 {
-            tangent.normalize()
-        } else {
-            normal
-                .cross(segment)
-                .try_normalize()
-                .unwrap_or_else(|| normal.any_orthonormal_vector())
-        };
-        (normal * cosine + tangent * (1.0 - cosine * cosine).sqrt()).normalize_or(direction)
+        tip.distance(self.start + segment * fraction) - (self.radius + radius)
     }
 }
 
-fn maximum_stretch(affine: Affine3A) -> f32 {
-    let matrix = Mat3::from(affine.matrix3).as_dmat3();
-    let gram = matrix.transpose() * matrix;
-    [gram.x_axis, gram.y_axis, gram.z_axis]
-        .into_iter()
-        .map(|column| column.abs().element_sum())
-        .fold(0.0_f64, f64::max)
-        .sqrt() as f32
+struct ContactReach {
+    anchor: Vec3,
+    axes: Mat3,
+    rest: Vec3,
+    limit: f32,
+    radius: f32,
+}
+
+impl ContactReach {
+    fn clearance(&self, direction: Vec3, colliders: &[Collider]) -> f32 {
+        let tip = self.anchor + self.axes * direction;
+        colliders
+            .iter()
+            .map(|collider| collider.clearance(tip, self.radius))
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    fn resolve(&self, direction: Vec3, colliders: &[Collider]) -> Vec3 {
+        let mut best_gap = self.clearance(direction, colliders);
+        if best_gap >= 0.0 || self.limit == 0.0 {
+            return direction;
+        }
+        let bend = self.rest.angle_between(direction).min(self.limit);
+        let tangent = perpendicular(self.rest, direction)
+            .try_normalize()
+            .unwrap_or_else(|| self.rest.any_orthonormal_vector());
+        let across = self.rest.cross(tangent);
+        let direction_at = |angle: f32, azimuth: f32| {
+            let (azimuth_sin, azimuth_cos) = azimuth.sin_cos();
+            let (sin, cos) = angle.sin_cos();
+            (self.rest * cos + (tangent * azimuth_cos + across * azimuth_sin) * sin)
+                .normalize_or(self.rest)
+        };
+        let clearance_at = |angle, azimuth| self.clearance(direction_at(angle, azimuth), colliders);
+        let margin = 2e-6
+            * self
+                .axes
+                .x_axis
+                .length()
+                .max(self.axes.y_axis.length())
+                .max(self.axes.z_axis.length());
+        let mut best = direction;
+        let mut best_alignment = -1.0;
+        let mut consider = |angle: f32, azimuth: f32| {
+            let candidate = direction_at(angle, azimuth);
+            let gap = self.clearance(candidate, colliders);
+            if gap < margin {
+                if best_gap < margin && gap > best_gap {
+                    best = candidate;
+                    best_gap = gap;
+                }
+                return gap;
+            }
+            // Refine toward the incoming direction along an arc that stays within the cone.
+            // Keep the clear endpoint of the bracket even if another collider cuts the arc.
+            let (mut low, mut high) = (0.0, 1.0);
+            let mut clear = candidate;
+            for _ in 0..16 {
+                let t = (low + high) * 0.5;
+                let candidate = direction_at(bend + (angle - bend) * t, azimuth * t);
+                if self.clearance(candidate, colliders) >= margin {
+                    high = t;
+                    clear = candidate;
+                } else {
+                    low = t;
+                }
+            }
+            let alignment = direction.dot(clear);
+            if best_gap < margin || alignment > best_alignment {
+                best = clear;
+                best_gap = margin;
+                best_alignment = alignment;
+            }
+            gap
+        };
+        consider(0.0, 0.0);
+        // Include the current bend and the cone boundary so a blocked radial push can slide
+        // sideways along either tangent. Also try an interior ring for overlapping obstacles.
+        let rings = [bend, self.limit, self.limit * 0.5];
+        let azimuth_step = TAU / 8.0;
+        for (index, &angle) in rings.iter().enumerate() {
+            if angle <= 1e-7 || rings[..index].contains(&angle) {
+                continue;
+            }
+            let (mut azimuth, mut gap) = (0.0, f32::NEG_INFINITY);
+            for step in -4..4 {
+                let sample = step as f32 * azimuth_step;
+                let sample_gap = consider(angle, sample);
+                if sample_gap > gap {
+                    (azimuth, gap) = (sample, sample_gap);
+                }
+            }
+            if gap < margin {
+                // Search around the least-penetrating sample for a local clearance maximum.
+                // This can find tangents on clear arcs narrower than the sample spacing.
+                let (mut low, mut high) = (azimuth - azimuth_step, azimuth + azimuth_step);
+                for _ in 0..16 {
+                    let third = (high - low) / 3.0;
+                    let (left, right) = (low + third, high - third);
+                    if clearance_at(angle, left) < clearance_at(angle, right) {
+                        low = left;
+                    } else {
+                        high = right;
+                    }
+                }
+                let azimuth = ((low + high) * 0.5 + PI).rem_euclid(TAU) - PI;
+                consider(angle, azimuth);
+            }
+        }
+        best
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +267,7 @@ impl Particle {
 struct Anchor {
     parent: Option<Entity>,
     generation: u64,
-    position: Vec3,
+    position: [f64; 3],
 }
 
 #[derive(Default)]
@@ -197,6 +282,7 @@ pub(super) struct SpringWork {
     owners: Vec<(usize, Entity)>,
     colliders: Vec<(Entity, Collider)>,
     history: EntityHashMap<History>,
+    removed: RemovedComponentReader<SpringBone3d>,
     chain: ChainWork,
 }
 
@@ -226,6 +312,46 @@ type SpringColliders = QueryState<(
 )>;
 type SceneWind = QueryState<(Entity, &'static WorldWind3d)>;
 
+pub(super) fn collect_socket_dependencies(world: &mut World, sockets: &mut BTreeSet<Entity>) {
+    let mut owners = world.query::<(Entity, &SpringBone3d)>();
+    let mut colliders = world.query_filtered::<Entity, nara_ecs::With<SpringCollider3d>>();
+    let mut path = Vec::new();
+    let mut add_ancestors = |entity| {
+        if hierarchy_into(world, entity, &mut path) {
+            sockets.extend(
+                path.iter()
+                    .copied()
+                    .filter(|&entity| socket::owns_pose(world, entity)),
+            );
+        }
+    };
+    let mut all_colliders = false;
+    for (owner, spring) in owners.iter(world) {
+        if !spring.enabled || spring.joints.len() < 2 {
+            continue;
+        }
+        let Some(root) = spring.joints[0].resolve(world, owner) else {
+            continue;
+        };
+        add_ancestors(root);
+        all_colliders |= spring.colliders.is_empty();
+        if !all_colliders {
+            for reference in &spring.colliders {
+                if let Some(entity) = reference.resolve(world, owner)
+                    && world.get::<SpringCollider3d>(entity).is_some()
+                {
+                    add_ancestors(entity);
+                }
+            }
+        }
+    }
+    if all_colliders {
+        for entity in colliders.iter(world) {
+            add_ancestors(entity);
+        }
+    }
+}
+
 pub(super) fn solve(
     world: &mut World,
     owners: &mut SpringOwners,
@@ -234,6 +360,16 @@ pub(super) fn solve(
     mut work: Local<SpringWork>,
 ) {
     let work = &mut *work;
+    if let Some(component) = world.component_id::<SpringBone3d>()
+        && let Some(removed) = world.removed_components().get(component)
+    {
+        if work.removed.missed_messages(removed) != 0 {
+            work.history.clear();
+        }
+        for removal in work.removed.read(removed).cloned() {
+            work.history.remove(&Entity::from(removal));
+        }
+    }
     work.history.retain(|owner, _| {
         owners
             .get(world, *owner)
@@ -340,15 +476,22 @@ fn simulate(
     }
     // Read earlier spring writes from the live locals. The shared pose pass publishes globals
     // after every chain has finished. Resolved socket branches keep their exact post-IK basis.
-    let mut parent = Affine3A::IDENTITY;
+    let mut parent = Affine3A::IDENTITY.as_daffine3();
     for &ancestor in work.path.iter().skip(1).rev() {
-        if let Some(socket) = sockets.override_affine(ancestor) {
-            parent = socket;
+        if let Some(path) = sockets.override_path(ancestor) {
+            parent = path
+                .iter()
+                .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
+                    parent * local.affine().as_daffine3()
+                });
         } else if let Some(local) = world.get::<Transform3d>(ancestor) {
-            parent *= local.affine();
+            parent *= local.affine().as_daffine3();
         }
     }
-    let position = parent.transform_point3(world.get::<Transform3d>(root)?.translation);
+    let root_translation = world.get::<Transform3d>(root)?.translation.as_dvec3();
+    let position = parent.transform_point3(root_translation);
+    parent.translation = Vec3::ZERO.as_dvec3();
+    let parent = parent.as_affine3a();
     if !math::invertible(parent) || !position.is_finite() {
         return None;
     }
@@ -359,13 +502,16 @@ fn simulate(
             .iter()
             .filter_map(|&entity| world.get::<SpatialDiscontinuity>(entity))
             .fold(0, |stamp, marker| stamp.wrapping_add(marker.generation())),
-        position,
+        position: position.to_array(),
     };
     work.links.clear();
     work.targets.clear();
     let mut animated_parent = parent;
     for pair in work.joints.windows(2) {
-        let link = BoneLink::between(world, pair[0], pair[1])?;
+        let mut link = BoneLink::between(world, pair[0], pair[1])?;
+        if pair[0] == root {
+            link.local.translation = Vec3::ZERO;
+        }
         let (next, position) = link.advance(animated_parent, link.local.rotation);
         if !position.is_finite() {
             return None;
@@ -389,12 +535,23 @@ fn simulate(
             }
         }
     }
+    for collider in &mut work.colliders {
+        collider.origin = (collider.origin.as_dvec3() - position).as_vec3();
+    }
 
     let threshold = spring.teleport_distance.max(0.0);
+    let frame_shift = history.anchor.map_or(Vec3::ZERO, |previous| {
+        let [x, y, z] = previous.position;
+        Vec3::new(
+            (x - position.x) as f32,
+            (y - position.y) as f32,
+            (z - position.z) as f32,
+        )
+    });
     let reset = history.anchor.is_some_and(|previous| {
         previous.parent != anchor.parent
             || previous.generation != anchor.generation
-            || previous.position.distance(anchor.position) > threshold
+            || frame_shift.length() > threshold
             || history.particles.len() != work.links.len()
             || history
                 .particles
@@ -402,7 +559,7 @@ fn simulate(
                 .zip(work.links.iter().zip(&work.targets))
                 .any(|(particle, (link, &target))| {
                     particle.link != (link.entity, link.child)
-                        || particle.animated.distance(target) > threshold
+                        || (particle.animated + frame_shift).distance(target) > threshold
                 })
     });
     if reset || history.anchor.is_none() {
@@ -415,6 +572,13 @@ fn simulate(
                 .map(|(link, &target)| Particle::new(link, target)),
         );
         history.step = 0.0;
+    } else {
+        // Particle history lives in the translated anchor frame. Preserve world inertia when
+        // the anchor moves, while keeping substep displacements independent of world magnitude.
+        for particle in &mut history.particles {
+            particle.current += frame_shift;
+            particle.previous += frame_shift;
+        }
     }
     history.anchor = Some(anchor);
     for (particle, &target) in history.particles.iter_mut().zip(&work.targets) {
@@ -448,7 +612,8 @@ fn simulate(
                 .wind
                 .filter(|_| spring.wind_sensitivity != 0.0)
                 .map_or(Vec2::ZERO, |wind| {
-                    wind.sample_wind(Vec2::new(anchor.x, anchor.z), time)
+                    let world_anchor = (position + anchor.as_dvec3()).as_vec3();
+                    wind.sample_wind(Vec2::new(world_anchor.x, world_anchor.z), time)
                 });
             let acceleration = spring.gravity
                 + Vec3::new(wind.x, 0.0, wind.y) * spring.wind_sensitivity
@@ -493,8 +658,8 @@ impl Integrator {
         let length = rest.length();
         let mut rotation = link.local.rotation;
         if let Some(rest) = rest.try_normalize() {
-            let inverse = parent.as_daffine3().inverse().as_affine3a();
-            let anchor = link.local.translation;
+            let inverse = parent.as_daffine3().matrix3.inverse();
+            let anchor = parent.transform_point3(link.local.translation);
             let candidate = if self.dt > 0.0 {
                 particle.current
                     + (particle.current - particle.previous) * self.inertia
@@ -502,23 +667,18 @@ impl Integrator {
             } else {
                 particle.current
             };
-            let direction = (inverse.transform_point3(candidate) - anchor).normalize_or(rest);
-            let mut direction = cone_direction(rest, direction, self.limit);
-            if !colliders.is_empty() {
-                let stretch = maximum_stretch(inverse);
-                for _ in 0..6 {
-                    let previous = direction;
-                    for &collider in colliders {
-                        direction = collider
-                            .transformed(inverse, stretch, self.collider_radius)
-                            .project(direction, anchor, length);
-                        direction = cone_direction(rest, direction, self.limit);
-                    }
-                    if direction.abs_diff_eq(previous, 1e-7) {
-                        break;
-                    }
-                }
-            }
+            let direction = (inverse * (candidate - anchor).as_dvec3())
+                .as_vec3()
+                .normalize_or(rest);
+            let direction = cone_direction(rest, direction, self.limit);
+            let reach = ContactReach {
+                anchor,
+                axes: Mat3::from(parent.matrix3) * length,
+                rest,
+                limit: self.limit,
+                radius: self.collider_radius,
+            };
+            let direction = reach.resolve(direction, colliders);
             rotation = link.aim(direction, self.limit);
         }
         let (next, tip) = link.advance(parent, rotation);

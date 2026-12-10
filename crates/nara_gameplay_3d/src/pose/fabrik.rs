@@ -3,13 +3,17 @@ use std::f32::consts::PI;
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{Component, Entity, World, bevy_ecs::error::BevyError};
 use nara_reflect::Schema;
+use nara_render_data::PoseEntity3d;
+use nara_scene::spatial::{ChildOf, GlobalTransform3d};
 
 use super::{
     IkPole3d, PoseState,
     chain::{BoneLink, perpendicular},
-    hierarchy_path, math, parent_affine, propagate_pose, set_rotation, target_position,
+    hierarchy_path, math, propagate_pose, reach, set_rotation,
+    socket::SocketPoses,
 };
-use nara_render_data::PoseEntity3d;
+
+const MAX_ITERATIONS: u32 = 128;
 
 /// Rotates a chain of joints toward a target using FABRIK. The final joint is the endpoint.
 /// Fixed hierarchy relays and authored translations and scales are preserved.
@@ -34,6 +38,7 @@ pub struct FabrikIk3d {
     /// Missing entries and `None` leave swing unrestricted.
     pub swing_limits: Vec<Option<f32>>,
     pub weight: f32,
+    /// Iteration budget, capped at 128 per solve.
     pub max_iterations: u32,
     /// Reach tolerance in the root joint's parent coordinates.
     pub epsilon: f32,
@@ -138,7 +143,7 @@ pub(super) fn solve(
     owner: Entity,
     resolved: &ResolvedFabrik,
 ) -> Result<(), BevyError> {
-    let Some(rotations) = solution(world, owner, resolved) else {
+    let Some(rotations) = solution(world, owner, resolved, &state.socket_poses) else {
         return Ok(());
     };
     if rotations.is_empty() {
@@ -155,46 +160,64 @@ fn solution(
     world: &World,
     owner: Entity,
     resolved: &ResolvedFabrik,
+    sockets: &SocketPoses,
 ) -> Option<Vec<(Entity, Quat, Quat)>> {
     let settings = world.get::<FabrikIk3d>(owner)?;
     if !settings.epsilon.is_finite() {
         return None;
     }
-    let links = resolved
+    let mut links = resolved
         .joints
         .windows(2)
         .map(|pair| BoneLink::between(world, pair[0], pair[1]))
         .collect::<Option<Vec<_>>>()?;
-    let root = links[0];
-    let parent = parent_affine(world, root.entity)?;
-    if !math::invertible(parent) {
+    let mut root = links[0];
+    let world_affine = |entity| {
+        let affine = sockets
+            .world_path(world, entity)?
+            .into_iter()
+            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
+                parent * local.affine().as_daffine3()
+            });
+        Some(affine)
+    };
+    let parent = match world.get::<ChildOf>(root.entity) {
+        Some(parent) => world_affine(parent.parent())?,
+        None => Affine3A::IDENTITY.as_daffine3(),
+    };
+    if !parent.is_finite() || parent.matrix3.determinant() == 0.0 {
         return None;
     }
-    let to_parent = parent.as_daffine3().inverse();
-    let to_solve = |point: Vec3| {
-        (to_parent.transform_point3(point.as_dvec3()) - root.local.translation.as_dvec3()).as_vec3()
+    let origin = parent.transform_point3(root.local.translation.as_dvec3());
+    let inverse = parent.matrix3.inverse();
+    let entity_point = |entity, offset: Vec3| {
+        world.get::<GlobalTransform3d>(entity)?;
+        Some(world_affine(entity)?.transform_point3(offset.as_dvec3()))
     };
-    let target = to_solve(target_position(
-        world,
-        settings.target,
-        resolved.target_entity,
-        settings.target_offset,
-    )?);
+    let target = match resolved.target_entity {
+        Some(entity) => entity_point(entity, settings.target_offset)?,
+        None => settings.target.as_dvec3(),
+    };
+    let target = (inverse * (target - origin)).as_vec3();
     if !target.is_finite() {
         return None;
     }
     let pole = match settings.pole {
-        Some(IkPole3d::WorldPosition(point)) => Some(to_solve(point)),
+        Some(IkPole3d::WorldPosition(point)) => {
+            Some((inverse * (point.as_dvec3() - origin)).as_vec3())
+        }
         Some(IkPole3d::Entity(_)) => resolved
             .pole_entity
-            .and_then(|entity| target_position(world, Vec3::ZERO, Some(entity), Vec3::ZERO))
-            .map(to_solve),
+            .and_then(|entity| entity_point(entity, Vec3::ZERO))
+            .map(|point| (inverse * (point - origin)).as_vec3()),
         Some(IkPole3d::LocalHint(hint)) => Some(root.local.affine().transform_vector3(hint)),
         None => None,
     }
     .filter(|pole| pole.is_finite());
 
-    let solve_parent = Affine3A::from_translation(-root.local.translation);
+    root.local.translation = Vec3::ZERO;
+    links[0] = root;
+    let solve_parent = Affine3A::IDENTITY;
     let mut parent = solve_parent;
     let mut points = Vec::with_capacity(links.len() + 1);
     points.push(Vec3::ZERO);
@@ -229,13 +252,27 @@ fn solution(
     if best_error <= epsilon && pole_influence == 0.0 {
         return None;
     }
-    let far = target.length() >= reach;
+    // Earlier non-uniform scales can stretch later links as the joints bend. Multiply the
+    // maximum parent stretch along the chain to bound reach over all joint orientations.
+    let reach_bound = links
+        .iter()
+        .scan(1.0, |stretch, link| {
+            let bound = *stretch * link.base_vector().as_dvec3().length();
+            *stretch *= link.maximum_stretch();
+            Some(bound)
+        })
+        .sum::<f64>();
+    let distance = target.length();
+    let scaled_reach = reach_bound > f64::from(reach) * (1.0 + 1e-6);
+    let far = distance >= reach && (!scaled_reach || f64::from(distance) >= reach_bound);
     if !far && best_error > epsilon {
         let fallback = root.local.orientation() * Vec3::Y;
-        seed_bend(&mut points, line, fallback, pole, reach, target.length());
+        seed_bend(&mut points, line, fallback, pole, reach, distance);
     }
     let mut rotations = best.clone();
-    for _ in 0..settings.max_iterations {
+    let mut previous = rotations.clone();
+    for _ in 0..settings.max_iterations.min(MAX_ITERATIONS) {
+        let previous_tip = *points.last()?;
         if !far {
             let tip = points.len() - 1;
             points[tip] = target;
@@ -270,13 +307,26 @@ fn solution(
             best_error = error;
             best.copy_from_slice(&rotations);
         }
-        if far || best_error <= epsilon {
+        if far
+            || best_error <= epsilon
+            || (points.last()?.abs_diff_eq(previous_tip, epsilon * 0.01)
+                && rotations
+                    .iter()
+                    .zip(&previous)
+                    .all(|(rotation, &previous)| rotation.abs_diff_eq(previous, 1e-7)))
+        {
             break;
         }
+        previous.copy_from_slice(&rotations);
         // With scaled joint hierarchies the current affine changes the effective link lengths.
         for (length, pair) in lengths.iter_mut().zip(points.windows(2)) {
             *length = pair[0].distance(pair[1]);
         }
+    }
+    if scaled_reach && !far && distance >= reach && best_error > epsilon {
+        // The usual backward pass can keep a straight chain at its incoming length. Find a
+        // bend that uses the actual scaled reach of the downstream chain before giving up.
+        extend_scaled_chain(&links, settings, solve_parent, target, pole, &mut best);
     }
 
     let weight = settings.weight.clamp(0.0, 1.0);
@@ -298,6 +348,135 @@ fn solution(
     )
 }
 
+fn extend_scaled_chain(
+    links: &[BoneLink],
+    settings: &FabrikIk3d,
+    mut parent: Affine3A,
+    target: Vec3,
+    pole: Option<Vec3>,
+    rotations: &mut [Quat],
+) {
+    let root = links[0];
+    let root_limit = swing_limit(settings, 0);
+    if root_limit == 0.0 {
+        return;
+    }
+    let frames: Vec<_> = links
+        .iter()
+        .zip(rotations.iter())
+        .map(|(link, &rotation)| {
+            let (next, tip) = link.advance(parent, rotation);
+            parent = next;
+            // The frame maps an aggregate lower link from this joint's parent coordinates.
+            (next, tip)
+        })
+        .collect();
+    let Some(&(_, tip)) = frames.last() else {
+        return;
+    };
+    let mut best_error = tip.distance(target);
+    let mut best = None;
+    let line = target.normalize();
+    let root_orientation = rotations[0].normalize();
+
+    // Hold the intermediate and downstream joints fixed. Bending one joint sweeps the tip
+    // along an ellipsoid, while rotating the root aims the resulting vector at the target.
+    'joints: for (index, link) in links.iter().enumerate().skip(1) {
+        let limit = swing_limit(settings, index);
+        if limit == 0.0 {
+            continue;
+        }
+        let (frame, origin) = frames[index - 1];
+        if !math::invertible(frame) {
+            continue;
+        }
+        let frame = frame.as_daffine3().matrix3;
+        let inverse = frame.inverse();
+        let lower = inverse * (tip - origin).as_dvec3();
+        let lower_length = lower.length();
+        let Some(x) = origin.as_dvec3().try_normalize() else {
+            continue;
+        };
+        let ix = inverse * x;
+        let metric = ix.length_squared();
+        let along = lower_length / metric.sqrt();
+        for hint in [frame.y_axis, frame.z_axis, frame.x_axis] {
+            let Some(y) = (hint - x * x.dot(hint)).try_normalize() else {
+                continue;
+            };
+            let iy = inverse * y;
+            let shear = ix.dot(iy) / metric;
+            let across = lower_length / (iy - ix * shear).length();
+            let Some((distance, angle)) = reach::anisotropic(
+                origin.as_dvec3().length(),
+                along,
+                across,
+                -shear * across,
+                target.as_dvec3().length(),
+                0.0,
+                1.0,
+            ) else {
+                continue;
+            };
+            let y = y.as_vec3();
+            let bend = pole
+                .and_then(|pole| perpendicular(line, pole).try_normalize())
+                .or_else(|| perpendicular(line, -y).try_normalize())
+                .unwrap_or_else(|| line.any_orthonormal_vector());
+            let (sine, cosine) = angle.sin_cos();
+            let desired_x = line * cosine as f32 + bend * sine as f32;
+            let desired_y = line * sine as f32 - bend * cosine as f32;
+            let Some(swing) = math::swing_twist(x.as_vec3(), desired_x, y, Some((y, desired_y)))
+            else {
+                continue;
+            };
+            let root_rotation = (swing * root_orientation).normalize();
+            let desired =
+                inverse * ((swing.inverse() * line * distance as f32 - origin).as_dvec3());
+            let Some(lower_swing) =
+                math::swing_twist(lower.as_vec3(), desired.as_vec3(), Vec3::Y, None)
+            else {
+                continue;
+            };
+            let rotation = (lower_swing * rotations[index].normalize()).normalize();
+            if !within_limit(root, root_rotation, root_limit)
+                || !within_limit(*link, rotation, limit)
+            {
+                continue;
+            }
+            let end = swing * (origin + (frame * (lower_swing.as_dquat() * lower)).as_vec3());
+            let error = end.distance(target);
+            if error < best_error {
+                best_error = error;
+                best = Some((index, root_rotation, rotation));
+                if error <= settings.epsilon.max(1e-6) {
+                    break 'joints;
+                }
+            }
+        }
+    }
+    if let Some((index, root_rotation, rotation)) = best {
+        rotations[0] = root_rotation;
+        rotations[index] = rotation;
+    }
+}
+
+fn within_limit(link: BoneLink, rotation: Quat, limit: f32) -> bool {
+    let base = link.base_vector().normalize_or_zero();
+    let direction = (rotation * link.local.orientation().inverse()) * base;
+    base.dot(direction) >= limit.cos() - 1e-7
+}
+
+fn swing_limit(settings: &FabrikIk3d, index: usize) -> f32 {
+    settings
+        .swing_limits
+        .get(index)
+        .copied()
+        .flatten()
+        .filter(|angle| angle.is_finite())
+        .map_or(PI, |angle| angle.clamp(0.0, PI))
+}
+
 fn fit(
     links: &[BoneLink],
     settings: &FabrikIk3d,
@@ -317,14 +496,7 @@ fn fit(
             .inverse()
             .transform_vector3(direction.as_dvec3())
             .as_vec3();
-        let limit = settings
-            .swing_limits
-            .get(index)
-            .copied()
-            .flatten()
-            .filter(|angle| angle.is_finite())
-            .map_or(PI, |angle| angle.clamp(0.0, PI));
-        *rotation = link.aim(direction, limit);
+        *rotation = link.aim(direction, swing_limit(settings, index));
         let (next, tip) = link.advance(parent, *rotation);
         if !tip.is_finite() {
             return None;

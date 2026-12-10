@@ -4,8 +4,9 @@ use nara_asset::source::content_digest;
 use nara_core::{EntityUuid, Quat, Vec3};
 use nara_input::replay::CanonicalDigest;
 use nara_physics3d::{
-    Collider3d, ExternalForce3d, MassProperties3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d,
-    Sensor3d, StepForce3d, Velocity3d, builtin_physics3d_schemas,
+    Collider3d, ExternalForce3d, MassProperties3d, Physics3dPlugin, PhysicsQueryFilter3d,
+    PhysicsWorld3d, RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Velocity3d,
+    builtin_physics3d_schemas,
     vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d},
 };
 use nara_reflect::{ComponentRegistryPlugin, Schema, component_registry};
@@ -134,6 +135,33 @@ fn suspension_supports_the_chassis_at_its_spring_equilibrium() {
 }
 
 #[test]
+fn default_suspension_arrests_a_light_chassis_drop_without_launching_it() {
+    let (mut app, car, _) = setup(0.0);
+    let wheel = VehicleWheel3d::default();
+    let rest_height = wheel.rest_length + wheel.radius;
+    // The chassis cuboid has a volume of 2.16 m³ and uses unit density.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(car.chassis)
+        .remove::<MassProperties3d>()
+        .insert((
+            Transform3d::from_xyz(0.0, rest_height, 0.0),
+            Velocity3d {
+                linear: Vec3::Y * -0.1,
+                ..Default::default()
+            },
+        ));
+
+    for _ in 0..120 {
+        tick(&mut app, 1);
+        let velocity = car.velocity(&app);
+        assert!(velocity.linear.y.abs() < 0.2, "{velocity:?}");
+        assert!(car.transform(&app).translation.y > rest_height - 0.01);
+    }
+    assert!(car.velocity(&app).linear.y.abs() < 0.01);
+}
+
+#[test]
 fn wheel_rays_see_same_tick_geometry_edits_and_ignore_chassis_and_sensors() {
     let (mut app, car, floor) = setup(0.0);
     app.world_mut()
@@ -153,6 +181,52 @@ fn wheel_rays_see_same_tick_geometry_edits_and_ignore_chassis_and_sensors() {
         assert_eq!(state.normal_load, 0.0);
         assert_eq!(state.suspension_length, wheel.rest_length + wheel.max_droop);
     }
+}
+
+#[test]
+fn wheel_rays_find_support_below_steep_and_interior_hits() {
+    let (mut app, car, floor) = setup(0.0);
+    let world = app.world_mut().unwrap();
+    let steep = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(0.2, 0.004, 0.1),
+            },
+            Transform3d::from_xyz(-0.75, 0.48, -1.25).with_rotation(Quat::from_rotation_z(1.47)),
+        ))
+        .id();
+    let interior = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.01),
+            },
+            Transform3d::from_xyz(0.75, 0.9, -1.25),
+        ))
+        .id();
+    tick(&mut app, 1);
+
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    for (x, obstruction) in [(-0.75, steep), (0.75, interior)] {
+        let hit = physics
+            .cast_ray(
+                Vec3::new(x, 0.9, -1.25),
+                Vec3::NEG_Y,
+                0.94,
+                PhysicsQueryFilter3d {
+                    exclude: Some(car.chassis),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.entity, obstruction);
+        assert!(hit.normal.y < 0.2, "{hit:?}");
+    }
+    assert!(
+        car.wheel_states(&app)
+            .iter()
+            .all(|state| { state.contact.is_some_and(|hit| hit.entity == floor) })
+    );
 }
 
 #[test]
@@ -225,6 +299,55 @@ fn brakes_keep_a_stationary_chassis_from_creeping_as_it_pitches() {
         let velocity = car.velocity(&app);
         assert!(velocity.linear.z.abs() < 1e-5, "{velocity:?}");
     }
+}
+
+#[test]
+fn small_brake_input_preserves_throttle_at_launch() {
+    let (mut app, car, _) = setup(0.0);
+    tick(&mut app, 100);
+    car.set_input(
+        &mut app,
+        VehicleInput3d {
+            throttle: 1.0,
+            brake: 0.001,
+            ..Default::default()
+        },
+    );
+    tick(&mut app, 12);
+    assert!(
+        car.velocity(&app).linear.z < -0.3,
+        "{:?}",
+        car.velocity(&app)
+    );
+}
+
+#[test]
+fn brakes_damp_longitudinal_slip_from_pure_yaw() {
+    let (mut app, car, _) = setup(0.0);
+    let world = app.world_mut().unwrap();
+    for wheel in &car.wheels[..2] {
+        let mut wheel = world.get_mut::<VehicleWheel3d>(*wheel).unwrap();
+        wheel.mount.z = 0.0;
+        wheel.lateral_grip = 0.0;
+    }
+    for wheel in &car.wheels[2..] {
+        world.despawn(*wheel);
+    }
+    tick(&mut app, 100);
+    app.world_mut().unwrap().entity_mut(car.chassis).insert((
+        Velocity3d {
+            linear: Vec3::ZERO,
+            angular: Vec3::Y * 0.7,
+        },
+        VehicleInput3d {
+            brake: 1.0,
+            ..Default::default()
+        },
+    ));
+    tick(&mut app, 1);
+    let velocity = car.velocity(&app);
+    assert!(velocity.angular.y < 0.69, "{velocity:?}");
+    assert!(velocity.linear.z.abs() < 1e-5, "{velocity:?}");
 }
 
 #[test]
@@ -309,6 +432,121 @@ fn ackermann_steering_turns_the_chassis_and_spins_and_moves_wheel_visuals() {
                 .abs_diff_eq(car.transform(&app).transform_point(center), 1e-5)
         );
     }
+}
+
+#[test]
+fn rear_steering_turns_left_for_positive_input() {
+    let (mut app, car, _) = setup(9_000.0);
+    let world = app.world_mut().unwrap();
+    for (index, entity) in car.wheels.into_iter().enumerate() {
+        world.get_mut::<VehicleWheel3d>(entity).unwrap().steerable = index >= 2;
+    }
+    tick(&mut app, 100);
+    app.world_mut().unwrap().entity_mut(car.chassis).insert((
+        Velocity3d {
+            linear: Vec3::NEG_Z * 7.0,
+            ..Default::default()
+        },
+        VehicleInput3d {
+            steering: 0.55,
+            ..Default::default()
+        },
+    ));
+    tick(&mut app, 30);
+    let [front_left, front_right, rear_left, rear_right] = car.wheel_states(&app);
+    assert_eq!(
+        [front_left.steering_angle, front_right.steering_angle],
+        [0.0; 2]
+    );
+    assert!(
+        rear_left.steering_angle < rear_right.steering_angle && rear_right.steering_angle < 0.0
+    );
+    let forward = car.transform(&app).rotation * Vec3::NEG_Z;
+    assert!(forward.x < -0.15, "{forward:?}");
+}
+
+#[test]
+fn scaled_chassis_preserves_the_world_wheel_center_and_axle() {
+    let (mut app, car, _) = setup(0.0);
+    let world = app.world_mut().unwrap();
+    let mut chassis = world.get_mut::<Transform3d>(car.chassis).unwrap();
+    chassis.scale = Vec3::new(1.9, 0.7, 0.45);
+    chassis.rotation = Quat::from_rotation_y(0.4);
+    car.set_input(
+        &mut app,
+        VehicleInput3d {
+            throttle: 0.5,
+            steering: 0.55,
+            ..Default::default()
+        },
+    );
+    tick(&mut app, 30);
+
+    let chassis = car.transform(&app);
+    let entity = car.wheels[0];
+    let world = app.world();
+    let settings = world.get::<VehicleWheel3d>(entity).unwrap();
+    let state = world.get::<VehicleWheelState3d>(entity).unwrap();
+    let wheel = world.get::<GlobalTransform3d>(entity).unwrap();
+    let center = chassis.translation
+        + chassis.rotation * (settings.mount - Vec3::Y * state.suspension_length);
+    assert!(wheel.translation().abs_diff_eq(center, 1e-5));
+
+    let rotation = chassis.rotation
+        * Quat::from_rotation_y(state.steering_angle)
+        * Quat::from_rotation_x(state.spin_angle);
+    let axle = rotation * Vec3::X;
+    let visual_axle = (wheel.transform_point(Vec3::X) - wheel.translation()).normalize();
+    let spoke = wheel.transform_point(Vec3::Y) - wheel.translation();
+    let visual_spoke = (spoke - axle * spoke.dot(axle)).normalize();
+    assert!(
+        visual_axle.abs_diff_eq(axle, 1e-5),
+        "{visual_axle:?} vs {axle:?}"
+    );
+    assert!(visual_spoke.abs_diff_eq(rotation * Vec3::Y, 1e-5));
+    assert_eq!(
+        world.get::<Transform3d>(entity).unwrap().scale,
+        Vec3::splat(1.1)
+    );
+}
+
+#[test]
+fn parked_chassis_sleeps_and_wakes_for_controls_or_lost_support() {
+    let (mut app, car, floor) = setup(0.0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(car.chassis)
+        .insert(Sleeping3d::default());
+    let sleeping = |app: &App| app.world().get::<Sleeping3d>(car.chassis).unwrap().sleeping;
+    tick(&mut app, 240);
+    assert!(sleeping(&app));
+    tick(&mut app, 20);
+    assert!(sleeping(&app));
+
+    car.set_input(
+        &mut app,
+        VehicleInput3d {
+            throttle: 1.0,
+            ..Default::default()
+        },
+    );
+    tick(&mut app, 1);
+    assert!(!sleeping(&app));
+    assert!(car.velocity(&app).linear.z < -0.02);
+    car.set_input(
+        &mut app,
+        VehicleInput3d {
+            brake: 1.0,
+            ..Default::default()
+        },
+    );
+    tick(&mut app, 300);
+    assert!(sleeping(&app));
+
+    app.world_mut().unwrap().despawn(floor);
+    tick(&mut app, 1);
+    assert!(!sleeping(&app));
+    assert!(car.velocity(&app).linear.y < -0.1);
 }
 
 #[test]
@@ -422,6 +660,35 @@ fn invalid_and_detached_wheels_clear_readback_and_can_rejoin() {
     world.entity_mut(detached).insert(ChildOf(car.chassis));
     tick(&mut app, 1);
     assert!(car.wheel_states(&app).iter().all(|state| state.active));
+}
+
+#[test]
+fn removing_and_readding_a_wheel_clears_readback_and_spin_history() {
+    let (mut app, car, floor) = setup(0.0);
+    tick(&mut app, 100);
+    car.set_input(
+        &mut app,
+        VehicleInput3d {
+            throttle: 1.0,
+            ..Default::default()
+        },
+    );
+    tick(&mut app, 20);
+    assert!(car.wheel_states(&app)[0].angular_speed.abs() > 0.1);
+    let wheel = car.wheels[0];
+    let world = app.world_mut().unwrap();
+    let settings = *world.get::<VehicleWheel3d>(wheel).unwrap();
+    world.entity_mut(wheel).remove::<VehicleWheel3d>();
+    assert_eq!(
+        *world.get::<VehicleWheelState3d>(wheel).unwrap(),
+        VehicleWheelState3d::default()
+    );
+    world.entity_mut(wheel).insert(settings);
+    world.get_mut::<Transform3d>(floor).unwrap().translation.y = -9.0;
+    tick(&mut app, 1);
+    let state = car.wheel_states(&app)[0];
+    assert!(state.active && state.contact.is_none());
+    assert_eq!([state.angular_speed, state.spin_angle], [0.0; 2]);
 }
 
 #[test]

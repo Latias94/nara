@@ -4,6 +4,7 @@ use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{
     PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose, reach, set_rotation,
+    socket,
 };
 
 pub use nara_render_data::{IkPole3d, TwoBoneIk3d};
@@ -46,7 +47,12 @@ pub(super) fn validate_chain(
     let mut path = hierarchy_path(world, tip)?;
     let mid_index = path.iter().position(|&entity| entity == mid)?;
     let root_index = path.iter().position(|&entity| entity == root)?;
-    if mid_index == 0 || root_index <= mid_index {
+    if mid_index == 0
+        || root_index <= mid_index
+        || path[..=root_index]
+            .iter()
+            .any(|&entity| socket::owns_pose(world, entity))
+    {
         return None;
     }
     joint(world, root)?;

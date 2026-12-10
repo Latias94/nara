@@ -170,16 +170,24 @@ impl PoseState {
 
 fn begin_pose_frame(world: &mut World) {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        state.restore_rotations(world);
+        restore_base_pose(world, &mut state);
         look_at::capture_references(world, &mut state);
     });
+}
+
+fn restore_base_pose(world: &mut World, state: &mut PoseState) -> bool {
+    // Undo the outer procedural layer first so ragdoll restoration sees its own saved output.
+    let changed = state.restore_rotations(world);
+    #[cfg(feature = "physics")]
+    let changed = changed | crate::ragdoll::restore_base_pose(world);
+    changed
 }
 
 fn prepare(world: &mut World) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         // Direct PostUpdate schedules also restore the base pose. Invalidate last frame's
         // socket overrides so a removed or unresolved binding falls back to the ECS hierarchy.
-        let mut changed = state.restore_rotations(world) | state.socket_poses.reset(world);
+        let mut changed = restore_base_pose(world, &mut state) | state.socket_poses.reset(world);
         let mut hidden = std::mem::take(&mut state.hidden_sockets);
         hidden.retain(|&entity, _| world.get_entity(entity).is_ok());
         let removed: Vec<_> = hidden
@@ -224,12 +232,18 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         let operations = std::mem::take(&mut state.operations);
         let mut early_sockets = BTreeSet::new();
+        if operations
+            .iter()
+            .any(|prepared| matches!(prepared.operation, Operation::Socket(_)))
+        {
+            spring::collect_socket_dependencies(world, &mut early_sockets);
+        }
         for prepared in operations
             .iter()
             .rev()
             .filter(|operation| !operation.cyclic)
         {
-            // Only sockets feeding an IK operation need to publish ahead of SyncSockets.
+            // Publish the transitive socket producers needed by IK and secondary motion.
             if !matches!(prepared.operation, Operation::Socket(_))
                 || early_sockets.contains(&prepared.entity)
             {
