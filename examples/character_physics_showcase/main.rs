@@ -157,7 +157,9 @@ fn main() -> DemoResult {
             Some("--verify") => verify = true,
             Some("--output-dir") if output.is_none() => {
                 output = Some(PathBuf::from(
-                    args.next().ok_or("--output-dir requires a path")?,
+                    args.next()
+                        .filter(|path| !path.as_encoded_bytes().starts_with(b"--"))
+                        .ok_or("--output-dir requires a path")?,
                 ));
             }
             Some("--help" | "-h") => {
