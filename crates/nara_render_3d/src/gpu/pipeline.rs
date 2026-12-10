@@ -38,6 +38,22 @@ use super::{
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub(super) const OUTLINE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
+pub(super) use nara_render_core::gpu::RasterPipeline;
+
+pub(super) fn depth_state(
+    format: wgpu::TextureFormat,
+    write: bool,
+    compare: wgpu::CompareFunction,
+) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
     pub(super) topology: wgpu::PrimitiveTopology,
@@ -865,21 +881,14 @@ impl PipelineCompiler {
             bind_group_layouts: &bind_groups[..group_count],
             immediate_size: 0,
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nara_3d_pbr"),
+        RasterPipeline {
+            label: "nara_3d_pbr",
+            vertex: (shader, vertex),
+            fragment: fragment.map(|entry| (shader, entry)),
             layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some(vertex),
-                compilation_options: Default::default(),
-                buffers: &mesh_buffers[..vertex_count],
-            },
+            buffers: &mesh_buffers[..vertex_count],
             primitive,
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(write),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
+            depth: Some(wgpu::DepthStencilState {
                 bias: match kind {
                     PassPipeline::Shadow(key)
                         if key.topology == wgpu::PrimitiveTopology::TriangleList =>
@@ -904,24 +913,17 @@ impl PipelineCompiler {
                     }
                     _ => Default::default(),
                 },
+                ..depth_state(DEPTH_FORMAT, write, compare)
             }),
-            multisample: wgpu::MultisampleState {
-                count: samples.count(),
-                ..Default::default()
+            samples: samples.count(),
+            colors: if has_color {
+                &targets[..target_count]
+            } else {
+                &[]
             },
-            fragment: fragment.map(|entry_point| wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(entry_point),
-                compilation_options: Default::default(),
-                targets: if has_color {
-                    &targets[..target_count]
-                } else {
-                    &[]
-                },
-            }),
-            multiview_mask: None,
             cache: self.pipeline_cache.as_ref(),
-        })
+        }
+        .create(device)
     }
 }
 

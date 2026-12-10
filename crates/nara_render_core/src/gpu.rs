@@ -7,6 +7,7 @@ mod canvas;
 mod compute;
 #[cfg(feature = "debug-draw")]
 mod debug;
+mod descriptor;
 #[cfg(all(
     feature = "winit",
     any(
@@ -61,6 +62,10 @@ pub use compute::{
 };
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
+pub use descriptor::{
+    RasterPipeline, begin_raster_pass, bind_group, binding, buffer_binding, color_attachment,
+    depth_attachment, sampler_binding, texture_binding,
+};
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
     validate_custom_pipeline,

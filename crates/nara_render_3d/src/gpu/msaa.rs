@@ -3,7 +3,8 @@ use nara_render_core::{
     Extent2d, ViewportRect,
     gpu::{
         PooledTextureDescriptor, RenderPassContext, RenderPipelineCache, RenderTargetView,
-        WgpuRenderError, begin_color_pass, premultiplied_clear_color,
+        WgpuRenderError, begin_color_pass, bind_group, binding, premultiplied_clear_color,
+        texture_binding,
     },
     shader::builtin::MSAA_DEPTH,
 };
@@ -11,7 +12,7 @@ use nara_render_core::{
 use crate::MsaaSamples;
 
 use super::{
-    pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
+    pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT, RasterPipeline, depth_state},
     set_viewport,
 };
 
@@ -63,12 +64,13 @@ impl MsaaPipelines {
             self.clear_color
                 .get_or_try_create((format, samples, with_depth), frame, |device| {
                     Ok((
-                        create_color_clear_pipeline(
+                        create_pipeline(
                             device,
                             &self.shader,
-                            format,
+                            ("nara_3d_viewport_clear_color", "fs_clear_color"),
+                            Some(format),
                             samples,
-                            with_depth,
+                            with_depth.then_some(false),
                         ),
                         (),
                     ))
@@ -85,17 +87,13 @@ impl MsaaPipelines {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rgba),
         )?;
-        let binding = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_viewport_clear_color"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.as_entire_binding(),
-                }],
-            });
-        Ok((pipeline, binding))
+        let group = bind_group(
+            context.device,
+            "nara_3d_viewport_clear_color",
+            &pipeline.get_bind_group_layout(0),
+            &[binding(2, uniform.as_entire_binding())],
+        );
+        Ok((pipeline, group))
     }
 
     pub(super) fn clear_viewport_color(
@@ -146,33 +144,26 @@ impl MsaaPipelines {
                         create_pipeline(
                             device,
                             &self.shader,
-                            "fs_color",
+                            ("nara_3d_msaa", "fs_color"),
                             Some(color.format),
                             samples,
+                            None,
                         ),
                         (),
                     ))
                 })?;
         let binding = source_binding(context.device, &pipeline, 0, source.view);
-        let mut pass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if samples == MsaaSamples::X4 {
-                    "nara_3d_msaa_seed"
-                } else {
-                    "nara_3d_scene_color_copy"
-                }),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+        let label = if samples == MsaaSamples::X4 {
+            "nara_3d_msaa_seed"
+        } else {
+            "nara_3d_scene_color_copy"
+        };
+        let mut pass = begin_color_pass(
+            context.encoder,
+            color.view,
+            label,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.draw(0..3, 0..1);
@@ -193,30 +184,24 @@ impl MsaaPipelines {
             create_pipeline(
                 context.device,
                 &self.shader,
-                "fs_depth",
+                ("nara_3d_msaa", "fs_depth"),
                 None,
                 MsaaSamples::Off,
+                Some(true),
             )
         });
         let binding = source_binding(context.device, pipeline, 1, depth.view);
-        let mut pass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nara_3d_msaa_resolve_depth"),
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: target.view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: if preserve {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(0.0)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+        let load = if preserve {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(0.0)
+        };
+        let mut pass = super::begin_depth_pass_with_load(
+            context.encoder,
+            "nara_3d_msaa_resolve_depth",
+            target.view,
+            load,
+        );
         if let Some(viewport) = viewport {
             set_viewport(&mut pass, viewport);
         }
@@ -232,9 +217,10 @@ impl MsaaPipelines {
             create_pipeline(
                 device,
                 &self.shader,
-                "fs_clear_depth",
+                ("nara_3d_msaa", "fs_clear_depth"),
                 None,
                 MsaaSamples::Off,
+                Some(true),
             )
         })
     }
@@ -250,9 +236,10 @@ impl MsaaPipelines {
             create_pipeline(
                 context.device,
                 &self.shader,
-                "fs_clear_outline",
+                ("nara_3d_msaa", "fs_clear_outline"),
                 Some(OUTLINE_FORMAT),
                 MsaaSamples::Off,
+                None,
             )
         });
         let mut pass = begin_color_pass(
@@ -275,102 +262,28 @@ fn source_binding(
     binding: u32,
     view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("nara_3d_msaa_source"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        }],
-    })
+    bind_group(
+        device,
+        "nara_3d_msaa_source",
+        &pipeline.get_bind_group_layout(0),
+        &[texture_binding(binding, view)],
+    )
 }
 
 fn create_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
-    fragment: &'static str,
+    (label, fragment): (&str, &str),
     color: Option<wgpu::TextureFormat>,
     samples: MsaaSamples,
+    depth_write: Option<bool>,
 ) -> wgpu::RenderPipeline {
-    let targets = color.map(|format| {
-        Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nara_3d_msaa"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_fullscreen"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: targets.as_slice(),
-        }),
-        primitive: Default::default(),
-        depth_stencil: color.is_none().then_some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples.count(),
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-fn create_color_clear_pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-    samples: MsaaSamples,
-    with_depth: bool,
-) -> wgpu::RenderPipeline {
-    let target = Some(wgpu::ColorTargetState {
-        format,
-        blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nara_3d_viewport_clear_color"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_fullscreen"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_clear_color"),
-            compilation_options: Default::default(),
-            targets: &[target],
-        }),
-        primitive: Default::default(),
-        depth_stencil: with_depth.then_some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples.count(),
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache: None,
-    })
+    let targets = color.map(|format| Some(format.into()));
+    RasterPipeline {
+        depth: depth_write
+            .map(|write| depth_state(DEPTH_FORMAT, write, wgpu::CompareFunction::Always)),
+        samples: samples.count(),
+        ..RasterPipeline::fullscreen(label, shader, fragment, targets.as_slice())
+    }
+    .create(device)
 }

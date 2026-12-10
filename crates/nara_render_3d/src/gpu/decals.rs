@@ -10,7 +10,11 @@ use nara_core::{BoundingSphere, Mat3, Mat4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     ExtractedView,
-    gpu::{RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError},
+    gpu::{
+        RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError,
+        begin_raster_pass, bind_group, buffer_binding, color_attachment, sampler_binding,
+        texture_binding,
+    },
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
@@ -21,7 +25,7 @@ use super::{
     CachedQuery,
     clusters::{ClusterGrid, ClusterLists, ClusterView},
     fog::{FogCamera, ViewFog},
-    pipeline::DEPTH_FORMAT,
+    pipeline::{DEPTH_FORMAT, RasterPipeline},
     scene::Camera,
     set_viewport, validate_viewport,
 };
@@ -270,24 +274,20 @@ impl GpuDecals {
                 Some(image) => context.sampled_image(image)?,
                 None => context.white_image()?,
             };
-            let group = context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(LABEL),
-                    layout: &bind_group_layout,
-                    entries: &[
-                        buffer_entry(0, &buffer, &layout.view),
-                        texture_entry(1, depth.view),
-                        buffer_entry(2, &buffer, &layout.decals),
-                        buffer_entry(3, &buffer, &run.clusters),
-                        texture_entry(4, excluded_depth),
-                        texture_entry(5, &image),
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
-                });
+            let group = bind_group(
+                context.device,
+                LABEL,
+                &bind_group_layout,
+                &[
+                    buffer_entry(0, &buffer, &layout.view),
+                    texture_binding(1, depth.view),
+                    buffer_entry(2, &buffer, &layout.decals),
+                    buffer_entry(3, &buffer, &run.clusters),
+                    texture_binding(4, excluded_depth),
+                    texture_binding(5, &image),
+                    sampler_binding(6, &sampler),
+                ],
+            );
             groups.push(group);
         }
         {
@@ -447,21 +447,12 @@ fn buffer_entry<'a>(
     buffer: &'a wgpu::Buffer,
     range: &Range<usize>,
 ) -> wgpu::BindGroupEntry<'a> {
-    wgpu::BindGroupEntry {
+    buffer_binding(
         binding,
-        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer,
-            offset: range.start as u64,
-            size: wgpu::BufferSize::new(range.len() as u64),
-        }),
-    }
-}
-
-fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
+        buffer,
+        range.start as u64,
+        wgpu::BufferSize::new(range.len() as u64),
+    )
 }
 
 fn validate_targets(
@@ -503,23 +494,21 @@ fn begin_pass<'a>(
     resolve: Option<RenderTargetView<'_>>,
     preserve_color: bool,
 ) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(LABEL),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: color.view,
-            depth_slice: None,
-            resolve_target: resolve.map(|resolve| resolve.view),
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
-                store: if resolve.is_some() && !preserve_color {
-                    wgpu::StoreOp::Discard
-                } else {
-                    wgpu::StoreOp::Store
-                },
-            },
-        })],
-        ..Default::default()
-    })
+    let store = if preserve_color {
+        wgpu::StoreOp::Store
+    } else {
+        wgpu::StoreOp::Discard
+    };
+    begin_raster_pass(
+        encoder,
+        LABEL,
+        &[color_attachment(
+            color.view,
+            wgpu::LoadOp::Load,
+            resolve.map(|resolve| (resolve.view, store)),
+        )],
+        None,
+    )
 }
 
 struct DecalPipelines {
@@ -555,34 +544,20 @@ impl DecalPipelines {
                         })
                     });
                     Ok((
-                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                            label: Some(LABEL),
-                            layout: None,
-                            vertex: wgpu::VertexState {
-                                module: shader,
-                                entry_point: Some("vs_fullscreen"),
-                                compilation_options: Default::default(),
-                                buffers: &[],
-                            },
-                            fragment: Some(wgpu::FragmentState {
-                                module: shader,
-                                entry_point: Some("fs_decals"),
-                                compilation_options: Default::default(),
-                                targets: &[Some(wgpu::ColorTargetState {
+                        RasterPipeline {
+                            samples: count,
+                            ..RasterPipeline::fullscreen(
+                                LABEL,
+                                shader,
+                                "fs_decals",
+                                &[Some(wgpu::ColorTargetState {
                                     format,
                                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                                     write_mask: wgpu::ColorWrites::ALL,
                                 })],
-                            }),
-                            primitive: Default::default(),
-                            depth_stencil: None,
-                            multisample: wgpu::MultisampleState {
-                                count,
-                                ..Default::default()
-                            },
-                            multiview_mask: None,
-                            cache: None,
-                        }),
+                            )
+                        }
+                        .create(device),
                         (),
                     ))
                 })?;

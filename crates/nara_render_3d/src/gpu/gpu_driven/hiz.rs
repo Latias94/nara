@@ -1,12 +1,15 @@
 use std::{borrow::Cow, num::NonZeroU64, sync::Weak};
 
-use nara_render_core::{Extent2d, gpu::RenderPassContext};
+use nara_render_core::{
+    Extent2d,
+    gpu::{RenderPassContext, bind_group, binding, texture_binding},
+};
 
 use crate::shader::builtin::PBR_HIZ;
 
 use crate::MsaaSamples;
 
-use super::HIZ_USAGE;
+use super::{super::dispatch_compute, HIZ_USAGE};
 
 const TILE: u32 = 8;
 const SEED_CACHE_SIZE: usize = 4;
@@ -66,13 +69,12 @@ impl Pyramid {
         let reductions = (1..levels)
             .map(|level| {
                 let output = mip(level);
-                let group = context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("nara_3d_hiz_reduce"),
-                        layout: &pipelines.reduce_layout,
-                        entries: &[texture_entry(2, &source), texture_entry(3, &output)],
-                    });
+                let group = bind_group(
+                    context.device,
+                    "nara_3d_hiz_reduce",
+                    &pipelines.reduce_layout,
+                    &[texture_binding(2, &source), texture_binding(3, &output)],
+                );
                 source = output;
                 Reduction {
                     group,
@@ -128,20 +130,16 @@ impl Pyramid {
             {
                 self.seed_creations += 1;
             }
-            let group = context
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nara_3d_hiz_seed"),
-                    layout: &seed.layout,
-                    entries: &[
-                        texture_entry(u32::from(msaa), depth),
-                        texture_entry(3, &self.first_level),
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: params.as_entire_binding(),
-                        },
-                    ],
-                });
+            let group = bind_group(
+                context.device,
+                "nara_3d_hiz_seed",
+                &seed.layout,
+                &[
+                    texture_binding(u32::from(msaa), depth),
+                    texture_binding(3, &self.first_level),
+                    binding(4, params.as_entire_binding()),
+                ],
+            );
             SeedBinding {
                 depth: depth.clone(),
                 params: params.clone(),
@@ -151,7 +149,7 @@ impl Pyramid {
         };
         self.seeds.push(entry);
         let group = &self.seeds.last().expect("seed binding inserted").group;
-        let record = |context: &mut RenderPassContext<'_>, pipeline, group, extent: Extent2d| {
+        let mut record = |pipeline, group, extent: Extent2d| {
             dispatch(
                 context,
                 pipeline,
@@ -160,9 +158,9 @@ impl Pyramid {
                 extent.height.div_ceil(TILE),
             );
         };
-        record(context, &seed.pipeline, group, self.extent);
+        record(&seed.pipeline, group, self.extent);
         for level in &self.levels {
-            record(context, &pipelines.reduce, &level.group, level.extent);
+            record(&pipelines.reduce, &level.group, level.extent);
         }
     }
 }
@@ -257,13 +255,6 @@ pub(super) fn sampled_texture(
     }
 }
 
-fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
-}
-
 pub(super) fn compute_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
@@ -292,13 +283,11 @@ pub(super) fn dispatch(
     x: u32,
     y: u32,
 ) {
-    let mut pass = context
-        .encoder
-        .begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nara_3d_hiz_compute"),
-            timestamp_writes: None,
-        });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, group, &[]);
-    pass.dispatch_workgroups(x, y, 1);
+    dispatch_compute(
+        context.encoder,
+        Some("nara_3d_hiz_compute"),
+        pipeline,
+        group,
+        [x, y, 1],
+    );
 }

@@ -316,16 +316,16 @@ impl<'a> RenderPassContext<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Option<wgpu::RenderPass<'_>> {
         let depth = self.view_depth?;
-        Some(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[color_attachment(self.target.view, load)],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth.view,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        }))
+        Some(crate::gpu::begin_raster_pass(
+            self.encoder,
+            label,
+            &[crate::gpu::color_attachment(self.target.view, load, None)],
+            Some(crate::gpu::depth_attachment(
+                depth.view,
+                None,
+                wgpu::StoreOp::Store,
+            )),
+        ))
     }
 
     pub fn clear(&mut self, color: Color) {
@@ -425,26 +425,12 @@ pub fn begin_color_pass<'a>(
     label: &str,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[color_attachment(target, load)],
-        ..Default::default()
-    })
-}
-
-fn color_attachment(
-    view: &wgpu::TextureView,
-    load: wgpu::LoadOp<wgpu::Color>,
-) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-    Some(wgpu::RenderPassColorAttachment {
-        view,
-        depth_slice: None,
-        resolve_target: None,
-        ops: wgpu::Operations {
-            load,
-            store: wgpu::StoreOp::Store,
-        },
-    })
+    crate::gpu::begin_raster_pass(
+        encoder,
+        label,
+        &[crate::gpu::color_attachment(target, load, None)],
+        None,
+    )
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

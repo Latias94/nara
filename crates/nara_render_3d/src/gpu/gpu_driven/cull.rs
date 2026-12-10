@@ -319,11 +319,6 @@ impl CullBuffers {
         );
     }
 
-    #[cfg(test)]
-    pub(super) fn static_uploads(&self) -> (usize, usize) {
-        (self.bounds_upload.writes, self.templates_upload.writes)
-    }
-
     pub(super) fn bind(
         &mut self,
         device: &wgpu::Device,

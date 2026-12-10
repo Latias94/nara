@@ -30,8 +30,8 @@ pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceL
 pub use cooked::Material3dShaderLoader;
 pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
-/// Version of the hook signatures, inputs, outputs, and binding conventions.
-pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 3;
+/// Canonical ABI version for the hook signatures, inputs, outputs, and bindings.
+pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
 
 pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
 const SCENE_COLOR_BINDINGS: &str = "\
@@ -238,7 +238,7 @@ pub enum Material3dShaderError {
     VertexSampling { location: String },
 }
 
-/// Compiles an authored WGSL material against the stock mesh and coverage passes.
+/// Compiles an authored WGSL material against hook ABI v1 and the stock mesh and coverage passes.
 ///
 /// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
 /// shadow passes. Its `instance_index` identifies the same draw across those passes.
@@ -323,15 +323,6 @@ fn compile(
             });
         }
         if declaration == "fn" {
-            if name == "vertex_displace"
-                && tokens::return_type(&authored[offset + name.len()..])
-                    == Some("VertexDisplaceOutput")
-            {
-                return Err(Material3dShaderError::Invalid(format!(
-                    "vertex_displace at {} must return VertexDisplacement(world_offset, world_normal, world_tangent), with a world-space offset in meters",
-                    authored_location(offset),
-                )));
-            }
             hooks.record(name);
         }
     }

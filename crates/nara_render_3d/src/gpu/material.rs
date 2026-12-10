@@ -3,6 +3,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/material_tests.rs"]
+mod tests;
+
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     Handle,
@@ -18,10 +22,12 @@ use nara_asset::{
 use nara_ecs::World;
 use nara_render_core::{
     RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
-    gpu::{RenderPassContext, WgpuRenderError},
+    gpu::{RenderPassContext, WgpuRenderError, bind_group, binding, texture_binding},
 };
 
 use crate::{MaterialLayoutTier, resolve_image_product};
+
+use super::dispatch_compute;
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MATERIAL_MAPS: usize = 15;
@@ -394,13 +400,6 @@ impl ImageBindings {
         });
     }
 
-    #[cfg(test)]
-    pub(super) fn frame_image_group(&self, view: &wgpu::TextureView) -> Option<&wgpu::BindGroup> {
-        self.materials.iter().find_map(|(key, binding)| {
-            (key.frame_view.as_ref() == Some(view)).then_some(&binding.group)
-        })
-    }
-
     pub(super) fn view(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -550,13 +549,12 @@ impl ImageBindings {
                 }
             })
             .collect();
-        let group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_material_textures"),
-                layout,
-                entries: &entries,
-            });
+        let group = bind_group(
+            context.device,
+            "nara_3d_material_textures",
+            layout,
+            &entries,
+        );
         // A pathological stream of different materials cannot grow device residency indefinitely.
         if self.materials.len() < MAX_MATERIAL_BINDINGS {
             self.materials.insert(
@@ -741,35 +739,23 @@ impl ScalarPacker {
                     bytemuck::cast_slice(&[offset, mip as u32, channel, width, height, 0, 0, 0]),
                 )?;
                 offset += width * height;
-                let bindings = context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("nara_pbr_pack_layer"),
-                        layout: &self.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(image),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: parameters.as_entire_binding(),
-                            },
-                        ],
-                    });
-                let mut pass = context
-                    .encoder
-                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("nara_pbr_pack_layer"),
-                        timestamp_writes: None,
-                    });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+                let bindings = bind_group(
+                    context.device,
+                    "nara_pbr_pack_layer",
+                    &self.layout,
+                    &[
+                        texture_binding(0, image),
+                        texture_binding(1, &view),
+                        binding(2, parameters.as_entire_binding()),
+                    ],
+                );
+                dispatch_compute(
+                    context.encoder,
+                    Some("nara_pbr_pack_layer"),
+                    &self.pipeline,
+                    &bindings,
+                    [width.div_ceil(8), height.div_ceil(8), 1],
+                );
             }
         }
         Ok(PackedScalars {

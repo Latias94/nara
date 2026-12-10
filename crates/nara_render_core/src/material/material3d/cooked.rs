@@ -36,7 +36,7 @@ impl Material3dShaderAsset {
         &self.0
     }
 
-    /// Encodes NM3S v1 with little-endian scalars and a BLAKE3 digest over the whole record.
+    /// Encodes NM3S v1 with hook ABI v1, little-endian scalars, and a BLAKE3 digest.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Material3dShaderAssetError> {
         let shader = self.compiled();
         if shader.generated_parameters && shader.parameter_layout().is_none() {
@@ -92,7 +92,7 @@ impl Material3dShaderAsset {
         Ok(bytes)
     }
 
-    /// Decodes and verifies a cooked shader against the current material ABI and WGSL validator.
+    /// Decodes NM3S v1 and verifies the shader against hook ABI v1 and the WGSL validator.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, Material3dShaderAssetError> {
         use Material3dShaderAssetError as Error;
 

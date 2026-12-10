@@ -20,7 +20,13 @@ use crate::{
     },
 };
 
-use super::{super::CachedQuery, blend_state};
+use super::{
+    super::{
+        CachedQuery,
+        pipeline::{RasterPipeline, depth_state},
+    },
+    blend_state,
+};
 
 const LABEL: &str = "nara_gpu_particles_3d";
 const WORKGROUP_SIZE: u32 = 64;
@@ -386,40 +392,26 @@ impl DrawKey {
         shader: &wgpu::ShaderModule,
         group: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(LABEL),
+        RasterPipeline {
+            vertex: (shader, "vs_main"),
             layout: Some(&pipeline_layout(device, group)),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.format,
+            depth: Some(depth_state(
+                self.depth,
+                false,
+                wgpu::CompareFunction::GreaterEqual,
+            )),
+            samples: self.samples,
+            ..RasterPipeline::fullscreen(
+                LABEL,
+                shader,
+                "fs_main",
+                &[Some(wgpu::ColorTargetState {
                     blend: Some(blend_state(self.blend)),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    ..self.format.into()
                 })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: self.depth,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: self.samples,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: None,
-        })
+            )
+        }
+        .create(device)
     }
 }
 

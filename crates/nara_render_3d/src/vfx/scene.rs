@@ -78,11 +78,6 @@ impl VfxScene {
             .any(|style| layers.intersects(style.layers))
     }
 
-    #[cfg(test)]
-    pub(crate) fn capture(&mut self, world: &World, layers: RenderLayers) {
-        self.capture_with_queries(world, layers, &mut VfxQueries::default());
-    }
-
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
     /// advancing time, consuming bursts, or retaining obsolete texture products.
     pub(crate) fn capture_with_queries(

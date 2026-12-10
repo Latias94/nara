@@ -486,12 +486,6 @@ impl ReflectionExtractor {
 }
 
 impl Probe {
-    #[cfg(all(test, not(target_family = "wasm")))]
-    pub(super) fn capture(world: &World, frusta: &[Frustum], probes: &mut Vec<Self>) {
-        probes.clear();
-        ReflectionExtractor::default().capture(world, frusta.iter(), probes);
-    }
-
     fn new(
         transform: Mat4,
         extents: Vec3,

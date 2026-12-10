@@ -183,7 +183,7 @@ impl TreeParams {
         ]
         .map(f32::to_bits);
         let source = tree_product_source(&format!(
-            "meshes/v2/{:?}/{:016x}/{}/{}/{shape:x?}",
+            "meshes/v1/{:?}/{:016x}/{}/{}/{shape:x?}",
             self.preset, self.seed, self.branch_levels, self.branch_count,
         ));
         ["bark", "canopy"].map(|part| {

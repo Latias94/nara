@@ -5,7 +5,10 @@ use nara_core::{Affine3A, BoundingSphere, Mat4, Vec3, camera::rh::view::look_to_
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewportRect,
-    gpu::{GraphPass, RenderPassContext, ViewGraph, WgpuRenderError},
+    gpu::{
+        GraphPass, RenderPassContext, ViewGraph, WgpuRenderError, begin_raster_pass,
+        color_attachment, depth_attachment,
+    },
     graph::PassId,
 };
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
@@ -364,7 +367,7 @@ impl DeviceData {
             data.views.insert(view, face.view);
             self.commands.clear();
             for batch in &face.batches {
-                let command = self.command_for(
+                let command = self.command(
                     context,
                     (scene, Some(pool), frame, false),
                     batch.draw,
@@ -392,29 +395,20 @@ impl DeviceData {
                 view,
                 &self.empty_froxel_lut,
             )?;
-            let mut pass = context
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("nara_3d_probe_face"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &work.targets.color[face.index as usize],
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &work.targets.depth,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+            let mut pass = begin_raster_pass(
+                context.encoder,
+                "nara_3d_probe_face",
+                &[color_attachment(
+                    &work.targets.color[face.index as usize],
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    None,
+                )],
+                Some(depth_attachment(
+                    &work.targets.depth,
+                    Some(wgpu::LoadOp::Clear(0.0)),
+                    wgpu::StoreOp::Discard,
+                )),
+            );
             pass.set_bind_group(1, &data.geometry, &[]);
             let mut calls = 0;
             for (command, batch) in self.commands.iter().zip(face.batches) {

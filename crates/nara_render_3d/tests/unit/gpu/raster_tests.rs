@@ -314,6 +314,7 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
     )
     .unwrap();
     let material = Material3dAsset::new(Material3dDescriptor {
+        use_vertex_colors: masked,
         alpha_mode: if masked {
             MaterialAlphaMode::Mask { cutoff: 0.0 }
         } else {

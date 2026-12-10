@@ -5,15 +5,17 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
         GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
-        begin_color_pass,
+        begin_color_pass, bind_group, buffer_binding, texture_binding,
     },
 };
 
 use crate::{GtaoSettings, ViewJitter3d};
 
 use super::{
-    motion::MotionBindings, pipeline::DEPTH_FORMAT, scene::Camera, schedule, set_viewport,
-    validate_viewport,
+    motion::MotionBindings,
+    pipeline::{DEPTH_FORMAT, RasterPipeline},
+    scene::Camera,
+    schedule, set_viewport, validate_viewport,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -163,18 +165,8 @@ impl NormalPipelines {
             (pipeline, layout)
         });
         let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(size_of::<GtaoView>() as u64),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(graph.read(0)?.target.view),
-            },
+            buffer_binding(0, &uniform, 0, VIEW_SIZE),
+            texture_binding(1, graph.read(0)?.target.view),
         ];
         let binding = self.groups.group(
             context,
@@ -217,6 +209,8 @@ struct GtaoView {
     padding: [f32; 3],
     world_to_view_normal: [[f32; 4]; 3],
 }
+
+const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<GtaoView>() as u64);
 
 impl GtaoView {
     fn new(view: &ExtractedView, settings: GtaoSettings, jitter: ViewJitter3d) -> Option<Self> {
@@ -294,41 +288,17 @@ fn record(
     raw: Option<RenderTargetView<'_>>,
     output: RenderTargetView<'_>,
 ) {
-    let shared = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: uniform,
-                offset: 0,
-                size: wgpu::BufferSize::new(size_of::<GtaoView>() as u64),
-            }),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: wgpu::BindingResource::TextureView(depth.view),
-        },
+    let entries = [
+        buffer_binding(0, uniform, 0, VIEW_SIZE),
+        texture_binding(1, depth.view),
+        texture_binding(2, raw.unwrap_or(depth).view),
     ];
-    let blur;
-    let entries = if let Some(raw) = raw {
-        blur = [
-            shared[0].clone(),
-            shared[1].clone(),
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(raw.view),
-            },
-        ];
-        blur.as_slice()
-    } else {
-        shared.as_slice()
-    };
-    let binding = context
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries,
-        });
+    let binding = bind_group(
+        context.device,
+        label,
+        &pipeline.get_bind_group_layout(0),
+        &entries[..2 + usize::from(raw.is_some())],
+    );
     {
         let mut pass = begin_color_pass(context.encoder, output.view, label, load);
         set_viewport(&mut pass, viewport);
@@ -346,31 +316,7 @@ fn create_pipeline(
     fragment: &str,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_fullscreen"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    RasterPipeline::fullscreen(label, shader, fragment, &[Some(format.into())]).create(device)
 }
 
 #[cfg(test)]
